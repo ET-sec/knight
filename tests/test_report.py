@@ -667,6 +667,32 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
         assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "--signed"]) == 0
 
 
+def test_sign_refuses_when_the_pinned_entry_reads_with_another_hash_under_the_lock(home, tmp_path, keys, signed, monkeypatch):
+    # The race the write lock closes: after lint passed and the statement was signed, the chain under the lock no
+    # longer holds the entry the report is pinned at with the hash the report names. Nothing is written.
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    verified_csp()
+    full, clean = render_both(path, pub, tmp_path / "out")
+    at = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "report_rendered"][0]["data"]["at"]
+    read, check = audit.verified_entries, passkey.check_document
+
+    def rewritten(text):
+        return [{**e, "hash": "0" * 64} if e["seq"] == at["seq"] else e for e in read(text)]
+
+    def chain_moves_first(*args, **kwargs):
+        monkeypatch.setattr(audit, "verified_entries", rewritten)
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(passkey, "check_document", chain_moves_first)
+    with pytest.raises(report.ReportError, match=f"no longer holds entry {at['seq']}, which the report is pinned at"):
+        report.sign(ENGAGEMENT, full, clean, notes=NOTES, scope=path, key=keys[0], pub=pub)
+    monkeypatch.undo()
+    assert signatures() == []
+    assert not sig_of(full).exists() and not sig_of(clean).exists()
+    assert list((tmp_path / "out").glob("*.sig.json")) == []
+
+
 def test_sign_does_not_follow_a_link_planted_at_the_temp_name(home, tmp_path, keys, signed):
     # A signature file used to be written through `<name>.tmp` beside it, opened without O_EXCL, so another local user
     # who could write the folder could plant a link there and have Knight write through it.

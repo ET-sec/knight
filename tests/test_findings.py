@@ -523,3 +523,28 @@ def test_a_rejection_stales_plans_made_before_it(tmp_path, home, keys):
     assert "finding_rejected" not in decision.NO_FACT
     entry = findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=verified)
     assert [e["seq"] for e in decision.moved(audit.entries(ENGAGEMENT), head)] == [entry["seq"]]
+
+
+def test_a_verdict_that_lands_while_a_rejection_is_signed_refuses_it(tmp_path, home, keys, monkeypatch):
+    # The race the write lock closes: the verifier moves the finding between the read of the head and the append.
+    # The rejection was signed over the finding as a candidate, so it must not land over the verdict.
+    from knight import passkey
+
+    path = signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-positive.jsonl")
+    verified = scope.verify(path, keys[1])
+    check = passkey.check_document
+    landed = []
+
+    def verdict_first(*args, **kwargs):
+        landed.append(verdict("finding_replayed", f, rep))
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(passkey, "check_document", verdict_first)
+    with pytest.raises(findings.FindingError, match="while this rejection was signed") as caught:
+        findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=verified)
+    assert f"by a finding_replayed entry at audit chain entry {landed[0]['seq']}" in str(caught.value)
+    assert rejections() == [] and audit.entries(ENGAGEMENT)[-1] == landed[0]
+    assert by_id(f["id"])["status"] == "verified"
