@@ -149,6 +149,15 @@ def deadline_after(commit_time: datetime, timeout: int, window_end: datetime | N
     return _whole(hard if window_end is None else min(hard, window_end))
 
 
+def window_bound(hard: datetime, window_end: datetime | None) -> bool:
+    """Whether the hard deadline `hard` is the window end, compared at the second `hard` carries.
+
+    A window end with fractional seconds is cut to the second in the deadline (`_whole`), so it is compared cut too: a
+    tool killed at that deadline, or never started past it, was stopped by the window.
+    """
+    return window_end is not None and hard >= _whole(window_end)
+
+
 def guard_until(latest: datetime, window_end: datetime | None) -> datetime:
     """When a guard drops all traffic and exits: GUARD_GRACE_SECONDS after `latest`, or the window end if earlier."""
     until = latest + timedelta(seconds=GUARD_GRACE_SECONDS)

@@ -880,7 +880,7 @@ def _execute(
         window_end = credential.window_end(verified_scope)
         hard = commit.hard_deadline(budget, prof.timeout_seconds, window_end)
         # Whether the hard deadline is the window end, so a tool cut or never started there was stopped by the window.
-        window_bound = window_end is not None and hard >= window_end
+        window_bound = commit.window_bound(hard, window_end)
         try:
             # Once per call, after a build that can take minutes and before any claim or spend, so the daemon the
             # record, the chain and the claim name is the one the call's containers then run on.

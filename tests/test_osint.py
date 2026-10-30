@@ -1302,6 +1302,44 @@ def test_an_osint_fetch_killed_at_the_window_end_is_halted_window_closed(signed,
     assert q.get("unstopped", False) is (not confirmed)
 
 
+@pytest.fixture
+def signed_fractional_end(signed):
+    """`signed`'s scope, signed again with a window end half a second past a whole second, as the scope schema allows."""
+    path, public = signed
+    doc = yaml.safe_load(path.read_text())
+    doc["scope"]["window"]["end"] = "2027-12-31T23:59:59.5Z"
+    doc.pop("signature", None)
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, path.parent / "op.key")
+    return path, public
+
+
+@needs_opa
+def test_an_osint_fetch_killed_at_a_fractional_window_end_is_halted_window_closed(signed_fractional_end, box, monkeypatch):
+    # Failed before its fix: the hard deadline is cut to the second, so it read as earlier than the
+    # window end 23:59:59.5, and a fetch killed there failed as the fetcher's own timeout.
+    def killed(cmd, name, timeout, **_):
+        box.cmds.append(cmd)
+        raise osint.run.RunError(f"tool did not finish in {timeout} seconds and was killed") from subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(osint.container, "_container", killed)
+    doc = verified(signed_fractional_end)
+    result = go(box, call(), doc, now=seconds_before_the_window_end(doc, 90))
+    q = entries(osint.QUERY)[-1]
+    assert result.status == "halted" and result.failure_class == "policy", (result.status, result.reasons)
+    assert q["status"] == "halted" and q["cause"] == "window_closed" and q["failure_class"] == "policy"
+
+
+@needs_opa
+def test_an_osint_fetch_whose_guard_comes_up_after_a_fractional_window_end_is_halted_window_closed(signed_fractional_end, box, monkeypatch):
+    # Failed before its fix: refused as infra_transient, the hard deadline passing before the fetch.
+    doc = verified(signed_fractional_end)
+    result = go(box, call(), doc, now=_slow_guard(monkeypatch, doc, 30, 40))
+    q = entries(osint.QUERY)[-1]
+    assert result.status == "halted" and result.failure_class == "policy", (result.status, result.reasons)
+    assert q["status"] == "halted" and q["cause"] == "window_closed" and q["sent"] is False
+
+
 @needs_opa
 def test_an_osint_fetch_whose_own_timeout_fires_before_the_window_end_is_still_the_fetchers_failure(signed, box, monkeypatch):
     def killed(cmd, name, timeout, **_):

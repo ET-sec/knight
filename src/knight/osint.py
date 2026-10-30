@@ -904,7 +904,7 @@ def _execute(
         window_end = credential.window_end(verified_scope)
         hard = commit.deadline_after(now(), prof.timeout_seconds, window_end)
         # Whether the hard deadline is the window end, so a fetch cut or never started there was stopped by the window.
-        window_bound = window_end is not None and hard >= window_end
+        window_bound = commit.window_bound(hard, window_end)
         # Before the fetcher's guard, under the lock: a halt reads the open starts to find every daemon that may run
         # this engagement's work, the fetcher's included, even when the process running this lookup dies, and
         # knight reconcile finds the call's containers by the call id it records.

@@ -3468,6 +3468,48 @@ def test_a_tool_whose_own_timeout_fires_before_the_window_end_is_still_a_tool_ti
     assert _calls()[-1]["failure_class"] == "tool" and "cause" not in _calls()[-1]
 
 
+# --- A window end with fractional seconds still bounds the hard deadline ---
+
+
+@pytest.fixture
+def verified_fractional_end(tmp_path):
+    """The lab scope, signed, with a window end half a second past a whole second, as the scope schema allows."""
+    path = tmp_path / "lab-fraction.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["window"]["end"] = "2027-12-31T23:59:59.5Z"
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return scope.verify(path, public), private, public, path
+
+
+@needs_opa
+def test_a_tool_killed_at_a_fractional_window_end_is_halted_window_closed(verified_fractional_end, home, monkeypatch):
+    # Failed before its fix: the hard deadline is cut to the second, so at 23:59:59 it read as earlier
+    # than the window end 23:59:59.5, and a tool killed there failed as Knight's own timeout.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.hang = lambda r: not r.resolving
+    _seconds_before_the_window_end(monkeypatch, verified_fractional_end[0], 90)
+    result = run.execute(dict(SCAN), verified_fractional_end[0], verified_fractional_end[2])
+    assert result.status == "halted", (result.status, result.reasons)
+    entry = _calls()[-1]
+    assert entry["status"] == "halted" and entry["cause"] == "window_closed" and entry["failure_class"] == "policy"
+
+
+@needs_opa
+def test_a_tool_whose_guard_comes_up_after_a_fractional_window_end_is_halted_window_closed(verified_fractional_end, home, monkeypatch):
+    # Failed before its fix: refused as infra_transient, the hard deadline passing before the tool.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    _slow_guard(monkeypatch, fake, verified_fractional_end[0], 30, 40)
+    result = run.execute(dict(SCAN), verified_fractional_end[0], verified_fractional_end[2])
+    assert fake.tools == []
+    assert result.status == "halted", (result.status, result.reasons)
+    entry = _calls()[-1]
+    assert entry["status"] == "halted" and entry["cause"] == "window_closed" and entry["failure_class"] == "policy"
+
+
 # --- Every answer meets the tripwires, a stop after the lookup, a screen that raises ---
 # Each test below failed before its fix.
 
