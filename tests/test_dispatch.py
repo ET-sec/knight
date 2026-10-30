@@ -882,10 +882,13 @@ def test_a_chain_lock_timeout_that_escapes_a_call_is_recorded_infra_transient(mo
 # The test below failed before its fix.
 
 
-def test_two_names_for_one_address_do_not_run_at_once_at_per_target_1(monkeypatch, home, tmp_path):
+@pytest.mark.parametrize("per_target", [1, 2])
+def test_two_names_for_one_address_do_not_run_at_once_at_per_target_1(monkeypatch, home, tmp_path, per_target):
     # Exit criterion for slot keying. The dispatcher's limit per target is keyed by the name a call gives, so two names
     # for one address each took a slot and both tools ran against 172.18.0.2 at once at per_target 1 (P4b). The commit
     # counts the open starts at the call's looked-up address now, and refuses the second call, naming the first's entry.
+    # At per_target 2 the same two calls both commit and run at once, so the dispatcher hands its
+    # per_target to each call's commit and the address takes that many.
     import fakebackend
 
     verified = _signed_lab(tmp_path)
@@ -918,7 +921,12 @@ def test_two_names_for_one_address_do_not_run_at_once_at_per_target_1(monkeypatc
 
     fake.answers = {"nmap.service_scan": tool}
     calls = [dict(call(name, n), inputs={"port_profile": "top100"}) for n, name in enumerate(("juice-shop.lab.test", "shop.lab.test"))]
-    results = dispatch.execute_many(calls, verified[0], verified[2], workers=2, per_target=1)
+    results = dispatch.execute_many(calls, verified[0], verified[2], workers=2, per_target=per_target)
+    if per_target == 2:
+        assert [r.status for r in results] == ["done", "done"], [r.reasons for r in results]
+        assert len([e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]) == 2
+        assert max(peak) == 2 and len(fake.tools) == 2
+        return
     assert max(peak) == 1 and len(fake.tools) == 1
     assert sorted(r.status for r in results) == ["done", "refused"], [r.reasons for r in results]
     (start,) = [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
