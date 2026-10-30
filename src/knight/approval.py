@@ -44,7 +44,7 @@ import sqlite3
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
 
@@ -135,12 +135,13 @@ def sign(
     return approval
 
 
-def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public_key_path: Path, verified_scope: dict[str, Any] | None = None) -> dict[str, Any]:
+def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public_key_path: Path, verified_scope: dict[str, Any] | None = None,
+           pinned: anchor.Anchor | None | Literal["read"] = "read") -> dict[str, Any]:
     """Return the approval with `signature_verified: true` if, and only if, it is valid for this call.
 
     `verified_scope` brings the scope's passkey approvers. The harness and
     `knight gate check` always pass it; without it the approval is checked as
-    one for a scope with no approvers.
+    one for a scope with no approvers. `pinned` is the anchor as the caller read it (passkey.settings).
     """
     try:
         signature = base64.b64decode(str(approval.get("signature", "")), validate=True)
@@ -154,7 +155,7 @@ def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public
     except InvalidSignature as exc:
         raise ApprovalError("approval signature does not match its contents") from exc
     try:
-        signer = passkey.check_document(approval, document, verified_scope, gated=True)
+        signer = passkey.check_document(approval, document, verified_scope, gated=True, pinned=pinned)
     except passkey.PasskeyError as exc:
         raise ApprovalError(f"approval passkey: {exc}") from exc
     if not approval.get("nonce"):

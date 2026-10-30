@@ -1520,9 +1520,42 @@ def test_a_call_under_admin_mode_says_so_in_its_commit(tmp_path, monkeypatch, ow
     assert result.status == "done", result.reasons
     (start,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
     if admin:
-        assert start["anchor_admin"] is True
+        # The exact anchor the waiver came from: failed before the fix, which added anchor_sha256.
+        assert start["anchor_admin"] is True and start["anchor_sha256"] == anchor.load().sha256
     else:
-        assert "anchor_admin" not in start
+        assert "anchor_admin" not in start and "anchor_sha256" not in start
+
+
+def test_a_call_is_held_to_the_admin_mode_its_anchor_read_found(tmp_path, monkeypatch, owner_and_agent, enforced):
+    # Failed before the fix. The run read the anchor for its commit, and the approval check read it again: an
+    # anchor turned to admin mode between the two let a key-file-only approval through under a waiver the commit did
+    # not record. The call is now held to the one read, so it is refused as admin mode off requires.
+    import fakebackend
+    from knight import run
+
+    owner, _ = owner_and_agent
+    verified = scope.verify(_owner_scope(tmp_path, owner), owner[1])
+
+    def body(admin):
+        return anchor.render(anchor.Anchor(path=anchor.REAL_PATH, state=paths.home(), operator_keys=(anchor.fingerprint_file(owner[1]),), admin=admin))
+
+    path = anchorfix.install(tmp_path, monkeypatch, body(False))
+    call = dict(SCAN, args_sha256=run.execute(dict(SCAN), verified, owner[1], dry_run=True).call["args_sha256"])
+    signed = approval.sign(dict(call), "operator-1", owner[0])
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers = {"nmap.service_scan": lambda r: b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/></host></nmaprun>'}
+    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(True, []))
+    read = anchor.require
+
+    def then_admin(tool_class):
+        found = read(tool_class)
+        path.write_text(body(True), encoding="utf-8")
+        return found
+
+    monkeypatch.setattr(anchor, "require", then_admin)
+    result = run.execute(dict(call), verified, owner[1], approval_doc=signed)
+    assert result.status == "refused" and "needs a passkey signature" in " ".join(result.reasons)
+    assert not [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
 
 
 def test_the_agent_rounds_repro_is_refused_end_to_end(tmp_path, monkeypatch, owner_and_agent, enforced, capsys):

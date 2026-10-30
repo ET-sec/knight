@@ -709,6 +709,8 @@ def _execute(
         pinned = anchor.require(prof.tool_class)
     except anchor.AnchorError as exc:
         raise RunError(str(exc)) from exc
+    # Read once: the approval and batch checks and the recorded settings below take this read, so the waiver a call
+    # is held to and the admin mode its commit records are one and the same.
     anchor_admin = pinned is not None and pinned.admin
     digest = profile.args_sha256(template)
     if call.get("args_sha256") not in (None, digest):
@@ -815,14 +817,14 @@ def _execute(
     try:
         if approval_doc is not None:
             try:
-                call["approval"] = approval.verify(approval_doc, call, verified_scope.get("operator"), public_key, verified_scope)
+                call["approval"] = approval.verify(approval_doc, call, verified_scope.get("operator"), public_key, verified_scope, pinned=pinned)
             except approval.ApprovalError as exc:
                 return refuse([str(exc)], failure.POLICY)
             spend = approval_doc
         elif batch_doc is not None and ref is not None:
             # A batch speaks only for its plan's calls; an off-plan call in the same file runs on its own terms.
             try:
-                call["approval"] = batch.expand(batch_doc, call, ref, verified_scope.get("operator"), public_key, verified_scope)
+                call["approval"] = batch.expand(batch_doc, call, ref, verified_scope.get("operator"), public_key, verified_scope, pinned=pinned)
             except batch.BatchError as exc:
                 return refuse([str(exc)], failure.POLICY)
             spend = call["approval"]
@@ -1053,7 +1055,7 @@ def _execute(
                 try:
                     # The passkey settings in force, recorded again when they changed since the last record. Before the
                     # commit: a settings file that cannot be read refuses the call and leaves the approval unspent.
-                    passkey.record_policy(call["engagement"], passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
+                    passkey.record_policy(call["engagement"], passkey.settings(pinned), force=signer.get("kind") == passkey.WEBAUTHN)
                 except (passkey.PasskeyError, audit.AuditError) as exc:
                     commit_refused.append(failure.of_error(exc, failure.POLICY))
                     return str(exc)
@@ -1080,7 +1082,8 @@ def _execute(
                     return verdict.reason
                 # The plan record the claim was checked against, so the attempt log ties the call to it.
                 plan = {**ref, "entry": verdict.claim["plan_entry"]} if ref is not None and verdict.claim is not None else None
-                data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard, anchor_admin=anchor_admin))
+                data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard, anchor_admin=anchor_admin,
+                                                anchor_sha256=pinned.sha256 if pinned is not None else None))
                 return None
 
             try:

@@ -38,11 +38,11 @@ import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import approval, audit, decision, passkey, plan
+from knight import anchor, approval, audit, decision, passkey, plan
 from knight.scope import PasskeySigner, _private_key, _public_key
 
 FORMAT = "knight-batch-approval/1"
@@ -173,10 +173,12 @@ def summary(batch: dict[str, Any]) -> str:
     return f"approve plan {batch['plan_sha256'][:12]} (record {batch['plan_entry']}) for run {batch['run_id']} of {batch['engagement']} until {batch['expires']}: {jobs}"
 
 
-def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | None, operator: Any, pub: Path, verified_scope: dict[str, Any] | None = None) -> dict[str, Any]:
+def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | None, operator: Any, pub: Path, verified_scope: dict[str, Any] | None = None,
+           pinned: anchor.Anchor | None | Literal["read"] = "read") -> dict[str, Any]:
     """The per-call approval this batch gives `call`, with `signature_verified` set. Raises BatchError otherwise.
 
-    `verified_scope` brings the scope's passkey approvers; the harness always passes it.
+    `verified_scope` brings the scope's passkey approvers; the harness always passes it. `pinned` is the anchor as
+    the caller read it (passkey.settings).
     """
     if ref is None:
         raise BatchError("a batch approval covers only calls from its plan; run the calls file knight plan --calls-out wrote")
@@ -194,7 +196,7 @@ def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | No
     except InvalidSignature as exc:
         raise BatchError("batch signature does not match its contents") from exc
     try:
-        signer = passkey.check_document(batch, document, verified_scope, gated=True)
+        signer = passkey.check_document(batch, document, verified_scope, gated=True, pinned=pinned)
     except passkey.PasskeyError as exc:
         raise BatchError(f"batch passkey: {exc}") from exc
     if not isinstance(batch.get("nonce"), str) or not batch["nonce"]:

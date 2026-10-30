@@ -58,7 +58,7 @@ import tomllib
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
@@ -676,13 +676,15 @@ def _table(path: Path, doc: dict[str, Any], admin: bool) -> tuple[str, dict[str,
     return mode, table
 
 
-def settings() -> Settings:
+def settings(pinned: anchor.Anchor | None | Literal["read"] = "read") -> Settings:
     """The setup mode and passkey policy (`_settings`), with what the root-owned anchor pins when one is installed.
 
     The anchor is read first, so an anchor Knight cannot trust refuses before any settings file is read; `edition`
     reads it the same way. Admin mode is read from the anchor alone, never from a settings file or the environment.
+    A caller that has read the anchor already passes what it read as `pinned` (None for no anchor), so one call is
+    held to one read: run.py reads it once per call and hands it to every check that asks.
     """
-    found = anchor.load()
+    found = anchor.load() if isinstance(pinned, str) else pinned
     current = _settings()
     if found is None:
         return current
@@ -1049,7 +1051,8 @@ def check_scope(scope: dict[str, Any], document: bytes, assertion: Any, current:
 # --- approvals and batches -----------------------------------------------------
 
 
-def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] | None, what: str = "on every approval", gated: bool = False) -> dict[str, Any]:
+def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] | None, what: str = "on every approval", gated: bool = False,
+                   pinned: anchor.Anchor | None | Literal["read"] = "read") -> dict[str, Any]:
     """Check an approval's, batch's, resume's or acknowledgement's passkey half against the verified scope; return who signed it.
 
     `document` is the canonical bytes its ed25519 signature covers, already
@@ -1062,13 +1065,13 @@ def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] |
     only for exploit and capture work: on a host with an anchor and admin
     mode off, the key file alone never signs one (OQ7 (a)), whatever the
     scope says. With an anchor, a passkey approves only when the anchor
-    lists it with the same public key.
+    lists it with the same public key. `pinned` is the anchor as the caller read it (`settings`).
     """
     scope = scope or {}
     listed = approvers(scope)
     signers = approval_signers(scope)
     assertion = doc.get("passkey")
-    current = settings() if gated or assertion is not None else None
+    current = settings(pinned) if gated or assertion is not None else None
     if gated and current is not None and approvals_need_passkey(current) and ED25519 in signers:
         if assertion is None:
             raise PasskeyError("on a host with an anchor every approval and plan batch needs a passkey signature from an approver the anchor lists"
@@ -1080,7 +1083,7 @@ def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] |
         return {"kind": ED25519, "signature_sha256": digest_json({"ed25519": doc.get("signature")})}
     if WEBAUTHN not in signers:
         raise PasskeyError("this scope does not take passkey signatures: its approval_signers leave out webauthn")
-    current = current or settings()
+    current = current or settings(pinned)
     checked = verify_assertion(assertion, document, listed, current.device_bound)
     if current.approvers and checked.credential_id not in current.approvers:
         raise PasskeyError(f"passkey {checked.name!r} is not on the administrator's approver list")
