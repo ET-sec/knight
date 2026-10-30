@@ -15,6 +15,12 @@ of the characters parse.clean strips, which is ADR 0016's fourth property
 its cap") held for every call at run time. `basis` is a map whose keys are
 declared too; nothing is checked deeper, so a list is checked for its length
 and, for a list of text, each item's cap.
+
+For the confined parser child: each parser is a top-level
+function, so the child can import it by its module and name. replay_v1 reads
+the verifier's criteria table, which the harness has to hand the child. The
+OSINT parsers need the redaction key, which stays with the harness, outside
+the child.
 """
 
 from __future__ import annotations

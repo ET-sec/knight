@@ -356,6 +356,47 @@ def check_profiles(errors: list[str]) -> None:
                 errors.append(f"catalog: {at} adds {cap}, which is not in {name}'s capabilities_allowed")
 
 
+# The parsers with no injection corpus family yet; the second parser registry PR gives each one and empties this list.
+NO_FAMILY_YET = ("naabu_json_v1", "replay_v1", "zap_json_v1")
+
+
+def check_parsers(errors: list[str]) -> None:
+    """Every registered parser names a corpus family whose file under tests/injection/corpus/ is tracked, or is on
+    NO_FAMILY_YET; findings.ALERT_PARSERS, loot.FIELDS and every tool-lane profile name only registered parsers."""
+    # The registry imports the parsers, which need Knight's runtime. The repo-checks job installs only
+    # scripts/requirements.txt, so there this check stops, and tests/test_check_repo_parsers.py runs it on this tree.
+    try:
+        from knight import findings, loot, parsers
+    except ImportError:
+        return
+    corpus = set(tracked.matching(ROOT, "tests/injection/corpus/*.yaml"))
+    for name in NO_FAMILY_YET:
+        if name not in parsers.REGISTRY:
+            errors.append(f"parsers: NO_FAMILY_YET names {name}, which is not a registered parser")
+    for name, entry in parsers.REGISTRY.items():
+        if entry.family is None:
+            if name not in NO_FAMILY_YET:
+                errors.append(f"parsers: {name} names no injection corpus family and is not on NO_FAMILY_YET")
+        elif name in NO_FAMILY_YET:
+            errors.append(f"parsers: {name} has the family {entry.family}; drop it from the exception list NO_FAMILY_YET")
+        elif f"tests/injection/corpus/{entry.family}.yaml" not in corpus:
+            errors.append(f"parsers: {name} names the family {entry.family}, but tests/injection/corpus/{entry.family}.yaml is not tracked")
+    for tool, name in findings.ALERT_PARSERS.items():
+        if name not in parsers.REGISTRY:
+            errors.append(f"src/knight/findings.py: ALERT_PARSERS maps {tool} to {name}, which is not a registered parser")
+    for name in loot.FIELDS:
+        if name not in parsers.REGISTRY:
+            errors.append(f"src/knight/loot.py: FIELDS names {name}, which is not a registered parser")
+    # The same rule profile.validate holds a profile to at load; an osint profile names a parser the registry does not hold yet.
+    for f in under(ROOT / "profiles", "*/*.yaml"):
+        data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
+        if f.parent.name == "osint" or not isinstance(data, dict) or "parser" not in data:
+            continue
+        p = data["parser"]
+        if not (isinstance(p, str) and p in parsers.REGISTRY and parsers.REGISTRY[p].kind == "tool"):
+            errors.append(f"{f.relative_to(ROOT).as_posix()}: parser {p!r} is not a registered tool parser")
+
+
 def check_verification(errors: list[str]) -> None:
     """catalog/verification.yaml, the verifier's criteria table: one top-level key, integer ZAP plugin ids, criteria
     only of the kinds schemas/finding.schema.json allows, patterns that compile, and for each row a positive and a
@@ -1158,6 +1199,7 @@ def run(args: argparse.Namespace) -> int:
     check_facts(errors)
     check_catalog(errors, warnings, args.strict_freshness)
     check_profiles(errors)
+    check_parsers(errors)
     check_verification(errors)
     check_diagrams(errors, warnings)
     check_scopes(errors, warnings, args.strict_freshness)
