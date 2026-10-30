@@ -2274,31 +2274,44 @@ def _lookup_until(hard):
 
 
 @needs_opa
-def test_each_step_gets_what_is_left_of_the_call_budget(verified, home, monkeypatch):
+@pytest.mark.parametrize("spent_in", ["identity", "lookup", "tool_guard"])
+def test_each_step_gets_what_is_left_of_the_call_budget(verified, home, monkeypatch, spent_in):
     # Each step before the commit waited for its own limit alone, so a name lookup, a guard's start and its ready loop
     # could hold a call for minutes before it committed. A call has 180 seconds from its images being ready to its
     # commit; each step waits for the smaller of its own limit and what is left, and a call that spends the budget
     # before its commit is refused as a transient fault, which no run credential counts, its tool never started.
+    # The budget runs out at three places, each caught by its own except: reading the daemon, so the
+    # lookup's first step raises; the lookup, so the tool guard's step raises; the tool guard's start.
     from knight import commit
 
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
     clock = [0.0]
     monkeypatch.setattr(commit, "_monotonic", lambda: clock[0], raising=False)
-    # Reading the daemon takes 130 seconds of the budget, the lookup's guard 5 and its list scan 5; the tool's guard
-    # then gets the 40 left, and takes 41.
     identity = fake.identity
-    monkeypatch.setattr(fake, "identity", lambda: clock.__setitem__(0, 130.0) or identity())
-    fake.on_guard_start = lambda r: clock.__setitem__(0, clock[0] + (5 if r.resolving else 41))
-    fake.on_tool = lambda r: r.resolving and clock.__setitem__(0, clock[0] + 5)
+    if spent_in == "identity":
+        monkeypatch.setattr(fake, "identity", lambda: clock.__setitem__(0, 181.0) or identity())
+    elif spent_in == "lookup":
+        fake.on_tool = lambda r: r.resolving and clock.__setitem__(0, 181.0)
+    else:
+        # Reading the daemon takes 130 seconds of the budget, the lookup's guard 5 and its list scan 5; the tool's
+        # guard then gets the 40 left, and takes 41.
+        monkeypatch.setattr(fake, "identity", lambda: clock.__setitem__(0, 130.0) or identity())
+        fake.on_guard_start = lambda r: clock.__setitem__(0, clock[0] + (5 if r.resolving else 41))
+        fake.on_tool = lambda r: r.resolving and clock.__setitem__(0, clock[0] + 5)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "refused", (result.status, result.reasons)
     assert result.reasons == ["the call spent its 180 second budget before its commit, so its tool did not start; it can be run again"]
+    assert result.failure_class == "infra_transient"
     assert fake.tools == [] and _starts() == []
     entry = _calls()[-1]
     assert entry["failure_class"] == "infra_transient" and entry["start_entry"] is None
-    lookup, tool = fake.runs
-    assert (lookup.timeout, lookup.guard_limits, tool.guard_limits) == (50, [50], [40])
+    if spent_in == "identity":
+        # The lookup's first step found nothing left, so not even its guard started.
+        assert fake.runs == []
+    elif spent_in == "tool_guard":
+        lookup, tool = fake.runs
+        assert (lookup.timeout, lookup.guard_limits, tool.guard_limits) == (50, [50], [40])
 
 
 @needs_opa
