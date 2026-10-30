@@ -26,7 +26,12 @@ refused when:
   disagree;
 - the plan has no candidate at that rank;
 - the call differs from the plan's candidate at that rank in lane, tool,
-  profile, target or inputs (compared as JSON);
+  profile, target, inputs or exec_sha256 (`COMPARED`, compared as JSON). The
+  call's exec_sha256 is the one the harness computed for it just now
+  (binding.py), so this is the recompute: an edit to the profile, the
+  catalog entry, the images or the limits since planning refuses the call,
+  and so does a plan recorded before candidates carried the hash; either
+  way, plan again;
 - the scope the call runs under is not the scope the plan was made from;
 - the plan is stale: after the plan's head, an entry landed whose kind is
   not in `NO_FACT` (plan records, advisor calls, credential issues,
@@ -72,7 +77,10 @@ MAX_RANK = 1_000_000
 # (report.RENDERED) only reads the chain.
 # (report.RENDERED) and the tester's signature over one (report.SIGNED) only read the chain and move no finding.
 NO_FACT = ("plan", "advisor_call", "advisor_reply", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped", "authorization_check", "contact_check", "image_waiver", "image_scan_stale", "pause_acknowledged", "proof_unknown", "credential_renew_failed", "slot_release", "orphan_killed", "report_rendered", "report_signed")
-CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority", "cost", "origin", "rule")
+CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority", "cost", "origin", "rule", "exec_sha256")
+# What a planned call must share with its candidate, compared as JSON: by the claim, and by the check that a rank waits
+# for a signature, so the two never disagree. exec_sha256 is what the call runs (binding.py), as the harness computes it.
+COMPARED = ("lane", "tool", "profile", "target", "inputs", "exec_sha256")
 
 
 class DecisionError(Exception):
@@ -324,6 +332,11 @@ def current_record(entries: list[dict[str, Any]], sha: str, scope_sha: str) -> t
     return entry, None
 
 
+def _differs(candidate: dict[str, Any], call: dict[str, Any]) -> list[str]:
+    """The `COMPARED` fields in which a call is not its candidate, compared as JSON; a call with no inputs has `{}`."""
+    return [f for f in COMPARED if not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None))]
+
+
 def awaiting_signature(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any]) -> str | None:
     """Why this unsigned call is a rank its recorded plan lists as waiting for a signature, or None.
 
@@ -350,7 +363,7 @@ def awaiting_signature(call: dict[str, Any], ref: dict[str, Any], verified_scope
     if not isinstance(waiting, list) or ref["rank"] not in waiting:
         return None
     candidate = next((c for c in entry["data"].get("candidates") or [] if isinstance(c, dict) and c.get("rank") == ref["rank"]), None)
-    if candidate is None or any(not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None)) for f in ("lane", "tool", "profile", "target", "inputs")):
+    if candidate is None or _differs(candidate, call):
         return None
     return f"plan {ref['sha256'][:12]} rank {ref['rank']} waits for your signature: sign it with knight approve --plan and run it with --batch"
 
@@ -377,10 +390,17 @@ def claim_check(entries: list[dict[str, Any]], call: dict[str, Any], ref: dict[s
     candidate = next((c for c in entry["data"].get("candidates") or [] if isinstance(c, dict) and c.get("rank") == rank), None)
     if candidate is None:
         return f"plan {sha[:12]} has no candidate at rank {rank}", claim_data
-    # The profile decides the gate's risk class and never-auto effects, so a call may not swap it.
-    differs = [f for f in ("lane", "tool", "profile", "target", "inputs") if not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None))]
+    # The profile decides the gate's risk class and never-auto effects, so a call may not swap it; exec_sha256 is
+    # recomputed by the harness for this call, so what runs may not have changed since the plan was made.
+    differs = _differs(candidate, call)
     if differs:
-        return f"the call differs from plan {sha[:12]} rank {rank} in {', '.join(differs)}", claim_data
+        why = f"the call differs from plan {sha[:12]} rank {rank} in {', '.join(differs)}"
+        if "exec_sha256" in differs:
+            if not candidate.get("exec_sha256"):
+                why += f"; plan {sha[:12]} records no exec_sha256, so it was made before plans bound what a call runs: plan again"
+            else:
+                why += "; the profile, catalog entry, images or limits changed since the plan was made: plan again"
+        return why, claim_data
     for c in claims(entries):
         d = c.get("data") if isinstance(c.get("data"), dict) else {}
         if d.get("plan_entry") == entry["seq"] and d.get("rank") == rank:

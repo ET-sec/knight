@@ -533,7 +533,7 @@ def test_a_rule_that_names_a_profile_carries_it_into_calls_preflight_and_the_rec
     written = []
     monkeypatch.setattr(decision.audit, "append", lambda engagement, kind, data, check=None: written.append(data))
     full = dict(doc, format="f", rules="r", advisor="off", inputs={"scope_sha256": "s"}, selected=1, skipped=[], recorded={"chain_head": None})
-    full["candidates"] = [dict(doc["candidates"][0], priority="1", cost=1, origin="rule", rule="x", factors={})]
+    full["candidates"] = [dict(doc["candidates"][0], priority="1", cost=1, origin="rule", rule="x", factors={}, exec_sha256="e" * 64)]
     decision.record_plan(full, "plan.json")
     assert written[0]["candidates"][0]["profile"] == "baseline"
 

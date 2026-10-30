@@ -3,7 +3,11 @@
 Given the same inputs, `make` returns the same plan, byte for byte, on any
 machine (docs/decisions/0010-deterministic-selector.md). The inputs are the
 signed scope, the attack graph, the jobs already done, the planner weights in
-`config/knight.toml`, the rule version and the advisor's proposals. No model
+`config/knight.toml`, the rule version, the advisor's proposals and, for each
+candidate's job key, the exec_sha256 of what its call runs (binding.py), which
+`make` reads from this checkout's profiles, catalog and image folders once the
+candidates are known; a claim recomputes it and refuses a call whose hash
+moved since (decision.py). No model
 chooses anything here. The advisor is off unless `[advisor]` in knight.toml
 names a provider; when it is on, the `knight plan` command hands `make` one
 advisor round as a function (`consult.make_plan`), `make` calls it once, and
@@ -50,7 +54,7 @@ from typing import Any, Callable
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import addresses, audit, authorize, decision, gate, graph, opa, paths, profile, run, scope
+from knight import addresses, audit, authorize, binding, decision, gate, graph, opa, paths, profile, run, scope
 from knight.gate import repo_root
 
 FORMAT = "knight-plan/1"
@@ -517,7 +521,8 @@ def compute(recorded: dict[str, Any]) -> dict[str, Any]:
         with localcontext(CONTEXT):
             nodes = (recorded.get("graph") or {}).get("nodes") or []
             failed = recorded.get("failed") or []
-            return _rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [], failed if isinstance(failed, list) else [])
+            hashes = recorded.get("exec_sha256")
+            return _rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [], failed if isinstance(failed, list) else [], hashes if isinstance(hashes, dict) else {})
     except graph.GraphError as exc:
         # A scope entry the graph cannot put in canonical form, such as a non-ASCII name.
         raise PlanError(str(exc)) from exc
@@ -593,7 +598,7 @@ def _advisor_rows(proposals: Any, sc: dict[str, Any], w: dict[str, Any]) -> list
     return rows
 
 
-def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nodes: list[dict[str, Any]], proposals: Any = (), failed: list[dict[str, Any]] = ()) -> dict[str, Any]:
+def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nodes: list[dict[str, Any]], proposals: Any = (), failed: list[dict[str, Any]] = (), hashes: dict[str, Any] | None = None) -> dict[str, Any]:
     refused = _gate_refuses_scope(sc)
     if refused:
         raise PlanError(f"the gate refuses every call against this scope: {refused}")
@@ -629,6 +634,9 @@ def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nod
     keys = [r["key"] for r in rows]
     if len(set(keys)) != len(keys):
         raise PlanError("two candidates share a job key, so the order would not be total")
+    for r in rows:
+        # What the job's call runs, from the recorded hashes by job key; None until make has read them (_bind).
+        r["exec_sha256"] = (hashes or {}).get(r["key"])
     rows.sort(key=lambda r: (-Decimal(r["priority"]), r["cost"], ORIGINS[r["origin"]], r["key"]))
     candidates = [{"rank": n, **r} for n, r in enumerate(rows, start=1)]
     return {"candidates": candidates, "skipped": sorted(skipped, key=lambda s: (s["entry"], s["why"])), "selected": candidates[0]["key"] if candidates else None}
@@ -645,6 +653,7 @@ def _inputs(recorded: dict[str, Any]) -> dict[str, Any]:
         "failed_sha256": _hash(recorded["failed"]),
         "weights_sha256": _hash(recorded["weights"]),
         "advisor_proposals_sha256": _hash(recorded["advisor_proposals"]),
+        "exec_sha256_sha256": _hash(recorded["exec_sha256"]),
         # No rule in web-1 reads vulnerability data, so there is no snapshot to pin yet.
         "knowledge_base": None,
     }
@@ -665,6 +674,27 @@ def _advisor_name(recorded: dict[str, Any]) -> str:
 def _assemble(engagement: str, recorded: dict[str, Any]) -> dict[str, Any]:
     doc = {"format": FORMAT, "engagement": engagement, "rules": RULES, "advisor": _advisor_name(recorded), "inputs": _inputs(recorded), **compute(recorded)}
     return {**doc, "sha256": _hash(doc), "recorded": recorded}
+
+
+def _exec_hashes(candidates: list[dict[str, Any]]) -> dict[str, str]:
+    """Each candidate's exec_sha256 by its job key, as the harness will compute it for the call (run._execute).
+
+    Keyed by job key, not by lane, tool and profile alone: a one-port profile's hash holds the port its inputs name.
+    """
+    found = {}
+    for c in candidates:
+        try:
+            found[c["key"]] = binding.exec_sha256(c["lane"], c["tool"], c.get("profile"), c["inputs"])
+        except binding.BindingError as exc:
+            raise PlanError(f"cannot hash what candidate {c['key']} runs: {exc}") from exc
+    return found
+
+
+def _bind(engagement: str, recorded: dict[str, Any]) -> dict[str, Any]:
+    """The plan with each candidate's exec_sha256 recorded as an input, so check replays it with no files."""
+    recorded["exec_sha256"] = {}
+    recorded["exec_sha256"] = _exec_hashes(_assemble(engagement, recorded)["candidates"])
+    return _assemble(engagement, recorded)
 
 
 def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, advise: Callable[[dict[str, Any]], tuple[dict[str, Any], list[dict[str, Any]]]] | None = None) -> dict[str, Any]:
@@ -715,8 +745,9 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         "chain_head": g["chain_head"],
         "weights": load_weights(weights_path),
         "advisor_proposals": [],
+        "exec_sha256": {},
     }
-    doc = _assemble(engagement, recorded)
+    doc = _bind(engagement, recorded)
     # Outside the plan hash: it records which gate approved the candidates, not part of the decision.
     gate_preflight = preflight(doc, verified, prover)
     if advise is not None:
@@ -725,7 +756,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         recorded["advisor"] = record
         recorded["advisor_proposals"] = proposals
         while True:
-            doc = _assemble(engagement, recorded)
+            doc = _bind(engagement, recorded)
             refused: list[dict[str, Any]] = []
             gate_preflight = preflight(doc, verified, prover, refused)
             if not refused:
@@ -806,6 +837,9 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
         call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | _profile(c)
         # A one-port profile carries the port its run will open, as the run loop hands it to the gate.
         call |= profile.egress_fields(c["lane"], c["tool"], c.get("profile"), c["inputs"])
+        if c.get("exec_sha256"):
+            # The hash the plan records for the job, as the harness sets it on the call: a standing entry that names it covers the candidate.
+            call["exec_sha256"] = c["exec_sha256"]
         advised = c.get("origin") == "advisor" and refused_advisor is not None
         try:
             decision = gate.ask(call, prover.attach(verified, c["target"]))
@@ -886,6 +920,8 @@ def check(doc: Any, pub: Path) -> list[str]:
     needed = ("scope", "scope_signature", "graph", "done", "failed", "chain_head", "weights", "advisor_proposals")
     if not isinstance(recorded, dict) or not all(k in recorded for k in needed):
         return [*problems, "the plan holds no recorded inputs"]
+    if "exec_sha256" not in recorded:
+        return [*problems, "the plan records no exec_sha256 by job, so it was made before plans bound what a call runs; plan again"]
     try:
         weights = validate_weights({"planner": recorded["weights"]})
         if weights != recorded["weights"]:

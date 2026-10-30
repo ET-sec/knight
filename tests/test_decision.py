@@ -10,7 +10,7 @@ import yaml
 from opabin import needs_opa
 
 import dockerargv
-from knight import audit, cli, decision, gate, plan, run, scope
+from knight import audit, binding, cli, decision, gate, plan, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -86,12 +86,17 @@ def docker(monkeypatch):
 
 
 def planned(tmp_path, keys, capsys, run_id="r9", **changes):
-    """Plan through the command line; return the scope path, the plan document and its calls."""
+    """Plan through the command line; return the scope path, the plan document and its calls.
+
+    Each call carries the exec_sha256 the harness would set on it (run._execute), so a test that claims through
+    decision.claim holds the call the run loop would; run.execute drops it and computes its own.
+    """
     path = signed(tmp_path, keys, **changes)
     out = tmp_path / f"calls-{run_id}.json"
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(out), "--run-id", run_id, "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
-    return path, doc, json.loads(out.read_text())
+    calls = [c | {"exec_sha256": binding.exec_sha256(c["lane"], c["tool"], c.get("profile"), c.get("inputs"))} for c in json.loads(out.read_text())]
+    return path, doc, calls
 
 
 def kinds() -> list[str]:
@@ -893,3 +898,40 @@ def test_a_planned_call_with_an_owners_proof_check_is_still_current(home, tmp_pa
     result = run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
     assert result.status == "done", result.reasons
     assert kinds().count("authorization_check") >= 2 and len(list(decision.claims(audit.read("lab-001")))) == 1
+
+
+# --- A candidate binds what its call runs --------------------------------------
+# A plan records each candidate's exec_sha256 (binding.py), and the claim compares it with the hash the harness
+# computes for the call just before its tool starts, so an edit to the profile, the catalog entry, the images or the
+# limits after planning refuses the planned call.
+
+
+def test_a_planned_call_whose_hash_differs_from_its_candidate_is_refused_at_claim(home, tmp_path, keys, capsys, docker, monkeypatch):
+    from knight import binding, credential
+
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    verified = scope.verify(path, keys[1])
+    # What the call runs changes after planning: the processor limit every container runs with, a member of the hash.
+    monkeypatch.setattr(binding, "CPUS", "2")
+    cred = credential.RunCredential("lab-001", {"r9"}, lambda: verified)
+    result = run.execute(calls[0], verified, keys[1])
+    assert result.status == "refused" and not result.gate_refused
+    assert f"the call differs from plan {doc['sha256'][:12]} rank 1 in exec_sha256" in result.reasons[0]
+    assert "plan again" in result.reasons[0]
+    assert docker == []
+    # The claim refusal: marked, so neither the run credential nor the injection pause counts it.
+    last = audit.read("lab-001")[-1]["data"]
+    assert last["status"] == "refused" and last["claim_refused"] is True
+    assert cred._refused_since_renewal() == 0
+    assert not list(decision.claims(audit.read("lab-001")))
+
+
+def test_a_candidate_recorded_without_exec_sha256_reads_plan_again(home, tmp_path, keys):
+    # A plan recorded before candidates carried the hash: no migration, the claim says to plan again.
+    path = signed(tmp_path, keys)
+    verified = scope.verify(path, keys[1])
+    candidate = {"rank": 1, "lane": "scout", "tool": "naabu", "target": "t.lab.test", "inputs": {"port_profile": "top100"}}
+    audit.append("lab-001", "plan", {"sha256": "f" * 64, "scope_sha256": decision.scope_sha256(verified), "chain_head": None, "candidates": [candidate]})
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "naabu", "target": "t.lab.test", "inputs": {"port_profile": "top100"}, "exec_sha256": "e" * 64}
+    with pytest.raises(decision.DecisionError, match="in exec_sha256; .*records no exec_sha256.*plan again"):
+        decision.claim(call, {"sha256": "f" * 64, "rank": 1}, verified)

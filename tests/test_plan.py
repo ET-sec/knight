@@ -11,14 +11,14 @@ import yaml
 from opabin import needs_opa
 
 import livelab
-from knight import audit, cli, decision, graph, parse, paths, plan, profile, run, scope
+from knight import audit, binding, cli, decision, gate, graph, parse, paths, plan, profile, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
 FIXTURE = ROOT / "tests" / "fixtures" / "nmap" / "juice-shop.xml"
 TARGET = "juice-shop.lab.test"
 # A change to the rules, the formula, the weights or the plan's shape changes this value; update it on purpose, never by accident.
-PINNED_LAB_PLAN = "3316c70b6199fb7be70fdb65c9ecc300f6f6afd5c69beec09e3ca08575dae05c"
+PINNED_LAB_PLAN = "763d3eddc491223f6ba336fdb1686b9935298e2e01b222dfcddb13d7a48a44b7"
 # The lab scan finds HTTP on port 3000 (nmap's HTTP probe got an HTTP answer), so rule web.first-crawl plans this.
 CRAWL = f"web/scrapling/http/{TARGET}/3000"
 
@@ -375,10 +375,54 @@ def test_inputs_are_fingerprinted(home, tmp_path, keys):
 
 
 @needs_opa
-def test_the_lab_plan_hash_is_pinned(home, tmp_path, keys):
+def test_the_lab_plan_hash_is_pinned(home, tmp_path, keys, monkeypatch):
     # The signature is recorded beside the plan, not in it, so a new key per test run leaves the hash alone.
     scan("top100")
+    # Each candidate's exec_sha256 is held fixed, so an edit to a profile, the catalog or a build folder leaves the pin
+    # alone; test_a_plan_candidate_carries_exec_sha256_and_check_replays_it checks the real hashes.
+    monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: "e" * 64)
     assert plan.make("lab-001", signed(tmp_path, keys), keys[1])["sha256"] == PINNED_LAB_PLAN
+
+
+@needs_opa
+def test_a_plan_candidate_carries_exec_sha256_and_check_replays_it(home, tmp_path, keys, monkeypatch):
+    scan("top100")
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    # One hash per job, recorded as an input and copied into its candidate: the naabu sweep and the one-port crawl differ.
+    bound = {c["key"]: binding.exec_sha256(c["lane"], c["tool"], c.get("profile"), c["inputs"]) for c in doc["candidates"]}
+    assert [c.get("exec_sha256") for c in doc["candidates"]] == list(bound.values()) and len(set(bound.values())) == 2
+    assert doc["recorded"].get("exec_sha256") == bound
+    assert doc["inputs"].get("exec_sha256_sha256") == plan._hash(bound)
+    assert "exec_sha256" in decision.CANDIDATE_FIELDS
+    # check replays from the record and reads no profile: drift after planning is the claim's to refuse, not check's.
+    monkeypatch.setattr(binding, "CPUS", "2")
+    assert plan.check(doc, keys[1]) == []
+    forged = copy.deepcopy(doc)
+    forged["recorded"]["exec_sha256"][CRAWL] = "0" * 64
+    problems = plan.check(forged, keys[1])
+    assert "inputs differs when recomputed" in problems
+    assert any(p.startswith("rank 2 differs when recomputed in exec_sha256") for p in problems)
+    # A plan made before candidates carried the hash is not migrated: check says to plan again.
+    older = copy.deepcopy(doc)
+    del older["recorded"]["exec_sha256"]
+    assert plan.check(older, keys[1])[-1] == "the plan records no exec_sha256 by job, so it was made before plans bound what a call runs; plan again"
+
+
+@needs_opa
+def test_preflight_lists_a_standing_matching_candidate_as_allowed(home, tmp_path, keys, monkeypatch):
+    standing = [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET}]
+    path = signed(tmp_path, keys, autonomy={"level": "standing"}, standing_approvals=standing)
+    doc = plan.make("lab-001", path, keys[1])
+    # Exploit work no rule plans yet, added the way a rule set that plans it would, with the hash its plan records.
+    exploit = {"rank": len(doc["candidates"]) + 1, "key": f"infra/metasploit/check/{TARGET}", "lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "inputs": {}, "exec_sha256": "e" * 64}
+    more = {**doc, "candidates": [*doc["candidates"], exploit]}
+    seen = []
+    real = gate.ask
+    monkeypatch.setattr(gate, "ask", lambda call, sc, *a, **k: seen.append(dict(call)) or real(call, sc, *a, **k))
+    checked = plan.preflight(more, scope.verify(path, keys[1]))
+    # The gate is asked with each candidate's hash, so a standing entry that names the hash covers it at plan time.
+    assert [c.get("exec_sha256") for c in seen] == [c.get("exec_sha256") for c in more["candidates"]]
+    assert checked["needs_signature"] == [] and checked["candidates_allowed"] == exploit["rank"]
 
 
 # --- check -----------------------------------------------------------------------
@@ -1266,7 +1310,8 @@ def test_the_preflight_asks_with_the_candidate_exactly(home, tmp_path, keys, mon
     asked = []
     monkeypatch.setattr(plan.gate, "ask", lambda call, verified: asked.append((call, verified["authorization"].get("signature_verified"))) or gate.Decision(True, []))
     plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    assert asked == [({"engagement": "lab-001", "run_id": "plan-preflight", "lane": "scout", "tool": "naabu", "target": TARGET, "inputs": {"port_profile": "top100"}, "planned": True}, True)]
+    exec_sha256 = binding.exec_sha256("scout", "naabu", None, {"port_profile": "top100"})
+    assert asked == [({"engagement": "lab-001", "run_id": "plan-preflight", "lane": "scout", "tool": "naabu", "target": TARGET, "inputs": {"port_profile": "top100"}, "planned": True, "exec_sha256": exec_sha256}, True)]
 
 
 def test_a_gate_opa_that_cannot_be_named_stops_the_plan(home, tmp_path, keys, monkeypatch):

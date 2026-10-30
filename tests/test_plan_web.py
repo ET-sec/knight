@@ -219,7 +219,11 @@ def test_a_crawl_is_recorded_in_the_decision_and_claimed_only_as_planned(home, t
     (c,) = [c for c in entry["data"]["candidates"] if c["lane"] == "web"]
     assert (c["rank"], c["key"], c["profile"], c["rule"]) == (2, CRAWL, "fetch", "web.first-crawl")
     (crawl_call,) = [c for c in json.loads(calls.read_text()) if c["lane"] == "web"]
+    from knight import binding
     from knight import scope as scope_mod
+
+    # The hash the harness sets on the call before its claim (run._execute).
+    crawl_call["exec_sha256"] = binding.exec_sha256("web", "scrapling", "fetch", crawl_call["inputs"])
 
     verified = scope_mod.verify(path, keys[1])
     ref = decision.plan_ref(crawl_call)

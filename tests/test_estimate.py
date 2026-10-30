@@ -7,7 +7,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import cli, estimate, gate, plan, profile, scope
+from knight import binding, cli, estimate, gate, plan, profile, scope
 from test_decision import EXAMPLE, docker, home, keys, planned, signed  # noqa: F401 - fixtures
 from test_plan import crawled, scan
 
@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = "juice-shop.lab.test"
 # A change to the estimate's shape or figures, or to the lab plan, changes this value; update it on purpose.
 # The file hashes are left out, so editing the catalog for another tool does not move it.
-PINNED_LAB_FIGURES = "0f9b03b41d2734e60547f96fc84bbb0513b1ef278741d651cffc679cffe7a456"
+PINNED_LAB_FIGURES = "9ad171d442d4930f73e1ef9079b0d4ff3db6b6d4f13ac38f893ee11bc6fd8472"
 
 
 def plan_file(tmp_path, keys, capsys, **changes):
@@ -81,10 +81,12 @@ def test_the_same_files_give_the_same_estimate_on_another_machine(home, tmp_path
     assert estimate.estimate(json.loads(out.read_text()), keys[1]) == first
 
 
-def test_the_lab_estimate_hash_is_pinned(home, tmp_path, keys, capsys):
+def test_the_lab_estimate_hash_is_pinned(home, tmp_path, keys, capsys, monkeypatch):
+    # The plan's exec_sha256 per candidate is held fixed, as in test_plan's pin, so a profile or build folder edit leaves it.
+    monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: "e" * 64)
     _, doc, out = plan_file(tmp_path, keys, capsys)
     est = estimate.estimate(json.loads(out.read_text()), keys[1])
-    assert est["plan_sha256"] == "138cd2a37767d67d97ae0ff81bd5993190a8bf6401339d5227a172f9852a8666"
+    assert est["plan_sha256"] == "521c2c05e39e70a3768155bf5ba23f2c467b3226c54218947d48d977562cbe41"
     assert estimate._hash({k: v for k, v in est.items() if k not in ("inputs", "sha256")}) == PINNED_LAB_FIGURES
 
 
