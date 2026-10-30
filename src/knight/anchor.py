@@ -361,9 +361,9 @@ def same_path(a: Path, b: Path) -> bool:
 def check_ledger(path: Path) -> None:
     """Refuse a spent-approval ledger other than LEDGER in the pinned state folder. With no anchor installed, any path passes.
 
-    approval.Ledger calls it before it creates anything, so `--ledger` on `knight check` and the run loop's ledger both
-    ask it. A ledger of an agent's own would be empty, and a nonce spent in the real one would pass there. An anchor
-    that is unsafe or not understood raises here too: no ledger opens until it is fixed.
+    approval.Ledger calls it before it creates anything, so `--ledger` on `knight gate check` and `knight run`, and the
+    run loop's default ledger, all ask it. A ledger of an agent's own would be empty, and a nonce spent in the real one
+    would pass there. An anchor that is unsafe or not understood raises here too: no ledger opens until it is fixed.
     """
     found = load()
     if found is None:
