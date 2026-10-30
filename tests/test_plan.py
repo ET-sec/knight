@@ -407,6 +407,26 @@ def test_a_plan_candidate_carries_exec_sha256_and_check_replays_it(home, tmp_pat
     del older["recorded"]["exec_sha256"]
     assert plan.check(older, keys[1])[-1] == "the plan records no exec_sha256 by job, so it was made before plans bound what a call runs; plan again"
 
+def test_a_candidate_whose_call_cannot_be_hashed_stops_the_plan(home, tmp_path, keys, monkeypatch, capsys):
+    # A candidate with no hash would be refused at every claim with a "plan again" that planning again never clears,
+    # so the plan stops and names it, and no plan is recorded.
+    scan("top100")
+    real = binding.exec_sha256
+
+    def drill(lane, tool, catalog_profile, inputs, *args, **kwargs):
+        if lane == "web":
+            raise binding.BindingError("drill")
+        return real(lane, tool, catalog_profile, inputs, *args, **kwargs)
+
+    monkeypatch.setattr(binding, "exec_sha256", drill)
+    path = signed(tmp_path, keys)
+    with pytest.raises(plan.PlanError, match=f"cannot hash what candidate {CRAWL} runs: drill"):
+        plan.make("lab-001", path, keys[1])
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) != 0
+    assert f"cannot hash what candidate {CRAWL} runs: drill" in capsys.readouterr().err
+    assert [e["kind"] for e in audit.read("lab-001")] == ["call"]
+
+
 
 @needs_opa
 def test_preflight_lists_a_standing_matching_candidate_as_allowed(home, tmp_path, keys, monkeypatch):
