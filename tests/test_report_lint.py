@@ -113,16 +113,56 @@ def test_one_flipped_evidence_byte_fails(home, tmp_path, signed, capsys):
     (kept,) = out.iterdir()
     assert lint(kept, signed) == []
     digest = verified_csp_source()
+    (seq,) = [e["seq"] for e in records.chain(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("record") is not None
+              and records.read_record(ENGAGEMENT, e["data"]).get("evidence_sha256") == digest]
+    flip(digest)
+    problems = lint(kept, signed)
+    # Rule 3 fails too, since the render reads the same evidence; rule 4 names the entry and the claim resting on it.
+    rule4 = re.compile(rf"audit entry {seq}, which claim c[0-9]+ rests on: evidence {digest} cited by record \S+ no longer matches its hash")
+    assert [p for p in problems if rule4.fullmatch(p)], problems
+    capsys.readouterr()
+    assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES)]) == 1
+    assert "no longer matches its hash" in capsys.readouterr().out
+
+
+def flip(digest: str) -> None:
+    """Flip one bit in the middle of the stored evidence file `digest` names."""
     stored = records.evidence_path(digest)
     stored.chmod(0o600)
     body = bytearray(stored.read_bytes())
     body[len(body) // 2] ^= 0x01
     stored.write_bytes(bytes(body))
+
+
+def test_a_flipped_byte_only_the_evidence_index_rests_on_fails_rule_4(home, signed):
+    # A candidate replayed with no verdict yet: section 6 cites the replay call, and no reader of the render opens its
+    # evidence, so the re-render (rule 3) stays byte equal and only rule 4's hashing finds the flip.
+    from test_findings import csp_at_root, replay
+
+    scan()
+    rep = replay(csp_at_root(), "10038-positive.jsonl")
+    full, _clean = models(signed)
+    kept = recorded(full, "full", report().render(full, "full"))
+    assert lint(kept, signed) == []
+    digest = rep["data"]["evidence_sha256"]
+    flip(digest)
     problems = lint(kept, signed)
-    assert any(f"evidence {digest}" in p and "no longer matches its hash" in p for p in problems), problems
-    capsys.readouterr()
-    assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES)]) == 1
-    assert "no longer matches its hash" in capsys.readouterr().out
+    assert len(problems) == 1, problems
+    assert re.fullmatch(rf"audit entry {rep['seq']}, which claim c[0-9]+ rests on: evidence {digest} cited by record {rep['data']['record']} no longer matches its hash",
+                        problems[0]), problems
+
+
+def test_an_edited_osint_record_fails_rule_4(home, signed):
+    lab()
+    full, _clean = models(signed)
+    kept = recorded(full, "full", report().render(full, "full"))
+    assert lint(kept, signed) == []
+    (entry,) = [e for e in records.chain(ENGAGEMENT) if e["kind"] == records.OSINT_FACTS]
+    stored = records.osint_dir(ENGAGEMENT) / "records" / entry["data"]["record"]
+    stored.chmod(0o600)
+    stored.write_bytes(stored.read_bytes().replace(b"www.example.com", b"www.example.org"))
+    problems = lint(kept, signed)
+    assert [p for p in problems if re.fullmatch(rf"audit entry {entry['seq']}, which claim c[0-9]+ rests on: .+", p)], problems
 
 
 def verified_csp_source() -> str:
