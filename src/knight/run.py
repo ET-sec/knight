@@ -1143,11 +1143,15 @@ def _execute(
     if outcome.guarded:
         extra["egress"] = egress
     if outcome.closed and not window_bound:
-        # The guard came up after a hard deadline before the window end, which only a wall clock that jumped (a sleep
-        # of the host) can do: Knight's own timing, so the call can be run again.
+        # A hard deadline before the window end passed before the tool started, which only a wall clock that jumped (a
+        # sleep of the host) can do: Knight's own timing. `closed` comes from the check before the commit or the one
+        # after it. Before it nothing was spent, so the call can be run again; after it the plan rank and the approval
+        # nonce stay spent, and this refusal's call entry names the start and closes it.
         return refuse([f"the call's hard deadline {hard.strftime(commit.DEADLINE_FORMAT)} passed before its tool started"], failure.INFRA_TRANSIENT)
     if outcome.closed:
-        # The guard came up after the window ended, so the tool never started: the window stopped the call.
+        # The window ended before the tool started, found by the check before the commit or the one after it: the
+        # window stopped the call. After a commit the plan rank and the approval nonce stay spent, and this call entry
+        # names the start and closes it.
         extra["cause"] = credential.WINDOW_CLOSED
         said = f"the engagement window ended at {verified_scope['window']['end']} before the tool started"
         # A guard whose removal was not confirmed is named, as a stopped call names it.
