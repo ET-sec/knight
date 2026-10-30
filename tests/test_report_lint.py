@@ -522,3 +522,23 @@ def test_an_excerpt_or_attack_put_into_the_sanitized_tier_fails(home, signed):
         edited[n] = edited[n].replace(" <!--claim:", ", " + r.markdown_code(planted) + " <!--claim:", 1)
         problems = lint(recorded(clean, "sanitized", "\n".join(edited).encode("utf-8")), signed)
         assert f"line {n + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack" in problems, planted
+
+
+def test_lint_with_another_notes_file_or_scope_names_it(home, tmp_path, keys, signed):
+    lab()
+    full, _clean = models(signed)
+    kept = recorded(full, "full", report().render(full, "full"))
+    assert lint(kept, signed) == []
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["summary"] = notes["summary"] + " The tester edited this line after rendering."
+    mine = tmp_path / "notes.yaml"
+    mine.write_text(yaml.safe_dump(notes))
+    assert "the notes file given is not the one the report was rendered with: its SHA-256 differs" in lint(kept, signed, mine)
+    # The same scope with one more decoy, signed again with the operator's key, is another scope.
+    path, pub = signed
+    other = tmp_path / "other-scope.yaml"
+    doc = yaml.safe_load(path.read_text())
+    doc["scope"]["flagged_decoys"] = ["decoy.lab.test"]
+    other.write_text(yaml.safe_dump(doc))
+    scope.sign(other, keys[0])
+    assert "the scope given is not the one the report was rendered with: its SHA-256 differs" in lint(kept, (other, pub))
