@@ -3286,3 +3286,11 @@ def test_a_changed_resolver_file_rdap_file_or_suffix_list_is_refused(tmp_path, m
     if name in readers:
         with pytest.raises(authorize.AuthorizationError, match=re.escape(name)):
             readers[name]()
+    if name == "rdap-dns.json":
+        # The file stays valid JSON with the byte appended, so only the pin at the code that reads it
+        # refuses; the osint tests that break its syntax fail with or without the pin.
+        from knight import osint
+
+        for read in (osint.rdap_bases, lambda: osint._bootstrap_domain("example.test")):
+            with pytest.raises(osint.BundledFileError, match=re.escape(f"{data / name} differs from the release Knight pins")):
+                read()
