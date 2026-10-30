@@ -98,7 +98,11 @@ def test_an_internal_zero_zero_zero_zero_scope_is_refused(tmp_path, monkeypatch,
     for listed in (False, True):
         admin_file.write_text('[internal]\nranges = ["203.0.113.0/24"]\n' if listed else "[internal]\nranges = []\n")
         for target in (ADDR, "198.51.100.7", "10.20.0.5"):
-            decision = gate.ask(nmap(target), prover.attach(checked_scope, target))
+            attached = prover.attach(checked_scope, target)
+            # A file the prover refuses reads as [], which every assertion below holds for too, so the
+            # listed pass shows the list was in force before it asks the gate.
+            assert attached["authorization"]["admin_ranges"] == (["203.0.113.0/24"] if listed else []), (listed, target)
+            decision = gate.ask(nmap(target), attached)
             assert not decision.allow, (listed, target)
             assert decision.reasons[0].startswith(
                 f'internal mode needs proof from the owner of "{target}", which is outside the private ranges and the administrator\'s list: '
