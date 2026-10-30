@@ -9,8 +9,9 @@ authorization with `knight authorize token`, `record` and `check`,
 showing the attack graph, listing candidate findings with `knight findings`,
 replaying them and recording a verdict for each with `knight verify`,
 writing the findings report from the audit chain with `knight report
-render` (which records each report in the chain) and checking one
-against the chain with `knight report lint`, ranking the next jobs with `knight plan` (which records each plan in the
+render` (which records each report in the chain), checking one
+against the chain with `knight report lint`, signing both tiers as the
+tester of record with `knight report sign`, ranking the next jobs with `knight plan` (which records each plan in the
 audit chain), the kill switch, settling the calls a dead process left open
 with `knight reconcile`, reading the audit chain with `knight
 audit verify`, `show`, `decisions` and `attempts`, and the osint lane's
@@ -807,12 +808,29 @@ def _report_render(args: argparse.Namespace) -> int:
 
 
 def _report_lint(args: argparse.Namespace) -> int:
-    problems = report.lint(Path(args.file), args.engagement, pub=Path(args.pub), scope=Path(args.scope), notes=Path(args.notes))
+    problems = report.lint(Path(args.file), args.engagement, pub=Path(args.pub), scope=Path(args.scope), notes=Path(args.notes), signed=args.signed)
     for problem in problems:
         print(f"{t(args.file)}: {t(problem)}")
     if problems:
         return 1
     print(f"{t(args.file)}: the report lints; every claim resolves to an audit chain entry and its evidence")
+    return 0
+
+
+def _report_sign(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise report.ReportError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+        raise report.ReportError("this scope does not accept the key file alone; drop --no-passkey")
+    listed = [] if args.no_passkey else passkey.approvers(verified)
+    entry, written = report.sign(args.engagement, Path(args.full), Path(args.sanitized), notes=Path(args.notes), scope=Path(args.scope), key=Path(args.key),
+                                 pub=Path(args.pub), passkey_signer=_signer(args) if listed else None, show=lambda line: print(t(line)))
+    signer = entry["data"]["signer"]
+    by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
+    print(f"both tiers signed with {by}; recorded as audit chain entry {entry['seq']}; wrote {', '.join(t(p) for p in written)}")
+    if signer.get("counter_warning"):
+        print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
     return 0
 
 
@@ -1204,7 +1222,20 @@ def build_parser() -> argparse.ArgumentParser:
     rlint.add_argument("--scope", required=True)
     rlint.add_argument("--pub", required=True, help="the operator's public key")
     rlint.add_argument("--notes", required=True, help="the notes file the report was rendered with; its SHA-256 must be the one recorded")
+    rlint.add_argument("--signed", action="store_true", help="also check that a report_signed entry names the file, its signature verifies and it signed the findings section 4 holds")
     rlint.set_defaults(func=_report_lint)
+    rsign = report_sub.add_parser("sign", help="as the tester of record, sign both tiers of one report, the findings verified, dropped and still "
+                                  "candidates, and the not tested list in one signed audit chain entry; both files must lint")
+    rsign.add_argument("engagement")
+    rsign.add_argument("--full", required=True, help="the full tier's file")
+    rsign.add_argument("--sanitized", required=True, help="the sanitized tier's file, rendered at the same head")
+    rsign.add_argument("--notes", required=True, help="the notes file both tiers were rendered with")
+    rsign.add_argument("--scope", required=True)
+    rsign.add_argument("--key", required=True, help="the operator's private key")
+    rsign.add_argument("--pub", required=True, help="the operator's public key")
+    rsign.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    rsign.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    rsign.set_defaults(func=_report_sign)
 
     plan_cmd = sub.add_parser("plan", help="rank the next jobs from the signed scope and the attack graph, or check a recorded plan")
     plan_cmd.add_argument("engagement", nargs="?")

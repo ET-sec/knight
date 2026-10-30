@@ -224,3 +224,36 @@ def test_a_rejected_finding_is_listed_under_attempts_and_the_report_lints(home, 
     for f in (verified, other):
         (line,) = [x for x in six.splitlines() if f["id"] in x]
         assert "rejected" in line and "a false positive the tester checked by hand" in line
+
+
+def test_lint_signed_fails_a_file_no_signature_names(home, tmp_path, keys, signed, capsys):
+    # Rule 8: with --signed, a report_signed entry names the file's SHA-256, its signature verifies with the operator's
+    # key, and the set it signed is the one section 4 holds.
+    import json
+
+    from knight import audit
+
+    lab()
+    path, pub = signed
+    out = tmp_path / "out"
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(out)]) == 0
+    full = next(p for p in out.iterdir() if "-full-" in p.name)
+    clean = next(p for p in out.iterdir() if "-sanitized-" in p.name)
+    args = ["report", "lint", str(full), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES)]
+    assert cli.main(args) == 0
+    capsys.readouterr()
+    assert cli.main([*args, "--signed"]) == 1
+    assert "no report_signed entry in the audit chain names this file's SHA-256" in capsys.readouterr().out
+    assert any("no report_signed entry" in p for p in report().lint(full, ENGAGEMENT, scope=path, pub=pub, notes=NOTES, signed=True))
+    # Once the tester of record signs both tiers, the file lints as signed.
+    assert cli.main(["report", "sign", ENGAGEMENT, "--full", str(full), "--sanitized", str(clean), "--notes", str(NOTES),
+                     "--scope", str(path), "--key", str(keys[0]), "--pub", str(pub)]) == 0
+    assert cli.main([*args, "--signed"]) == 0
+    # An entry whose statement was changed after signing, here to sign a set section 4 does not hold, fails.
+    (good,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "report_signed"]
+    said = json.loads(good["data"]["statement"])
+    forged = json.dumps({**said, "verified": []}, sort_keys=True, separators=(",", ":"))
+    audit.append(ENGAGEMENT, "report_signed", {**good["data"], "statement": forged})
+    problems = report().lint(full, ENGAGEMENT, scope=path, pub=pub, notes=NOTES, signed=True)
+    assert any("signature does not verify" in p for p in problems)
+    assert any("section 4" in p and "signed" in p for p in problems)

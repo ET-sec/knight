@@ -110,13 +110,36 @@ the scope cannot be read. The rules:
    token table `sanitize` replaces from), no line holds a loot handle or a
    link to a host that is not a handle, and no line holds the text of a
    scanner's evidence excerpt or attack.
+8. With `--signed`: a `report_signed` entry names the file's SHA-256 for
+   its tier, and every one that does carries a statement naming this
+   report whose signature verifies with the operator's public key, a
+   signer the scope's signer policy takes, and as its verified set the
+   findings section 4 holds.
 
 A problem under rule 6 or 7 names the line and the kind of value it found,
 never the value.
+
+`sign` is the tester of record's one signed step over a report (`knight
+report sign`). Both tiers must lint and be the full and the sanitized
+tier of one render. It shows what is signed (the head, the verified
+findings with their titles, the dropped and candidate ids, the rows of
+section 7, both tiers' SHA-256 and the tester from the notes), then signs
+one canonical JSON statement over the engagement, the head, the renderer,
+both tiers' SHA-256, the verified, dropped and candidate ids at the head,
+the SHA-256 of the full tier's section 7, the notes file's SHA-256, the
+tester's name and organization, the operator and the time, with the
+operator's key and, when the scope lists approvers, a passkey under its
+`approval_signers`. It appends `report_signed`, which changes no fact a
+plan rests on (decision.NO_FACT), and writes `<file>.sig.json` beside each
+tier with the statement, the signature and the signer. The verified set is
+what the chain holds at the head; signing moves no finding, and a finding
+the tester does not stand behind is rejected first (`knight findings
+reject`).
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import ipaddress
 import json
@@ -128,9 +151,11 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from cryptography.exceptions import InvalidSignature
 
-from knight import audit, decision, failure, findings, loot, osint, paths, records, run, schema, tools
+from knight import audit, decision, failure, findings, loot, osint, passkey, paths, records, run, schema, tools
 from knight.gate import repo_root
+from knight.scope import _private_key, _public_key
 from knight.scope import verify as verify_scope
 from knight.verify import VerifyError
 from knight.verify import web as verify_web
@@ -139,6 +164,7 @@ from knight.output import markdown_cell, markdown_code, markdown_text, terminal
 RENDERER = "knight.report/1"
 TIERS = ("full", "sanitized")
 RENDERED = "report_rendered"
+SIGNED = "report_signed"
 CLAIM_KINDS = ("call", "osint_facts", "finding", "authorization_check", "scope", "plan", "stop", "report_signed")
 FINDING_ID = re.compile(r"F-[0-9a-f]{24}")
 # The kinds a proof Knight checked itself carries (authorize.Prover.check): a DNS record or a file the host served.
@@ -1290,7 +1316,7 @@ def _prose_problem(kind: str, value: str, sanitized: bool, names: set[str], rout
     return sanitized or _name(value) not in names
 
 
-def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path) -> list[str]:
+def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False) -> list[str]:
     """The problems that keep the report at `path` from linting; none when every rule holds.
 
     Raises ReportError when the file, the chain or the notes file cannot be read, and scope.ScopeError when the scope's
@@ -1386,6 +1412,10 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path) ->
     first = next((i for i, line in enumerate(lines) if line.startswith("## ") and marks[i] == BODY), len(lines))
     body_end = index_at if index_at is not None else len(lines)
     problems += _claims(engagement, lines, marks, first, body_end, index_at, by_seq, seq, scope_sha)
+
+    # Rule 8, with --signed: a report_signed entry names this file, its signature verifies and it signed what section 4 holds.
+    if signed:
+        problems += _signatures(engagement, chain, tier, sha, recorded, _section_ids(lines, marks, first, body_end, 4), Path(pub), verified)
     if model is None:
         return problems
 
@@ -1529,3 +1559,229 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
         if any(x in t for x in excerpts for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack")
     return problems
+
+
+# --- signing ----------------------------------------------------------------------
+
+
+def _section_span(lines: list[str], marks: list[int], first: int, body_end: int, n: int) -> tuple[int, int] | None:
+    """Where section `n` of a rendered report runs: its heading line and the line after its last, or None."""
+    start = next((i for i in range(first, body_end) if marks[i] == BODY and lines[i].startswith("## " + markdown_text(f"{n}. "))), None)
+    if start is None:
+        return None
+    end = next((i for i in range(start + 1, body_end) if lines[i].startswith("## ") and marks[i] == BODY), body_end)
+    return start, end
+
+
+def _section_ids(lines: list[str], marks: list[int], first: int, body_end: int, n: int) -> list[str]:
+    """The finding ids section `n` of a rendered report names, in order, each once."""
+    span = _section_span(lines, marks, first, body_end, n)
+    return [] if span is None else list(dict.fromkeys(FINDING_ID.findall("\n".join(lines[span[0]:span[1]]))))
+
+
+def _body(lines: list[str]) -> tuple[list[int], int, int]:
+    """The marks of a rendered report's lines, its first section heading and where its evidence index starts."""
+    marks = _marks(lines)
+    first = next((i for i, line in enumerate(lines) if line.startswith("## ") and marks[i] == BODY), len(lines))
+    end = next((i for i, line in enumerate(lines) if line == INDEX_HEADING and marks[i] == BODY), len(lines))
+    return marks, first, end
+
+
+def _signer_holds(signer: Any, signature: bytes, verified_scope: dict[str, Any]) -> bool:
+    """Whether a recorded signer is one the scope's signer policy takes: the key file alone only when approval_signers
+    lists ed25519, with the digest of this signature, and a passkey only when it lists webauthn and names the passkey."""
+    if not isinstance(signer, dict):
+        return False
+    kind, allowed = signer.get("kind"), passkey.approval_signers(verified_scope)
+    if kind == passkey.ED25519:
+        return kind in allowed and signer.get("signature_sha256") == passkey.digest_json({"ed25519": base64.b64encode(signature).decode("ascii")})
+    if kind == passkey.WEBAUTHN:
+        listed = {a.get("credential_id") for a in passkey.approvers(verified_scope) if isinstance(a, dict)}
+        return kind in allowed and signer.get("credential_id") in listed and isinstance(signer.get("signature_sha256"), str)
+    return False
+
+
+def _signatures(engagement: str, chain: list[dict[str, Any]], tier: str, sha: str, recorded: dict[str, Any], held: list[str], pub: Path,
+                verified_scope: dict[str, Any]) -> list[str]:
+    """Rule 8: a `report_signed` entry names this file's SHA-256 for its tier; each one that does carries a statement
+    the operator's key signed, naming this report, by a signer the scope's policy takes, and the set it signed as
+    verified is the set section 4 holds."""
+    named = [e for e in chain if e.get("kind") == SIGNED and isinstance(e.get("data"), dict) and isinstance(e["data"].get("tiers"), dict)
+             and e["data"]["tiers"].get(tier) == sha]
+    if not named:
+        return [f"no {SIGNED} entry in the audit chain names this file's SHA-256 {sha}"]
+    key = _public_key(pub)
+    problems: list[str] = []
+    for e in named:
+        d, where = e["data"], f"the {SIGNED} entry at audit chain entry {e['seq']}"
+        statement = d.get("statement")
+        try:
+            said = json.loads(statement) if isinstance(statement, str) else None
+        except ValueError:
+            said = None
+        if not isinstance(said, dict):
+            problems.append(f"{where} carries no signed statement")
+            continue
+        try:
+            signature = bytes.fromhex(d.get("signature") or "")
+            key.verify(signature, statement.encode())
+        except (InvalidSignature, ValueError, TypeError):
+            problems.append(f"{where}: its signature does not verify with the operator's public key")
+            signature = b""
+        if signature and not _signer_holds(d.get("signer"), signature, verified_scope):
+            problems.append(f"{where} names a signer the scope's signer policy does not take")
+        mine = (said.get("engagement"), said.get("at"), said.get("renderer"), said.get("notes_sha256"), said.get("tiers"))
+        if mine != (engagement, recorded.get("at"), recorded.get("renderer"), recorded.get("notes_sha256"), d.get("tiers")) or d.get("at") != recorded.get("at"):
+            problems.append(f"{where} signed a statement that names another engagement, head, renderer, notes file or tier than this report")
+        listed = said.get("verified")
+        if not isinstance(listed, list) or sorted(map(str, listed)) != sorted(held):
+            problems.append(f"{where} signed {len(listed) if isinstance(listed, list) else 'no'} findings as verified, and section 4 holds {len(held)}: "
+                            "the signed set is not the one section 4 holds")
+    return problems
+
+
+def _plain(line: str) -> str:
+    """One line of a rendered report as a reader sees it, without its claim marker."""
+    return _split(CLAIM_MARK.sub("", line))[1]
+
+
+def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Path, key: Path, pub: Path,
+         passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None = None,
+         show: Callable[[str], None] | None = None) -> tuple[dict[str, Any], list[Path]]:
+    """The tester of record signs one report, both tiers, in one step: append `report_signed` and write a signature
+    file beside each tier; the entry and the two files' paths.
+
+    Both files must lint (rules 1 to 7), be the full and the sanitized tier
+    of one render, pinned at one head with one notes file and scope. The
+    statement, canonical JSON, names the engagement, the head, the renderer,
+    both tiers' SHA-256, the finding ids verified at the head (the set section
+    4 holds), dropped and still candidates, the SHA-256 of the full tier's
+    section 7 (the not tested list), the notes file's SHA-256, the tester's
+    name and organization from it, the operator and the time. `show` gets
+    what is signed, line by line, before anything is signed. The statement
+    is signed as `audit.acknowledge` signs: the operator's key file, and when
+    the scope lists passkey approvers a passkey over the same statement, held
+    to the scope's `approval_signers` by `passkey.check_document`; the
+    settings in force and the passkey's counter are recorded, then the entry
+    with its signer (never the assertion, only its digest). Under the chain's
+    write lock the head the report is pinned at must still be in the chain.
+    Nothing is validated automatically: the set is what the chain holds at
+    the head, and the person who signs vouches for it.
+    """
+    verified_scope = verify_scope(Path(scope), Path(pub))
+    if verified_scope.get("engagement") != engagement:
+        raise ReportError(f"the scope is for engagement {verified_scope.get('engagement')!r}, not {engagement!r}")
+    operator = verified_scope.get("operator")
+    if not isinstance(operator, str) or not operator:
+        raise ReportError("the scope names no operator to sign the report")
+    raws: dict[str, bytes] = {}
+    rendered: dict[str, dict[str, Any]] = {}
+    for tier, path in (("full", Path(full)), ("sanitized", Path(sanitized))):
+        problems = lint(path, engagement, pub=Path(pub), scope=Path(scope), notes=Path(notes))
+        if problems:
+            raise ReportError(f"the {tier} report {path} does not lint, so it is not signed: {problems[0]}; knight report lint lists every problem")
+        try:
+            raws[tier] = path.read_bytes()
+            chain_now = records.chain(engagement)
+        except (OSError, records.RecordError) as exc:
+            raise ReportError(f"report {path} cannot be read: {exc}") from exc
+        sha = hashlib.sha256(raws[tier]).hexdigest()
+        entry = next(e for e in chain_now if e.get("kind") == RENDERED and isinstance(e.get("data"), dict) and e["data"].get("sha256") == sha)
+        if entry["data"].get("tier") != tier:
+            raise ReportError(f"{path} is a {entry['data'].get('tier')} report; give it as --{entry['data'].get('tier')}")
+        rendered[tier] = entry["data"]
+    one, other = rendered["full"], rendered["sanitized"]
+    if one.get("at") != other.get("at"):
+        raise ReportError(f"the two tiers are pinned at different audit chain entries, {one['at']['seq']} and {other['at']['seq']}; render both tiers at one head and sign them together")
+    if any(one.get(k) != other.get(k) for k in ("renderer", "notes_sha256", "scope_sha256")):
+        raise ReportError("the two tiers were rendered with different renderers, notes files or scopes; render both tiers at one head and sign them together")
+    at = dict(one["at"])
+    seq = at["seq"]
+    loaded = load_notes(Path(notes))
+    try:
+        found = findings.collect(engagement, seq)
+        _head, entries = records.counted(engagement, seq)
+    except (findings.FindingError, records.RecordError) as exc:
+        raise ReportError(f"the findings at audit chain entry {seq} cannot be read: {exc}") from exc
+    verified = sorted((f for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)), key=lambda f: str(f["id"]))
+    dropped = sorted(str(f["id"]) for f in found if f["status"] == "dropped" or (f["status"] == "verified" and _rejected(f["id"], entries)))
+    candidates = sorted(str(f["id"]) for f in found if f["status"] == "candidate")
+    lines = raws["full"].decode("utf-8").split("\n")
+    marks, first, body_end = _body(lines)
+    if sorted(_section_ids(lines, marks, first, body_end, 4)) != [str(f["id"]) for f in verified]:
+        raise ReportError(f"section 4 of {full} does not hold the findings verified at audit chain entry {seq}")
+    span = _section_span(lines, marks, first, body_end, 7)
+    if span is None:
+        raise ReportError(f"{full} holds no section 7, the list of what was not tested")
+    not_tested = lines[span[0]:span[1]]
+    tester = loaded.data["tester"]
+    tiers = {tier: hashlib.sha256(raw).hexdigest() for tier, raw in raws.items()}
+    said = {
+        "engagement": engagement,
+        "at": at,
+        "renderer": one["renderer"],
+        "tiers": tiers,
+        "verified": [str(f["id"]) for f in verified],
+        "dropped": dropped,
+        "candidates": candidates,
+        "not_tested_sha256": hashlib.sha256("\n".join(not_tested).encode("utf-8")).hexdigest(),
+        "notes_sha256": loaded.sha256,
+        "tester": {"name": tester["name"], "organization": tester["organization"]},
+        "operator": operator,
+        "time": audit._now(),
+    }
+    statement = json.dumps(said, sort_keys=True, separators=(",", ":")).encode()
+    if show is not None:
+        show(f"signing the report for engagement {engagement}, pinned at audit chain entry {seq}, hash {at['hash']}")
+        show(f"verified, {len(verified)}:")
+        for f in verified:
+            show(f"  {f['id']}: {f['title']}")
+        show(f"dropped, {len(dropped)}: {', '.join(dropped) or 'none'}")
+        show(f"still candidates, {len(candidates)}: {', '.join(candidates) or 'none'}")
+        show("not tested and why:")
+        for i in range(span[0] + 1, span[1]):
+            if lines[i] and marks[i] != FENCE:
+                show("  " + (lines[i] if marks[i] == PROSE else _plain(lines[i]).removeprefix("- ")))
+        show(f"full tier {full}: SHA-256 {tiers['full']}")
+        show(f"sanitized tier {sanitized}: SHA-256 {tiers['sanitized']}")
+        show(f"not tested list SHA-256 {said['not_tested_sha256']}, notes file SHA-256 {loaded.sha256}")
+        show(f"tester of record: {tester['name']}, {tester['organization']}")
+    signature = _private_key(Path(key)).sign(statement)
+    try:
+        _public_key(Path(pub)).verify(signature, statement)
+    except InvalidSignature as exc:
+        raise ReportError("the private key does not match the operator's public key") from exc
+    listed = passkey.approvers(verified_scope)
+    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    try:
+        if listed and passkey_signer is not None:
+            doc["passkey"] = passkey_signer(statement, listed, f"sign the report for engagement {engagement} pinned at audit chain entry {seq}: "
+                                            f"{len(verified)} verified, {len(dropped)} dropped, {len(candidates)} candidates, as {operator}")
+        signer = passkey.check_document(doc, statement, verified_scope, what="to sign a report")
+        passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
+    except passkey.PasskeyError as exc:
+        raise ReportError(str(exc)) from exc
+    warning = passkey.note_counter(signer)
+    if warning:
+        signer["counter_warning"] = warning
+
+    def pinned(now: list[dict[str, Any]]) -> str | None:
+        if not any(e.get("seq") == seq and e.get("hash") == at["hash"] for e in now):
+            return f"the audit chain of {engagement!r} no longer holds entry {seq}, which the report is pinned at"
+        return None
+
+    data = {"at": at, "tiers": tiers, "statement": statement.decode(), "signature": signature.hex(), "signer": signer}
+    try:
+        entry = audit.append(engagement, SIGNED, data, pinned)
+    except audit.AuditError as exc:
+        raise ReportError(str(exc)) from exc
+    kept = {"statement": data["statement"], "signature": data["signature"], "signer": signer}
+    written: list[Path] = []
+    for path in (Path(full), Path(sanitized)):
+        sig = path.with_name(path.name + ".sig.json")
+        try:
+            paths.replace_private(sig, (json.dumps(kept, indent=2, sort_keys=True) + "\n").encode())
+        except OSError as exc:
+            raise ReportError(f"the report is signed in audit chain entry {entry['seq']}, and {sig} cannot be written: {exc}") from exc
+        written.append(sig)
+    return entry, written

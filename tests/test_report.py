@@ -578,3 +578,145 @@ def test_both_tiers_share_claim_ids(home, signed):
         assert all(cid in theirs for cid in ours), n
     # The sanitized tier holds fewer lines in section 4 (no reproduce block) and no section 10, so it cites fewer claims.
     assert len(fact_lines(clean, 4)) < len(fact_lines(full, 4)) and len(kept) < len(whole)
+
+
+# --- the tester of record signs the set and both tiers ------------------------------------------------
+
+
+def render_both(path, pub, out) -> tuple[Path, Path]:
+    """Render both tiers with the command into `out`; the full and the sanitized file."""
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(out)]) == 0
+    files = sorted(out.iterdir())
+    (full,) = [p for p in files if "-full-" in p.name]
+    (clean,) = [p for p in files if "-sanitized-" in p.name]
+    return full, clean
+
+
+def sign_args(path, keys, full, clean, *extra):
+    return ["report", "sign", ENGAGEMENT, "--full", str(full), "--sanitized", str(clean), "--notes", str(NOTES),
+            "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]), *extra]
+
+
+def signatures():
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "report_signed"]
+
+
+def sig_of(path: Path) -> Path:
+    return path.with_name(path.name + ".sig.json")
+
+
+def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path, keys, signed, capsys):
+    path, pub = signed
+    f, _rep, _v = verified_csp()
+    others = [g for g in findings.collect(ENGAGEMENT) if g["status"] == "candidate"]
+    findings.reject(ENGAGEMENT, others[0]["id"], "a false positive the tester checked by hand", "operator-1", keys[0], pub, verified_scope=scope.verify(path, pub))
+    refused_call(target="offscope.lab.test", run_id="off", reasons=('target "offscope.lab.test" is not in scope',))
+    full, clean = render_both(path, pub, tmp_path / "out")
+    rendered_at = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "report_rendered"][0]["data"]["at"]
+    capsys.readouterr()
+    assert cli.main(sign_args(path, keys, full, clean)) == 0
+    shown = capsys.readouterr().out
+    (entry,) = signatures()
+    data = entry["data"]
+    sha = {"full": hashlib.sha256(full.read_bytes()).hexdigest(), "sanitized": hashlib.sha256(clean.read_bytes()).hexdigest()}
+    assert set(data) == {"at", "tiers", "statement", "signature", "signer"}
+    assert data["tiers"] == sha and data["at"] == rendered_at and data["signer"]["kind"] == "ed25519"
+    said = json.loads(data["statement"])
+    # One signed statement covers the validated set, the not tested list and both tiers.
+    assert set(said) == {"engagement", "at", "renderer", "tiers", "verified", "dropped", "candidates", "not_tested_sha256", "notes_sha256",
+                         "tester", "operator", "time"}
+    assert data["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
+    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/1", sha)
+    assert said["verified"] == [f["id"]] and said["dropped"] == [others[0]["id"]]
+    assert said["candidates"] == sorted(g["id"] for g in others[1:])
+    assert said["not_tested_sha256"] == hashlib.sha256(section(full.read_bytes(), 7).encode("utf-8")).hexdigest()
+    assert said["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
+    assert said["tester"] == {"name": "Avery Example", "organization": "Example Testing Ltd"} and said["operator"] == "operator-1"
+    scope._public_key(pub).verify(bytes.fromhex(data["signature"]), data["statement"].encode())
+    # A signature file beside each tier holds the statement, the signature and the signer, owner-only.
+    for kept in (full, clean):
+        sig = sig_of(kept)
+        assert json.loads(sig.read_text()) == {"statement": data["statement"], "signature": data["signature"], "signer": data["signer"]}
+        assert sig.stat().st_mode & 0o777 == 0o600
+    # What was signed was shown first: the head, the set with titles, the not tested rows, both hashes and the tester.
+    assert f"audit chain entry {rendered_at['seq']}" in shown and rendered_at["hash"] in shown
+    assert f["id"] in shown and f["title"] in shown and others[0]["id"] in shown and all(g["id"] in shown for g in others[1:])
+    assert 'target "offscope.lab.test" is not in scope' in shown and "By design: Denial of service" in shown
+    assert sha["full"] in shown and sha["sanitized"] in shown and "Avery Example" in shown
+    assert f"recorded as audit chain entry {entry['seq']}" in shown
+    # Both tiers now lint as signed.
+    for kept in (full, clean):
+        assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "--signed"]) == 0
+
+
+def test_sign_refuses_a_report_that_does_not_lint(home, tmp_path, keys, signed, capsys):
+    path, pub = signed
+    verified_csp()
+    full, clean = render_both(path, pub, tmp_path / "out")
+    edited = tmp_path / "edited.md"
+    edited.write_bytes(full.read_bytes() + b"\n- an added line\n")
+    capsys.readouterr()
+    assert cli.main(sign_args(path, keys, edited, clean)) == 2
+    assert "does not lint" in capsys.readouterr().err
+    # The tiers given the wrong way round are refused too.
+    assert cli.main(sign_args(path, keys, clean, full)) == 2
+    assert "is a sanitized report" in capsys.readouterr().err
+    # Two tiers pinned at different heads are not one report.
+    scan("z2")
+    later, _clean = render_both(path, pub, tmp_path / "later")
+    assert cli.main(sign_args(path, keys, later, clean)) == 2
+    assert "pinned at different" in capsys.readouterr().err
+    assert signatures() == [] and not any(p.name.endswith(".sig.json") for p in tmp_path.rglob("*"))
+
+
+@needs_opa
+def test_report_signed_stales_no_plan(home, tmp_path, keys, signed, idle_daemons, capsys):
+    path, pub = signed
+    assert cli.main(["plan", ENGAGEMENT, "--scope", str(path), "--pub", str(pub)]) == 0
+    (plan_record,) = sorted((home / "plans" / ENGAGEMENT).iterdir())
+    full, clean = render_both(path, pub, tmp_path / "out")
+    assert cli.main(sign_args(path, keys, full, clean)) == 0
+    assert signatures()
+    # Signing a report changes no fact a plan was made from.
+    assert "report_signed" in decision.NO_FACT
+    capsys.readouterr()
+    assert cli.main(["plan", "--check", str(plan_record), "--pub", str(pub)]) == 0
+    assert "stale" not in capsys.readouterr().out
+
+
+def test_sign_follows_the_scope_signer_policy(home, tmp_path, keys, monkeypatch, capsys):
+    from softauth import SoftAuthenticator
+    from test_passkey_signing import enrolled, no_authenticator
+
+    from knight import authenticator
+
+    owner = SoftAuthenticator()
+    (tmp_path / "a").mkdir()
+    path = enrolled(tmp_path / "a", keys, owner)
+    verified_csp()
+    full, clean = render_both(path, keys[1], tmp_path / "out")
+    report = importlib.import_module("knight.report")
+    # With approvers listed and no choice made, the key file alone is refused, by the command and by the function.
+    capsys.readouterr()
+    assert cli.main(sign_args(path, keys, full, clean, "--no-passkey")) == 2
+    assert "does not accept the key file alone" in capsys.readouterr().err
+    monkeypatch.setattr(authenticator, "signer", no_authenticator)
+    assert cli.main(sign_args(path, keys, full, clean)) == 2
+    assert "no authenticator answered" in capsys.readouterr().err
+    with pytest.raises(report.ReportError, match="needs a passkey signature from a listed approver to sign a report"):
+        report.sign(ENGAGEMENT, full, clean, notes=NOTES, scope=path, key=keys[0], pub=keys[1])
+    assert signatures() == []
+    # The listed passkey signs it; the chain names the signer and keeps only the assertion's digest.
+    monkeypatch.setattr(authenticator, "signer", lambda method: owner.signer())
+    assert cli.main(sign_args(path, keys, full, clean)) == 0
+    assert "signed with passkey laptop" in capsys.readouterr().out
+    (entry,) = signatures()
+    signer = entry["data"]["signer"]
+    assert signer["kind"] == "webauthn" and signer["name"] == "laptop" and len(signer["signature_sha256"]) == 64
+    assert "passkey" not in entry["data"] and "authenticator_data" not in json.dumps(entry["data"])
+    # A scope whose approval_signers lists ed25519 beside webauthn takes the key file alone.
+    (tmp_path / "b").mkdir()
+    both = enrolled(tmp_path / "b", keys, owner, approval_signers=["webauthn", "ed25519"])
+    full, clean = render_both(both, keys[1], tmp_path / "out-b")
+    assert cli.main(sign_args(both, keys, full, clean, "--no-passkey")) == 0
+    assert signatures()[-1]["data"]["signer"]["kind"] == "ed25519"
