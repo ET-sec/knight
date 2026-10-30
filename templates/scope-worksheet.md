@@ -39,10 +39,11 @@ The gate checks the window on its own clock. A call one second after `window.end
 |----------|--------|-------------|
 | Which hostnames, IP addresses and CIDR ranges are in scope? Copy them from schedule A of the authorization letter. | [list] | `targets` |
 | For each target, who owns or controls it? | [list] | Checked against the third-party checklist |
-| Mode `letter`: which hosts will the owner prove with a file on the host instead of a DNS record? | [list, usually none] | `authorization.well_known` |
-| Mode `letter`: for each IP address or range, which registered owner does the letter name, and for a cloud address, which client account? | [address, owner, account] | `authorization.attested` |
+| Mode `letter`, and mode `internal` outside the private ranges and the administrator's list: which hosts will the owner prove with a file on the host instead of a DNS record? | [list, usually none] | `authorization.well_known` |
+| Same modes: for each private, loopback, link local or carrier shared range, which owner does the letter name? | [range, owner] | `authorization.attested` |
+| Same modes: for each public IP address or range, will its owner publish the scope's record in the address's reverse DNS zone, or serve the file from the address for a host listed under `authorization.well_known`? An attestation never proves a public address, a cloud address included. | [address, reverse zone record or served file and its host] | None; `knight authorize record` prints both, and the host goes under `authorization.well_known` |
 
-In mode `letter` the owner of each hostname publishes a DNS record that `knight authorize record` prints, and Knight refuses a target until it finds the record ([../docs/scope.md](../docs/scope.md#the-owners-proof)). Each tool call names one host. The harness is designed to expand ranges (planned, no milestone set) into one call per host so exclusions and decoys are checked for every address.
+In mode `letter`, and in mode `internal` for a target or address outside the private ranges and the administrator's list, the owner of each hostname publishes a DNS record that `knight authorize record` prints, the owner of each public address publishes the record in its reverse DNS zone or serves the file from it for a listed host, and Knight refuses a target until it finds the proof ([../docs/scope.md](../docs/scope.md#the-owners-proof)). Each tool call names one host. The harness is designed to expand ranges (planned, no milestone set) into one call per host so exclusions and decoys are checked for every address.
 
 ## 5. Exclusions
 
@@ -85,7 +86,7 @@ Pick one. The gate refuses a scope whose proof for the chosen mode is missing.
 | Mode | When to use it | Questions | Scope fields |
 |------|----------------|-----------|--------------|
 | `letter` | A consultant or third party testing for a client | What is the SHA-256 hash of the signed authorization letter and the signed rules of engagement? | `authorization.mode: letter`, `authorization.letter_sha256` |
-| `internal` | An in-house team testing its own organization | Who approved the test, and what is the change or engagement ticket id? | `authorization.mode: internal`, `authorization.approver`, `authorization.ticket` |
+| `internal` | An in-house team testing its own organization | Who approved the test, and what is the change or engagement ticket id? For a target or address outside the private ranges and the administrator's list, the owner's proof that mode `letter` needs (section 4). | `authorization.mode: internal`, `authorization.approver`, `authorization.ticket`, and `authorization.token` for any target outside them |
 | `self_owned` | An individual testing systems they own, or the bundled lab | What is your ownership statement? Which private ranges do you own, each with its own statement? | `authorization.mode: self_owned`, `authorization.owner_statement`, `authorization.owned` |
 
 In `self_owned` mode every target must be loopback, a `*.lab.test` host from the bundled lab, or a private range no larger than a /24 (IPv4) or /120 (IPv6) listed under `authorization.owned` with its own statement. A private address on its own is not treated as owned.

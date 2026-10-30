@@ -38,11 +38,11 @@ Each section below is marked **[both]** or **[full only]**. Knight's reporter, b
 - **Window:** [start] to [end]
 - **Targets:** [list, or a count in the sanitized tier]
 - **Excluded:** [list, or a count]
-- **The owner's proof, per target** (mode `letter`; from `knight authorize check` and the audit chain). Say which proofs Knight verified and which a person attested; an attestation is never written as proven:
+- **The owner's proof, per target and address** (mode `letter`, and mode `internal` outside the private ranges and the administrator's list; from `knight authorize check` and the audit chain). Say which proofs Knight verified and which a person attested; an attestation is never written as proven:
 
-| Target | Proof | Verified by Knight or attested by a person | Detail |
-|--------|-------|--------------------------------------------|--------|
-| [target] | [DNS record / well-known file / attested address] | [verified by Knight / attested by the operator] | [record name and DNSSEC result, file address, or registry owner; client co-signature verified, failed or absent; security.txt contact and the confirmation received] |
+| Target or address | Proof | Strength, and the calls it opened | Verified by Knight or attested by a person | Detail |
+|-------------------|-------|-----------------------------------|--------------------------------------------|--------|
+| [target or address] | [DNS record / well-known file / reverse zone record / served file / attested private range] | [validated, address_bound or attested_private: every class; validated_legacy, unsigned or well_known: recon and scan only; a served file: web calls naming its host] | [verified by Knight / attested by the operator] | [record name and DNSSEC result, reverse zone name, file address and host, or registry owner; client co-signature verified, failed or absent; security.txt contact and the confirmation received] |
 
 - **Deviations from the rules of engagement,** each with reason and approver:
 
