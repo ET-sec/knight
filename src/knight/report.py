@@ -110,7 +110,11 @@ the scope cannot be read. The rules:
    and hashed again.
 5. Section 4 holds only findings verified at the head that no
    `finding_rejected` entry names, so a candidate there fails; in the
-   sanitized tier by their keyed ids (`keyed_id`).
+   sanitized tier by their keyed ids (`keyed_id`). Each `finding_rejected`
+   entry up to the head carries a signature that verifies with the
+   operator's public key, by a signer the scope's signer policy takes, so
+   `sign`, which lints both tiers first, refuses a report resting on one
+   that does not.
 6. The tester's prose names no host, address, URL or path that no claim
    holds, and in the sanitized tier none at all except handles.
 7. In the sanitized tier only: no value a target wrote and no tester prose
@@ -1522,6 +1526,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
         found = findings.collect(engagement, seq)
     except (findings.FindingError, records.RecordError) as exc:
         return [*problems, f"the findings at audit chain entry {seq} cannot be read: {exc}"]
+    problems += _rejections(entries, Path(pub), verified)
     verified_ids = {f["id"] for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)}
     if tier == "sanitized":
         verified_ids = {keyed_id(engagement, fid) for fid in verified_ids}
@@ -1715,6 +1720,27 @@ def _signer_holds(signer: Any, signature: bytes, verified_scope: dict[str, Any])
         listed = {a.get("credential_id") for a in passkey.approvers(verified_scope) if isinstance(a, dict)}
         return kind in allowed and signer.get("credential_id") in listed and isinstance(signer.get("signature_sha256"), str)
     return False
+
+
+def _rejections(entries: list[dict[str, Any]], pub: Path, verified_scope: dict[str, Any]) -> list[str]:
+    """Rule 5: every `finding_rejected` entry up to the head carries a statement the operator's key signed, by a signer
+    the scope's signer policy takes. findings.collect checks only its shape, since it holds no public key."""
+    key = _public_key(pub)
+    problems: list[str] = []
+    for e in entries:
+        if e.get("kind") != REJECTED or not isinstance(e.get("data"), dict):
+            continue
+        d, where = e["data"], f"the {REJECTED} entry at audit chain entry {e['seq']}"
+        statement = d.get("statement")
+        try:
+            signature = bytes.fromhex(d.get("signature") or "")
+            key.verify(signature, statement.encode() if isinstance(statement, str) else b"")
+        except (InvalidSignature, ValueError, TypeError):
+            problems.append(f"{where}: its signature does not verify with the operator's public key")
+            continue
+        if not _signer_holds(d.get("signer"), signature, verified_scope):
+            problems.append(f"{where} names a signer the scope's signer policy does not take")
+    return problems
 
 
 def _signatures(engagement: str, chain: list[dict[str, Any]], tier: str, sha: str, recorded: dict[str, Any], held: list[str], pub: Path,

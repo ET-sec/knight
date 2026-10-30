@@ -381,3 +381,38 @@ def test_the_sanitized_tier_keys_its_finding_ids(home, tmp_path, keys, signed):
     problems = lint(recorded(model, "sanitized", raw.replace(first, back).encode("utf-8")), signed)
     n = next(i for i, line in enumerate(raw.split("\n"), 1) if first in line)
     assert f"line {n}: the sanitized tier holds a finding id that is not keyed" in problems
+
+
+def test_a_rejection_signed_by_another_key_or_signer_fails_lint_and_sign(home, tmp_path, keys, signed, capsys):
+    # findings.collect checks a finding_rejected entry's shape only, since it holds no public key; lint and sign hold
+    # the operator's key and the scope, so they verify each rejection's signature and signer.
+    import json
+
+    from knight import audit
+    from test_report import render_both, sign_args
+
+    path, pub = signed
+    verified = scope.verify(path, pub)
+    f, _rep, _v = verified_csp()
+    others = [g for g in findings.collect(ENGAGEMENT) if g["status"] == "candidate"]
+    stranger = tmp_path / "stranger.key", tmp_path / "stranger.pub"
+    scope.generate_key(*stranger)
+    forged = findings.reject(ENGAGEMENT, f["id"], "dropped by someone else", "operator-1", stranger[0], stranger[1], verified_scope=verified)
+    full, clean = render_both(path, pub, tmp_path / "out")
+    want = f"the finding_rejected entry at audit chain entry {forged['seq']}: its signature does not verify with the operator's public key"
+    for kept in (full, clean):
+        assert want in lint(kept, signed), kept.name
+    capsys.readouterr()
+    assert cli.main(sign_args(path, keys, full, clean)) == 2
+    assert "does not lint" in capsys.readouterr().err
+    # A rejection the operator's key signed, recorded with a passkey signer the scope does not list.
+    statement = json.dumps({"engagement": ENGAGEMENT, "reject": "finding", "finding": others[0]["id"], "status": "candidate", "head": {"seq": 0, "hash": ""},
+                            "reason": "a passkey nobody enrolled", "operator": "operator-1", "time": audit._now()}, sort_keys=True)
+    signature = scope._private_key(keys[0]).sign(statement.encode())
+    unlisted = audit.append(ENGAGEMENT, findings.REJECTED, {"finding": others[0]["id"], "reason": "a passkey nobody enrolled", "statement": statement,
+                                                            "signature": signature.hex(),
+                                                            "signer": {"kind": "webauthn", "credential_id": "not-enrolled", "signature_sha256": "0" * 64}})
+    full, clean = render_both(path, pub, tmp_path / "later")
+    problems = lint(full, signed)
+    assert f"the finding_rejected entry at audit chain entry {unlisted['seq']} names a signer the scope's signer policy does not take" in problems
+    assert not any(f"entry {unlisted['seq']}: its signature" in p for p in problems)
