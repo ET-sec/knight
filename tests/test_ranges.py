@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
+from pathlib import Path
 
 import pytest
 from test_authorize import World, gate_list, letter, write_scope
@@ -121,6 +123,17 @@ def test_the_gates_two_lists_equal_the_harness_lists():
     # The gate's never-connect list is the harness's rows of both families without loopback, which the run loop refuses itself.
     rows = [str(n) for n, _ in (*addresses.NEVER_V4, *addresses.NEVER_V6) if str(n) not in ("127.0.0.0/8", "::1/128")]
     assert [str(n) for n in ranges.NEVER] == rows
+
+
+def test_the_gate_and_the_reference_hold_the_administrators_limit_of_ranges():
+    # The gate kept the /22 in a regex and the property reference in a third copy, so a change to
+    # ADMIN_MIN_PREFIX would leave the gate ignoring every range between the old and the new limit.
+    root = Path(__file__).resolve().parents[1]
+    gate_text = (root / "policy" / "gate.rego").read_text(encoding="utf-8")
+    found = re.findall(r"^admin_min_prefix := (\d+)$", gate_text, re.M)
+    assert found == [str(ranges.ADMIN_MIN_PREFIX)]
+    reference = (root / "tests" / "property" / "gate_reference.py").read_text(encoding="utf-8")
+    assert re.findall(r"^ADMIN_MIN_PREFIX = (\d+)$", reference, re.M) == [str(ranges.ADMIN_MIN_PREFIX)]
 
 
 @pytest.mark.parametrize("address", [

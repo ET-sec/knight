@@ -490,12 +490,18 @@ admin_ranges := [r |
 	admin_range_ok(r)
 ]
 
+# The widest range the administrator may list, ranges.ADMIN_MIN_PREFIX in the
+# harness; facts.yaml checks that the two agree.
+admin_min_prefix := 22
+
 admin_range_ok(r) if {
 	is_string(r)
 	parts := split(r, "/")
 	count(parts) == 2
 	is_ipv4(parts[0])
-	regex.match(`^(2[2-9]|3[0-2])$`, parts[1])
+	regex.match(`^[1-9][0-9]?$`, parts[1])
+	to_number(parts[1]) >= admin_min_prefix
+	to_number(parts[1]) <= 32
 	net.cidr_is_valid(r)
 	not near_never_connect(r)
 }

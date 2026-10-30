@@ -1493,6 +1493,16 @@ def test_cli_record_prints_the_reverse_zone_record_for_a_public_entry(tmp_path, 
     assert "10.20.0.0/24: a private" in out
 
 
+def test_cli_record_names_the_reverse_zone_widths_authorize_uses(tmp_path, capsys, monkeypatch):
+    # The closing letter mode paragraph printed a fixed /24 and /48 while the branch above it read
+    # REVERSE_PARENT, so a change to the widths would leave the two disagreeing.
+    monkeypatch.setattr(authorize, "REVERSE_PARENT_V4", 23)
+    monkeypatch.setattr(authorize, "REVERSE_PARENT_V6", 47)
+    path, _ = write_scope(tmp_path, letter(targets=("app.example.test",)))
+    assert cli.main(["authorize", "record", str(path)]) == 0
+    assert "for the address or its /23 (IPv4) or /47 (IPv6)" in capsys.readouterr().out
+
+
 def test_cli_check_reports_a_reverse_zone_proof(tmp_path, capsys, world_cli):
     sc = letter(targets=(ADDR,))
     path, pub = write_scope(tmp_path, sc)

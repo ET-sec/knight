@@ -85,6 +85,9 @@ facts:
   # The widest range the administrator may list for internal mode (decision 0030 item 6)
   admin_min_prefix:
     source: {python: src/knight/ranges.py, name: ADMIN_MIN_PREFIX}
+    copies:
+      - {file: policy/gate.rego, regex: '^admin_min_prefix := (\d+)$'}
+      - {python: tests/property/gate_reference.py, name: ADMIN_MIN_PREFIX}
     untagged:
       - 'a /(\d+) or smaller'
       - 'wider than a /(\d+)'

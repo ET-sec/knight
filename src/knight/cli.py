@@ -609,7 +609,7 @@ def _authorize_record(args: argparse.Namespace) -> int:
             print(f"  name:  {authorize.record_name(token, authorize._canonical(entry))}")
             print(f"  value: {value}")
     if auth.get("mode") == "letter":
-        print("\nIn letter mode the address Knight connects to for each of these names (the lowest address every resolver returned for it) needs its owner's proof too: attest each private range the names' addresses use under authorization.attested. A public address needs this record in its reverse DNS zone, at _<token>._knight-authorization.<reverse name> for the address or its /24 (IPv4) or /48 (IPv6); for a host listed under authorization.well_known, the file served from the address proves it for web calls that name that host.")
+        print(f"\nIn letter mode the address Knight connects to for each of these names (the lowest address every resolver returned for it) needs its owner's proof too: attest each private range the names' addresses use under authorization.attested. A public address needs this record in its reverse DNS zone, at _<token>._knight-authorization.<reverse name> for the address or its /{authorize.REVERSE_PARENT_V4} (IPv4) or /{authorize.REVERSE_PARENT_V6} (IPv6); for a host listed under authorization.well_known, the file served from the address proves it for web calls that name that host.")
     if args.summary_out:
         Path(args.summary_out).write_bytes(authorize.summary_bytes(sc))
         print(f"\nwrote the summary to {args.summary_out}. Optional co-signature: the client runs")

@@ -558,7 +558,8 @@ ATTEST_ONLY_RANGES = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0
 STRONG_PROOFS = ["validated", "address_bound", "attested_private"]
 WEAK_PROOFS = ["validated_legacy", "unsigned", "well_known"]
 WEAK_CLASSES = ["recon", "scan"]
-ADMIN_PREFIX_RE = re.compile(r"2[2-9]|3[0-2]")
+ADMIN_MIN_PREFIX = 22
+ADMIN_PREFIX_RE = re.compile(r"[1-9][0-9]?")
 
 
 def never_connect(a: Any) -> str | None:
@@ -583,7 +584,7 @@ def admin_ranges(scope: dict[str, Any]) -> list[str]:
         if not isinstance(r, str):
             continue
         parts = r.split("/")
-        if len(parts) != 2 or not is_ipv4(parts[0]) or ADMIN_PREFIX_RE.fullmatch(parts[1]) is None or not cidr_is_valid(r):
+        if len(parts) != 2 or not is_ipv4(parts[0]) or ADMIN_PREFIX_RE.fullmatch(parts[1]) is None or not ADMIN_MIN_PREFIX <= int(parts[1]) <= 32 or not cidr_is_valid(r):
             continue
         if any(cidr_intersects(n, r) for n in [*NEVER_CONNECT_RANGES, "127.0.0.0/8"]):
             continue
