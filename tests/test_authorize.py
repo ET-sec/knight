@@ -3303,3 +3303,69 @@ def test_a_changed_resolver_file_rdap_file_or_suffix_list_is_refused(tmp_path, m
         for read in (osint.rdap_bases, lambda: osint._bootstrap_domain("example.test")):
             with pytest.raises(osint.BundledFileError, match=re.escape(f"{data / name} differs from the release Knight pins")):
                 read()
+
+
+# --- A changed cacert.pem is Knight's own fault, on the lookup and the proof side ----------------
+# Each test below failed before its fix: the bundle was read only inside the request worker, whose TrustError reached
+# the caller as a plain DnsError, so the refusal was classed as the target's doing or written as the owner's.
+
+
+def _changed_bundle(monkeypatch) -> None:
+    from knight import trust
+
+    monkeypatch.setitem(trust.PINNED, trust.CA_BUNDLE, "0" * 64)
+
+
+def test_a_changed_ca_bundle_refuses_a_name_lookup_before_any_query_as_infra_fatal(monkeypatch):
+    world = named("203.0.113.7")
+    _changed_bundle(monkeypatch)
+    found = lookup(world)
+    assert found.address is None and world.queries() == 0, found
+    assert "cacert.pem" in found.reason and "differs from the release Knight pins" in found.reason, found.reason
+    assert found.failure_class == "infra_fatal"
+
+
+def test_a_changed_ca_bundle_refuses_an_owners_proof_as_knights_own_fault_with_no_request(monkeypatch):
+    sc = letter(targets=(HOST, ADDR), well_known=[HOST])
+    world = reverse_world({rec(HOST): [value(sc)], rec(PTR): [value(sc)]}, pages={SERVED_URL: (200, {}, (value(sc) + "\n").encode())}, served=served(sc))
+    # A proof that does not hold for the owner's own reasons is never Knight's fault.
+    assert authorize.pinned_refused(World().prover().attach(letter(), HOST)) is False
+    _changed_bundle(monkeypatch)
+    prover = world.prover()
+    attached = prover.attach_address(prover.attach(sc, HOST), ADDR, host=HOST)
+    name = attached["authorization"]["domain_proofs"][HOST]
+    address = attached["authorization"]["address_proofs"][ADDR]
+    for proof in (name, address, proofs_for(world, letter(targets=(ADDR,)), ADDR)[ADDR]):
+        assert proof.get("verified") is not True and proof["failure_class"] == "infra_fatal", proof
+        assert "cacert.pem" in proof["reason"] and "unknown" not in proof, proof
+    assert world.queries() == 0 and world.web.fetched == [] and world.web.dialled == []
+    assert authorize.pinned_refused(attached) is True
+
+
+def test_a_changed_ca_bundle_at_recheck_names_knights_data_never_the_owners_proof(monkeypatch):
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
+    sc = letter()
+    world = World({rec(HOST): [value(sc)]})
+    prover = world.prover()
+    assert prover.attach(sc, HOST)["authorization"]["domain_proofs"][HOST]["verified"] is True
+    _changed_bundle(monkeypatch)
+    world.clock[0] += prover.recheck_after
+    with pytest.raises(authorize.AuthorizationError) as caught:
+        prover.recheck(sc)
+    assert "no longer holds" not in str(caught.value) and "cacert.pem" in str(caught.value), caught.value
+    assert str(caught.value).startswith(f"Knight cannot check the owner's proof for {HOST}: its own pinned data changed")
+    (revoked,) = _kinds("authorization_revoked")
+    assert revoked["failure_class"] == "infra_fatal" and killed == ["eng-1"]
+
+
+@needs_opa
+def test_a_first_check_refused_by_a_changed_ca_bundle_is_infra_fatal_and_uncounted(lab, monkeypatch):
+    verified, pub, sc = lab
+    world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: verified, verified)
+    _changed_bundle(monkeypatch)
+    result = run.execute(dict(CALL), verified, pub, prover=world.prover())
+    assert result.status == "refused" and result.failure_class == "infra_fatal", result.reasons
+    assert _calls_of("eng-1")[-1]["failure_class"] == "infra_fatal"
+    assert cred._refused_since_renewal() == 0

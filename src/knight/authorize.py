@@ -95,6 +95,10 @@ answer that held plus recheck_minutes plus one renewal, writes one
 `proof_unknown` entry when the proof goes unknown, and at the bound revokes
 the run credential with the cause `proof_stale` and kills the engagement's
 running containers. A call that kill ended is recorded halted with that cause.
+A file Knight pins that changed (trust.PINNED), the certificate bundle every
+request trusts included, refuses a proof before any request as Knight's own
+fault: the refusal is `infra_fatal`, and a proof that held stops the run
+with that cause, never as the owner's.
 
 The client may also co-sign the authorization summary with OpenSSH
 (`ssh-keygen -Y sign -n knight-scope`) and publish the public key at
@@ -177,6 +181,8 @@ RETRY_SECONDS = (5, 10, 20)
 PROOF_UNKNOWN = "proof_unknown"
 # The cause a run credential and a killed call carry when a proof that could not be checked reached the bound.
 PROOF_STALE = "proof_stale"
+# How a proof refused because a file Knight pins changed reads, and how its stop is worded: never as the owner's.
+PINNED_CHANGED = "its own pinned data changed"
 MIN_RESOLVERS = 2
 FILE_LIMIT = 4096
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -528,6 +534,18 @@ def holds(proof: dict[str, Any]) -> bool:
     return proof.get("verified") is True or proof.get("attested") is True
 
 
+def pinned_refused(scope: dict[str, Any]) -> bool:
+    """Whether an owner's proof Prover.attach or attach_address wrote failed because a file Knight pins changed.
+
+    No owner and no target causes that, so run.execute classes the gate's refusal infra_fatal (Prover.check).
+    """
+    if not Prover.wanted(scope):
+        return False
+    auth = scope["authorization"]
+    proofs = [*(auth.get("domain_proofs") or {}).values(), *(auth.get("address_proofs") or {}).values()]
+    return any(isinstance(p, dict) and p.get("failure_class") == failure.INFRA_FATAL for p in proofs)
+
+
 def only_unknown(scope: dict[str, Any]) -> bool:
     """Whether the owner's proofs Prover.attach and attach_address wrote fail only because Knight could not check one.
 
@@ -543,6 +561,14 @@ def only_unknown(scope: dict[str, Any]) -> bool:
     if domain and not any(holds(p) for p in domain):
         return all(p.get("unknown") is True for p in domain)
     return bool(address) and all(p.get("unknown") is True for p in address)
+
+
+def _lost(entry: str, result: dict[str, Any]) -> str:
+    """Why a proof that held stopped the run: the owner's proof no longer holds, or Knight's own pinned data changed."""
+    if result.get("failure_class") == failure.INFRA_FATAL:
+        # The reason already says the pinned data changed; the stop says it is Knight's, never the owner's.
+        return f"Knight cannot check the owner's proof for {entry}: {result.get('reason')}"
+    return f"the owner's proof for {entry} no longer holds: {result.get('reason')}"
 
 
 def _expired(proof: dict[str, Any], now: datetime) -> bool:
@@ -771,6 +797,9 @@ class Prover:
                 supporting.append({"range": entry, **proof["supporting"]})
         kept = {"supporting": supporting} if supporting else {}
         reverse = self.proof(scope, ADDRESS_KEY + str(ip))
+        if reverse.get("failure_class") == failure.INFRA_FATAL:
+            # Knight's own data changed: no request left, and the served file would refuse the same way.
+            return {"attested": False, **kept, "reason": f"the address {ip} cannot be checked: {reverse.get('reason')}", "failure_class": failure.INFRA_FATAL}
         name = _canonical(host) if isinstance(host, str) and host.isascii() and not is_address(host) else ""
         listed = bool(name) and name in {_canonical(h) for h in self._well_known(scope)}
         # Only a proof Knight verified and bound to the address: an attested answer here never stands for one.
@@ -881,7 +910,7 @@ class Prover:
     def _stop(self, scope: dict[str, Any], entry: str, result: dict[str, Any], stale: bool) -> None:
         """Whatever noticed first, a call or the credential's check, the run stops here."""
         engagement = str(scope.get("engagement", ""))
-        why = f"the owner's proof for {entry} no longer holds: {result.get('reason')}"
+        why = _lost(entry, result)
         if self.on_revoke is not None:
             # No new calls start: the run credential every worker checks is revoked first. A stale proof's revocation
             # also says it kills, so a call whose tool the kill below ends is recorded halted with its cause.
@@ -892,7 +921,8 @@ class Prover:
         killed = audit.stop_containers(engagement)
         # Every daemon the kill did not reach is named, so nothing reads as stopped that was never reached.
         audit.append(engagement, "authorization_revoked", {"entry": entry, "reason": result.get("reason"), "containers_killed": list(killed), "kill_error": "; ".join(getattr(killed, "errors", [])) or None,
-                                                           **({"cause": PROOF_STALE} if stale else {})})
+                                                           **({"cause": PROOF_STALE} if stale else {}),
+                                                           **({"failure_class": failure.INFRA_FATAL} if result.get("failure_class") == failure.INFRA_FATAL else {})})
 
     def recheck(self, scope: dict[str, Any]) -> dict[str, Any]:
         """For the run credential: check again every proof older than `recheck_after`. A proof that stopped holding stops the run.
@@ -921,7 +951,7 @@ class Prover:
             if after is None:
                 return scope
             if holds(before) and not holds(after):
-                raise AuthorizationError(f"the owner's proof for {entry} no longer holds: {after.get('reason')}")
+                raise AuthorizationError(_lost(entry, after))
         return scope
 
     def _retry(self, scope: dict[str, Any], entry: str, checked: datetime) -> dict[str, Any] | None:
@@ -1099,6 +1129,9 @@ class Prover:
         except ProofUnknown as exc:
             # Knight could not ask: neither the owner nor any resolver said no, so the proof is neither held nor refused.
             result = {"verified": False, "unknown": True, "method": method, "reason": str(exc)}
+        except PinnedFileError as exc:
+            # Knight's own data changed (threat T-102): no owner refused, and no retry mends it.
+            result = {"verified": False, "method": method, "failure_class": failure.INFRA_FATAL, "reason": f"{PINNED_CHANGED}: {exc}"}
         except (AuthorizationError, doh.DnsError) as exc:
             result = {"verified": False, "method": method, "reason": str(exc)}
         except Exception as exc:  # noqa: BLE001 - fail closed: any other failure is a failed proof, with its reason
@@ -1169,7 +1202,13 @@ class Prover:
         return next(iter(given.values()))
 
     def _validators(self, now: datetime, lookups: list[dict[str, Any]], before: Callable[[], None] | None = None, follow_aliases: bool = False) -> dict[str, doh.Validator]:
-        """One validator per configured resolver; `before` runs ahead of every request, and `follow_aliases` is for address lookups only."""
+        """One validator per configured resolver; `before` runs ahead of every request, and `follow_aliases` is for address lookups only.
+
+        The certificate bundle every request trusts is checked against its pin first, as the anchors are, so a changed
+        one refuses before any query as Knight's own fault (PinnedFileError) and never reaches the request worker,
+        where it would read as one resolver's failure.
+        """
+        pinned(trust.CA_BUNDLE)
         if self._anchors is not None:
             anchors = self._anchors
         else:
@@ -1265,6 +1304,8 @@ class Prover:
         """
         try:
             return self._dns(scope, entry, now, lookups)
+        except PinnedFileError:
+            raise
         except (AuthorizationError, doh.DnsError) as exc:
             record = str(exc)
         try:
@@ -1305,6 +1346,8 @@ class Prover:
         a status other than 200, a file over FILE_LIMIT or a record that does not match refuses.
         """
         lookup = {"via": "https", "name": shown, **lookup}
+        # A changed bundle is Knight's own fault, never the owner's refusal, so it is refused before the request.
+        pinned(trust.CA_BUNDLE)
         try:
             status, _, body = get()
         except doh.DnsError as exc:
@@ -1334,7 +1377,7 @@ class Prover:
         if not _attest_only(net) and not _translated(net):
             try:
                 return self._reverse_zone(scope, entry, now, lookups)
-            except ProofUnknown:
+            except (ProofUnknown, PinnedFileError):
                 raise
             except (AuthorizationError, doh.DnsError) as exc:
                 refused = str(exc)

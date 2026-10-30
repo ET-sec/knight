@@ -760,6 +760,10 @@ def _execute(
         # gate refused, at a decoy, for the whole run, or for a reason a target could steer.
         if verdict.failure_class:
             return refuse(verdict.reasons, verdict.failure_class)
+        if not verdict.stop_lane and len(verdict.reasons) == 1 and authorize.pinned_refused(verified_scope):
+            # The one reason is an owner's proof Knight refused because a file it pins changed: Knight's own fault,
+            # which no target caused and no retry mends.
+            return refuse(verdict.reasons, failure.INFRA_FATAL, by_gate=True, run_wide=verdict.run_wide)
         if not verdict.stop_lane and len(verdict.reasons) == 1 and authorize.only_unknown(verified_scope):
             # The one reason is an owner's proof Knight could not check (decision 0014): no owner and no resolver
             # said no, so the refusal is Knight's own and no run credential counts it.
