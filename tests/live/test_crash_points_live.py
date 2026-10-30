@@ -35,6 +35,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -140,6 +141,37 @@ def test_a_fire_is_one_source_address_however_often_it_connects():
     assert fires([]) == []
 
 
+class Left(Exception):
+    """How the stand-in for os._exit leaves, with the code the child would exit by."""
+
+
+def _leave(code: int) -> None:
+    raise Left(code)
+
+
+def test_the_point_3_child_lets_the_lookup_run_and_waits_for_the_tools_fire_alone():
+    # Failed before its fix: the child's capture took every container, the lab name lookup's list scan
+    # first, and waited for a fire that a list scan never makes, so the child always left by exit 4 before its tool.
+    ran, asked = [], []
+
+    def real(cmd, name, timeout, **kwargs):
+        ran.append(name)
+        return "listed"
+
+    capture = _dies_once_fired(real, lambda: asked.append(1) or ["172.18.0.7"], _leave, wait=5, poll=0.01)
+    call_id = "0" * 32
+    assert capture(["docker", "run"], f"knight-{call_id}-1-resolve", 60, kill=None) == "listed"
+    assert ran == [f"knight-{call_id}-1-resolve"] and asked == []
+    with pytest.raises(Left) as left:
+        capture(["docker", "run"], f"knight-{call_id}-1", 60, kill=None)
+    assert left.value.args == (21,) and asked
+    # Any other container is not the call's tool: the child leaves by exit 5 before it waits for a fire.
+    asked.clear()
+    with pytest.raises(Left) as left:
+        capture(["docker", "run"], "knight-other", 60, kill=None)
+    assert left.value.args == (5,) and asked == []
+
+
 def test_every_crash_point_of_the_table_has_a_live_test():
     tests = {name: fn for name, fn in globals().items() if name.startswith("test_crash_point_")}
     assert sorted(int(name.split("_")[3]) for name in tests) == [1, 2, 3, 4, 5, 6]
@@ -221,6 +253,31 @@ def _dying_append(kind: str, code: int):
         return entry
 
     return append
+
+
+def _dies_once_fired(real, fired, leave, *, wait: float = FIRE_SECONDS, poll: float = 0.5):
+    """container._capture for the point 3 child: the tool starts as it always does, and the child leaves by
+    `leave(21)` once `fired()` names a fire, or by `leave(4)` when none comes in `wait` seconds.
+
+    The counter is a lab name, so the call's first container is its name lookup, `knight-<call id>-1-resolve`, whose
+    list scan sends nothing to the counter: it runs through `real` unchanged. Only the call's tool, `knight-<call
+    id>-1`, is waited on; any other name leaves by `leave(5)` before any wait.
+    """
+
+    def capture(cmd, name, *args, **kwargs):
+        if name.endswith("-resolve"):
+            return real(cmd, name, *args, **kwargs)
+        if re.fullmatch(r"knight-[0-9a-f]{32}-1", name) is None:
+            leave(5)
+        threading.Thread(target=real, args=(cmd, name, *args), kwargs=kwargs, daemon=True).start()
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            if fired():
+                leave(21)
+            time.sleep(poll)
+        leave(4)
+
+    return capture
 
 
 def _abandoned(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -321,20 +378,9 @@ def test_crash_point_2_death_after_the_commit_is_abandoned_and_its_rank_stays_cl
 def test_crash_point_3_death_after_the_tool_started_is_killed_by_its_call_label_and_fires_once(crash, capsys):
     # Reconcile takes away what the dead harness left, by the knight.call label.
     c = crash
-    real = container._capture
 
     def child():
-        def capture(*args, **kwargs):
-            # The tool starts as it always does; the child dies once the counter has seen it.
-            threading.Thread(target=real, args=args, kwargs=kwargs, daemon=True).start()
-            end = time.monotonic() + FIRE_SECONDS
-            while time.monotonic() < end:
-                if _fired(c):
-                    os._exit(21)
-                time.sleep(0.5)
-            os._exit(4)
-
-        container._capture = capture
+        container._capture = _dies_once_fired(container._capture, lambda: _fired(c), os._exit)
         run.execute(dict(c.call), c.verified, c.public)
 
     _dies(child, 21)
