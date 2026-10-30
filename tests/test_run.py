@@ -7,6 +7,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import warnings
@@ -30,7 +31,7 @@ import sealed
 from fakedns import R1, R2, World
 from test_binding import read_from, set_entry
 from flushes import Flushes
-from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, parse, parsers, profile, records, run, scope, keystore
+from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, parse, parsers, profile, records, run, scope, keystore, frames
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -1809,6 +1810,114 @@ def test_an_output_cap_over_the_ceiling_never_starts_the_tool(verified, home, mo
     assert result.status == "failed" and "scan.xml" in result.reasons[0] and str(container.MAX_OUTPUT) in result.reasons[0]
     assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
     assert fake.runs == [] and fake.events == []
+
+
+MARKER = b"<!-- knight member marker 5c1e -->"
+MEMBER = NMAP_XML + MARKER
+# "scan.xml" is 8 bytes, so the header frame is 4 + 2 + 1 + 8 + 8 bytes and the final frame is 1 + 4 + 2.
+HEADER, FINAL = 23, 7
+
+
+def _framed_nmap(monkeypatch, cap=1024):
+    """nmap's profile with an `output` key that declares one member, scan.xml, under `cap` bytes."""
+    data = dict(profile.load("scout", "nmap").data, output={"scan.xml": {"max_bytes": cap}})
+    profile.validate(data, "scout", "nmap")
+    real_load = profile.load
+    monkeypatch.setattr(profile, "load", lambda lane, tool, root=None, catalog_profile=None: profile.Profile(data) if tool == "nmap" else real_load(lane, tool, root, catalog_profile))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    return fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+
+
+def _flipped(raw, at):
+    return raw[:at] + bytes([raw[at] ^ 0x01]) + raw[at + 1 :]
+
+
+def _two_members(raw):
+    # The header declares one member; the same member frame is sent twice before the final frame.
+    return raw[:HEADER] + raw[HEADER:-FINAL] * 2 + raw[-FINAL:]
+
+
+GOOD = fakebackend.framed([("scan.xml", MEMBER)])
+VIOLATIONS = [
+    # (the profile's cap for scan.xml, what the tool writes, the reason code the reader gives)
+    (64, fakebackend.framed([("scan.xml", MEMBER)]), "oversize"),
+    (1024, _flipped(GOOD, len(GOOD) - FINAL - 1), "hash"),
+    (1024, GOOD[: len(GOOD) - FINAL - 20], "truncated"),
+    (1024, _two_members(GOOD), "extra"),
+    (1024, fakebackend.framed([("scan.xml", MEMBER)], status=3), "status"),
+    # The header declares scan.xml and the final frame counts no member: a parser would have nothing to read.
+    (1024, GOOD[:HEADER] + bytes([frames.FINAL]) + bytes(6), "missing"),
+]
+VIOLATION_IDS = ["oversize-member", "wrong-hash", "truncated-frame", "more-members-than-declared", "status-disagrees-with-exit", "no-member"]
+
+
+@pytest.mark.parametrize(("cap", "written", "reason"), VIOLATIONS, ids=VIOLATION_IDS)
+def test_a_manifest_violation_fails_the_call_with_output_manifest(verified, home, monkeypatch, cap, written, reason):
+    # The frames are all read before any is used: a violation anywhere fails the call as the tool's, stores nothing and
+    # is not counted against the run.
+    fake = _framed_nmap(monkeypatch, cap)
+    fake.answers["nmap.service_scan"] = lambda r: written
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert _failure(result) == "output_manifest" and reason in result.reasons[0]
+    assert result.failure_class == failure.TOOL and result.failure_class not in failure.COUNTED
+    assert result.evidence_sha256 is None and result.assets is None
+    body = json.loads(result.record.read_text())
+    assert body["output"] == "framed" and "members" not in body and "stderr_sha256" not in body
+    assert "output_manifest" in run.FAILURES
+
+
+def _files(*roots):
+    return {p for root in roots for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize(("cap", "written", "reason"), VIOLATIONS, ids=VIOLATION_IDS)
+def test_a_failed_member_leaves_no_file_under_knight_home_or_temp(verified, home, tmp_path, monkeypatch, cap, written, reason):
+    # A member that was read whole and then refused, the wrong hash case among them, is never written anywhere.
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    fake = _framed_nmap(monkeypatch, cap)
+    fake.answers["nmap.service_scan"] = lambda r: (0, written, b"the tool's own stderr " + MARKER)
+    home.mkdir(parents=True, exist_ok=True)
+    before = _files(home, temp)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert _failure(result) == "output_manifest"
+    added = _files(home, temp) - before
+    evidence = records.evidence_path("0" * 64).parent
+    assert not [p for p in added if p.is_relative_to(evidence) or p.is_relative_to(temp)]
+    assert not [p for p in _files(home, temp) if MARKER in p.read_bytes()]
+
+
+def test_a_profile_without_output_keeps_the_whole_output_path_and_says_unwrapped(verified, home, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    assert profile.load("scout", "nmap").output_manifest is None
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert result.evidence_sha256 == hashlib.sha256(NMAP_XML).hexdigest()
+    assert records.evidence_path(result.evidence_sha256).read_bytes() == NMAP_XML
+    assert [(a["address"], a["port"]) for a in result.assets] == [("172.18.0.2", 3000)]
+    body = json.loads(result.record.read_text())
+    assert body["output"] == "unwrapped" and "members" not in body
+
+
+def test_a_framed_call_parses_its_one_verified_member(verified, home, monkeypatch):
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: GOOD
+    handed = []
+    real_parse = run.parsers.parse
+    monkeypatch.setattr(run.parsers, "parse", lambda name, raw: handed.append(raw) or real_parse(name, raw))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    digest = hashlib.sha256(MEMBER).hexdigest()
+    assert handed == [MEMBER]
+    assert result.evidence_sha256 == digest and records.evidence_path(digest).read_bytes() == MEMBER
+    assert [(a["address"], a["port"]) for a in result.assets] == [("172.18.0.2", 3000)]
+    body = json.loads(result.record.read_text())
+    assert body["output"] == "framed"
+    assert body["members"] == [{"name": "scan.xml", "sha256": digest, "bytes": len(MEMBER)}]
 
 
 @pytest.mark.parametrize(("output", "status"), [(NMAP_XML, "done"), (b"<not-nmap/>", "failed")], ids=["parsed", "refused"])

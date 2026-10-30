@@ -152,6 +152,7 @@ command of one call goes to the one daemon its backend names with `--host`
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -167,7 +168,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools, keystore
+from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools, keystore, frames
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -180,7 +181,7 @@ EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "effective_class", "a
 GATED_CLASSES = {"exploit", "capture"}
 # What a failed call's record says failed (its `failure` field). Only the first two are the target's doing: the
 # tool's own exit, and output the parser refused. The graph counts only those against an origin (graph.py).
-FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness")
+FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
 # Why a replay call is refused with no unlocked reader of its engagement: the run loop never asks for a passphrase.
@@ -276,6 +277,37 @@ def check_output_manifest(prof: profile.Profile) -> str | None:
         if cap > container.MAX_OUTPUT:
             return f"output member {name}: its {cap} byte cap is over the {container.MAX_OUTPUT} bytes Knight reads of a tool's output"
     return None
+
+
+def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]) -> list[frames.Member]:
+    """The members a tool that declares `output` wrote to stdout, each checked against its cap and its hash (frames.read).
+
+    Every frame is read before any member is returned, so a violation anywhere in the stream leaves nothing to store.
+    Raises frames.FrameError for any violation the reader finds, and with two reasons of the harness's own: `status`
+    when the final frame's exit status is not the process's exit code, and `missing` when a profile with a parser got
+    no member for it to read.
+    """
+    items = list(frames.read(io.BytesIO(proc.stdout), prof.output_manifest or {}))
+    end = items[-1]
+    if not isinstance(end, frames.End) or end.status != proc.returncode:
+        claimed = end.status if isinstance(end, frames.End) else None
+        raise frames.FrameError("status", f"the final frame says the tool exited with {claimed}, the process exited with {proc.returncode}")
+    members = [item for item in items if isinstance(item, frames.Member)]
+    if prof.data.get("parser") and not members:
+        raise frames.FrameError("missing", "the stream carried no member for the profile's parser to read")
+    return members
+
+
+def store_members(members: list[frames.Member]) -> list[dict[str, Any]]:
+    """Store each verified member as evidence under the hash of its plaintext; returns the record's `members` list, in stream order."""
+    listed: list[dict[str, Any]] = []
+    for member in members:
+        stored = store_evidence(member.data)
+        if stored != member.sha256:
+            # The store hashes the same bytes the reader verified, so a difference is Knight's own fault.
+            raise RuntimeError(f"member {member.name} was stored under {stored}, not the {member.sha256} its frame verified")
+        listed.append({"name": member.name, "sha256": stored, "bytes": len(member.data)})
+    return listed
 
 
 # The longest run record file name write_record makes.
@@ -1408,8 +1440,26 @@ def _execute(
         extra["failure"] = "output_cap"
         result.record = write_record(result, extra)
         return result
+    # A tool that declares `output` writes its members in frames: all are read and verified before any is stored or
+    # parsed, and a violation fails the call as the tool's with nothing stored, whatever its exit code.
+    extra["output"] = "unwrapped" if prof.output_manifest is None else "framed"
+    members: list[frames.Member] | None = None
+    if prof.output_manifest is not None:
+        try:
+            members = read_members(prof, proc)
+        except frames.FrameError as exc:
+            result = Result("failed", call, reasons=[f"the tool's output broke its declared manifest: {exc}"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
+            extra["failure"] = "output_manifest"
+            result.record = write_record(result, extra)
+            return result
     result = Result("done" if proc.returncode == 0 else "failed", call, argv=argv, exit_code=proc.returncode)
-    result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
+    # What the parser reads: the whole output, or the one member a profile with a parser declares.
+    output = proc.stdout if members is None else (members[0].data if members else b"")
+    if members is None:
+        result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
+    else:
+        extra["members"] = store_members(members)
+        result.evidence_sha256 = members[0].sha256 if members else None
     if proc.stderr:
         extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
     if proc.returncode != 0:
@@ -1425,7 +1475,7 @@ def _execute(
             # Named before the parse, so a call whose output is refused names its parser too; the chain entry covers it through the record's hash.
             extra["parser"] = entry.name
             # Through the registry, so every record is checked against its parser's declared fields before anything reads it.
-            records = parsers.parse(entry.name, proc.stdout)
+            records = parsers.parse(entry.name, output)
             fields = loot.FIELDS.get(entry.name)
             if fields:
                 # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);

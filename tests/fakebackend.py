@@ -35,11 +35,13 @@ sweep several daemons, and hides `docker` from PATH, so a path around the
 seam fails instead of finding a daemon. A test that halts or stops a lane on
 it also asks for conftest's `real_stop_containers`, so the sweep in
 audit.halt and audit.stop_containers reaches the fake. tests/test_container.py
-holds the fake and container.Docker to one order.
+holds the fake and container.Docker to one order. `framed` builds the
+stdout of a scripted tool that writes its members in frames (frames.py).
 """
 
 from __future__ import annotations
 
+import io
 import ipaddress
 import itertools
 import secrets
@@ -54,7 +56,7 @@ from typing import Any
 
 import pytest
 
-from knight import container, daemons, guard, lab, profile
+from knight import container, daemons, frames, guard, lab, profile
 
 REAL_WHICH = shutil.which
 
@@ -99,6 +101,13 @@ class Run:
 
 # A tool's reply: its stdout alone, for exit 0, or (exit code, stdout, stderr).
 Answer = Callable[[Run], "bytes | tuple[int, bytes, bytes]"]
+
+
+def framed(members: list[tuple[str, bytes]], status: int = 0) -> bytes:
+    """What a tool that declares `output` writes to stdout: its members, each name with its body, in frames."""
+    out = io.BytesIO()
+    frames.write(out, members, status)
+    return out.getvalue()
 
 
 class FakeBackend:
