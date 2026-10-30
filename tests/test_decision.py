@@ -192,7 +192,40 @@ def test_a_planned_job_runs_once(home, tmp_path, keys, capsys, docker):
     assert kinds() == ["plan", "call_started", "call", "call"]
 
 
-def test_two_runs_racing_for_one_planned_job_claim_it_once(home, tmp_path, keys, capsys):
+def test_two_runs_racing_for_one_planned_job_claim_it_once(home, tmp_path, keys, capsys, docker, monkeypatch):
+    # A planned call claims its job in its commit, so the race is run through
+    # run.execute. Every run passes the early read-only check, which is shown a chain with no claims in it, so the
+    # check under the chain's write lock in the commit decides; exactly one start holds the claim.
+    from concurrent.futures import ThreadPoolExecutor
+
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    verified = scope.verify(path, keys[1])
+    real_entries = audit.entries
+
+    def unclaimed(engagement):
+        return [e for e in real_entries(engagement) if not list(decision.claims([e]))]
+
+    monkeypatch.setattr(audit, "entries", unclaimed)
+    barrier = threading.Barrier(4)
+
+    def go(_):
+        barrier.wait()
+        return run.execute(dict(calls[0]), verified, keys[1])
+
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(go, range(4)))
+    assert sorted(r.status for r in results) == ["done", "refused", "refused", "refused"], [r.reasons for r in results]
+    for r in results:
+        if r.status == "refused":
+            assert len(r.reasons) == 1 and ("was already claimed at entry" in r.reasons[0] or "is still running under the claim at entry" in r.reasons[0]), r.reasons
+    entries = audit.read("lab-001")
+    (held,) = decision.claims(entries)
+    assert held["kind"] == audit.CALL_STARTED and held["data"]["rank"] == 1
+    assert [e["kind"] for e in entries].count(audit.CALL_STARTED) == 1 and decision.open_claims(entries) == []
+
+
+def test_legacy_two_claims_racing_for_one_planned_job_through_decision_claim_claim_it_once(home, tmp_path, keys, capsys):
+    # The pin for decision.claim, the older plan_claim writer, which run.execute no longer calls.
     path, doc, calls = planned(tmp_path, keys, capsys)
     verified = scope.verify(path, keys[1])
     won, lost = [], []
