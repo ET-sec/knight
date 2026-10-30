@@ -196,6 +196,86 @@ def test_a_live_call_is_left_alone(fake, capsys):
         os.waitpid(pid, 0)
 
 
+def test_the_orphan_sweep_leaves_alone_a_live_call_that_has_not_committed_yet(fake, capsys):
+    # A call whose process still runs and has not reached its commit has no open start, so only its
+    # lease keeps the orphan sweep off its guard and its lookup. No test held a lease with no start behind it.
+    from knight import reconcile
+
+    call_id = secrets.token_hex(16)
+    held_r, held_w = os.pipe()
+    done_r, done_w = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        try:
+            with reconcile.lease(ENGAGEMENT, call_id):
+                os.write(held_w, b"1")
+                os.read(done_r, 1)
+        finally:
+            os._exit(0)
+    try:
+        assert os.read(held_r, 1) == b"1"
+        tool_guard = fake.place(ENGAGEMENT, "scout", role="guard", call_id=call_id)
+        lookup = fake.place(ENGAGEMENT, "scout", role="resolve", call_id=call_id, state="created")
+        code, out, _ = _reconcile(capsys)
+        assert code == 1
+        assert tool_guard.state == "running" and lookup.state == "created"
+        assert _kill_calls(fake) == [] and "orphan_killed" not in _kinds()
+        assert f"call {call_id}" in out and "is live, its process holds its lease" in out
+    finally:
+        os.write(done_w, b"1")
+        os.waitpid(pid, 0)
+
+
+def test_a_daemon_that_answers_with_another_id_leaves_the_call_abandoned_unstopped(monkeypatch, capsys):
+    # The start recorded daemon id test-daemon; the daemon at that socket now says it is another, so
+    # nothing it lists can confirm the call's containers are gone. The call is abandoned unstopped, it keeps its start,
+    # its claim and its address, and reconcile removes nothing on a daemon that is not the one the call ran on.
+    other = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address=ADDRESS, daemon_id="other"))
+    call_id = secrets.token_hex(16)
+    start = _start(call_id, plan=REF, claim=CLAIM)
+    box = other.place(ENGAGEMENT, "scout", role="guard", call_id=call_id)
+    code, out, _ = _reconcile(capsys)
+    assert code == 1, out
+    last = _entries()[-1]
+    assert last["kind"] == "call" and last["data"]["status"] == "abandoned" and last["data"]["unstopped"] is True
+    reason = " ".join(last["data"]["reasons"])
+    assert "now reports id other" in reason and "not test-daemon" in reason
+    entries = _entries()
+    assert [w["seq"] for w in audit.open_starts(entries)] == [start["seq"]]
+    assert [c["seq"] for c in decision.open_claims(entries)] == [start["seq"]]
+    assert commit.holders(entries, ADDRESS) == [start["seq"]]
+    assert box.state == "running" and _kill_calls(other) == []
+
+
+def test_a_kill_the_daemon_does_not_confirm_stays_held_until_a_later_reconcile_confirms_it(fake, capsys):
+    # The daemon answers with the recorded id but still lists the call's container after the kill.
+    # The call is abandoned unstopped and holds its claim and its address; once a later reconcile sees the kill
+    # confirmed, a slot_release frees them.
+    call_id = secrets.token_hex(16)
+    start = _start(call_id, plan=REF, claim=CLAIM)
+    box = fake.place(ENGAGEMENT, "scout", call_id=call_id)
+    fake.kill_call_fails = "permission denied"
+    code, out, _ = _reconcile(capsys)
+    assert code == 1, out
+    last = _entries()[-1]
+    assert last["kind"] == "call" and last["data"]["status"] == "abandoned" and last["data"]["unstopped"] is True
+    assert "still listed" in " ".join(last["data"]["reasons"])
+    entries = _entries()
+    assert "slot_release" not in _kinds() and box.state == "running"
+    assert [w["seq"] for w in audit.open_starts(entries)] == [start["seq"]]
+    assert [c["seq"] for c in decision.open_claims(entries)] == [start["seq"]]
+    assert commit.holders(entries, ADDRESS) == [start["seq"]]
+    fake.kill_call_fails = None
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    last = _entries()[-1]
+    assert last["kind"] == "slot_release" and last["data"]["how"] == "kill_confirmed" and last["data"]["start_entry"] == start["seq"]
+    entries = _entries()
+    assert box.state == "removed" and audit.open_starts(entries) == [] and decision.open_claims(entries) == [] and commit.holders(entries, ADDRESS) == []
+
+
 def test_an_unreachable_daemon_gives_abandoned_unstopped_and_a_slot_that_stays_held(fake, capsys):
     # With the daemon down nothing can confirm the call's containers are gone, so its outcome says so and its claim
     # and its address stay held: nothing but a confirmed kill, or a halt that reaches the daemon, releases them.
