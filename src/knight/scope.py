@@ -15,6 +15,9 @@ it also needs a passkey assertion over the same canonical bytes, kept in
 `<scope>.passkey.json` beside the signature (decision 0013). Verify checks
 both, so a forger needs the key file and the person at the authenticator.
 
+Once the root-owned anchor is installed (anchor.py), only an operator key it
+pins signs or verifies, here and everywhere else that loads the key.
+
 The owner's proofs under `authorization.domain_proofs` and
 `authorization.address_proofs` are treated the same way: the harness writes
 them (authorize.py), and the signature never covers them.
@@ -38,7 +41,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-from knight import passkey
+from knight import anchor, passkey
 
 SIGNATURE_SUFFIX = ".sig"
 PASSKEY_SUFFIX = ".passkey.json"
@@ -103,10 +106,15 @@ def generate_key(private_path: Path, public_path: Path) -> None:
     public_path.write_bytes(public_pem)
 
 
+# Every operator key Knight signs or verifies with is loaded by one of the two functions below, and each refuses a
+# key the root-owned anchor does not pin (anchor.check_key; tests/test_anchor.py holds the rest of src/knight to that).
+
+
 def _private_key(path: Path) -> Ed25519PrivateKey:
     key = serialization.load_pem_private_key(path.read_bytes(), password=None)
     if not isinstance(key, Ed25519PrivateKey):
         raise ScopeError(f"{path} is not an ed25519 private key")
+    anchor.check_key(key.public_key())
     return key
 
 
@@ -114,6 +122,7 @@ def _public_key(path: Path) -> Ed25519PublicKey:
     key = serialization.load_pem_public_key(path.read_bytes())
     if not isinstance(key, Ed25519PublicKey):
         raise ScopeError(f"{path} is not an ed25519 public key")
+    anchor.check_key(key)
     return key
 
 

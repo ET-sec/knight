@@ -3,8 +3,9 @@
 This is the read side. Knight reads the anchor and never writes it: the owner installs it with one sudo command,
 typed by hand. The file pins the operator's public keys by fingerprint, the passkeys that may approve, the folder
 that holds Knight's state, the attestation roots, the hashes of data files and of the toolchain, and whether the
-owner's admin mode is on (`admin`, decision B10 of the 3B plan). In this version `knight anchor show`, `knight
-anchor check` and `knight doctor` read it; no other command acts on what it pins yet.
+owner's admin mode is on (`admin`, decision B10 of the 3B plan). `knight anchor show`, `knight anchor check` and
+`knight doctor` read it. The operator key is the one pin acted on so far: `check_key` refuses any other key wherever
+Knight signs or verifies with the operator's key (scope.py `_private_key` and `_public_key`).
 
 The write side is text only. `render` writes an anchor as TOML and `install_command` wraps that text in the one
 command the owner pastes into a terminal of their own: `knight anchor init` prints both and runs neither. The
@@ -284,6 +285,20 @@ def fingerprint(public_key: Ed25519PublicKey) -> str:
 
     der = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
     return "sha256:" + hashlib.sha256(der).hexdigest()
+
+
+def check_key(public_key: Ed25519PublicKey) -> None:
+    """Refuse an operator key the installed anchor does not pin. With no anchor installed, every key passes.
+
+    scope._private_key and scope._public_key call it on every key they load, so every sign and verify of the operator
+    key asks it. An anchor that is unsafe or not understood raises here too: no key signs or verifies until it is fixed.
+    """
+    found = load()
+    if found is None:
+        return
+    got = fingerprint(public_key)
+    if got not in found.operator_keys:
+        raise AnchorError(f"operator key {got} is not the key the anchor pins: {found.path} pins {', '.join(found.operator_keys)}")
 
 
 def fingerprint_file(path: Path) -> str:

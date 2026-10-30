@@ -15,7 +15,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 
 import anchorfix
-from knight import anchor, cli, doctor, passkey, paths, scope
+from knight import anchor, approval, audit, cli, doctor, passkey, paths, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -603,3 +603,204 @@ def test_nothing_that_builds_the_install_command_can_run_a_program():
                 assert node.attr not in banned_calls, node.attr
             if isinstance(node, ast.Name):
                 assert node.id not in banned_modules | banned_calls, node.id
+
+
+# --- the operator key is the pinned key (step 3B/4) -----------------------------------------------------------
+#
+# Every sign and verify loads the operator's key through scope._private_key or scope._public_key, so the pin sits
+# there and covers scope sign and verify, approvals, plan batches, the plan check, findings reject, report sign, the
+# records commands, and the audit chain's resume, acknowledge and repair. Each test below that installs an anchor
+# failed before step 3B/4, when any key pair signed and verified whatever the anchor pinned.
+
+PINNED = "is not the key the anchor pins"
+
+
+def _lab(tmp_path, name="lab.yaml"):
+    import shutil
+
+    lab = tmp_path / name
+    shutil.copy(EXAMPLE, lab)
+    return lab
+
+
+def _pin(tmp_path, monkeypatch, *pubs):
+    """Install a stand-in anchor that pins the operator keys in the public key files `pubs`."""
+    keys = tuple(anchor.fingerprint_file(p) for p in pubs)
+    return anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home(), keys=keys))
+
+
+@pytest.fixture
+def owner_and_agent(tmp_path):
+    """The owner's key pair, which the anchor pins, and a key pair an agent made for itself: (private, public) each."""
+    owner = (tmp_path / "owner.key", tmp_path / "owner.pub")
+    agent = (tmp_path / "agent.key", tmp_path / "agent.pub")
+    scope.generate_key(*owner)
+    scope.generate_key(*agent)
+    return owner, agent
+
+
+def test_a_new_key_pair_cannot_sign_a_pinned_engagement(tmp_path, monkeypatch, owner_and_agent):
+    # 07's ID-01: with the owner's key pinned, a key pair made on the spot signs nothing.
+    owner, agent = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1])
+    lab = _lab(tmp_path)
+    with pytest.raises(anchor.AnchorError, match=re.escape(f"operator key {anchor.fingerprint_file(agent[1])} {PINNED}")):
+        scope.sign(lab, agent[0])
+    assert not scope.signature_path(lab).exists()
+    scope.sign(lab, owner[0])
+    assert scope.verify(lab, owner[1])["authorization"]["signature_verified"] is True
+
+
+def test_a_scope_signed_by_an_unpinned_key_is_refused_at_verify(tmp_path, monkeypatch, owner_and_agent):
+    # A scope the agent signed before the anchor was installed stops verifying once it is.
+    _, agent = owner_and_agent
+    lab = _lab(tmp_path)
+    scope.sign(lab, agent[0])
+    assert scope.verify(lab, agent[1])["authorization"]["signature_verified"] is True
+    _pin(tmp_path, monkeypatch, owner_and_agent[0][1])
+    with pytest.raises(anchor.AnchorError, match=PINNED):
+        scope.verify(lab, agent[1])
+
+
+def test_an_approval_signed_by_an_unpinned_key_is_refused(tmp_path, monkeypatch, owner_and_agent):
+    owner, agent = owner_and_agent
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check",
+            "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
+    earlier = approval.sign(dict(call), "operator-1", agent[0])
+    _pin(tmp_path, monkeypatch, owner[1])
+    with pytest.raises(anchor.AnchorError, match=PINNED):
+        approval.verify(earlier, call, "operator-1", agent[1])
+    with pytest.raises(anchor.AnchorError, match=PINNED):
+        approval.sign(dict(call), "operator-1", agent[0])
+    mine = approval.sign(dict(call), "operator-1", owner[0])
+    assert approval.verify(mine, call, "operator-1", owner[1])["signature_verified"] is True
+
+
+def test_both_keys_sign_while_a_key_is_rotated(tmp_path, monkeypatch, owner_and_agent):
+    # Decision B8: one key per host, and two while one replaces the other.
+    owner, second = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1], second[1])
+    for n, (private, public) in enumerate((owner, second)):
+        lab = _lab(tmp_path, f"lab-{n}.yaml")
+        scope.sign(lab, private)
+        assert scope.verify(lab, public)["authorization"]["signature_verified"] is True
+
+
+def test_an_unsafe_anchor_lets_no_key_sign(tmp_path, monkeypatch, owner_and_agent):
+    # Fails closed: an anchor anyone can write pins nothing, and nothing signs until it is fixed.
+    owner, _ = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1]).chmod(0o666)
+    with pytest.raises(anchor.AnchorError, match="writable by its group or by everyone"):
+        scope.sign(_lab(tmp_path), owner[0])
+
+
+def _halted(tmp_path, keys):
+    lab = _lab(tmp_path, "resume.yaml")
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    audit.halt("lab-001", "drill", "tester")
+    return lab, verified, lambda: audit.halted("lab-001")
+
+
+def _paused(tmp_path, keys):
+    lab = _lab(tmp_path, "ack.yaml")
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    return lab, verified, lambda: audit.paused(audit.entries("lab-001"), "r1", keys[1]) is not None
+
+
+def _torn(tmp_path, keys):
+    lab = _lab(tmp_path, "repair.yaml")
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    for n in range(2):
+        audit.append("lab-001", "call", {"n": n})
+    with audit.chain_path("lab-001").open("ab") as fh:
+        fh.write(b'{"seq": 2, "kind": "ca')
+    before = audit.chain_path("lab-001").read_bytes()
+    return lab, verified, lambda: audit.chain_path("lab-001").read_bytes() == before
+
+
+def _resume(private, public, verified):
+    return audit.resume("lab-001", "operator-1", private, public, verified_scope=verified)
+
+
+def _acknowledge(private, public, verified):
+    return audit.acknowledge("lab-001", "r1", "operator-1", private, public, verified_scope=verified)
+
+
+def _repair(private, public, verified):
+    return audit.repair("lab-001", "operator-1", private, public, verified_scope=verified)
+
+
+# Each audit signer: what sets up the state it lifts or cuts, and the call that signs.
+AUDIT_SIGNERS = {"resume": (_halted, _resume), "acknowledge": (_paused, _acknowledge), "repair": (_torn, _repair)}
+
+
+@pytest.mark.parametrize("unpinned", ["private", "public"])
+@pytest.mark.parametrize("action", sorted(AUDIT_SIGNERS))
+def test_a_resume_and_an_acknowledgement_with_an_unpinned_key_name_the_anchor(tmp_path, monkeypatch, idle_daemons, owner_and_agent, action, unpinned):
+    # The three audit signers, resume, acknowledge and repair, turned any failure of the public key into "the private
+    # key does not match": the refusal now names the anchor, and the halt, the pause and the torn tail stay as they were.
+    owner, agent = owner_and_agent
+    setup, act = AUDIT_SIGNERS[action]
+    _, verified, unchanged = setup(tmp_path, owner)
+    _pin(tmp_path, monkeypatch, owner[1])
+    private, public = (agent[0], owner[1]) if unpinned == "private" else (owner[0], agent[1])
+    with pytest.raises(anchor.AnchorError, match=re.escape(f"operator key {anchor.fingerprint_file(agent[1])} {PINNED}")):
+        act(private, public, verified)
+    assert unchanged()
+    act(owner[0], owner[1], verified)
+    assert not unchanged()
+
+
+def test_resume_on_the_command_line_names_the_anchor(tmp_path, monkeypatch, idle_daemons, owner_and_agent, capsys):
+    owner, agent = owner_and_agent
+    lab, _, _ = _halted(tmp_path, owner)
+    _pin(tmp_path, monkeypatch, owner[1])
+    assert cli.main(["resume", "lab-001", "--scope", str(lab), "--key", str(owner[0]), "--pub", str(agent[1])]) == 2
+    assert PINNED in capsys.readouterr().err
+    assert audit.halted("lab-001")
+
+
+def test_an_acknowledgement_an_unpinned_key_signed_lifts_no_pause(tmp_path, monkeypatch, owner_and_agent):
+    # audit.paused still swallows a key it cannot use, so an acknowledgement the agent signed before the anchor counts
+    # for nothing once the anchor pins another key: the pause holds.
+    owner, agent = owner_and_agent
+    _, verified, _ = _paused(tmp_path, agent)
+    audit.acknowledge("lab-001", "r1", "operator-1", agent[0], agent[1], verified_scope=verified)
+    assert audit.paused(audit.entries("lab-001"), "r1", agent[1]) is None
+    _pin(tmp_path, monkeypatch, owner[1])
+    held = audit.paused(audit.entries("lab-001"), "r1", agent[1])
+    assert held is not None and held["kind"] == "injection_suspected"
+
+
+def test_doctor_checks_the_signing_key_against_the_anchor(tmp_path, monkeypatch, owner_and_agent):
+    owner, agent = owner_and_agent
+    assert doctor.signing_key(agent[0]).status == doctor.OK
+    _pin(tmp_path, monkeypatch, owner[1])
+    refused = doctor.signing_key(agent[0])
+    assert refused.status == doctor.FAIL and PINNED in refused.detail
+    assert anchor.fingerprint_file(agent[1]) in refused.detail
+    pinned = doctor.signing_key(owner[0])
+    assert pinned.status == doctor.OK and anchor.fingerprint_file(owner[1]) in pinned.detail
+
+
+def test_only_the_choke_point_loads_an_operator_key():
+    # The pin holds because every operator key is loaded in scope._private_key or scope._public_key. The anchor's own
+    # fingerprint_file reads a public key to print or pin it, and never decides what verifies.
+    import ast
+
+    loaders = {"load_pem_private_key", "load_pem_public_key", "load_der_private_key", "load_der_public_key",
+               "load_ssh_private_key", "from_private_bytes"}
+    found = []
+    for path in sorted((ROOT / "src" / "knight").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for fn in ast.walk(tree):
+            if isinstance(fn, ast.FunctionDef):
+                for node in ast.walk(fn):
+                    if isinstance(node, ast.Attribute) and node.attr in loaders:
+                        found.append(f"{path.name}:{fn.name}:{node.attr}")
+    assert found == ["anchor.py:fingerprint_file:load_pem_public_key", "scope.py:_private_key:load_pem_private_key",
+                     "scope.py:_public_key:load_pem_public_key"]

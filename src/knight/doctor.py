@@ -25,7 +25,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
-from knight import approval, authorize, confine, daemons, doh, gate, images, lab, passkey, tools
+from cryptography.exceptions import UnsupportedAlgorithm
+
+from knight import approval, authorize, confine, daemons, doh, gate, images, lab, passkey, scope, tools
 from knight import anchor as anchor_file
 from knight import opa as installed_opa
 from knight.gate import RULE_FILES, colon_refusal, repo_root
@@ -407,11 +409,24 @@ def disk_encryption() -> Check:
 
 
 def signing_key(path: Path) -> Check:
+    """The operator's private key: owner-only, and, when an anchor is installed, the key it pins."""
     if not path.exists():
         return Check("signing key", FAIL, f"{path} does not exist")
     if not _private(path):
         return Check("signing key", FAIL, f"{path} is readable by others; run chmod 600 {path}")
-    return Check("signing key", OK, f"{path} is owner-only")
+    try:
+        found = anchor_file.load()
+    except anchor_file.AnchorError as exc:
+        return Check("signing key", FAIL, f"{path} is owner-only, and the anchor is refused: {exc}")
+    if found is None:
+        return Check("signing key", OK, f"{path} is owner-only")
+    try:
+        key = scope._private_key(path)
+    except (anchor_file.AnchorError, scope.ScopeError) as exc:
+        return Check("signing key", FAIL, f"{path}: {exc}")
+    except (OSError, ValueError, TypeError, UnsupportedAlgorithm) as exc:
+        return Check("signing key", FAIL, f"cannot read {path} as an ed25519 private key: {exc}")
+    return Check("signing key", OK, f"{path} is owner-only and is the key the anchor pins, {anchor_file.fingerprint(key.public_key())}")
 
 
 def passkeys() -> Check:

@@ -127,6 +127,7 @@ from pathlib import Path
 from typing import Any
 
 from knight import approval, failure, paths
+from knight.anchor import AnchorError
 
 GENESIS = "0" * 64
 # How long each daemon's thread waits after a halt's first pass on it before its second.
@@ -876,6 +877,8 @@ def resume(
     signature = _private_key(private_key).sign(statement)
     try:
         _public_key(public_key).verify(signature, statement)
+    except AnchorError:
+        raise  # the anchor pins another key: say so, not that the two halves differ
     except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
         raise AuditError("the private key does not match the operator's public key") from exc
     listed = passkey.approvers(verified_scope)
@@ -967,7 +970,7 @@ def paused(entries: list[dict[str, Any]], run_id: str, public_key: Path | None) 
 
     try:
         key = _public_key(public_key)
-    except Exception:  # noqa: BLE001 - without the operator's key no acknowledgement can count
+    except Exception:  # noqa: BLE001 - without the operator's key, or with one the anchor does not pin, no acknowledgement can count
         return newest
     engagement = newest.get("engagement", "")
     for entry in entries:
@@ -1007,6 +1010,8 @@ def acknowledge(
     signature = _private_key(private_key).sign(statement)
     try:
         _public_key(public_key).verify(signature, statement)
+    except AnchorError:
+        raise  # the anchor pins another key: say so, not that the two halves differ
     except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
         raise AuditError("the private key does not match the operator's public key") from exc
     listed = passkey.approvers(verified_scope)
@@ -1123,6 +1128,8 @@ def repair(
     signature = _private_key(private_key).sign(statement)
     try:
         _public_key(public_key).verify(signature, statement)
+    except AnchorError:
+        raise  # the anchor pins another key: say so, not that the two halves differ
     except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
         raise AuditError("the private key does not match the operator's public key") from exc
     listed = passkey.approvers(verified_scope)
