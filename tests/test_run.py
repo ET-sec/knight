@@ -1,3 +1,4 @@
+import dataclasses
 import hashlib
 import json
 import os
@@ -26,7 +27,7 @@ import fakebackend
 import livelab
 from fakedns import R1, R2, World
 from flushes import Flushes
-from knight import approval, audit, authorize, cli, container, credential, daemons, doctor, findings, guard, osint, parse, profile, records, run, scope
+from knight import approval, audit, authorize, cli, container, credential, daemons, doctor, failure, findings, guard, osint, parse, parsers, profile, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -1426,6 +1427,23 @@ def test_a_parser_refusal_is_its_own_kind_of_failure(verified, home, docker):
     docker.stdout = b"<not-nmap/>"
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.reasons[0].startswith("parser refused the output") and _failure(result) == "parser"
+
+
+def test_an_undeclared_field_is_a_harness_failure_not_a_target_one(verified, home, monkeypatch):
+    # A record with a key its parser never declared is Knight's own fault, whatever the target sent, so the call
+    # fails as the harness's and nothing that counts refusals counts it.
+    real = parsers.REGISTRY["nmap_xml_v1"]
+    monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", dataclasses.replace(real, function=lambda data: [{**r, "banner": "nginx"} for r in real.function(data)]))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed", result.reasons
+    assert "'banner'" in result.reasons[0] and result.assets is None
+    assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
+    assert records.chain("lab-001")[-1]["data"]["failure_class"] == failure.INFRA_FATAL
+    # The injection pause counts a result of class None or target_caused (dispatch.py pause_if_due); a run credential counts failure.COUNTED.
+    assert result.failure_class not in (None, failure.TARGET_CAUSED) and result.failure_class not in failure.COUNTED
 
 
 @needs_opa

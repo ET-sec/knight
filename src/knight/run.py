@@ -1190,12 +1190,20 @@ def _execute(
     elif prof.data.get("parser"):
         try:
             entry = parsers.get(prof.data["parser"])
-            records = entry.function(proc.stdout)
+            # Through the registry, so every record is checked against its parser's declared fields before anything reads it.
+            records = parsers.parse(entry.name, proc.stdout)
             fields = loot.FIELDS.get(entry.name)
             if fields:
                 # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);
                 # the raw output above is stored whole, so the chain's evidence hash is still the tool's own bytes.
                 records, _ = loot.scrub(call["engagement"], call["run_id"], call["tool"], records, fields)
+        except parsers.FieldError as exc:
+            # The parser returned a record its declaration does not allow: Knight's own fault, so neither the injection
+            # pause nor a run credential counts it (decision 0039).
+            result.status = "failed"
+            result.reasons = [f"the parser returned a record its declared fields do not allow: {exc}"]
+            extra["failure"] = "harness"
+            result.failure_class = failure.INFRA_FATAL
         except parse.ParseError as exc:
             result.status = "failed"
             result.reasons = [f"parser refused the output: {exc}"]
