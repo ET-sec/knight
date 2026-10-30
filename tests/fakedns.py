@@ -4,8 +4,9 @@ Tests build zones (root, a top-level domain, owner domains), sign them with
 real keys, and route Knight's DNS over HTTPS requests to `Resolver.fetch`.
 Each resolver can rewrite answers through `tamper`, to play a resolver that
 lies, strips signatures or disagrees with the others. `World` puts two
-resolvers, some web pages and a clock over that hierarchy, for the prover's
-tests and for target name lookups. `reverse_zones` builds the chain of
+resolvers, some web pages, some files served from one address for one name
+and a clock over that hierarchy, for the prover's tests and for target name
+lookups. `reverse_zones` builds the chain of
 reverse DNS zones (`arpa.` down to an address's /24 or /48) that a World
 delegates from the root.
 """
@@ -291,12 +292,25 @@ class Resolver:
 
 
 class Web:
-    """Routes Knight's fetches: DNS over HTTPS to resolvers, other HTTPS addresses to fixed answers."""
+    """Routes Knight's fetches: DNS over HTTPS to resolvers, other HTTPS addresses to fixed answers.
 
-    def __init__(self, resolvers: list[Resolver], pages: dict[str, tuple[int, dict[str, str], bytes]] | None = None) -> None:
+    `at` stands in for doh.https_at: `served` maps (address, name) to the answer the server at that address gives for
+    the name, and `dialled` records each (address, name, path) asked.
+    """
+
+    def __init__(self, resolvers: list[Resolver], pages: dict[str, tuple[int, dict[str, str], bytes]] | None = None, served=None) -> None:
         self.resolvers = {r.url: r for r in resolvers}
         self.pages = pages or {}
         self.fetched: list[str] = []
+        self.served = served or {}
+        self.dialled: list[tuple[str, str, str]] = []
+
+    def at(self, address: str, name: str, path: str, headers: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
+        self.dialled.append((address, name, path))
+        answer = self.served.get((address, name), (404, {}, b""))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     def __call__(self, url: str, body: bytes | None, headers: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
         self.fetched.append(url)
@@ -340,7 +354,7 @@ def reverse_zones(network: str, signed: bool = True) -> tuple[Zone, ...]:
 class World:
     """A fake internet: a signed hierarchy, two resolvers and some web pages, with a clock tests can move."""
 
-    def __init__(self, records: dict[str, list[str]] | None = None, pages=None, tampers=(None, None), extra_zones=(), second: dict[str, list[str]] | None = None) -> None:
+    def __init__(self, records: dict[str, list[str]] | None = None, pages=None, tampers=(None, None), extra_zones=(), second: dict[str, list[str]] | None = None, served=None) -> None:
         """`second`, when given, is what the second resolver sees instead: a resolver with other, validly signed data."""
         self.h = self._hierarchy(extra_zones)
         # A second resolver's view gets zones of its own, so what it is told to publish never reaches the first.
@@ -349,7 +363,7 @@ class World:
         self.second = second
         self.clock = [NOW]
         self.resolvers = [Resolver(R1, self.h, tampers[0]), Resolver(R2, self.h2, tampers[1])]
-        self.web = Web(self.resolvers, pages)
+        self.web = Web(self.resolvers, pages, served)
         self.publish()
 
     @staticmethod
@@ -408,7 +422,7 @@ class World:
     def prover(self, scope_path: Path | None = None, recheck: int | None = None, monotonic: Callable[[], float] | None = None) -> authorize.Prover:
         # The lookup budget's clock is passed only when a test brings one, so every other prover keeps its own default.
         clock = {} if monotonic is None else {"monotonic": monotonic}
-        return authorize.Prover(scope_path, fetch=self.web, now=lambda: self.clock[0], resolver_urls=[R1, R2], anchors=self.h.anchors(), recheck=recheck, **clock)
+        return authorize.Prover(scope_path, fetch=self.web, fetch_at=self.web.at, now=lambda: self.clock[0], resolver_urls=[R1, R2], anchors=self.h.anchors(), recheck=recheck, **clock)
 
     def queries(self) -> int:
         return sum(len(r.queries) for r in self.resolvers)

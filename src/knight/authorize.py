@@ -28,6 +28,14 @@ way only the owner can:
   the proof is `bound` to the address and opens any call to it. It is read
   as the DNS record is, through every resolver with DNSSEC validated, and an
   alias on the way (RFC 2317 classless delegation) refuses it.
+- **The file served from a public address, for one host.** For a host
+  listed under `authorization.well_known`, the same file fetched from the
+  address Knight connects to for that host (`doh.https_at`: the address
+  dialled, the host named in TLS and the Host header, a certificate valid
+  for the host). Whoever serves it holds the address only for that name, so
+  the proof is `bound` to the host and the gate opens with it a one port
+  web call that names the host, never a scan. Knight asks the reverse zone
+  first and fetches the file only when that gives no proof.
 - **An attestation, for a private address.** A private, loopback, link
   local or carrier shared range has no registry owner, so the operator's
   attestation stands alone for it, marked `attested`; `verified` stays for
@@ -40,11 +48,12 @@ A name proves nothing about the address it points to, so in `letter` mode
 the address Knight connects to (the lowest address every resolver returned
 for the name) needs its owner's proof too (`authorization.address_proofs`),
 or the gate refuses the call: an attested range for a private address, and
-the reverse zone record for a public one. A public address or range named
-as a target is proven by its reverse zone record the same way. An address
-proof is remembered under the scope's summary hash and `address:<address>`,
-so the run credential's recheck asks again for it as for any entry, and a
-deleted record stops the run.
+the reverse zone record or the served file for a public one. A public
+address or range named as a target is proven by its reverse zone record the
+same way. An address proof is remembered under the scope's summary hash and
+`address:<address>`, or `address:<address>|<host>` for a served file, so
+the run credential's recheck asks again for it as for any entry, and a
+deleted record or file stops the run.
 
 The harness writes each result into the verified scope as
 `authorization.domain_proofs.<entry>`, after discarding any value the file
@@ -188,6 +197,10 @@ REVERSE_PARENT = {4: 24, 6: 48}
 # Prover memory and audit entries key an address's own proof as `address:<address>`, apart from a scope entry.
 ADDRESS_KEY = "address:"
 REVERSE_CHECKED = "Knight checked the reverse zone: "
+# A file served from an address for one host is remembered as `address:<address>|<host>`.
+SERVED_SEPARATOR = "|"
+SERVED_CHECKED = "Knight fetched the file served from it: "
+WELL_KNOWN_PATH = "/.well-known/knight-authorization.txt"
 # No lookup request for a target name off the lab starts after this many seconds, the list scan's old timeout; a
 # request already sent still ends within doh.DEADLINE_SECONDS.
 RESOLVE_SECONDS = 60
@@ -501,9 +514,9 @@ def _expired(proof: dict[str, Any], now: datetime) -> bool:
 class Prover:
     """Checks and remembers owner proofs for one run, and looks target names off the lab up (decision 0023).
 
-    An owner's answer older than `recheck_after` is checked again. `fetch` and `monotonic` default to None, so
-    doh.https and time.monotonic are read when each request is made, never when the prover was built: a test or a
-    wrapper that replaces either reaches a default prover too.
+    An owner's answer older than `recheck_after` is checked again. `fetch`, `fetch_at` and `monotonic` default to
+    None, so doh.https, doh.https_at and time.monotonic are read when each request is made, never when the prover was
+    built: a test or a wrapper that replaces one reaches a default prover too.
     """
 
     def __init__(
@@ -515,12 +528,14 @@ class Prover:
         anchors: list[Any] | None = None,
         recheck: int | None = None,
         monotonic: Callable[[], float] | None = None,
+        fetch_at: doh.FetchAt | None = None,
     ) -> None:
         self.scope_path = scope_path
         # Read once, when the run starts; a broken setting stops the run before any call.
         self.recheck_after = timedelta(minutes=recheck if recheck is not None else recheck_minutes())
         self._anchors = anchors
         self._fetch = fetch
+        self._fetch_at = fetch_at
         self._monotonic = monotonic
         self._now = now
         self._resolvers = resolver_urls
@@ -638,11 +653,14 @@ class Prover:
         return {"attested": False, "range_failed": True, "reason": "; ".join(reasons), **({"unknown": True} if unknown else {})}
 
     def _public_address(self, scope: dict[str, Any], ip: ipaddress.IPv4Address | ipaddress.IPv6Address, ranges: list[str], host: Any) -> dict[str, Any]:
-        """A public address's own proof: a record in its reverse DNS zone, remembered as `address:<address>`.
+        """A public address's own proof: a record in its reverse DNS zone, remembered as `address:<address>`, or the
+        scope's file served from it for the host the call names, remembered as `address:<address>|<host>`.
 
         An attested range around it gives supporting evidence only, whatever its own proof says, so a range the
-        operator's word or the registry stands behind never opens the address. The verdict rests on the reverse zone
-        alone: a refusal counts against the target, and it is unknown only when Knight could not ask the resolvers.
+        operator's word or the registry stands behind never opens the address. The reverse zone is asked first; the
+        file is fetched only when it gives no proof and the host is listed under `authorization.well_known`, and that
+        proof is bound to the host. A refusal counts against the target, and it is unknown only when Knight could ask
+        none of the owners it tried (only_unknown).
         """
         supporting = []
         for entry in ranges:
@@ -660,9 +678,17 @@ class Prover:
         reason = (f"the address {ip} is public, and {ATTEST_LIMIT}; {PUBLIC_PROOF}: a TXT record holding the scope's record value in its "
                   f"reverse DNS zone, or that record served over HTTPS from it for {name or 'the host a call names'}. "
                   f"{REVERSE_CHECKED}{reverse.get('reason') or 'it gave no proof Knight verified'}")
+        unknown = reverse.get("unknown") is True
+        # Knight dials the address for a host the scope lists under well_known, and for no other name.
+        if name and name in {_canonical(h) for h in self._well_known(scope)}:
+            served = self.proof(scope, f"{ADDRESS_KEY}{ip}{SERVED_SEPARATOR}{name}")
+            if served.get("verified") is True and served.get("bound") == "host" and served.get("host") == name:
+                return {**served, **kept}
+            reason += f". {SERVED_CHECKED}{served.get('reason') or 'it gave no proof Knight verified'}"
+            unknown = unknown and served.get("unknown") is True
         if supporting:
             reason += f". The registry match on {', '.join(s['range'] for s in supporting)} is kept as supporting evidence"
-        return {"attested": False, **kept, "reason": reason, **({"unknown": True} if reverse.get("unknown") is True else {})}
+        return {"attested": False, **kept, "reason": reason, **({"unknown": True} if unknown else {})}
 
     def proof(self, scope: dict[str, Any], entry: str, fresh: bool = False) -> dict[str, Any]:
         """The proof for one scope entry, from this run's memory if checked within `recheck_after`.
@@ -948,7 +974,10 @@ class Prover:
         """Check one entry now and record the result, with every lookup, in the audit chain."""
         lookups: list[dict[str, Any]] = []
         now = self._now()
-        if entry.startswith(ADDRESS_KEY):
+        if entry.startswith(ADDRESS_KEY) and SERVED_SEPARATOR in entry:
+            # The file served from an address for one host (_public_address), reached the same way.
+            method, how = "served", self._served
+        elif entry.startswith(ADDRESS_KEY):
             # An address's own proof (_public_address); recheck reaches it here through the key it is remembered under.
             method, how = "reverse_zone", self._address_reverse
         elif is_address(entry):
@@ -981,6 +1010,10 @@ class Prover:
     def _fetcher(self) -> doh.Fetch:
         """The HTTPS client for every request this prover sends: the one it was given, or doh.https as it is now."""
         return self._fetch if self._fetch is not None else doh.https
+
+    def _fetcher_at(self) -> doh.FetchAt:
+        """The HTTPS client that dials one address for a served file: the one it was given, or doh.https_at as it is now."""
+        return self._fetch_at if self._fetch_at is not None else doh.https_at
 
     def _token(self, scope: dict[str, Any]) -> str:
         token = (scope.get("authorization") or {}).get("token")
@@ -1111,24 +1144,49 @@ class Prover:
         return self._reverse_zone(scope, entry.removeprefix(ADDRESS_KEY), now, lookups)
 
     def _well_known_file(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
-        url = f"https://{_canonical(entry)}/.well-known/knight-authorization.txt"
+        url = f"https://{_canonical(entry)}{WELL_KNOWN_PATH}"
+        expires = self._owner_file(scope, url, lambda: self._fetcher()(url, None, {"accept": "text/plain"}), now, lookups, {})
+        # One vantage point and no DNSSEC: weaker than the DNS record, and the record says so.
+        return {"verified": True, "method": "well_known", "name": url, "resolvers": [], "dnssec": "not_applicable", "expires": expires}
+
+    def _served(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
+        """The scope's file fetched from one address for one host listed under well_known (OQ2): bound to that host.
+
+        Knight dials the address and names the host in TLS and the Host header, so the server at the address must
+        hold a certificate valid for the host and serve the owner's record. It opens web calls that name the host.
+        """
+        address, _, host = entry.removeprefix(ADDRESS_KEY).partition(SERVED_SEPARATOR)
+        if host not in {_canonical(h) for h in self._well_known(scope)}:
+            raise AuthorizationError(f"{host} is not listed under authorization.well_known, so Knight fetches no file for it from {address}")
+        url = f"https://{host}{WELL_KNOWN_PATH}"
+        expires = self._owner_file(scope, f"{url} from {address}", lambda: self._fetcher_at()(address, host, WELL_KNOWN_PATH, {"accept": "text/plain"}),
+                                   now, lookups, {"name": url, "address": address})
+        return {"verified": True, "method": "served", "bound": "host", "host": host, "name": f"{url} from {address}", "resolvers": [], "dnssec": "not_applicable", "expires": expires}
+
+    def _owner_file(self, scope: dict[str, Any], shown: str, get: Callable[[], tuple[int, dict[str, str], bytes]], now: datetime,
+                    lookups: list[dict[str, Any]], lookup: dict[str, Any]) -> str:
+        """The expiry of the scope's record in the file `get` fetches, which refusals name as `shown`.
+
+        A host or address that cannot be reached and a request deadline are unknown (ProofUnknown); any other failure,
+        a status other than 200, a file over FILE_LIMIT or a record that does not match refuses.
+        """
+        lookup = {"via": "https", "name": shown, **lookup}
         try:
-            status, _, body = self._fetcher()(url, None, {"accept": "text/plain"})
+            status, _, body = get()
         except doh.DnsError as exc:
-            lookups.append({"via": "https", "name": url, "result": f"error: {exc}"})
+            lookups.append({**lookup, "result": f"error: {exc}"})
             if isinstance(exc, doh.DnsTransportError):
                 raise ProofUnknown(str(exc)) from exc
             raise AuthorizationError(str(exc)) from exc
-        lookups.append({"via": "https", "name": url, "result": f"HTTP {status}"})
+        lookups.append({**lookup, "result": f"HTTP {status}"})
         if status != 200:
-            raise AuthorizationError(f"{url} answered HTTP {status}")
+            raise AuthorizationError(f"{shown} answered HTTP {status}")
         if len(body) > FILE_LIMIT:
-            raise AuthorizationError(f"{url} is larger than {FILE_LIMIT} bytes")
+            raise AuthorizationError(f"{shown} is larger than {FILE_LIMIT} bytes")
         expires, why = match_record(body.decode("utf-8", "replace").splitlines(), summary_sha256(scope), now)
         if why:
-            raise AuthorizationError(f"{url} does not authorize this scope: {why}")
-        # One vantage point and no DNSSEC: weaker than the DNS record, and the record says so.
-        return {"verified": True, "method": "well_known", "name": url, "resolvers": [], "dnssec": "not_applicable", "expires": expires}
+            raise AuthorizationError(f"{shown} does not authorize this scope: {why}")
+        return expires
 
     def _attested(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
         """A scope entry that is an address or range: its reverse zone record when public, else the operator's attestation.

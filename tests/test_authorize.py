@@ -1426,6 +1426,183 @@ def test_a_reverse_zone_proof_opens_a_scan_of_the_address(tmp_path, monkeypatch)
     assert not decision.allow and any("no owner's record in the reverse DNS zone" in r for r in decision.reasons), decision.reasons
 
 
+# --- 3A/4: the scope's record served from the address, for one host (OQ2) ---------------------------------
+# Each test below failed before the served file proof was built, but for the two that guard the other side of a rule
+# (marked): those passed before and pin it.
+
+HOST = "app.example.test"
+SERVED_PATH = "/.well-known/knight-authorization.txt"
+SERVED_URL = f"https://{HOST}{SERVED_PATH}"
+
+
+def served(sc: dict, address: str = ADDR, host: str = HOST, expires: str = "2026-10-20T00:00:00Z") -> dict:
+    """What the server at `address` answers for `host`: the scope's record, one line."""
+    return {(address, host): (200, {}, (value(sc, expires) + "\n").encode())}
+
+
+def test_a_served_file_proves_a_web_call_only():
+    # No reverse zone record, the file served from the address for a host under well_known: bound to that host.
+    sc = letter(well_known=["App.Example.Test"])
+    world = reverse_world(served=served(sc))
+    proof = address_proof(world, sc)
+    assert proof["verified"] is True and proof["method"] == "served" and proof["bound"] == "host" and proof["host"] == HOST
+    assert proof["dnssec"] == "not_applicable" and proof["resolvers"] == [] and proof["expires"] == "2026-10-20T00:00:00Z"
+    assert proof["name"] == f"{SERVED_URL} from {ADDR}" and "reason" not in proof and "attested" not in proof
+    assert world.web.dialled == [(ADDR, HOST, SERVED_PATH)]
+    (check,) = [e["data"] for e in audit.read("eng-1") if e["kind"] == "authorization_check" and e["data"]["method"] == "served"]
+    assert check["entry"] == f"address:{ADDR}|{HOST}"
+    assert check["lookups"] == [{"via": "https", "name": SERVED_URL, "address": ADDR, "result": "HTTP 200"}]
+
+
+def test_a_served_file_for_a_host_not_under_well_known_is_never_fetched():
+    # Guards the other side (passed before): Knight never dials an address for a name the scope did not list for it.
+    sc = letter()
+    world = reverse_world(served=served(sc))
+    proof = address_proof(world, sc)
+    assert proof.get("verified") is not True and world.web.dialled == []
+    # Nor for a call that names the address itself, which names no host.
+    listed = letter(targets=("app.example.test", ADDR), well_known=[HOST])
+    assert address_proof(world, listed, host=ADDR).get("verified") is not True and world.web.dialled == []
+
+
+def test_a_reverse_zone_record_is_asked_first_and_a_served_file_never_fetched_beside_it():
+    # Guards the other side (passed before): a proof bound to the address leaves nothing for a served file to add.
+    sc = letter(well_known=[HOST])
+    world = reverse_world({rec(PTR): [value(sc)]}, served=served(sc))
+    proof = address_proof(world, sc)
+    assert proof["method"] == "reverse_zone" and proof["bound"] == "address" and world.web.dialled == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        ((404, {}, b""), f"{SERVED_URL} from {ADDR} answered HTTP 404"),
+        ((200, {}, b"x" * 5000), "is larger than 4096 bytes"),
+        ((200, {}, b"hello"), "it holds no v=knight1 record"),
+        ("another scope", "it is for a different scope"),
+        ("expired", "it expired at 2026-10-15T11:00:00Z"),
+        (doh.DnsError("www failed its certificate or TLS check"), "failed its certificate or TLS check"),
+    ],
+    ids=["missing", "too large", "no record", "another scope", "expired", "bad certificate"],
+)
+def test_a_served_file_that_is_missing_wrong_or_unsound_is_refused_and_counted(answer, reason):
+    sc = letter(well_known=[HOST])
+    if answer == "another scope":
+        answer = served(letter(("other.example.test",)))[(ADDR, HOST)]
+    elif answer == "expired":
+        answer = served(sc, expires="2026-10-15T11:00:00Z")[(ADDR, HOST)]
+    world = reverse_world(served={(ADDR, HOST): answer})
+    proof = address_proof(world, sc)
+    assert proof.get("verified") is not True and proof["attested"] is False and "unknown" not in proof
+    # The refusal names both ways to prove the address and what each one found.
+    assert reason in proof["reason"] and "no owner's record in the reverse DNS zone" in proof["reason"]
+    assert "Knight fetched the file served from it: " in proof["reason"]
+
+
+def _served_prover(world: World, down_resolvers: bool, host_down: bool) -> authorize.Prover:
+    def fetch(url, body, headers):
+        if down_resolvers and url in (R1, R2):
+            raise doh.DnsTransportError(f"cannot reach {url}: [Errno 61] Connection refused")
+        return world.web(url, body, headers)
+
+    def fetch_at(address, name, path, headers):
+        if host_down:
+            world.web.dialled.append((address, name, path))
+            raise doh.DnsTransportError(f"cannot reach {address}: [Errno 61] Connection refused")
+        return world.web.at(address, name, path, headers)
+
+    return authorize.Prover(fetch=fetch, fetch_at=fetch_at, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors())
+
+
+def test_a_served_file_host_that_cannot_be_reached_is_unknown_only_when_the_reverse_zone_is_too():
+    # A validated "no record" in the reverse zone beside a host Knight could not reach is counted, as a validated
+    # negative beside an unknown domain proof is (only_unknown). Unknown, and uncounted, only when neither could be asked.
+    sc = letter(well_known=[HOST])
+    world = reverse_world(served=served(sc))
+    proof = address_proof(world, sc, prover=_served_prover(world, down_resolvers=False, host_down=True))
+    assert proof.get("verified") is not True and "unknown" not in proof and "cannot reach" in proof["reason"]
+    proof = address_proof(world, sc, prover=_served_prover(world, down_resolvers=True, host_down=True))
+    assert proof["unknown"] is True and proof["attested"] is False
+    # A served file that holds while the resolvers are down proves the address for its host.
+    proof = address_proof(world, sc, prover=_served_prover(world, down_resolvers=True, host_down=False))
+    assert proof["verified"] is True and proof["method"] == "served"
+
+
+def test_a_served_proof_is_remembered_by_scope_address_and_host():
+    sc = letter(targets=("app.example.test", "www.example.test"), well_known=[HOST, "www.example.test"])
+    world = reverse_world(served={**served(sc), **served(sc, host="www.example.test")})
+    prover = world.prover()
+    assert address_proof(world, sc, prover=prover)["host"] == HOST
+    assert address_proof(world, sc, prover=prover)["host"] == HOST
+    assert world.web.dialled == [(ADDR, HOST, SERVED_PATH)]
+    # Another host at the same address is another proof: the file it serves speaks for that name alone.
+    assert address_proof(world, sc, host="www.example.test", prover=prover)["host"] == "www.example.test"
+    assert world.web.dialled == [(ADDR, HOST, SERVED_PATH), (ADDR, "www.example.test", SERVED_PATH)]
+
+
+def test_a_deleted_served_file_stops_a_batch(monkeypatch):
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
+    sc = letter(well_known=[HOST])
+    world = reverse_world(served=served(sc))
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    prover = world.prover()
+    assert address_proof(world, sc, prover=prover)["verified"] is True
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(sc))
+    prover.on_revoke = cred.revoke
+    world.web.served.clear()
+    deleted = world.clock[0]
+    renewals = 0
+    while cred.revoked_reason is None and renewals < 20:
+        renewals += 1
+        world.clock[0] = deleted + renewals * credential.RENEW_EVERY
+        cred.renew()
+    assert world.clock[0] - deleted <= prover.recheck_after + credential.RENEW_EVERY
+    assert f"the owner's proof for address:{ADDR}|{HOST} no longer holds: {SERVED_URL} from {ADDR} answered HTTP 404" in cred.revoked_reason
+    assert killed == ["eng-1"]
+    assert [e["entry"] for e in _kinds("authorization_revoked")] == [f"address:{ADDR}|{HOST}"]
+
+
+def test_a_default_prover_reaches_doh_https_at_as_it_is_when_it_asks(monkeypatch):
+    # As with fetch: the served file client is read when the request is made, so a wrapper that replaces it reaches a
+    # prover built before it did.
+    sc = letter(well_known=[HOST])
+    world = reverse_world()
+    prover = authorize.Prover(fetch=world.web, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors())
+    asked = []
+    monkeypatch.setattr(doh, "https_at", lambda address, name, path, headers: asked.append((address, name, path)) or served(sc)[(ADDR, HOST)])
+    assert address_proof(world, sc, prover=prover)["method"] == "served" and asked == [(ADDR, HOST, SERVED_PATH)]
+
+
+def test_cli_record_says_the_well_known_file_served_from_the_address_proves_it_for_web_calls(tmp_path, capsys):
+    sc = letter(well_known=[HOST])
+    path, _ = write_scope(tmp_path, sc)
+    assert cli.main(["authorize", "record", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert f"https://{HOST}{SERVED_PATH}" in out
+    assert "served from the address Knight connects to for it, the same file proves that address for web calls that name the host" in out
+
+
+@needs_opa
+def test_a_served_file_opens_a_web_call_naming_the_host_and_never_a_scan(tmp_path, monkeypatch):
+    # The served half of OQ2 end to end: the gate opens a one port web call that names the host and refuses a scan by
+    # address, saying why. The scope names the address too, since 203.0.113.0/24 is documentation space the gate opens
+    # only when a target covers it.
+    sc = letter(targets=("app.example.test", ADDR), well_known=[HOST])
+    path, pub = write_scope(tmp_path, sc)
+    verified = scope.verify(path, pub)
+    world = reverse_world(served=served(sc))
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    prover = world.prover()
+    attached = prover.attach_address(prover.attach(verified, HOST), ADDR, host=HOST)
+    fetch = {"engagement": "eng-1", "run_id": "r1", "lane": "web", "tool": "scrapling", "profile": "fetch", "egress_port": 443, "target": HOST, "resolved_address": ADDR, "inputs": {"scheme": "https", "port": 443}}
+    decision = gate.ask(fetch, attached)
+    assert decision.allow, decision.reasons
+    scan = {"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": HOST, "resolved_address": ADDR, "inputs": {"port_profile": "top100"}}
+    decision = gate.ask(scan, attached)
+    assert not decision.allow and any(f'opens web calls that name "{HOST}" only' in r for r in decision.reasons), decision.reasons
+
+
 # --- client co-signature -----------------------------------------------------------------
 
 

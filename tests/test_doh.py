@@ -797,6 +797,9 @@ def test_a_missing_anchor_file_is_refused(tmp_path):
 # --- the HTTPS client ------------------------------------------------------------
 
 
+SERVED_NAME = "www.example.test"
+
+
 def _certificate(tmp_path: Path) -> tuple[Path, Path]:
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -809,7 +812,8 @@ def _certificate(tmp_path: Path) -> tuple[Path, Path]:
     cert = (
         x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
         .serial_number(1).not_valid_before(datetime.now(UTC) - timedelta(days=1)).not_valid_after(datetime.now(UTC) + timedelta(days=1))
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+        # www.example.test resolves nowhere, so a request that reaches the server under that name dialled the address.
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost"), x509.DNSName(SERVED_NAME), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .sign(key, hashes.SHA256())
     )
@@ -836,6 +840,11 @@ def server(tmp_path, monkeypatch):
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b"x" * (doh.DOH_LIMIT + 10))
+            elif self.path == "/host":
+                # The name the request asked for, as the server saw it.
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(self.headers.get("Host", "").encode())
             elif self.path == "/ok":
                 length = int(self.headers.get("content-length") or 0)
                 body = self.rfile.read(length)
@@ -1737,3 +1746,111 @@ def test_a_changed_ca_bundle_is_a_dns_error_not_a_crash(server, monkeypatch, rea
     with pytest.raises(doh.DnsError, match="cacert.pem") as caught:
         doh.https(base + "/ok")
     assert not isinstance(caught.value, doh.DnsTransportError)
+
+
+# --- 3A/4: a file served from one address, for one name (OQ2) ---------------------------------------------------
+# Each test below failed before doh.https_at was built.
+
+
+def _port(base: str) -> int:
+    return int(base.rstrip("/").rsplit(":", 1)[1].split("/")[0])
+
+
+def test_https_at_dials_the_address_and_names_the_host_in_tls_and_the_request(server, monkeypatch, real_https):
+    # www.example.test resolves nowhere, so an answer proves the request went to the address it was given, and the
+    # certificate was checked for the name, not the address.
+    base, cert = server
+    trust(monkeypatch, cert)
+    status, _, body = doh.https_at("127.0.0.1", SERVED_NAME, "/host", port=_port(base))
+    assert (status, body) == (200, SERVED_NAME.encode())
+    status, headers, _ = doh.https_at("127.0.0.1", SERVED_NAME, "/redirect", port=_port(base))
+    assert status == 302 and headers["location"] == "https://elsewhere.test/"
+    with pytest.raises(doh.DnsError, match="more than"):
+        doh.https_at("127.0.0.1", SERVED_NAME, "/big", port=_port(base))
+
+
+def test_https_at_refuses_a_certificate_not_valid_for_the_name(server, monkeypatch, real_https):
+    # The certificate is valid for 127.0.0.1 and for SERVED_NAME; the name asked for is neither, so the server cannot
+    # speak for it, whatever address it holds. The server picks its certificate, so the refusal counts.
+    base, cert = server
+    trust(monkeypatch, cert)
+    with pytest.raises(doh.DnsError, match="certificate") as caught:
+        doh.https_at("127.0.0.1", "other.example.test", "/host", port=_port(base))
+    assert not isinstance(caught.value, doh.DnsTransportError)
+
+
+def test_https_at_trusts_only_the_pinned_bundle(server, monkeypatch, real_https):
+    # The served file proof never trusts the machine's store, so SSL_CERT_FILE and SSL_CERT_DIR add no authority
+    # (07 NET-03, T-102). The local test authority is trusted only through the seam a test sets.
+    base, cert = server
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    monkeypatch.setenv("SSL_CERT_DIR", str(cert.parent))
+    with pytest.raises(doh.DnsError, match="failed its certificate or TLS check"):
+        doh.https_at("127.0.0.1", SERVED_NAME, "/host", port=_port(base))
+
+
+def test_https_at_turns_every_failure_in_its_worker_into_a_dns_error(server, monkeypatch, real_https):
+    base, _ = server
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("not a DnsError")
+
+    with monkeypatch.context() as m:
+        m.setattr(doh, "_request", broken)
+        with pytest.raises(doh.DnsError, match="RuntimeError: not a DnsError"):
+            doh.https_at("127.0.0.1", SERVED_NAME, "/host", port=_port(base))
+    from knight import trust
+
+    monkeypatch.setitem(trust.PINNED, "cacert.pem", "0" * 64)
+    with pytest.raises(doh.DnsError, match="cacert.pem") as caught:
+        doh.https_at("127.0.0.1", SERVED_NAME, "/host", port=_port(base))
+    assert not isinstance(caught.value, doh.DnsTransportError)
+
+
+def test_https_at_is_cut_off_at_the_deadline_and_an_unreachable_address_is_transport(raw_tls, monkeypatch, real_https):
+    import socket as sk
+
+    with sk.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        closed = s.getsockname()[1]
+    with pytest.raises(doh.DnsTransportError, match="cannot reach"):
+        doh.https_at("127.0.0.1", SERVED_NAME, "/", port=closed)
+    url, cert, state = raw_tls
+    state["mode"] = "silent"
+    trust(monkeypatch, cert)
+    monkeypatch.setattr(doh, "DEADLINE_SECONDS", 1)
+    monkeypatch.setattr(doh, "TIMEOUT_SECONDS", 2)
+    with pytest.raises(doh.DnsTransportError, match="did not answer within 1 seconds"):
+        doh.https_at("127.0.0.1", "localhost", "/", port=_port(url))
+
+
+@pytest.mark.parametrize(
+    ("address", "name", "path", "reason"),
+    [
+        ("www.example.test", SERVED_NAME, "/", "is not an IP address"),
+        ("127.0.0.1", "127.0.0.1", "/", "is not a host name"),
+        ("127.0.0.1", "user@www.example.test", "/", "is not a host name"),
+        ("127.0.0.1", "www.example.test:8443", "/", "is not a host name"),
+        ("127.0.0.1", SERVED_NAME, "relative", "must start with /"),
+        ("127.0.0.1", SERVED_NAME, "/a b", "must start with /"),
+    ],
+)
+def test_https_at_refuses_what_it_cannot_dial_as_asked_before_any_connection(monkeypatch, address, name, path, reason, real_https):
+    # A name is never resolved and an address never stands for a name, so neither can carry the request elsewhere.
+    def cut(*args, **kwargs):
+        pytest.fail("a request was sent")
+
+    monkeypatch.setattr(doh, "_request", cut)
+    with pytest.raises(doh.DnsError, match=reason):
+        doh.https_at(address, name, path)
+
+
+def test_a_unit_test_that_reaches_a_real_served_file_fails(monkeypatch):
+    # The guard in tests/conftest.py stands in front of https_at as it does for https, so no unit test dials a real
+    # address for a served file. The request under the client is cut off, so a run without the guard fails on the cut.
+    def cut(*args, **kwargs):
+        raise doh.DnsError("the unguarded client was called")
+
+    monkeypatch.setattr(doh, "_request", cut)
+    with pytest.raises(pytest.fail.Exception, match="served file"):
+        doh.https_at("192.0.2.1", SERVED_NAME, "/.well-known/knight-authorization.txt")

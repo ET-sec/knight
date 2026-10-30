@@ -44,6 +44,12 @@ this module; the policy gate has no network.
 (`trust.context`), never the machine's store, so `SSL_CERT_FILE` and
 `SSL_CERT_DIR` cannot add one (07 NET-03, threat T-102).
 
+`https_at` sends one request the same way to one address, never resolving
+the name it asks for: it connects to the address, and the TLS handshake (the
+server name and the certificate check) and the Host header carry the name,
+so only a server holding a certificate valid for that name answers. The
+owner's served file proof uses it (authorize.py, decision 0014, OQ2).
+
 Acronyms: Domain Name System (DNS), DNS Security Extensions (DNSSEC),
 Hypertext Transfer Protocol Secure (HTTPS), Request for Comments (RFC),
 Delegation Signer (DS), name server (NS), start of authority (SOA), text
@@ -61,6 +67,7 @@ import contextlib
 import functools
 import http.client
 import ipaddress
+import re
 import socket
 import ssl
 import threading
@@ -92,6 +99,14 @@ from knight import trust
 
 # Fetch(url, body, headers) -> (HTTP status, response headers, body). The default sends HTTPS only.
 Fetch = Callable[[str, bytes | None, dict[str, str]], tuple[int, dict[str, str], bytes]]
+# FetchAt(address, name, path, headers) -> the same, for a GET sent to one address in the name's place (https_at).
+FetchAt = Callable[[str, str, str, dict[str, str]], tuple[int, dict[str, str], bytes]]
+HTTPS_PORT = 443
+# The name https_at asks for: DNS labels of letters, digits and hyphens, never an address and never anything a URL would
+# read as a user, a port or a path.
+HOST_NAME = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", re.IGNORECASE)
+# The path https_at asks for: printable ASCII from a slash, no space.
+REQUEST_PATH = re.compile(r"/[!-~]*")
 
 # RFC 9276: NSEC3 iteration counts above this are refused, as validators do.
 NSEC3_MAX_ITERATIONS = 150
@@ -145,20 +160,43 @@ class _Tracked(http.client.HTTPSConnection):
         self._holder["sock"] = self.sock
 
 
+class _Dialled(_Tracked):
+    """A tracked HTTPS connection to one address: the URL's host is never resolved, and still names the server in TLS.
+
+    http.client opens its TCP connection through `_create_connection`, and then wraps it with the URL's host as the
+    server name, which the context checks the certificate against. Only the address it dials changes here.
+    """
+
+    def __init__(self, *args: Any, address: str, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._address = address
+        self._create_connection = self._dial
+
+    def _dial(self, where: tuple[str, int], *args: Any, **kwargs: Any) -> socket.socket:
+        return socket.create_connection((self._address, where[1]), *args, **kwargs)
+
+
 class _TrackedHTTPS(urllib.request.HTTPSHandler):
-    def __init__(self, holder: dict[str, Any]) -> None:
+    def __init__(self, holder: dict[str, Any], address: str | None = None) -> None:
         super().__init__(context=trust.context(CA_FILE))
         self._holder = holder
+        self._address = address
 
     def https_open(self, req):  # noqa: ANN001 - urllib's signature
-        return self.do_open(functools.partial(_Tracked, holder=self._holder), req, context=self._context)
+        if self._address is None:
+            connection = functools.partial(_Tracked, holder=self._holder)
+        else:
+            connection = functools.partial(_Dialled, holder=self._holder, address=self._address)
+        return self.do_open(connection, req, context=self._context)
 
 
-def _request(url: str, body: bytes | None, headers: dict[str, str], limit: int, holder: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
+def _request(url: str, body: bytes | None, headers: dict[str, str], limit: int, holder: dict[str, Any], address: str | None = None) -> tuple[int, dict[str, str], bytes]:
     request = urllib.request.Request(url, data=body, headers=headers, method="POST" if body is not None else "GET")
     # An empty ProxyHandler: a proxy named in the environment would carry every resolver, proof and registry request
     # through a host Knight never chose.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _TrackedHTTPS(holder))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _TrackedHTTPS(holder, address))
+    if address is not None:
+        url = f"{url} from {address}"
     try:
         with opener.open(request, timeout=TIMEOUT_SECONDS) as resp:
             data = resp.read(limit + 1)
@@ -186,17 +224,42 @@ def https(url: str, body: bytes | None = None, headers: dict[str, str] | None = 
     """One HTTPS request with certificate checks, no proxy, no redirects followed, a size cap and a whole-request deadline. Failures raise DnsError."""
     if not url.startswith("https://"):
         raise DnsError(f"{url} is not an HTTPS address")
+    return _bounded(url, lambda holder: _request(url, body, headers or {}, limit, holder))
+
+
+def https_at(address: str, name: str, path: str, headers: dict[str, str] | None = None, limit: int = DOH_LIMIT, port: int = HTTPS_PORT) -> tuple[int, dict[str, str], bytes]:
+    """A GET for `https://<name><path>` sent to `address` alone, as `https` sends one: the same trust, checks and deadline.
+
+    The name is never resolved: Knight connects to the address it was given, and the certificate must be valid for the
+    name, which the TLS server name and the Host header carry. `port` is for a test's local server; Knight dials 443.
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        raise DnsError(f"{address!r} is not an IP address; https_at dials an address and never resolves a name") from None
+    if not isinstance(name, str) or not HOST_NAME.fullmatch(name) or re.fullmatch(r"[0-9.]+", name):
+        raise DnsError(f"{name!r} is not a host name https_at can ask for")
+    if not isinstance(path, str) or not REQUEST_PATH.fullmatch(path):
+        raise DnsError(f"the path {path!r} must start with / and hold printable characters and no space")
+    url = f"https://{name}{'' if port == HTTPS_PORT else f':{port}'}{path}"
+    # The Host header names the host alone, as a request to port 443 would, whatever port a test dials.
+    sent = {k: v for k, v in (headers or {}).items() if k.lower() != "host"} | {"Host": name}
+    return _bounded(f"{url} from {ip}", lambda holder: _request(url, None, sent, limit, holder, address=str(ip)))
+
+
+def _bounded(shown: str, send: Callable[[dict[str, Any]], tuple[int, dict[str, str], bytes]]) -> tuple[int, dict[str, str], bytes]:
+    """Run `send` in a worker the caller waits on for DEADLINE_SECONDS at most; every failure reaches the caller as a DnsError."""
     holder: dict[str, Any] = {}
 
     def work() -> None:
         try:
-            holder["result"] = _request(url, body, headers or {}, limit, holder)
+            holder["result"] = send(holder)
         except DnsError as exc:
             holder["error"] = exc
         # Anything else (a changed CA bundle is a TrustError) once ended the worker with no result and the caller with a
         # KeyError. It is a plain DnsError: Knight's own data failed, which no retry against another host would mend.
         except Exception as exc:  # noqa: BLE001 - every failure in the worker reaches the caller as a DnsError
-            holder["error"] = DnsError(f"{url}: {type(exc).__name__}: {exc}")
+            holder["error"] = DnsError(f"{shown}: {type(exc).__name__}: {exc}")
 
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
@@ -207,7 +270,7 @@ def https(url: str, body: bytes | None = None, headers: dict[str, str] | None = 
             # Wakes the worker out of a blocked read; it then ends on its own.
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-        raise DnsTransportError(f"{url} did not answer within {DEADLINE_SECONDS} seconds")
+        raise DnsTransportError(f"{shown} did not answer within {DEADLINE_SECONDS} seconds")
     if "error" in holder:
         raise holder["error"]
     return holder["result"]

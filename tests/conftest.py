@@ -57,7 +57,9 @@ a test that needs answers passes a fakedns World's fetch, and a test of the
 HTTPS client itself asks for `real_https` and talks to a TLS server on this
 machine. Only the tests in tests/test_doh_live.py, run with
 KNIGHT_LIVE_DNS=1, reach the real client, each through its own skipif
-marker.
+marker. `knight.doh.https_at`, which dials one address for an owner's served
+file, fails every test the same way, live DNS tests included, unless the
+test asks for `real_https`.
 
 No test reads this machine's root-owned anchor, /etc/knight/anchor.toml
 (src/knight/anchor.py): `_no_anchor` points `anchor.anchor_path` at a file
@@ -93,6 +95,7 @@ REAL_LANES = daemons.lanes
 REAL_KNIGHT_RE = daemons.knight_re
 REAL_IDENTITY = container.Docker.identity
 REAL_HTTPS = doh.https
+REAL_HTTPS_AT = doh.https_at
 REAL_OPA_PATH = opa.path
 TEST_DAEMON = daemons.Daemon("test", "unix:///knight-test/docker.sock")
 # What the test daemon says about itself: rootful, as Docker Desktop is, so exploit and capture class work is refused on it.
@@ -184,6 +187,8 @@ def _test_daemon(request, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_resolver_reached(request, monkeypatch):
+    # No live test dials an owner's server, so this guard stands for every test.
+    monkeypatch.setattr(doh, "https_at", _unstubbed("doh", "https_at", what="an owner's served file at an address", hint="pass a fakedns World's prover, whose fetch_at answers from its served files, or ask for real_https to test the client against a local TLS server"))
     if live_dns_test(request.node):
         return
     monkeypatch.setattr(doh, "https", _unstubbed("doh", "https", what="a DNS over HTTPS resolver", hint="pass a fakedns World's fetch, or ask for real_https to test the client against a local TLS server"))
@@ -331,8 +336,9 @@ def real_identity(monkeypatch):
 
 @pytest.fixture
 def real_https(monkeypatch):
-    """The real doh.https, for a test of the HTTPS client itself against a TLS server on this machine."""
+    """The real doh.https and doh.https_at, for a test of the HTTPS client itself against a TLS server on this machine."""
     monkeypatch.setattr(doh, "https", REAL_HTTPS)
+    monkeypatch.setattr(doh, "https_at", REAL_HTTPS_AT)
 
 
 @pytest.fixture
