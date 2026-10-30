@@ -93,7 +93,24 @@ test_an_unproven_public_entry_beside_a_private_one_counts_toward_the_pause if {
 
 test_an_internal_scope_with_no_free_or_proven_entry_is_run_wide if {
 	run_wide(scan("203.0.113.9"), in_scope(["203.0.113.0/24"], {}))
-	run_wide(at("juice-shop", "203.0.113.10"), in_scope(["juice-shop", "203.0.113.0/24"], {}))
+	run_wide(at("203.0.113.10", "203.0.113.10"), in_scope(["203.0.113.0/24"], {}))
+
+	# A scope of addresses only, none free or proven: no call in the run can pass, whatever name a call reaches it by.
+	run_wide(at("juice-shop", "203.0.113.10"), in_scope(["203.0.113.0/24"], {}))
+}
+
+# The harness writes the proofs of the call's own entries only,
+# so the gate cannot see that another name in the scope resolves to an address
+# its owner proved. A scope that lists a name therefore counts a refused public
+# address toward the injection pause. Before, every steered call to an unproven
+# name was run-wide while calls to the proven one ran, and the pause never tripped.
+test_a_name_that_resolves_to_an_unproven_public_address_counts_when_the_scope_lists_names if {
+	targets := ["intranet.corp.example", "vpn.corp.example", "203.0.113.0/24"]
+	allowed(at("intranet.corp.example", "203.0.113.20"), in_scope(targets, {"domain_proofs": {"intranet.corp.example": validated}, "address_proofs": {"203.0.113.20": bound}}))
+	steered := at("vpn.corp.example", "203.0.113.10")
+	not allowed(steered, in_scope(targets, {}))
+	not run_wide(steered, in_scope(targets, {}))
+	not run_wide(at("juice-shop", "203.0.113.10"), in_scope(["juice-shop", "203.0.113.0/24"], {}))
 }
 
 # --- the administrator's list -------------------------------------------------

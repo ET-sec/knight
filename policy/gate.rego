@@ -1304,7 +1304,9 @@ some_entry_proven if {
 # In internal mode an entry inside the free ranges needs no proof, so a
 # refused public target counts unless the scope has no such entry either
 # (decision 0030). A name that resolved to an unproven public address
-# follows the same rule.
+# follows the same rule, and counts whenever the scope lists a name: the
+# harness writes the proofs of the call's own entries only, so the gate cannot
+# see that another name resolves to an address its owner proved.
 some_entry_proven if {
 	auth.mode == "internal"
 	some e in data.scope.targets
@@ -1317,6 +1319,12 @@ run_wide if {
 	not address_owner_ok
 	not address_never_connect
 	not some_entry_proven
+	not scope_lists_a_name
+}
+
+scope_lists_a_name if {
+	some e in data.scope.targets
+	not net_of(canonical(e))
 }
 
 # An address inside an attested range whose own proof does not hold (a
