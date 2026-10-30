@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -120,6 +121,26 @@ def test_a_plan_is_not_recorded_when_the_chain_moved_while_planning(home, tmp_pa
     with pytest.raises(decision.DecisionError, match="moved while planning"):
         decision.record_plan(doc, "x.json")
     assert kinds() == ["note"]
+
+
+def test_the_first_plan_after_the_administrators_list_changes_is_recorded(home, tmp_path, keys, monkeypatch):
+    # Preflight wrote the administrator's list into the chain after the plan read its head, so the
+    # first plan after the list was set or changed was refused as "the audit chain moved while planning".
+    from knight import passkey
+
+    folder = tmp_path / "etc-knight"
+    folder.mkdir(mode=0o755)
+    admin = folder / "knight.toml"
+    admin.write_text('[internal]\nranges = ["198.51.100.0/24"]\n')
+    monkeypatch.setattr(passkey, "admin_path", lambda: admin)
+    monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
+    path = signed(tmp_path, keys, targets=["b.lab.test", "a.lab.test"], authorization={"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
+    decision.record_plan(plan.make("lab-001", path, keys[1]), "x.json")
+    # The administrator's file also carries the passkey policy, which the chain records on its own.
+    assert [k for k in kinds() if k != "passkey_policy"] == ["internal_ranges", "plan"]
+    admin.write_text('[internal]\nranges = ["198.51.100.0/24", "192.0.2.0/24"]\n')
+    decision.record_plan(plan.make("lab-001", path, keys[1]), "y.json")
+    assert [k for k in kinds() if k != "passkey_policy"] == ["internal_ranges", "plan", "internal_ranges", "plan"]
 
 
 def test_planning_twice_is_fine_because_a_plan_record_changes_nothing(home, tmp_path, keys, capsys):

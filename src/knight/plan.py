@@ -693,6 +693,11 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         raise PlanError(f"the scope window cannot be read: {exc}") from exc
     if not start <= datetime.now(UTC) <= end:
         raise PlanError(f"now is outside the signed window {window['start']} to {window['end']}; no call could run")
+    prover = authorize.Prover()
+    if prover.internal(verified):
+        # The administrator's list goes into the chain when it changed, before the plan reads the chain's head, so
+        # the preflight's own reading never makes this plan stale (decision 0030).
+        prover.admin_ranges(verified)
     if not audit.chain_path(engagement).exists():
         # No call has run yet: plan from the scope alone.
         g: dict[str, Any] = {"nodes": [], "edges": [], "done": [], "failed": [], "chain_head": None}
@@ -711,7 +716,6 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         "weights": load_weights(weights_path),
         "advisor_proposals": [],
     }
-    prover = authorize.Prover()
     doc = _assemble(engagement, recorded)
     # Outside the plan hash: it records which gate approved the candidates, not part of the decision.
     gate_preflight = preflight(doc, verified, prover)
