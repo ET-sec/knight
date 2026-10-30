@@ -629,15 +629,21 @@ def _listed_names(scope: dict[str, Any]) -> list[str]:
     return sorted({v.lower().rstrip(".") for k in ("domains", "hostnames") for v in (subjects.get(k) if isinstance(subjects.get(k), list) else []) if isinstance(v, str)})
 
 
+def parser_name(tool: str) -> str:
+    """The name of the osint_parse function that reads a source's replies: _facts runs it and the OSINT record names it."""
+    return {"mail_posture": "mail_posture_v1", "crtsh": "crtsh_json_v1"}.get(tool, "rdap_json_v1")
+
+
 def _facts(tool: str, envs: list[dict[str, Any]], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor, under: list[str] | None = None) -> dict[str, Any]:
     # Whatever arrived is parsed, a reply cut off at its deadline included; the parser refuses what does not hold together.
     answered = {e["question"]: e["body"] for e in envs if e["status"] == 200 and e["body"] is not None}
-    if tool == "mail_posture":
+    name = parser_name(tool)
+    if name == "mail_posture_v1":
         return osint_parse.mail_posture_v1(answered, subject, selectors, red)
     if not answered:
         return {"facts": [], "counts": {}}
     body = next(iter(answered.values()))
-    if tool == "crtsh":
+    if name == "crtsh_json_v1":
         return osint_parse.crtsh_json_v1(body, subject, red, under or [subject])
     return osint_parse.rdap_json_v1(body, subject, kind, red)
 
@@ -1067,6 +1073,8 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         "engagement": engagement,
         "run_id": call["run_id"],
         "source": call["tool"],
+        # The parser _facts ran on the reply; the facts entry covers it through the record's hash.
+        "parser": parser_name(call["tool"]),
         "subject_kind": kind,
         "subject": call["subject"],
         "destination": call["destination"],

@@ -1446,6 +1446,19 @@ def test_an_undeclared_field_is_a_harness_failure_not_a_target_one(verified, hom
     assert result.failure_class not in (None, failure.TARGET_CAUSED) and result.failure_class not in failure.COUNTED
 
 
+@pytest.mark.parametrize(("output", "status"), [(NMAP_XML, "done"), (b"<not-nmap/>", "failed")], ids=["parsed", "refused"])
+def test_the_run_record_names_the_parser(verified, home, monkeypatch, output, status):
+    # The record names the parser that read the output, a call whose parse failed included; the chain entry covers it
+    # through the record's hash and carries no key of its own for it.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: output
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == status, result.reasons
+    assert json.loads(result.record.read_text())["parser"] == "nmap_xml_v1"
+    assert "parser" not in records.chain("lab-001")[-1]["data"]
+
+
 @needs_opa
 @pytest.mark.parametrize(("raised", "kind"), [(subprocess.TimeoutExpired(["docker"], 900), "knight_timeout"), (run.RunError("`docker` is not on PATH"), "harness")])
 def test_a_container_knight_killed_or_could_not_start_is_knights_failure(verified, home, docker, monkeypatch, raised, kind):

@@ -725,6 +725,22 @@ def test_a_fetcher_line_with_invalid_utf8_is_refused():
         osint.envelopes(line.replace(b"%.example", b"%.ex\xffample"))
 
 
+@pytest.mark.parametrize(("tool", "question", "body", "parser"), [
+    ("crtsh", "certificates for %.example.com", "crtsh_example.json", "crtsh_json_v1"),
+    ("rdap", "domain example.com", "rdap_domain_example.json", "rdap_json_v1"),
+    ("mail_posture", "MX example.com", None, "mail_posture_v1"),
+], ids=["crtsh", "rdap", "mail_posture"])
+def test_the_osint_record_names_the_parser_that_read_the_reply(signed, box, monkeypatch, tool, question, body, parser):
+    # The gate is stubbed so the test runs without OPA; the record names the parser osint._facts ran on the reply.
+    monkeypatch.setattr(osint.gate, "ask", lambda c, s: osint.gate.Decision(True, []))
+    box.outputs = [envelope(question, fixture(body) if body else dns_answers()[question])]
+    result = go(box, call(tool=tool), verified(signed))
+    assert result.status == "done", result.reasons
+    assert json.loads(result.record.read_text())["parser"] == parser == osint.parser_name(tool)
+    # The facts entry covers the name through the record's hash and carries no key of its own for it.
+    assert "parser" not in entries(osint.FACTS)[-1]
+
+
 @needs_opa
 def test_parser_refusal_writes_no_record(signed, box):
     box.outputs = [envelope("certificates for %.example.com", b'{"not": "a list"}')]

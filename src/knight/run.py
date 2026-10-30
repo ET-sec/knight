@@ -1190,6 +1190,8 @@ def _execute(
     elif prof.data.get("parser"):
         try:
             entry = parsers.get(prof.data["parser"])
+            # Named before the parse, so a call whose output is refused names its parser too; the chain entry covers it through the record's hash.
+            extra["parser"] = entry.name
             # Through the registry, so every record is checked against its parser's declared fields before anything reads it.
             records = parsers.parse(entry.name, proc.stdout)
             fields = loot.FIELDS.get(entry.name)
