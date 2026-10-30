@@ -5,7 +5,11 @@ engagement keeps file custody (tests/conftest.py), so its wrapped root is a file
 beside it shows that closing one leaves the other whole.
 """
 
+import contextlib
 import json
+import os
+import secrets
+import warnings
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -452,3 +456,48 @@ def test_close_refuses_a_key_kept_under_a_custody_that_cannot_destroy_it(home, t
         closed(ENGAGEMENT, keys, verified)
     assert (audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))) == before
     assert (records.keys_dir(ENGAGEMENT) / keystore.WRAPPED).exists() == (kind == "file")
+
+
+@contextlib.contextmanager
+def live_call(engagement):
+    """A call id whose lease another process holds for the length of the block, as a knight run mid-call does."""
+    from knight import reconcile
+
+    call_id = secrets.token_hex(16)
+    held_r, held_w = os.pipe()
+    done_r, done_w = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        try:
+            with reconcile.lease(engagement, call_id):
+                os.write(held_w, b"1")
+                os.read(done_r, 1)
+        finally:
+            os._exit(0)
+    try:
+        assert os.read(held_r, 1) == b"1"
+        yield call_id
+    finally:
+        os.write(done_w, b"1")
+        os.waitpid(pid, 0)
+
+
+def test_close_refuses_while_a_call_holds_its_lease(home, tmp_path, keys, idle_daemons):
+    # Failed before its fix: a halt that reached the daemon closes the call's start in the chain while
+    # the knight run process still holds the call's lease and is about to write its record, so close shredded the store
+    # and that process put it back with a call entry after engagement_closed.
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    with live_call(ENGAGEMENT) as call_id:
+        audit.append(ENGAGEMENT, audit.CALL_STARTED, {"call_id": call_id, "run_id": "r2", "lane": "scout", "tool": "nmap"})
+        halted(ENGAGEMENT)
+        assert audit.open_starts(audit.entries(ENGAGEMENT)) == []
+        before = audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))
+        with pytest.raises(audit.AuditError, match=f"call {call_id} of engagement {ENGAGEMENT} still runs in a live "
+                                                   "process, which holds its lease; wait for it to return"):
+            closed(ENGAGEMENT, keys, verified)
+        assert (audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))) == before
+    # Once that process has returned, its lease is free and close goes on.
+    assert closed(ENGAGEMENT, keys, verified).entry["kind"] == audit.CLOSED

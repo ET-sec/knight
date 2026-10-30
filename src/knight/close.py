@@ -1,7 +1,7 @@
 """knight engagement close: shred a halted engagement's evidence for good, and keep its audit chain.
 
 Close is one way. It is refused unless the engagement is halted, its verified chain holds no open call start and no
-open claim, no legal hold stands (audit.legal_hold), its records were sealed (`knight evidence migrate`), and its key
+open claim, no process holds the lease of one of its calls (reconcile.lease), no legal hold stands (audit.legal_hold), its records were sealed (`knight evidence migrate`), and its key
 is kept under a custody kind that can destroy it. The operator signs a statement naming the chain head, with a
 passkey beside the key file when the scope's `approval_signers` ask for one, as for a resume.
 
@@ -31,7 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from knight import audit, decision, keystore, paths, records
+from knight import audit, daemons, decision, keystore, paths, reconcile, records
 
 # The custody kinds a key can be kept under, by the name its `evidence_key` entry records.
 CUSTODIES: dict[str, type[keystore.Custody]] = {keystore.FileCustody.kind: keystore.FileCustody,
@@ -206,6 +206,22 @@ def _shred(entries: list[dict[str, Any]]) -> dict[str, Any]:
     return {"status": "complete"}
 
 
+def _live_call(engagement: str) -> str | None:
+    """The id of a call whose lease a live process holds (reconcile.lease), or None.
+
+    A halt that reached the daemon closes a call's start in the chain while the process that runs the call may still
+    be on its way to writing the call's record and entry; its lease is held until it returns.
+    """
+    folder = records.home() / "leases" / engagement
+    for path in sorted(folder.iterdir()) if folder.is_dir() else []:
+        if not daemons.CALL_ID.fullmatch(path.name):
+            continue
+        with reconcile.try_lease(engagement, path.name) as free:
+            if not free:
+                return path.name
+    return None
+
+
 def _refusal(engagement: str, entries: list[dict[str, Any]], public_key: Path) -> str | None:
     """Why the engagement may not be closed now, or None. `entries` must come from a verified read."""
     if not audit.halted(engagement):
@@ -216,6 +232,10 @@ def _refusal(engagement: str, entries: list[dict[str, Any]], public_key: Path) -
     if starts:
         return (f"the call started at audit chain entry {starts[0]['seq']} is still open; run knight reconcile {engagement}, "
                 "or halt again to reach its daemon, then close")
+    live = _live_call(engagement)
+    if live is not None:
+        return (f"call {live} of engagement {engagement} still runs in a live process, which holds its lease; wait for it "
+                f"to return, or, once that process has ended, run knight reconcile {engagement}, then close")
     claims = decision.open_claims(entries)
     if claims:
         return (f"the claim at audit chain entry {claims[0]['seq']} is still open; run knight reconcile {engagement}, or "
