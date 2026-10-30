@@ -522,8 +522,9 @@ def _run(args: argparse.Namespace) -> int:
     # One prover per run: owner proofs are checked at the first call to each target and again once they are due.
     prover = authorize.Prover(Path(args.scope))
     if args.calls:
+        calls = _load_calls(Path(args.calls))
         results = dispatch.execute_many(
-            _load_calls(Path(args.calls)),
+            calls,
             verified,
             Path(args.pub),
             workers=args.workers,
@@ -534,6 +535,8 @@ def _run(args: argparse.Namespace) -> int:
             recheck=lambda: prover.recheck(scope.verify(Path(args.scope), Path(args.pub))),
             batch_doc=batch_doc,
             prover=prover,
+            # A replay call reads its finding through a reader unlocked here, before the first call: the run never asks.
+            reader=run.replay_reader(calls, str(verified.get("engagement", ""))),
         )
         for n, r in enumerate(results):
             print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
@@ -565,6 +568,7 @@ def _run(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         batch_doc=batch_doc,
         prover=prover,
+        reader=None if args.dry_run else run.replay_reader([call], str(verified.get("engagement", ""))),
     )
     if result.status == "dry_run":
         # The call with its argument hash and exec_sha256, the two hashes `knight approve` signs.

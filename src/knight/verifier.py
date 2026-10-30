@@ -150,8 +150,9 @@ def verify(
     if dry_run or not groups:
         return report
     calls = [g.call(engagement, run_id) for g in groups]
+    # Every call replays a finding: the root is unwrapped here, once, and the run loop reads through this reader.
     results = dispatch.execute_many(calls, verified_scope, public_key, workers=workers, per_target=min(dispatch.DEFAULT_PER_TARGET, workers),
-                                    recheck=recheck, prover=prover)
+                                    recheck=recheck, prover=prover, reader=records.open(engagement).unlock())
     report.paused = results.paused
     # Every call of the run as the chain holds it, and the records of the ones that ran, read back through the chain.
     _head, entries = records.counted(engagement)

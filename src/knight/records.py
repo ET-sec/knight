@@ -392,6 +392,20 @@ class Reader:
         _UNWRAPPED[(str(home()), self.engagement)] = held
         return held
 
+    def unlock(self) -> Reader:
+        """Unwrap the engagement's root now, asking custody for it as the first opened object would; returns the reader.
+
+        A command that runs replay calls unlocks before its first call (run.replay_reader), so the run loop, which never
+        asks for a passphrase, reads the finding through a reader that already holds the key.
+        """
+        self._keys()
+        return self
+
+    @property
+    def unlocked(self) -> bool:
+        """Whether this process holds the engagement's unwrapped key, so opening an object asks custody for nothing."""
+        return (str(home()), self.engagement) in _UNWRAPPED
+
     def _open(self, blob: bytes, kind: str, sha256: Any) -> bytes:
         """The plaintext of `blob`, sealed for this engagement as `kind`, once it hashes to `sha256`. EvidenceError otherwise."""
         private, _ = self._keys()

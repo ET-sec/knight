@@ -101,7 +101,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from knight import anchor, audit, authorize, credential, failure, osint, run
+from knight import anchor, audit, authorize, credential, failure, osint, run, records
 
 MAX_WORKERS = 32
 DEFAULT_WORKERS = 4
@@ -150,11 +150,13 @@ def execute_many(
     recheck: Callable[[], dict[str, Any]] | None = None,
     batch_doc: dict[str, Any] | None = None,
     prover: authorize.Prover | None = None,
+    reader: records.Reader | None = None,
 ) -> Results:
     """Run every call in priority order; results come back in the order the calls were given.
 
     One `prover` serves the whole run, so an owner's proof is checked before the first call to its
     target and reused for `Prover.recheck_after`; `recheck` should check it again (Prover.recheck).
+    `reader` is the engagement's reader the command unlocked for the run's replay calls (run.replay_reader).
     """
     if not 1 <= workers <= MAX_WORKERS:
         raise run.RunError(f"workers must be 1 to {MAX_WORKERS}")
@@ -266,6 +268,7 @@ def execute_many(
                     run_stopped=run_stopped,
                     run_killed=cred.killed if cred is not None else None,
                     per_target=per_target,
+                    reader=reader,
                 )
             except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                 return raised(call, exc)

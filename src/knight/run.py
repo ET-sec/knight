@@ -7,6 +7,11 @@ Order matters, and every step fails closed:
    refused before any entry, `infra_fatal`, with no record. Then load the
    tool profile and build the argument template. The approval binds the
    hash of that template, so the command that runs is the one approved.
+   A replay call fills its template from a finding in the sealed records,
+   read through the reader its command unlocked before the first call
+   (replay_reader); the loop itself never unwraps the root or asks for a
+   passphrase, so a replay call without that reader is refused here,
+   `infra_fatal`.
    Once the profile loads, require the root-owned anchor (anchor.require,
    step 3B/7): with none installed the call is refused before any lookup,
    claim or spend and before a dry run returns, and nothing is written for
@@ -171,6 +176,9 @@ GATED_CLASSES = {"exploit", "capture"}
 FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
+# Why a replay call is refused with no unlocked reader of its engagement: the run loop never asks for a passphrase.
+NO_READER = ("a replay call reads its finding from the engagement's sealed evidence, and this run was given no reader that "
+             "holds {engagement}'s key; run it from knight run or knight verify, which unlock the key once before the first call")
 # How long a lab name lookup's list scan may take, cut to what is left of the call's budget (commit.Deadline).
 LOOKUP_SECONDS = 60
 ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
@@ -440,14 +448,38 @@ def replayed_otherwise(records: list[dict[str, Any]], expected: str | None) -> l
     return [int(r["send"]) for r in records if r.get("request_sha256") is not None and r["request_sha256"] != expected]
 
 
-def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str, Any], port: int | None) -> tuple[dict[str, str], dict[str, Any]] | None:
+def replays(prof: profile.Profile) -> bool:
+    """Whether the profile has a finding input, so a call to it reads the finding from the engagement's sealed evidence."""
+    return any(spec["type"] == "finding" for spec in prof.data["inputs"].values())
+
+
+def replay_reader(calls: list[dict[str, Any]], engagement: str) -> records.Reader | None:
+    """The engagement's reader, unlocked now, when any of `calls` replays a finding; None when none does.
+
+    The run loop never asks for a passphrase (decision 0022), so the command that runs replay calls unwraps the root
+    here, once, before its first call, and hands the reader to every call. A call whose profile does not load is left
+    to execute, which refuses it. records.RecordError says why the key is unavailable.
+    """
+    for call in calls:
+        try:
+            prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile") or None)
+        except (KeyError, TypeError, profile.ProfileError):
+            continue
+        if replays(prof):
+            return records.open(engagement).unlock()
+    return None
+
+
+def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str, Any], port: int | None,
+                   reader: records.Reader | None = None) -> tuple[dict[str, str], dict[str, Any]] | None:
     """The replay slots and the call's `replay_of` for a profile with a finding input; None for every other profile.
 
     The request comes from the finding the engagement's audit chain vouches
-    for (findings.request), so its method and path fill the slots before the
-    argument hash is taken and the hash binds them. The address the gate will
-    approve is not known yet, so only a finding on the call's own target is
-    replayed here; findings.FindingError says why a finding is not.
+    for (findings.request), read through `reader`, so its method and path fill
+    the slots before the argument hash is taken and the hash binds them. The
+    address the gate will approve is not known yet, so only a finding on the
+    call's own target is replayed here; findings.FindingError says why a
+    finding is not.
     """
     names = [k for k, spec in prof.data["inputs"].items() if spec["type"] == "finding"]
     if not names:
@@ -455,7 +487,7 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
     # profile.validate holds a profile with a finding input to a scheme input and one port.
     if port is None or not isinstance(values.get("scheme"), str):
         raise profile.ProfileError("a profile with a finding input must name a scheme and one port")
-    req = findings.request(call["engagement"], values[names[0]], call["target"], None, values["scheme"], port)
+    req = findings.request(call["engagement"], values[names[0]], call["target"], None, values["scheme"], port, reader=reader)
     _, sha256 = findings.request_bytes(req["method"], req["path"], req["host_header"])
     slots = {"replay.host_header": req["host_header"], "replay.method": req["method"], "replay.path": req["path"]}
     return slots, {"finding": values[names[0]], "tool": req["source"]["tool"], "profile": req["source"]["profile"], "request_sha256": sha256}
@@ -637,6 +669,7 @@ def execute(
     run_stopped: Callable[[], str | None] | None = None,
     run_killed: Callable[[], tuple[str, str] | None] | None = None,
     per_target: int = 1,
+    reader: records.Reader | None = None,
 ) -> Result:
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None.
 
@@ -653,6 +686,9 @@ def execute(
     `run_killed`, when given, is asked once after the tool returns, unless a halt or a lane stop answers first: a
     cause and a reason when the run's own stop killed its running work (`proof_stale`), so the call is recorded
     halted with that cause, or None.
+    `reader` is the engagement's reader its command unlocked (replay_reader), which a replay call reads its finding
+    through; a replay call without one is refused `infra_fatal`, since the run never asks for a passphrase. A dry run
+    with no reader opens its own.
     """
     # The id of this attempt at the call, minted before any entry, so its commit, its outcome, its run record and its
     # containers' names and labels all name it, and a call refused before its commit names one too. The call's lease
@@ -662,9 +698,9 @@ def execute(
     call_id = secrets.token_hex(16)
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if dry_run or not isinstance(engagement, str) or not paths.safe_id(engagement):
-        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, call_id=call_id)
+        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id)
     with reconcile.lease(engagement, call_id):
-        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, call_id=call_id)
+        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id)
 
 
 def _execute(
@@ -681,6 +717,7 @@ def _execute(
     run_stopped: Callable[[], str | None] | None = None,
     run_killed: Callable[[], tuple[str, str] | None] | None = None,
     per_target: int = 1,
+    reader: records.Reader | None = None,
     *,
     call_id: str,
 ) -> Result:
@@ -743,7 +780,13 @@ def _execute(
         values = prof.values(inputs)
         # A one-port profile reaches the port its typed input names, and only that port: the gate checks it and the guard opens it.
         egress_port = prof.egress_port(inputs)
-        replay = replay_request(call, prof, values, egress_port)
+        if replays(prof) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
+            # The finding sits in sealed evidence, and the run loop never unwraps a root or asks for a passphrase:
+            # Knight's own setup failed, so no run credential counts the refusal.
+            lost = Result("refused", call, reasons=[NO_READER.format(engagement=call["engagement"])], failure_class=failure.INFRA_FATAL)
+            lost.record = write_record(lost, {"plan": ref, "call_id": call_id})
+            return lost
+        replay = replay_request(call, prof, values, egress_port, reader)
         if replay is not None:
             slots |= replay[0]
             call["replay_of"] = replay[1]

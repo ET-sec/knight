@@ -20,6 +20,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
+import conftest
 import dockerargv
 import dockercli
 import dockerinfo
@@ -29,7 +30,7 @@ import sealed
 from fakedns import R1, R2, World
 from test_binding import read_from, set_entry
 from flushes import Flushes
-from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, parse, parsers, profile, records, run, scope
+from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, parse, parsers, profile, records, run, scope, keystore
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -359,8 +360,9 @@ def replies(sha256):
 
 
 def replay(verified, docker, finding, dry_run=False, **change):
+    """One replay call through the loop, with the reader its command unlocks first, as knight run and knight verify do."""
     call = {**REPLAY, "inputs": {"finding": finding, "scheme": "http", "port": 3000}, **change}
-    return run.execute(call, verified[0], verified[2], dry_run=dry_run)
+    return run.execute(call, verified[0], verified[2], dry_run=dry_run, reader=None if dry_run else run.replay_reader([call], "lab-001"))
 
 
 @needs_opa
@@ -394,6 +396,40 @@ def test_a_replay_whose_tool_wrote_another_request_fails_and_keeps_no_reply(veri
     assert result.status == "failed" and result.responses is None
     assert result.reasons == ["the replay tool wrote a request other than the one built for this call (send 1, 2, 3); nothing from it is used"]
     assert json.loads(sealed.text(result.record))["failure"] == "parser"
+
+
+@needs_opa
+def test_a_replay_call_under_passphrase_custody_never_asks_inside_the_run(verified, home, docker, monkeypatch):
+    # Failed before its fix: the run loop opened its own reader for the finding, so under passphrase
+    # custody with no terminal it asked for the passphrase, failed, and refused the call as policy, counted against the
+    # run. The run takes a reader its command unlocked before the first call, and refuses as infrastructure without one.
+    keystore.create("lab-001", keystore.PassphraseCustody(lambda new: conftest.TEST_PASSPHRASE), scope=verified[0])
+    (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
+    records.forget()
+    asked = []
+    monkeypatch.setattr(keystore, "passphrase_prompt", conftest.REAL_PASSPHRASE_PROMPT)
+    monkeypatch.setattr(keystore.getpass, "getpass", lambda prompt: asked.append(prompt) or conftest.TEST_PASSPHRASE.decode())
+    monkeypatch.setattr(keystore.sys.stdin, "isatty", lambda: False)
+    before = len(docker.calls)
+    alone = run.execute({**REPLAY, "inputs": {"finding": ftp["id"], "scheme": "http", "port": 3000}}, verified[0], verified[2])
+    assert alone.status == "refused" and alone.failure_class == failure.INFRA_FATAL, (alone.failure_class, alone.reasons)
+    assert alone.reasons == ["a replay call reads its finding from the engagement's sealed evidence, and this run was given no reader "
+                             "that holds lab-001's key; run it from knight run or knight verify, which unlock the key once before "
+                             "the first call"]
+    assert asked == [] and len(docker.calls) == before
+    assert not records.open("lab-001").unlocked
+    # A reader the command unlocked serves the call, and the run asks nothing more.
+    reader = records.open("lab-001", keystore.PassphraseCustody(lambda new: conftest.TEST_PASSPHRASE)).unlock()
+    assert reader.unlocked
+    _, sha256 = findings.request_bytes("GET", "/ftp", "juice-shop.lab.test:3000")
+    docker.stdout = replies(sha256)
+    served = run.execute({**REPLAY, "inputs": {"finding": ftp["id"], "scheme": "http", "port": 3000}}, verified[0], verified[2], reader=reader)
+    assert served.status == "done", served.reasons
+    assert asked == []
+    # A reader for another engagement is no reader for this call.
+    other = records.open("lab-002")
+    stranger = run.execute({**REPLAY, "inputs": {"finding": ftp["id"], "scheme": "http", "port": 3000}}, verified[0], verified[2], reader=other)
+    assert stranger.status == "refused" and stranger.failure_class == failure.INFRA_FATAL
 
 
 @needs_opa
@@ -474,7 +510,7 @@ def test_a_finding_on_one_target_is_not_replayed_by_a_call_on_another(tmp_path, 
     (f,) = findings.collect("lab-001")
     before = len(docker.calls)
     # Both targets are in scope and the port is the same; the request still goes only to the host the finding was seen on.
-    result = run.execute({**REPLAY, "target": "keycloak.lab.test", "inputs": {"finding": f["id"], "scheme": "http", "port": 3000}}, signed, public)
+    result = run.execute({**REPLAY, "target": "keycloak.lab.test", "inputs": {"finding": f["id"], "scheme": "http", "port": 3000}}, signed, public, reader=records.open("lab-001").unlock())
     assert result.status == "refused"
     assert result.reasons == [f"finding {f['id']} is for juice-shop.lab.test, which is neither this call's target keycloak.lab.test nor the address the gate approved, so it is not replayed"]
     assert len(docker.calls) == before

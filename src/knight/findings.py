@@ -242,14 +242,14 @@ def _origin(body: dict[str, Any], name: str) -> tuple[str, int]:
     return origin["scheme"], origin["port"]
 
 
-def collect(engagement: str, upto: int | None = None) -> list[dict[str, Any]]:
+def collect(engagement: str, upto: int | None = None, reader: records.Reader | None = None) -> list[dict[str, Any]]:
     """Every finding from the run records the engagement's audit chain vouches for, in the state its verdicts give, ordered by id.
 
     With `upto`, only chain entries up to and including that sequence number
     count, for records and verdicts alike, so a finding reads as it stood at
-    that entry.
+    that entry. `reader` reads the records, the engagement's own reader by default.
     """
-    found, _life = _read(engagement, upto)
+    found, _life = _read(engagement, upto, reader)
     return [found[k] for k in sorted(found)]
 
 
@@ -266,13 +266,15 @@ def lifecycle(engagement: str, upto: int | None = None) -> dict[str, list[dict[s
     return {k: life[k] for k in sorted(life)}
 
 
-def _read(engagement: str, upto: int | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """The findings by id, each moved by the verdicts that hold, and the entries that named each, from one read of the chain."""
     found: dict[str, dict[str, Any]] = {}
     # The finished replay calls the chain vouches for, by sequence number, each with its entry data and record.
     replays: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
     try:
-        reader = records.open(engagement)
+        if reader is not None and reader.engagement != engagement:
+            raise FindingError(f"the reader given is for engagement {reader.engagement}, not {engagement}")
+        reader = reader or records.open(engagement)
         head, vouched = reader.vouched_records(upto)
         for entry, data, body in vouched:
             if (data.get("lane"), data.get("tool"), data.get("profile")) == REPLAY_CALL:
@@ -603,15 +605,16 @@ def request_bytes(method: str, path: str, host: str) -> tuple[bytes, str]:
     return data, hashlib.sha256(data).hexdigest()
 
 
-def request(engagement: str, finding_id: str, target: str, approved: str | None, scheme: str, port: int) -> dict[str, Any]:
+def request(engagement: str, finding_id: str, target: str, approved: str | None, scheme: str, port: int,
+            reader: records.Reader | None = None) -> dict[str, Any]:
     """The request a replay call resends for a candidate finding the audit chain vouches for; FindingError says why there is none.
 
     `target` is the call's target as the gate judges it and `approved` the
     address the gate approved for it, or None while none is known. The
     finding's host must be one of the two, and the Host header is built from
-    that value of the call's, never from the finding's text.
+    that value of the call's, never from the finding's text. `reader` reads the findings, as for `collect`.
     """
-    found = {f["id"]: f for f in collect(engagement)}
+    found = {f["id"]: f for f in collect(engagement, reader=reader)}
     f = found.get(finding_id)
     if f is None:
         raise FindingError(f"finding {finding_id} is not one the audit chain vouches for in engagement {engagement}, so it is not replayed")

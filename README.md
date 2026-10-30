@@ -98,7 +98,7 @@ knight anchor init --pub /tmp/operator.pub --scope /tmp/lab.yaml
 knight anchor check
 ```
 
-Each engagement's evidence is sealed to a key of its own ([decision 0022](docs/decisions/0022-evidence-sealed-per-engagement.md)). Under the default custody that key is wrapped under a passphrase, and a run never asks for one, so make the key once before the first run:
+Each engagement's evidence is sealed to a key of its own ([decision 0022](docs/decisions/0022-evidence-sealed-per-engagement.md)). Under the default custody that key is wrapped under a passphrase, and a run never asks for one, except a run that replays a finding, which asks once before its first call. So make the key once before the first run:
 
 ```sh
 knight evidence migrate lab-001 --scope /tmp/lab.yaml --pub /tmp/operator.pub

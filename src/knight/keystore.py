@@ -20,8 +20,10 @@ excluded from them are out of reach; close says so. A kind that cannot destroy r
 engagement's evidence can be shredded at close.
 
 The writer card (`writer.json`) holds the evidence public key, the suite writers seal with, and the name, token and
-loot handle keys. It holds nothing that opens evidence, so runs and OSINT lookups read only the card: they never
-unwrap the root and never ask for a passphrase (owner decision A, encrypt-only). Before its first entry a call asks
+loot handle keys. It holds nothing that opens evidence, so runs and OSINT lookups read only the card: the run loop
+never unwraps the root and never asks for a passphrase (owner decision A, encrypt-only). The one exception is a replay
+call, which reads its finding from sealed records: the command that runs it (knight run, knight verify) unwraps the
+root once before its first call and hands the run that reader (run.replay_reader). Before its first entry a call asks
 `ensure` for the card, which makes the key there only under file custody. Read commands unwrap the root through
 custody (`unwrapped`).
 
