@@ -125,6 +125,9 @@ test_an_administrators_ipv6_or_malformed_entry_counts_for_nothing if {
 		not allowed(scan("198.51.100.7"), in_scope(["198.51.100.0/24"], {"admin_ranges": [r]}))
 	}
 	not allowed(scan("2001:db8::7"), in_scope(["2001:db8::/48"], {"admin_ranges": ["2001:db8::/48"]}))
+
+	# A /32 passes the prefix rule, so only the IPv4 rule keeps an IPv6 range out until slice 3.7a.
+	not allowed(scan("2001:db8::7"), in_scope(["2001:db8::/32"], {"admin_ranges": ["2001:db8::/32"]}))
 }
 
 test_the_administrators_list_is_a_list if {

@@ -636,15 +636,16 @@ AUTHORITY_CASES = 400
 # never-connect addresses, every address, and a name off the lab.
 AUTHORITY_ENTRIES = [
     "10.20.30.0/24", "192.168.0.0/16", "203.0.113.0/24", "198.51.100.0/24", "198.51.100.7", "169.254.169.0/24",
-    "100.100.100.0/24", "0.0.0.0/0", "shop.example",
+    "100.100.100.0/24", "0.0.0.0/0", "shop.example", "2001:db8::/32",
 ]
 # Literal targets and the addresses the name resolves to: private, public, and on the never-connect list.
 AUTHORITY_ADDRESSES = [
     "10.20.30.7", "192.168.9.9", "192.168.65.5", "203.0.113.10", "198.51.100.7", "169.254.169.254",
-    "::ffff:169.254.169.254", "100.100.100.200", "100.100.100.7", "0.1.2.3",
+    "::ffff:169.254.169.254", "100.100.100.200", "100.100.100.7", "0.1.2.3", "2001:db8::7",
 ]
 # The administrator's lists: one that counts, one with a never-connect range beside a good one, too wide, and on the list.
-ADMIN_LISTS = [[], ["198.51.100.0/24"], ["203.0.113.0/24", "192.168.65.0/24"], ["198.51.0.0/16"], ["169.254.169.0/24"]]  # gitleaks:allow a /16 the gate drops as too wide
+# A /16 the gate drops as too wide, and an IPv6 /32 it drops though its prefix is in bounds.
+ADMIN_LISTS = [[], ["198.51.100.0/24"], ["203.0.113.0/24", "192.168.65.0/24"], ["198.51.0.0/16"], ["169.254.169.0/24"], ["2001:db8::/32"]]  # gitleaks:allow
 # The proof strengths: the gate's strong and weak lists, an unknown one, and None for a proof that names none.
 STRENGTHS = ["validated", "address_bound", "attested_private", "validated", "validated_legacy", "unsigned", "well_known", "bogus", None]
 
