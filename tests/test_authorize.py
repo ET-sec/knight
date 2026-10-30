@@ -170,8 +170,25 @@ def test_candidates_stop_at_the_registrable_domain():
 # --- configuration -----------------------------------------------------------------
 
 
-def test_the_bundled_config_names_three_resolvers():
-    assert len(authorize.resolvers()) == 3
+def test_the_bundled_config_names_cloudflare_and_google():
+    # OpenDNS was the third: it filters names by category and answers a block page address in place of the zone's
+    # answer, which breaks the agreement rule or feeds a wrong address into a proof.
+    assert authorize.resolvers() == ["https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query"]
+
+
+def test_resolvers_outside_the_shipped_set_are_refused(tmp_path):
+    # 3A/2 (T-102): knight.toml is the operator's file, so two resolvers of anyone's choosing on different hosts passed,
+    # and every name off the lab and every owner's record was then read through them.
+    path = tmp_path / "knight.toml"
+    path.write_text('[authorization]\nresolvers = ["https://dns.example.test/dns-query", "https://other.example.test/dns-query"]\n')
+    with pytest.raises(authorize.AuthorizationError, match=r"resolver 'https://dns.example.test/dns-query' is not one Knight ships"):
+        authorize.resolvers(path)
+    # One shipped resolver beside one of the operator's is refused too; a subset of two shipped ones on different hosts reads.
+    path.write_text('[authorization]\nresolvers = ["https://dns.google/dns-query", "https://dns.example.test/dns-query"]\n')
+    with pytest.raises(authorize.AuthorizationError, match="is not one Knight ships"):
+        authorize.resolvers(path)
+    path.write_text('[authorization]\nresolvers = ["https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query"]\n')
+    assert authorize.resolvers(path) == ["https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query"]
 
 
 @pytest.mark.parametrize(
@@ -2549,4 +2566,70 @@ def test_a_suffix_list_that_cannot_be_read_refuses_the_lookup_without_raising(mo
     world = named("203.0.113.7")
     found = world.prover().target_address(NAME)
     assert found.address is None and found.record is None and world.queries() == 0
-    assert found.reason.startswith(f"cannot look up {NAME!r}: cannot read {str(path)!r}: ")
+    # Since 3A/2 the list is pinned: a changed one differs from its SHA-256 before it is decoded, and either way the
+    # fault is Knight's own data.
+    if broken == "missing":
+        assert found.reason.startswith(f"cannot look up {NAME!r}: cannot read {str(path)!r}: ")
+    else:
+        assert found.reason.startswith(f"cannot look up {NAME!r}: {path} differs from the release Knight pins")
+    assert found.failure_class == "infra_fatal"
+
+
+# --- 3A/2: the files the owner's proof reads are pinned by SHA-256 (07 NET-03, T-102) ------------------------------
+# Each test below failed before its fix.
+
+PINNED_FILES = ("cacert.pem", "resolvers.toml", "root-anchors.xml", "rdap-ipv4.json", "rdap-ipv6.json", "rdap-dns.json", "public_suffix_list.dat")
+
+
+def _shipped_copy(tmp_path: Path, changed: str | None = None) -> Path:
+    """A copy of config/authorization, with one byte appended to `changed`."""
+    data = tmp_path / "authorization"
+    shutil.copytree(authorize.data_dir(), data)
+    if changed is not None:
+        (data / changed).write_bytes((data / changed).read_bytes() + b"\n")
+    return data
+
+
+def test_a_changed_root_anchor_file_is_refused(tmp_path, monkeypatch):
+    # A same-user process that swapped the KSK-2017 digest in root-anchors.xml chose which zone keys Knight called
+    # validated: the file loaded and every lookup ran on it. Now the lookup refuses before any query, as Knight's own
+    # fault (infra_fatal), never a target's.
+    data = _shipped_copy(tmp_path)
+    anchors = data / "root-anchors.xml"
+    text = anchors.read_text(encoding="utf-8")
+    digest = re.search(r"<Digest>([0-9A-F]+)</Digest>", text).group(1)
+    anchors.write_text(text.replace(digest, digest[:-1] + ("0" if digest[-1] != "0" else "1"), 1), encoding="utf-8")
+    monkeypatch.setattr(authorize, "data_dir", lambda: data)
+    monkeypatch.setattr(authorize, "_SUFFIXES", None)
+    world = named("203.0.113.7")
+    prover = authorize.Prover(fetch=world.web, now=lambda: world.clock[0], resolver_urls=[R1, R2], recheck=5)
+    found = prover.target_address(NAME)
+    assert found.address is None and world.queries() == 0, found
+    assert "root-anchors.xml" in found.reason and "SHA-256" in found.reason, found.reason
+    assert found.failure_class == "infra_fatal"
+
+
+@pytest.mark.parametrize("name", PINNED_FILES)
+def test_a_changed_resolver_file_rdap_file_or_suffix_list_is_refused(tmp_path, monkeypatch, name):
+    # Only scripts/check_repo.py compared these files with their hashes, in CI; at run time Knight read whatever the
+    # writable tree held.
+    from knight import trust
+
+    data = _shipped_copy(tmp_path, changed=name)
+    with pytest.raises(trust.TrustError, match=re.escape(str(data / name))):
+        trust.verified(name, data)
+    for other in PINNED_FILES:
+        if other != name:
+            assert trust.verified(other, data) == (data / other).read_bytes()
+    monkeypatch.setattr(authorize, "data_dir", lambda: data)
+    monkeypatch.setattr(authorize, "_SUFFIXES", None)
+    readers = {
+        "resolvers.toml": authorize.resolvers,
+        "root-anchors.xml": lambda: authorize.Prover(fetch=lambda *a: (500, {}, b""), resolver_urls=[R1, R2], recheck=5)._validators(f.NOW, []),
+        "rdap-ipv4.json": lambda: authorize._rdap_base("203.0.113.7"),
+        "rdap-ipv6.json": lambda: authorize._rdap_base("2001:db8::7"),
+        "public_suffix_list.dat": authorize.suffixes,
+    }
+    if name in readers:
+        with pytest.raises(authorize.AuthorizationError, match=re.escape(name)):
+            readers[name]()

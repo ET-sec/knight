@@ -12,8 +12,9 @@ way only the owner can:
   and letter hash. A record at a parent
   domain covers a listed subdomain, up to the registrable domain from the
   bundled Public Suffix List, never a domain the scope does not list.
-  Knight asks every resolver in `config/knight.toml` (at least two) over
-  HTTPS, validates DNSSEC itself (doh.py), and every resolver must give the
+  Knight asks every resolver in `config/knight.toml` (at least two, each
+  one Knight ships in `config/authorization/resolvers.toml`) over HTTPS,
+  validates DNSSEC itself (doh.py), and every resolver must give the
   same answer. The same resolvers and the same validation look up target
   names off the lab, below.
 - **A file on one host.** For a host listed under `authorization.well_known`,
@@ -125,7 +126,7 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 
-from knight import addresses, audit, container, credential, daemons, doh, failure, guard, lab
+from knight import addresses, audit, container, credential, daemons, doh, failure, guard, lab, trust
 from knight.gate import repo_root
 
 # How long a run reuses an owner's answer before asking again, unless knight.toml sets recheck_minutes.
@@ -192,6 +193,10 @@ class AuthorizationError(Exception):
     """The owner's proof cannot be checked, or no longer holds."""
 
 
+class PinnedFileError(AuthorizationError):
+    """A file in config/authorization that Knight pins cannot be read or differs from its SHA-256 in trust.PINNED."""
+
+
 class ProofUnknown(AuthorizationError):
     """Knight could not check an owner's proof: every failure was transport (doh.DnsTransportError).
 
@@ -212,6 +217,14 @@ def _sleep(seconds: float) -> bool:
 
 def data_dir() -> Path:
     return repo_root() / "config" / "authorization"
+
+
+def pinned(name: str) -> bytes:
+    """The bytes of `name` in data_dir(), read once and checked against its pin; PinnedFileError otherwise."""
+    try:
+        return trust.verified(name, data_dir())
+    except trust.TrustError as exc:
+        raise PinnedFileError(str(exc)) from exc
 
 
 def new_token() -> str:
@@ -320,9 +333,10 @@ def suffixes() -> Suffixes:
     with _SUFFIX_LOCK:
         if _SUFFIXES is None:
             path = data_dir() / "public_suffix_list.dat"
+            raw = pinned("public_suffix_list.dat")
             try:
-                text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
                 raise AuthorizationError(f"cannot read {str(path)!r}: {exc}") from exc
             _SUFFIXES = Suffixes(text)
         return _SUFFIXES
@@ -362,8 +376,22 @@ def recheck_minutes(path: Path | None = None) -> int:
     return value
 
 
+def shipped_resolvers() -> list[str]:
+    """The resolver URLs in config/authorization/resolvers.toml, the pinned list Knight ships."""
+    path = data_dir() / "resolvers.toml"
+    try:
+        doc = tomllib.loads(pinned("resolvers.toml").decode("utf-8"))
+        urls = [entry["url"] for entry in doc["resolver"]]
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
+        raise PinnedFileError(f"cannot read {str(path)!r}: {exc!r}") from exc
+    if not all(isinstance(url, str) for url in urls):
+        raise PinnedFileError(f"{path} names a resolver that is not a URL")
+    return urls
+
+
 def resolvers(path: Path | None = None) -> list[str]:
-    """The DNS over HTTPS resolvers from `[authorization]` in knight.toml: at least two, each HTTPS, on different hosts."""
+    """The DNS over HTTPS resolvers from `[authorization]` in knight.toml: at least two, each HTTPS, on different hosts,
+    and each one Knight ships (resolvers.toml), so an edit to knight.toml cannot route the owner's proof elsewhere."""
     path, section = _config(path)
     found = section.get("resolvers")
     if not isinstance(found, list) or not all(isinstance(r, str) and r.startswith("https://") for r in found):
@@ -375,6 +403,11 @@ def resolvers(path: Path | None = None) -> list[str]:
     hosts = {(urllib.parse.urlsplit(r).hostname or "").lower() for r in found}
     if len(hosts) != len(found) or len(found) < MIN_RESOLVERS:
         raise AuthorizationError(f"{path} [authorization] needs at least {MIN_RESOLVERS} resolvers on different hosts, found {len(hosts)}")
+    shipped = shipped_resolvers()
+    for r in found:
+        if r not in shipped:
+            raise AuthorizationError(f"{path} [authorization] resolver {r!r} is not one Knight ships; name two or more of "
+                                     f"{', '.join(shipped)} (config/authorization/resolvers.toml)")
     return found
 
 
@@ -761,7 +794,8 @@ class Prover:
 
         `family` is the one the call connects over: IPv4 alone until slice 3.7. A name public DNS never answers is
         refused before any query (name_problem), and so is every CNAME target it leads to; a suffix list that cannot be
-        read refuses there too, with no record. Resolvers are asked one after another in config order, each for A and
+        read refuses there too, with no record. A pinned file that differs from its pin (trust.PINNED) refuses before any
+        query, classed infra_fatal. Resolvers are asked one after another in config order, each for A and
         then AAAA through one validator, so each zone's DS and DNSKEY step is asked once. Before every request
         `stopped()` is asked and the budget checked: a reason, or a lookup RESOLVE_SECONDS old, ends it, and since the
         AAAA answers carry decoy tripwires the call is refused (decision 0023 item 13, owner decision 3). Each family is
@@ -776,6 +810,10 @@ class Prover:
             return found
         try:
             found.reason = name_problem(target)
+        except PinnedFileError as exc:
+            # Knight's own data changed, which no target can cause and no retry mends.
+            found.reason = f"cannot look up {target!r}: {exc}"
+            found.failure_class = failure.INFRA_FATAL
         except AuthorizationError as exc:
             # The bundled suffix list cannot be read (suffixes), and no request has left, so there is no record.
             found.reason = f"cannot look up {target!r}: {exc}"
@@ -825,6 +863,10 @@ class Prover:
         except _OverBudget as exc:
             reason = str(exc)
             unasked = True
+        except PinnedFileError as exc:
+            # A changed root anchor or resolver list is refused before any query, as Knight's own fault.
+            reason = f"cannot look up {target!r}: {exc}"
+            found.failure_class = failure.INFRA_FATAL
         except (AuthorizationError, doh.DnsError) as exc:
             reason = f"cannot look up {target!r}: {exc}"
         except Exception as exc:  # noqa: BLE001 - fail closed: the zone belongs to the target, so anything it causes refuses
@@ -934,7 +976,11 @@ class Prover:
 
     def _validators(self, now: datetime, lookups: list[dict[str, Any]], before: Callable[[], None] | None = None, follow_aliases: bool = False) -> dict[str, doh.Validator]:
         """One validator per configured resolver; `before` runs ahead of every request, and `follow_aliases` is for address lookups only."""
-        anchors = self._anchors if self._anchors is not None else doh.load_anchors(data_dir() / "root-anchors.xml", now)
+        if self._anchors is not None:
+            anchors = self._anchors
+        else:
+            # Pinned: a same-user process that swapped the KSK digest would choose which zone keys read as validated.
+            anchors = doh.load_anchors(data_dir() / "root-anchors.xml", now, data=pinned("root-anchors.xml"))
         out = {}
         for url in self._resolver_list():
             out[url] = doh.Validator(self._asker(url, lookups, before), anchors, now.timestamp(), follow_aliases=follow_aliases)
@@ -1695,7 +1741,7 @@ def _blocks(doc: dict[str, Any]) -> list[ipaddress.IPv4Network | ipaddress.IPv6N
 
 def _rdap_base(address: str) -> str:
     ip = ipaddress.ip_address(address)
-    bootstrap = json.loads((data_dir() / f"rdap-ipv{ip.version}.json").read_text(encoding="utf-8"))
+    bootstrap = json.loads(pinned(f"rdap-ipv{ip.version}.json"))
     best: tuple[int, str] | None = None
     for prefixes, urls in bootstrap["services"]:
         https_urls = [u for u in urls if u.startswith("https://")]
@@ -1711,7 +1757,7 @@ def _rdap_base(address: str) -> str:
 def _registries() -> set[str]:
     bases = set()
     for version in (4, 6):
-        for _, urls in json.loads((data_dir() / f"rdap-ipv{version}.json").read_text(encoding="utf-8"))["services"]:
+        for _, urls in json.loads(pinned(f"rdap-ipv{version}.json"))["services"]:
             bases.update(u if u.endswith("/") else u + "/" for u in urls if u.startswith("https://"))
     return bases
 

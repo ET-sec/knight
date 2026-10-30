@@ -27,7 +27,7 @@ from pathlib import Path, PurePosixPath
 
 from cryptography.exceptions import UnsupportedAlgorithm
 
-from knight import approval, authorize, confine, daemons, doh, gate, images, lab, passkey, scope, tools
+from knight import approval, authorize, confine, daemons, doh, gate, images, lab, passkey, scope, tools, trust
 from knight import anchor as anchor_file
 from knight import opa as installed_opa
 from knight.gate import RULE_FILES, colon_refusal, repo_root
@@ -49,6 +49,7 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (MACHINE, "python", "python"),
     (MACHINE, "opa", "opa"),
     (MACHINE, "gate tests", "gate_tests"),
+    (MACHINE, "trust", "trust_pins"),
     (LANES, "resolvers", "resolvers"),
     (LANES, "docker", "docker"),
     (LANES, "docker variables", "docker_variables"),
@@ -139,18 +140,34 @@ def gate_tests(root: Path | None = None) -> Check:
     return Check("gate tests", OK if proc.returncode == 0 else FAIL, last)
 
 
+def trust_pins() -> Check:
+    """The files the owner's proof reads from config/authorization, each against its SHA-256 in trust.PINNED.
+
+    A changed file refuses every lookup that reads it, so the row names each one that differs or cannot be read.
+    """
+    bad = []
+    for name in trust.PINNED:
+        try:
+            trust.verified(name, authorize.data_dir())
+        except trust.TrustError:
+            bad.append(name)
+    if bad:
+        return Check("trust", FAIL, f"{', '.join(bad)} in {authorize.data_dir()} differ from the release Knight pins or cannot be read; restore the files Knight shipped")
+    return Check("trust", OK, f"{len(trust.PINNED)} pinned files in config/authorization match their SHA-256, the CA bundle among them")
+
+
 def resolvers(path: Path | None = None) -> Check:
     """The DNS over HTTPS resolvers, root trust anchors and Public Suffix List every hostname call off the lab reads,
     checked from disk.
 
     It sends no query: the resolver list under `[authorization]` in knight.toml (or `path`) must read, at least two on
-    hosts of their own, the bundled root-anchors.xml must hold a trust anchor valid now, and the bundled
+    hosts of their own and each one Knight ships, the bundled root-anchors.xml must match its pin and hold a trust anchor valid now, and the bundled
     public_suffix_list.dat must read. Any one broken refuses every name off the lab in every authorization mode
     (decision 0023), and the owner's proof in letter mode.
     """
     try:
         urls = authorize.resolvers(path)
-        anchors = doh.load_anchors(authorize.data_dir() / "root-anchors.xml", datetime.now(UTC))
+        anchors = doh.load_anchors(authorize.data_dir() / "root-anchors.xml", datetime.now(UTC), data=authorize.pinned("root-anchors.xml"))
         authorize.suffixes()
     except (authorize.AuthorizationError, doh.DnsError) as exc:
         return Check("resolvers", FAIL, str(exc))

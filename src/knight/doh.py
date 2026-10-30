@@ -40,6 +40,10 @@ zone cannot keep the harness validating between two requests. Every query
 asks the resolver to withhold the client's subnet. Only the harness calls
 this module; the policy gate has no network.
 
+`https` trusts the certificate authorities in the bundle Knight pins
+(`trust.context`), never the machine's store, so `SSL_CERT_FILE` and
+`SSL_CERT_DIR` cannot add one (07 NET-03, threat T-102).
+
 Acronyms: Domain Name System (DNS), DNS Security Extensions (DNSSEC),
 Hypertext Transfer Protocol Secure (HTTPS), Request for Comments (RFC),
 Delegation Signer (DS), name server (NS), start of authority (SOA), text
@@ -84,6 +88,8 @@ import dns.rdataset
 import dns.rdatatype
 import dns.rrset
 
+from knight import trust
+
 # Fetch(url, body, headers) -> (HTTP status, response headers, body). The default sends HTTPS only.
 Fetch = Callable[[str, bytes | None, dict[str, str]], tuple[int, dict[str, str], bytes]]
 
@@ -93,6 +99,9 @@ DOH_LIMIT = 65536
 # Each socket operation may take this long, and the whole request, however slowly the server drips, this long.
 TIMEOUT_SECONDS = 10
 DEADLINE_SECONDS = 20
+# The certificate authority file `https` trusts in place of the pinned bundle. Only a test sets it, for its own
+# local server; Knight never reads it from the environment or a config file.
+CA_FILE: Path | None = None
 # RFC 8624 rules for which algorithms and digests a validator may use.
 POLICY = dns.dnssec.rfc_8624_policy
 ROOT = dns.name.root
@@ -138,7 +147,7 @@ class _Tracked(http.client.HTTPSConnection):
 
 class _TrackedHTTPS(urllib.request.HTTPSHandler):
     def __init__(self, holder: dict[str, Any]) -> None:
-        super().__init__(context=ssl.create_default_context())
+        super().__init__(context=trust.context(CA_FILE))
         self._holder = holder
 
     def https_open(self, req):  # noqa: ANN001 - urllib's signature
@@ -184,6 +193,10 @@ def https(url: str, body: bytes | None = None, headers: dict[str, str] | None = 
             holder["result"] = _request(url, body, headers or {}, limit, holder)
         except DnsError as exc:
             holder["error"] = exc
+        # Anything else (a changed CA bundle is a TrustError) once ended the worker with no result and the caller with a
+        # KeyError. It is a plain DnsError: Knight's own data failed, which no retry against another host would mend.
+        except Exception as exc:  # noqa: BLE001 - every failure in the worker reaches the caller as a DnsError
+            holder["error"] = DnsError(f"{url}: {type(exc).__name__}: {exc}")
 
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
@@ -223,13 +236,18 @@ def ask(fetch: Fetch, resolver: str, name: dns.name.Name, rdtype: dns.rdatatype.
     return answer
 
 
-def load_anchors(path: Path, now: datetime) -> list[dns.rdata.Rdata]:
-    """The root zone's DS trust anchors from IANA's root-anchors.xml that are valid at `now`."""
+def load_anchors(path: Path, now: datetime, data: bytes | None = None) -> list[dns.rdata.Rdata]:
+    """The root zone's DS trust anchors from IANA's root-anchors.xml that are valid at `now`.
+
+    `data` is the file's bytes when the caller already read and checked them against their pin (`trust.verified`);
+    `path` then only names the file in a message.
+    """
     try:
+        text = path.read_text(encoding="utf-8") if data is None else data.decode("utf-8")
         # IANA's file carries no doctype, so none is let through: an <!ATTLIST> default would write dates no KeyDigest
         # holds, and under a named external DTD the parser drops an undeclared reference without a word.
-        tree = defusedxml.ElementTree.fromstring(path.read_text(encoding="utf-8"), forbid_dtd=True)
-    except (OSError, ET.ParseError, defusedxml.DefusedXmlException) as exc:
+        tree = defusedxml.ElementTree.fromstring(text, forbid_dtd=True)
+    except (OSError, UnicodeDecodeError, ET.ParseError, defusedxml.DefusedXmlException) as exc:
         raise DnsError(f"cannot read the root trust anchor {path}: {exc}") from exc
     anchors = []
     for kd in tree.findall("KeyDigest"):

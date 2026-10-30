@@ -16,7 +16,7 @@ Every client in `letter` mode with a domain target. Any DNS administrator can ad
 
 ## How Knight verifies it
 
-Automatically. The harness asks several independent DoH resolvers (Cloudflare, Google and OpenDNS by default), and every answer must agree. Knight validates DNSSEC itself from the root trust anchors and never trusts a resolver's own validation flag. It checks before the first call to each domain and again on a timer during long runs. Deleting the record is the client's own off switch.
+Automatically. The harness asks independent DoH resolvers (Cloudflare and Google, the ones Knight ships), and every answer must agree. Knight validates DNSSEC itself from the root trust anchors and never trusts a resolver's own validation flag. It checks before the first call to each domain and again on a timer during long runs. Deleting the record is the client's own off switch.
 
 ## Modes and default
 

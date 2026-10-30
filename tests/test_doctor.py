@@ -387,14 +387,17 @@ def test_every_broken_check_fails_knight_re(confined, name, value, phrase):
 # --- The resolver list and root trust anchors every name off the lab reads -----------------
 # Each test below failed before its fix.
 
-GOOD = '[authorization]\nresolvers = ["https://r1.test/dns-query", "https://r2.test/dns-query"]\n'
+GOOD = '[authorization]\nresolvers = ["https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query"]\n'
+# Since 3A/2 the root anchors are pinned, so a changed anchor file refuses on its SHA-256 before it is parsed; the
+# parse refusals are doh.load_anchors's own tests (tests/test_doh.py).
+CHANGED = "differs from the release Knight pins"
 
 
 @pytest.mark.parametrize(("toml", "anchors", "phrase"), [
     ('[authorization]\nresolvers = ["https://", "https://dns.google/dns-query"]\n', None, "resolver 'https://' names no host"),
     ('[authorization]\nresolvers = ["https://dns.google/dns-query"]\n', None, "needs at least 2 resolvers on different hosts"),
-    (GOOD, "<TrustAnchor></TrustAnchor>", "holds no root trust anchor valid now"),
-    (GOOD, "not an anchor file", "cannot read the root trust anchor"),
+    (GOOD, "<TrustAnchor></TrustAnchor>", f"root-anchors.xml {CHANGED}"),
+    (GOOD, "not an anchor file", f"root-anchors.xml {CHANGED}"),
 ], ids=["no-host", "one-resolver", "no-anchor", "unreadable-anchors"])
 def test_doctor_reports_a_broken_resolver_list_or_anchor_file_without_a_query(monkeypatch, tmp_path, toml, anchors, phrase):
     # Every hostname call off the lab now reads the resolver list and the root trust anchors, in every mode, so a broken
@@ -404,7 +407,7 @@ def test_doctor_reports_a_broken_resolver_list_or_anchor_file_without_a_query(mo
     config.write_text(toml)
     if anchors is not None:
         data = tmp_path / "authorization"
-        data.mkdir()
+        shutil.copytree(authorize.data_dir(), data)
         (data / "root-anchors.xml").write_text(anchors)
         monkeypatch.setattr(authorize, "data_dir", lambda: data)
     check = doctor.resolvers(config)
@@ -430,25 +433,29 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
     config = tmp_path / "knight.toml"
     config.write_text(GOOD)
     data = tmp_path / "authorization"
-    data.mkdir()
-    (data / "root-anchors.xml").write_bytes((authorize.data_dir() / "root-anchors.xml").read_bytes())
+    shutil.copytree(authorize.data_dir(), data)
     if broken == "undecodable":
         (data / "public_suffix_list.dat").write_bytes(b"test\n\xff\n")
+    else:
+        (data / "public_suffix_list.dat").unlink()
     monkeypatch.setattr(authorize, "data_dir", lambda: data)
     monkeypatch.setattr(authorize, "_SUFFIXES", None)
     check = doctor.resolvers(config)
-    assert check.status == doctor.FAIL and check.detail.startswith(f"cannot read {str(data / 'public_suffix_list.dat')!r}: "), check
+    psl = data / "public_suffix_list.dat"
+    # Since 3A/2 the list is pinned, so a changed one refuses on its SHA-256 before it is decoded.
+    expected = f"cannot read {str(psl)!r}: " if broken == "missing" else f"{psl} {CHANGED}"
+    assert check.status == doctor.FAIL and check.detail.startswith(expected), check
 
 
 # --- Rows run by role, so a reverse engineering session checks only its own rows ----------------
 # Each test below failed before its fix.
 
-MACHINE_ROWS = ("python", "opa", "gate_tests", "state_dir", "anchor", "disk_encryption", "passkeys", "vm_neighbours")
+MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "vm_neighbours")
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health")
 RE_ROWS = ("re_vm", "re_runtimes")
 # Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
 # no opa on PATH, or an administrator file under /etc/knight, would otherwise change them.
-STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "passkeys": "passkeys", "resolvers": "resolvers", "re_vm": "knight-re",
+STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "resolvers": "resolvers", "re_vm": "knight-re",
                   "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption"}
 
 
@@ -486,7 +493,7 @@ def test_role_re_skips_the_lanes_rows_and_exits_zero(no_daemon, capsys):
     out = capsys.readouterr().out
     for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "lab"):
         assert status_of(out, name) == "not checked", (name, out)
-    for name in ("python", "opa", "gate tests", "state", "disk encryption", "passkeys", "vm neighbours", "knight-re", "re runtimes"):
+    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "vm neighbours", "knight-re", "re runtimes"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the re role" in out
     assert status_of(out, "anchor") == "warn"  # no anchor installed: knight run refuses every call (3B/7)
@@ -511,7 +518,7 @@ def test_role_all_is_todays_output(monkeypatch, tmp_path):
     for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
-    assert names == ["python", "opa", "gate_tests", "resolvers", "docker", "docker_variables", "rootless", "image_scans",
+    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans",
                      "lab_health", "state_dir", "anchor", "disk_encryption", "passkeys", "vm_neighbours", "re_vm", "re_runtimes"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
@@ -664,3 +671,26 @@ def test_the_linux_probe_counts_a_volume_encrypted_only_when_every_device_under_
     for name, encrypted in expected.items():
         source[0] = f"/dev/{name}"
         assert doctor.volume_encryption(tmp_path / "home") == (Path("/"), encrypted), name
+
+
+# --- 3A/2: the files the owner's proof reads are pinned by SHA-256 --------------------------------------------------
+# The test below failed before its fix.
+
+
+def test_doctor_names_a_changed_pinned_file(monkeypatch, tmp_path):
+    # A changed root-anchors.xml whose entries still parse read ok: doctor checked only that an anchor was valid now.
+    data = tmp_path / "authorization"
+    shutil.copytree(authorize.data_dir(), data)
+    row = doctor.trust_pins()
+    assert row.name == "trust" and row.status == doctor.OK, row
+    anchors = data / "root-anchors.xml"
+    anchors.write_text(anchors.read_text(encoding="utf-8").replace("<KeyTag>20326</KeyTag>", "<KeyTag>20327</KeyTag>"), encoding="utf-8")
+    monkeypatch.setattr(authorize, "data_dir", lambda: data)
+    monkeypatch.setattr(authorize, "_SUFFIXES", None)
+    row = doctor.trust_pins()
+    assert row.name == "trust" and row.status == doctor.FAIL and "root-anchors.xml" in row.detail, row
+    assert "cacert.pem" not in row.detail, row
+    check = doctor.resolvers()
+    assert check.status == doctor.FAIL and "root-anchors.xml" in check.detail, check
+    # The row runs in every role, beside the other machine rows.
+    assert (doctor.MACHINE, "trust", "trust_pins") in doctor.ROWS

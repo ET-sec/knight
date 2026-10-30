@@ -2,8 +2,11 @@
 # Bundled so Knight fetches nothing but the owner's own records at run time.
 # scripts/check_repo.py checks each file's SHA-256 against this list on every
 # pull request, and warns (fails with --strict-freshness) once a file is older
-# than the catalog's review period. To refresh one: download it from `source`,
-# read the diff, update `version`, `fetched` and `sha256` here in the same commit.
+# than the catalog's review period. Knight checks the same hashes at run time,
+# from PINNED in src/knight/trust.py, and refuses a file that differs; the
+# checker fails when the two tables disagree. To refresh one: download it from
+# `source`, read the diff, update `version`, `fetched` and `sha256` here and the
+# file's hash in trust.PINNED, all in the same commit.
 
 [public_suffix_list]
 file = "public_suffix_list.dat"
@@ -46,3 +49,25 @@ version = "2026-09-30T23:00:03Z"
 fetched = "2026-10-16"
 license = "public data from IANA"
 sha256 = "e3419eb0b28dcc3a68dd3bb0e64429cb0d376c3883ca4c42317aea65fc0ab471"
+
+# The certificate authorities every HTTPS request of the owner's proof trusts
+# (src/knight/trust.py context): the resolvers, the registries and an owner's
+# served file. Mozilla's root store as curl extracts it; Knight never reads the
+# machine's trust store or SSL_CERT_FILE and SSL_CERT_DIR. Check the download
+# against the SHA-256 curl publishes beside it (cacert.pem.sha256).
+[ca_bundle]
+file = "cacert.pem"
+source = "https://curl.se/ca/cacert.pem"
+version = "Certificate data from Mozilla as of Tue Oct 20 13:32:40 2026 GMT"
+fetched = "2026-10-30"
+license = "MPL-2.0"
+sha256 = "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe"
+
+# The DNS over HTTPS resolvers config/knight.toml may name (src/knight/authorize.py resolvers).
+[resolvers]
+file = "resolvers.toml"
+source = "authored in this repository"
+version = "Cloudflare and Google, 2026-10-30"
+fetched = "2026-10-30"
+license = "Apache-2.0, as the repository"
+sha256 = "4b963416dc241a3272562da9d59b9f001f3da6b3f6cc98c906eb341a398de180"

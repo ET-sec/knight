@@ -251,16 +251,19 @@ class BundledFileError(OSError):
 
 @contextlib.contextmanager
 def _bundled(name: str) -> Iterator[None]:
-    """Turns a parse error of a bundled file, a JSONDecodeError or a UnicodeDecodeError, into BundledFileError."""
+    """Turns a parse error of a bundled file, a JSONDecodeError or a UnicodeDecodeError, into BundledFileError, and a
+    file that differs from its pin (authorize.PinnedFileError) too."""
     try:
         yield
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise BundledFileError(f"{name} does not parse: {exc}") from exc
+    except authorize.PinnedFileError as exc:
+        raise BundledFileError(str(exc)) from exc
 
 
 def _bootstrap_domain(domain: str) -> str:
     with _bundled("rdap-dns.json"):
-        doc = json.loads((authorize.data_dir() / "rdap-dns.json").read_text(encoding="utf-8"))
+        doc = json.loads(authorize.pinned("rdap-dns.json"))
     best: tuple[int, str] | None = None
     for suffixes, urls in doc.get("services") or []:
         good = [u for u in urls if isinstance(u, str) and u.startswith("https://")]
@@ -275,7 +278,7 @@ def _bootstrap_domain(domain: str) -> str:
 def rdap_bases() -> set[str]:
     """Every registry base URL the bundled bootstrap files name, for domains and for addresses."""
     with _bundled("rdap-dns.json"):
-        doc = json.loads((authorize.data_dir() / "rdap-dns.json").read_text(encoding="utf-8"))
+        doc = json.loads(authorize.pinned("rdap-dns.json"))
     bases = {u if u.endswith("/") else u + "/" for _, urls in doc.get("services") or [] for u in urls if isinstance(u, str) and u.startswith("https://")}
     with _bundled("an rdap-ipv bootstrap file"):
         return bases | authorize._registries()

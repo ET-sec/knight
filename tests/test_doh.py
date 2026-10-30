@@ -869,8 +869,7 @@ def test_https_checks_the_certificate(server, real_https):
 
 def test_https_reads_an_answer_and_follows_no_redirect(server, monkeypatch, real_https):
     base, cert = server
-    real = ssl.create_default_context
-    monkeypatch.setattr(doh.ssl, "create_default_context", lambda: real(cafile=str(cert)))
+    trust(monkeypatch, cert)
     status, headers, body = doh.https(base + "/ok", b"abc", {"content-type": "text/plain"})
     assert (status, headers["x-got"], body) == (200, "3", b"hello")
     status, headers, _ = doh.https(base + "/redirect")
@@ -931,8 +930,8 @@ def raw_tls(tmp_path):
 
 
 def trust(monkeypatch, cert):
-    real = ssl.create_default_context
-    monkeypatch.setattr(doh.ssl, "create_default_context", lambda: real(cafile=str(cert)))
+    """Trust the test server's own certificate in place of the pinned bundle, through the seam only a test sets."""
+    monkeypatch.setattr(doh, "CA_FILE", cert)
 
 
 def test_a_server_that_breaks_http_is_a_dns_error(raw_tls, monkeypatch, real_https):
@@ -1704,3 +1703,37 @@ def test_a_large_key_set_is_digested_only_where_a_key_shares_a_ds_records_tag(mo
     digested = _digests(monkeypatch)
     assert v.txt(REC).dnssec == "validated"
     assert 1 <= digested.count(OWNER) <= doh.MAX_KEYS_PER_TAG
+
+
+# --- 3A/2: the HTTPS client trusts only the certificate bundle Knight pins (07 NET-03, T-102) ---------------------
+# Each test below failed before its fix.
+
+
+def test_ssl_cert_file_does_not_change_an_authority_fetch(server, monkeypatch, real_https):
+    # Python's default context reads SSL_CERT_FILE and SSL_CERT_DIR, so the operator's shell, or any process running as
+    # the operator, could make every resolver, registry and owner's file trust a certificate authority of its choosing.
+    base, cert = server
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    monkeypatch.setenv("SSL_CERT_DIR", str(cert.parent))
+    with pytest.raises(doh.DnsError, match="failed its certificate or TLS check"):
+        doh.https(base + "/ok")
+
+
+def test_a_changed_ca_bundle_is_a_dns_error_not_a_crash(server, monkeypatch, real_https):
+    # The bundle is checked in the request's worker thread, which caught only DnsError: any other exception ended the
+    # thread with no result, and the caller met a KeyError in place of a refusal.
+    base, _ = server
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("not a DnsError")
+
+    with monkeypatch.context() as m:
+        m.setattr(doh, "_request", broken)
+        with pytest.raises(doh.DnsError, match="RuntimeError: not a DnsError"):
+            doh.https(base + "/ok")
+    from knight import trust
+
+    monkeypatch.setitem(trust.PINNED, "cacert.pem", "0" * 64)
+    with pytest.raises(doh.DnsError, match="cacert.pem") as caught:
+        doh.https(base + "/ok")
+    assert not isinstance(caught.value, doh.DnsTransportError)

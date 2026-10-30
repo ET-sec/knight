@@ -104,7 +104,7 @@ def test_the_agreement_rule_holds_on_a_name_whose_answers_vary_by_resolver():
 
 @live
 def test_the_prover_looks_a_signed_name_up_in_both_families_within_its_budget():
-    # The three default resolvers and two families fit the RESOLVE_SECONDS budget, and both families agree and
+    # The default resolvers and two families fit the RESOLVE_SECONDS budget, and both families agree and
     # validate, so a name off the lab is reachable by the path a run takes.
     found = authorize.Prover().target_address(LIVE_NAMES["signed"].rstrip("."))
     assert found.reason is None and found.address is not None and found.family == 4

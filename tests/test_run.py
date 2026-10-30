@@ -3812,7 +3812,7 @@ def test_the_unspecified_address_off_the_lab_is_refused_before_the_claim_and_cou
 @needs_opa
 def test_a_lab_name_never_reaches_a_dns_over_https_resolver(verified, home, docker):
     # Lab names resolve only on the lab network (decision 0023 item 3): sent to the public resolvers they would tell
-    # Cloudflare, Google and OpenDNS the lab's names and could only fail.
+    # Cloudflare and Google the lab's names and could only fail.
     world = World()
     result = run.execute(dict(SCAN), verified[0], verified[2], prover=world.prover())
     assert result.status == "done", result.reasons
@@ -3835,7 +3835,9 @@ def test_a_suffix_list_that_cannot_be_read_refuses_a_call_off_the_lab_with_a_rec
     monkeypatch.setattr(authorize, "_SUFFIXES", None)
     world = world_of("203.0.113.7")
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world.prover())
-    assert result.status == "refused" and result.reasons[0].startswith(f"cannot look up {NAME!r}: cannot read {str(path)!r}: ")
+    # Since 3A/2 the list is pinned, so a changed one refuses on its SHA-256 before it is decoded.
+    why = f"cannot read {str(path)!r}: " if broken == "missing" else f"{path} differs from the release Knight pins"
+    assert result.status == "refused" and result.reasons[0].startswith(f"cannot look up {NAME!r}: {why}")
     assert world.queries() == 0 and docker.calls == [] and docker.guard_events == []
     record = json.loads(result.record.read_text())
     assert record["status"] == "refused" and "resolve" not in record

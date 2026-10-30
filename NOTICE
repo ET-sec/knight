@@ -12,3 +12,6 @@ config/authorization/sources.toml:
 - The Domain Name System (DNS) root zone trust anchors and the Registration
   Data Access Protocol (RDAP) bootstrap files for Internet Protocol (IP)
   addresses, published by the Internet Assigned Numbers Authority (IANA).
+- Mozilla's root certificate authorities (cacert.pem), as extracted by the
+  curl project from Mozilla's certdata.txt, under the Mozilla Public License
+  2.0.

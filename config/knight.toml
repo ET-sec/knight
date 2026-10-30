@@ -42,11 +42,12 @@ low = "1"
 # name off the lab, validates DNSSEC itself from the bundled root trust anchor where a zone is
 # signed, and refuses unless the answers agree.
 # List at least two run by different operators (Knight can only check that the hosts differ);
-# each sees every target name.
-# Use resolvers that do not filter: a resolver that blocks a name (OpenDNS blocks names it lists
-# as phishing) answers with its own block address, which the others do not return, so the lookup
-# is refused.
-# Knight speaks HTTP/1.1, so a resolver that only answers HTTP/2 (Quad9 does) cannot be used.
+# each sees every target name. Each must be one Knight ships in config/authorization/resolvers.toml,
+# a file pinned by SHA-256, so an edit here can drop a resolver but never add one.
+# OpenDNS was the third until 2026-10-30. It filters names by category and answers a block page
+# address in place of the zone's answer, which the others do not return, so the lookup is refused,
+# or a wrong address reaches a proof. Knight speaks HTTP/1.1, so a resolver that only answers
+# HTTP/2 (Quad9 does) cannot be used.
 [authorization]
 # How many minutes a run reuses an owner's answer before asking again, a whole number from 1 to 60.
 # Five matches the common 300 second TXT time to live: resolvers cache to it, so asking sooner learns
@@ -55,7 +56,6 @@ recheck_minutes = 5
 resolvers = [
     "https://cloudflare-dns.com/dns-query",
     "https://dns.google/dns-query",
-    "https://doh.opendns.com/dns-query",
 ]
 
 # The advisor (docs/decisions/0017-model-providers-and-advisor.md, docs/models.md).

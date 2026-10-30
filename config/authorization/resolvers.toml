@@ -1,0 +1,17 @@
+# The DNS over HTTPS resolvers Knight ships (src/knight/authorize.py resolvers). `[authorization] resolvers` in
+# config/knight.toml may name any two or more of these on different hosts and nothing else, so an edit to that file
+# cannot send names off the lab, or an owner's record, through a resolver Knight never checked. This file is pinned
+# by SHA-256 in src/knight/trust.py and listed in sources.toml.
+#
+# A resolver joins only after a live probe (tests/test_doh_live.py) shows it answers unfiltered over HTTP/1.1.
+# OpenDNS is left out: it filters names by category and answers a block page address in place of the zone's answer,
+# which breaks the agreement between resolvers or feeds a wrong address into a proof. Quad9 answers only HTTP/2,
+# which Knight's client does not speak.
+
+[[resolver]]
+url = "https://cloudflare-dns.com/dns-query"
+operator = "Cloudflare"
+
+[[resolver]]
+url = "https://dns.google/dns-query"
+operator = "Google"

@@ -621,6 +621,76 @@ def check_authorization_data(errors: list[str], warnings: list[str], strict: boo
             errors.append(f"{rel(path)}: not listed in config/authorization/sources.toml")
 
 
+TRUST_MODULE = "src/knight/trust.py"
+# The modules whose HTTPS requests carry the owner's proof and the lookups of names off the lab (07 NET-03, T-102).
+AUTHORITY_TLS_MODULES = ("src/knight/doh.py", TRUST_MODULE)
+# Each of these reads the machine's trust store, which SSL_CERT_FILE and SSL_CERT_DIR change, or skips the check.
+DEFAULT_TRUST_CALLS = ("create_default_context", "load_default_certs", "set_default_verify_paths", "_create_unverified_context")
+
+
+def _pinned_table(errors: list[str]) -> dict[str, str] | None:
+    """PINNED from src/knight/trust.py, read from its source: a dict of file names to SHA-256 strings."""
+    if TRUST_MODULE not in tracked.files(ROOT):
+        errors.append(f"{TRUST_MODULE}: missing or not tracked; it pins the files config/authorization ships")
+        return None
+    tree = ast.parse((ROOT / TRUST_MODULE).read_text(encoding="utf-8"), filename=TRUST_MODULE)
+    for node in tree.body:
+        target = node.target if isinstance(node, ast.AnnAssign) else (node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else None)
+        if isinstance(target, ast.Name) and target.id == "PINNED" and node.value is not None:
+            try:
+                table = ast.literal_eval(node.value)
+            except ValueError:
+                break
+            if isinstance(table, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in table.items()):
+                return table
+            break
+    errors.append(f"{TRUST_MODULE}: PINNED must be a literal dict of file names to SHA-256 strings")
+    return None
+
+
+def check_trust_pins(errors: list[str]) -> None:
+    """The SHA-256 table Knight checks at run time (trust.PINNED) equals the one in sources.toml, file for file.
+
+    sources.toml is what CI checks the files against; PINNED is what a run checks them against. A refresh that changed
+    one alone would pass CI and refuse every lookup, or check the file at run time against a hash no review saw.
+    """
+    table = _pinned_table(errors)
+    if table is None:
+        return
+    sources = tomllib.loads((AUTHORIZATION_DATA / "sources.toml").read_text(encoding="utf-8"))
+    recorded = {entry["file"]: entry["sha256"] for entry in sources.values()}
+    for name in sorted(set(table) - set(recorded)):
+        errors.append(f"{TRUST_MODULE}: PINNED names {name}, which config/authorization/sources.toml does not list")
+    for name in sorted(set(recorded) - set(table)):
+        errors.append(f"{TRUST_MODULE}: PINNED leaves out {name}, which config/authorization/sources.toml lists")
+    for name in sorted(set(table) & set(recorded)):
+        if table[name] != recorded[name]:
+            errors.append(f"{TRUST_MODULE}: PINNED gives {name} SHA-256 {table[name][:12]}, config/authorization/sources.toml "
+                          f"{recorded[name][:12]}; change both in the same commit")
+
+
+def check_authority_tls(errors: list[str]) -> None:
+    """doh.py and trust.py never build a TLS context from the machine's trust store (07 NET-03, threat T-102).
+
+    The owner's proof and every lookup off the lab trust the bundle Knight pins (trust.context). A call to one of
+    DEFAULT_TRUST_CALLS would let SSL_CERT_FILE, SSL_CERT_DIR or the machine's store add a certificate authority.
+    """
+    names = tracked.files(ROOT)
+    for rel_name in AUTHORITY_TLS_MODULES:
+        if rel_name not in names:
+            errors.append(f"{rel_name}: missing or not tracked; it builds the TLS context of the owner's proof")
+            continue
+        tree = ast.parse((ROOT / rel_name).read_text(encoding="utf-8"), filename=rel_name)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            called = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+            if called in DEFAULT_TRUST_CALLS:
+                errors.append(f"{rel_name}:{node.lineno}: calls {called}, which trusts the machine's certificate store; "
+                              "build the context with trust.context (07 NET-03)")
+
+
 # --- recommended local models (decision 0017, point 5) ----------------------
 
 MODEL_TIERS = ("cpu_laptop", "apple_silicon", "single_gpu", "multi_gpu")
@@ -1105,6 +1175,7 @@ SECURITY_MODULES = (
     "src/knight/commit.py",
     "src/knight/reconcile.py",
     "src/knight/anchor.py",
+    "src/knight/trust.py",
 )
 
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.
@@ -1283,6 +1354,8 @@ def run(args: argparse.Namespace) -> int:
     check_diagrams(errors, warnings)
     check_scopes(errors, warnings, args.strict_freshness)
     check_authorization_data(errors, warnings, args.strict_freshness)
+    check_trust_pins(errors)
+    check_authority_tls(errors)
     check_models(errors)
     check_benchmark_suites(warnings)
     check_workflows(errors)
