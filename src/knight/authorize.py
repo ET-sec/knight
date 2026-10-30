@@ -785,8 +785,9 @@ class Prover:
         operator's word or the registry stands behind never opens the address. The reverse zone is asked first; the
         file is fetched only when it gives no proof, or a weak one, and the host is listed under
         `authorization.well_known`, and that proof is bound to the host. Beside a weak reverse proof it is written
-        under `served`. A refusal counts against the target, and it is unknown only when Knight could ask
-        none of the owners it tried (only_unknown).
+        under `served`. A refusal counts against the target. It is unknown when Knight could not ask the reverse zone,
+        whose record may still hold, whatever the served file said (only_unknown); a validated negative there beside a
+        served file Knight could not fetch still counts.
         """
         supporting = []
         for entry in ranges:
@@ -822,7 +823,6 @@ class Prover:
             if served.get("verified") is True and served.get("bound") == "host" and served.get("host") == name:
                 return {**served, **kept}
             reason += f". {SERVED_CHECKED}{served.get('reason') or 'it gave no proof Knight verified'}"
-            unknown = unknown and served.get("unknown") is True
         if supporting:
             reason += f". The registry match on {', '.join(s['range'] for s in supporting)} is kept as supporting evidence"
         return {"attested": False, **kept, "reason": reason, **({"unknown": True} if unknown else {})}
@@ -1301,10 +1301,13 @@ class Prover:
         Listing a host there makes its file count, and Knight dials the address it resolves to for the file served from
         it (_public_address); it never caps the name's proof at the file's strength, so a record in a validated zone
         still opens every class. When no record holds, the file decides, unknown included, and its refusal names both.
+        When the resolvers could not be asked, the record may still hold, so the proof is unknown and the file is not
+        fetched: a weaker or refused file never stands in for it, and a proof that held keeps its last holding answer
+        until decision 0014's bound.
         """
         try:
             return self._dns(scope, entry, now, lookups)
-        except PinnedFileError:
+        except (PinnedFileError, ProofUnknown):
             raise
         except (AuthorizationError, doh.DnsError) as exc:
             record = str(exc)

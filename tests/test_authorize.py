@@ -3369,3 +3369,55 @@ def test_a_first_check_refused_by_a_changed_ca_bundle_is_infra_fatal_and_uncount
     assert result.status == "refused" and result.failure_class == "infra_fatal", result.reasons
     assert _calls_of("eng-1")[-1]["failure_class"] == "infra_fatal"
     assert cred._refused_since_renewal() == 0
+
+
+# --- An owner's DNS record Knight could not ask about stays unknown beside a host's file ---------
+# Each test below failed before its fix: ProofUnknown is an AuthorizationError, so the fallback to the file on a host
+# under well_known caught a resolver outage as a refused record, and the file decided the proof.
+
+def _down_with_file(sc: dict, file) -> tuple[World, authorize.Prover, set[str]]:
+    """A validated record for HOST under well_known, its file answering `file`, and a prover whose outage set starts empty."""
+    world = World({rec(HOST): [value(sc)]}, pages={WK: file} if file is not None else None)
+    outage: set[str] = set()
+    return world, _outage_prover(world, outage), outage
+
+
+@pytest.mark.parametrize("file", [None, doh.DnsTransportError(f"cannot reach {WK}: [Errno 61] Connection refused"), "holds"], ids=["404", "host down", "file holds"])
+def test_a_resolver_outage_on_a_host_under_well_known_is_unknown_whatever_its_file_says(file):
+    sc = letter(well_known=[HOST])
+    world, prover, outage = _down_with_file(sc, (200, {}, (value(sc) + "\n").encode()) if file == "holds" else file)
+    outage.update({R1, R2})
+    proof = prover.check(sc, HOST)
+    assert proof["unknown"] is True and proof["verified"] is False and proof["method"] == "well_known", proof
+    assert "cannot reach" in proof["reason"]
+    # The weak file never stood in for a record that may still hold.
+    assert WK not in world.web.fetched
+
+
+@pytest.mark.parametrize("file", [None, "holds"], ids=["404", "file holds"])
+def test_a_held_record_on_a_host_under_well_known_keeps_its_strength_through_a_resolver_blip(monkeypatch, file):
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
+    sc = letter(well_known=[HOST])
+    world, prover, outage = _down_with_file(sc, (200, {}, (value(sc) + "\n").encode()) if file == "holds" else file)
+    held = prover.attach(sc, HOST)["authorization"]["domain_proofs"][HOST]
+    assert held["verified"] is True and held["strength"] == "validated"
+    waited: list[float] = []
+    _fake_waits(world, prover, waited, after=outage.clear)
+    outage.update({R1, R2})
+    world.clock[0] += prover.recheck_after
+    prover.recheck(sc)
+    assert killed == [] and _kinds("authorization_revoked") == [] and waited == [5]
+    assert len(_kinds("proof_unknown")) == 1
+    again = prover.attach(sc, HOST)["authorization"]["domain_proofs"][HOST]
+    assert again["verified"] is True and again["strength"] == "validated" and again["method"] == "dns"
+
+
+def test_a_reverse_zone_outage_beside_a_refused_served_file_is_unknown():
+    # The reverse zone record may still hold, so a served file that is missing leaves the address proof unknown, and
+    # the refusal uncounted (only_unknown).
+    sc = letter(well_known=[HOST])
+    world = reverse_world({rec(PTR): [value(sc)]})
+    proof = address_proof(world, sc, prover=_served_prover(world, down_resolvers=True, host_down=False))
+    assert proof["unknown"] is True and proof["attested"] is False and "answered HTTP 404" in proof["reason"], proof
+    assert world.web.dialled == [(ADDR, HOST, SERVED_PATH)]
