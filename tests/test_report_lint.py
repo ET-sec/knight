@@ -205,6 +205,22 @@ def test_tester_prose_naming_an_unclaimed_host_fails(home, tmp_path, signed):
     assert "juice-shop" not in kept.read_text()
 
 
+def test_tester_prose_naming_only_claimed_hosts_paths_and_urls_lints(home, tmp_path, signed):
+    lab()
+    found = findings.collect(ENGAGEMENT)
+    (verified,) = [f for f in found if f["status"] == "verified"]
+    path = next(f["location"]["path"] for f in found if re.fullmatch(r"/[a-z][a-z0-9._-]*", f["location"]["path"]))
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["summary"] = f"The application at juice-shop.lab.test was scanned, and {path} answered too."
+    notes["findings"][verified["id"]]["why"] = f"A browser loading {verified['location']['url']} has no second line of defense against injected script."
+    mine = tmp_path / "notes.yaml"
+    mine.write_text(yaml.safe_dump(notes))
+    full, _clean = models(signed, mine)
+    kept = recorded(full, "full", report().render(full, "full"))
+    assert prose_lines(kept, path) and prose_lines(kept, verified["location"]["url"])
+    assert lint(kept, signed, mine) == []
+
+
 def prose_lines(path: Path, word: str) -> list[int]:
     return [i for i, line in enumerate(path.read_text().split("\n"), 1) if word in line]
 

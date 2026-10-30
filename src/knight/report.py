@@ -1251,7 +1251,8 @@ REAL_LINK = re.compile(r"https?://(?![HA]-[0-9a-f]{12}(?![A-Za-z0-9]))", re.I)
 # reads as a host whatever its last label, so prose names a file or a product with a dot in it only when a claim does.
 URL_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'`]+")
 ADDRESS_TEXT = re.compile(r"(?<![\w.:])(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:/[0-9]{1,2})?|[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:/[0-9]{1,3})?)(?![\w.:])")
-HOST_TEXT = re.compile(r"(?<![\w.-])(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\.?(?![\w-])")
+# A host name in prose, never the last segment of a path such as /styles.css: no letter, dot, dash or slash before it.
+HOST_TEXT = re.compile(r"(?<![\w./-])(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\.?(?![\w-])")
 PATH_TEXT = re.compile(r"(?<![\w/.:%-])/[A-Za-z0-9._~%!$&'()*+,;=:@/-]*[A-Za-z0-9_~%$&*+=@-]")
 HEADER = {
     "engagement": re.compile(r"# Findings report for engagement (.+)"),
