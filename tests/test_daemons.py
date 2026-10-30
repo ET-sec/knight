@@ -481,6 +481,47 @@ def test_created_lists_with_all_and_a_status_filter(monkeypatch):
     assert env == daemon.env() and [p.waited for p in procs] == [daemons.PS_SECONDS]
 
 
+def test_labelled_lists_every_state_and_reads_each_call_id_or_none(monkeypatch):
+    # Reconcile finds a call's containers through this listing alone, and every unit test of it had
+    # reached the fake backend's own. A label shaped like no call id reads as none, so it can never name a lease file.
+    import dockercli
+
+    seen = []
+    call = "0123456789abcdef" * 2
+    lines = [f"0123456789ab={call}", "fedcba987654=", "0a0b0c0d0e0f=../../etc/passwd", f"0f0f0f0f0f0f={call.upper()}", f"0e0e0e0e0e0e={call}0", f"not-an-id={call}"]
+
+    def fake(cmd, **kwargs):
+        seen.append((cmd, kwargs.get("env")))
+        return subprocess.CompletedProcess(cmd, 0, "\n".join(lines) + "\n", "")
+
+    procs = []
+    popen = dockercli.popen_from(fake)
+
+    def kept(cmd, **kwargs):
+        procs.append(popen(cmd, **kwargs))
+        return procs[-1]
+
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name, *a, **k))
+    monkeypatch.setattr(subprocess, "Popen", kept)
+    daemon = daemons.Daemon("test", HOST)
+    found = daemons.labelled(daemon, "--filter", "label=knight.engagement=lab-001")
+    assert found.calls == {"0123456789ab": call, "fedcba987654": "", "0a0b0c0d0e0f": "", "0f0f0f0f0f0f": "", "0e0e0e0e0e0e": ""}
+    assert list(found) == list(found.calls) and found.more is False
+    ((cmd, env),) = seen
+    assert cmd[1:3] == ["--host", HOST]
+    assert dockerargv.args(cmd) == ["ps", "-a", "--format", dockercli.CALL_FORMAT, "--filter", "label=knight.engagement=lab-001"]
+    assert env == daemon.env() and [p.waited for p in procs] == [daemons.PS_SECONDS]
+
+
+def test_labelled_on_a_daemon_that_does_not_answer_raises_its_reason(monkeypatch):
+    import dockercli
+
+    docker = dockercli.DockerCLI(dockercli.Engine(HOST, "test-daemon", up=False)).install(monkeypatch)
+    with pytest.raises(daemons.DaemonError, match=rf"^the Docker daemon test at {re.escape(HOST)} did not answer: "):
+        daemons.labelled(daemons.Daemon("test", HOST), "--filter", "label=knight.call=" + "a" * 32)
+    assert [dockerargv.sub(c) for c in docker.argvs] == ["ps"]
+
+
 # --- a daemon Knight cannot name refuses the work --------------------------------------------
 
 

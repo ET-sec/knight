@@ -11,7 +11,8 @@ process's own when none was given, as the real command line would.
 Each socket is an Engine that is up or down. An engine answers `info` with
 its id, `ps -q` with the ids of its running containers that match every
 label filter (with `-a` its created ones too, and `status=created` keeps
-those alone), `kill`, `exec` and `rm -f` by id, and `context inspect` from
+those alone; with daemons.labelled's `--format`, each id with its call id),
+`kill`, `exec` and `rm -f` by id, and `context inspect` from
 the contexts the test names. A command that reaches a socket no engine listens
 on, or an engine that is down, gets the docker command line's own failure.
 A docker command the fake does not know fails the test. Anything that is
@@ -41,6 +42,8 @@ REAL_POPEN = subprocess.Popen
 REAL_WHICH = shutil.which
 DOCKER = "/usr/bin/docker"
 _ids = itertools.count(0xC0FFEE000000)
+# The docker ps format daemons.labelled reads: each container's id and its knight.call label.
+CALL_FORMAT = '{{.ID}}={{.Label "knight.call"}}'
 
 
 class Engine:
@@ -62,6 +65,9 @@ class Engine:
         self.created: dict[str, dict[str, str]] = {}
         self.killed: list[str] = []
         self.removed: list[str] = []
+        # Containers docker rm -f leaves in place, each with the error it ends with (exit 1), or None when it exits 0
+        # anyway, as a daemon VM root controls may answer.
+        self.rm_stuck: dict[str, str | None] = {}
         self.dropped: list[str] = []
 
     def start(self, **labels: str) -> str:
@@ -177,6 +183,10 @@ class DockerCLI:
                 pool = {cid: labels for cid, labels in pool.items() if ("created" if cid in engine.created else "running") in states}
             # A container matches when it carries every label the filters name, as docker ps reads repeated filters.
             found = [cid for cid, labels in pool.items() if all(w in {f"{k}={v}" for k, v in labels.items()} for w in wanted)]
+            if "--format" in rest:
+                # The one format Knight asks for (daemons.labelled): each id with its knight.call label, empty for none.
+                assert rest[rest.index("--format") + 1] == CALL_FORMAT, rest
+                return 0, "".join(f"{cid}={pool[cid].get('knight.call', '')}\n" for cid in found), ""
             return 0, "".join(f"{cid}\n" for cid in found), ""
         if sub == "kill":
             named = [a for a in rest if a != "--"]
@@ -196,10 +206,13 @@ class DockerCLI:
             named = [a for a in rest[1:] if a != "--"]
             missing = [cid for cid in named if cid not in engine.created and cid not in engine.running]
             for cid in named:
+                if cid in engine.rm_stuck:
+                    continue
                 if engine.created.pop(cid, None) is not None or engine.running.pop(cid, None) is not None:
                     engine.removed.append(cid)
-            if missing:
-                return 1, "", "".join(f"Error response from daemon: No such container: {cid}\n" for cid in missing)
+            stuck = [err for cid in named if (err := engine.rm_stuck.get(cid)) is not None]
+            if missing or stuck:
+                return 1, "", "".join(f"Error response from daemon: No such container: {cid}\n" for cid in missing) + "".join(f"{err}\n" for err in stuck)
             return 0, "".join(f"{cid}\n" for cid in named if cid not in missing), ""
         if sub == "exec":
             if engine.exec_fails is not None:

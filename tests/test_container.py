@@ -1006,3 +1006,67 @@ def test_the_fake_fails_a_list_scan_on_any_network_but_the_lab():
     with pytest.raises(pytest.fail.Exception, match="looked up over DNS over HTTPS"):
         fake.run(PROF, PROF.resolve_argv("app.example.test"), "knight-nmap:test", spec, name=NAME, stopped=lambda guard_up: None)
     assert fake.events == []
+
+
+# --- Docker.kill_call against the docker command line, as knight reconcile reaches it ---
+# Every reconcile unit test reached FakeBackend's own kill_call; these run the production one behind the docker
+# command line fake, so the listing, the rounds of docker rm -f and the final listing are each held by a test.
+
+CALL_A, CALL_B = "a" * 32, "b" * 32
+
+
+def call_engine(monkeypatch):
+    """A daemon with call A's tool running and its guard created, call B's tool running, and one container with no call."""
+    engine = dockercli.Engine(TEST_HOST, "test-daemon")
+    docker = dockercli.DockerCLI(engine).install(monkeypatch)
+    a = [engine.start(engagement="lab-001", call=CALL_A), engine.create(engagement="lab-001", call=CALL_A)]
+    b = engine.start(engagement="lab-001", call=CALL_B)
+    loose = engine.start(engagement="lab-001")
+    return engine, docker, a, b, loose
+
+
+def test_kill_call_removes_every_container_of_its_call_in_any_state_and_lists_again_before_it_returns(monkeypatch):
+    engine, docker, a, b, loose = call_engine(monkeypatch)
+    assert container.Docker(daemons.lanes()).kill_call(CALL_A) == a
+    assert engine.removed == a and sorted(engine.running) == sorted([b, loose]) and engine.created == {}
+    listing = ["ps", "-a", "--format", dockercli.CALL_FORMAT, "--filter", f"label=knight.call={CALL_A}"]
+    # One listing, one docker rm -f of what it named after `--`, and the listing that confirms none is left.
+    assert [dockerargv.args(c) for c in docker.argvs] == [listing, ["rm", "-f", "--", *a], listing]
+
+
+def test_kill_call_on_a_call_with_no_container_lists_once_and_removes_nothing(monkeypatch):
+    engine, docker, a, b, loose = call_engine(monkeypatch)
+    assert container.Docker(daemons.lanes()).kill_call("c" * 32) == []
+    assert [dockerargv.sub(c) for c in docker.argvs] == ["ps"] and engine.removed == []
+
+
+def test_kill_call_whose_docker_rm_fails_is_unconfirmed_naming_what_went_and_what_stays(monkeypatch):
+    engine, docker, a, b, loose = call_engine(monkeypatch)
+    engine.rm_stuck[a[1]] = "Error response from daemon: permission denied"
+    with pytest.raises(daemons.UnconfirmedError) as raised:
+        container.Docker(daemons.lanes()).kill_call(CALL_A)
+    assert raised.value.done == [a[0]] and raised.value.left == [a[1]] and a[1] in engine.created
+    assert str(raised.value) == (
+        f"the Docker daemon test at {TEST_HOST} still listed {a[1]} of call {CALL_A} after {daemons.ROUNDS} rounds of docker rm -f: "
+        "Error response from daemon: permission denied"
+    )
+    # Every round listed again and tried again; the last listing is the one that still named it.
+    assert [dockerargv.sub(c) for c in docker.argvs] == ["ps", "rm"] * daemons.ROUNDS + ["ps"]
+
+
+def test_kill_call_whose_docker_rm_exits_0_while_the_container_stays_is_unconfirmed(monkeypatch):
+    # A docker rm -f that says it removed a container is not believed until a listing leaves it out.
+    engine, docker, a, b, loose = call_engine(monkeypatch)
+    engine.rm_stuck[a[0]] = None
+    with pytest.raises(daemons.UnconfirmedError) as raised:
+        container.Docker(daemons.lanes()).kill_call(CALL_A)
+    assert raised.value.done == [a[1]] and raised.value.left == [a[0]] and a[0] in engine.running
+    assert str(raised.value) == f"the Docker daemon test at {TEST_HOST} still listed {a[0]} of call {CALL_A} after {daemons.ROUNDS} rounds of docker rm -f"
+
+
+@pytest.mark.parametrize("call_id", ["", "A" * 32, "a" * 31, f"{'a' * 31}=", "--all"])
+def test_kill_call_refuses_a_call_id_run_execute_never_mints_before_any_docker_command(monkeypatch, call_id):
+    engine, docker, a, b, loose = call_engine(monkeypatch)
+    with pytest.raises(container.RunError, match="is not one run.execute mints"):
+        container.Docker(daemons.lanes()).kill_call(call_id)
+    assert docker.argvs == []
