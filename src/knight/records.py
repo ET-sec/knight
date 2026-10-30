@@ -101,6 +101,18 @@ def report_dir(engagement: str) -> Path:
     return home() / "reports" / engagement
 
 
+def engagement_dir(engagement: str) -> Path:
+    """The folder that holds one engagement's sealed store and keys. The `.noindex` suffix keeps Spotlight out of it."""
+    if not paths.safe_id(engagement):
+        raise RecordError(f"engagement id {engagement!r} cannot name a folder")
+    return home() / "engagements" / f"{engagement}.noindex"
+
+
+def keys_dir(engagement: str) -> Path:
+    """The folder that holds one engagement's wrapped root and writer card, which keystore.py writes and reads."""
+    return engagement_dir(engagement) / "keys"
+
+
 # --- writers ----------------------------------------------------------------------
 
 

@@ -1,0 +1,212 @@
+"""src/knight/keystore.py: one wrapped root per engagement, its custody and the writer card.
+
+Each test below failed before its fix: there was no keystore.py, so no
+engagement had an evidence key, nothing anchored one in the audit chain, and
+no custody kind could wrap or destroy one. The keys and passphrases here are
+made fresh in each test; the canary is synthetic.
+"""
+
+import hashlib
+import json
+import os
+import resource
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
+
+from knight import audit, decision, evidence, keystore, paths, records
+
+ENGAGEMENT = "keystore-unit-001"
+OTHER = "keystore-unit-002"
+CANARY = b"KNIGHTCANARY21KEYSTORE"
+SELF_OWNED = {"authorization": {"mode": "self_owned"}}
+LETTER = {"authorization": {"mode": "letter"}}
+
+
+def passphrase(value: bytes = b"correct horse battery staple"):
+    return keystore.PassphraseCustody(lambda new: value)
+
+
+def kinds(engagement: str) -> list[str]:
+    return [entry["kind"] for entry in audit.entries(engagement)]
+
+
+def test_a_key_is_made_once_and_its_fingerprint_is_in_the_chain() -> None:
+    card = keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+
+    keys = [entry for entry in audit.entries(ENGAGEMENT) if entry["kind"] == keystore.KEY]
+    assert len(keys) == 1
+    assert keys[0]["data"]["fingerprint"] == card.fingerprint() == keystore.fingerprint(card.public_key)
+    assert keys[0]["data"]["custody"] == "file" and keys[0]["data"]["suite"] == evidence.HYBRID
+    assert keystore.writer_card(ENGAGEMENT) == card
+    folder = records.keys_dir(ENGAGEMENT)
+    assert {p.name for p in folder.iterdir()} == {"root.wrapped", "writer.json"}
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in folder.iterdir())
+    # Making the key again is refused, so a second root never replaces the one evidence is sealed to.
+    with pytest.raises(keystore.KeystoreError, match="has its evidence key already"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert kinds(ENGAGEMENT).count(keystore.KEY) == 1
+    # The entry changes no fact a plan was made from.
+    assert keystore.KEY in decision.NO_FACT
+    # Each engagement gets a root of its own.
+    other = keystore.create(OTHER, keystore.FileCustody(), scope=SELF_OWNED)
+    assert other.fingerprint() != card.fingerprint() and other.name_key != card.name_key
+
+
+def test_the_writer_card_holds_no_key_that_opens_evidence() -> None:
+    card = keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    header = evidence.Header(engagement=ENGAGEMENT, kind="evidence")
+    data = b"tool output\n" + CANARY
+    digest = hashlib.sha256(data).hexdigest()
+    blob = evidence.seal(card.public_key, header, data, suite=card.suite)
+    raw = (records.keys_dir(ENGAGEMENT) / "writer.json").read_bytes()
+    assert CANARY not in raw
+
+    secrets = [card.name_key, card.token_key, card.loot_key, card.public_key.x25519.public_bytes_raw()]
+    assert len(set(secrets)) == len(secrets)
+    for value in secrets:
+        guess = evidence.PrivateKey(x25519=x25519.X25519PrivateKey.from_private_bytes(value[:32]),
+                                    mlkem768=mlkem.MLKEM768PrivateKey.from_seed_bytes((value * 2)[:64]))
+        with pytest.raises(evidence.EvidenceError, match="does not open with this key"):
+            evidence.open_(guess, blob, header, digest)
+    # Only the root, unwrapped through custody, opens it.
+    with keystore.unwrapped(ENGAGEMENT, keystore.FileCustody()) as keys:
+        assert keys.card == card
+        assert evidence.open_(keys.private_key, blob, header, digest) == data
+
+
+def test_a_planted_writer_card_is_refused() -> None:
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    keystore.create(OTHER, keystore.FileCustody(), scope=SELF_OWNED)
+    mine, theirs = records.keys_dir(ENGAGEMENT), records.keys_dir(OTHER)
+    original = (mine / "writer.json").read_bytes()
+
+    # Another engagement's card, renamed to this one: its public key is not the one this chain names.
+    planted = json.loads((theirs / "writer.json").read_bytes())
+    planted["engagement"] = ENGAGEMENT
+    (mine / "writer.json").write_bytes(json.dumps(planted).encode())
+    with pytest.raises(keystore.KeystoreError, match="does not match the evidence key its audit chain names"):
+        keystore.writer_card(ENGAGEMENT)
+    # The right public key with a name key of someone else's choosing is refused as well.
+    swapped = json.loads(original)
+    swapped["name_key"] = bytes(32).hex()
+    (mine / "writer.json").write_bytes(json.dumps(swapped).encode())
+    with pytest.raises(keystore.KeystoreError, match="does not match the evidence key its audit chain names"):
+        keystore.writer_card(ENGAGEMENT)
+    (mine / "writer.json").write_bytes(original)
+    assert keystore.writer_card(ENGAGEMENT).engagement == ENGAGEMENT
+    # Another engagement's wrapped root opens nothing here, under the same key encryption key.
+    (mine / "root.wrapped").write_bytes((theirs / "root.wrapped").read_bytes())
+    with pytest.raises(keystore.KeystoreError, match=f"evidence key for {ENGAGEMENT} is unavailable"):
+        with keystore.unwrapped(ENGAGEMENT, keystore.FileCustody()):
+            pass
+    # A card with no evidence_key entry in the chain is refused, whatever it holds.
+    (theirs / "writer.json").unlink()
+    (theirs / "root.wrapped").unlink()
+    fresh = "keystore-unit-003"
+    paths.private_dir(records.keys_dir(fresh))
+    planted["engagement"] = fresh
+    (records.keys_dir(fresh) / "writer.json").write_bytes(json.dumps(planted).encode())
+    with pytest.raises(keystore.KeystoreError, match="no evidence key in its audit chain"):
+        keystore.writer_card(fresh)
+
+
+def test_a_kind_that_cannot_destroy_refuses_a_shred_engagement() -> None:
+    class Kept(keystore.FileCustody):
+        kind = "kept"
+        can_destroy = False
+
+    with pytest.raises(keystore.KeystoreError, match="cannot destroy"):
+        keystore.create(ENGAGEMENT, Kept(), scope=SELF_OWNED)
+    assert not records.keys_dir(ENGAGEMENT).exists()
+    assert kinds(ENGAGEMENT) == []
+
+
+def test_file_custody_is_refused_for_a_letter_mode_scope() -> None:
+    with pytest.raises(keystore.KeystoreError, match="file custody is refused for a letter mode scope"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=LETTER)
+    assert not records.keys_dir(ENGAGEMENT).exists() and kinds(ENGAGEMENT) == []
+    # Passphrase custody is what a client's letter calls for.
+    card = keystore.create(ENGAGEMENT, passphrase(), scope=LETTER)
+    assert kinds(ENGAGEMENT) == [keystore.KEY] and audit.entries(ENGAGEMENT)[0]["data"]["custody"] == "passphrase"
+    assert keystore.writer_card(ENGAGEMENT) == card
+
+
+def test_core_dumps_are_off_while_a_root_is_unwrapped() -> None:
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    with keystore.unwrapped(ENGAGEMENT, keystore.FileCustody()):
+        assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
+
+
+def test_passphrase_custody_wraps_with_argon2id_and_refuses_another_passphrase() -> None:
+    card = keystore.create(ENGAGEMENT, passphrase(), scope=SELF_OWNED)
+    wrapped = (records.keys_dir(ENGAGEMENT) / "root.wrapped").read_bytes()
+    doc = json.loads(wrapped)
+    assert doc["kind"] == "passphrase" and doc["kdf"] == "argon2id"
+    assert (doc["iterations"], doc["memory_kib"], doc["lanes"]) == keystore.ARGON2ID
+    assert b"correct horse" not in wrapped
+
+    with keystore.unwrapped(ENGAGEMENT, passphrase()) as keys:
+        assert keys.card == card
+    with pytest.raises(keystore.KeystoreError, match="unavailable: the passphrase does not open it"):
+        with keystore.unwrapped(ENGAGEMENT, passphrase(b"another passphrase entirely")):
+            pass
+    # A root wrapped under one custody kind is not read as another.
+    with pytest.raises(keystore.KeystoreError, match="wrapped under passphrase custody, not file"):
+        with keystore.unwrapped(ENGAGEMENT, keystore.FileCustody()):
+            pass
+    with pytest.raises(keystore.KeystoreError, match="empty"):
+        keystore.create(OTHER, passphrase(b""), scope=SELF_OWNED)
+
+
+def test_destroying_the_wrapped_root_leaves_nothing_that_unwraps() -> None:
+    custody = keystore.FileCustody()
+    keystore.create(ENGAGEMENT, custody, scope=SELF_OWNED)
+    custody.destroy(ENGAGEMENT)
+
+    assert not (records.keys_dir(ENGAGEMENT) / "root.wrapped").exists()
+    with pytest.raises(keystore.KeystoreError, match=f"evidence key for {ENGAGEMENT} is unavailable"):
+        with keystore.unwrapped(ENGAGEMENT, custody):
+            pass
+
+
+def test_no_key_is_made_for_a_closed_engagement() -> None:
+    audit.append(ENGAGEMENT, keystore.CLOSED, {"by": "unit"})
+
+    with pytest.raises(keystore.KeystoreError, match="is closed"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert not records.keys_dir(ENGAGEMENT).exists() and kinds(ENGAGEMENT) == [keystore.CLOSED]
+
+
+def test_files_a_cut_short_creation_left_are_replaced() -> None:
+    folder = paths.private_dir(records.keys_dir(ENGAGEMENT))
+    (folder / "root.wrapped").write_bytes(b"left by a creation the chain never recorded")
+
+    card = keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert keystore.writer_card(ENGAGEMENT) == card
+    with keystore.unwrapped(ENGAGEMENT, keystore.FileCustody()) as keys:
+        assert keys.card == card
+
+
+def test_the_custody_kind_comes_from_knight_toml() -> None:
+    settings = records.home() / "knight.toml"
+    assert isinstance(keystore.configured(), keystore.PassphraseCustody)
+    settings.write_text('[evidence]\ncustody = "file"\n')
+    assert isinstance(keystore.configured(), keystore.FileCustody)
+    settings.write_text('[evidence]\ncustody = "keychain"\n')
+    with pytest.raises(keystore.KeystoreError, match="keychain"):
+        keystore.configured()
+
+
+def test_a_passphrase_is_read_from_a_file_descriptor() -> None:
+    read, write = os.pipe()
+    os.write(write, b"a passphrase from a script\n")
+    os.close(write)
+    ask = keystore.passphrase_fd(read)
+    assert ask(False) == b"a passphrase from a script" and ask(False) == b"a passphrase from a script"
+
+
+def test_a_passphrase_prompt_needs_a_terminal(monkeypatch) -> None:
+    monkeypatch.setattr(keystore.sys.stdin, "isatty", lambda: False, raising=False)
+    with pytest.raises(keystore.KeystoreError, match="--passphrase-fd"):
+        keystore.passphrase_prompt()(False)

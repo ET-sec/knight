@@ -1,0 +1,543 @@
+"""One wrapped root per engagement: the key its evidence is sealed to, how that key is kept, and the writer card.
+
+Each engagement gets 32 random bytes, its root. Every key the engagement needs is derived from the root with
+HKDF-SHA256 (salt `knight/<engagement>`, one `info` per use, `USES`): the ML-KEM-768 seed and the X25519 private key
+that make the evidence key pair (evidence.py), the name key for keyed file names, the token key for OSINT person
+tokens, the loot handle key, and two uses kept for later (`payload`, `alias`). Deleting the one wrapped root
+therefore shreds every key of the engagement.
+
+The root is kept only wrapped, under a custody kind (KEY-01):
+
+- `passphrase`: a key encryption key derived from the operator's passphrase with Argon2id (`ARGON2ID`: passes,
+  memory in KiB, lanes), recorded beside the wrapped root so it can be read again. The passphrase comes from a
+  prompt on the terminal or a file descriptor a script names (`passphrase_prompt`, `passphrase_fd`); nothing caches
+  it between commands.
+- `file`: a random key encryption key in `$KNIGHT_HOME/kek.file`, for tests and CI and for scopes the operator owns.
+  It is refused for a letter mode scope, since the key that unwraps sits on the same disk as the store.
+
+Both can destroy the root by deleting its wrapped file. Copies of that file in backups made before the store was
+excluded from them are out of reach; close says so. A kind that cannot destroy refuses to make a key, so every
+engagement's evidence can be shredded at close.
+
+The writer card (`writer.json`) holds the evidence public key, the suite writers seal with, and the name, token and
+loot handle keys. It holds nothing that opens evidence, so runs and OSINT lookups read only the card: they never
+unwrap the root and never ask for a passphrase (owner decision A, encrypt-only). Read commands unwrap the root
+through custody (`unwrapped`).
+
+Making a key appends one `evidence_key` entry (`KEY`) to the engagement's audit chain with the public key's SHA-256,
+the card's SHA-256, the suite and the custody kind. `writer_card` refuses a card that does not match that entry, and
+`unwrapped` refuses a root whose derived public key does not, so a planted card or wrapped root is refused. A key is
+made once, under the chain's lock, and never for an engagement whose chain holds `engagement_closed`.
+
+While a root is unwrapped, core dumps are switched off for the rest of the process and the root's bytes live in a
+bytearray that is zeroed after use. Python and the cryptography library make copies of key bytes that cannot be
+zeroed, so this narrows what a memory dump could hold; it does not promise a key is never copied.
+"""
+
+from __future__ import annotations
+
+import getpass
+import hashlib
+import json
+import os
+import resource
+import secrets
+import stat
+import sys
+import tomllib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from knight import audit, evidence, paths, records
+
+KEY = "evidence_key"
+CLOSED = "engagement_closed"
+ROOT_BYTES = 32
+# What the root derives, with the length of each: the evidence key pair, then the writer card's keys, then two uses
+# kept for knightd's payload store and target aliases.
+USES = {"evidence/mlkem768": 64, "evidence/x25519": 32, "names": 32, "tokens": 32, "loot-handles": 32,
+        "payload": 32, "alias": 32}
+# Argon2id for passphrase custody: passes, memory in KiB (64 MiB) and lanes. A wrapped root records its own, and a
+# reader takes any between these and the ceiling below, so the figures can rise later.
+ARGON2ID = (3, 65536, 4)
+_ARGON2ID_CEILING = (64, 4 * 1024 * 1024, 64)
+KINDS = ("passphrase", "file")
+WRAPPED = "root.wrapped"
+CARD = "writer.json"
+KEK = "kek.file"
+_VERSION = 1
+_PASSPHRASE_BYTES = 4096
+
+Ask = Callable[[bool], bytes]
+
+
+class KeystoreError(Exception):
+    """An engagement's evidence key cannot be made, read or unwrapped as asked."""
+
+
+def _check_id(engagement: str) -> None:
+    if not isinstance(engagement, str) or not paths.safe_id(engagement):
+        raise KeystoreError(f"engagement id {engagement!r} cannot name a key")
+
+
+def _zero(buffer: bytearray) -> None:
+    buffer[:] = bytes(len(buffer))
+
+
+def _no_core() -> None:
+    """Switch core dumps off for the rest of the process, hard limit included, so no dump can hold a root."""
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (OSError, ValueError) as exc:
+        raise KeystoreError(f"core dumps could not be switched off ({exc}), so no root is unwrapped") from exc
+
+
+def _read_private(path: Path) -> bytes:
+    """The bytes of an owner-only regular file, never through a link. FileNotFoundError when it is missing."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise KeystoreError(f"{path} is not a regular file")
+        if st.st_mode & 0o077:
+            raise KeystoreError(f"{path} can be read or written by users other than its owner; it must be mode 0600")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            return fh.read()
+    finally:
+        os.close(fd)
+
+
+def _hex(doc: dict[str, Any], field: str, length: int, what: str) -> bytes:
+    value = doc.get(field)
+    try:
+        raw = bytes.fromhex(value) if isinstance(value, str) else None
+    except ValueError:
+        raw = None
+    if raw is None or len(raw) != length:
+        raise KeystoreError(f"{what} has no {length}-byte {field} in hexadecimal")
+    return raw
+
+
+def _derive(root: bytearray, engagement: str, use: str) -> bytes:
+    return HKDF(hashes.SHA256(), USES[use], salt=b"knight/" + engagement.encode("ascii"),
+                info=b"knight/" + use.encode("ascii")).derive(root)
+
+
+def fingerprint(public_key: evidence.PublicKey) -> str:
+    """The SHA-256 the audit chain records for an evidence public key, over its X25519 and ML-KEM-768 parts."""
+    mlkem_part = public_key.mlkem768.public_bytes_raw() if public_key.mlkem768 else b""
+    return hashlib.sha256(b"knight-evidence-key/1\x00" + public_key.x25519.public_bytes_raw() + mlkem_part).hexdigest()
+
+
+@dataclass(frozen=True)
+class WriterCard:
+    """What a writer holds: the evidence public key, the suite it seals with, and the keys that name, link and hand out."""
+
+    engagement: str
+    suite: int
+    x25519: bytes
+    mlkem768: bytes
+    name_key: bytes
+    token_key: bytes
+    loot_key: bytes
+
+    @property
+    def public_key(self) -> evidence.PublicKey:
+        return evidence.PublicKey(x25519.X25519PublicKey.from_public_bytes(self.x25519),
+                                  mlkem.MLKEM768PublicKey.from_public_bytes(self.mlkem768))
+
+    def fingerprint(self) -> str:
+        return fingerprint(self.public_key)
+
+    def encode(self) -> bytes:
+        return (json.dumps({"version": _VERSION, "engagement": self.engagement, "suite": self.suite,
+                            "x25519": self.x25519.hex(), "mlkem768": self.mlkem768.hex(),
+                            "name_key": self.name_key.hex(), "token_key": self.token_key.hex(),
+                            "loot_key": self.loot_key.hex()}, sort_keys=True) + "\n").encode("ascii")
+
+    def sha256(self) -> str:
+        return hashlib.sha256(self.encode()).hexdigest()
+
+
+_CARD_FIELDS = {"version", "engagement", "suite", "x25519", "mlkem768", "name_key", "token_key", "loot_key"}
+
+
+def _decode_card(raw: bytes, path: Path) -> WriterCard:
+    try:
+        doc = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise KeystoreError(f"{path} is not a writer card: it is not JSON") from exc
+    if not isinstance(doc, dict) or set(doc) != _CARD_FIELDS or doc["version"] != _VERSION:
+        raise KeystoreError(f"{path} is not a version {_VERSION} writer card")
+    if type(doc["suite"]) is not int or doc["suite"] not in evidence.SUITE_NAMES:
+        raise KeystoreError(f"{path} names suite {doc['suite']!r}, which this version does not write")
+    if not isinstance(doc["engagement"], str):
+        raise KeystoreError(f"{path} names no engagement")
+    what = f"the writer card {path}"
+    card = WriterCard(engagement=doc["engagement"], suite=doc["suite"], x25519=_hex(doc, "x25519", 32, what),
+                      mlkem768=_hex(doc, "mlkem768", 1184, what), name_key=_hex(doc, "name_key", 32, what),
+                      token_key=_hex(doc, "token_key", 32, what), loot_key=_hex(doc, "loot_key", 32, what))
+    try:
+        card.fingerprint()
+    except ValueError as exc:
+        raise KeystoreError(f"{path} holds a public key that does not parse") from exc
+    return card
+
+
+def _keys(root: bytearray, engagement: str, suite: int) -> tuple[evidence.PrivateKey, WriterCard]:
+    private = evidence.PrivateKey(
+        x25519=x25519.X25519PrivateKey.from_private_bytes(_derive(root, engagement, "evidence/x25519")),
+        mlkem768=mlkem.MLKEM768PrivateKey.from_seed_bytes(_derive(root, engagement, "evidence/mlkem768")))
+    public = private.public_key()
+    assert public.mlkem768 is not None
+    card = WriterCard(engagement=engagement, suite=suite, x25519=public.x25519.public_bytes_raw(),
+                      mlkem768=public.mlkem768.public_bytes_raw(), name_key=_derive(root, engagement, "names"),
+                      token_key=_derive(root, engagement, "tokens"), loot_key=_derive(root, engagement, "loot-handles"))
+    return private, card
+
+
+# --- custody ----------------------------------------------------------------------
+
+
+def _aad(engagement: str, kind: str) -> bytes:
+    return b"knight/root/1\x00" + kind.encode("ascii") + b"\x00" + engagement.encode("ascii")
+
+
+def _wrapped_doc(raw: bytes, kind: str) -> dict[str, Any]:
+    try:
+        doc = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise KeystoreError("its wrapped root is not JSON") from exc
+    if not isinstance(doc, dict) or doc.get("version") != _VERSION or doc.get("kind") not in KINDS:
+        raise KeystoreError(f"its wrapped root is not a version {_VERSION} wrapped root of a known custody kind")
+    if doc["kind"] != kind:
+        raise KeystoreError(f"its root is wrapped under {doc['kind']} custody, not {kind}")
+    return doc
+
+
+class Custody:
+    """How an engagement's root is kept: wrapped by `wrap`, read back by `unwrap`, shredded by `destroy`."""
+
+    kind = ""
+    can_destroy = False
+
+    def wrap(self, engagement: str, root: bytearray) -> bytes:
+        raise NotImplementedError
+
+    def unwrap(self, engagement: str, wrapped: bytes) -> bytearray:
+        raise NotImplementedError
+
+    def destroy(self, engagement: str) -> None:
+        """Delete the engagement's wrapped root, so nothing left on this disk unwraps it."""
+        path = records.keys_dir(engagement) / WRAPPED
+        path.unlink(missing_ok=True)
+        if path.parent.is_dir():
+            paths.fsync_dir(path.parent)
+
+
+class FileCustody(Custody):
+    """A random key encryption key in `$KNIGHT_HOME/kek.file` wraps each root. For tests, CI and scopes the operator owns."""
+
+    kind = "file"
+    can_destroy = True
+
+    @staticmethod
+    def path() -> Path:
+        return records.home() / KEK
+
+    def _kek(self, create: bool) -> bytes:
+        path = self.path()
+        if create and not path.exists():
+            paths.private_dir(path.parent)
+            try:
+                paths.write_private(path, secrets.token_bytes(32))
+            except FileExistsError:
+                pass
+        try:
+            kek = _read_private(path)
+        except FileNotFoundError as exc:
+            raise KeystoreError(f"no key encryption key at {path}") from exc
+        if len(kek) != 32:
+            raise KeystoreError(f"{path} is not a 32-byte key encryption key")
+        return kek
+
+    def wrap(self, engagement: str, root: bytearray) -> bytes:
+        nonce = secrets.token_bytes(12)
+        sealed = AESGCM(self._kek(create=True)).encrypt(nonce, bytes(root), _aad(engagement, self.kind))
+        return (json.dumps({"version": _VERSION, "kind": self.kind, "nonce": nonce.hex(), "wrapped": sealed.hex()},
+                           sort_keys=True) + "\n").encode("ascii")
+
+    def unwrap(self, engagement: str, wrapped: bytes) -> bytearray:
+        doc = _wrapped_doc(wrapped, self.kind)
+        nonce, sealed = _hex(doc, "nonce", 12, "its wrapped root"), _hex(doc, "wrapped", ROOT_BYTES + 16, "its wrapped root")
+        try:
+            return bytearray(AESGCM(self._kek(create=False)).decrypt(nonce, sealed, _aad(engagement, self.kind)))
+        except InvalidTag as exc:
+            raise KeystoreError(f"its wrapped root does not open with the key encryption key in {self.path()}, "
+                                "or it belongs to another engagement") from exc
+
+
+class PassphraseCustody(Custody):
+    """A key encryption key derived from the operator's passphrase with Argon2id wraps the root.
+
+    `ask(new)` returns the passphrase; `new` is true when a root is being wrapped, so a prompt can ask twice.
+    """
+
+    kind = "passphrase"
+    can_destroy = True
+
+    def __init__(self, ask: Ask | None = None) -> None:
+        self._ask = ask
+
+    def _passphrase(self, new: bool) -> bytearray:
+        if self._ask is None:
+            raise KeystoreError("passphrase custody needs a passphrase: run the command on a terminal or give it "
+                                "--passphrase-fd")
+        value = bytearray(self._ask(new))
+        if not value:
+            raise KeystoreError("the passphrase is empty")
+        return value
+
+    @staticmethod
+    def _kek(passphrase: bytearray, salt: bytes, params: tuple[int, int, int]) -> bytes:
+        iterations, memory, lanes = params
+        return Argon2id(salt=salt, length=32, iterations=iterations, lanes=lanes, memory_cost=memory).derive(bytes(passphrase))
+
+    def wrap(self, engagement: str, root: bytearray) -> bytes:
+        passphrase = self._passphrase(new=True)
+        salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
+        try:
+            kek = self._kek(passphrase, salt, ARGON2ID)
+        finally:
+            _zero(passphrase)
+        sealed = AESGCM(kek).encrypt(nonce, bytes(root), _aad(engagement, self.kind))
+        iterations, memory, lanes = ARGON2ID
+        return (json.dumps({"version": _VERSION, "kind": self.kind, "kdf": "argon2id", "iterations": iterations,
+                            "memory_kib": memory, "lanes": lanes, "salt": salt.hex(), "nonce": nonce.hex(),
+                            "wrapped": sealed.hex()}, sort_keys=True) + "\n").encode("ascii")
+
+    def unwrap(self, engagement: str, wrapped: bytes) -> bytearray:
+        doc = _wrapped_doc(wrapped, self.kind)
+        params = (doc.get("iterations"), doc.get("memory_kib"), doc.get("lanes"))
+        if doc.get("kdf") != "argon2id" or not all(type(p) is int and low <= p <= high for p, low, high
+                                                   in zip(params, ARGON2ID, _ARGON2ID_CEILING, strict=True)):
+            raise KeystoreError("its wrapped root names Argon2id settings below this version's floor or above its "
+                                f"ceiling (passes, KiB, lanes from {ARGON2ID} to {_ARGON2ID_CEILING})")
+        salt, nonce = _hex(doc, "salt", 16, "its wrapped root"), _hex(doc, "nonce", 12, "its wrapped root")
+        sealed = _hex(doc, "wrapped", ROOT_BYTES + 16, "its wrapped root")
+        passphrase = self._passphrase(new=False)
+        try:
+            kek = self._kek(passphrase, salt, (doc["iterations"], doc["memory_kib"], doc["lanes"]))
+        finally:
+            _zero(passphrase)
+        try:
+            return bytearray(AESGCM(kek).decrypt(nonce, sealed, _aad(engagement, self.kind)))
+        except InvalidTag as exc:
+            raise KeystoreError("the passphrase does not open it, or it belongs to another engagement") from exc
+
+
+def passphrase_fd(fd: int) -> Ask:
+    """A passphrase source for scripts: the first line read from file descriptor `fd`, read once, then the fd closed."""
+    held: list[bytes] = []
+
+    def ask(new: bool) -> bytes:
+        if not held:
+            data = bytearray()
+            with os.fdopen(fd, "rb", closefd=True) as fh:
+                while len(data) <= _PASSPHRASE_BYTES and not data.endswith(b"\n"):
+                    piece = fh.read(1)
+                    if not piece:
+                        break
+                    data += piece
+            if len(data) > _PASSPHRASE_BYTES:
+                raise KeystoreError(f"the passphrase on file descriptor {fd} is longer than {_PASSPHRASE_BYTES} bytes")
+            held.append(bytes(data.rstrip(b"\r\n")))
+            _zero(data)
+        return held[0]
+
+    return ask
+
+
+def passphrase_prompt() -> Ask:
+    """A passphrase source for a person: a prompt on the terminal that does not echo, asked twice for a new root."""
+
+    def ask(new: bool) -> bytes:
+        if not sys.stdin.isatty():
+            raise KeystoreError("passphrase custody asks on a terminal, and this command has none; give it "
+                                "--passphrase-fd")
+        first = getpass.getpass("Evidence key passphrase: ")
+        if new and getpass.getpass("The same passphrase again: ") != first:
+            raise KeystoreError("the two passphrases differ; nothing was made")
+        return first.encode("utf-8")
+
+    return ask
+
+
+def configured(ask: Ask | None = None) -> Custody:
+    """The custody kind `[evidence] custody` names in `$KNIGHT_HOME/knight.toml`; passphrase when it names none."""
+    path = records.home() / "knight.toml"
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise KeystoreError(f"cannot read {path}: {exc}") from exc
+    table = doc.get("evidence", {})
+    if not isinstance(table, dict):
+        raise KeystoreError(f"{path}: [evidence] is a table")
+    kind = table.get("custody", "passphrase")
+    if kind == "passphrase":
+        return PassphraseCustody(ask)
+    if kind == "file":
+        return FileCustody()
+    raise KeystoreError(f"{path}: [evidence] custody {kind!r} is not a custody kind this version has; it has "
+                        f"{' and '.join(KINDS)}, and no keychain kind is built")
+
+
+# --- making, reading and unwrapping -----------------------------------------------
+
+
+def _entries(engagement: str) -> list[dict[str, Any]]:
+    try:
+        return audit.entries(engagement)
+    except audit.AuditError as exc:
+        raise KeystoreError(f"the audit chain of {engagement} does not verify: {exc}") from exc
+
+
+def _refusal(entries: list[dict[str, Any]], engagement: str) -> str | None:
+    kinds = {entry.get("kind") for entry in entries}
+    if CLOSED in kinds:
+        return (f"engagement {engagement} is closed; a closed engagement gets no new key, and reopening it needs a "
+                "new engagement id")
+    if KEY in kinds:
+        return f"engagement {engagement} has its evidence key already; a second root would orphan what is sealed"
+    return None
+
+
+def _anchor(entries: list[dict[str, Any]], engagement: str) -> dict[str, Any]:
+    """The data of the chain's one `evidence_key` entry."""
+    found = [entry for entry in entries if entry.get("kind") == KEY]
+    if not found:
+        raise KeystoreError(f"engagement {engagement} has no evidence key in its audit chain")
+    if len(found) > 1:
+        raise KeystoreError(f"the audit chain of {engagement} names {len(found)} evidence keys, and an engagement has "
+                            "one")
+    data = found[0].get("data")
+    if not isinstance(data, dict) or type(data.get("suite")) is not int or data["suite"] not in evidence.SUITE_NAMES:
+        raise KeystoreError(f"the evidence_key entry of {engagement} names no suite this version reads")
+    return data
+
+
+def _letter(scope: dict[str, Any]) -> bool:
+    """True for a letter mode scope, read as authorize.py reads it."""
+    auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
+    return isinstance(auth, dict) and auth.get("mode") == "letter"
+
+
+def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: int = evidence.HYBRID) -> WriterCard:
+    """Make `engagement`'s root, keep it wrapped under `custody`, write its writer card and anchor both in its chain.
+
+    `scope` is the engagement's verified scope, read for its authorization mode. Refused when the custody kind
+    cannot destroy, when it is file custody and the scope is letter mode, and when the chain already names a key or
+    the engagement is closed. Files a creation cut short left, which the chain never named, are replaced.
+    """
+    _check_id(engagement)
+    if not custody.can_destroy:
+        raise KeystoreError(f"{custody.kind} custody cannot destroy a key, so it cannot hold one: every engagement's "
+                            "evidence must be shreddable at close; use passphrase or file custody")
+    if custody.kind == FileCustody.kind and _letter(scope):
+        raise KeystoreError("file custody is refused for a letter mode scope: its key encryption key sits on the same "
+                            "disk as the evidence; set [evidence] custody = \"passphrase\" in knight.toml")
+    if suite not in evidence.SUITE_NAMES:
+        raise KeystoreError(f"suite {suite!r} is not one this version writes")
+    why = _refusal(_entries(engagement), engagement)
+    if why:
+        raise KeystoreError(why)
+    root = bytearray(secrets.token_bytes(ROOT_BYTES))
+    try:
+        _, card = _keys(root, engagement, suite)
+        wrapped = custody.wrap(engagement, root)
+    finally:
+        _zero(root)
+    data = {"fingerprint": card.fingerprint(), "card_sha256": card.sha256(), "suite": suite, "custody": custody.kind}
+
+    def install(entries: list[dict[str, Any]]) -> str | None:
+        # Under the chain's lock: nothing can anchor another key between this check and the entry.
+        refused = _refusal(entries, engagement)
+        if refused:
+            return refused
+        folder = paths.private_dir(records.keys_dir(engagement))
+        for name in (WRAPPED, CARD):
+            (folder / name).unlink(missing_ok=True)
+        paths.write_private(folder / WRAPPED, wrapped)
+        paths.write_private(folder / CARD, card.encode())
+        return None
+
+    try:
+        audit.append(engagement, KEY, data, check=install)
+    except audit.AuditError as exc:
+        raise KeystoreError(str(exc)) from exc
+    return card
+
+
+def writer_card(engagement: str) -> WriterCard:
+    """The engagement's writer card, once it matches the `evidence_key` entry in the verified chain. Never unwraps."""
+    _check_id(engagement)
+    anchor = _anchor(_entries(engagement), engagement)
+    path = records.keys_dir(engagement) / CARD
+    try:
+        card = _decode_card(_read_private(path), path)
+    except FileNotFoundError as exc:
+        raise KeystoreError(f"engagement {engagement} has no writer card at {path}") from exc
+    if card.engagement != engagement or card.suite != anchor["suite"] \
+            or card.fingerprint() != anchor.get("fingerprint") or card.sha256() != anchor.get("card_sha256"):
+        raise KeystoreError(f"the writer card {path} does not match the evidence key its audit chain names; a card "
+                            "that may be planted is refused")
+    return card
+
+
+@dataclass(frozen=True)
+class Keys:
+    """An unwrapped engagement key: the private key that opens its evidence, and its writer card."""
+
+    private_key: evidence.PrivateKey
+    card: WriterCard
+
+
+@contextmanager
+def unwrapped(engagement: str, custody: Custody) -> Iterator[Keys]:
+    """The engagement's private key, unwrapped through `custody` for one read command, with core dumps off.
+
+    The root is checked against the chain's `evidence_key` entry and zeroed when the block ends. Any failure raises
+    KeystoreError naming the evidence key as unavailable.
+    """
+    _check_id(engagement)
+    _no_core()
+    root = bytearray()
+    try:
+        try:
+            anchor = _anchor(_entries(engagement), engagement)
+            path = records.keys_dir(engagement) / WRAPPED
+            try:
+                wrapped = _read_private(path)
+            except FileNotFoundError as exc:
+                raise KeystoreError(f"no wrapped root at {path}; it was destroyed at close, or never made") from exc
+            root = custody.unwrap(engagement, wrapped)
+            if len(root) != ROOT_BYTES:
+                raise KeystoreError("its unwrapped root is not 32 bytes")
+            private, card = _keys(root, engagement, anchor["suite"])
+            if card.fingerprint() != anchor.get("fingerprint"):
+                raise KeystoreError("its root does not give the public key its audit chain names")
+        except KeystoreError as exc:
+            raise KeystoreError(f"the evidence key for {engagement} is unavailable: {exc}") from exc
+        yield Keys(private, card)
+    finally:
+        _zero(root)
