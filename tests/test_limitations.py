@@ -1,5 +1,6 @@
 """LIMITATIONS.md states every residual the design accepts and every critical bypass still open (07 DOC-03, the truth slice)."""
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,3 +86,39 @@ def test_adr_0013_notes_correct_the_second_approver_claim():
     # The approvals row in LIMITATIONS says the same: team mode is not built and refuses to start.
     gap, effect, closed = _row_with(_gap_rows(), "One operator signs approvals")
     assert "not built" in effect and 'mode = "team"' in effect and "refuses" in effect
+
+
+def test_limitations_names_what_exec_sha256_leaves_open():
+    """Slice 3.4: a row for each limit of approvals bound by exec_sha256 (decision 0021)."""
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "before a build")
+    assert "`exec_sha256`" in effect and "decision 0021" in effect
+    assert "image id" in effect and "slice 3.3" in closed.lower()
+    assert "`max_output_mb`" in effect and "pull request 2" in closed
+    gap, effect, closed = _row_with(rows, "comment")
+    assert "exact bytes" in effect and "Accepted" in closed
+    gap, effect, closed = _row_with(rows, "per machine")
+    assert "isolation class" in effect and "standing entry per" in effect and "Accepted" in closed
+    gap, effect, closed = _row_with(rows, "batch format 1")
+    for refused in ("`knight-batch-approval/1`", "standing entries", "plan again", "30 minutes"):
+        assert refused in effect, refused
+    assert "Accepted" in closed
+
+
+def test_decision_0021_records_approval_2_and_0013_notes_it():
+    """ADR 0021 exists, is listed in the decision index, and ADR 0013's Notes carry a dated pointer to it."""
+    decisions = ROOT / "docs" / "decisions"
+    adr = (decisions / "0021-approval-2.md").read_text()
+    assert adr.startswith("# 0021: ")
+    assert re.search(r"(?m)^Status: proposed, 2026-10-30\.", adr)
+    for heading in ("## Context", "## Decision", "## Alternatives considered", "## Consequences"):
+        assert heading in adr, heading
+    for named in ("knight-exec/1", "knight-batch-approval/2", "`standing_ok`", "COMPARED", "`last_reviewed`", "per machine"):
+        assert named in adr, named
+    index = (decisions / "README.md").read_text()
+    assert "| [0021](0021-approval-2.md) |" in index
+    assert index.index("[0020]") < index.index("[0021]") < index.index("[0023]")
+    notes = (decisions / "0013-passkey-approvals.md").read_text().split("## Notes", 1)[1].split("## Built", 1)[0]
+    note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-10-30:")]
+    assert len(note) == 1, "ADR 0013's Notes hold no note of 2026-10-30"
+    assert "`exec_sha256`" in note[0] and "0021-approval-2.md" in note[0]

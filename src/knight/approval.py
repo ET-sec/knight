@@ -2,10 +2,18 @@
 
 An exploit or capture class call needs the operator's approval for that exact
 call. `knight approve` signs the call's engagement, run, lane, tool, profile,
-target, argument hash and exec hash (binding.py: the profile file, the
-catalog entry, the images, the isolation, the network mode and the limits),
-with an expiry, the operator's name and a one-time nonce, so an edit to any of
-them after signing leaves the approval for another call. The signature covers
+target, argument hash and exec hash (`BOUND`), with an expiry, the operator's
+name and a one-time nonce, so an edit to any of them after signing leaves the
+approval for another call. The argument hash covers the command line the
+profile builds. The exec hash, `exec_sha256` (binding.py, decision 0021),
+covers the rest of what the call runs: the profile file's exact bytes, the
+catalog entry as it bears on the call, the tool's and the guard's images, the
+isolation class, the network mode, the limits and the capabilities. Only the
+harness sets it (run._execute), and `knight approve --call` takes it from a
+dry run of the call, so an edit to the profile, even a comment, or to the
+catalog entry, the images or the limits after signing refuses the call. An
+approval signed before approvals bound the hash names none and is refused;
+it lived at most `TTL_MAX_MINUTES` minutes, so nothing migrates. The signature covers
 a canonical JSON encoding of every field except the signature itself, so a
 field added after signing breaks it.
 

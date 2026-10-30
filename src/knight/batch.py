@@ -7,9 +7,11 @@ call, with an expiry, the operator's name and a nonce. The exec hash,
 `exec_sha256`, is the one a dry run of the call sets (binding.py): it covers
 the profile file, the catalog entry, the images, the isolation class, the
 network mode, the limits and the capabilities, so an edit to any of them
-after signing refuses the call. The signature covers a canonical JSON
-encoding of every field except the signature itself, as for a single
-approval.
+after signing, a comment in the profile file included, refuses the call
+(decision 0021). `knight approve --plan` prints the first 12 characters of
+each item's argument and exec hashes beside it. The signature covers a
+canonical JSON encoding of every field except the signature itself, as for a
+single approval.
 
 Before signing, the plan must reproduce from its own recorded inputs, be
 recorded in this machine's audit chain, come from the scope given, and be
@@ -26,7 +28,7 @@ record the batch was signed against is still the newest record of its plan.
 
 An expired batch approves nothing, and a rank the batch does not list
 needs its own approval. A batch in format 1, which bound no exec hash, is
-refused: sign the plan again.
+refused with "sign the plan again"; nothing migrates.
 
 When the scope lists passkey approvers, the batch also carries a passkey
 assertion under `passkey`, over the same canonical bytes, so one touch

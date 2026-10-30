@@ -3,8 +3,9 @@
 `knight plan` writes the plan file and then records the decision in the
 audit chain as a `plan` entry. Among other fields it holds the plan hash, the
 chain entry the plan was built up to, the scope hash, the policy that approved
-it, every candidate with its rank, priority and score factors, and what was
-skipped and why. The entry is written only if nothing other than a plan
+it, every candidate with its rank, priority, score factors and the
+exec_sha256 of what its call runs (plan.py records it per job key; decision
+0021), and what was skipped and why. The entry is written only if nothing other than a plan
 record landed in the chain after the plan's head, so a decision recorded
 there was made from the chain as it stands.
 
@@ -46,7 +47,9 @@ refused when:
   in either shape, or is still running under an older record of the same plan.
 
 A refused claim is recorded like any refused call, so the attempt log shows
-it. Each planned job runs at most once per plan record; to try again, plan
+it, and marked `claim_refused`, so neither the run credential nor the
+injection pause counts it: plan drift is bookkeeping, not a sign of
+injection. Each planned job runs at most once per plan record; to try again, plan
 again, which records the plan anew.
 A call with no plan runs as before and is recorded as off-plan.
 """

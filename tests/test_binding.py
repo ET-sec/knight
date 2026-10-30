@@ -103,6 +103,41 @@ def test_a_digest_pin_in_place_of_a_build_moves_the_hash(root):
     assert zap(root) != before
 
 
+# The matrix of one hash for each input: each input, edited alone from the same start, gives a hash of its
+# own, distinct from the start's and from every other edit's, so no two inputs can stand in for each other.
+PIN = "example.test/zap@sha256:"
+
+
+def pinned(root: Path, digest: str) -> None:
+    path = root / "profiles" / "web" / "zap.baseline.yaml"
+    path.write_text(re.sub(r"(?m)^(build: zap|image: .*)$", f"image: {PIN}{digest}", path.read_text(encoding="utf-8")), encoding="utf-8")
+
+
+MATRIX = {
+    "profile_byte": lambda root, mp: append(root / "profiles" / "web" / "zap.baseline.yaml", "#"),
+    "memory": lambda root, mp: profile_key(root, "memory", "1g"),
+    "image_pin": lambda root, mp: pinned(root, "b" * 64),
+    "capability": lambda root, mp: profile_key(root, "capabilities", "[NET_BIND_SERVICE]"),
+    "isolation_class": lambda root, mp: mp.setattr(binding, "ISOLATION", "gvisor"),
+    "network_mode_kind": lambda root, mp: mp.setattr(binding, "NETWORK_MODE", "none"),
+}
+
+
+def test_each_input_gives_one_hash_of_its_own(root, tmp_path):
+    pinned(root, "a" * 64)
+    hashes = {"start": zap(root)}
+    for name, edit in MATRIX.items():
+        copy = tmp_path / "edits" / name
+        for folder in ("catalog", "profiles", "guard", "zap"):
+            shutil.copytree(root / folder, copy / folder)
+        with pytest.MonkeyPatch.context() as mp:
+            edit(copy, mp)
+            hashes[name] = zap(copy)
+            # The same edit read twice gives the same hash: one hash per input, not one per reading.
+            assert zap(copy) == hashes[name]
+    assert len(set(hashes.values())) == len(hashes), hashes
+
+
 def test_the_one_port_moves_the_hash(root):
     assert zap(root, port=80) == zap(root) != zap(root, port=8080)
 
