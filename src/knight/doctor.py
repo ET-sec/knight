@@ -433,7 +433,10 @@ def signing_key(path: Path) -> Check:
 
 
 def passkeys() -> Check:
-    """Whether any engagement pins passkey approvers, and the mode's rule. A passkey is never a failure in solo or team mode."""
+    """Whether any engagement pins passkey approvers, and the mode's rule. A passkey is never a failure in solo or team mode.
+
+    On a host with an anchor and admin mode off, approvals and plan batches need one (OQ7 (a)), so none enrolled warns.
+    """
     try:
         current = passkey.settings()
         pins = passkey.read_pins()
@@ -443,6 +446,8 @@ def passkeys() -> Check:
         return Check("passkeys", OK, f"{len(pins)} engagement(s) pin passkey approvers ({current.mode} mode)")
     if current.required:
         return Check("passkeys", WARN, f"{current.mode} mode requires a passkey on every scope; add one with knight approver add")
+    if passkey.approvals_need_passkey(current):
+        return Check("passkeys", WARN, "none enrolled; this host has an anchor, so every approval and plan batch needs a passkey the anchor lists: add one with knight approver add")
     return Check("passkeys", OK, f"none enrolled ({current.mode} mode); optional, knight approver add sets one up, Knight works fully without it, and nothing about you leaves this machine")
 
 

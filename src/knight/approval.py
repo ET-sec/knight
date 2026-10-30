@@ -154,7 +154,7 @@ def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public
     except InvalidSignature as exc:
         raise ApprovalError("approval signature does not match its contents") from exc
     try:
-        signer = passkey.check_document(approval, document, verified_scope)
+        signer = passkey.check_document(approval, document, verified_scope, gated=True)
     except passkey.PasskeyError as exc:
         raise ApprovalError(f"approval passkey: {exc}") from exc
     if not approval.get("nonce"):

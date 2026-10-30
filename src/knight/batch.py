@@ -100,6 +100,11 @@ def sign(
         raise BatchError("the scope names no operator")
     if not 1 <= ttl_minutes <= approval.TTL_MAX_MINUTES:
         raise BatchError(f"ttl must be 1 to {approval.TTL_MAX_MINUTES} minutes")
+    # On a host with an anchor and admin mode off, every plan batch needs a passkey (OQ7 (a)): refuse before the plan
+    # is replayed when the scope lists no approver to ask.
+    current = passkey.settings()
+    if passkey.approvals_need_passkey(current) and not passkey.approvers(verified_scope):
+        raise BatchError("the scope lists no passkey approver, and on a host with an anchor every plan batch needs a passkey signature; add one with knight approver add")
     problems = plan.check(doc, pub)
     if problems:
         raise BatchError(f"the plan does not reproduce: {problems[0]}; run knight plan --check to see why")
@@ -153,6 +158,8 @@ def sign(
     listed = passkey.approvers(verified_scope)
     if listed and passkey_signer is not None:
         batch["passkey"] = passkey_signer(document, listed, summary(batch))
+    elif listed and passkey.approvals_need_passkey(current):
+        raise BatchError("on a host with an anchor every plan batch needs a passkey signature, so this batch needs one")
     elif listed and passkey.ED25519 not in passkey.approval_signers(verified_scope):
         raise BatchError("the scope lists passkey approvers and does not accept the key file alone, so this batch needs a passkey signature")
     return batch
@@ -187,7 +194,7 @@ def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | No
     except InvalidSignature as exc:
         raise BatchError("batch signature does not match its contents") from exc
     try:
-        signer = passkey.check_document(batch, document, verified_scope)
+        signer = passkey.check_document(batch, document, verified_scope, gated=True)
     except passkey.PasskeyError as exc:
         raise BatchError(f"batch passkey: {exc}") from exc
     if not isinstance(batch.get("nonce"), str) or not batch["nonce"]:

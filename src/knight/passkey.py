@@ -29,6 +29,19 @@ for its engagement, with the hash of that scope. From then on a scope is
 accepted only with an assertion from a pinned approver, only while its
 approvers match the pin, and only if it is the latest scope a passkey signed.
 `knight scope sign` moves the pin after a pinned approver confirms a change.
+
+The anchor. With the root-owned anchor installed (anchor.py), the approvers
+come from it: a passkey approves only when the anchor lists its credential ID
+with the SHA-256 of the same public key, since a credential ID is public and
+an authenticator of anyone's can claim it. With admin mode off, every
+approval and plan batch needs a passkey (OQ7 (a)): approvals exist only for
+exploit and capture work, which a key file any process of the operator's can
+read no longer approves. An exploit or capture scope (`gated_scope`,
+decision B5's default) must list a passkey approver and must not take the
+key file alone; recon and scan scopes stay signable with the key file.
+Admin mode (`admin = true` in the anchor, decision B10) waives that passkey
+requirement and nothing else: the anchor's approver list, the scope, the
+gate and the approvals' nonces all still apply.
 """
 
 from __future__ import annotations
@@ -42,7 +55,7 @@ import os
 import re
 import sys
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -509,7 +522,11 @@ def _chains(chain: list[x509.Certificate], roots: list[x509.Certificate]) -> boo
 
 
 def attestation_roots() -> list[x509.Certificate]:
-    """Vendor attestation roots the operator put in `$KNIGHT_HOME/attestation-roots/*.pem`. Knight bundles none."""
+    """Vendor attestation roots the operator put in `$KNIGHT_HOME/attestation-roots/*.pem`. Knight bundles none.
+
+    With the anchor installed, only the certificates whose SHA-256, over their DER bytes, the anchor lists count: the
+    folder is the operator's to write, and so is anything running as the operator.
+    """
     folder = home() / "attestation-roots"
     roots: list[x509.Certificate] = []
     for path in sorted(folder.glob("*.pem")) if folder.is_dir() else []:
@@ -517,6 +534,9 @@ def attestation_roots() -> list[x509.Certificate]:
             roots.extend(x509.load_pem_x509_certificates(path.read_bytes()))
         except ValueError as exc:
             raise PasskeyError(f"{path} is not a PEM certificate file") from exc
+    found = anchor.load()
+    if found is not None:
+        roots = [r for r in roots if r.fingerprint(hashes.SHA256()).hex() in found.attestation_roots]
     return roots
 
 
@@ -585,6 +605,9 @@ class Settings:
 
     `admin` is true when the mode came from the administrator's file, and
     `approvers` lists the credential IDs that file allows, if it lists any.
+    The `anchor_` fields come from the root-owned anchor when `anchored`:
+    whether its admin mode is on, each approver's credential ID with the
+    SHA-256 of its public key, and the SHA-256 of the anchor's text.
     """
 
     mode: str = "solo"
@@ -594,9 +617,14 @@ class Settings:
     allow_key_file: bool = False
     admin: bool = False
     approvers: tuple[str, ...] = ()
+    anchored: bool = False
+    anchor_admin: bool = False
+    anchor_approvers: tuple[tuple[str, str], ...] = ()
+    anchor_sha256: str = ""
 
     def summary(self) -> dict[str, Any]:
-        return {
+        """What each audit chain records. The anchor's fields join only on a host with one, so an unanchored host's record is unchanged."""
+        out = {
             "mode": self.mode,
             "required": self.required,
             "device_bound": self.device_bound,
@@ -605,6 +633,14 @@ class Settings:
             "from_admin_file": self.admin,
             "admin_approvers": list(self.approvers),
         }
+        if self.anchored:
+            out.update(anchored=True, anchor_admin=self.anchor_admin, anchor_approvers=[cid for cid, _ in self.anchor_approvers], anchor_sha256=self.anchor_sha256)
+        return out
+
+
+def approvals_need_passkey(current: Settings) -> bool:
+    """Whether OQ7 (a) holds: an anchor is installed and its admin mode is off, so every approval and plan batch needs a passkey."""
+    return current.anchored and not current.anchor_admin
 
 
 def _read_toml(path: Path) -> dict[str, Any] | None:
@@ -641,6 +677,25 @@ def _table(path: Path, doc: dict[str, Any], admin: bool) -> tuple[str, dict[str,
 
 
 def settings() -> Settings:
+    """The setup mode and passkey policy (`_settings`), with what the root-owned anchor pins when one is installed.
+
+    The anchor is read first, so an anchor Knight cannot trust refuses before any settings file is read; `edition`
+    reads it the same way. Admin mode is read from the anchor alone, never from a settings file or the environment.
+    """
+    found = anchor.load()
+    current = _settings()
+    if found is None:
+        return current
+    return replace(
+        current,
+        anchored=True,
+        anchor_admin=found.admin,
+        anchor_approvers=tuple(sorted((a.credential_id, a.key_sha256) for a in found.approvers)),
+        anchor_sha256=found.sha256,
+    )
+
+
+def _settings() -> Settings:
     """Read the setup mode.
 
     The administrator's file wins: when it says enterprise, nothing in the
@@ -694,7 +749,10 @@ def edition() -> str:
     The administrator's file is read first, under the same ownership check as
     `settings`, and names the edition when it exists; the operator's file is
     still checked, so an unbuilt mode in either refuses. No file means solo.
+    Before either file the anchor is read, as `settings` reads it, so both
+    refuse an anchor Knight cannot trust before they read any settings file.
     """
+    anchor.load()
     path = admin_path()
     admin_doc = _read_toml(path)
     if admin_doc is not None:
@@ -752,8 +810,42 @@ def approval_signers(scope: dict[str, Any]) -> set[str]:
     return set(named)
 
 
+def gated_scope(scope: dict[str, Any]) -> list[str]:
+    """What makes `scope` an exploit or capture scope; empty when nothing does.
+
+    Decision B5's default: capture segments, standing approvals, an autonomy level other than ask, or any never-auto
+    effect the scope lifts. On a host with an anchor such a scope needs a passkey approver (OQ7 (a)).
+    """
+    found = []
+    if scope.get("capture"):
+        found.append("capture segments")
+    if scope.get("standing_approvals"):
+        found.append("standing approvals")
+    autonomy = scope.get("autonomy") if isinstance(scope.get("autonomy"), dict) else {}
+    if autonomy.get("level", "ask") != "ask":
+        found.append(f"autonomy {autonomy.get('level')}")
+    if autonomy.get("allow_never_auto"):
+        found.append("allow_never_auto")
+    return found
+
+
+def _off_anchor(entry: dict[str, Any], current: Settings) -> str | None:
+    """Why the anchor does not let the approver `entry` approve, or None when it lists its credential ID with the same public key."""
+    pinned_keys = dict(current.anchor_approvers)
+    cid = entry.get("credential_id")
+    if cid not in pinned_keys:
+        return "is not on the anchor's approver list; run knight anchor init with a scope that lists it, install what it prints, then sign again"
+    try:
+        key = hashlib.sha256(unb64url(entry.get("public_key"), "approver public key")).hexdigest()
+    except PasskeyError as exc:
+        return str(exc)
+    if key != pinned_keys[cid]:
+        return f"takes credential ID {str(cid)[:12]}, and the anchor pins that credential ID with a different public key"
+    return None
+
+
 def scope_problems(scope: dict[str, Any], current: Settings) -> list[str]:
-    """What the setup mode refuses in a scope's passkey fields."""
+    """What the setup mode and the anchor refuse in a scope's passkey fields."""
     problems = []
     listed = approvers(scope)
     signers = approval_signers(scope)
@@ -772,6 +864,15 @@ def scope_problems(scope: dict[str, Any], current: Settings) -> list[str]:
             problems.append(f"approver {a.get('name')!r} has no attestation chained to a vendor root, and the scope requires one")
         if current.approvers and a.get("credential_id") not in current.approvers:
             problems.append(f"approver {a.get('name')!r} is not on the administrator's approver list")
+        if current.anchored:
+            why = _off_anchor(a, current)
+            if why:
+                problems.append(f"approver {a.get('name')!r} {why}")
+    gated = gated_scope(scope) if approvals_need_passkey(current) else []
+    if gated and not listed:
+        problems.append(f"this is an exploit or capture scope (it lists {', '.join(gated)}), so on a host with an anchor it needs a passkey approver: add one with knight approver add")
+    elif gated and ED25519 in signers:
+        problems.append(f"this is an exploit or capture scope (it lists {', '.join(gated)}), so on a host with an anchor it must not accept the key file alone: remove ed25519 from approval_signers")
     ids = [a.get("credential_id") for a in listed]
     if len(set(ids)) != len(ids):
         problems.append("an approver credential is listed twice")
@@ -948,7 +1049,7 @@ def check_scope(scope: dict[str, Any], document: bytes, assertion: Any, current:
 # --- approvals and batches -----------------------------------------------------
 
 
-def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] | None, what: str = "on every approval") -> dict[str, Any]:
+def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] | None, what: str = "on every approval", gated: bool = False) -> dict[str, Any]:
     """Check an approval's, batch's, resume's or acknowledgement's passkey half against the verified scope; return who signed it.
 
     `document` is the canonical bytes its ed25519 signature covers, already
@@ -957,22 +1058,36 @@ def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] |
     `what` names the act in the refusal: "on every approval", "to lift a
     halt" for `audit.resume`, "to lift a pause" for `audit.acknowledge`,
     "to reject a finding" for `findings.reject`, or "to sign a report" for
-    `report.sign`.
+    `report.sign`. `gated` is for approvals and plan batches, which exist
+    only for exploit and capture work: on a host with an anchor and admin
+    mode off, the key file alone never signs one (OQ7 (a)), whatever the
+    scope says. With an anchor, a passkey approves only when the anchor
+    lists it with the same public key.
     """
     scope = scope or {}
     listed = approvers(scope)
     signers = approval_signers(scope)
     assertion = doc.get("passkey")
+    current = settings() if gated or assertion is not None else None
+    if gated and current is not None and approvals_need_passkey(current) and ED25519 in signers:
+        if assertion is None:
+            raise PasskeyError("on a host with an anchor every approval and plan batch needs a passkey signature from an approver the anchor lists"
+                               + ("; the scope lists none, so add one with knight approver add" if not listed else "; sign without --no-passkey, so Knight asks the authenticator"))
+        signers = signers - {ED25519}
     if assertion is None:
         if ED25519 not in signers:
             raise PasskeyError(f"this scope needs a passkey signature from a listed approver {what}; sign without --no-passkey, so Knight asks the authenticator")
         return {"kind": ED25519, "signature_sha256": digest_json({"ed25519": doc.get("signature")})}
     if WEBAUTHN not in signers:
         raise PasskeyError("this scope does not take passkey signatures: its approval_signers leave out webauthn")
-    current = settings()
+    current = current or settings()
     checked = verify_assertion(assertion, document, listed, current.device_bound)
     if current.approvers and checked.credential_id not in current.approvers:
         raise PasskeyError(f"passkey {checked.name!r} is not on the administrator's approver list")
+    if current.anchored:
+        why = _off_anchor(next(a for a in listed if a.get("credential_id") == checked.credential_id), current)
+        if why:
+            raise PasskeyError(f"passkey {checked.name!r} {why}")
     return {
         "kind": WEBAUTHN,
         "credential_id": checked.credential_id,

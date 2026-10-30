@@ -202,6 +202,9 @@ def _approver_add(args: argparse.Namespace) -> int:
     path = Path(args.scope)
     doc = scope.load(path)
     current = passkey.settings()
+    if current.anchored and args.yes:
+        # On a host with an anchor this passkey is about to be pinned by root, so the person checks it before anything.
+        raise passkey.PasskeyError("--yes is refused on a host with an anchor: check the new passkey's ID yourself before it is pinned")
     device_bound = args.device_bound or current.device_bound
     attestation = doc.get("require_attestation") is True
     print(PASSKEY_INTRO)
@@ -228,6 +231,14 @@ def _approver_add(args: argparse.Namespace) -> int:
     old = scope.add_approver(path, entry)
     if rewrites and "#" in old:
         print(f"note: {path} was written out again to add the approver, so its comments were dropped; the old text is not kept")
+    if current.anchored:
+        # The anchor lists the approvers, so a scope naming one it does not list cannot be signed yet: root pins it first.
+        print(
+            f"added passkey {t(args.name)} to {path}; the scope is not signed again yet, because on a host with an anchor "
+            f"only the approvers the anchor lists approve. Next: run knight anchor init --pub <your public key> --scope {path}, "
+            f"install what it prints, then run knight scope sign {path} (--change-approvers when approvers are already pinned)"
+        )
+        return 0
     try:
         scope.sign(path, Path(args.key), authenticator.signer(args.authenticator), change_approvers=True)
     except BaseException:

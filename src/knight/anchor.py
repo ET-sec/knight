@@ -4,10 +4,12 @@ This is the read side. Knight reads the anchor and never writes it: the owner in
 typed by hand. The file pins the operator's public keys by fingerprint, the passkeys that may approve, the folder
 that holds Knight's state, the attestation roots, the hashes of data files and of the toolchain, and whether the
 owner's admin mode is on (`admin`, decision B10 of the 3B plan). `knight anchor show`, `knight anchor check` and
-`knight doctor` read it. Two pins are acted on so far. `check_key` refuses any other key wherever Knight signs or
+`knight doctor` read it. Four pins are acted on so far. `check_key` refuses any other key wherever Knight signs or
 verifies with the operator's key (scope.py `_private_key` and `_public_key`). The state folder is the Knight home:
 paths.py `home` refuses a home the environment names elsewhere, and `check_ledger` refuses a spent-approval ledger
-other than the pinned folder's (approval.py `Ledger`).
+other than the pinned folder's (approval.py `Ledger`). The approvers and the attestation roots are read by passkey.py
+`settings` and `attestation_roots`: only a passkey the anchor lists, with the public key it pins, approves, and with
+admin mode off every approval and plan batch needs one (OQ7).
 
 The write side is text only. `render` writes an anchor as TOML and `install_command` wraps that text in the one
 command the owner pastes into a terminal of their own: `knight anchor init` prints both and runs neither. The
@@ -115,6 +117,9 @@ class Anchor:
     pins: dict[str, str] = field(default_factory=dict)
     toolchain: Toolchain = Toolchain()
     admin: bool = False
+    # The SHA-256 of the text the anchor was read from, for the passkey settings each audit chain records. Left out of
+    # comparisons, so an anchor rendered from these fields equals the one read back from its text.
+    sha256: str = field(default="", compare=False)
 
 
 def anchor_path() -> Path:
@@ -259,6 +264,7 @@ def parse(text: str, where: Path) -> Anchor:
         pins=dict(pins),
         toolchain=_toolchain(where, doc.get("toolchain", {})),
         admin=admin,
+        sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
     )
 
 

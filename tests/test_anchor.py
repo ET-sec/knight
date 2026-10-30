@@ -676,7 +676,9 @@ def test_an_approval_signed_by_an_unpinned_key_is_refused(tmp_path, monkeypatch,
     with pytest.raises(anchor.AnchorError, match=PINNED):
         approval.sign(dict(call), "operator-1", agent[0])
     mine = approval.sign(dict(call), "operator-1", owner[0])
-    assert approval.verify(mine, call, "operator-1", owner[1])["signature_verified"] is True
+    # The owner's key gets past the pin; on a host with an anchor the key file alone approves nothing (step 3B/6).
+    with pytest.raises(approval.ApprovalError, match="needs a passkey signature"):
+        approval.verify(mine, call, "operator-1", owner[1])
 
 
 def test_both_keys_sign_while_a_key_is_rotated(tmp_path, monkeypatch, owner_and_agent):
@@ -941,3 +943,305 @@ def test_doctor_shows_every_row_when_the_home_is_not_the_pinned_one(tmp_path, mo
     assert len(rows) == len(doctor.ROWS)
     for name in ("state", "disk encryption"):
         assert rows[name].status == doctor.FAIL and str(pinned) in rows[name].detail and str(elsewhere) in rows[name].detail
+
+
+# --- approvers from the anchor, and OQ7 (step 3B/6) ------------------------------------------------------------
+#
+# With an anchor installed, a passkey approves only when the anchor lists its credential ID with the same public
+# key, and every approval and plan batch needs a passkey (OQ7 (a)): exploit and capture work, the only work that
+# takes an approval, is no longer signable with the key file alone. A scope that lets exploit or capture work run
+# without a per-call approval (capture segments, standing approvals, autonomy other than ask, or allow_never_auto:
+# decision B5's default) must list a passkey approver and must not accept the key file alone. Recon and scan scopes
+# stay signable with the key file. Admin mode (decision B10) waives the passkey requirement and nothing else: the
+# anchor's approver list still holds. Each test below marked as failing before step 3B/6 did so because the passkey
+# rules read no anchor.
+
+
+def _pinned_passkey(entry):
+    """The anchor's entry for the passkey approver `entry`, as `knight anchor init` writes it from a scope."""
+    return anchor.Approver(credential_id=entry["credential_id"], name=entry["name"],
+                           key_sha256=hashlib.sha256(passkey.unb64url(entry["public_key"], "public key")).hexdigest(),
+                           alg=entry["alg"], synced=entry["synced"], attestation=entry["attestation"]["format"])
+
+
+def _anchor_passkeys(tmp_path, monkeypatch, pub, *entries, admin=False, roots=()):
+    """Install a stand-in anchor that pins the operator key in `pub`, this test's home and the passkeys `entries`."""
+    found = anchor.Anchor(path=anchor.REAL_PATH, state=paths.home(), operator_keys=(anchor.fingerprint_file(pub),),
+                          approvers=tuple(_pinned_passkey(e) for e in entries), attestation_roots=tuple(roots), admin=admin)
+    return anchorfix.install(tmp_path, monkeypatch, anchor.render(found))
+
+
+def _scope_doc(tmp_path, name="lab.yaml", **changes):
+    import yaml
+
+    doc = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    doc["scope"].update(changes)
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    return path
+
+
+GATED = {
+    "capture": {"capture": ["juice-shop.lab.test"]},
+    "standing approvals": {"standing_approvals": [{"lane": "web", "tool": "sqlmap", "target": "juice-shop.lab.test"}], "autonomy": {"level": "standing"}},
+    "autonomous": {"autonomy": {"level": "autonomous"}},
+    "allow_never_auto": {"autonomy": {"level": "ask", "allow_never_auto": ["data_change"]}},
+}
+CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check",
+        "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
+
+
+@pytest.fixture
+def laptop():
+    from softauth import SoftAuthenticator
+
+    return SoftAuthenticator()
+
+
+def test_a_scope_listing_an_approver_the_anchor_does_not_list_is_refused(tmp_path, monkeypatch, owner_and_agent, laptop):
+    # Failed before 3B/6: the approver list was the scope's own, so an agent's software passkey enrolled and signed.
+    from softauth import SoftAuthenticator
+
+    owner, _ = owner_and_agent
+    _anchor_passkeys(tmp_path, monkeypatch, owner[1], laptop.approver("laptop"))
+    agents = SoftAuthenticator()
+    lab = _lab(tmp_path)
+    scope.add_approver(lab, agents.approver("agent"))
+    with pytest.raises(scope.ScopeError, match="approver 'agent' is not on the anchor's approver list"):
+        scope.sign(lab, owner[0], agents.signer())
+    assert not scope.signature_path(lab).exists()
+    # With no approvers in the anchor, no passkey approves at all, the owner's own included.
+    _anchor_passkeys(tmp_path, monkeypatch, owner[1])
+    mine = _lab(tmp_path, "mine.yaml")
+    scope.add_approver(mine, laptop.approver("laptop"))
+    with pytest.raises(scope.ScopeError, match="approver 'laptop' is not on the anchor's approver list"):
+        scope.sign(mine, owner[0], laptop.signer())
+
+
+def test_an_approver_that_takes_a_pinned_id_with_its_own_key_is_refused(tmp_path, monkeypatch, owner_and_agent, laptop):
+    # Failed before 3B/6. A credential ID is public, so an authenticator of the agent's own can claim the owner's.
+    from softauth import SoftAuthenticator
+
+    owner, _ = owner_and_agent
+    _anchor_passkeys(tmp_path, monkeypatch, owner[1], laptop.approver("laptop"))
+    clone = SoftAuthenticator()
+    clone.credential_id = laptop.credential_id
+    lab = _lab(tmp_path)
+    scope.add_approver(lab, clone.approver("laptop"))
+    with pytest.raises(scope.ScopeError, match="the anchor pins that credential ID with a different public key"):
+        scope.sign(lab, owner[0], clone.signer())
+
+
+@pytest.mark.parametrize("gated", sorted(GATED))
+def test_exploit_scope_refuses_a_key_file_only_signature(tmp_path, monkeypatch, owner_and_agent, gated):
+    # 07's APV-06 and OQ7 (a). Failed before 3B/6: a scope that lets exploit or capture work run without a per-call
+    # approval verified with the key file alone.
+    owner, _ = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1])
+    path = _scope_doc(tmp_path, **GATED[gated])
+    scope.sign(path, owner[0])
+    with pytest.raises(scope.ScopeError, match=r"is an exploit or capture scope \(it lists .*\), so on a host with an anchor it needs a passkey approver"):
+        scope.verify(path, owner[1])
+    # Recon and scan work stays signable with the key file.
+    plain = _lab(tmp_path, "plain.yaml")
+    scope.sign(plain, owner[0])
+    assert scope.verify(plain, owner[1])["authorization"]["signature_verified"] is True
+
+
+def test_an_exploit_scope_that_takes_the_key_file_alone_is_refused(tmp_path, monkeypatch, owner_and_agent, laptop):
+    # Failed before 3B/6: approval_signers [webauthn, ed25519] let the key file alone approve capture work.
+    owner, _ = owner_and_agent
+    entry = laptop.approver("laptop")
+    _anchor_passkeys(tmp_path, monkeypatch, owner[1], entry)
+    path = _scope_doc(tmp_path, approval_signers=["webauthn", "ed25519"], **GATED["capture"])
+    scope.add_approver(path, entry)
+    with pytest.raises(scope.ScopeError, match="must not accept the key file alone: remove ed25519 from approval_signers"):
+        scope.sign(path, owner[0], laptop.signer())
+
+
+def _batch(private, **changes):
+    import base64
+
+    from knight import batch
+
+    doc = {"format": batch.FORMAT, "engagement": "lab-001", "run_id": "r1", "plan_sha256": "b" * 64, "plan_entry": 0, "items": [],
+           "signed_by": "operator-1", "expires": approval._now().strftime(approval.STAMP), "nonce": "n1", **changes}
+    doc["signature"] = base64.b64encode(scope._private_key(private).sign(batch.canonical_bytes(doc))).decode("ascii")
+    return doc
+
+
+def test_a_key_file_only_approval_is_refused_when_anchored(tmp_path, monkeypatch, owner_and_agent):
+    # OQ7 (a). Failed before 3B/6: with no approvers in the scope the key file alone signed every approval and batch.
+    from knight import batch
+
+    owner, _ = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1])
+    lab = _lab(tmp_path)
+    scope.sign(lab, owner[0])
+    verified = scope.verify(lab, owner[1])
+    signed = approval.sign(dict(CALL), "operator-1", owner[0])
+    with pytest.raises(approval.ApprovalError, match="on a host with an anchor every approval and plan batch needs a passkey signature"):
+        approval.verify(signed, CALL, "operator-1", owner[1], verified)
+    with pytest.raises(approval.ApprovalError, match="needs a passkey signature"):
+        approval.verify(signed, CALL, "operator-1", owner[1])
+    with pytest.raises(batch.BatchError, match="batch passkey: on a host with an anchor every approval and plan batch needs a passkey signature"):
+        batch.expand(_batch(owner[0]), dict(CALL), {"rank": 1, "sha256": "b" * 64}, "operator-1", owner[1], verified)
+
+
+def test_a_listed_approver_is_accepted(tmp_path, monkeypatch, owner_and_agent, laptop):
+    # A pin, true before and after: the passkey the anchor lists signs the scope and approves.
+    owner, _ = owner_and_agent
+    entry = laptop.approver("laptop")
+    _anchor_passkeys(tmp_path, monkeypatch, owner[1], entry)
+    path = _scope_doc(tmp_path, **GATED["capture"])
+    scope.add_approver(path, entry)
+    scope.sign(path, owner[0], laptop.signer())
+    verified = scope.verify(path, owner[1])
+    signed = approval.sign(dict(CALL), "operator-1", owner[0], approvers=passkey.approvers(verified), passkey_signer=laptop.signer())
+    assert approval.verify(signed, CALL, "operator-1", owner[1], verified)["signer"]["kind"] == passkey.WEBAUTHN
+
+
+def test_a_passkey_the_anchor_does_not_list_approves_nothing(tmp_path, monkeypatch, owner_and_agent, laptop):
+    # Failed before 3B/6: a scope verified before the anchor was installed kept its own approvers' word.
+    owner, _ = owner_and_agent
+    lab = _lab(tmp_path)
+    scope.add_approver(lab, laptop.approver("laptop"))
+    scope.sign(lab, owner[0], laptop.signer())
+    verified = scope.verify(lab, owner[1])
+    signed = approval.sign(dict(CALL), "operator-1", owner[0], approvers=passkey.approvers(verified), passkey_signer=laptop.signer())
+    _anchor_passkeys(tmp_path, monkeypatch, owner[1])
+    with pytest.raises(approval.ApprovalError, match="passkey 'laptop' is not on the anchor's approver list"):
+        approval.verify(signed, CALL, "operator-1", owner[1], verified)
+
+
+def test_admin_mode_waives_the_passkey_on_exploit_and_capture_work_and_nothing_else(tmp_path, monkeypatch, owner_and_agent, laptop):
+    # Decision B10. The waiver passes before and after; the approver list failed before 3B/6, as above.
+    from softauth import SoftAuthenticator
+
+    owner, _ = owner_and_agent
+    _anchor_passkeys(tmp_path, monkeypatch, owner[1], laptop.approver("laptop"), admin=True)
+    path = _scope_doc(tmp_path, **GATED["capture"])
+    scope.sign(path, owner[0])
+    verified = scope.verify(path, owner[1])
+    signed = approval.sign(dict(CALL), "operator-1", owner[0])
+    assert approval.verify(signed, CALL, "operator-1", owner[1], verified)["signer"]["kind"] == passkey.ED25519
+    # Admin mode never widens: a passkey the anchor does not list is still refused.
+    agents = SoftAuthenticator()
+    other = _lab(tmp_path, "other.yaml")
+    scope.add_approver(other, agents.approver("agent"))
+    with pytest.raises(scope.ScopeError, match="not on the anchor's approver list"):
+        scope.sign(other, owner[0], agents.signer())
+
+
+def test_the_recorded_passkey_policy_names_the_anchor_and_its_admin_mode(tmp_path, monkeypatch, owner_and_agent, laptop):
+    # Failed before 3B/6: the settings recorded in each chain said nothing of the anchor, so installing it or turning
+    # admin mode on or off left no trace there.
+    owner, _ = owner_and_agent
+    assert "anchored" not in passkey.settings().summary()
+    entry = laptop.approver("laptop")
+    path = _anchor_passkeys(tmp_path, monkeypatch, owner[1], entry)
+    summary = passkey.settings().summary()
+    assert summary["anchored"] is True and summary["anchor_admin"] is False
+    assert summary["anchor_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert summary["anchor_approvers"] == [entry["credential_id"]]
+    lab = _lab(tmp_path)
+    scope.sign(lab, owner[0])
+    scope.verify(lab, owner[1])
+    _anchor_passkeys(tmp_path, monkeypatch, owner[1], entry, admin=True)
+    scope.verify(lab, owner[1])
+    records = [e for e in audit.read("lab-001") if e["kind"].startswith("passkey_policy")]
+    assert [e["kind"] for e in records] == ["passkey_policy", "passkey_policy_changed"]
+    assert [e["data"]["settings"]["anchor_admin"] for e in records] == [False, True]
+
+
+def test_edition_reads_the_anchor_as_settings_does(tmp_path, monkeypatch, owner_and_agent):
+    # A pin, true before and after: both readers of the edition refuse an anchor they cannot trust.
+    owner, _ = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1])
+    assert passkey.edition() == "solo" and passkey.settings().anchored is True
+    anchor.anchor_path().chmod(0o666)
+    for read in (passkey.edition, passkey.settings):
+        with pytest.raises(anchor.AnchorError, match="writable by its group or by everyone"):
+            read()
+
+
+def test_attestation_roots_load_only_the_roots_the_anchor_pins(tmp_path, monkeypatch, owner_and_agent):
+    # Failed before 3B/6: every certificate in the user-writable attestation-roots folder was trusted.
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from softauth import certificate
+
+    owner, _ = owner_and_agent
+    folder = paths.home() / "attestation-roots"
+    folder.mkdir(parents=True)
+    certs = [certificate(f"root {n}", ec.generate_private_key(ec.SECP256R1()), ca=True) for n in (1, 2)]
+    for n, cert in enumerate(certs, 1):
+        (folder / f"root-{n}.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    assert len(passkey.attestation_roots()) == 2
+    _anchor_passkeys(tmp_path, monkeypatch, owner[1], roots=[hashlib.sha256(certs[0].public_bytes(serialization.Encoding.DER)).hexdigest()])
+    assert passkey.attestation_roots() == [certs[0]]
+
+
+def test_batch_sign_refuses_early_with_no_approvers_when_anchored(tmp_path, monkeypatch, owner_and_agent):
+    # Failed before 3B/6: batch.sign went on to check the plan, then signed with the key file alone.
+    from knight import batch
+
+    owner, _ = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1])
+    lab = _lab(tmp_path)
+    scope.sign(lab, owner[0])
+    verified = scope.verify(lab, owner[1])
+    with pytest.raises(batch.BatchError, match="the scope lists no passkey approver, and on a host with an anchor every plan batch needs a passkey signature"):
+        batch.sign({"engagement": "lab-001"}, verified, owner[1], owner[0], "r1")
+
+
+@pytest.fixture
+def soft_cli(monkeypatch, laptop):
+    """The command line's authenticator is the software one; the signer fails the test if it is asked."""
+    from knight import authenticator
+
+    def never(method):
+        raise AssertionError("approver add signed the scope on a host with an anchor")
+
+    monkeypatch.setattr(authenticator, "register", lambda method, name, challenge, device_bound=False, attestation=False, summary="": laptop.register(challenge))
+    monkeypatch.setattr(authenticator, "signer", never)
+    return laptop
+
+
+def test_approver_add_refuses_yes_when_anchored(tmp_path, monkeypatch, owner_and_agent, soft_cli, capsys):
+    # Failed before 3B/6: --yes skipped the person's check of the new passkey's credential ID.
+    from knight import authenticator
+
+    owner, _ = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1])
+    monkeypatch.setattr(authenticator, "register", lambda *a, **k: pytest.fail("the authenticator was asked"))
+    lab = _lab(tmp_path)
+    before = lab.read_text(encoding="utf-8")
+    assert cli.main(["approver", "add", str(lab), "--key", str(owner[0]), "--name", "laptop", "--yes"]) == 2
+    assert "--yes is refused on a host with an anchor" in capsys.readouterr().err
+    assert lab.read_text(encoding="utf-8") == before
+
+
+def test_approver_add_on_an_anchored_host_stops_before_signing(tmp_path, monkeypatch, owner_and_agent, soft_cli, capsys):
+    # Failed before 3B/6: approver add signed the scope at once, and on an anchored host that signature fails.
+    owner, _ = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1])
+    lab = _lab(tmp_path)
+    scope.sign(lab, owner[0])
+    sig = scope.signature_path(lab).read_text(encoding="ascii")
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    assert cli.main(["approver", "add", str(lab), "--key", str(owner[0]), "--name", "laptop"]) == 0, capsys.readouterr().err
+    said = capsys.readouterr().out
+    assert "knight anchor init" in said and "knight scope sign" in said
+    assert [a["name"] for a in scope.load(lab)["approvers"]] == ["laptop"]
+    assert scope.signature_path(lab).read_text(encoding="ascii") == sig
+    assert passkey.pinned("lab-001") is None
+
+
+def test_doctor_says_approvals_need_a_passkey_on_an_anchored_host(tmp_path, monkeypatch, owner_and_agent):
+    # Failed before 3B/6: the row said Knight works fully without a passkey.
+    owner, _ = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1])
+    row = doctor.passkeys()
+    assert row.status == doctor.WARN and "every approval and plan batch needs a passkey" in row.detail
+    _anchor_passkeys(tmp_path, monkeypatch, owner[1], admin=True)
+    assert "Knight works fully without it" in doctor.passkeys().detail
