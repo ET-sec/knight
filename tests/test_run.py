@@ -1756,9 +1756,10 @@ def _hashed_nmap(monkeypatch, cap=16, output=None):
     if output is not None:
         data["output"] = output
     profile.validate(data, "scout", "nmap")
-    real_load = profile.load
-    monkeypatch.setattr(profile, "load", lambda lane, tool, root=None, catalog_profile=None: profile.Profile(data) if tool == "nmap" else real_load(lane, tool, root, catalog_profile))
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    real_read = profile.read
+    # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`.
+    monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), f"profiles/{lane}/{tool}.yaml", yaml.safe_dump(data).encode()) if tool == "nmap" else real_read(lane, tool, root, catalog_profile))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
     return fake
@@ -1822,9 +1823,10 @@ def _framed_nmap(monkeypatch, cap=1024):
     """nmap's profile with an `output` key that declares one member, scan.xml, under `cap` bytes."""
     data = dict(profile.load("scout", "nmap").data, output={"scan.xml": {"max_bytes": cap}})
     profile.validate(data, "scout", "nmap")
-    real_load = profile.load
-    monkeypatch.setattr(profile, "load", lambda lane, tool, root=None, catalog_profile=None: profile.Profile(data) if tool == "nmap" else real_load(lane, tool, root, catalog_profile))
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    real_read = profile.read
+    # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`.
+    monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), f"profiles/{lane}/{tool}.yaml", yaml.safe_dump(data).encode()) if tool == "nmap" else real_read(lane, tool, root, catalog_profile))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     return fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
 
 
@@ -1862,9 +1864,24 @@ def test_a_manifest_violation_fails_the_call_with_output_manifest(verified, home
     assert _failure(result) == "output_manifest" and reason in result.reasons[0]
     assert result.failure_class == failure.TOOL and result.failure_class not in failure.COUNTED
     assert result.evidence_sha256 is None and result.assets is None
-    body = json.loads(result.record.read_text())
+    body = sealed.body(result.record)
     assert body["output"] == "framed" and "members" not in body and "stderr_sha256" not in body
     assert "output_manifest" in run.FAILURES
+
+
+def test_a_manifest_violation_writes_no_tool_text_to_the_chain(verified, home, monkeypatch):
+    # The reader's message quotes what the tool wrote, such as a member name its header declares. The chain outlives the
+    # shred of the engagement's evidence (decision 0022, item 10), so it keeps a fixed reason with the reader's code and
+    # the full text goes only into the sealed run record.
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: fakebackend.framed([("knightcanary36sealme", MEMBER)])
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == "output_manifest"
+    assert result.reasons == ["the tool's output broke its declared manifest: undeclared"]
+    entry = records.chain("lab-001")[-1]["data"]
+    assert entry["reasons"] == result.reasons and entry["reason_code"] == run.OUTPUT_MANIFEST
+    assert "knightcanary36sealme" not in audit.chain_path("lab-001").read_text()
+    assert any("knightcanary36sealme" in line for line in sealed.body(result.record)["detail"])
 
 
 def _files(*roots):
@@ -1884,22 +1901,23 @@ def test_a_failed_member_leaves_no_file_under_knight_home_or_temp(verified, home
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert _failure(result) == "output_manifest"
     added = _files(home, temp) - before
-    evidence = records.evidence_path("0" * 64).parent
+    # The call made the engagement's key (file custody, its keys/ folder and the evidence_key entry); its evidence folder is its own.
+    evidence = sealed.evidence_file("lab-001", "0" * 64).parent
     assert not [p for p in added if p.is_relative_to(evidence) or p.is_relative_to(temp)]
     assert not [p for p in _files(home, temp) if MARKER in p.read_bytes()]
 
 
 def test_a_profile_without_output_keeps_the_whole_output_path_and_says_unwrapped(verified, home, monkeypatch):
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
     assert profile.load("scout", "nmap").output_manifest is None
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
     assert result.evidence_sha256 == hashlib.sha256(NMAP_XML).hexdigest()
-    assert records.evidence_path(result.evidence_sha256).read_bytes() == NMAP_XML
+    assert sealed.evidence_bytes("lab-001", result.evidence_sha256) == NMAP_XML
     assert [(a["address"], a["port"]) for a in result.assets] == [("172.18.0.2", 3000)]
-    body = json.loads(result.record.read_text())
+    body = sealed.body(result.record)
     assert body["output"] == "unwrapped" and "members" not in body
 
 
@@ -1913,9 +1931,10 @@ def test_a_framed_call_parses_its_one_verified_member(verified, home, monkeypatc
     assert result.status == "done", result.reasons
     digest = hashlib.sha256(MEMBER).hexdigest()
     assert handed == [MEMBER]
-    assert result.evidence_sha256 == digest and records.evidence_path(digest).read_bytes() == MEMBER
+    assert result.evidence_sha256 == digest and sealed.evidence_bytes("lab-001", digest) == MEMBER
+    assert MEMBER not in sealed.evidence_file("lab-001", digest).read_bytes()
     assert [(a["address"], a["port"]) for a in result.assets] == [("172.18.0.2", 3000)]
-    body = json.loads(result.record.read_text())
+    body = sealed.body(result.record)
     assert body["output"] == "framed"
     assert body["members"] == [{"name": "scan.xml", "sha256": digest, "bytes": len(MEMBER)}]
 

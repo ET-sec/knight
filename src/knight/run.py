@@ -194,6 +194,9 @@ ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
 # engagement's evidence, so its `call` entry keeps a fixed reason and the code (`reason_code`), and the full text goes
 # only into the sealed run record (`detail`).
 PARSER_REFUSED, FOREIGN_ADDRESSES, FOREIGN_ORIGINS = "parser_refused", "foreign_addresses", "foreign_origins"
+# A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
+# reader's reason code (frames.REASONS, or the harness's `status` and `missing`).
+OUTPUT_MANIFEST = "output_manifest"
 
 
 class NotResolvedError(RunError):
@@ -298,11 +301,12 @@ def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]
     return members
 
 
-def store_members(members: list[frames.Member]) -> list[dict[str, Any]]:
-    """Store each verified member as evidence under the hash of its plaintext; returns the record's `members` list, in stream order."""
+def store_members(engagement: str, members: list[frames.Member]) -> list[dict[str, Any]]:
+    """Seal each verified member to the engagement's key as evidence, as a whole output is (store_evidence); returns the
+    record's `members` list, in stream order. The caller has verified every member before this stores the first."""
     listed: list[dict[str, Any]] = []
     for member in members:
-        stored = store_evidence(member.data)
+        stored = store_evidence(engagement, member.data)
         if stored != member.sha256:
             # The store hashes the same bytes the reader verified, so a difference is Knight's own fault.
             raise RuntimeError(f"member {member.name} was stored under {stored}, not the {member.sha256} its frame verified")
@@ -1448,7 +1452,9 @@ def _execute(
         try:
             members = read_members(prof, proc)
         except frames.FrameError as exc:
-            result = Result("failed", call, reasons=[f"the tool's output broke its declared manifest: {exc}"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
+            result = Result("failed", call, reasons=[f"the tool's output broke its declared manifest: {exc.reason}"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
+            # The full message can quote what the tool wrote, so it stays in the sealed run record (decision 0022, item 10).
+            result.detail, result.reason_code = [f"the tool's output broke its declared manifest: {exc}"], OUTPUT_MANIFEST
             extra["failure"] = "output_manifest"
             result.record = write_record(result, extra)
             return result
@@ -1458,7 +1464,7 @@ def _execute(
     if members is None:
         result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
     else:
-        extra["members"] = store_members(members)
+        extra["members"] = store_members(call["engagement"], members)
         result.evidence_sha256 = members[0].sha256 if members else None
     if proc.stderr:
         extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
