@@ -181,7 +181,10 @@ def test_a_batch_signed_before_a_memory_edit_is_refused(home, tmp_path, keys, ca
     edit_memory(root, calls[0])
     result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=signed_batch)
     assert result.status == "refused"
-    assert "exec_sha256" in result.reasons[0]
+    # The batch item's own refusal (batch.expand), not the claim's.
+    assert result.reasons[0].startswith(f"batch rank {calls[0]['rank']} exec_sha256"), result.reasons
+    last = audit.read("lab-001")[-1]
+    assert last["kind"] == "call" and last["data"]["claim_refused"] is False
     assert docker == []
 
 
