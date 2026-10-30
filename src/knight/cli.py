@@ -272,7 +272,14 @@ def _approver_add(args: argparse.Namespace) -> int:
     old = scope.add_approver(path, entry)
     if rewrites and "#" in old:
         print(f"note: {path} was written out again to add the approver, so its comments were dropped; the old text is not kept")
+    record = {
+        "name": entry["name"], "credential_id": entry["credential_id"], "synced": entry["synced"],
+        "aaguid": entry.get("aaguid"), "attestation": entry["attestation"]["format"], "settings": current.summary(),
+    }
     if current.anchored:
+        # The chain records the enrollment here, since the scope sign that follows the install records none, and
+        # names the key the anchor will have to pin.
+        audit.append(str(doc.get("engagement")), "approver_added", {**record, "pending_anchor": True, "key_sha256": _key_sha256(entry["public_key"])})
         # The anchor lists the approvers, so a scope naming one it does not list cannot be signed yet: root pins it first.
         print(
             f"added passkey {t(args.name)} to {path}; the scope is not signed again yet, because on a host with an anchor "
@@ -286,10 +293,7 @@ def _approver_add(args: argparse.Namespace) -> int:
         # Nothing half done, even on Ctrl-C: the file goes back to what it was, and the old signature still matches it.
         path.write_text(old, encoding="utf-8")
         raise
-    audit.append(str(doc.get("engagement")), "approver_added", {
-        "name": entry["name"], "credential_id": entry["credential_id"], "synced": entry["synced"],
-        "aaguid": entry.get("aaguid"), "attestation": entry["attestation"]["format"], "settings": current.summary(),
-    })
+    audit.append(str(doc.get("engagement")), "approver_added", record)
     kind = "synced" if entry["synced"] else "device-bound"
     print(f"added {kind} passkey {t(args.name)} to {path} and signed the scope with both signatures; approvals for {t(str(doc.get('engagement')))} now need it")
     return 0

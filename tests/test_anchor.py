@@ -1368,6 +1368,20 @@ def test_approver_add_and_list_print_the_new_passkeys_key_hash(tmp_path, monkeyp
     assert f"key sha256 {_key_hash(entry)}" in capsys.readouterr().out
 
 
+def test_approver_add_on_an_anchored_host_records_the_enrollment(tmp_path, monkeypatch, owner_and_agent, soft_cli, capsys):
+    # Failed before the fix: the anchored branch returned before the approver_added entry, so the chain kept
+    # no record of the enrollment that an unanchored host keeps.
+    owner, _ = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1])
+    lab = _lab(tmp_path)
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    assert cli.main(["approver", "add", str(lab), "--key", str(owner[0]), "--name", "laptop"]) == 0, capsys.readouterr().err
+    (entry,) = scope.load(lab)["approvers"]
+    (record,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "approver_added"]
+    assert record["pending_anchor"] is True and record["credential_id"] == entry["credential_id"]
+    assert record["key_sha256"] == _key_hash(entry) and record["name"] == "laptop" and record["settings"]["anchored"] is True
+
+
 def test_doctor_says_approvals_need_a_passkey_on_an_anchored_host(tmp_path, monkeypatch, owner_and_agent):
     # Failed before 3B/6: the row said Knight works fully without a passkey.
     owner, _ = owner_and_agent
