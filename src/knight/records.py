@@ -343,8 +343,9 @@ def forget() -> None:
 def open(engagement: str, custody: keystore.Custody | None = None) -> Reader:
     """The one reader of `engagement`'s sealed records and evidence.
 
-    `custody` unwraps the root; by default the kind knight.toml names, asking for a passphrase on the terminal. Nothing
-    is unwrapped until the first object is opened.
+    `custody` unwraps the root; by default the kind the engagement's `evidence_key` entry names (keystore.custody_of),
+    asking for a passphrase on the terminal under passphrase custody. Nothing is unwrapped until the first object is
+    opened.
     """
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
         raise RecordError(f"engagement id {engagement!r} cannot name a folder")
@@ -362,11 +363,13 @@ class Reader:
         held = _UNWRAPPED.get((str(home()), self.engagement))
         if held is not None:
             return held
-        if unmigrated(chain(self.engagement)):
+        entries = chain(self.engagement)
+        if unmigrated(entries):
             raise RecordError(migrate_refusal(self.engagement))
         prefix = f"the evidence key for {self.engagement} is unavailable"
         try:
-            custody = self._custody or keystore.configured(keystore.passphrase_prompt())
+            # The kind the key was made under, from its chain entry: knight.toml names the kind only for new keys.
+            custody = self._custody or keystore.custody_of(entries, keystore.passphrase_prompt())
             with keystore.unwrapped(self.engagement, custody) as keys:
                 held = (keys.private_key, keys.card.name_key)
         except keystore.KeystoreError as exc:

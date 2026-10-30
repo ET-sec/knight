@@ -426,6 +426,26 @@ def configured(ask: Ask | None = None) -> Custody:
                         f"{' and '.join(KINDS)}, and no keychain kind is built")
 
 
+def custody_of(entries: list[dict[str, Any]], ask: Ask | None = None) -> Custody:
+    """The custody kind the chain's `evidence_key` entry names, which is the kind its root was wrapped under.
+
+    knight.toml chooses the kind only for a key not yet made, so a home that changed it since still reads every older
+    engagement. `ask` is the passphrase source for passphrase custody. A chain with no `evidence_key` entry gets the kind
+    knight.toml names, and unwrapping then refuses it for having no key.
+    """
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") == KEY and isinstance(data, dict):
+            kind = data.get("custody")
+            if kind == PassphraseCustody.kind:
+                return PassphraseCustody(ask)
+            if kind == FileCustody.kind:
+                return FileCustody()
+            raise KeystoreError(f"the evidence_key entry names custody {kind!r}, which this version does not have; it has "
+                                f"{' and '.join(KINDS)}")
+    return configured(ask)
+
+
 # --- making, reading and unwrapping -----------------------------------------------
 
 

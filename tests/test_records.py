@@ -338,3 +338,19 @@ def test_a_read_command_under_passphrase_custody_asks_the_prompt_once(monkeypatc
     graph.build(ENGAGEMENT)
     graph.build(ENGAGEMENT)
     assert asked == [False]
+
+
+def test_a_reader_takes_the_custody_kind_from_the_chain_not_from_knight_toml():
+    # Failed before its fix: a reader built the custody knight.toml names now, so an engagement keyed
+    # under file custody could not be read once knight.toml named passphrase, and the reverse.
+    sealed.key(ENGAGEMENT)
+    one_record()
+    custody_named("passphrase")
+    records.forget()
+    assert [n["kind"] for n in graph.build(ENGAGEMENT)["nodes"]].count("service") == 1
+    other = "agent-0123456789ac"
+    keystore.create(other, keystore.PassphraseCustody(lambda new: conftest.TEST_PASSPHRASE), scope={})
+    one_record(other)
+    custody_named("file")
+    records.forget()
+    assert [n["kind"] for n in graph.build(other)["nodes"]].count("service") == 1
