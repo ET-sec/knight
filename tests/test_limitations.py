@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -148,3 +150,51 @@ def test_limitations_says_what_sealed_evidence_leaves_open():
     # Reports stay plaintext and close leaves them; the row no longer waits for slice 2.1.
     gap, effect, closed = _row_with(rows, "Reports are plaintext at rest")
     assert "knight engagement close" in effect and "2.1" not in closed
+
+
+def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
+    """Slice 3.6: a row for each limit of framed output and the bake, worded as the merged code stands."""
+    rows = _gap_rows()
+    # Frames bound the shape of what a tool says; what the bytes mean is still the parser's and the suite's to judge.
+    gap, effect, closed = _row_with(rows, "what the target's data means")
+    for phrase in ("`output_manifest`", "`tool`", "decision 0039", "SHA-256"):
+        assert phrase in effect, f"the frames row does not say {phrase!r}"
+    assert "decision 0016" in effect and closed
+    # Slice 2.1 is merged, so verified members are sealed under its key today; no row says they wait for it.
+    gap, effect, closed = _row_with(rows, "slice 2.1's engagement key")
+    assert "decision 0022" in effect and "stores nothing" in effect
+    assert "pull request 2" in closed
+    for _gap, row_effect, row_closed in rows:
+        assert "until 2.1" not in row_effect + row_closed and "today's store" not in row_effect, _gap
+    # A bake fetches nothing, so its base must already be on the daemon.
+    gap, effect, closed = _row_with(rows, "must already be on")
+    for phrase in ("`images.bake`", "knight-re", "`RUN`", "`--pull=false`", "fetches nothing"):
+        assert phrase in effect, f"the bake row does not say {phrase!r}"
+    assert closed
+    # No image emits frames until the wrapper lands, which holds while no profile declares an output manifest.
+    gap, effect, closed = _row_with(rows, "until the wrapper lands")
+    assert "`output`" in effect and "`unwrapped`" in effect and "pull request 2" in closed
+    declaring = sorted(
+        str(path.relative_to(ROOT)) for path in (ROOT / "profiles").rglob("*.yaml") if "output" in (yaml.safe_load(path.read_text()) or {})
+    )
+    assert not declaring, f"{declaring} declare output, so the row that says no built image emits frames is stale"
+
+
+def test_decision_0039_notes_output_manifest_as_a_tool_failure() -> None:
+    """ADR 0039's Notes carry a dated note that a broken output manifest is class tool, beside slice 3.5's note."""
+    adr = (ROOT / "docs" / "decisions" / "0039-failure-classes.md").read_text()
+    notes = adr.split("## Notes", 1)[1]
+    note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-10-30:") and "`output_manifest`" in line]
+    assert len(note) == 1, "ADR 0039's Notes hold no note of 2026-10-30 on output_manifest"
+    line = note[0]
+    assert "class `tool`" in line and "src/knight/frames.py" in line and "neither the injection pause nor a run credential" in line
+    assert "`parsers.FieldError`" in notes  # slice 3.5's note stays beside it
+
+
+def test_threat_model_names_frames_at_b5_and_the_evidence_store() -> None:
+    """docs/threat-model.md: trust boundary row B5 and the evidence store asset row each say frames."""
+    text = (ROOT / "docs" / "threat-model.md").read_text()
+    b5 = [line for line in text.splitlines() if line.startswith("| B5 |")]
+    assert len(b5) == 1 and "frames" in b5[0], "row B5 does not say frames"
+    evidence = [line for line in text.splitlines() if line.startswith("| Evidence store and audit chain |")]
+    assert len(evidence) == 1 and "frames" in evidence[0], "the evidence store row does not say frames"
