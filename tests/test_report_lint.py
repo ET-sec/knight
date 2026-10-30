@@ -287,3 +287,33 @@ def test_a_short_excerpt_inside_a_hash_is_not_a_leak(home, signed):
     lines[n] = lines[n].replace(" <!--claim:", f", `{short}` <!--claim:", 1)
     problems = lint(recorded(clean, "sanitized", "\n".join(lines).encode("utf-8")), signed)
     assert f"line {n + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack" in problems
+
+
+def scan_with_alert(run_id: str = "q1", **changed) -> None:
+    """A ZAP baseline that reported one alert, the recording's first with `changed` fields, as the run loop writes it."""
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    ev = run.store_evidence(raw)
+    first = {"target": SCAN["target"], **parse.zap_json_v1(raw)[0], **changed}
+    res = run.Result("done", {**SCAN, "run_id": run_id, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=[first])
+    run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
+
+
+def test_a_one_letter_parameter_leaves_finding_ids_and_record_names_whole(home, tmp_path, keys, signed):
+    # A parameter named f is a token of the sanitized tier's table. Knight's own ids, record names, hashes and times hold
+    # no target value, so the token never rewrites the F of a finding id or the tool in a record name.
+    from test_report import render_both, sign_args
+
+    verified_csp()
+    scan_with_alert(path="/x?f=1", param="f")
+    assert any(f["location"]["param"] == "f" for f in findings.collect(ENGAGEMENT))
+    path, pub = signed
+    full, clean = render_both(path, pub, tmp_path / "out")
+    ids = [m for m in re.findall(r"F-[0-9a-f]{24}", section(full.read_bytes(), 4))]
+    assert ids
+    shown = clean.read_text()
+    assert "P-" not in "".join(re.findall(r"record `([^`]*)`", shown)) and re.findall(r"record `([^`]*)`", shown)
+    assert not re.search(r"P-[0-9a-f]{12}-[0-9a-f]", shown)
+    assert len(re.findall(r"F-[0-9a-f]{24}", section(clean.read_bytes(), 4))) == len(ids)
+    assert cli.main(sign_args(path, keys, full, clean)) == 0
+    for kept in (full, clean):
+        assert report().lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=NOTES, signed=True) == [], kept.name

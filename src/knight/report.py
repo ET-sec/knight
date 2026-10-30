@@ -66,7 +66,9 @@ a value. A loot handle in free text, `{loot:<kind>:L-<12 hex>}`, is cut to
 `{loot:<kind>}`. Free text (gate reasons, plan notes, failure text, verdict
 reasons, the tester's prose) passes an exact token replacement built from the
 model's own host, address, path and parameter values, longest first, case
-insensitive and in percent encoded form. Section 2 gives the scope's targets
+insensitive and in percent encoded form. What Knight makes itself, finding
+ids, SHA-256 values, record file names and chain times, holds no target value
+and passes unchanged. Section 2 gives the scope's targets
 and excluded entries as a count. The sanitized tier drops the scanner's
 evidence excerpts and attacks, the reproduce block and its criteria, the
 image digests, the scope entries, resolved addresses and open ports, the
@@ -866,8 +868,17 @@ HANDLE_PREFIX = {"host": "H-", "address": "A-", "path": "P-"}
 # A loot handle as a finding's free text carries it. The sanitized tier keeps the kind alone, so a reader cannot link one
 # session value across findings.
 LOOT_HANDLE = re.compile(r"\{loot:([a-z_]+):L-[0-9a-f]{12}\}")
-# The value kinds the sanitizer replaces whole, by field; every other kind but `hash` is free text.
+# The value kinds the sanitizer replaces whole, by field; every other kind is free text, except what Knight makes (`_own`).
 BY_FIELD = ("host", "address", "path", "param", "url")
+# A run or OSINT record's file name as Knight makes it: the time stamp, then a tool or source part with no dot.
+OWN_RECORD = re.compile(r"[0-9]{8}T[0-9]+Z-[A-Za-z0-9_-]+\.json")
+OWN_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _own(text: str) -> bool:
+    """True for text Knight makes itself and no target writes: a finding id, a SHA-256 or a record's file name. It holds no
+    host, address, path or parameter, so the token replacement leaves it whole and rule 7 does not search it."""
+    return any(p.fullmatch(text) for p in (FINDING_ID, OWN_SHA256, OWN_RECORD))
 
 
 class _Handles:
@@ -994,7 +1005,7 @@ def sanitize(model: Model, engagement: str) -> Model:
     scrub = _scrubber(model, handles)
 
     def clean(part: Part) -> Part:
-        if not isinstance(part, Value) or part.kind == "hash" or not part.text:
+        if not isinstance(part, Value) or part.kind in ("hash", "time") or not part.text or _own(part.text):
             return part
         if part.kind in ("host", "address"):
             return Value(handles.host(part.text), part.kind)
@@ -1555,7 +1566,7 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
         if not first <= i < body_end or marks[i] == FENCE:
             continue
         held = [line] if marks[i] == PROSE else _split(line)[0]
-        if pattern is not None and any(pattern.search(HANDLE.sub(" ", KIND_ONLY.sub(" ", t))) for t in held):
+        if pattern is not None and any(not _own(t) and pattern.search(HANDLE.sub(" ", KIND_ONLY.sub(" ", t))) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds")
         if any(_holds_excerpt(t, x) for x in excerpts for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack")
