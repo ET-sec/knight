@@ -21,6 +21,10 @@ record says (a certificate log entry, registry data, a DNS record), which is
 everything but a scan database's answer; `inferred` is kept for scan databases
 and job posts. New names and address ranges are candidates. They never become
 targets.
+
+These parsers are not in the registry (parsers.py) yet; the crt.sh and RDAP
+parsers decode a reply with parse.utf8, the strict UTF-8 check the tool
+parsers use, before reading it as JSON.
 """
 
 from __future__ import annotations

@@ -10,6 +10,9 @@ instructions" stays an inert string in a typed field.
 Each record carries a basis per field, as docs/tools/scout.md describes:
 `observed` for what the tool saw directly, `derived` for what it confirmed by
 probing, and `inferred` for what it read from a banner or guessed.
+
+The registry in parsers.py names each parser here with the fields its records
+hold, and run.py parses through it, so every record is checked against them.
 """
 
 from __future__ import annotations

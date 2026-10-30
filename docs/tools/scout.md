@@ -157,7 +157,7 @@ To add or replace a tool:
 
 1. Write the profile with fixed arguments and typed slots only. List flags that must never appear under `forbidden_flags`.
 2. Pin the image by digest, or name a build folder in this repository that pins its own sources, and record version and license.
-3. Write the parser with a recorded fixture, plus malformed, oversized and hostile fixtures (for example a banner containing instructions or control characters) that it must reject or neutralize.
+3. Write the parser with a recorded fixture, plus malformed, oversized and hostile fixtures (for example a banner containing instructions or control characters) that it must reject or neutralize. Name it in the parser registry, `src/knight/parsers.py`, with the fields its records hold and its injection corpus family, as step 4 of [attaching a tool](../maintenance.md#attaching-a-tool) describes: a profile naming a parser the registry does not hold fails at load.
 4. Add or change the tool's entry in `catalog/tools.yaml`: `lanes: [scout]`, `class` (or `profiles` when modes differ in risk), `status`, `license`, `upstream` and `last_reviewed`. A new tool enters as `proposed`. `current` means the gate may allow it; `knight run` also needs its profile file, and `scripts/check_repo.py` fails a current tool in the scout lane without one. In this lane nmap and naabu are current and each has its profile. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
 5. Add policy tests to `policy/gate_test.rego`. The allow test passes only after the tool is promoted to `current`:
 
