@@ -1394,7 +1394,7 @@ def _execute(
                     extra["failure"] = "parser"
                     result.failure_class = failure.TARGET_CAUSED
                     result.reasons = [f"the scanner's report names {counted(len(others), 'origin', 'origins')} the gate did not approve for this call; nothing from it is used"]
-                    result.detail = [f"the scanner's report names {', '.join(others[:3])}, an origin the gate did not approve for this call; nothing from it is used"]
+                    result.detail = [f"the scanner's report names {', '.join(others)}, an origin the gate did not approve for this call; nothing from it is used"]
                     result.reason_code = FOREIGN_ORIGINS
                 else:
                     result.alerts = named
@@ -1414,7 +1414,7 @@ def _execute(
                 extra["failure"] = "parser"
                 result.failure_class = failure.TARGET_CAUSED
                 result.reasons = [f"the tool's output names {counted(len(foreign), 'address', 'addresses')} the gate did not approve for this call; nothing from it is used"]
-                result.detail = [f"the tool's output names {', '.join(foreign[:3])}, an address the gate did not approve for this call; nothing from it is used"]
+                result.detail = [f"the tool's output names {', '.join(foreign)}, an address the gate did not approve for this call; nothing from it is used"]
                 result.reason_code = FOREIGN_ADDRESSES
             else:
                 result.assets = named

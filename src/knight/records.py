@@ -540,6 +540,27 @@ class Reader:
                               f"this engagement ({exc})") from exc
         return digest
 
+    def query_detail(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The fetcher's own text for a question it failed or skipped, which an `osint_query` entry names by its hash
+        (`detail_sha256`): opened, checked against that hash, and checked to be about the entry's question."""
+        digest = data.get("detail_sha256")
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            raise RecordError(f"query {data.get('question')!r} names no detail: {digest!r} is not a SHA-256 in lower-case hexadecimal")
+        _, name_key = self._keys()
+        try:
+            blob = evidence_path(self.engagement, name_key, digest).read_bytes()
+        except OSError as exc:
+            raise RecordError(f"the detail {digest} of query {data.get('question')!r} is missing") from exc
+        try:
+            body = json.loads(self._open(blob, EVIDENCE, digest))
+        except evidence.EvidenceError as exc:
+            raise RecordError(f"the detail {digest} does not match its hash, or was not sealed for this engagement ({exc})") from exc
+        except (ValueError, RecursionError) as exc:
+            raise RecordError(f"the detail {digest} is not a JSON document") from exc
+        if not isinstance(body, dict) or body.get("question") != data.get("question"):
+            raise RecordError(f"the detail {digest} is not about query {data.get('question')!r}")
+        return body
+
     def sealed(self, digest: str) -> bytes:
         """The raw reply kept under `digest`, opened and checked against that hash. Only a SHA-256 names one."""
         _check_digest(digest)

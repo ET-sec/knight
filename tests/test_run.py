@@ -858,6 +858,20 @@ def test_foreign_addresses_stay_in_the_sealed_record(verified, home, docker, mon
     assert record["detail"] == ["the tool's output names 172.18.0.7, 172.18.0.9, an address the gate did not approve for this call; nothing from it is used"]
 
 
+def test_the_sealed_record_names_every_foreign_address(verified, home, docker, monkeypatch):
+    # Failed before its fix: the sealed detail named the first three addresses only, and the chain
+    # holds none, so the rest were named nowhere.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    host = NMAP_XML.removeprefix(b"<nmaprun>").removesuffix(b"</nmaprun>")
+    others = [f"172.18.0.{n}".encode() for n in (3, 4, 5, 6, 7)]
+    docker.stdout = b"<nmaprun>" + b"".join(host.replace(b"172.18.0.2", other) for other in others) + b"</nmaprun>"
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.reason_code == "foreign_addresses"
+    record = json.loads(sealed.text(result.record))
+    assert record["detail"] == ["the tool's output names 172.18.0.3, 172.18.0.4, 172.18.0.5, 172.18.0.6, 172.18.0.7, an "
+                                "address the gate did not approve for this call; nothing from it is used"]
+
+
 def test_assets_for_an_unknown_engagement(home):
     with pytest.raises(run.RunError, match="no audit chain for 'nope'"):
         run.assets("nope", "r1")

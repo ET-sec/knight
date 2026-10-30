@@ -1344,6 +1344,12 @@ def _osint_list(args: argparse.Namespace) -> int:
 
 def _osint_queries(args: argparse.Namespace) -> int:
     rows = osint.queries(args.engagement)
+    # The fetcher's text for a failed or skipped question is sealed (osint.FETCH_ERROR); --detail opens it with the key.
+    reader = records.open(args.engagement) if args.detail else None
+    if reader is not None:
+        for q in rows:
+            if q.get("detail_sha256") is not None:
+                q["detail"] = reader.query_detail(q)
     if args.json:
         print(json.dumps(rows, indent=2, sort_keys=True))
         return 0
@@ -1353,6 +1359,13 @@ def _osint_queries(args: argparse.Namespace) -> int:
               f"HTTP {q.get('http_status') or '-'}  out {q.get('request_bytes')} in {q.get('response_bytes')}  {sha}  {t(q.get('question') or '')}")
         for reason in q.get("reasons") or []:
             print(f"{'':>6}- {t(reason)}")
+        detail = q.get("detail")
+        if isinstance(detail, dict):
+            for key in ("error", "skipped"):
+                if detail.get(key) is not None:
+                    print(f"{'':>6}  {key}: {t(detail[key])}")
+        elif q.get("detail_sha256") is not None:
+            print(f"{'':>6}  its text is sealed; read it with --detail")
     return 0
 
 
@@ -1703,6 +1716,9 @@ def build_parser() -> argparse.ArgumentParser:
     oq = osint_sub.add_parser("queries", help="list every outbound query recorded, refused, skipped and failed ones included")
     oq.add_argument("engagement")
     oq.add_argument("--json", action="store_true")
+    oq.add_argument("--detail", action="store_true",
+                    help="also open the fetcher's own text for each failed or skipped question, sealed under the engagement's key")
+    _passphrase_option(oq)
     oq.set_defaults(func=_osint_queries)
 
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")

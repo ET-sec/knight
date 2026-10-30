@@ -16,7 +16,10 @@ Coverage maps to ATT&CK TA0043 Reconnaissance: T1596.003 Search Open Technical D
 knight osint run --scope engagement.yaml --pub operator.pub --run-id r1 --source crtsh --kind domain --subject example.com
 knight osint list <engagement>
 knight osint queries <engagement>
+knight osint queries <engagement> --detail
 ```
+
+The audit chain keeps a fixed reason and a code for a question the fetcher failed or skipped (`fetch_error`, `fetch_skipped`), since the chain outlives the shred; the fetcher's own text is sealed under the engagement's key, and `knight osint queries --detail` opens it, asking for the key as every reader does (`--passphrase-fd` reads the passphrase from a file descriptor).
 
 The signed scope must list the subject and the source in its `osint` block ([scope.md](../scope.md#osint-subjects-and-sources)). For one call the harness:
 

@@ -814,6 +814,31 @@ def test_a_fetch_error_text_stays_in_the_sealed_record(signed, box, monkeypatch)
     ]
 
 
+def test_the_operator_reads_a_fetch_error_text_back_with_osint_queries_detail(signed, box, monkeypatch, capsys):
+    # Failed before its fix: the text was sealed under a hash only the query named, and no reader or
+    # command opened it, so why a question failed was lost with the run's own output.
+    monkeypatch.setattr(gate, "ask", lambda call, scope, root=None: gate.Decision(True, []))
+    answers = dns_answers()
+    box.outputs = [
+        envelope("MX example.com", answers["MX example.com"])
+        + envelope("TXT example.com", None, status=None, error="OSError: KNIGHTCANARY21FETCH")
+        + (json.dumps({"question": "TXT _mta-sts.example.com", "skipped": "KNIGHTCANARY21SKIP"}) + "\n").encode()
+    ]
+    go(box, call(tool="mail_posture"), verified(signed))
+    q = entries(osint.QUERY)
+    assert records.open("lab-001").query_detail(q[1]) == {"question": "TXT example.com", "error": "OSError: KNIGHTCANARY21FETCH", "skipped": None}
+    capsys.readouterr()
+    assert cli.main(["osint", "queries", "lab-001"]) == 0
+    plain = capsys.readouterr().out
+    assert "KNIGHTCANARY21" not in plain and plain.count("its text is sealed; read it with --detail") == 2
+    assert cli.main(["osint", "queries", "lab-001", "--detail"]) == 0
+    out = capsys.readouterr().out
+    assert "error: OSError: KNIGHTCANARY21FETCH" in out and "skipped: KNIGHTCANARY21SKIP" in out
+    assert cli.main(["osint", "queries", "lab-001", "--detail", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert [row.get("detail", {}).get("error") for row in rows] == [None, "OSError: KNIGHTCANARY21FETCH", None]
+
+
 @needs_opa
 def test_hostile_fetcher_output_is_refused(signed, box):
     box.outputs = [b"not json\n"]
