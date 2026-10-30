@@ -21,7 +21,7 @@ import pytest
 from opabin import needs_opa
 
 import fakebackend
-from knight import audit, cli, commit, decision, failure, records, run, scope
+from knight import audit, cli, commit, daemons, decision, failure, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -347,6 +347,34 @@ def test_orphans_without_a_commit_are_killed_and_recorded(fake, capsys):
     assert all(b.state == "removed" for b in (tool_guard, lookup, lookup_guard, straggler))
     assert elsewhere.state == "running" and unlabelled.state == "running"
     assert orphan in out and closed in out
+
+
+def test_an_orphan_whose_kill_is_not_confirmed_is_left_and_recorded_beside_the_one_removed(fake, capsys, monkeypatch):
+    # No test had the orphan sweep meet a kill the daemon did not confirm. The removed orphan is
+    # recorded under `calls`; the other stays running, is recorded under `unconfirmed` and is named on a LEFT line,
+    # so reconcile exits 1.
+    gone, stuck = sorted(secrets.token_hex(16) for _ in range(2))
+    gone_box = fake.place(ENGAGEMENT, "scout", role="guard", call_id=gone)
+    stuck_box = fake.place(ENGAGEMENT, "scout", role="guard", call_id=stuck)
+    real_kill = fake.kill_call
+    why = f"the Docker daemon test at unix:///knight-test/docker.sock still listed {stuck_box.id} of call {stuck}: permission denied"
+
+    def kill_call(call_id):
+        if call_id == stuck:
+            fake.events.append(("kill_call", call_id, [stuck_box.id]))
+            raise daemons.UnconfirmedError(why, [], [stuck_box.id])
+        return real_kill(call_id)
+
+    monkeypatch.setattr(fake, "kill_call", kill_call)
+    code, out, _ = _reconcile(capsys)
+    assert code == 1, out
+    assert f"LEFT: call {stuck} on the Docker daemon test at unix:///knight-test/docker.sock: {why}" in out
+    last = _entries()[-1]
+    assert last["kind"] == "orphan_killed" and _kinds().count("orphan_killed") == 1
+    daemon = {"name": "test", "host": "unix:///knight-test/docker.sock"}
+    assert last["data"]["calls"] == [{"daemon": daemon, "call_id": gone, "containers": [gone_box.id]}]
+    assert last["data"]["unconfirmed"] == [{"daemon": daemon, "call_id": stuck, "containers": [stuck_box.id], "reason": why}]
+    assert gone_box.state == "removed" and stuck_box.state == "running" and _leases() == []
 
 
 def test_reconcile_twice_changes_nothing(fake, capsys):
