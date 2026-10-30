@@ -181,7 +181,9 @@ def config_path() -> Path:
     """The operator's settings file, the same one passkey.py reads the setup mode from (docs/passkeys.md).
 
     A halt's sweep reads the docker context from it and never raises, so it takes the home as the kill switch does
-    (paths.py `home`, strict=False): the pinned folder whatever the environment names.
+    (paths.py `home`, strict=False): the pinned folder whatever the environment names. Every other caller shares this
+    read, so knight run, knight lab, image builds and the doctor rows take the docker settings from the pinned folder,
+    or from the named one when the anchor cannot be trusted, and none of them is refused here.
     """
     return paths.home(strict=False) / "knight.toml"
 

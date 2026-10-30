@@ -5,8 +5,9 @@
 directly or through `passkey.home` and `approval.default_ledger`, and
 `scripts/check_repo.py` `check_home_reads` refuses a read in any other module
 under src/knight. With the root-owned anchor installed (anchor.py), the home
-is the state folder it pins: `home` refuses another, and only the kill switch
-asks it not to (`strict=False`).
+is the state folder it pins: `home` refuses another. Two callers ask it not
+to (`strict=False`): the kill switch, and daemons.py `config_path`, which the
+halt's sweep shares with every caller that reads the docker settings.
 
 Engagement and run ids become folder and file names, so every module that
 reads or writes by id checks it with `safe_id`: letters, digits, dot, dash
@@ -43,10 +44,12 @@ def home(strict: bool = True) -> Path:
     """The Knight home: the folder KNIGHT_HOME names, or `.knight` in the user's home folder when it names none, held to the state folder the root-owned anchor pins when one is installed.
 
     Strict, the default, it raises AnchorError when the environment names another folder, naming both, and when the
-    anchor is unsafe or not understood, so nothing reads or writes state in a folder an agent chose. The kill switch
-    alone asks with `strict=False` (audit.py `halt` and its sweep, daemons.py `config_path`): it gets the pinned
-    folder when the environment names another, and the named folder when the anchor cannot be trusted, so a halt
-    never waits on the anchor and never raises because of it.
+    anchor is unsafe or not understood, so nothing reads or writes state in a folder an agent chose. With
+    `strict=False` it gets the pinned folder when the environment names another, and the named folder when the
+    anchor cannot be trusted, so a halt never waits on the anchor and never raises because of it. audit.py `halt` and
+    its sweep ask that way, and so does daemons.py `config_path` for every caller, since the sweep shares it: each
+    command that reads the docker settings (knight run, knight lab, image builds, the doctor rows) reads them from
+    the pinned folder and never raises here.
     """
     named = named_home()
     try:

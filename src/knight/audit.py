@@ -170,7 +170,7 @@ def wait_lock(fd: int, operation: int, seconds: float, what: str) -> None:
 
 
 def _home(strict: bool = True) -> Path:
-    """The Knight home the chains and halt files live in. The kill switch alone reads it with strict=False (paths.py `home`)."""
+    """The Knight home the chains and halt files live in. In this module only the kill switch reads it with strict=False (paths.py `home`)."""
     return paths.home(strict=strict)
 
 
