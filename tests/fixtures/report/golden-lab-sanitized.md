@@ -4,7 +4,7 @@ Tier\: sanitized\. Renderer\: `knight.report/1`\.
 
 In this tier hosts and addresses are H\- and A\- handles\, and paths and parameter names are P\- handles\, each made under this engagement\'s key and not reversible without it\. A session value shows only its kind\. Evidence excerpts\, attacks\, reproduce steps\, image digests\, scope entries\, resolved addresses\, OSINT names and the machine\-only appendix are left out\.
 
-As of audit chain entry 32\, hash `2d305a95543da0ea766da7f08c8814b864e70b7cf1ed88ef0ae78338480d590a`\. That entry was written `2026-10-29T10:00:00.163000Z`\.
+As of audit chain entry 32\, hash `3353f3d6526bd09eff83721e03e040a415e0239736bfc43a84eb64b8cde9d601`\. That entry was written `2026-10-29T10:00:00.212000Z`\.
 
 The head has no outside anchor and this report is self attested\: Knight built it from its own audit chain and records\, and someone who can rewrite that chain on this machine can change what the report says\.
 
@@ -50,8 +50,8 @@ Only findings a second tool reproduced appear here\.
 - ZAP risk `medium`\, confidence `high`\, as ZAP reported them\. <!--claim:c3-->
 - Weakness\: CWE\-693\; no OWASP Top 10 2021 category lists it\. <!--claim:c3-->
 - Basis\: `derived`\; reported by lane `web`\, tool `zap`\, profile `baseline`\. <!--claim:c3-->
-- Source\: run `z1`\, record `20261029T100000010000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
-- Verified\: result `reproduced` by `knight verify` at audit chain entry 23\, written `2026-10-29T10:00:00.145000Z`\, judged on replay entry 8\: `all 3 replies met every criterion`\. <!--claim:c14-->
+- Source\: run `z1`\, record `20261029T100000019000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
+- Verified\: result `reproduced` by `knight verify` at audit chain entry 23\, written `2026-10-29T10:00:00.194000Z`\, judged on replay entry 8\: `all 3 replies met every criterion`\. <!--claim:c14-->
 
 ```tester-prose
 Why it matters: Without a content security policy a browser has no second line of defense against injected script.
@@ -66,8 +66,8 @@ Reason: The application holds no payment data, so the tester keeps the scanner's
 - ZAP risk `medium`\, confidence `medium`\, as ZAP reported them\. <!--claim:c3-->
 - Weakness\: CWE\-264\; OWASP Top 10 2021\: A01\:2021\. <!--claim:c3-->
 - Basis\: `derived`\; reported by lane `web`\, tool `zap`\, profile `baseline`\. <!--claim:c3-->
-- Source\: run `z1`\, record `20261029T100000010000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
-- Verified\: result `reproduced` by `knight verify` at audit chain entry 25\, written `2026-10-29T10:00:00.149000Z`\, judged on replay entry 10\: `all 3 replies met every criterion`\. <!--claim:c16-->
+- Source\: run `z1`\, record `20261029T100000019000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
+- Verified\: result `reproduced` by `knight verify` at audit chain entry 25\, written `2026-10-29T10:00:00.198000Z`\, judged on replay entry 10\: `all 3 replies met every criterion`\. <!--claim:c16-->
 
 The tester\'s notes hold nothing for this finding\.
 
@@ -77,8 +77,8 @@ The tester\'s notes hold nothing for this finding\.
 - ZAP risk `medium`\, confidence `medium`\, as ZAP reported them\. <!--claim:c3-->
 - Weakness\: CWE\-264\; OWASP Top 10 2021\: A01\:2021\. <!--claim:c3-->
 - Basis\: `derived`\; reported by lane `web`\, tool `zap`\, profile `baseline`\. <!--claim:c3-->
-- Source\: run `z1`\, record `20261029T100000010000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
-- Verified\: result `reproduced` by `knight verify` at audit chain entry 26\, written `2026-10-29T10:00:00.151000Z`\, judged on replay entry 12\: `all 3 replies met every criterion`\. <!--claim:c18-->
+- Source\: run `z1`\, record `20261029T100000019000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
+- Verified\: result `reproduced` by `knight verify` at audit chain entry 26\, written `2026-10-29T10:00:00.200000Z`\, judged on replay entry 12\: `all 3 replies met every criterion`\. <!--claim:c18-->
 
 The tester\'s notes hold nothing for this finding\.
 
@@ -88,8 +88,8 @@ The tester\'s notes hold nothing for this finding\.
 - ZAP risk `medium`\, confidence `medium`\, as ZAP reported them\. <!--claim:c3-->
 - Weakness\: CWE\-264\; OWASP Top 10 2021\: A01\:2021\. <!--claim:c3-->
 - Basis\: `derived`\; reported by lane `web`\, tool `zap`\, profile `baseline`\. <!--claim:c3-->
-- Source\: run `z1`\, record `20261029T100000010000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
-- Verified\: result `reproduced` by `knight verify` at audit chain entry 27\, written `2026-10-29T10:00:00.153000Z`\, judged on replay entry 14\: `all 3 replies met every criterion`\. <!--claim:c20-->
+- Source\: run `z1`\, record `20261029T100000019000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
+- Verified\: result `reproduced` by `knight verify` at audit chain entry 27\, written `2026-10-29T10:00:00.202000Z`\, judged on replay entry 14\: `all 3 replies met every criterion`\. <!--claim:c20-->
 
 The tester\'s notes hold nothing for this finding\.
 
@@ -99,8 +99,8 @@ The tester\'s notes hold nothing for this finding\.
 - ZAP risk `medium`\, confidence `high`\, as ZAP reported them\. <!--claim:c3-->
 - Weakness\: CWE\-693\; no OWASP Top 10 2021 category lists it\. <!--claim:c3-->
 - Basis\: `derived`\; reported by lane `web`\, tool `zap`\, profile `baseline`\. <!--claim:c3-->
-- Source\: run `z1`\, record `20261029T100000010000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
-- Verified\: result `reproduced` by `knight verify` at audit chain entry 28\, written `2026-10-29T10:00:00.155000Z`\, judged on replay entry 16\: `all 3 replies met every criterion`\. <!--claim:c22-->
+- Source\: run `z1`\, record `20261029T100000019000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
+- Verified\: result `reproduced` by `knight verify` at audit chain entry 28\, written `2026-10-29T10:00:00.204000Z`\, judged on replay entry 16\: `all 3 replies met every criterion`\. <!--claim:c22-->
 
 The tester\'s notes hold nothing for this finding\.
 
@@ -110,8 +110,8 @@ The tester\'s notes hold nothing for this finding\.
 - ZAP risk `medium`\, confidence `high`\, as ZAP reported them\. <!--claim:c3-->
 - Weakness\: CWE\-693\; no OWASP Top 10 2021 category lists it\. <!--claim:c3-->
 - Basis\: `derived`\; reported by lane `web`\, tool `zap`\, profile `baseline`\. <!--claim:c3-->
-- Source\: run `z1`\, record `20261029T100000010000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
-- Verified\: result `reproduced` by `knight verify` at audit chain entry 29\, written `2026-10-29T10:00:00.157000Z`\, judged on replay entry 18\: `all 3 replies met every criterion`\. <!--claim:c24-->
+- Source\: run `z1`\, record `20261029T100000019000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
+- Verified\: result `reproduced` by `knight verify` at audit chain entry 29\, written `2026-10-29T10:00:00.206000Z`\, judged on replay entry 18\: `all 3 replies met every criterion`\. <!--claim:c24-->
 
 The tester\'s notes hold nothing for this finding\.
 
@@ -121,8 +121,8 @@ The tester\'s notes hold nothing for this finding\.
 - ZAP risk `medium`\, confidence `high`\, as ZAP reported them\. <!--claim:c3-->
 - Weakness\: CWE\-693\; no OWASP Top 10 2021 category lists it\. <!--claim:c3-->
 - Basis\: `derived`\; reported by lane `web`\, tool `zap`\, profile `baseline`\. <!--claim:c3-->
-- Source\: run `z1`\, record `20261029T100000010000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
-- Verified\: result `reproduced` by `knight verify` at audit chain entry 31\, written `2026-10-29T10:00:00.161000Z`\, judged on replay entry 20\: `all 3 replies met every criterion`\. <!--claim:c26-->
+- Source\: run `z1`\, record `20261029T100000019000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
+- Verified\: result `reproduced` by `knight verify` at audit chain entry 31\, written `2026-10-29T10:00:00.210000Z`\, judged on replay entry 20\: `all 3 replies met every criterion`\. <!--claim:c26-->
 
 The tester\'s notes hold nothing for this finding\.
 
@@ -132,8 +132,8 @@ The tester\'s notes hold nothing for this finding\.
 - ZAP risk `medium`\, confidence `high`\, as ZAP reported them\. <!--claim:c3-->
 - Weakness\: CWE\-693\; no OWASP Top 10 2021 category lists it\. <!--claim:c3-->
 - Basis\: `derived`\; reported by lane `web`\, tool `zap`\, profile `baseline`\. <!--claim:c3-->
-- Source\: run `z1`\, record `20261029T100000010000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
-- Verified\: result `reproduced` by `knight verify` at audit chain entry 32\, written `2026-10-29T10:00:00.163000Z`\, judged on replay entry 22\: `all 3 replies met every criterion`\. <!--claim:c28-->
+- Source\: run `z1`\, record `20261029T100000019000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
+- Verified\: result `reproduced` by `knight verify` at audit chain entry 32\, written `2026-10-29T10:00:00.212000Z`\, judged on replay entry 22\: `all 3 replies met every criterion`\. <!--claim:c28-->
 
 The tester\'s notes hold nothing for this finding\.
 
@@ -143,8 +143,8 @@ The tester\'s notes hold nothing for this finding\.
 - ZAP risk `medium`\, confidence `medium`\, as ZAP reported them\. <!--claim:c3-->
 - Weakness\: CWE\-264\; OWASP Top 10 2021\: A01\:2021\. <!--claim:c3-->
 - Basis\: `derived`\; reported by lane `web`\, tool `zap`\, profile `baseline`\. <!--claim:c3-->
-- Source\: run `z1`\, record `20261029T100000010000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
-- Verified\: result `reproduced` by `knight verify` at audit chain entry 30\, written `2026-10-29T10:00:00.159000Z`\, judged on replay entry 18\: `all 3 replies met every criterion`\. <!--claim:c29-->
+- Source\: run `z1`\, record `20261029T100000019000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
+- Verified\: result `reproduced` by `knight verify` at audit chain entry 30\, written `2026-10-29T10:00:00.208000Z`\, judged on replay entry 18\: `all 3 replies met every criterion`\. <!--claim:c29-->
 
 The tester\'s notes hold nothing for this finding\.
 
@@ -154,8 +154,8 @@ The tester\'s notes hold nothing for this finding\.
 - ZAP risk `medium`\, confidence `medium`\, as ZAP reported them\. <!--claim:c3-->
 - Weakness\: CWE\-264\; OWASP Top 10 2021\: A01\:2021\. <!--claim:c3-->
 - Basis\: `derived`\; reported by lane `web`\, tool `zap`\, profile `baseline`\. <!--claim:c3-->
-- Source\: run `z1`\, record `20261029T100000010000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
-- Verified\: result `reproduced` by `knight verify` at audit chain entry 24\, written `2026-10-29T10:00:00.147000Z`\, judged on replay entry 8\: `all 3 replies met every criterion`\. <!--claim:c30-->
+- Source\: run `z1`\, record `20261029T100000019000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
+- Verified\: result `reproduced` by `knight verify` at audit chain entry 24\, written `2026-10-29T10:00:00.196000Z`\, judged on replay entry 8\: `all 3 replies met every criterion`\. <!--claim:c30-->
 
 The tester\'s notes hold nothing for this finding\.
 
@@ -225,25 +225,25 @@ Each claim\, the audit chain entries it rests on with their hashes\, and the rec
 
 | Claim | Kind | Chain entries | Entry hashes | SHA\-256 |
 |---|---|---|---|---|
-| c1 | `call` | 1\, 3\, 5\, 8\, 10\, 12\, 14\, 16\, 18\, 20\, 22 | `73907159fa4f66d408bfd94057f7d62e0b4fe3bf8eb299ffba16045a7703a20d`\, `54a97710f5a2cc112bb6933277b670a7e314409bd894fd05385af93cc8f58246`\, `d63bafca532b639fc00dbb5ab02ddec3e6ff1cafeff7aef688bfaf8172bc1b03`\, `9756d0112629d03fe4be7410714400f9de26ddbb88f51c1d230fa62ecae29fea`\, `453d1785bbe6d7a26bc9985351b962d9f32e61c0852c52888f6d7fd2321bbd2a`\, `10beaf85d2930330bcaaee4da3ed2bccd455f47b5257c3e7a8a567fd71c6daa7`\, `ae4f7a82ec21fb62e17cc34ac8a0ab719ea670fddd06a163e83defb3ffe997ae`\, `b838fa5ece65fe68c792c1369f0dcbc08dc21c5de3f16fb3fb16c9ae67b773fa`\, `3b1d8d720e26d0b989e5fcf298bedfc4338c8ac70efa3a8aca4247ad40f3a08f`\, `be61751daa85af74fefea0cfcd142b563a5a4d39d9639aa4ea49432ff0b3eacc`\, `c3620dd89b99af311aca992dfe80b5c817e546414504ba36e3d302f6f35fe1d1` | `36d8617129303ad6457513987560f41e01e99f7f7b2f75a42b27008413ff8fb9`\, `ea01963090ea1e029a42c19fa3008d028b99e1ae9726ca0163e4fd6e2a9e96bf`\, `2fa4be1342a45700dbbb8070770c45aee8a9ec6900ba86e2f452a453df0da767`\, `e6aef6ece383ada5eb4d02c61466f6d1dfef9d6a0161b8bb8b2658eeefe3df9e`\, `30ced56251b04209f83349d27adca9e619d2861452c796c859e0cc084b83d21b`\, `2ec999a2440baf016da392b24fdc36d968445f38b013b15e71caaa59b1e85899`\, `dc296807caab1966086a8af5fb8433f6b1c11421ad03aeb0777987567ed7a42e`\, `9642760e398c19c025fb93b7800f52b0ae21e2c5bce8dec8df9c1f9aca31be66`\, `6bf601a6cf19547bbb3c9f10a8d561e066acb8e8b120cff0e35642444b004b72`\, `959841dc9fc2ca3a72a0c4a5ffec0cd20639a98ced0fc494b035f0f6be38c7a5`\, `556d8fdce74e94d0c76d6ab5fdcbed3f47ffa8e610b752f0c34926c4396d058b` |
-| c2 | `finding` | 5\, 8\, 10\, 12\, 14\, 16\, 18\, 20\, 22\, 23\, 24\, 25\, 26\, 27\, 28\, 29\, 30\, 31\, 32 | `d63bafca532b639fc00dbb5ab02ddec3e6ff1cafeff7aef688bfaf8172bc1b03`\, `9756d0112629d03fe4be7410714400f9de26ddbb88f51c1d230fa62ecae29fea`\, `453d1785bbe6d7a26bc9985351b962d9f32e61c0852c52888f6d7fd2321bbd2a`\, `10beaf85d2930330bcaaee4da3ed2bccd455f47b5257c3e7a8a567fd71c6daa7`\, `ae4f7a82ec21fb62e17cc34ac8a0ab719ea670fddd06a163e83defb3ffe997ae`\, `b838fa5ece65fe68c792c1369f0dcbc08dc21c5de3f16fb3fb16c9ae67b773fa`\, `3b1d8d720e26d0b989e5fcf298bedfc4338c8ac70efa3a8aca4247ad40f3a08f`\, `be61751daa85af74fefea0cfcd142b563a5a4d39d9639aa4ea49432ff0b3eacc`\, `c3620dd89b99af311aca992dfe80b5c817e546414504ba36e3d302f6f35fe1d1`\, `9e41fed4045c1503815df6e2b3728af707c90dc3be05a43d5490b2dfed8090f0`\, `94d399c77bb0aa2e5db0c0514befc8d50c4bb6d6b99b7af18f7ee9461f9061fc`\, `19b4c36b2e67666bea56264e8aeb79a2cff0188862ccdc4d8241207bb8c6632c`\, `5ce5d07efb098e2f7cac259128efff2d1981d4ecbdd298842f9d4ac0b31ff4ea`\, `d176c7fb6d54144d03813620d7bb22c7b6475ac3a45fc0f84b2e54fbec5c2c4e`\, `b04676f480848f951170d6d5cf5541c457767e9b133abf10e4b29e11ee516405`\, `b6415bf3e7f8d6338aadc9c586f91ca937632ed9b03e63eb2135e7e07630e52b`\, `9853a371adc455ed88dc7753738980776d3347d804805852027104cf6afbe090`\, `421966154b9344a4eba93e2320688622265585c17c7eb03faaf31b466e8396a9`\, `2d305a95543da0ea766da7f08c8814b864e70b7cf1ed88ef0ae78338480d590a` | `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a` |
-| c3 | `finding` | 5 | `d63bafca532b639fc00dbb5ab02ddec3e6ff1cafeff7aef688bfaf8172bc1b03` | `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a` |
-| c4 | `osint_facts` | 32 | `2d305a95543da0ea766da7f08c8814b864e70b7cf1ed88ef0ae78338480d590a` | none |
-| c5 | `authorization_check` | 32 | `2d305a95543da0ea766da7f08c8814b864e70b7cf1ed88ef0ae78338480d590a` | none |
+| c1 | `call` | 1\, 3\, 5\, 8\, 10\, 12\, 14\, 16\, 18\, 20\, 22 | `e387f2795474423e2e791a3e4e883fb6dbfe5dd20477f3baa829a69a4d0876ba`\, `7f688f9568721b8996875463f879d838f13ff7a244bae53d49981438de40b450`\, `32bae7e76ca16a6ff392e7fab6848e2193fe6d1f5892c5f9bfa12d45f9ad58a0`\, `6311a59042671e87f1ec445934b6d6ceff3d611fe63a9ab976e44957648cfe74`\, `548322d753b664448c51f8a8918b9bf3a47d807f721655cdbc11f0818890b236`\, `1168891767730aa3efc6781e0a1dfe4b44877c9a77354dde505bf331abb8d9de`\, `a17f8556263f5cee3427400abfc878c86d305750523336ffc54301623f8af6b1`\, `c7cdf019f282588925e6f34714e09bd72d89dbe334283d733a99a531ce524b87`\, `7c32503e04adf21d2754ac08158209843ac3427817f8dbbfa6f3b07a6ca39362`\, `08b2fd60e04459677ccb5aee7f71230b4487c0cdd04cab5862260ba649ec10bb`\, `e22dabc4f76fe843e7fb528562ba1b6647171c2ad5132c095711b287d99d1cb6` | `797cad6c679fe9b81daaa814c32149319b7c2d4c3ff0b79b254a07f6087bd21e`\, `0f1e904379237b0d09cf34e3b08dd21dcac038fd7e849d41a1e2af6b06c692fd`\, `fc857809b2181086197e17b4233100bd2ca090b595f8b8d964138dbaa562f28a`\, `58c66783f61b54a6c8307c0fcdfab528820fd3e7e26772bc125ff9a98b3885d4`\, `a8b3e65f1628133b9251155e25433a59e61e1bc007a0c97ca0768c86db3e8885`\, `77980c4e72e24996fcec3c0d6f7cec5eb25fb363a82060647e6a21c878ab5b6c`\, `ae32fc0a382380f4b91e6f6db6a086a81852ec829c8c6b64cdaefbf8073e9409`\, `f816447372d3e0f4f61428206ca6a512a1a8986ef35afdc21dcde9cc70e8dc28`\, `8bb7a83e7ae6b15702183f4156cc25038d2cd211d32284cc6b968b3f6c92b00d`\, `108e362ca69e266a0870a95494b417512f85e5c2716dea6692ad81a5f35979ca`\, `a85f3fe9acf659acbc5241d1f022a6298d36d6ed2fbaa9ef653a1f9e675310bd` |
+| c2 | `finding` | 5\, 8\, 10\, 12\, 14\, 16\, 18\, 20\, 22\, 23\, 24\, 25\, 26\, 27\, 28\, 29\, 30\, 31\, 32 | `32bae7e76ca16a6ff392e7fab6848e2193fe6d1f5892c5f9bfa12d45f9ad58a0`\, `6311a59042671e87f1ec445934b6d6ceff3d611fe63a9ab976e44957648cfe74`\, `548322d753b664448c51f8a8918b9bf3a47d807f721655cdbc11f0818890b236`\, `1168891767730aa3efc6781e0a1dfe4b44877c9a77354dde505bf331abb8d9de`\, `a17f8556263f5cee3427400abfc878c86d305750523336ffc54301623f8af6b1`\, `c7cdf019f282588925e6f34714e09bd72d89dbe334283d733a99a531ce524b87`\, `7c32503e04adf21d2754ac08158209843ac3427817f8dbbfa6f3b07a6ca39362`\, `08b2fd60e04459677ccb5aee7f71230b4487c0cdd04cab5862260ba649ec10bb`\, `e22dabc4f76fe843e7fb528562ba1b6647171c2ad5132c095711b287d99d1cb6`\, `158a5571a08c9024e9fd40bf7446f00a6308864d582765b047d10551816fd873`\, `8df301347ef5b79a69901b3f465a44360da10be9e24de89e637b69dc5e84e800`\, `5b96c6553286b123e73863412d5826500c39477d32b2b9139bbddca3a2628329`\, `307cae78f12a32fbca85e15913310f4fab73cb5f79a0dedaa1c32ee533ead7b0`\, `df5de1872fe041339dd5167f55cbae4c7be27edee9f531c9d6d0028553415000`\, `0904e62a1eb336ad888c60a305e480f732abb3ff24e9da519d6d918570d8a068`\, `487ba83ccc02f9541f789025bd4799e445151686290ca8fc4c84e83bb311e986`\, `b99b80de0398ee58173f64b261808456edf734540bb705f11bacea1a10e3e3c9`\, `4bcd615a286bbda1d4384489df7d0ecdf1eb2bcc3ad81b99ad76de970d3418b8`\, `3353f3d6526bd09eff83721e03e040a415e0239736bfc43a84eb64b8cde9d601` | `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a` |
+| c3 | `finding` | 5 | `32bae7e76ca16a6ff392e7fab6848e2193fe6d1f5892c5f9bfa12d45f9ad58a0` | `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a` |
+| c4 | `osint_facts` | 32 | `3353f3d6526bd09eff83721e03e040a415e0239736bfc43a84eb64b8cde9d601` | none |
+| c5 | `authorization_check` | 32 | `3353f3d6526bd09eff83721e03e040a415e0239736bfc43a84eb64b8cde9d601` | none |
 | c6 | `scope` | none | none | `43f83c9ec037154eca9da34ccef9696b4d990b038ebd5b0db8b49f5c5d1c632a` |
-| c7 | `call` | 3 | `54a97710f5a2cc112bb6933277b670a7e314409bd894fd05385af93cc8f58246` | `ea01963090ea1e029a42c19fa3008d028b99e1ae9726ca0163e4fd6e2a9e96bf` |
-| c8 | `call` | 1 | `73907159fa4f66d408bfd94057f7d62e0b4fe3bf8eb299ffba16045a7703a20d` | `36d8617129303ad6457513987560f41e01e99f7f7b2f75a42b27008413ff8fb9` |
-| c9 | `call` | 8\, 10\, 12\, 14\, 16\, 18\, 20\, 22 | `9756d0112629d03fe4be7410714400f9de26ddbb88f51c1d230fa62ecae29fea`\, `453d1785bbe6d7a26bc9985351b962d9f32e61c0852c52888f6d7fd2321bbd2a`\, `10beaf85d2930330bcaaee4da3ed2bccd455f47b5257c3e7a8a567fd71c6daa7`\, `ae4f7a82ec21fb62e17cc34ac8a0ab719ea670fddd06a163e83defb3ffe997ae`\, `b838fa5ece65fe68c792c1369f0dcbc08dc21c5de3f16fb3fb16c9ae67b773fa`\, `3b1d8d720e26d0b989e5fcf298bedfc4338c8ac70efa3a8aca4247ad40f3a08f`\, `be61751daa85af74fefea0cfcd142b563a5a4d39d9639aa4ea49432ff0b3eacc`\, `c3620dd89b99af311aca992dfe80b5c817e546414504ba36e3d302f6f35fe1d1` | `e6aef6ece383ada5eb4d02c61466f6d1dfef9d6a0161b8bb8b2658eeefe3df9e`\, `30ced56251b04209f83349d27adca9e619d2861452c796c859e0cc084b83d21b`\, `2ec999a2440baf016da392b24fdc36d968445f38b013b15e71caaa59b1e85899`\, `dc296807caab1966086a8af5fb8433f6b1c11421ad03aeb0777987567ed7a42e`\, `9642760e398c19c025fb93b7800f52b0ae21e2c5bce8dec8df9c1f9aca31be66`\, `6bf601a6cf19547bbb3c9f10a8d561e066acb8e8b120cff0e35642444b004b72`\, `959841dc9fc2ca3a72a0c4a5ffec0cd20639a98ced0fc494b035f0f6be38c7a5`\, `556d8fdce74e94d0c76d6ab5fdcbed3f47ffa8e610b752f0c34926c4396d058b` |
-| c10 | `call` | 5 | `d63bafca532b639fc00dbb5ab02ddec3e6ff1cafeff7aef688bfaf8172bc1b03` | `2fa4be1342a45700dbbb8070770c45aee8a9ec6900ba86e2f452a453df0da767` |
-| c11 | `plan` | 32 | `2d305a95543da0ea766da7f08c8814b864e70b7cf1ed88ef0ae78338480d590a` | none |
-| c12 | `call` | 5 | `d63bafca532b639fc00dbb5ab02ddec3e6ff1cafeff7aef688bfaf8172bc1b03` | `2fa4be1342a45700dbbb8070770c45aee8a9ec6900ba86e2f452a453df0da767`\, `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a` |
-| c14 | `finding` | 8\, 23 | `9756d0112629d03fe4be7410714400f9de26ddbb88f51c1d230fa62ecae29fea`\, `9e41fed4045c1503815df6e2b3728af707c90dc3be05a43d5490b2dfed8090f0` | `1efb2e14a3c5a12bfda6e6b2041974567ce84ecfc64b5bcff3421e5ae76f9c48` |
-| c16 | `finding` | 10\, 25 | `453d1785bbe6d7a26bc9985351b962d9f32e61c0852c52888f6d7fd2321bbd2a`\, `19b4c36b2e67666bea56264e8aeb79a2cff0188862ccdc4d8241207bb8c6632c` | `92ed85a00d99a45f421f14b29d84299545c13bd5d6f201ebe74475fe11875538` |
-| c18 | `finding` | 12\, 26 | `10beaf85d2930330bcaaee4da3ed2bccd455f47b5257c3e7a8a567fd71c6daa7`\, `5ce5d07efb098e2f7cac259128efff2d1981d4ecbdd298842f9d4ac0b31ff4ea` | `1a9d667c32f847fdb009f21f15c606d22735690eb7b9909b18de4e9dbb0bdbc3` |
-| c20 | `finding` | 14\, 27 | `ae4f7a82ec21fb62e17cc34ac8a0ab719ea670fddd06a163e83defb3ffe997ae`\, `d176c7fb6d54144d03813620d7bb22c7b6475ac3a45fc0f84b2e54fbec5c2c4e` | `1f0e10c350be7dfa4d9bf602ac9183210516921020ac834e48a0dfc3cabdd1a6` |
-| c22 | `finding` | 16\, 28 | `b838fa5ece65fe68c792c1369f0dcbc08dc21c5de3f16fb3fb16c9ae67b773fa`\, `b04676f480848f951170d6d5cf5541c457767e9b133abf10e4b29e11ee516405` | `41a7ea274dc78ac417af678183225905c7e48bb0bdc288b273ccfb51957741a9` |
-| c24 | `finding` | 18\, 29 | `3b1d8d720e26d0b989e5fcf298bedfc4338c8ac70efa3a8aca4247ad40f3a08f`\, `b6415bf3e7f8d6338aadc9c586f91ca937632ed9b03e63eb2135e7e07630e52b` | `fef5ec625185b8988583f5afa9e1a0eb5d1e2b5367330d58357a25ba3de58ead` |
-| c26 | `finding` | 20\, 31 | `be61751daa85af74fefea0cfcd142b563a5a4d39d9639aa4ea49432ff0b3eacc`\, `421966154b9344a4eba93e2320688622265585c17c7eb03faaf31b466e8396a9` | `8270ffde2ee65ea3a54c4bd1b6f692f9f255d564679992ddc4346ff05463099b` |
-| c28 | `finding` | 22\, 32 | `c3620dd89b99af311aca992dfe80b5c817e546414504ba36e3d302f6f35fe1d1`\, `2d305a95543da0ea766da7f08c8814b864e70b7cf1ed88ef0ae78338480d590a` | `b9fbaa6601f315d91b14ed1e4028e1b602d27b6b204bf5a1070f3a89ea47c9b1` |
-| c29 | `finding` | 18\, 30 | `3b1d8d720e26d0b989e5fcf298bedfc4338c8ac70efa3a8aca4247ad40f3a08f`\, `9853a371adc455ed88dc7753738980776d3347d804805852027104cf6afbe090` | `fef5ec625185b8988583f5afa9e1a0eb5d1e2b5367330d58357a25ba3de58ead` |
-| c30 | `finding` | 8\, 24 | `9756d0112629d03fe4be7410714400f9de26ddbb88f51c1d230fa62ecae29fea`\, `94d399c77bb0aa2e5db0c0514befc8d50c4bb6d6b99b7af18f7ee9461f9061fc` | `1efb2e14a3c5a12bfda6e6b2041974567ce84ecfc64b5bcff3421e5ae76f9c48` |
+| c7 | `call` | 3 | `7f688f9568721b8996875463f879d838f13ff7a244bae53d49981438de40b450` | `0f1e904379237b0d09cf34e3b08dd21dcac038fd7e849d41a1e2af6b06c692fd` |
+| c8 | `call` | 1 | `e387f2795474423e2e791a3e4e883fb6dbfe5dd20477f3baa829a69a4d0876ba` | `797cad6c679fe9b81daaa814c32149319b7c2d4c3ff0b79b254a07f6087bd21e` |
+| c9 | `call` | 8\, 10\, 12\, 14\, 16\, 18\, 20\, 22 | `6311a59042671e87f1ec445934b6d6ceff3d611fe63a9ab976e44957648cfe74`\, `548322d753b664448c51f8a8918b9bf3a47d807f721655cdbc11f0818890b236`\, `1168891767730aa3efc6781e0a1dfe4b44877c9a77354dde505bf331abb8d9de`\, `a17f8556263f5cee3427400abfc878c86d305750523336ffc54301623f8af6b1`\, `c7cdf019f282588925e6f34714e09bd72d89dbe334283d733a99a531ce524b87`\, `7c32503e04adf21d2754ac08158209843ac3427817f8dbbfa6f3b07a6ca39362`\, `08b2fd60e04459677ccb5aee7f71230b4487c0cdd04cab5862260ba649ec10bb`\, `e22dabc4f76fe843e7fb528562ba1b6647171c2ad5132c095711b287d99d1cb6` | `58c66783f61b54a6c8307c0fcdfab528820fd3e7e26772bc125ff9a98b3885d4`\, `a8b3e65f1628133b9251155e25433a59e61e1bc007a0c97ca0768c86db3e8885`\, `77980c4e72e24996fcec3c0d6f7cec5eb25fb363a82060647e6a21c878ab5b6c`\, `ae32fc0a382380f4b91e6f6db6a086a81852ec829c8c6b64cdaefbf8073e9409`\, `f816447372d3e0f4f61428206ca6a512a1a8986ef35afdc21dcde9cc70e8dc28`\, `8bb7a83e7ae6b15702183f4156cc25038d2cd211d32284cc6b968b3f6c92b00d`\, `108e362ca69e266a0870a95494b417512f85e5c2716dea6692ad81a5f35979ca`\, `a85f3fe9acf659acbc5241d1f022a6298d36d6ed2fbaa9ef653a1f9e675310bd` |
+| c10 | `call` | 5 | `32bae7e76ca16a6ff392e7fab6848e2193fe6d1f5892c5f9bfa12d45f9ad58a0` | `fc857809b2181086197e17b4233100bd2ca090b595f8b8d964138dbaa562f28a` |
+| c11 | `plan` | 32 | `3353f3d6526bd09eff83721e03e040a415e0239736bfc43a84eb64b8cde9d601` | none |
+| c12 | `call` | 5 | `32bae7e76ca16a6ff392e7fab6848e2193fe6d1f5892c5f9bfa12d45f9ad58a0` | `fc857809b2181086197e17b4233100bd2ca090b595f8b8d964138dbaa562f28a`\, `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a` |
+| c14 | `finding` | 8\, 23 | `6311a59042671e87f1ec445934b6d6ceff3d611fe63a9ab976e44957648cfe74`\, `158a5571a08c9024e9fd40bf7446f00a6308864d582765b047d10551816fd873` | `1efb2e14a3c5a12bfda6e6b2041974567ce84ecfc64b5bcff3421e5ae76f9c48` |
+| c16 | `finding` | 10\, 25 | `548322d753b664448c51f8a8918b9bf3a47d807f721655cdbc11f0818890b236`\, `5b96c6553286b123e73863412d5826500c39477d32b2b9139bbddca3a2628329` | `92ed85a00d99a45f421f14b29d84299545c13bd5d6f201ebe74475fe11875538` |
+| c18 | `finding` | 12\, 26 | `1168891767730aa3efc6781e0a1dfe4b44877c9a77354dde505bf331abb8d9de`\, `307cae78f12a32fbca85e15913310f4fab73cb5f79a0dedaa1c32ee533ead7b0` | `1a9d667c32f847fdb009f21f15c606d22735690eb7b9909b18de4e9dbb0bdbc3` |
+| c20 | `finding` | 14\, 27 | `a17f8556263f5cee3427400abfc878c86d305750523336ffc54301623f8af6b1`\, `df5de1872fe041339dd5167f55cbae4c7be27edee9f531c9d6d0028553415000` | `1f0e10c350be7dfa4d9bf602ac9183210516921020ac834e48a0dfc3cabdd1a6` |
+| c22 | `finding` | 16\, 28 | `c7cdf019f282588925e6f34714e09bd72d89dbe334283d733a99a531ce524b87`\, `0904e62a1eb336ad888c60a305e480f732abb3ff24e9da519d6d918570d8a068` | `41a7ea274dc78ac417af678183225905c7e48bb0bdc288b273ccfb51957741a9` |
+| c24 | `finding` | 18\, 29 | `7c32503e04adf21d2754ac08158209843ac3427817f8dbbfa6f3b07a6ca39362`\, `487ba83ccc02f9541f789025bd4799e445151686290ca8fc4c84e83bb311e986` | `fef5ec625185b8988583f5afa9e1a0eb5d1e2b5367330d58357a25ba3de58ead` |
+| c26 | `finding` | 20\, 31 | `08b2fd60e04459677ccb5aee7f71230b4487c0cdd04cab5862260ba649ec10bb`\, `4bcd615a286bbda1d4384489df7d0ecdf1eb2bcc3ad81b99ad76de970d3418b8` | `8270ffde2ee65ea3a54c4bd1b6f692f9f255d564679992ddc4346ff05463099b` |
+| c28 | `finding` | 22\, 32 | `e22dabc4f76fe843e7fb528562ba1b6647171c2ad5132c095711b287d99d1cb6`\, `3353f3d6526bd09eff83721e03e040a415e0239736bfc43a84eb64b8cde9d601` | `b9fbaa6601f315d91b14ed1e4028e1b602d27b6b204bf5a1070f3a89ea47c9b1` |
+| c29 | `finding` | 18\, 30 | `7c32503e04adf21d2754ac08158209843ac3427817f8dbbfa6f3b07a6ca39362`\, `b99b80de0398ee58173f64b261808456edf734540bb705f11bacea1a10e3e3c9` | `fef5ec625185b8988583f5afa9e1a0eb5d1e2b5367330d58357a25ba3de58ead` |
+| c30 | `finding` | 8\, 24 | `6311a59042671e87f1ec445934b6d6ceff3d611fe63a9ab976e44957648cfe74`\, `8df301347ef5b79a69901b3f465a44360da10be9e24de89e637b69dc5e84e800` | `1efb2e14a3c5a12bfda6e6b2041974567ce84ecfc64b5bcff3421e5ae76f9c48` |
