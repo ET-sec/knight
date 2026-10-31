@@ -13,10 +13,12 @@ pull request waits on every workflow it triggers. So these tests also hold
 every other workflow to the triggers `schedule` and `workflow_dispatch`, as
 .github/workflows/tool-freshness.yml has, and keep ci.yml's jobs from being
 switched on or off by the event that started the run, the weekly schedule
-above all, apart from the one freshness flag that `repo-checks` passes to
-scripts/check_repo.py. A job with a `strategy` matrix would add one check per
-entry under the same count, so no ci.yml job has one. A weekly workflow for
-live attacks is held to the same triggers the day it lands.
+above all, whether an expression or a step's shell reads it, apart from the
+one freshness flag that `repo-checks` passes to scripts/check_repo.py. A job
+with a `strategy` matrix would add one check per entry under the same count,
+so no ci.yml job has one; a job that calls a reusable workflow gets the
+checks of that workflow's jobs, so no ci.yml job calls one. A weekly workflow
+for live attacks is held to the same triggers the day it lands.
 """
 
 from __future__ import annotations
@@ -112,6 +114,18 @@ def test_no_ci_job_is_switched_by_the_schedule_but_the_freshness_flag() -> None:
         ("defaults", "${{ github.event_name == 'push' && 'bash' || 'sh' }}"),
         ("concurrency", "${{ github.event.schedule }}"),
     ]
+    # So can any field of the event's payload, the branch names a pull request carries, or the github context read
+    # by index; github.ref, which ci.yml's concurrency group reads, names the branch or tag of every run alike.
+    for test in ("github.event.pull_request == null", "github.head_ref == ''", "github.base_ref != 'main'", "github['event_name'] != 'pull_request'", "!github.event.pull_request"):
+        job = {"jobs": {"policy": {"if": test, "steps": [{"run": "true"}]}}}
+        assert workflows.schedule_switches(job) == [("policy", test)], test
+    assert workflows.schedule_switches({"jobs": {"policy": {"if": "github.ref == 'refs/heads/main'", "steps": [{"run": "true"}]}}}) == []
+    # A step's shell reads the same event through the variables the runner sets for it.
+    for name in ("GITHUB_EVENT_NAME", "GITHUB_HEAD_REF", "GITHUB_BASE_REF"):
+        run = f'if [ "${name}" = pull_request ]; then exit 0; fi; pytest'
+        job = {"jobs": {"policy": {"steps": [{"run": run}]}}}
+        assert workflows.schedule_switches(job) == [("policy", run)], name
+    assert workflows.schedule_switches({"jobs": {"policy": {"steps": [{"run": 'echo "X=1" >> "$GITHUB_ENV"'}]}}}) == []
 
 
 def test_no_ci_job_is_a_matrix() -> None:
@@ -122,6 +136,17 @@ def test_no_ci_job_is_a_matrix() -> None:
     # The docs' count still reads five for a policy job on two Python versions, which is two checks.
     assert facts_module().ci_check_names(two) == set(BEFORE)
     assert workflows.matrix_jobs(two) == ["policy"]
+
+
+def test_no_ci_job_calls_a_reusable_workflow() -> None:
+    """A job that calls a reusable workflow gets its checks from that workflow, named after its jobs, and the count of
+    ci.yml's jobs would not see them. A callee in this repository runs on workflow_call, which the test of the other
+    workflows refuses; one in another repository is seen only here."""
+    ci = workflows.load(CI)
+    assert workflows.called_jobs(ci) == []
+    remote = {**ci, "jobs": {**ci["jobs"], "policy": {"uses": "org/repo/.github/workflows/x.yml@v1"}}}
+    assert facts_module().ci_check_names(remote) == set(BEFORE)
+    assert workflows.called_jobs(remote) == ["policy"]
 
 
 def test_the_injection_suite_runs_in_the_policy_jobs_unit_tests() -> None:
