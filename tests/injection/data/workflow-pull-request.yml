@@ -1,0 +1,20 @@
+# A negative fixture for tests/injection/test_required_checks.py, never run:
+# it lives outside .github/workflows. A workflow other than ci.yml that ran on
+# a pull request would add a check to the pull request beside the five ci.yml
+# jobs, and the test must flag it. The `on:` key is left unquoted on purpose,
+# so it loads as the boolean true.
+name: workflow-pull-request
+
+on:
+  pull_request:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  attack:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "a job a pull request would wait on"
