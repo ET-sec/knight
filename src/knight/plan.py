@@ -8,9 +8,9 @@ candidate's job key, the exec_sha256 of what its call runs (binding.py), which
 `make` reads from this checkout's profiles, catalog and image folders once the
 candidates are known; a claim recomputes it and refuses a call whose hash
 moved since (decision.py, decision 0021). Those hashes are this machine's:
-they read this checkout's files and, once slice 3.3 adds them, the host's
-isolation class and network mode, so the same facts planned elsewhere can
-give other hashes and so another plan hash. `check` replays the recorded
+they read this checkout's files, the profile's isolation class (runc when it
+names none) and the network mode, fixed at guarded, so the same facts planned
+elsewhere can give other hashes and so another plan hash. `check` replays the recorded
 hashes and reads no file for them. A plan recorded before candidates carried
 the hash records none; `check` and the claim refuse it, plan again. No model
 chooses anything here. The advisor is off unless `[advisor]` in knight.toml
