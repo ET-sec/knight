@@ -141,7 +141,7 @@ plan lab-001  sha256 <64 hex characters>  rules web-1  advisor off
        0.666667 reach (standard, 2 hops) x 0.500000 x 1.000000 x 1.000000; scout.wider-ports: only the top 100 ports have been scanned
     2  0.333334  cost 4   web/scrapling/http/juice-shop.lab.test/3000
        0.666667 reach (standard, 2 hops) x 0.500000 x 1.000000 x 1.000000; web.first-crawl: port 3000 speaks HTTP and no crawl of that origin has finished
-record: ~/.knight/plans/lab-001/<plan sha256>-<inputs hash>.json
+record: ~/.knight/engagements/lab-001.noindex/plans/<plan sha256>-<inputs hash>.plan
 ```
 
 Once the crawl has run, `knight graph lab-001` lists a web app node for `http://juice-shop.lab.test:3000` with each page it fetched under it, and the next plan no longer proposes the crawl.

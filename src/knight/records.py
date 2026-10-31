@@ -8,7 +8,7 @@ object per output under a name keyed by the engagement's name key),
 `runs/<run_id>/` (sealed run records), `osint/`, with `records/` (sealed
 facts records) and `raw/` (sealed raw replies, under keyed names), and
 `loot/` (the secrets loot.py moved out of run records, one sealed object per
-handle under a keyed name). One folder stays outside it:
+handle under a keyed name), and `plans/` (sealed plan files). One folder stays outside it:
 `reports/<engagement>/` (the reports `knight report render` wrote).
 
 Writers hold only the engagement's writer card (keystore.writer_card), so a
@@ -19,12 +19,31 @@ entry. Every writer returns the SHA-256 of the plaintext, so `evidence_sha256`,
 `record` and `record_sha256` in the chain keep their meaning.
 
 The writers (`store_evidence`, `write_run_record`, `write_osint_record`,
-`keep_sealed`, `write_loot` and `write_report`) are the only code that puts
-files there, and the reader `open` gives is the only code that reads them,
-with one exception: `report.lint` and `report.sign` read a report file by the
-path the operator gives, which may be under `reports/`. A change to how these
-folders are read has to cover those two report readers too. Nothing reads the
-loot store yet.
+`keep_sealed`, `write_loot`, `write_plan` and `write_report`) are the only code
+that puts files there, and the reader `open` gives is the only code that reads
+them, with two exceptions: `report.lint` and `report.sign` read a report file by
+the path the operator gives, which may be under `reports/`, and `read_plan`
+reads the sealed plan file at the path the operator gives. A change to how
+these folders are read has to cover those readers too. Nothing reads the loot
+store yet.
+
+A plan file is the plan document's bytes (`plan_bytes`) sealed with the writer
+card under a header that names the engagement and the kind `plan`, kept as
+`plans/<plan sha256>-<inputs hash, 16 characters>.plan`. `write_plan` seals
+without unwrapping anything, except that a plan already at the path is opened
+to compare its plaintext, since two seals of one plan never share bytes. An
+engagement with no key gets one from `keystore.ensure`, as a first run does,
+so the `evidence_key` entry comes before the first `plan` entry. The chain's
+`plan` entry names the file and holds `file_sha256`, the SHA-256 of the
+plaintext sealed, and `read_plan` opens a file only through a verified `plan`
+entry that names it, against that hash; it takes the engagement from the
+file's header, a path anywhere on disk, and refuses in one RecordError line, in
+this order: unreadable, a plaintext plan, not a sealed plan, a closed
+engagement, the key not available here, a file the chain does not name or that
+does not open to the hash. A plan an older Knight wrote is plaintext and is
+refused; `plaintext_plans` names that old folder for `knight engagement close`
+alone and nothing reads it. The chain's `plan` entry, `knight plan --json` and
+the `--calls-out` file stay plaintext.
 
 `open(engagement)` returns a Reader. The first time it opens an object it
 unwraps the engagement's root through custody (keystore.unwrapped), once per

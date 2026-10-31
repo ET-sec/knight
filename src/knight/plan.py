@@ -30,6 +30,14 @@ priority (highest first), then cost (lowest first), then origin (rule before
 advisor), then the job key in plain text order. The key is unique, so the
 order is total.
 
+A plan file is sealed to its engagement's key and written and read only by
+records.py (`write_plan`, `read_plan`), so the recorded scope and its
+signature, the graph facts, the jobs done and failed, the weights and the
+advisor's reply are not readable on disk. The plan hash is over the plaintext
+document, so sealing changes no plan hash, and `check` works on the document
+`read_plan` returns. The chain's `plan` entry, which names every candidate, and
+the output of `knight plan --json` and `--calls-out` stay plaintext.
+
 A plan stores the inputs it was computed from next to their hashes, and the
 audit chain entry it was built up to. The scope signature and the chain head
 are recorded but left out of the plan hash, because they differ between
