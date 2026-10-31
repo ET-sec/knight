@@ -42,6 +42,7 @@ import signal
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 from collections.abc import Sequence
@@ -409,6 +410,16 @@ def _child_path(reads: Sequence[str], listed: Sequence[str]) -> list[str]:
     return list(dict.fromkeys(kept))
 
 
+def _python() -> str:
+    """The program the child runs. On a framework build (Homebrew's `python -m venv`, python.org's installer) bin/python3.x
+    is a launcher that resolves its own folder and then starts the interpreter inside Python.app, and the profile
+    denies both steps, so the child starts that interpreter itself. It sits under the base prefix the child may read.
+    """
+    if sysconfig.get_config_var("PYTHONFRAMEWORK"):
+        return _real(os.path.join(sys.base_prefix, "Resources", "Python.app", "Contents", "MacOS", "Python"))
+    return _real(sys.executable)
+
+
 def _argv(spec_: str, *, roots: Sequence[str], hidden: Sequence[str], table: bool) -> list[str]:
     try:
         state = _real(paths.home())
@@ -422,7 +433,7 @@ def _argv(spec_: str, *, roots: Sequence[str], hidden: Sequence[str], table: boo
         listed="(allow file-read* {})\n".format(" ".join(f'(literal (param "LIST_{n}"))' for n in range(len(listed)))) if listed else "",
         stats="(allow file-read-metadata {})\n".format(" ".join(f'(literal (param "STAT_{n}"))' for n in range(len(stats)))) if stats else "",
     )
-    python = _real(sys.executable)
+    python = _python()
     params = {"PYTHON": python,
               **{f"HIDE_{n}": p for n, p in enumerate(hides)}, **{f"READ_{n}": p for n, p in enumerate(reads)},
               **{f"LIST_{n}": p for n, p in enumerate(listed)},

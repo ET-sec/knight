@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import types
@@ -156,6 +157,39 @@ def test_the_spec_is_built_from_the_registry_entry_and_refuses_a_local_function(
     assert sandbox.spec(entry(probes.probe_env), extra_roots=ROOTS) == "sandbox_fixtures.probes:probe_env"
     with pytest.raises(sandbox.SandboxError):
         sandbox.spec(entry(probes.probe_env), extra_roots=(FIXTURES,))
+
+
+def _exec_target(argv):
+    """The program sandbox-exec starts and the one the profile lets it start, from a child's argv."""
+    defines = dict(argv[i + 1].split("=", 1) for i in range(1, argv.index("-p"), 2) if argv[i] == "-D")
+    return argv[argv.index("-p") + 2], defines["PYTHON"]
+
+
+def test_on_a_framework_build_the_child_runs_the_program_inside_python_app(sandbox, monkeypatch, tmp_path):
+    # A framework build (Homebrew's `python -m venv`, python.org's installer): bin/python3.x is a launcher that resolves
+    # its own folder, then starts Resources/Python.app/Contents/MacOS/Python, and the profile denies both steps.
+    base = tmp_path / "Python.framework" / "Versions" / "3.12"
+    app = base / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    launcher = base / "bin" / "python3.12"
+    for program in (app, launcher):
+        program.parent.mkdir(parents=True)
+        program.write_text("#!/bin/sh\n", encoding="utf-8")
+        program.chmod(0o755)
+    venv = tmp_path / "venv" / "bin"
+    venv.mkdir(parents=True)
+    (venv / "python").symlink_to(launcher)
+    real_config = sysconfig.get_config_var
+    monkeypatch.setattr(sandbox.sys, "executable", str(venv / "python"))
+    monkeypatch.setattr(sandbox.sys, "base_prefix", str(base))
+    monkeypatch.setattr(sysconfig, "get_config_var", lambda name: "Python" if name == "PYTHONFRAMEWORK" else real_config(name))
+    argv = sandbox._argv("knight.parse:nmap_xml_v1", roots=[], hidden=[], table=False)
+    assert _exec_target(argv) == (os.path.realpath(app), os.path.realpath(app))
+    # The program sits under the base prefix, which the profile already lets the child read.
+    assert sandbox._under(os.path.realpath(app), sandbox._readable([], False)[0])
+    # Off a framework build, as with uv's standalone Python, the child runs the interpreter this process runs.
+    monkeypatch.setattr(sysconfig, "get_config_var", lambda name: "" if name == "PYTHONFRAMEWORK" else real_config(name))
+    launched = os.path.realpath(launcher)
+    assert _exec_target(sandbox._argv("knight.parse:nmap_xml_v1", roots=[], hidden=[], table=False)) == (launched, launched)
 
 
 def test_run_py_calls_no_parser_directly():
