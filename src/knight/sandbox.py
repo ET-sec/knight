@@ -186,6 +186,10 @@ def decode(raw: bytes) -> dict[str, Any]:
         raise SandboxError(f"the parser child's {doc['kind']} answer has the wrong keys")
     if doc["kind"] == "ok" and type(doc["records"]) is not list:
         raise SandboxError("the parser child's records are not a list")
+    # check_records holds the same cap; asked here, an answer of millions of tiny records is refused before the walk
+    # below visits each one. json.loads has built them all by now, which the wire cap bounds.
+    if doc["kind"] == "ok" and len(doc["records"]) > parsers.MAX_RECORDS:
+        raise SandboxError(f"the parser child's answer holds more than the cap of {parsers.MAX_RECORDS} records")
     if doc["kind"] == "parse" and type(doc["message"]) is not str:
         raise SandboxError("the parser child's message is not text")
     _depth(doc)
@@ -354,14 +358,15 @@ def _refuse(value: str) -> None:
     raise ValueError("no NaN, infinity or fraction crosses the wire")
 
 
-def _depth(doc: object) -> None:
-    stack: list[tuple[object, int]] = [(doc, 1)]
+def _depth(doc: dict[str, Any]) -> None:
+    # Only lists and objects go on the stack, so a text or a number costs the walk nothing.
+    stack: list[tuple[dict[str, Any] | list[Any], int]] = [(doc, 1)]
     while stack:
         item, level = stack.pop()
-        if isinstance(item, (dict, list)):
-            if level > MAX_DEPTH:
-                raise SandboxError(f"the parser child's answer nests deeper than {MAX_DEPTH} levels")
-            stack.extend((value, level + 1) for value in (item.values() if isinstance(item, dict) else item))
+        if level > MAX_DEPTH:
+            raise SandboxError(f"the parser child's answer nests deeper than {MAX_DEPTH} levels")
+        values = item.values() if isinstance(item, dict) else item
+        stack.extend((value, level + 1) for value in values if isinstance(value, (dict, list)))
 
 
 def _real(path: str | os.PathLike[str]) -> str:
