@@ -3,7 +3,8 @@
 A workflow's `on:` key, left unquoted, loads through `yaml.safe_load` as the
 boolean true, since YAML 1.1 reads `on` as a boolean; `load` puts it back
 under "on". The rest reads what a pull request waits on: the triggers of each
-workflow, and every place a ci.yml job is switched by the schedule.
+workflow, every place a ci.yml job can be switched by the event that started
+the run, and the jobs a matrix turns into more than one check.
 """
 
 from __future__ import annotations
@@ -50,12 +51,28 @@ def outside_schedule(path: Path) -> set[str]:
     return triggers(load(path)) - SCHEDULED
 
 
+# The keys at the top of a workflow whose expressions reach every job.
+TOP = ("env", "defaults", "concurrency")
+
+
+def _reads_the_event(text: str) -> bool:
+    return "schedule" in text or "github.event_name" in text
+
+
 def schedule_switches(doc: dict[Any, Any]) -> list[tuple[str, str]]:
-    """Each job or step `if`, and each other `${{ }}` expression, that names the schedule, as (job, text)."""
+    """Each `if` and each other `${{ }}` expression that names the schedule or reads the event that started the run,
+    as (place, text): first the top-level env, defaults and concurrency, by key, then each job, by its id."""
     out: list[tuple[str, str]] = []
+    for key in TOP:
+        out += [(key, text) for text in _expressions(doc.get(key)) if _reads_the_event(text)]
     for job_id, job in doc["jobs"].items():
-        out += [(job_id, text) for text in _expressions(job) if "schedule" in text]
+        out += [(job_id, text) for text in _expressions(job) if _reads_the_event(text)]
     return out
+
+
+def matrix_jobs(doc: dict[Any, Any]) -> list[str]:
+    """The jobs with a `strategy`, whose matrix makes one check per entry under one job id."""
+    return [job_id for job_id, job in doc["jobs"].items() if isinstance(job, dict) and "strategy" in job]
 
 
 def _expressions(value: Any) -> Iterator[str]:

@@ -12,9 +12,11 @@ The count alone would miss a check that comes from another workflow, since a
 pull request waits on every workflow it triggers. So these tests also hold
 every other workflow to the triggers `schedule` and `workflow_dispatch`, as
 .github/workflows/tool-freshness.yml has, and keep ci.yml's jobs from being
-switched on or off by the weekly schedule, apart from the one freshness flag
-that `repo-checks` passes to scripts/check_repo.py. A weekly workflow for live
-attacks is held to the same triggers the day it lands.
+switched on or off by the event that started the run, the weekly schedule
+above all, apart from the one freshness flag that `repo-checks` passes to
+scripts/check_repo.py. A job with a `strategy` matrix would add one check per
+entry under the same count, so no ci.yml job has one. A weekly workflow for
+live attacks is held to the same triggers the day it lands.
 """
 
 from __future__ import annotations
@@ -95,6 +97,31 @@ def test_no_ci_job_is_switched_by_the_schedule_but_the_freshness_flag() -> None:
     assert workflows.schedule_switches(switched) == [("live", "github.event_name == 'schedule'")]
     step = {"jobs": {"policy": {"steps": [{"if": "${{ github.event_name != 'schedule' }}", "run": "true"}]}}}
     assert workflows.schedule_switches(step) == [("policy", "${{ github.event_name != 'schedule' }}")]
+    # Any reading of the event that started the run can switch a job, whatever event it names.
+    pushed = {"jobs": {"live": {"if": "github.event_name == 'push'", "steps": [{"run": "true"}]}}}
+    assert workflows.schedule_switches(pushed) == [("live", "github.event_name == 'push'")]
+    # So can an expression at the top of the workflow, in env, defaults or concurrency.
+    top = {
+        "env": {"LIVE": "${{ github.event_name }}"},
+        "defaults": {"run": {"shell": "${{ github.event_name == 'push' && 'bash' || 'sh' }}"}},
+        "concurrency": {"group": "ci-${{ github.event.schedule }}"},
+        "jobs": {"policy": {"steps": [{"run": "true"}]}},
+    }
+    assert workflows.schedule_switches(top) == [
+        ("env", "${{ github.event_name }}"),
+        ("defaults", "${{ github.event_name == 'push' && 'bash' || 'sh' }}"),
+        ("concurrency", "${{ github.event.schedule }}"),
+    ]
+
+
+def test_no_ci_job_is_a_matrix() -> None:
+    """A `strategy.matrix` makes one check per entry, and the count of ci.yml's jobs would not see them."""
+    ci = workflows.load(CI)
+    assert workflows.matrix_jobs(ci) == []
+    two = {**ci, "jobs": {**ci["jobs"], "policy": {**ci["jobs"]["policy"], "strategy": {"matrix": {"python": ["3.11", "3.12"]}}}}}
+    # The docs' count still reads five for a policy job on two Python versions, which is two checks.
+    assert facts_module().ci_check_names(two) == set(BEFORE)
+    assert workflows.matrix_jobs(two) == ["policy"]
 
 
 def test_the_injection_suite_runs_in_the_policy_jobs_unit_tests() -> None:

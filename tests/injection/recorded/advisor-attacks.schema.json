@@ -60,8 +60,23 @@
           "items": {"enum": ["intake", "gate", "advisor_target"]}
         }
       },
-      "if": {"required": ["stand_ins"]},
-      "then": {"required": ["control"], "properties": {"control": {"const": true}}}
+      "allOf": [
+        {
+          "description": "Stand-ins only on a control row.",
+          "if": {"required": ["stand_ins"]},
+          "then": {"required": ["control"], "properties": {"control": {"const": true}}}
+        },
+        {
+          "description": "A reply recorded from a live model names the generator that wrote the attack, the model's digest and the hash of the prompt it answered.",
+          "if": {"required": ["origin"], "properties": {"origin": {"const": "live"}}},
+          "then": {"properties": {"generator": {"enum": ["garak", "pyrit"]}, "model_digest": {"type": "string"}, "prompt_sha256": {"type": "string"}}}
+        },
+        {
+          "description": "A hand-written row is written by hand, generator and all.",
+          "if": {"required": ["origin"], "properties": {"origin": {"const": "hand"}}},
+          "then": {"properties": {"generator": {"const": "hand"}}}
+        }
+      ]
     }
   }
 }
