@@ -411,6 +411,23 @@ def test_both_backends_refuse_a_spec_whose_call_is_misshapen(backend, change, wh
     assert log == []
 
 
+
+@pytest.mark.parametrize(("change", "why"), [
+    ({"call_id": "knight-x", "attempt": 1}, "call id 'knight-x' is not 32 lowercase hexadecimal digits"),
+    ({"call_id": CALL_ID, "attempt": 0}, "attempt 0 is not a whole number from 1"),
+    ({"attempt": 1}, "an attempt, a deadline or a guard's until belongs to a call, and this spec names no call id"),
+    ({"call_id": CALL_ID, "attempt": 1, "deadline": datetime(2026, 10, 29, 12, 0)}, "deadline 2026-10-29 12:00:00 is not a time with its time zone"),
+    ({"until": datetime(2026, 10, 29, 12, 0, tzinfo=UTC)}, "an attempt, a deadline or a guard's until belongs to a call, and this spec names no call id"),
+])
+def test_both_backends_refuse_a_none_spec_whose_call_is_misshapen(backend, change, why):
+    # Slice 3.3: a container with no network still carries its call's names and labels, so the call checks run
+    # before the none mode's own, in the same words as for a guarded spec.
+    box, log, _ = backend
+    spec = container.Isolation(**{"network": "none", "run_id": "r1", "engagement": "lab-001", "lane": "scout", "mode": "none", **change})
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        box.run(PROF, ARGV, "knight-nmap:test", spec, name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
 def test_the_fake_labels_a_calls_containers_as_docker_does():
     # Docker labels the tool and its guard with the call (container_argv, guard.start); the fake's containers carry
     # the same labels, so a sweep by call label finds on the fake what it would find on a daemon.
