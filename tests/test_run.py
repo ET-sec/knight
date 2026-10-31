@@ -1849,11 +1849,14 @@ def test_a_parser_that_crashes_in_its_sandbox_fails_the_call_as_harness_and_keep
     # The control: unconfined, the probe fails with an error that quotes its input.
     with pytest.raises(RuntimeError, match="KNIGHTCANARY"):
         probes.probe_crash(stdout)
+    # A self-test that failed is a SandboxError too, so the sandbox must hold for the failure below to be the crash.
+    assert sandbox.available(), sandbox.selftest()
     _probed_scan(monkeypatch, probes.probe_crash, stdout)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     # Knight's failure, as when the sandbox cannot start, and never the target's.
     record, entry = _failed_with_its_evidence(result, stdout, "harness", failure.INFRA_FATAL)
-    assert record["parser_sandbox"] == "seatbelt" and result.reasons[0].startswith("the parse failed in its sandbox")
+    assert record["parser_sandbox"] == "seatbelt"
+    assert result.reasons == ["the parse failed in its sandbox: the nmap_xml_v1 parser failed in its sandbox"]
     assert all("KNIGHTCANARY" not in text for text in (json.dumps(record), json.dumps(entry), *result.reasons))
 
 def test_a_sandbox_that_cannot_start_fails_the_call_as_harness_and_keeps_the_evidence(verified, home, monkeypatch, tmp_path):
