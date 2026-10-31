@@ -118,3 +118,19 @@ def launch_status(app: str) -> int:
     finally:
         cf.CFRelease.argtypes = [ctypes.c_void_p]
         cf.CFRelease(url)
+
+
+def probe_crash(data: bytes) -> list[dict]:
+    """Fail with an error that quotes the input, as a parser that hits a bug on hostile output could."""
+    raise RuntimeError(f"cannot read {data.decode()}")
+
+
+def probe_tuple(data: bytes) -> list[dict]:
+    """A record whose list field holds a tuple, which json.dumps would quietly write as a list."""
+    return [{"result": ("a", "b")}]
+
+
+def probe_stderr(data: bytes) -> list[dict]:
+    """Write the input to standard error, on descriptor 2 itself, then answer as a well-behaved probe would."""
+    os.write(2, data)
+    return [{"result": "written"}]

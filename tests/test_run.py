@@ -1843,6 +1843,19 @@ def test_a_parser_that_reads_knight_home_fails_the_call_and_the_evidence_is_reco
     assert "the home holds this" not in json.dumps(record) and "the home holds this" not in json.dumps(entry)
 
 
+@darwin
+def test_a_parser_that_crashes_in_its_sandbox_fails_the_call_as_harness_and_keeps_the_evidence(verified, home, real_sandbox, monkeypatch):
+    stdout = b"KNIGHTCANARY the target wrote this"
+    # The control: unconfined, the probe fails with an error that quotes its input.
+    with pytest.raises(RuntimeError, match="KNIGHTCANARY"):
+        probes.probe_crash(stdout)
+    _probed_scan(monkeypatch, probes.probe_crash, stdout)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    # Knight's failure, as when the sandbox cannot start, and never the target's.
+    record, entry = _failed_with_its_evidence(result, stdout, "harness", failure.INFRA_FATAL)
+    assert record["parser_sandbox"] == "seatbelt" and result.reasons[0].startswith("the parse failed in its sandbox")
+    assert all("KNIGHTCANARY" not in text for text in (json.dumps(record), json.dumps(entry), *result.reasons))
+
 def test_a_sandbox_that_cannot_start_fails_the_call_as_harness_and_keeps_the_evidence(verified, home, monkeypatch, tmp_path):
     # A backend whose self-test passed, but whose sandbox-exec is gone by the time the call parses.
     monkeypatch.setattr(sandbox, "backend", lambda: "seatbelt")

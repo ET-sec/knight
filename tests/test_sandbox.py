@@ -23,7 +23,7 @@ import childenv
 import pytest
 from sandbox_fixtures import probes
 
-from knight import confine, parse, parsers, paths
+from knight import confine, output, parse, parsers, paths
 from knight.parsers import Field, Parser
 
 TESTS = Path(__file__).resolve().parent
@@ -368,8 +368,12 @@ def test_a_parser_that_reads_the_operators_key_is_denied(confined, monkeypatch, 
 @darwin
 def test_a_parser_that_forks_is_denied(confined, monkeypatch):
     entry = probe(monkeypatch, "probe_fork")
-    # The control: unconfined, the probe forks and its new process exits.
-    assert probes.probe_fork(b"") == [{"result": "forked"}]
+    # The control: unconfined, the probe forks and its new process exits. It runs in a fresh interpreter, since a
+    # fork in this test process, which may hold threads, is one Python warns can deadlock.
+    control = subprocess.run(
+        [sys.executable, "-I", "-c", "import sys;sys.path.insert(0,sys.argv[1]);from sandbox_fixtures import probes;"
+         "print(probes.probe_fork(b''))", str(TESTS)], capture_output=True, text=True, timeout=30, check=False)
+    assert (control.returncode, control.stdout) == (0, "[{'result': 'forked'}]\n"), control.stderr
     with pytest.raises(confined.SandboxViolation):
         confined.parse(entry, b"", extra_roots=ROOTS)
 
@@ -502,6 +506,59 @@ def test_a_child_that_returns_an_undeclared_field_is_refused_by_the_parent(confi
     # The child handed the lie over, and the parent's own check refused it.
     assert checked == [("probe_lie", lie)]
 
+
+@darwin
+def test_a_parser_that_crashes_fails_as_the_sandbox_and_its_text_goes_nowhere(confined, monkeypatch):
+    entry = probe(monkeypatch, "probe_crash")
+    text = b"KNIGHTCANARY the target wrote this"
+    # The control: unconfined, the probe fails with an error that quotes its input.
+    with pytest.raises(RuntimeError, match="KNIGHTCANARY"):
+        probes.probe_crash(text)
+    with pytest.raises(confined.SandboxError) as failed:
+        confined.parse(entry, text, extra_roots=ROOTS)
+    # Knight's failure, never the parser's refusal of the output, and nothing the error said comes back.
+    assert not isinstance(failed.value, parse.ParseError) and "KNIGHTCANARY" not in str(failed.value)
+
+
+def test_a_refusal_from_the_child_comes_back_capped_and_clean_on_every_platform(sandbox):
+    message = "\u202e\u2066KNIGHTCANARY\x1b[31m\x07 " + "x" * 5000
+
+    class Fake:
+        """A child whose answer is a refusal no parser of Knight's would write: bidirectional marks, an escape, length."""
+
+        def answer(self):
+            return (json.dumps({"kind": "parse", "message": message}) + "\n").encode()
+
+        def kill(self):
+            pass
+
+    session = sandbox.Session(parsers.get("nmap_xml_v1"), Fake())
+    with pytest.raises(parse.ParseError) as refused:
+        session.finish()
+    said = str(refused.value)
+    assert type(refused.value) is parse.ParseError and said.startswith("KNIGHTCANARY[31m x")
+    assert len(said) <= sandbox.parserchild.MESSAGE_MAX and not output.UNSAFE.search(said)
+
+
+@darwin
+def test_a_child_that_returns_a_tuple_is_refused_as_not_plain_json(confined, monkeypatch):
+    entry = probe(monkeypatch, "probe_tuple", {"result": Field("list", 4)})
+    # The control: unconfined, the probe answers a tuple, which json.dumps would write as a list without a word.
+    records = probes.probe_tuple(b"")
+    assert type(records[0]["result"]) is tuple and json.loads(json.dumps(records)) == [{"result": ["a", "b"]}]
+    with pytest.raises(parsers.FieldError, match="not plain JSON values"):
+        confined.parse(entry, b"", extra_roots=ROOTS)
+
+
+@darwin
+def test_what_the_child_writes_to_standard_error_never_reaches_knights(confined, monkeypatch, capfd):
+    entry = probe(monkeypatch, "probe_stderr")
+    text = b"KNIGHTCANARY on descriptor 2\n"
+    # The control: unconfined, the write shows on this process's standard error.
+    assert probes.probe_stderr(text) == [{"result": "written"}]
+    assert "KNIGHTCANARY" in capfd.readouterr().err
+    assert confined.parse(entry, text, extra_roots=ROOTS) == [{"result": "written"}]
+    assert "KNIGHTCANARY" not in capfd.readouterr().err
 
 def _samples():
     """Each parser's recorded tool output in tests/fixtures, and one input each parser refuses."""
