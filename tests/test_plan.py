@@ -1048,6 +1048,42 @@ def test_a_plan_file_and_its_folder_are_flushed(home, tmp_path, keys, monkeypatc
 
 
 @needs_opa
+def test_a_first_plan_under_passphrase_custody_refuses_in_one_line_and_leaves_nothing(home, tmp_path, keys, capsys):
+    # Under passphrase custody, as Knight ships, only the operator makes an engagement's key, so the first plan of an
+    # engagement with none is refused before anything is asked, written or appended, with a line that names planning.
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "knight.toml").write_text('[evidence]\ncustody = "passphrase"\n')
+    assert cli.main(["plan", "lab-001", "--scope", str(signed(tmp_path, keys)), "--pub", str(keys[1])]) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and "Traceback" not in said.err
+    (line,) = said.err.splitlines()
+    assert line == "refuse: " + ("engagement lab-001 has no evidence key, and passphrase custody makes one only with the operator there, "
+            "never while planning; make it first with: " + records.migrate_command("lab-001"))
+    assert not records.engagement_dir("lab-001").exists()
+    assert audit.read("lab-001") == []
+
+
+def test_a_letter_mode_first_plan_makes_no_file_custody_key(home, tmp_path, keys):
+    # The key check reads the verified scope's authorization mode: file custody is refused for a letter mode scope.
+    path = signed(tmp_path, keys, authorization={"mode": "letter", "letter_sha256": "a" * 64, "token": "engagementlabel0123"})
+    with pytest.raises(plan.PlanError, match="file custody is refused for a letter mode scope"):
+        plan.make("lab-001", path, keys[1])
+    assert audit.read("lab-001") == []
+
+
+@pytest.mark.parametrize("why", ["edited", "halted"])
+def test_a_scope_that_does_not_verify_or_a_halted_engagement_makes_no_key(home, tmp_path, keys, why):
+    # The key is made only after the scope verified and the halt was read, so neither refusal leaves a key behind.
+    path = signed(tmp_path, keys, halted=why == "halted")
+    if why == "edited":
+        path.write_text(path.read_text().replace(TARGET, "evil.example"))
+    with pytest.raises((plan.PlanError, scope.ScopeError), match="is halted" if why == "halted" else "does not match"):
+        plan.make("lab-001", path, keys[1])
+    assert audit.read("lab-001") == []
+    assert not records.engagement_dir("lab-001").exists()
+
+
+@needs_opa
 def test_reading_a_sealed_plan_twice_leaves_it_current(home, tmp_path, keys, capsys):
     # Unwrapping the key to read a plan appends nothing that changes a fact, so the second check is as current as the first.
     scan("top100")
@@ -1377,11 +1413,19 @@ def test_a_chain_head_that_is_not_in_this_chain_is_caught(made):
 @needs_opa
 def test_a_plan_made_before_any_call_must_hold_no_facts(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    assert doc["recorded"]["chain_head"] is None
+    # The first plan makes the engagement's key before it reads the chain, so its head is the key's entry, no fact.
+    (key,) = audit.read("lab-001")
+    assert key["kind"] == "evidence_key" and doc["recorded"]["chain_head"] == {"seq": 0, "hash": key["hash"]}
+    chain = audit.chain_path("lab-001")
+    chain.rename(tmp_path / "chain.jsonl")
     assert plan.against_chain(doc) is None  # no chain here at all
+    (tmp_path / "chain.jsonl").rename(chain)
     scan("top100")
     assert plan.against_chain(doc)["problems"] == []
-    forged = copy.deepcopy(doc)
+    # A plan with no head at all, as one made before its engagement had a chain, must hold no facts either.
+    headless = plan._assemble("lab-001", dict(copy.deepcopy(doc["recorded"]), chain_head=None))
+    assert plan.against_chain(headless)["problems"] == []
+    forged = copy.deepcopy(headless)
     forged["recorded"]["done"] = [{"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {}}]
     assert plan.against_chain(forged)["problems"] == ["the plan records facts but no audit chain entry they came from"]
 
@@ -1486,7 +1530,7 @@ def test_a_candidate_that_is_not_a_mapping_is_a_problem_not_a_crash(made):
 def test_a_plan_before_any_call_cannot_hold_graph_nodes_either(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     scan("top100")
-    forged = copy.deepcopy(doc)
+    forged = plan._assemble("lab-001", dict(copy.deepcopy(doc["recorded"]), chain_head=None))
     forged["recorded"]["graph"]["nodes"] = [{"id": "vantage", "kind": "vantage"}]
     assert plan.against_chain(forged)["problems"] == ["the plan records facts but no audit chain entry they came from"]
 
@@ -1527,7 +1571,8 @@ def test_a_current_plan_is_not_called_stale(home, tmp_path, keys, capsys):
 def test_a_plan_made_before_any_call_still_reads_the_chain(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     scan("top100")
-    assert plan.against_chain(doc) == {"problems": [], "behind": 1, "newer": ["entry 0: evidence_key (changes no fact)", f"entry 1: call done scout nmap {TARGET}"]}
+    # The plan's head is the evidence_key entry its own key check made, so only the call is newer.
+    assert plan.against_chain(doc) == {"problems": [], "behind": 1, "newer": [f"entry 1: call done scout nmap {TARGET}"]}
     audit.chain_path("lab-001").write_text("[]\n")
     assert plan.against_chain(doc)["problems"][0].startswith("the audit chain cannot vouch for the plan's inputs")
 

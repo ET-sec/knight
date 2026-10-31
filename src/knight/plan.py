@@ -734,6 +734,12 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         raise PlanError(f"the scope window cannot be read: {exc}") from exc
     if not start <= datetime.now(UTC) <= end:
         raise PlanError(f"now is outside the signed window {window['start']} to {window['end']}; no call could run")
+    # The key the plan file is sealed to, made or refused before the chain is read and before the advisor is asked,
+    # from the verified scope alone, so a refusal here spends no model call and appends nothing.
+    try:
+        records.plan_key(engagement, verified)
+    except records.RecordError as exc:
+        raise PlanError(str(exc)) from exc
     prover = authorize.Prover()
     if prover.internal(verified):
         # The administrator's list goes into the chain when it changed, before the plan reads the chain's head, so

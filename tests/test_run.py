@@ -1682,8 +1682,9 @@ def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, 
     assert run.execute(call, verified[0], verified[2], approval_doc=signed).status == "done"
     entries = audit.read("lab-001")
     (spent,) = _spends()
-    assert spent["kind"] == "call_started" and spent["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
-    assert decision.moved(entries, None, entries[0]) == []
+    # The plan made the engagement's key first, so its record is entry 1 and its head the key's entry.
+    assert spent["kind"] == "call_started" and spent["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 1}
+    assert decision.moved(entries, doc["recorded"]["chain_head"], entries[1]) == []
 
 
 @needs_opa
@@ -2837,9 +2838,9 @@ def test_claim_spend_and_start_are_one_entry_written_after_the_guard_is_up(verif
     kinds = [e["kind"] for e in entries]
     assert kinds[-2:] == ["call_started", "call"] and "plan_claim" not in kinds and "approval_spent" not in kinds
     start = entries[-2]["data"]
-    assert start["claim"] == {"plan_sha256": doc["sha256"], "plan_entry": 0, "rank": 1, "key": "scout/naabu", "target": "juice-shop.lab.test"}
+    assert start["claim"] == {"plan_sha256": doc["sha256"], "plan_entry": 1, "rank": 1, "key": "scout/naabu", "target": "juice-shop.lab.test"}
     assert start["spend"]["nonce"] == signed["nonce"] and start["spend"]["batch"] is None and isinstance(start["spend"]["signer"], dict)
-    assert start["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0} and start["address"] == "172.18.0.2"
+    assert start["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 1} and start["address"] == "172.18.0.2"
     assert [c["seq"] for c in _claims()] == [s["seq"] for s in _spends()] == [entries[-2]["seq"]] == [entries[-1]["data"]["start_entry"]]
     # The tool's guard came up before the commit, and the commit before the guard went.
     tool_guard = docker.guards[0][2]
@@ -2951,8 +2952,8 @@ def test_a_call_refused_at_the_commit_leaves_the_claim_of_the_call_that_won_its_
         # Another process ran the same planned call: it passed its checks too and committed rank 1 while this call's
         # guard came up, and its tool still runs.
         if not r.resolving and not won:
-            ref = {"sha256": doc["sha256"], "rank": 1, "entry": 0}
-            claim = {"plan_sha256": doc["sha256"], "plan_entry": 0, "rank": 1, "key": "scout/naabu", "target": "juice-shop.lab.test"}
+            ref = {"sha256": doc["sha256"], "rank": 1, "entry": 1}
+            claim = {"plan_sha256": doc["sha256"], "plan_entry": 1, "rank": 1, "key": "scout/naabu", "target": "juice-shop.lab.test"}
             data = commit.entry_data(dict(call, run_id="r2"), daemon=DAEMON, plan=ref, address="172.18.0.9", claim=claim, call_id="b" * 32)
             won.append(audit.append("lab-001", audit.CALL_STARTED, data))
 

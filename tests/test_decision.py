@@ -112,12 +112,13 @@ def test_knight_plan_records_its_decision_in_the_audit_chain(home, tmp_path, key
     path = signed(tmp_path, keys, targets=["b.lab.test", "a.lab.test"])
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
     out = capsys.readouterr().out
-    # The engagement's first plan makes its evidence key, so the key's entry comes first.
+    # The engagement's first plan makes its evidence key before it reads the chain, so the key's entry comes first
+    # and is the plan's head.
     assert "decision record: audit chain entry 1" in out
     key, entry = audit.read("lab-001")
     assert key["kind"] == "evidence_key"
     data = entry["data"]
-    assert entry["kind"] == "plan" and data["chain_head"] is None and data["selected"] == "scout/naabu/top100/a.lab.test"
+    assert entry["kind"] == "plan" and data["chain_head"] == {"seq": 0, "hash": key["hash"]} and data["selected"] == "scout/naabu/top100/a.lab.test"
     assert [(c["rank"], c["target"]) for c in data["candidates"]] == [(1, "a.lab.test"), (2, "b.lab.test")]
     assert data["candidates"][0]["factors"]["tier"] and data["policy_sha256"] == plan.policy_sha256()
     assert data["scope_sha256"] == decision.scope_sha256(scope.verify(path, keys[1]))
@@ -129,7 +130,7 @@ def test_a_plan_is_not_recorded_when_the_chain_moved_while_planning(home, tmp_pa
     audit.append("lab-001", "note", {})
     with pytest.raises(decision.DecisionError, match="moved while planning"):
         decision.record_plan(doc, "x.json")
-    assert kinds() == ["note"]
+    assert kinds() == ["evidence_key", "note"]
 
 
 def test_the_first_plan_after_the_administrators_list_changes_is_recorded(home, tmp_path, keys, monkeypatch):
@@ -146,10 +147,10 @@ def test_the_first_plan_after_the_administrators_list_changes_is_recorded(home, 
     path = signed(tmp_path, keys, targets=["b.lab.test", "a.lab.test"], authorization={"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
     decision.record_plan(plan.make("lab-001", path, keys[1]), "x.json")
     # The administrator's file also carries the passkey policy, which the chain records on its own.
-    assert [k for k in kinds() if k != "passkey_policy"] == ["internal_ranges", "plan"]
+    assert [k for k in kinds() if k != "passkey_policy"] == ["evidence_key", "internal_ranges", "plan"]
     admin.write_text('[internal]\nranges = ["198.51.100.0/24", "192.0.2.0/24"]\n')
     decision.record_plan(plan.make("lab-001", path, keys[1]), "y.json")
-    assert [k for k in kinds() if k != "passkey_policy"] == ["internal_ranges", "plan", "internal_ranges", "plan"]
+    assert [k for k in kinds() if k != "passkey_policy"] == ["evidence_key", "internal_ranges", "plan", "internal_ranges", "plan"]
 
 
 def test_planning_twice_is_fine_because_a_plan_record_changes_nothing(home, tmp_path, keys, capsys):
@@ -334,7 +335,8 @@ def test_a_stale_plan_names_the_claims_and_calls_but_not_plan_records(home, tmp_
     assert cli.main(["plan", "--check", str(first), "--pub", str(keys[1])]) == 3
     out = capsys.readouterr().out
     assert "stale: the audit chain has 2 entries newer than this plan" in out
-    assert "entry 0: evidence_key (changes no fact)" in out and "entry 1: plan" in out
+    # The key's entry is the plan's head, so it is not newer.
+    assert "entry 0: evidence_key" not in out and "entry 1: plan" in out
     assert "entry 2: call_started scout naabu" in out and "claims " in out and "entry 3: call done scout naabu" in out
 
 
@@ -378,7 +380,7 @@ def test_audit_decisions_shows_every_candidate_and_what_became_of_it(home, tmp_p
     run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
     assert cli.main(["audit", "decisions", "lab-001"]) == 0
     out = capsys.readouterr().out
-    assert f"plan {doc['sha256']}" in out and "built from chain entry none" in out
+    assert f"plan {doc['sha256']}" in out and "built from chain entry 0" in out
     assert "scout/naabu/top100/a.lab.test  claimed by run r9 (entry 2); done in run r9 (entry 3)" in out
     assert "scout/naabu/top100/b.lab.test  not run" in out
     assert cli.main(["audit", "decisions", "lab-001", "--json"]) == 0

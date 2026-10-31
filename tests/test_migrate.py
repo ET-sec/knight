@@ -95,7 +95,7 @@ def last(kind, engagement=ENGAGEMENT):
 
 
 @needs_opa
-def test_migration_keeps_graph_findings_and_plan_check_identical(home, tmp_path, keys):
+def test_migration_keeps_graph_findings_and_plan_check_identical(home, tmp_path, keys, monkeypatch):
     # Exit criterion (failed before its fix: there was no migrate command). What the graph, the findings, the
     # OSINT facts and a plan said from the plaintext records is what they say from the sealed ones, at the same head.
     nmap_scan()
@@ -105,7 +105,11 @@ def test_migration_keeps_graph_findings_and_plan_check_identical(home, tmp_path,
         before = graph.build(ENGAGEMENT)
         found = findings.collect(ENGAGEMENT)
         facts = osint.records(ENGAGEMENT)
-        doc = plan.make(ENGAGEMENT, signed(tmp_path, keys), keys[1])
+        # A plan refuses an engagement that has not migrated before it reads anything, because its file
+        # could not be sealed; the plan made here is the one the plaintext records gave, so that check is skipped.
+        with monkeypatch.context() as patched:
+            patched.setattr(records, "plan_key", lambda engagement, verified: None)
+            doc = plan.make(ENGAGEMENT, signed(tmp_path, keys), keys[1])
     head = before["chain_head"]["seq"]
     assert before["nodes"] and found and facts
     assert migrated(tmp_path, keys) == 0

@@ -371,6 +371,23 @@ def test_a_pinned_digest_that_matches_lets_the_call_go(tmp_path, keys):
     assert len(fake.calls) == 2 and doc["recorded"]["advisor"]["status"] == "answered"
 
 
+@needs_opa
+def test_a_first_plan_under_passphrase_custody_is_refused_before_the_advisor_is_asked(tmp_path, keys):
+    # Under passphrase custody, as Knight ships, only the operator makes an engagement's key. A first plan is refused
+    # before the advisor round, so a refused attempt spends no model call, and no budget, and writes nothing to the chain.
+    settings = records.home() / "knight.toml"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text('[evidence]\ncustody = "passphrase"\n')
+    fake = gemma_says(job())
+    with pytest.raises(plan.PlanError) as refused:
+        make(tmp_path, keys, fake)
+    assert str(refused.value) == ("engagement lab-001 has no evidence key, and passphrase custody makes one only with the operator there, "
+            "never while planning; make it first with: " + records.migrate_command("lab-001"))
+    assert fake.calls == []
+    assert audit.read("lab-001") == []
+    assert not records.engagement_dir("lab-001").exists()
+
+
 # --- replay -----------------------------------------------------------------------
 
 

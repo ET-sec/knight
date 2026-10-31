@@ -33,9 +33,12 @@ card under a header that names the engagement and the kind `plan`, kept as
 unwraps a key: it seals in memory, writes a temporary name and links it into
 place, so a write cut short leaves nothing at the plan's name, and a plan
 already there is judged by the verified chain's `plan` entries that name it,
-never by opening it. An engagement with no key gets one from `keystore.ensure`,
-as a first run does, so the `evidence_key` entry comes before the first `plan`
-entry. The chain's `plan` entry names the file and holds `file_sha256`, the
+never by opening it. `plan_key` makes sure the engagement has a key, or can
+make one, before the plan reads the chain and before the advisor is asked: an
+engagement with no key gets one from `keystore.ensure` under file custody, as a
+first run does, so the `evidence_key` entry comes before the first `plan`
+entry and is its head, and under passphrase custody it is refused with nothing
+spent. The chain's `plan` entry names the file and holds `file_sha256`, the
 SHA-256 of the plaintext sealed, and `read_plan` opens a file only through a
 verified `plan` entry that names it, against that hash; it takes the
 engagement from the file's header, a path anywhere on disk, and refuses in one
@@ -392,12 +395,41 @@ def _plan_kept(folder_fd: int, name: str, path: Path, engagement: str, data: byt
     return path
 
 
+def plan_key(engagement: str, scope: dict[str, Any]) -> None:
+    """Make sure `engagement` has an evidence key, or make it, before a plan reads the chain or asks the advisor.
+
+    `scope` is the plan's verified scope, after the halt was read; keystore.ensure reads it for the engagement it
+    names and its authorization mode, and makes a key only under file custody, so a letter mode scope is refused
+    there. Under passphrase custody an engagement with no key is refused here with a line that names planning, so the
+    plan spends no advisor call and writes nothing to the chain; `write_plan` then only seals with the card. A chain
+    that does not verify is refused as the graph would refuse it.
+    """
+    try:
+        entries = audit.entries(engagement)
+    except audit.LockTimeout as exc:
+        raise RecordError(f"audit chain for {engagement!r} cannot be read: {exc}") from exc
+    except audit.AuditError as exc:
+        raise RecordError(f"audit chain for {engagement!r} is broken: {exc}") from exc
+    try:
+        kinds = {entry.get("kind") for entry in entries}
+        if (keystore.scope_refusal(engagement, scope) is None and not unmigrated(entries, engagement)
+                and not kinds & {keystore.KEY, keystore.CLOSED}):
+            kind = keystore.configured().kind
+            if kind != keystore.FileCustody.kind:
+                raise RecordError(f"engagement {engagement} has no evidence key, and {kind} custody makes one only with "
+                                  f"the operator there, never while planning; make it first with: "
+                                  f"{migrate_command(engagement)}")
+        keystore.ensure(engagement, scope=scope)
+    except (keystore.KeystoreError, audit.AuditError) as exc:
+        raise RecordError(f"nothing can be sealed for engagement {engagement!r}: {exc}") from exc
+
+
 def write_plan(doc: dict[str, Any]) -> Path:
     """Keep the plan sealed to its engagement's key under its hashes. The same plan is stored once; a different file at
     that path is refused.
 
-    It seals with the writer card and never unwraps a key; an engagement with no key gets one under file custody, as
-    its first run would (keystore.ensure, with the plan's recorded scope). The plan is sealed in memory first, then
+    It seals with the writer card and never unwraps a key; the key was made, or found, before the plan was
+    (`plan_key`), and an engagement with none here is refused. The plan is sealed in memory first, then
     written to a temporary name in the plans folder, flushed, and linked to the plan's name, which a link never
     replaces; the temporary name is removed whatever happens, so a write cut short leaves nothing at the plan's name.
     The folder is flushed through the descriptor held for it. Every folder and the file are opened relative to an open
@@ -409,10 +441,6 @@ def write_plan(doc: dict[str, Any]) -> Path:
     name = _plan_name(doc)
     path = folder / name
     data = plan_bytes(doc)
-    try:
-        keystore.ensure(engagement, scope=doc["recorded"]["scope"])
-    except (keystore.KeystoreError, audit.AuditError) as exc:
-        raise RecordError(f"nothing can be sealed for engagement {engagement!r}: {exc}") from exc
     card = _card(engagement)
     try:
         blob = _seal(card, PLAN, data)
