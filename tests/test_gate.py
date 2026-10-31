@@ -295,3 +295,12 @@ def test_an_ipv4_call_gets_no_embedded_field(monkeypatch):
     ):
         asked = asked_with(monkeypatch, call)
         assert not {"embedded_ipv4", "resolved_embedded_ipv4"} & asked.keys(), call
+
+
+# Pin: a value in hex digits and colons that is not an IPv6 address gets no field, so the gate judges it as the name it
+# is, never as an address that carries nothing.
+def test_a_colon_spelling_that_is_not_an_ipv6_address_gets_no_embedded_field(monkeypatch):
+    for value in ("a:b", "1:2:3", "::1::", "1:2:3:4:5:6:7:8:9", "2001:db8::10.20.0.5.6"):
+        assert gate.carried(value) is None, value
+        asked = asked_with(monkeypatch, dict(CALL, target=value, resolved_address=value))
+        assert not set(gate.EMBEDDED_FIELDS) & asked.keys(), value

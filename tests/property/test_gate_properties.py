@@ -22,6 +22,7 @@ from __future__ import annotations
 import copy
 import ipaddress
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -568,18 +569,28 @@ def test_the_suite_catches_an_authority_stand_in(stand_in: str) -> None:
 # Few seeded cases reach the IPv6 rules: their scopes are mostly self_owned, and gate.ask's lists for the lab's own
 # addresses meet no scope entry. These fixed cases do, in every mode: loopback, reserved and special-use space, ISATAP
 # and NAT64 addresses whose carried IPv4 addresses are excluded or decoys, a missing or forged field, and an IPv6
-# scope target wider than /48.
+# scope target wider than /48. 3000::1 and fe00::1 sit just inside and just outside the space the space rule opens,
+# 8000::1 and 1::1 in reserved blocks outside every row, and a scope with no 100::/64 target leaves 100::1 uncovered.
 IPV6_ADDRESSES = [
     "::1", "4000::1", "100::1", "2001:2::1", "2001:db8:a00:a00::5efe:a14:11", "2001:db8:a00:a00::5efe:a14:28", "2001:db8:a00::a14:28",
     "2001:db8:a00:a00::5efe:a9fe:a9fe", "fd00:20:30::7", "::ffff:10.20.30.7", "64:ff9b::a14:1e07", "2606:2800:220:1::1",
+    "3000::1", "fe00::1", "8000::1", "1::1",
 ]
 IPV6_SCOPES: list[dict[str, Any]] = [
     {},
     {"excluded": ["10.20.0.16/28", "10.20.0.40"], "flagged_decoys": ["10.20.0.40/30"]},
     {"excluded": ["tunnel"], "resolved": {"tunnel": ["10.20.0.40"]}, "flagged_decoys": ["::ffff:10.20.0.17/128"]},
     {"targets": ["fd00::/47"]},
+    {"excluded": ["tunnel"], "resolved": {"tunnel": ["10.20.0.40/30"]}},
+    {"drop": ["100::/64"]},
 ]
-FORGED_FIELDS: list[Any] = [None, {"exact": [], "possible": []}, {"exact": ["10.20.0.17"]}]
+FORGED_FIELDS: list[Any] = [None, {"exact": [], "possible": []}, {"exact": ["10.20.0.17"]}, {"exact": {}, "possible": []}]
+SPECIAL_REASON_RE = re.compile(r'resolved address ".*" of ".*" is a private or special-use address in (\S+), and no IP address')
+
+
+def special_rows(v: dict[str, Any]) -> set[str]:
+    """The special-use rows the gate's reasons name for a call's answer."""
+    return {m.group(1) for r in v["deny"] if (m := SPECIAL_REASON_RE.match(r)) is not None}
 
 
 def ipv6_cases() -> list[dict[str, Any]]:
@@ -588,7 +599,8 @@ def ipv6_cases() -> list[dict[str, Any]]:
         for change in IPV6_SCOPES:
             sc = generator.base_scope()
             sc["targets"] = [*sc["targets"], "shop.example", "2001:db8:a00::/48", "4000::/48", "100::/64", *change.get("targets", [])]
-            sc.update({k: copy.deepcopy(v) for k, v in change.items() if k != "targets"})
+            sc["targets"] = [t for t in sc["targets"] if t not in change.get("drop", [])]
+            sc.update({k: copy.deepcopy(v) for k, v in change.items() if k not in ("targets", "drop")})
             if mode == "internal":
                 sc["authorization"].update({"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
             elif mode == "letter":
@@ -616,6 +628,11 @@ def test_the_ipv6_rules_match_the_reference() -> None:
     for rule in ("ipv6_loopback_ok", "ipv6_space_ok", "carried_ok", "ipv6_targets_narrow"):
         assert {v["rules"][rule] for v in got} == {True, False}, rule
     assert sum(ref.uncovered_special_row(c["scope"], c["input"], ref.resolved_address(c["input"])) is not None for c in cases) >= 20
+    # The gate names the row the reference finds for each answer, the reserved blocks around no row included.
+    rows = [ref.uncovered_special_row(c["scope"], c["input"], ref.resolved_address(c["input"])) for c in cases]
+    wrong = [i for i, (r, v) in enumerate(zip(rows, got, strict=True)) if special_rows(v) != ({r} if r is not None else set())]
+    assert not wrong, f"{len(wrong)} cases, first {json.dumps(cases[wrong[0]])} -> {got[wrong[0]]['deny']}, reference {rows[wrong[0]]}"
+    assert {"::/3", "8000::/1", "100::/64"} <= set(rows)
     assert sum(v["stop_lane"] and not ref.decoy(c["scope"], c["input"]) for c, v in zip(cases, got, strict=True)) >= 5
     assert sum(v["allow"] for v in got) >= 20
 

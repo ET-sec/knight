@@ -12,6 +12,7 @@ import rego.v1
 
 import data.knight.gate
 import data.knight.gate_internal_test as gi
+import data.knight.gate_osint_test as o
 import data.knight.gate_test as g
 
 none := {"exact": [], "possible": []}
@@ -124,6 +125,17 @@ test_an_ipv6_target_outside_global_unicast_and_unique_local_is_refused if {
 	gi.allowed(scan6("fd00::5", {"exact": [], "possible": ["0.0.0.5"]}), gi.in_scope(["fd00::/64"], {}))
 }
 
+# fe00::/9 sits beside unique local space (fc00::/7) and outside it, in no special-use row and off the
+# never-connect list, so only the space rule refuses it.
+test_an_ipv6_target_just_past_unique_local_space_is_refused if {
+	in_mode := gi.in_scope(["fe00::/48"], {"domain_proofs": {"fe00::/48": gi.validated}})
+	not gi.allowed(scan6("fe00::1", one), in_mode)
+	gi.reasons(scan6("fe00::1", one), in_mode) == {space_msg(target_who("fe00::1"))}
+	s := letter(["fe00::/48"], {})
+	not gi.allowed(scan6("fe00::1", one), s)
+	gi.reasons(scan6("fe00::1", one), s) == {space_msg(target_who("fe00::1"))}
+}
+
 test_an_answer_outside_global_unicast_and_unique_local_is_refused if {
 	s := letter(["juice-shop", "4000::/48"], {"4000::1": gi.bound})
 	not gi.allowed(at6("juice-shop", "4000::1", one), s)
@@ -195,6 +207,18 @@ test_an_ipv6_call_without_the_embedded_field_is_refused if {
 	not gi.allowed(answer, s)
 	gi.reasons(answer, s) == {missing_msg(answer_who("fd00::5"), "resolved_embedded_ipv4")}
 	gi.allowed(at6("juice-shop", "fd00::5", e), s)
+}
+
+# A list given as an object, empty or holding IPv4 addresses as its values, is not a list.
+test_an_embedded_field_with_an_object_for_a_list_is_refused if {
+	s := gi.in_scope(["fd00::/64"], {})
+	every bad in [
+		{"exact": {}, "possible": []}, {"exact": [], "possible": {}},
+		{"exact": {"a": "10.20.0.5"}, "possible": []}, {"exact": [], "possible": {"a": "0.0.0.5"}},
+	] {
+		not gi.allowed(scan6("fd00::5", bad), s)
+		gi.reasons(scan6("fd00::5", bad), s) == {missing_msg(target_who("fd00::5"), "embedded_ipv4")}
+	}
 }
 
 test_an_ipv6_address_carrying_an_excluded_ipv4_address_is_refused if {
@@ -316,4 +340,21 @@ test_no_call_reaches_multicast_link_local_unspecified_metadata_or_as112 if {
 			gi.never_address_msg(a, "juice-shop", row) in gi.reasons(at6("juice-shop", a, none), s)
 		}
 	}
+}
+
+# Pin: an OSINT call names a subject, never a target, and the IPv6 rules judge only target-lane calls. An IPv6
+# target on one is refused for being a target, never for a missing field, and a scope target wider than /48
+# neither refuses an OSINT call nor makes its refusal the run's.
+test_the_ipv6_rules_skip_an_osint_call if {
+	every t in ["2001:db8::5", "::1"] {
+		i := object.union(o.ct, {"target": t})
+		o.D(i) == {"an OSINT call names a subject, never a target; remove target", sprintf("target %q is not in scope", [t])}
+	}
+	wide := object.union(o.scope, {"targets": ["juice-shop", "2001:db8::/32"]})
+	o.A_with(o.ct, wide)
+	o.D_with(o.ct, wide) == set()
+	not gate.run_wide with input as o.ct with data.scope as wide with time.now_ns as g.noon
+
+	# A target-lane call under the same scope is refused, run-wide.
+	gi.run_wide(gi.scan("10.20.0.5"), wide)
 }

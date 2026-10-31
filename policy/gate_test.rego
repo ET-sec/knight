@@ -657,9 +657,13 @@ v6_scope := object.union(scope, {"targets": ["2001:db8::/64"], "excluded": ["200
 # An IPv6 target comes with the IPv4 addresses it carries, which gate.ask works out.
 test_ipv6_range_member_allowed if allowed_with(object.union(recon, {"target": "2001:db8::6", "embedded_ipv4": {"exact": [], "possible": ["0.0.0.6"]}}), v6_scope)
 
+# Each call carries the field gate.ask adds, so the exclusion, and not a missing field, is what refuses it.
 test_ipv6_exclusion_holds_for_every_spelling if {
-	not allowed_with(object.union(recon, {"target": "2001:db8::5"}), v6_scope)
-	not allowed_with(object.union(recon, {"target": "2001:0db8:0:0::5"}), v6_scope)
+	every t in ["2001:db8::5", "2001:0db8:0:0::5"] {
+		i := object.union(recon, {"target": t, "embedded_ipv4": {"exact": [], "possible": ["0.0.0.5"]}})
+		not allowed_with(i, v6_scope)
+		reasons_with(i, v6_scope) == {sprintf("target %q is explicitly excluded", [t])}
+	}
 }
 
 test_hex_hostname_is_not_an_ip if {
