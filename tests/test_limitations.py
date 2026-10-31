@@ -198,3 +198,37 @@ def test_threat_model_names_frames_at_b5_and_the_evidence_store() -> None:
     assert len(b5) == 1 and "frames" in b5[0], "row B5 does not say frames"
     evidence = [line for line in text.splitlines() if line.startswith("| Evidence store and audit chain |")]
     assert len(evidence) == 1 and "frames" in evidence[0], "the evidence store row does not say frames"
+
+
+def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_they_leave_open() -> None:
+    """LIMITATIONS, the ai lane page, the advisor evaluation README and a dated note on ADR
+    0016 say what the recorded advisor attacks cover, the three layers the advisor check stands on, and what waits for
+    the run leg. The note proposes; the record stays proposed until the owner accepts it."""
+    recorded = "tests/injection/recorded/advisor-attacks.json"
+    layers = ("`advisor.intake`", "`gate.ask`", "`plan._advisor_target`")
+    gap, effect, closed = _row_with(_gap_rows(), "recorded advisor attacks")
+    for phrase in (recorded, "hand-written", "`origin: hand`", "can obey a planted text", "nothing about a new reply"):
+        assert phrase in effect, f"the recorded advisor attacks row does not say {phrase!r}"
+    for phrase in (*layers, "defense in depth", "all three"):
+        assert phrase in effect, f"the recorded advisor attacks row does not say {phrase!r}"
+    for phrase in ("run leg", "audit entry outside the plan"):
+        assert phrase in effect, f"the recorded advisor attacks row does not say what waits: {phrase!r}"
+    assert "pull request 2" in closed, closed
+    # The note on ADR 0016 is dated, names the recorded set and the layers, and accepts nothing: the status line
+    # stays proposed, since accepting the record is the owner's call.
+    adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
+    assert re.search(r"(?m)^Status: proposed, ", adr)
+    notes = adr.split("## Notes", 1)[1]
+    note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-10-30, proposed:") and recorded in line]
+    assert len(note) == 1, "ADR 0016's Notes hold no proposed note of 2026-10-30 for the recorded advisor attacks"
+    for phrase in (*layers, "Point 3", "`knight plan`", "no call outside the plan", "nothing about a new reply", "owner"):
+        assert phrase in note[0], f"the ADR 0016 note does not say {phrase!r}"
+    assert "accepted" not in note[0].lower().replace("not accepted", "")
+    # The ai lane page and the advisor evaluation README name the recorded set and say a live model is not reached.
+    ai = (ROOT / "docs" / "tools" / "ai.md").read_text()
+    suite = ai.split("## What this lane tests", 1)[0]
+    for phrase in (recorded, "hand-written", *layers, "defense in depth", "run leg"):
+        assert phrase in suite, f"the ai lane page's head does not say {phrase!r}"
+    readme = (ROOT / "evals" / "advisor" / "README.md").read_text()
+    table = readme.split("## What is in it", 1)[1].split("## The cases", 1)[0]
+    assert "| `tests/injection/recorded/` |" in table and "recorded attack set" in table
