@@ -303,3 +303,31 @@ def test_a_profile_with_no_isolation_reads_runc(tmp_path):
     # vm parses; the run loop's runtime check, a later step of slice 3.3, refuses it as unavailable.
     for name in profile.ISOLATION_CLASSES:
         assert profile.load("scout", "nmap", _profile_root(tmp_path / name, name)).isolation == name
+
+
+# --- The osint lane takes runc only ----------------------------------------------------
+# The test below failed before profile.validate refused a class other than runc in the osint lane.
+
+
+def _osint_root(tmp_path: Path, tool: str, isolation) -> Path:
+    """A root holding the osint lane's profile file for `tool` with `isolation` set to this value."""
+    data = yaml.safe_load((ROOT / "profiles" / "osint" / f"{tool}.yaml").read_text())
+    data["isolation"] = isolation
+    (tmp_path / "profiles" / "osint").mkdir(parents=True)
+    (tmp_path / "profiles" / "osint" / f"{tool}.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.parametrize("tool", ["crtsh", "rdap", "mail_posture"])
+def test_an_osint_profile_takes_no_class_but_runc(tmp_path, tool):
+    # The osint lane runs every source's fetcher under runc and judges no class (osint.py), so a class an osint
+    # profile named would be hashed into exec_sha256 and recorded for a container that never ran under it: load
+    # refuses it. runc, named or left out, still loads, and an unknown class keeps its own refusal.
+    assert profile.load("osint", tool).isolation == "runc"
+    assert profile.load("osint", tool, _osint_root(tmp_path / "runc", tool, "runc")).isolation == "runc"
+    for name in ("gvisor", "vm"):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.load("osint", tool, _osint_root(tmp_path / name, tool, name))
+        assert str(refused.value) == f"isolation {name!r} is refused in the osint lane, which runs every source under runc"
+    with pytest.raises(profile.ProfileError, match=r"^isolation 'kata' must be one of runc, gvisor and vm$"):
+        profile.load("osint", tool, _osint_root(tmp_path / "kata", tool, "kata"))

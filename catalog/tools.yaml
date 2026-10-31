@@ -47,7 +47,10 @@
 #         one of runc, gvisor or vm (weakest first); runc when absent. A
 #         profile names its class under `isolation` (runc when absent), and
 #         the gate refuses a call whose class is below this minimum, or names
-#         a class it does not know, for the whole run.
+#         a class it does not know, for the whole run. An osint source and
+#         nmap, whose list scan looks lab names up for other tools, run only
+#         under runc, so scripts/check_repo.py refuses any other minimum on
+#         them, and their profile files name no other class.
 # code:   optional folder in this repository holding an in-house tool's code
 #         and the image Knight builds from it (for example osint/).
 # osint:  for a source in the osint lane (docs/osint.md, decision 0018):

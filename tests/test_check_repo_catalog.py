@@ -247,10 +247,53 @@ def test_isolation_min_must_be_a_known_class(check, minimum):
     from knight import profile
 
     assert check.mod.ISOLATION_CLASSES == profile.ISOLATION_CLASSES
+    # nmap looks lab names up for other profiles and stays runc (the resolver tests below), so naabu takes each class.
     for known in ("runc", "gvisor", "vm"):
-        assert check(lambda t, m=known: t["nmap"].update(isolation_min=m)) == []
+        assert check(lambda t, m=known: t["naabu"].update(isolation_min=m)) == []
     errors = check(lambda t: t["nmap"].update(isolation_min=minimum))
     assert errors == [f"catalog: nmap isolation_min {minimum!r} must be one of runc, gvisor and vm"]
+
+
+# The tests below failed before check_catalog held the osint sources and the lab-name resolver to runc.
+
+
+@pytest.mark.parametrize("minimum", ["gvisor", "vm"])
+@pytest.mark.parametrize("source", ["crtsh", "rdap", "mail_posture"])
+def test_an_osint_source_takes_no_isolation_min_but_runc(check, source, minimum):
+    # The osint lane runs every source under runc, and the gate judges no class for an osint call, so a minimum above
+    # runc on a source would be a floor nothing enforces: the checker refuses it, as profile.validate refuses the class.
+    assert check(lambda t: t[source].update(isolation_min="runc")) == []
+    errors = check(lambda t: t[source].update(isolation_min=minimum))
+    assert errors == [f"catalog: {source} is an osint source, and the osint lane runs every source under runc, so its isolation_min must be runc, not {minimum}"]
+    # An unknown minimum keeps its own refusal.
+    assert check(lambda t: t[source].update(isolation_min="kata")) == [f"catalog: {source} isolation_min 'kata' must be one of runc, gvisor and vm"]
+
+
+RESOLVES = "looks lab names up for every profile with no resolve step of its own, in a resolve container that runs only under runc"
+
+
+@pytest.mark.parametrize("minimum", ["gvisor", "vm"])
+def test_the_lab_name_resolver_takes_no_isolation_min_but_runc(check, minimum):
+    # run.resolve runs binding.RESOLVER's list scan with no class for any call whose profile has no resolve step, and
+    # neither the class check nor the gate reads the resolver's own minimum, so the checker holds that tool to runc.
+    from knight import binding
+
+    assert check.mod.RESOLVER == binding.RESOLVER == ("scout", "nmap")
+    assert check(lambda t: t["nmap"].update(isolation_min="runc")) == []
+    assert check(lambda t: t["nmap"].update(isolation_min=minimum)) == [f"catalog: nmap {RESOLVES}, so its isolation_min must be runc, not {minimum}"]
+
+
+@pytest.mark.parametrize("isolation", ["gvisor", "vm"])
+def test_the_lab_name_resolvers_profile_names_no_class_but_runc(check, isolation):
+    # The resolver's profile file is the one run.resolver loads (profiles/scout/nmap.yaml), and its class would be
+    # hashed into every call it resolves for while the lookup runs under runc.
+    path = check.root / "profiles" / "scout" / "nmap.yaml"
+    data = yaml.safe_load(path.read_text())
+    assert "isolation" not in data
+    path.write_text(yaml.safe_dump(dict(data, isolation="runc")))
+    assert check() == []
+    path.write_text(yaml.safe_dump(dict(data, isolation=isolation)))
+    assert check() == [f"catalog: profiles/scout/nmap.yaml {RESOLVES}, so its isolation must be runc, not {isolation!r}"]
 
 
 def test_a_profile_must_name_a_catalog_tool_in_one_of_its_lanes(check):

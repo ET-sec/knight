@@ -167,6 +167,11 @@ NEVER_CAPS = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN"})
 CAP_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 # The isolation classes a catalog entry's isolation_min may name, weakest first (src/knight/profile.py ISOLATION_CLASSES).
 ISOLATION_CLASSES = ("runc", "gvisor", "vm")
+# The lane and tool whose list scan looks a lab name up for every profile with no resolve step of its own
+# (src/knight/binding.py RESOLVER). Its resolve container runs only under runc (run.resolve), so the tool and its
+# profile file stay runc.
+RESOLVER = ("scout", "nmap")
+RESOLVES = "looks lab names up for every profile with no resolve step of its own, in a resolve container that runs only under runc"
 
 
 def _cap(name: str) -> str:
@@ -248,8 +253,15 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
             elif cap != _cap(cap) or not CAP_NAME.fullmatch(cap):
                 errors.append(f"catalog: {name} capabilities_allowed names {cap}; write each name as Docker reads it, upper case without CAP_ ({_cap(cap)})")
         # The gate ranks these three classes and refuses every call to a tool whose minimum is none of them.
-        if "isolation_min" in t and not (isinstance(t["isolation_min"], str) and t["isolation_min"] in ISOLATION_CLASSES):
-            errors.append(f"catalog: {name} isolation_min {t['isolation_min']!r} must be one of runc, gvisor and vm")
+        # A class above runc is a floor only where something judges it: the osint lane runs every source under runc and
+        # the gate judges no class for an osint call, and the lab-name resolver's lookup always runs under runc.
+        minimum = t.get("isolation_min", "runc")
+        if not (isinstance(minimum, str) and minimum in ISOLATION_CLASSES):
+            errors.append(f"catalog: {name} isolation_min {minimum!r} must be one of runc, gvisor and vm")
+        elif minimum != "runc" and ("osint" in t["lanes"] or "osint" in t):
+            errors.append(f"catalog: {name} is an osint source, and the osint lane runs every source under runc, so its isolation_min must be runc, not {minimum}")
+        elif minimum != "runc" and name == RESOLVER[1]:
+            errors.append(f"catalog: {name} {RESOLVES}, so its isolation_min must be runc, not {minimum}")
         # A profile file's class and build folder must agree with the catalog: the gate classes from the catalog,
         # the harness reads the file (the rootless rule, the image), and the two must never drift.
         for lane in t["lanes"]:
@@ -259,6 +271,8 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 want = (t.get("profiles") or {}).get(cp) if cp else t["class"]
                 if data.get("class") != want:
                     errors.append(f"catalog: {f.relative_to(ROOT)} has class {data.get('class')}, the catalog says {want}")
+                if (lane, name) == RESOLVER and f.name == f"{name}.yaml" and data.get("isolation", "runc") != "runc":
+                    errors.append(f"catalog: {f.relative_to(ROOT)} {RESOLVES}, so its isolation must be runc, not {data.get('isolation')!r}")
                 # The gate reads single_port from the catalog and the harness reads egress_port from the file; they must agree.
                 if ("egress_port" in data) != (cp is not None and cp in (t.get("single_port") or [])):
                     errors.append(f"catalog: {f.relative_to(ROOT)} egress_port and {name}'s single_port list disagree; a one-port profile needs both, any other profile neither")

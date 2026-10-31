@@ -351,6 +351,10 @@ def validate(data: Any, lane: str, tool: str) -> None:
     isolation = data.get("isolation", DEFAULT_ISOLATION)
     if not (isinstance(isolation, str) and isolation in ISOLATION_CLASSES):
         raise ProfileError(f"isolation {isolation!r} must be one of {', '.join(ISOLATION_CLASSES[:-1])} and {ISOLATION_CLASSES[-1]}")
+    # The osint lane runs every source's fetcher under runc and judges no class (osint.py), so a class named there
+    # would be hashed into exec_sha256 and recorded for a container that never ran under it.
+    if lane == "osint" and isolation != DEFAULT_ISOLATION:
+        raise ProfileError(f"isolation {isolation!r} is refused in the osint lane, which runs every source under runc")
     timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
