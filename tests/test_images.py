@@ -733,3 +733,107 @@ def test_an_id_read_the_daemon_fails_raises_rather_than_read_as_no_image(monkeyp
 def test_only_dockers_no_such_image_reads_as_no_id(monkeypatch, stderr):
     _inspect_fails(monkeypatch, stderr)
     assert images.image_id("knight-box:test", daemon=daemons.lanes()) is None
+
+
+# --- What an id read the daemon fails says, and what reaches the record ------------------
+# The cap, the control character, the byte that is not UTF-8 and the timeout tests below failed before images.image_id
+# cleaned the daemon's line with parse.clean, decoded its stderr with replacement and raised a DaemonError on a timeout.
+
+
+def _said(monkeypatch, stderr):
+    """The reason images.image_id gives for an id read that exits 1 with `stderr`."""
+    _inspect_fails(monkeypatch, stderr)
+    with pytest.raises(daemons.DaemonError) as failed:
+        images.image_id("knight-box:test", daemon=daemons.lanes())
+    return str(failed.value).split("could not give the id of knight-box:test: ", 1)[1]
+
+
+def as_subprocess_gives(cmd, kw, code, stderr: bytes):
+    """What subprocess.run returns for a command that exits `code` with these stderr bytes, under the keywords it was given.
+
+    In text mode subprocess decodes strictly unless `errors` says otherwise, so a byte that is not UTF-8 raises
+    UnicodeDecodeError, as it does on a real daemon; with no text mode it returns the bytes.
+    """
+    if kw.get("text") or kw.get("universal_newlines") or kw.get("encoding") or kw.get("errors"):
+        return subprocess.CompletedProcess(cmd, code, "", stderr.decode(kw.get("encoding") or "utf-8", kw.get("errors") or "strict"))
+    return subprocess.CompletedProcess(cmd, code, b"", stderr)
+
+
+def test_an_id_read_failure_names_the_last_stderr_line_only(monkeypatch):
+    stderr = "WARNING: a first line\nerror during connect: a second line\n" + DOWN + "\n"
+    assert _said(monkeypatch, stderr) == DOWN
+
+
+def test_an_id_read_failure_ignores_blank_lines_around_the_reason(monkeypatch):
+    assert _said(monkeypatch, "\n\n" + DOWN + "\n\n\n") == DOWN
+
+
+@pytest.mark.parametrize("stderr", ["\n", "  \n\t\n", "   ", "\x1b\x07‮\n"], ids=["newline", "blank-lines", "spaces", "controls-only"])
+def test_an_id_read_failure_with_no_readable_stderr_gives_no_reason(monkeypatch, stderr):
+    assert _said(monkeypatch, stderr) == "no reason given"
+
+
+@pytest.mark.parametrize("length", [255, 256, 257, 450])
+def test_an_id_read_failure_reason_is_capped_at_its_first_256_characters(monkeypatch, length):
+    # parse.clean's cap, as every other line a daemon writes into a record: the head of the line, where Docker names the fault.
+    line = "".join(chr(ord("a") + i % 26) for i in range(length))
+    assert _said(monkeypatch, "prefix\n" + line + "\n") == line[:256]
+
+
+def test_a_no_such_image_in_another_case_is_a_daemon_failure_not_a_missing_image(monkeypatch):
+    # Only Docker's own wording reads as a missing image.
+    assert _said(monkeypatch, "Error: no such image: knight-box:test\n") == "Error: no such image: knight-box:test"
+
+
+@pytest.mark.parametrize(("stderr", "said"), [
+    ("Error response from daemon: \x1b]8;;https://example.com/\x07click\x1b]8;;\x07 here\n", "Error response from daemon: ]8;;https://example.com/click]8;; here"),
+    ("Error response from daemon: bell\x07 and nul\x00 inside\n", "Error response from daemon: bell and nul inside"),
+    ("Error response from daemon: ‮gnp.exe and ⁦isolate⁩\n", "Error response from daemon: gnp.exe and isolate"),
+], ids=["osc8-link", "bel-nul", "bidi"])
+def test_an_id_read_failure_reason_carries_no_control_or_bidi_character(monkeypatch, stderr, said):
+    # The reason goes into the call's sealed record and its chain entry, and the daemon that wrote it may be knight-re's,
+    # whose root Knight does not trust: no terminal escape, hyperlink, bell, NUL or direction override gets through.
+    assert _said(monkeypatch, stderr) == said
+
+
+def _inspect_writes(monkeypatch, stderr: bytes):
+    def inspect(cmd, **kw):
+        assert dockerargv.args(cmd) == ["image", "inspect", "--format", "{{.Id}}", "knight-box:test"], cmd
+        return as_subprocess_gives(cmd, kw, 1, stderr)
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", inspect)
+
+
+def test_an_id_read_failure_with_a_byte_that_is_not_utf8_is_a_daemon_error(monkeypatch):
+    # A daemon's stderr is not checked to be UTF-8, so a stray byte reads as U+FFFD and the failure is the DaemonError
+    # the run loop refuses as infra_transient, never a UnicodeDecodeError no caller catches.
+    _inspect_writes(monkeypatch, b"Error response from daemon: bad \xff byte\n")
+    daemon = daemons.lanes()
+    with pytest.raises(daemons.DaemonError) as failed:
+        images.image_id("knight-box:test", daemon=daemon)
+    assert str(failed.value) == f"the Docker daemon {daemon.name} at {daemon.host} could not give the id of knight-box:test: Error response from daemon: bad � byte"
+
+
+def test_a_no_such_image_beside_a_byte_that_is_not_utf8_still_reads_as_no_id(monkeypatch):
+    _inspect_writes(monkeypatch, b"\xff\nError: No such image: knight-box:test\n")
+    assert images.image_id("knight-box:test", daemon=daemons.lanes()) is None
+
+
+def test_an_id_read_on_a_daemon_that_does_not_answer_is_a_daemon_error(monkeypatch):
+    # A daemon that does not answer in time has not said it lacks the image, nor given a bad id: it is the daemon's
+    # failure, which the run loop refuses as infra_transient, as it does a daemon that answers with an error.
+    def hung(cmd, **kw):
+        assert dockerargv.args(cmd) == ["image", "inspect", "--format", "{{.Id}}", "knight-box:test"], cmd
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", hung)
+    daemon = daemons.lanes()
+    with pytest.raises(daemons.DaemonTimeout) as failed:
+        images.image_id("knight-box:test", daemon=daemon)
+    assert str(failed.value) == (
+        f"the Docker daemon {daemon.name} at {daemon.host} did not give the id of knight-box:test in {daemons.INSPECT_SECONDS} seconds;"
+        " check that the Docker daemon answers, then run knight doctor"
+    )
+    assert isinstance(failed.value.__cause__, subprocess.TimeoutExpired)

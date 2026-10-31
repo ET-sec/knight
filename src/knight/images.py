@@ -37,7 +37,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import approval, audit, daemons
+from knight import approval, audit, daemons, parse
 from knight.gate import repo_root
 
 FOLDER = re.compile(r"[a-z0-9_-]+")
@@ -346,17 +346,28 @@ def waiver_path(image_id: str) -> Path:
 def image_id(wanted: str, *, daemon: daemons.Daemon) -> str | None:
     """The id `daemon` gives the image `wanted`, or None when Docker says it has no such image.
 
-    Any other failure raises daemons.DaemonError: a daemon that did not answer has not said it lacks the image.
+    Any other failure raises daemons.DaemonError, a daemon that does not answer in time included (daemons.DaemonTimeout):
+    a daemon that did not answer has not said it lacks the image. An id that is not sha256:<64 hex> raises ImageError.
     """
     try:
-        have = subprocess.run(daemon.argv("image", "inspect", "--format", "{{.Id}}", wanted), capture_output=True, text=True, timeout=daemons.INSPECT_SECONDS, check=False, env=daemon.env())
+        # Replacement, never a UnicodeDecodeError: a daemon's stderr is not checked to be UTF-8.
+        have = subprocess.run(
+            daemon.argv("image", "inspect", "--format", "{{.Id}}", wanted),
+            capture_output=True, text=True, errors="replace", timeout=daemons.INSPECT_SECONDS, check=False, env=daemon.env(),
+        )
     except subprocess.TimeoutExpired as exc:
-        raise ImageError(f"inspecting {wanted} took longer than {daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
+        raise daemons.DaemonTimeout(
+            f"the Docker daemon {daemon.name} at {daemon.host} did not give the id of {wanted} in {daemons.INSPECT_SECONDS} seconds;"
+            " check that the Docker daemon answers, then run knight doctor"
+        ) from exc
     if have.returncode != 0:
         if "No such image" in have.stderr:
             return None
-        lines = have.stderr.strip().splitlines() or ["no reason given"]
-        raise daemons.DaemonError(f"the Docker daemon {daemon.name} at {daemon.host} could not give the id of {wanted}: {lines[-1][-300:]}")
+        lines = have.stderr.strip().splitlines()
+        # The line goes into the call's record and its chain entry, so control and bidirectional characters are
+        # stripped and it is capped, as daemons.reason does with every other line a daemon writes.
+        said = (parse.clean(lines[-1]) if lines else None) or "no reason given"
+        raise daemons.DaemonError(f"the Docker daemon {daemon.name} at {daemon.host} could not give the id of {wanted}: {said}")
     found = have.stdout.strip()
     if not IMAGE_ID.fullmatch(found):
         raise ImageError(f"the Docker daemon gave {wanted} the id {found[:80]!r}, which is not sha256:<64 hexadecimal characters>")

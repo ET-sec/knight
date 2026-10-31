@@ -33,9 +33,10 @@ import livelab
 import sealed
 from fakedns import R1, R2, World
 from test_binding import read_from, set_entry
+from test_images import as_subprocess_gives
 from flushes import Flushes
 from sandbox_fixtures import probes, reports
-from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox
+from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -3137,9 +3138,9 @@ def test_an_image_the_daemon_lacks_is_recorded_as_null(verified, home, monkeypat
 
 @needs_opa
 def test_an_image_id_the_daemon_cannot_give_refuses_the_call_before_any_container(verified, home, monkeypatch):
-    # images.image_id raises when the daemon does not answer in time or gives an id that is not sha256:<64 hex>: the
-    # call is refused as Knight's own failure, before the claim and before any container, as an image that cannot be
-    # readied is, and never runs with an id the record cannot hold.
+    # images.image_id raises ImageError when the daemon gives an id that is not sha256:<64 hex>: the call is refused as
+    # Knight's own failure, before the claim and before any container, as an image that cannot be readied is, and never
+    # runs with an id the record cannot hold. A daemon that does not answer in time is refused infra_transient (below).
     fake = _naabu_on_fake(monkeypatch)
     fake.image_ids = {GUARD_IMAGE: "latest"}
     why = "the Docker daemon gave knight-guard:fake the id 'latest', which is not sha256:<64 hexadecimal characters>"
@@ -3171,6 +3172,85 @@ def test_an_image_id_read_the_daemon_fails_refuses_the_call_as_transient(verifie
     assert [dockerargv.args(c)[-1] for c in docker.calls] == ["knight-nmap:test"]
     assert _claims() == [] and docker.guard_events == []
     assert "image_id" not in json.loads(sealed.text(result.record))
+
+
+# The three tests below failed before images.image_id decoded the daemon's stderr with replacement, cleaned its line
+# with parse.clean and raised a DaemonError on a timeout.
+
+
+def _id_read_answers(docker, monkeypatch, answer):
+    """The docker fixture with the real images.image_id, whose `docker image inspect --format {{.Id}}` gets `answer`."""
+    monkeypatch.setattr(run.images, "image_id", REAL_IMAGE_ID)
+
+    def inspect(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/docker" and dockerargv.args(cmd)[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
+            docker.calls.append(cmd)
+            return answer(cmd, kwargs)
+        return docker(cmd, **kwargs)
+
+    monkeypatch.setattr(run.subprocess, "run", inspect)
+
+
+def _refused_transient_with_a_record(result, docker, why):
+    """The call was refused infra_transient for `why` before the claim and any container, with a sealed record and a chain entry."""
+    assert result.status == "refused" and result.failure_class == failure.INFRA_TRANSIENT, (result.status, result.reasons)
+    assert result.reasons == [why]
+    assert [dockerargv.args(c)[-1] for c in docker.calls] == ["knight-nmap:test"]
+    assert _claims() == [] and docker.guard_events == []
+    record = json.loads(sealed.text(result.record))
+    assert record["reasons"] == [why] and "image_id" not in record
+    entry = records.chain("lab-001")[-1]
+    assert entry["kind"] == "call" and entry["data"]["status"] == "refused" and entry["data"]["record"] == result.record.name
+    return record, entry
+
+
+@needs_opa
+def test_an_id_read_with_a_byte_that_is_not_utf8_refuses_the_call_with_a_record(verified, home, docker, monkeypatch):
+    # A daemon's stderr with a byte that is not UTF-8 once raised UnicodeDecodeError out of run.execute: knight run
+    # tracebacked and the call left no record and no chain entry. It is the daemon's failure, refused infra_transient.
+    _id_read_answers(docker, monkeypatch, lambda cmd, kw: as_subprocess_gives(cmd, kw, 1, b"Error response from daemon: bad \xff byte\n"))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    daemon = daemons.lanes()
+    _refused_transient_with_a_record(result, docker, f"the Docker daemon {daemon.name} at {daemon.host} could not give the id of knight-nmap:test: Error response from daemon: bad � byte")
+
+
+@needs_opa
+def test_an_id_read_failure_puts_no_control_or_bidi_character_in_the_record_or_the_chain(verified, home, docker, monkeypatch):
+    # The daemon may be knight-re's, whose root Knight does not trust: its line reaches the signed record and the chain
+    # with no terminal escape, hyperlink, bell, NUL or direction override.
+    said = "Error response from daemon: \x1b]8;;https://example.com/\x07click\x1b]8;;\x07 ‮gnp.exe\x00 here\n"
+    _id_read_answers(docker, monkeypatch, lambda cmd, kw: subprocess.CompletedProcess(cmd, 1, "", said))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    daemon = daemons.lanes()
+    why = f"the Docker daemon {daemon.name} at {daemon.host} could not give the id of knight-nmap:test: Error response from daemon: ]8;;https://example.com/click]8;; gnp.exe here"
+    record, _ = _refused_transient_with_a_record(result, docker, why)
+
+    def strings(value):
+        if isinstance(value, dict):
+            return [s for k, v in value.items() for s in [k, *strings(v)]]
+        if isinstance(value, list):
+            return [s for v in value for s in strings(v)]
+        return [value] if isinstance(value, str) else []
+
+    # Every string the record and the chain hold, keys and values, the reasons included.
+    held = strings(record) + strings(audit.read("lab-001"))
+    assert why in held and [s for s in held if output.UNSAFE.search(s)] == []
+
+
+@needs_opa
+def test_an_id_read_on_a_daemon_that_does_not_answer_refuses_the_call_as_transient(verified, home, docker, monkeypatch):
+    # A daemon that does not answer the id read in time is the daemon's failure, as one that answers with an error is:
+    # infra_transient, never the infra_fatal of an image that cannot be built or an id the record cannot hold.
+    def hung(cmd, kw):
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+    _id_read_answers(docker, monkeypatch, hung)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    daemon = daemons.lanes()
+    _refused_transient_with_a_record(result, docker, (
+        f"the Docker daemon {daemon.name} at {daemon.host} did not give the id of knight-nmap:test in {daemons.INSPECT_SECONDS} seconds;"
+        " check that the Docker daemon answers, then run knight doctor"
+    ))
 
 
 RUNC_ENTRY, RUNSC_ENTRY = {"path": "/usr/bin/runc"}, {"path": "/usr/local/bin/runsc", "runtimeArgs": ["--platform=systrap"]}
