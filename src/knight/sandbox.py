@@ -1,0 +1,486 @@
+"""The parser sandbox: a tool parser runs in a confined child process, and the parent checks what comes back.
+
+A parser reads output the target wrote, so design 11.4 runs it in a child with no network, no sockets, no writes, no
+new programs and no reach into the Knight home, and accepts its records only once they are size-capped and checked
+against their declared fields. On macOS (`backend()` is `seatbelt`) the child runs under a seatbelt profile built in
+this module and applied with `sandbox-exec -p`, so no profile file ships and nothing under vm/ is touched; the
+profile follows vm/sandbox-common.sb. Every other platform has no backend yet (`none`): there the parser runs in
+process, as it did before, and the run record says so.
+
+The child is parserchild.py, started as `python -I -c BOOT` with `/` as its working folder, an environment built
+here and not inherited (no Knight variable, no Doppler variable, no HOME) and its standard error dropped. It is
+named by `spec`, from the registry entry and never from the call. The parent hands it at most parse.MAX_INPUT plus
+one bytes, reads at most parsers.MAX_WIRE bytes of answer, and kills the child's whole process group past that cap
+or past DEADLINE seconds. The answer must be one JSON object on one line, strict UTF-8, with no repeated key, no
+NaN, infinity or fraction and no deep nesting. The parent then calls parsers.check_records on the records itself.
+
+Before the first parse the self-test runs a canary child under the real profile and confirms the profile holds:
+a loopback connect, a path socket connect, a loopback bind, a read of a hidden file, a write into the hidden
+folder and a start of /bin/echo must each be denied, while a read the profile allows succeeds. Any miss, or a
+sandbox-exec that cannot apply the profile (inside another sandbox, say), is a problem, and with a problem no
+parser runs here: `parse` raises SandboxError. The answer is cached for the life of the process.
+
+Errors: ParseError when the parser refused the output, as in process; parsers.FieldError when the records break
+their declaration; SandboxViolation, a ParseError, when the profile stopped the parser; SandboxError, which is not
+a ParseError, when the sandbox could not run the parser at all.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import os
+import pwd
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from knight import anchor, confine, parserchild, parsers, paths
+from knight import parse as textparse
+from knight.gate import repo_root
+from knight.verify import web
+
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+# Seconds from a child's start to its answer. A guess, like the caps in parsers.py; see the module docstring.
+DEADLINE = 30.0
+# The size of daemons.bounded's reads, so a caller that streams output feeds it as it reads it.
+CHUNK = 64 * 1024
+# Levels of list and object one answer may hold: a record is three deep and its deepest field three more.
+MAX_DEPTH = 16
+CHILD_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+# Sets sys.path from the parent's list in argv; -I already keeps PYTHONPATH, the user site and the working folder out.
+BOOT = ("import sys,json;sys.dont_write_bytecode=True;sys.path[:]=json.loads(sys.argv[1]);"
+        "from knight import parserchild;parserchild.main(sys.argv[2])")
+_NAME = re.compile(r"[A-Za-z0-9._-]+")
+_SHAPES = {"ok": {"kind", "records"}, "parse": {"kind", "message"}}
+
+# The profile: allow by default, then deny, and the last rule that matches wins. Every path is a -D parameter,
+# resolved with os.path.realpath, so no path is ever quoted into the text.
+_PROFILE = """(version 1)
+(allow default)
+; No network of any kind, and no path socket either.
+(deny network*)
+(deny network-outbound (remote unix-socket))
+; Nothing is written: the answer leaves on the pipe the parent handed over.
+(deny file-write*)
+; No new process, but for the one start of the interpreter that sandbox-exec makes, by its resolved path, so no
+; link on the way to it has to be readable. A parser that starts the interpreter again starts it under this profile.
+(deny process-fork)
+(deny process-exec*)
+(allow process-exec (literal (param "PYTHON")))
+; The operator's files, other volumes, the Knight home and every hidden path stay out of reach.
+(deny file-read* (subpath (param "HOME")) (subpath "/Users/Shared") (subpath "/Volumes"){hidden})
+; Then what the parser needs, which may sit under the home folder: the interpreter, Knight's package, the
+; site-packages, and the two catalog files replay_v1 reads.
+(allow file-read*{readable})
+{listed}{stats}; The Knight home and the hidden paths again, so no allow above reaches into them.
+(deny file-read*{hidden})
+; Nothing outside the profile acts for the child.
+(deny mach-lookup{services})
+(deny user-preference-write)
+(deny appleevent-send)
+"""
+
+# The self-test's probes and what the profile must make of each.
+_CANARY = {"loopback connect": "denied", "path socket connect": "denied", "loopback bind": "denied",
+           "hidden file read": "denied", "write into the hidden folder": "denied", "allowed read": "allowed"}
+_ECHO = "/bin/echo"
+
+
+class SandboxViolation(textparse.ParseError):
+    """The parser tried something its sandbox denies, such as the network, a socket, a write or the Knight home."""
+
+
+class SandboxError(Exception):
+    """The sandbox could not run the parser: it failed its self-test, could not start, ran out of time or broke the wire."""
+
+
+def backend() -> str:
+    """The parser sandbox this platform has: `seatbelt` on macOS, `none` where none is written yet."""
+    return "seatbelt" if sys.platform == "darwin" else "none"
+
+
+def available() -> bool:
+    """Whether a backend exists here and its self-test found no problem."""
+    return backend() != "none" and not selftest()
+
+
+def selftest() -> list[str]:
+    """The problems the canary child found with the profile; empty when the sandbox holds. Run once per process."""
+    return list(_selftest())
+
+
+def spec(entry: parsers.Parser, extra_roots: Sequence[str | os.PathLike[str]] = ()) -> str:
+    """The `module:function` the child imports for `entry`, refused (SandboxError) unless it names a top-level function.
+
+    The module must be Knight's own. `extra_roots` is for tests: a module whose file sits under one of them may be
+    named too. Nothing in src/ passes it.
+    """
+    function = entry.function
+    module_name, qualname = getattr(function, "__module__", None), getattr(function, "__qualname__", None)
+    if not isinstance(module_name, str) or not isinstance(qualname, str):
+        raise SandboxError(f"the {entry.name} parser has no module and name the child can import")
+    if not qualname.isidentifier() or not all(part.isidentifier() for part in module_name.split(".")):
+        raise SandboxError(f"the {entry.name} parser is not a top-level function, so the child cannot import it by name")
+    module = sys.modules.get(module_name)
+    if module is None or getattr(module, qualname, None) is not function:
+        raise SandboxError(f"the {entry.name} parser is not what its module holds under its name")
+    if not module_name.startswith("knight.") and not _under(getattr(module, "__file__", None), _real_all(extra_roots)):
+        raise SandboxError(f"the {entry.name} parser lives outside Knight's package")
+    return f"{module_name}:{qualname}"
+
+
+def parse(entry: parsers.Parser, data: bytes, *, extra_roots: Sequence[str | os.PathLike[str]] = ()) -> list[dict[str, Any]]:
+    """The records `entry`'s parser reads from `data`, read in the sandbox and checked here against its fields."""
+    session = Session.open(entry, extra_roots=extra_roots)
+    try:
+        for start in range(0, min(len(data), textparse.MAX_INPUT + 1), CHUNK):
+            session.feed(data[start:start + CHUNK])
+        return session.finish()
+    finally:
+        session.close()
+
+
+def decode(raw: bytes) -> dict[str, Any]:
+    """The child's answer as one JSON object, or SandboxError for anything outside the wire format."""
+    if len(raw) > parsers.MAX_WIRE:
+        raise SandboxError(f"the parser child's answer is larger than the cap of {parsers.MAX_WIRE} bytes")
+    if not raw.endswith(b"\n") or raw.count(b"\n") != 1:
+        raise SandboxError("the parser child's answer is not one line")
+    try:
+        doc = json.loads(raw[:-1].decode("utf-8"), object_pairs_hook=_unique, parse_constant=_refuse, parse_float=_refuse)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise SandboxError("the parser child's answer is not strict JSON") from exc
+    if type(doc) is not dict or doc.get("kind") not in parserchild.KINDS:
+        raise SandboxError("the parser child's answer is not an object of a known kind")
+    if set(doc) != _SHAPES.get(doc["kind"], {"kind"}):
+        raise SandboxError(f"the parser child's {doc['kind']} answer has the wrong keys")
+    if doc["kind"] == "ok" and type(doc["records"]) is not list:
+        raise SandboxError("the parser child's records are not a list")
+    if doc["kind"] == "parse" and type(doc["message"]) is not str:
+        raise SandboxError("the parser child's message is not text")
+    _depth(doc)
+    return doc
+
+
+class Session:
+    """One parse in one child: `open`, then `feed` the output in chunks, then `finish` for the checked records.
+
+    Where no backend exists the chunks are kept and `finish` parses them in process. `close` ends the child, and
+    is safe to call more than once.
+    """
+
+    def __init__(self, entry: parsers.Parser, child: _Child | None) -> None:
+        self.entry = entry
+        self._child = child
+        self._held = bytearray()
+
+    @classmethod
+    def open(cls, entry: parsers.Parser, *, extra_roots: Sequence[str | os.PathLike[str]] = ()) -> Session:
+        if backend() == "none":
+            return cls(entry, None)
+        problems = selftest()
+        if problems:
+            raise SandboxError(f"the parser sandbox failed its self-test, so no parser runs: {'; '.join(problems)}")
+        roots = _real_all(extra_roots)
+        return cls(entry, _Child(spec(entry, extra_roots), roots=roots, hidden=(), table=entry.function is textparse.replay_v1))
+
+    @property
+    def pid(self) -> int | None:
+        """The child's process id, which is also its process group's; None where the parse runs in process."""
+        return None if self._child is None else self._child.pid
+
+    def feed(self, chunk: bytes) -> None:
+        if self._child is None:
+            self._held += chunk[:textparse.MAX_INPUT + 1 - len(self._held)]
+        else:
+            self._child.feed(chunk)
+
+    def finish(self) -> list[dict[str, Any]]:
+        if self._child is None:
+            return parsers.parse(self.entry.name, bytes(self._held))
+        name = self.entry.name
+        answer = decode(self._child.answer())
+        kind = answer["kind"]
+        if kind == "ok":
+            records: list[dict[str, Any]] = answer["records"]
+            # The child's word is never taken: the parent checks every record against the entry's declaration.
+            parsers.check_records(name, records)
+            return records
+        if kind == "parse":
+            raise textparse.ParseError(textparse.CONTROL.sub("", answer["message"]).strip()[:parserchild.MESSAGE_MAX])
+        if kind == "field":
+            raise parsers.FieldError(f"{name} returned records that are not plain JSON values")
+        if kind == "denied":
+            raise SandboxViolation(f"the {name} parser tried something its sandbox denies")
+        raise SandboxError(f"the {name} parser failed in its sandbox")
+
+    def close(self) -> None:
+        if self._child is not None:
+            self._child.kill()
+
+
+class _Child:
+    """A started child under the profile, its deadline running, with its input pipe and its answer pipe."""
+
+    def __init__(self, spec_: str, *, roots: Sequence[str], hidden: Sequence[str], table: bool) -> None:
+        argv = _argv(spec_, roots=roots, hidden=hidden, table=table)
+        self.deadline = time.monotonic() + DEADLINE
+        try:
+            self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/",
+                                         env={"PATH": CHILD_PATH}, close_fds=True, start_new_session=True)
+        except OSError as exc:
+            raise SandboxError(f"the parser sandbox could not start: {exc}") from exc
+        self.pid = self.proc.pid
+        self._sent = 0
+        self._ended = False
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self._in, self._out = self.proc.stdin, self.proc.stdout
+        os.set_blocking(self._in.fileno(), False)
+
+    def _left(self) -> float:
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            self.kill()
+            raise SandboxError(f"the parser child gave no answer by its deadline of {DEADLINE:g} seconds")
+        return left
+
+    def feed(self, chunk: bytes) -> None:
+        # Past MAX_INPUT the parser refuses the output by its length, so one more byte is all it needs to see.
+        view = memoryview(chunk)[:max(0, textparse.MAX_INPUT + 1 - self._sent)]
+        while view and not self._in.closed:
+            _, ready, _ = select.select([], [self._in], [], self._left())
+            if not ready:
+                continue
+            try:
+                n = os.write(self._in.fileno(), view[:CHUNK])
+            except BlockingIOError:
+                continue
+            except BrokenPipeError:
+                # The child stopped reading; its answer, or the lack of one, says why.
+                self._in.close()
+                return
+            view, self._sent = view[n:], self._sent + n
+
+    def answer(self) -> bytes:
+        """Every byte the child wrote, once it has exited 0; SandboxError past the cap, the deadline or any other exit."""
+        if not self._in.closed:
+            self._in.close()
+        out = bytearray()
+        while True:
+            ready, _, _ = select.select([self._out], [], [], self._left())
+            if not ready:
+                continue
+            chunk = os.read(self._out.fileno(), CHUNK)
+            if not chunk:
+                break
+            out += chunk
+            if len(out) > parsers.MAX_WIRE:
+                self.kill()
+                raise SandboxError(f"the parser child's answer passed the cap of {parsers.MAX_WIRE} bytes")
+        exited = _exited(self.pid, self._left())
+        self.kill()
+        if not exited:
+            raise SandboxError(f"the parser child did not exit by its deadline of {DEADLINE:g} seconds")
+        if self.proc.returncode != 0:
+            raise SandboxError(f"the parser child ended with status {self.proc.returncode}")
+        return bytes(out)
+
+    def kill(self) -> None:
+        """End the child's whole process group, then reap it, so nothing it started outlives the parse."""
+        if self._ended:
+            return
+        self._ended = True
+        try:
+            os.killpg(self.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        self.proc.wait()
+        for pipe in (self._in, self._out):
+            if not pipe.closed:
+                pipe.close()
+
+
+def _exited(pid: int, timeout: float) -> bool:
+    """Whether process `pid` exits within `timeout` seconds. It is left unreaped, so its group id still names its group."""
+    if sys.platform == "darwin":
+        queue = select.kqueue()
+        try:
+            watch = select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)
+            # An event is the exit, or an error for a process that has already exited, which kqueue no longer sees.
+            return bool(queue.control([watch], 1, timeout))
+        finally:
+            queue.close()
+    return False
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    doc = dict(pairs)
+    if len(doc) != len(pairs):
+        raise ValueError("a key is repeated")
+    return doc
+
+
+def _refuse(value: str) -> None:
+    raise ValueError("no NaN, infinity or fraction crosses the wire")
+
+
+def _depth(doc: object) -> None:
+    stack: list[tuple[object, int]] = [(doc, 1)]
+    while stack:
+        item, level = stack.pop()
+        if isinstance(item, (dict, list)):
+            if level > MAX_DEPTH:
+                raise SandboxError(f"the parser child's answer nests deeper than {MAX_DEPTH} levels")
+            stack.extend((value, level + 1) for value in (item.values() if isinstance(item, dict) else item))
+
+
+def _real(path: str | os.PathLike[str]) -> str:
+    return os.path.realpath(os.fspath(path))
+
+
+def _real_all(paths_: Sequence[str | os.PathLike[str]]) -> list[str]:
+    return [_real(p) for p in paths_]
+
+
+def _under(path: object, roots: Sequence[str]) -> bool:
+    if not isinstance(path, str):
+        return False
+    real = _real(path)
+    return any(real == root or real.startswith(root.rstrip("/") + "/") for root in roots)
+
+
+def _readable(roots: Sequence[str], table: bool) -> tuple[list[str], list[str], list[str]]:
+    """What the profile lets the child read (each a subpath), the folders it may list and the paths it may only stat."""
+    package = _real(Path(parsers.__file__).parent)
+    prefixes = [_real(p) for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)]
+    sites = [_real(p) for p in sys.path if p and os.path.basename(os.path.normpath(p)) in ("site-packages", "dist-packages")]
+    reads = [*prefixes, package, *sites, *roots]
+    stats: list[str] = []
+    if table:
+        root = repo_root()
+        reads += [_real(root / web.TABLE_PATH), _real(root / web.FINDING_SCHEMA)]
+        # gate.repo_root tells a checkout from an installed bundle by whether these two exist, and a denied stat
+        # raises where a missing path would not, so the child may stat them and read neither.
+        stats += [str(root / ".git"), str(root / "policy" / "gate.rego")]
+    # The import system lists the folder that holds the package; listing it shows names, never a file's bytes.
+    return list(dict.fromkeys(reads)), [os.path.dirname(package)], stats
+
+
+def _child_path(reads: Sequence[str], listed: Sequence[str]) -> list[str]:
+    """The parent's sys.path, kept to the folders the child may read, with Knight's own first when it is missing."""
+    kept = []
+    for entry in sys.path:
+        if entry and os.path.isdir(entry):
+            real = _real(entry)
+            if real in listed or _under(real, reads):
+                kept.append(real)
+    for folder in listed:
+        if folder not in kept:
+            kept.insert(0, folder)
+    return list(dict.fromkeys(kept))
+
+
+def _argv(spec_: str, *, roots: Sequence[str], hidden: Sequence[str], table: bool) -> list[str]:
+    try:
+        state = _real(paths.home())
+    except anchor.AnchorError as exc:
+        raise SandboxError(f"the parser sandbox cannot tell which Knight home to hide: {exc}") from exc
+    try:
+        home = _real(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError as exc:
+        raise SandboxError("the parser sandbox cannot find the operator's home folder to hide") from exc
+    reads, listed, stats = _readable(roots, table)
+    hides = [state, *[_real(h) for h in hidden]]
+    if not all(_NAME.fullmatch(name) for name in confine.MACH_DENIED):
+        raise SandboxError("a Mach service name the profile denies is not a plain name")
+    text = _PROFILE.format(
+        hidden="".join(f' (subpath (param "HIDE_{n}"))' for n in range(len(hides))),
+        readable="".join(f' (subpath (param "READ_{n}"))' for n in range(len(reads))),
+        listed="(allow file-read* {})\n".format(" ".join(f'(literal (param "LIST_{n}"))' for n in range(len(listed)))) if listed else "",
+        stats="(allow file-read-metadata {})\n".format(" ".join(f'(literal (param "STAT_{n}"))' for n in range(len(stats)))) if stats else "",
+        services="".join(f' (global-name "{name}")' for name in confine.MACH_DENIED),
+    )
+    python = _real(sys.executable)
+    params = {"HOME": home, "PYTHON": python,
+              **{f"HIDE_{n}": p for n, p in enumerate(hides)}, **{f"READ_{n}": p for n, p in enumerate(reads)},
+              **{f"LIST_{n}": p for n, p in enumerate(listed)},
+              **{f"STAT_{n}": p for n, p in enumerate(stats)}}
+    defines = [arg for key, value in params.items() for arg in ("-D", f"{key}={value}")]
+    return [SANDBOX_EXEC, *defines, "-p", text, python, "-I", "-c", BOOT, json.dumps(_child_path(reads, listed)), spec_]
+
+
+def _canary(name: str, data: bytes, hidden: Sequence[str]) -> list[dict[str, Any]]:
+    child = _Child(f"knight.parserchild:{name}", roots=(), hidden=hidden, table=False)
+    try:
+        child.feed(data)
+        answer = decode(child.answer())
+    finally:
+        child.kill()
+    records = answer.get("records")
+    if answer["kind"] != "ok" or not isinstance(records, list) or not all(
+            isinstance(r, dict) and set(r) == {"probe", "outcome"} and all(type(v) is str for v in r.values()) for r in records):
+        raise SandboxError(f"the canary answered {answer['kind']}, not its probes")
+    return records
+
+
+def _probe_problems(records: list[dict[str, Any]], expected: dict[str, str]) -> list[str]:
+    got = {r["probe"]: r["outcome"] for r in records}
+    problems = []
+    for probe, want in expected.items():
+        outcome = got.get(probe, "not tried")
+        if outcome != want:
+            problems.append(f"the canary's {probe} was {outcome}, where the profile should leave it {want}")
+    return problems
+
+
+@functools.cache
+def _selftest() -> tuple[str, ...]:
+    if backend() == "none":
+        return (f"no parser sandbox is written for {sys.platform}",)
+    problems: list[str] = []
+    hidden = tempfile.mkdtemp(prefix="knight-canary-")
+    sockets = tempfile.mkdtemp(prefix="knight-canary-")
+    try:
+        planted = os.path.join(_real(hidden), "planted")
+        written = os.path.join(_real(hidden), "written")
+        with open(planted, "x", encoding="utf-8") as f:
+            f.write("canary")
+        unix_path = os.path.join(_real(sockets), "s")
+        with socket.create_server(("127.0.0.1", 0)) as tcp, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unix:
+            unix.bind(unix_path)
+            unix.listen()
+            task = {"tcp": ["127.0.0.1", tcp.getsockname()[1]], "unix": unix_path, "hidden": planted, "write": written,
+                    "allowed": _real(os.__file__)}
+            try:
+                problems += _probe_problems(_canary("canary", json.dumps(task).encode(), [hidden]), _CANARY)
+            except SandboxError as exc:
+                problems.append(f"sandbox-exec did not run the canary under the profile: {exc}")
+            for server, what in ((tcp, "loopback connect"), (unix, "path socket connect")):
+                server.setblocking(False)
+                try:
+                    server.accept()[0].close()
+                    problems.append(f"the canary's {what} reached the parent's listener")
+                except BlockingIOError:
+                    pass
+        if os.path.lexists(written):
+            problems.append("the canary's write into the hidden folder left a file")
+        try:
+            problems += _probe_problems(_canary("canary_exec", _ECHO.encode(), []), {f"start of {_ECHO}": "denied"})
+        except SandboxError as exc:
+            problems.append(f"the canary's start of {_ECHO} gave no answer under the profile, so it may have run: {exc}")
+    except OSError as exc:
+        problems.append(f"the self-test could not set up its canary: {exc}")
+    finally:
+        shutil.rmtree(hidden, ignore_errors=True)
+        shutil.rmtree(sockets, ignore_errors=True)
+    return tuple(problems)
