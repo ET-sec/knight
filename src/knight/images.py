@@ -264,37 +264,52 @@ def bake_refusal(text: str, folder: Path) -> str | None:
     return None if seen_from else "the Dockerfile has no FROM line"
 
 
-def bake(name: str, root: Path | None = None, *, daemon: daemons.Daemon) -> str:
+def bake(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: str | None = None) -> str:
     """The image tag for this folder, baked first if `daemon` does not have it: how an image is made on knight-re.
 
     The Dockerfile must pass `bake_refusal`, its base must already be on the daemon, and the build runs with
-    `--pull=false` and no network, so nothing is fetched. The tag and the `knight.src` label are `ready`'s.
+    `--pull=false` and no network, so nothing is fetched. The tag and the `knight.src` label are `ready`'s, and
+    `bound` is as for `ready`. The folder is copied to a private folder first, and the copy must hash to the folder's
+    hash or SourceMoved is raised. The Dockerfile `bake_refusal` checks is read from that copy, and the copy is the
+    build context, so an edit saved after the check, a RUN or an ADD line among them, is never built under the
+    checked hash: one that reached the copy refuses with SourceMoved, and one after it is not read.
     """
     full = source_sha256(name, root)
-    folder = _folder(name, root)
-    text = (folder / "Dockerfile").read_text(encoding="utf-8", errors="replace")
-    why = bake_refusal(text, folder)
-    if why:
-        raise ImageError(f"cannot bake {name}: {why}; docs/runtime.md section 7")
+    if bound is not None and build_ref(name, full) != bound:
+        raise SourceMoved(f"build folder {name} changed after the call's exec_sha256 was taken: it hashes to {full[:12]} now, and the call is bound to {bound}; nothing was baked or run, so run the call again, and sign it again if it needs a signature")
     wanted = f"knight-{name}:{full[:16]}"
-    if _labelled(wanted, full, daemon=daemon):
-        return wanted
-    # bake_refusal passed, so the first line that is not a comment is the one FROM, and its argument is the base.
-    base = next(line for _, line in _instructions(text) if not line.startswith("#")).split()[1]
-    env = daemon.env()
-    try:
-        # A base's ONBUILD triggers run inside the child's build, so a base that carries one would bake a RUN or an ADD.
-        have = subprocess.run(daemon.argv("image", "inspect", "--format", "{{json .Config.OnBuild}}", base), capture_output=True, text=True, timeout=daemons.INSPECT_SECONDS, check=False, env=env)
-    except subprocess.TimeoutExpired as exc:
-        raise ImageError(f"inspecting {base} took longer than {daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
-    if have.returncode != 0:
-        raise ImageError(f"cannot bake {name}: the base {base} is not on the {daemon.name} daemon; it must already be there, since Knight fetches nothing; docs/runtime.md section 7")
-    if have.stdout.strip() not in ("null", "[]"):
-        raise ImageError(f"cannot bake {name}: the base {base} carries ONBUILD triggers, which would run inside the bake; use a base without them")
-    try:
-        built = subprocess.run(daemon.argv("build", "-q", "--pull=false", "--network", "none", "--label", f"knight.src={full}", "-t", wanted, str(folder)), capture_output=True, text=True, timeout=BUILD_SECONDS, check=False, env=env)
-    except subprocess.TimeoutExpired as exc:
-        raise ImageError(f"baking {name} took longer than {BUILD_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
+    with tempfile.TemporaryDirectory(prefix="knight-bake-") as tmp:
+        copy = Path(tmp) / name
+        try:
+            # Links are copied as links, so the copy's hash refuses them as the folder's does.
+            shutil.copytree(_folder(name, root), copy, symlinks=True)
+        except OSError as exc:
+            raise ImageError(f"cannot copy build folder {name} to bake it: {exc}") from exc
+        copied = _tree_sha256(name, copy)
+        if copied != full:
+            raise SourceMoved(f"build folder {name} changed after its hash was taken: the copy Knight bakes from hashes to {copied[:12]}, not {full[:12]}; nothing was baked or run, so run the call again, and sign it again if it needs a signature")
+        text = (copy / "Dockerfile").read_text(encoding="utf-8", errors="replace")
+        why = bake_refusal(text, copy)
+        if why:
+            raise ImageError(f"cannot bake {name}: {why}; docs/runtime.md section 7")
+        if _labelled(wanted, full, daemon=daemon):
+            return wanted
+        # bake_refusal passed, so the first line that is not a comment is the one FROM, and its argument is the base.
+        base = next(line for _, line in _instructions(text) if not line.startswith("#")).split()[1]
+        env = daemon.env()
+        try:
+            # A base's ONBUILD triggers run inside the child's build, so a base that carries one would bake a RUN or an ADD.
+            have = subprocess.run(daemon.argv("image", "inspect", "--format", "{{json .Config.OnBuild}}", base), capture_output=True, text=True, timeout=daemons.INSPECT_SECONDS, check=False, env=env)
+        except subprocess.TimeoutExpired as exc:
+            raise ImageError(f"inspecting {base} took longer than {daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
+        if have.returncode != 0:
+            raise ImageError(f"cannot bake {name}: the base {base} is not on the {daemon.name} daemon; it must already be there, since Knight fetches nothing; docs/runtime.md section 7")
+        if have.stdout.strip() not in ("null", "[]"):
+            raise ImageError(f"cannot bake {name}: the base {base} carries ONBUILD triggers, which would run inside the bake; use a base without them")
+        try:
+            built = subprocess.run(daemon.argv("build", "-q", "--pull=false", "--network", "none", "--label", f"knight.src={copied}", "-t", wanted, str(copy)), capture_output=True, text=True, timeout=BUILD_SECONDS, check=False, env=env)
+        except subprocess.TimeoutExpired as exc:
+            raise ImageError(f"baking {name} took longer than {BUILD_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
     if built.returncode != 0:
         raise ImageError(f"cannot bake {name}: {built.stderr.strip()[-300:]}; run docker build on the folder for the full log")
     return wanted
