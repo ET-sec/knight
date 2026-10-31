@@ -1018,3 +1018,9 @@ def plaintext_osint(engagement: str) -> Path:
     """The engagement's OSINT folder in the plaintext layout (facts records, raw replies, raw.key, token.key): close
     deletes it whole (close.py)."""
     return _plaintext_folder("osint", engagement)
+
+
+def plaintext_plans(engagement: str) -> Path:
+    """The engagement's plans folder of an older Knight, which holds plaintext plans: close names it as kept and
+    never reads it (close.py). No reader opens it; read_plan refuses a plaintext plan."""
+    return _plaintext_folder(PLANS, engagement)

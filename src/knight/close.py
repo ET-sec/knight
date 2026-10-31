@@ -274,7 +274,7 @@ def _purge(engagement: str, out: Outcome) -> Outcome:
     reports = records.report_dir(engagement)
     out.reports = reports if reports.exists() else None
     # Plans hold the graph a plan read, in plaintext until slice 2.2 seals them: named as kept, never claimed shredded.
-    plans = records.home() / "plans" / engagement
+    plans = records.plaintext_plans(engagement)
     out.plans = plans if plans.exists() else None
     return out
 

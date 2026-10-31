@@ -1047,9 +1047,9 @@ def _starts_with_a_log(node: ast.AST) -> bool:
     return "--log-driver=none" not in words and not any(words[i:i + 2] == ["--log-driver", "none"] for i in range(len(words) - 1))
 
 
-# The folders under $KNIGHT_HOME that hold records, evidence, loot and reports; only src/knight/records.py names them
-# (loot in 1.1b, reports in M3, the per-engagement folder and its keys in 2.1).
-EVIDENCE_FOLDERS = frozenset({"evidence", "runs", "osint", "records", "raw", "loot", "reports", "engagements", "keys"})
+# The folders under $KNIGHT_HOME that hold records, evidence, loot, reports and plans; only src/knight/records.py names
+# them (loot in 1.1b, reports in M3, the per-engagement folder and its keys in 2.1, plans in 2.2).
+EVIDENCE_FOLDERS = frozenset({"evidence", "runs", "osint", "records", "raw", "loot", "reports", "engagements", "keys", "plans"})
 RECORDS_MODULE = "src/knight/records.py"
 
 

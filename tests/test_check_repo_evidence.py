@@ -70,7 +70,6 @@ def test_an_evidence_path_built_outside_records_is_an_error(tmp_path):
         "name = 'evidence'\n"
         "kind = {'runs': 1}['runs']\n"
         "f = os.path.join('/tmp', 'config.json')\n"
-        "g = Path('h') / 'plans' / 'p.json'\n"
     )
     errors = checked(tmp_path, {"src/knight/stray.py": body, "src/knight/records.py": body, "src/knight/fine.py": fine})
     assert errors == [f"src/knight/stray.py:{line}: {WHY}" for line in (5, 6, 7, 8, 9, 10)]
@@ -159,3 +158,22 @@ def test_a_path_into_engagements_outside_records_is_refused(tmp_path):
     )
     errors = checked(tmp_path, {"src/knight/stray.py": body, "src/knight/records.py": body})
     assert errors == [f"src/knight/stray.py:{line}: {WHY}" for line in (4, 5)]
+
+
+# --- Plans are sealed, and records.py is the one plan writer and reader -----------------------------
+# Failed before its fix: EVIDENCE_FOLDERS did not name the plans folder, so a module could build a path to a plan file
+# and read it without the chain entry that names its plaintext hash.
+
+
+def test_a_module_that_names_the_plans_folder_fails(tmp_path):
+    body = (
+        "import os\n"
+        "from pathlib import Path\n"
+        "\n"
+        "home = Path('h')\n"
+        "a = home / 'plans' / 'e'\n"
+        "b = home.joinpath('plans', 'e')\n"
+        "c = os.path.join(home, 'plans')\n"
+    )
+    errors = checked(tmp_path, {"src/knight/stray.py": body, "src/knight/records.py": body})
+    assert errors == [f"src/knight/stray.py:{line}: {WHY}" for line in (5, 6, 7)]
