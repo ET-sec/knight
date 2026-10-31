@@ -35,16 +35,16 @@ place, so a write cut short leaves nothing at the plan's name, and a plan
 already there is judged by the verified chain's `plan` entries that name it,
 never by opening it. An engagement with no key gets one from `keystore.ensure`,
 as a first run does, so the `evidence_key` entry comes before the first `plan`
-entry. The chain's
-`plan` entry names the file and holds `file_sha256`, the SHA-256 of the
-plaintext sealed, and `read_plan` opens a file only through a verified `plan`
-entry that names it, against that hash; it takes the engagement from the
-file's header, a path anywhere on disk, and refuses in one RecordError line, in
-this order: unreadable, a plaintext plan, not a sealed plan, a closed
-engagement, the key not available here, a file the chain does not name or that
-does not open to the hash. A plan an older Knight wrote is plaintext and is
-refused; `plaintext_plans` names that old folder for `knight engagement close`
-alone and nothing reads it. The chain's `plan` entry, `knight plan --json` and
+entry. The chain's `plan` entry names the file and holds `file_sha256`, the
+SHA-256 of the plaintext sealed, and `read_plan` opens a file only through a
+verified `plan` entry that names it, against that hash; it takes the
+engagement from the file's header, a path anywhere on disk, and refuses in one
+RecordError line, in this order: unreadable, a plaintext plan, not a sealed
+plan, a closed engagement, a file no verified `plan` entry names (before any
+key is unwrapped), the key not available here, a file that does not open to
+the hash. A plan an older Knight wrote is plaintext and is refused;
+`plaintext_plans` names that old folder for `knight engagement close` alone
+and nothing reads it. The chain's `plan` entry, `knight plan --json` and
 the `--calls-out` file stay plaintext.
 
 `open(engagement)` returns a Reader. The first time it opens an object it
@@ -470,8 +470,9 @@ def read_plan(path: str | Path) -> Any:
     names its file, and checked against the SHA-256 of the plaintext that entry holds.
 
     The header names the engagement, so a copy opens anywhere under its own name; an edited header, a changed byte, a
-    renamed file, or another plan of the engagement under this one's name opens nothing. A plaintext plan is refused:
-    plans are read only sealed. Each refusal is one RecordError line.
+    renamed file, or another plan of the engagement under this one's name opens nothing. No key is unwrapped for a file
+    no verified entry names, so a header relabeled for another engagement never unwraps that engagement's key. A
+    plaintext plan is refused: plans are read only sealed. Each refusal is one RecordError line.
     """
     path = Path(path)
     try:
@@ -497,6 +498,12 @@ def read_plan(path: str | Path) -> Any:
     entries = chain(engagement)
     if _plan_closed(engagement, entries):
         raise RecordError(closed)
+    # Before any key: the header is clear text, so a file no verified entry names never gets the key of the engagement
+    # it claims unwrapped.
+    hashes = _plan_hashes(entries, path.name)
+    if not hashes:
+        raise RecordError(f"{path} does not open: no plan entry in {engagement}'s chain names this file; it was never "
+                          "recorded, or was renamed")
     reader = open(engagement)
     prefix = f"the evidence key for {engagement} is unavailable"
     try:
@@ -511,13 +518,6 @@ def read_plan(path: str | Path) -> Any:
             kind = "unknown custody"
         reason = message.removeprefix(prefix).removeprefix(":").strip()
         raise RecordError(f"the plan for {engagement} is sealed and its key is not available here ({kind}): {reason}") from exc
-    hashes: list[str] = []
-    for entry in entries:
-        data = entry.get("data")
-        if entry.get("kind") == PLAN and isinstance(data, dict) and data.get("file") == path.name:
-            sha = data.get("file_sha256")
-            if isinstance(sha, str) and SHA256.fullmatch(sha) and sha not in hashes:
-                hashes.append(sha)
     raw: bytes | None = None
     for sha in hashes:
         try:

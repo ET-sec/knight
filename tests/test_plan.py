@@ -802,9 +802,10 @@ def _relabel_kind(blob: bytes) -> bytes:
 @pytest.mark.parametrize("change", ["engagement", "kind", "body", "swap"])
 @needs_opa
 def test_a_sealed_plan_relabeled_for_another_engagement_or_name_does_not_open(home, tmp_path, keys, capsys, change):
-    # Slice 2.2's exit test: the header names the engagement and the kind, and the chain entry that names the file
-    # holds the SHA-256 of its plaintext, so an edited header, a changed byte or another plan of the same engagement
-    # under this one's name opens nothing.
+    # Slice 2.2's exit test: the chain entry that names the file holds the SHA-256 of its plaintext, and the header is
+    # bound into the seal. A header relabeled for another engagement sends the reader to that engagement's chain, which
+    # names no such file, so it is refused there before any key is unwrapped. An edited kind, a changed byte or another
+    # plan of the same engagement under this one's name is found by the chain's entry and then opens nothing.
     scan("top100")
     record = planned_record(tmp_path, keys, capsys)
     blob = record.read_bytes()
@@ -823,7 +824,71 @@ def test_a_sealed_plan_relabeled_for_another_engagement_or_name_does_not_open(ho
     assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 2
     said = capsys.readouterr()
     assert said.out == ""
-    assert said.err.strip() == f"refuse: {record} does not open: it was changed, or is not the plan the chain names"
+    if change == "engagement":
+        assert said.err.strip() == (f"refuse: {record} does not open: no plan entry in lab-002's chain names this file; "
+                                    "it was never recorded, or was renamed")
+    else:
+        assert said.err.strip() == f"refuse: {record} does not open: it was changed, or is not the plan the chain names"
+
+
+@needs_opa
+def test_a_relabeled_plan_unwraps_no_key_of_the_engagement_it_names(home, tmp_path, keys, capsys, monkeypatch):
+    # The header is clear text, so a file relabeled for another engagement would make Knight unwrap that engagement's
+    # key (a passphrase prompt that never names it, or a silent unwrap under file custody) before refusing. The chain is
+    # asked first: no entry of lab-002 names the file, so lab-002's key stays wrapped.
+    scan("top100")
+    record = planned_record(tmp_path, keys, capsys)
+    sealed.key("lab-002")
+    record.write_bytes(_relabel_engagement(record.read_bytes()))
+    records.forget()
+    unwrapped, real = [], keystore.unwrapped
+
+    def spy(engagement, custody):
+        unwrapped.append(engagement)
+        return real(engagement, custody)
+
+    monkeypatch.setattr(keystore, "unwrapped", spy)
+    assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 2
+    assert "no plan entry in lab-002's chain names this file" in capsys.readouterr().err
+    assert unwrapped == []
+    assert (str(home), "lab-002") not in records._UNWRAPPED
+
+
+@needs_opa
+def test_a_file_the_chain_does_not_name_is_refused_before_the_key_is_asked(home, tmp_path, keys, capsys):
+    # The chain entry lookup comes before the key: with no key here, a renamed copy still gets the reason that is
+    # true of it, not the key's.
+    scan("top100")
+    record = planned_record(tmp_path, keys, capsys)
+    renamed = tmp_path / "other.plan"
+    shutil.copy(record, renamed)
+    planfile.take_key()
+    assert cli.main(["plan", "--check", str(renamed), "--pub", str(keys[1])]) == 2
+    said = capsys.readouterr()
+    assert said.out == ""
+    assert said.err.strip() == (f"refuse: {renamed} does not open: no plan entry in lab-001's chain names this file; it "
+                                "was never recorded, or was renamed")
+
+
+@needs_opa
+def test_an_unmigrated_engagement_keeps_its_migrate_refusal(home, tmp_path, keys, capsys):
+    # 2.1's reader refuses an engagement whose chain names records written before it had a key, with the command that
+    # seals them; the plan reader passes that refusal through as it is, not as a missing key.
+    raw = json.dumps({"call": {"engagement": "lab-009"}}).encode()
+    folder = records.home() / "runs" / "r1"
+    folder.mkdir(parents=True)
+    (folder / "old.json").write_bytes(raw)
+    audit.append("lab-009", "call", {"status": "done", "run_id": "r1", "target": "h", "evidence_sha256": None,
+                                     "record": "old.json", "record_sha256": hashlib.sha256(raw).hexdigest()})
+    card = sealed.key("lab-001")
+    path = tmp_path / "x.plan"
+    path.write_bytes(evidence.seal(card.public_key, evidence.Header("lab-009", records.PLAN), b"{}", suite=card.suite))
+    audit.append("lab-009", decision.PLAN, {"sha256": "0" * 64, "file": path.name,
+                                             "file_sha256": hashlib.sha256(b"{}").hexdigest()})
+    assert cli.main(["plan", "--check", str(path), "--pub", str(keys[1])]) == 2
+    said = capsys.readouterr()
+    assert said.out == ""
+    assert said.err.strip() == f"refuse: {records.migrate_refusal('lab-009')}"
 
 
 @needs_opa
@@ -838,7 +903,8 @@ def test_a_sealed_plan_under_another_name_does_not_open(home, tmp_path, keys, ca
     renamed = tmp_path / "renamed.plan"
     shutil.copy(record, renamed)
     assert cli.main(["plan", "--check", str(renamed), "--pub", str(keys[1])]) == 2
-    assert "does not open: it was changed, or is not the plan the chain names" in capsys.readouterr().err
+    assert capsys.readouterr().err.strip() == (f"refuse: {renamed} does not open: no plan entry in lab-001's chain names "
+                                               "this file; it was never recorded, or was renamed")
 
 
 @needs_opa
