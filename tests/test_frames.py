@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -22,12 +23,12 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "frames"
 MANIFEST = FIXTURES / "manifest.json"
 
 
-def _cases() -> list[tuple[str, dict]]:
+def _cases() -> list[tuple[str, dict[str, Any]]]:
     doc = json.loads(MANIFEST.read_text(encoding="utf-8"))
     return sorted(doc.items())
 
 
-def _run(name: str, case: dict) -> tuple[list[frames.Member], frames.End | None]:
+def _run(name: str, case: dict[str, Any]) -> tuple[list[frames.Member], frames.End | None]:
     manifest = {n: int(cap) for n, cap in case["manifest"].items()}
     stream = io.BytesIO((FIXTURES / name).read_bytes())
     members: list[frames.Member] = []
@@ -165,3 +166,50 @@ def test_every_reason_code_is_documented() -> None:
     assert "oversize" in frames.REASONS
     assert "truncated" in frames.REASONS
     assert set(frames.REASONS) == set(frames.REASONS)
+
+
+def _header(entries: list[tuple[bytes, int]]) -> bytes:
+    """A header frame declaring each (raw name, cap), written by hand so a test can break what write would not."""
+    out = frames.MAGIC + len(entries).to_bytes(2, "big")
+    for raw, cap in entries:
+        out += bytes([len(raw)]) + raw + cap.to_bytes(8, "big")
+    return out
+
+
+def _member(raw: bytes, body: bytes) -> bytes:
+    return bytes([frames.MEMBER, len(raw)]) + raw + len(body).to_bytes(8, "big") + body + hashlib.sha256(body).digest()
+
+
+def _final(count: int, status: int = 0) -> bytes:
+    return bytes([frames.FINAL]) + status.to_bytes(4, "big", signed=True) + count.to_bytes(2, "big")
+
+
+def _reason(raw: bytes, manifest: dict[str, int]) -> str:
+    with pytest.raises(frames.FrameError) as caught:
+        list(frames.read(io.BytesIO(raw), manifest))
+    return caught.value.reason
+
+
+def test_a_declared_member_that_never_arrives_is_refused() -> None:
+    # The header declares a and b, only a is sent, and the final frame counts the one member read.
+    raw = _header([(b"a", 64), (b"b", 64)]) + _member(b"a", b"body") + _final(1)
+    with pytest.raises(frames.FrameError) as caught:
+        list(frames.read(io.BytesIO(raw), {"a": 64, "b": 64}))
+    assert caught.value.reason == "count"
+    assert "'b'" in str(caught.value)
+
+
+def test_a_name_with_a_trailing_newline_is_refused_as_name() -> None:
+    with pytest.raises(frames.FrameError) as caught:
+        frames._check_name(b"out\n")
+    assert caught.value.reason == "name"
+    manifest = {"out": 64}
+    # In the header, and in a member frame after a header that declared the name without one.
+    assert _reason(_header([(b"out\n", 64)]) + _member(b"out", b"body") + _final(1), manifest) == "name"
+    assert _reason(_header([(b"out", 64)]) + _member(b"out\n", b"body") + _final(1), manifest) == "name"
+
+
+def test_a_header_name_length_out_of_range_is_refused_as_name() -> None:
+    manifest = {"out": 64}
+    assert _reason(frames.MAGIC + (1).to_bytes(2, "big") + b"\x00", manifest) == "name"
+    assert _reason(frames.MAGIC + (1).to_bytes(2, "big") + bytes([frames.MAX_NAME + 1]), manifest) == "name"

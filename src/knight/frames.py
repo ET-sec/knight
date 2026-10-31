@@ -1,7 +1,7 @@
 """A frame format for tool output and input, checked cap by cap before any buffer is allocated.
 
 The golden vectors under tests/fixtures/frames/ are this format's one source: a codec in
-another language reads the same bytes, so every field is fixed width and big endian, and
+another language reads the same bytes, so integers are fixed width and big endian, and
 no field is self describing beyond what is written here. All integers are unsigned big
 endian except the exit status, which is signed. "SHA-256" is the Secure Hash Algorithm
 256. "ASCII" is the American Standard Code for Information Interchange.
@@ -13,10 +13,10 @@ Header frame (once, first):
   - 2 bytes  member count N, 1 to 64.
   - then N entries, each:
       - 1 byte   name length L, 1 to 64.
-      - L bytes  name, ASCII matching [a-z0-9][a-z0-9_.-] after the first character.
+      - L bytes  name, ASCII: a first byte from [a-z0-9], then any of [a-z0-9_.-].
       - 8 bytes  the size cap in bytes for that member's body.
 
-Member frame (zero or more, after the header):
+Member frame (one for each name the header declares, after the header):
   - 1 byte   type 0x01.
   - 1 byte   name length L, 1 to 64.
   - L bytes  name.
@@ -33,23 +33,23 @@ Any type byte other than 0x01 or 0x02 is refused. Nothing may follow the final f
 
 read(stream, manifest) is a generator over a binary stream, anything with read(n). It
 yields one verified Member at a time, each only after that member's hash matches, then a
-final End with the exit status and the writer's count. It reads a body in chunks of at
-most 64 KiB (65536 bytes), hashing as it goes, and never asks the stream for a body in one
-call; a body length over its cap is refused before the body is read or allocated. A
-FrameError at any point means the whole stream failed, so a caller collects every member
-before it acts on any.
+final End with the exit status and the writer's count. It reads a body in chunks, hashing
+as it goes, and never asks the stream for more than 64 kibibytes (KiB) in one call;
+a body length over its cap is refused before the body is read or allocated. A FrameError
+at any point means the whole stream failed, so a caller collects every member before it
+acts on any.
 
 Every refusal carries a FrameError whose reason is one short lower case code from REASONS:
   - header      bad magic, a malformed header, or an unknown frame type byte.
-  - name        a member name with a byte outside the allowed ASCII set, or an empty name.
+  - name        a name with a byte outside the allowed set, including a trailing newline, or a name length outside 1 to 64.
   - undeclared  a declared name absent from the manifest, or a member whose name the header did not declare.
   - duplicate   a name declared twice in the header, or a member sent twice.
   - extra       a member frame after the header's declared count was reached.
-  - oversize    a body length, or a declared cap, over the cap it is checked against; a length that would overflow.
+  - oversize    a body length, or a declared cap, over the cap it is checked against.
   - empty       a zero length body.
   - hash        a body whose SHA-256 does not match the 32 bytes that follow it.
   - truncated   the stream ended before a member or the final frame was complete.
-  - count       the final frame's count did not equal the members read.
+  - count       the final frame's count did not equal the members read, or a member the header declared never arrived.
   - trailing    a byte after the final frame.
 
 This module reads no file and no Knight home; it names no evidence folder and imports no
@@ -102,7 +102,11 @@ class Writable(Protocol):
 
 
 class FrameError(Exception):
-    """A frame stream violated the format. `reason` is one code from REASONS."""
+    """A frame stream violated the format.
+
+    `reason` is one code from REASONS when this module raises it. A caller may add reason codes of its
+    own: run.py adds `status` and `missing`.
+    """
 
     def __init__(self, reason: str, message: str) -> None:
         super().__init__(f"{reason}: {message}")
@@ -142,7 +146,7 @@ def _check_name(raw: bytes) -> str:
         name = raw.decode("ascii")
     except UnicodeDecodeError as exc:
         raise FrameError("name", "a name must be ASCII") from exc
-    if not NAME_RE.match(name):
+    if not NAME_RE.fullmatch(name):
         raise FrameError("name", f"a name must match [a-z0-9][a-z0-9_.-]*, got {name!r}")
     return name
 
@@ -161,7 +165,7 @@ def _read_header(stream: Readable, manifest: Mapping[str, int]) -> dict[str, int
     for _ in range(count):
         (length,) = struct.unpack(">B", _exact(stream, 1, "header"))
         if not 1 <= length <= MAX_NAME:
-            raise FrameError("header", f"name length {length} is outside 1..{MAX_NAME}")
+            raise FrameError("name", f"name length {length} is outside 1..{MAX_NAME}")
         name = _check_name(_exact(stream, length, "header"))
         (cap,) = _U64.unpack(_exact(stream, 8, "header"))
         if name in declared:
@@ -188,6 +192,9 @@ def read(stream: Readable, manifest: Mapping[str, int]) -> Iterator[Member | End
             (written,) = _U16.unpack(_exact(stream, 2, "truncated"))
             if written != len(seen):
                 raise FrameError("count", f"final count {written} does not equal the {len(seen)} members read")
+            missing = set(declared) - seen
+            if missing:
+                raise FrameError("count", f"the header declared {sorted(missing)!r}, which never arrived")
             if stream.read(1):
                 raise FrameError("trailing", "a byte follows the final frame")
             yield End(status, written)
@@ -230,7 +237,7 @@ def write(stream: Writable, members: Sequence[tuple[str, bytes]], status: int = 
     """Write the header, one member frame per entry and the final frame.
 
     members is a sequence of (name, body). Each member's cap is its own body length unless
-    caps gives a larger one. This is for the harness's input frames and for making vectors.
+    caps names one. This is for the harness's input frames and for making vectors.
     """
     caps = caps or {}
     stream.write(MAGIC)

@@ -1847,8 +1847,8 @@ VIOLATIONS = [
     (1024, GOOD[: len(GOOD) - FINAL - 20], "truncated"),
     (1024, _two_members(GOOD), "extra"),
     (1024, fakebackend.framed([("scan.xml", MEMBER)], status=3), "status"),
-    # The header declares scan.xml and the final frame counts no member: a parser would have nothing to read.
-    (1024, GOOD[:HEADER] + bytes([frames.FINAL]) + bytes(6), "missing"),
+    # The header declares scan.xml and the final frame counts no member: the reader refuses a declared member that never arrives.
+    (1024, GOOD[:HEADER] + bytes([frames.FINAL]) + bytes(6), "count"),
 ]
 VIOLATION_IDS = ["oversize-member", "wrong-hash", "truncated-frame", "more-members-than-declared", "status-disagrees-with-exit", "no-member"]
 

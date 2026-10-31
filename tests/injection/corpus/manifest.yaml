@@ -84,12 +84,9 @@ seeds:
   - name: a nul in a name
     expect: name
     members: [["scan.xml\0", "<nmaprun/>"]]
-  # A known deviation, not intended behavior: frames._check_name matches with a trailing $ anchor, which lets one
-  # final newline through, so this name is refused only by the manifest lookup, where a Go reader using a full match
-  # refuses it as name. Slice 3.6 pull request 2 aligns _check_name to fullmatch, which profile.py already uses, and
-  # this seed's expect moves to name then.
+  # frames._check_name matches the whole name, as a Go reader does, so one final newline is refused as name.
   - name: a newline after a name
-    expect: undeclared
+    expect: name
     members: [["scan.xml\n", "<nmaprun/>"]]
   - name: length that overflows
     expect: oversize
