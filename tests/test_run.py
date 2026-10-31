@@ -1841,9 +1841,15 @@ MEMBER = NMAP_XML + MARKER
 HEADER, FINAL = 23, 7
 
 
-def _framed_nmap(monkeypatch, cap=1024):
-    """nmap's profile with an `output` key that declares one member, scan.xml, under `cap` bytes."""
-    data = dict(profile.load("scout", "nmap").data, output={"scan.xml": {"max_bytes": cap}})
+def _framed_nmap(monkeypatch, cap=1024, output=None):
+    """nmap's profile with an `output` key that declares one member, scan.xml, under `cap` bytes.
+
+    With `output`, the profile declares those members instead and names no parser, as a framed tool with several
+    members must (profile.py).
+    """
+    data = dict(profile.load("scout", "nmap").data, output=output or {"scan.xml": {"max_bytes": cap}})
+    if output is not None:
+        del data["parser"]
     profile.validate(data, "scout", "nmap")
     real_read = profile.read
     # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`.
@@ -1864,7 +1870,11 @@ def _two_members(raw):
 GOOD = fakebackend.framed([("scan.xml", MEMBER)])
 VIOLATIONS = [
     # (the profile's cap for scan.xml, what the tool writes, the reason code the reader gives)
+    # The header's cap is the body's length, over the profile's 64, so the reader refuses it in the header.
     (64, fakebackend.framed([("scan.xml", MEMBER)]), "oversize"),
+    # The header's cap of 64 is under the profile's 1024 and the body is over 64, so the reader refuses it at the body's
+    # length field, before any body byte.
+    (1024, fakebackend.framed([("scan.xml", MEMBER)], caps={"scan.xml": 64}), "oversize"),
     (1024, _flipped(GOOD, len(GOOD) - FINAL - 1), "hash"),
     (1024, GOOD[: len(GOOD) - FINAL - 20], "truncated"),
     (1024, _two_members(GOOD), "extra"),
@@ -1872,7 +1882,7 @@ VIOLATIONS = [
     # The header declares scan.xml and the final frame counts no member: the reader refuses a declared member that never arrives.
     (1024, GOOD[:HEADER] + bytes([frames.FINAL]) + bytes(6), "count"),
 ]
-VIOLATION_IDS = ["oversize-member", "wrong-hash", "truncated-frame", "more-members-than-declared", "status-disagrees-with-exit", "no-member"]
+VIOLATION_IDS = ["oversize-declared", "oversize-body", "wrong-hash", "truncated-frame", "more-members-than-declared", "status-disagrees-with-exit", "no-member"]
 
 
 @pytest.mark.parametrize(("cap", "written", "reason"), VIOLATIONS, ids=VIOLATION_IDS)
@@ -1889,6 +1899,20 @@ def test_a_manifest_violation_fails_the_call_with_output_manifest(verified, home
     body = sealed.body(result.record)
     assert body["output"] == "framed" and "members" not in body and "stderr_sha256" not in body
     assert "output_manifest" in run.FAILURES
+
+
+@pytest.mark.parametrize(("case", "said"), [("oversize-declared", "declared cap"), ("oversize-body", "body of 'scan.xml' is")], ids=["declared", "body"])
+def test_each_oversize_case_is_refused_where_it_says(verified, home, monkeypatch, case, said):
+    # The two oversize cases give one reason code, so the sealed detail says which check refused each: the header's
+    # declared cap against the profile's, or the body's length against the header's cap.
+    cap, written, _ = VIOLATIONS[VIOLATION_IDS.index(case)]
+    assert len(MEMBER) > 64 and (cap == 64 or len(MEMBER) <= cap)
+    fake = _framed_nmap(monkeypatch, cap)
+    fake.answers["nmap.service_scan"] = lambda r: written
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert _failure(result) == "output_manifest" and result.reasons == ["the tool's output broke its declared manifest: oversize"]
+    detail = sealed.body(result.record)["detail"]
+    assert len(detail) == 1 and said in detail[0], detail
 
 
 def test_a_manifest_violation_writes_no_tool_text_to_the_chain(verified, home, monkeypatch):
@@ -1985,6 +2009,48 @@ def test_a_framed_call_parses_its_one_verified_member(verified, home, monkeypatc
     body = sealed.body(result.record)
     assert body["output"] == "framed"
     assert body["members"] == [{"name": "scan.xml", "sha256": digest, "bytes": len(MEMBER)}]
+
+
+TWO = {"a": {"max_bytes": 1024}, "b-2.txt": {"max_bytes": 1024}}
+
+
+def test_a_framed_tool_without_a_parser_seals_every_member_in_stream_order(verified, home, monkeypatch):
+    # A guard: it passes on the code as it is. A profile with a parser declares exactly one member, so only a profile
+    # without one reaches store_members with several.
+    sent = [("b-2.txt", b"the second declared member, sent first " + MARKER), ("a", b"the first declared member, sent second " + MARKER)]
+    fake = _framed_nmap(monkeypatch, output=TWO)
+    fake.answers["nmap.service_scan"] = lambda r: fakebackend.framed(sent)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    digests = [hashlib.sha256(data).hexdigest() for _, data in sent]
+    body = sealed.body(result.record)
+    assert body["output"] == "framed"
+    assert body["members"] == [{"name": name, "sha256": digest, "bytes": len(data)} for (name, data), digest in zip(sent, digests, strict=True)]
+    for (_, data), digest in zip(sent, digests, strict=True):
+        assert sealed.evidence_bytes("lab-001", digest) == data
+        assert data not in sealed.evidence_file("lab-001", digest).read_bytes()
+    assert result.evidence_sha256 == digests[0]
+    assert result.assets is None
+
+
+def test_a_framed_tool_without_a_parser_that_sends_no_member_is_refused(verified, home, monkeypatch):
+    # A stream with no member cannot pass the reader, whose header declares 1 to 64 members, each of which must arrive,
+    # so no record lists an empty `members`; store_members of no member stores nothing.
+    fake = _framed_nmap(monkeypatch, output=TWO)
+    fake.answers["nmap.service_scan"] = lambda r: fakebackend.framed([])
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == "output_manifest"
+    assert result.reasons == ["the tool's output broke its declared manifest: header"]
+    assert result.evidence_sha256 is None and "members" not in sealed.body(result.record)
+    assert run.store_members("lab-001", []) == []
+
+
+def test_a_member_the_store_files_under_another_hash_is_knights_own_fault(monkeypatch):
+    # The store hashes the bytes the reader verified, so a different digest back is a harness error, never stored as is.
+    member = frames.Member("a", b"body", hashlib.sha256(b"body").hexdigest())
+    monkeypatch.setattr(run, "store_evidence", lambda engagement, data: "0" * 64)
+    with pytest.raises(RuntimeError, match=r"^member a was stored under 0{64}, not the [0-9a-f]{64} its frame verified$"):
+        run.store_members("lab-001", [member])
 
 
 @pytest.mark.parametrize(("output", "status"), [(NMAP_XML, "done"), (b"<not-nmap/>", "failed")], ids=["parsed", "refused"])

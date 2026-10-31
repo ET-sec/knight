@@ -103,10 +103,13 @@ class Run:
 Answer = Callable[[Run], "bytes | tuple[int, bytes, bytes]"]
 
 
-def framed(members: list[tuple[str, bytes]], status: int = 0) -> bytes:
-    """What a tool that declares `output` writes to stdout: its members, each name with its body, in frames."""
+def framed(members: list[tuple[str, bytes]], status: int = 0, caps: dict[str, int] | None = None) -> bytes:
+    """What a tool that declares `output` writes to stdout: its members, each name with its body, in frames.
+
+    Each header cap is the member's own body length unless `caps` names one (frames.write).
+    """
     out = io.BytesIO()
-    frames.write(out, members, status)
+    frames.write(out, members, status, caps)
     return out.getvalue()
 
 

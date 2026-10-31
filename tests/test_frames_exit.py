@@ -26,11 +26,13 @@ from test_images import BASE, RE_DAEMON, _bake_box
 # home and verified are fixtures.
 from test_run import MARKER, SCAN, VIOLATION_IDS, VIOLATIONS, WORDS, _failure, _files, _framed_nmap, _hashed_nmap, home, verified  # noqa: F401
 
-FOUR = ["oversize-member", "wrong-hash", "truncated-frame", "more-members-than-declared"]
-CASES = [case for case, name in zip(VIOLATIONS, VIOLATION_IDS, strict=True) if name in FOUR]
+# The four clauses, the oversize member as both of its cases: a declared cap over the profile's, and a body over its
+# declared cap.
+CLAUSES = ["oversize-declared", "oversize-body", "wrong-hash", "truncated-frame", "more-members-than-declared"]
+CASES = [case for case, name in zip(VIOLATIONS, VIOLATION_IDS, strict=True) if name in CLAUSES]
 
 
-@pytest.mark.parametrize(("cap", "written", "reason"), CASES, ids=FOUR)
+@pytest.mark.parametrize(("cap", "written", "reason"), CASES, ids=CLAUSES)
 def test_a_tool_breaking_its_manifest_fails_with_output_manifest_and_leaves_no_plaintext(verified, home, tmp_path, monkeypatch, cap, written, reason):
     temp = tmp_path / "temp"
     temp.mkdir()
