@@ -308,7 +308,7 @@ def test_a_profile_with_no_isolation_reads_runc(tmp_path):
     assert "isolation" not in shipped.data
     assert shipped.isolation == profile.DEFAULT_ISOLATION == "runc"
     assert profile.ISOLATION_CLASSES == ("runc", "gvisor", "vm")
-    # vm parses; the run loop's runtime check, a later step of slice 3.3, refuses it as unavailable.
+    # vm parses; the run loop's runtime check (daemons.runtime_refusal, in run.execute) refuses it as unavailable.
     for name in profile.ISOLATION_CLASSES:
         assert profile.load("scout", "nmap", _profile_root(tmp_path / name, name)).isolation == name
 

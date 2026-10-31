@@ -57,3 +57,7 @@ The build review ([06-build-review.md](../research/06-build-review.md), the ADR 
 3. One standing entry per host is accepted where the hash differs between hosts.
 4. A comment-only profile edit ends approvals, and approvals from before this record are refused.
 5. The client's record binds no `exec_sha256` and no expiry.
+
+## Notes
+
+- Note, 2026-10-31: slice 3.3 pull request 1 settled where the isolation class and the network mode kind in `exec_sha256` come from, which the third consequence above left to the harness. The class is the profile's own `isolation` key (`runc` when it names none), hashed as the profile gave it (`binding.py`). The network mode kind is fixed at `guarded` (`binding.NETWORK_MODE`), because every tool container the run loop starts is behind a guard. Neither is picked from the host, so the hash differs between hosts only through the build folders of the checkout. The one-standing-entry-per-host decision above stands for that reason.

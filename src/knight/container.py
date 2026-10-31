@@ -376,7 +376,8 @@ class Backend(Protocol):
         in the guarded order, the tool runs with `--network none` and the call's labels, and the outcome's `guarded`
         stays False.
 
-        Raises RunError for a spec check_isolation refuses, before anything is asked or started, and when the
+        Raises RunError for a spec check_isolation refuses, or a gvisor spec check_runtime finds its daemon cannot run
+        under runsc, both before anything is asked or started, and when the
         container could not run or was killed at its timeout; UnstoppedError, a RunError, when the daemon did not
         confirm the kill at the timeout or, after a run that failed, the guard's removal; guard.GuardError when the
         guard does not come up; and daemons.DaemonError when no docker command line can be found. A call stopped
@@ -532,7 +533,7 @@ def ended(
 
 
 class Docker:
-    """Containers on one local Docker daemon, each tool behind a guard container of its own."""
+    """Containers on one local Docker daemon, each tool behind a guard container of its own, except a `none` spec's, which has no network and no guard."""
 
     def __init__(self, daemon: daemons.Daemon) -> None:
         self.daemon = daemon

@@ -47,11 +47,19 @@ Order matters, and every step fails closed:
    Ask the gate about the call by name, before any lookup of the target.
    From then on the target has one spelling (addresses.canonical): an
    IPv4-mapped address is its IPv4 address and a trailing dot is gone.
-   Choose the call's network, make its images ready, then ask the call's
+   Choose the call's network, make its images ready and read the id the
+   daemon gives each (the tool's, the guard's and, for a lab name looked up
+   in a container, the resolver's) into the run record: an image the daemon
+   holds no id for ("No such image") records null, and a daemon that fails
+   the read refuses the call, `infra_transient`. Then ask the call's
    Docker daemon who it is: its name, socket and id go into the run record,
    the chain's `call` entry and the call's commit, and a daemon that does not
-   answer refuses the call before any claim or spend. So does a lab name on a
-   Docker Engine older than 26, whose internal networks may still forward
+   answer refuses the call before any claim or spend. The same reply gives
+   the record's `runtime` entry for the profile's isolation class. A class
+   the call cannot run in, `vm` or a `gvisor` call the daemon has no sound
+   `runsc` runtime for, fails the call `infra_fatal` before the run stop, any
+   claim or spend, with the record naming the class and why. So does a lab
+   name on a Docker Engine older than 26, whose internal networks may still forward
    lookups from the host; that refusal is Knight's own limit, so a run
    credential does not count it. Then a name off the lab is looked up by
    the harness over DNS over HTTPS through every configured resolver, for
@@ -994,7 +1002,8 @@ def _execute(
         unbuilt.record = write_record(unbuilt, extra)
         return unbuilt
     # The class the profile names is a gate input, judged against the tool's catalog minimum. A profile
-    # that names none adds no key and the gate reads runc; the call, its record and its claim carry no class.
+    # that names none adds no key and the gate reads runc; the call and its claim carry no class, while the record's
+    # runtime entry names the class the call ran under (runc when the profile names none).
     gate_class = {"isolation": prof.isolation} if "isolation" in prof.data else {}
     # The gate has no network, so the harness checks the owner's proof and hands the gate the result.
     prover = prover or authorize.Prover()
