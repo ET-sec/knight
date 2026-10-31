@@ -246,8 +246,9 @@ def check_input_members(prof: profile.Profile, values: dict[str, Any]) -> str | 
 
     A member lives under the Knight home at `inputs/<its pinned hex>`. It is opened without following a symlink, and
     its type and size are read from the open descriptor before any file object is made or any byte is read, so a
-    directory, a pipe or a symlink is refused and its descriptor closed. At most its input's max_bytes plus one bytes
-    are read and hashed, so a large file is never held.
+    directory, a pipe or a symlink is refused and its descriptor closed. At most its size when opened, never over its
+    input's max_bytes, plus one bytes are read and hashed, so a large file is never held; profile.validate bounds
+    max_bytes, so that read never asks for more than the ceiling it sets.
     """
     for name, spec in prof.data["inputs"].items():
         if spec["type"] != "sha256":
@@ -277,7 +278,7 @@ def check_input_members(prof: profile.Profile, values: dict[str, Any]) -> str | 
             if handle is None:
                 os.close(fd)
         with handle:
-            data = handle.read(cap + 1)
+            data = handle.read(min(info.st_size, cap) + 1)
         if len(data) > cap:
             return f"input {name}: the member inputs/{pin} grew past its {cap} byte cap while it was read"
         if hashlib.sha256(data).hexdigest() != pin:

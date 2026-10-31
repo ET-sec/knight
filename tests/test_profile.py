@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from knight import parsers, profile
+from knight import container, parsers, profile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -170,6 +170,19 @@ def test_a_sha256_input_needs_a_cap():
         with pytest.raises(profile.ProfileError, match="sha256 input wordlist needs a whole-number max_bytes of at least 1"):
             profile.validate(data, "scout", "nmap")
     profile.validate(_hashed(1), "scout", "nmap")
+
+
+@pytest.mark.parametrize("cap", [container.MAX_OUTPUT + 1, 2**63 - 1, 2**64], ids=["one-over", "near-2-to-the-63", "2-to-the-64"])
+def test_a_sha256_input_cap_over_the_ceiling_is_refused(cap):
+    # The harness reads at most the cap plus one byte of a member, so a cap with no bound could overflow that read.
+    with pytest.raises(profile.ProfileError, match=f"sha256 input wordlist needs a max_bytes of at most {container.MAX_OUTPUT}"):
+        profile.validate(_hashed(cap), "scout", "nmap")
+    profile.validate(_hashed(container.MAX_OUTPUT), "scout", "nmap")
+
+
+def test_the_sha256_input_ceiling_is_the_output_ceiling():
+    # container.py imports profile.py, so profile.py keeps its own copy of the value; this holds the two equal.
+    assert profile.MAX_INPUT_BYTES == container.MAX_OUTPUT
 
 
 def test_a_sha256_input_takes_no_default():

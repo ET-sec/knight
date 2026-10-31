@@ -51,6 +51,9 @@ DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 DEFAULT_TIMEOUT_SECONDS = 1800
 # The tool's only writable place is a /tmp in memory, mounted noexec; a profile may ask for more than the default.
+# The largest max_bytes a sha256 input may declare: container.MAX_OUTPUT, the most Knight reads of a tool's output.
+# container.py imports this module, so the value is repeated here, and tests/test_profile.py holds the two equal.
+MAX_INPUT_BYTES = 64 * 1024 * 1024
 DEFAULT_TMP_MB = 16
 MAX_TMP_MB = 1024
 # What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).
@@ -273,6 +276,9 @@ def validate(data: Any, lane: str, tool: str) -> None:
         if spec["type"] == "sha256":
             if not (type(spec.get("max_bytes")) is int and spec["max_bytes"] >= 1):
                 raise ProfileError(f"sha256 input {name} needs a whole-number max_bytes of at least 1")
+            # The harness reads at most the cap plus one byte of the member, so the cap is bounded before any read.
+            if spec["max_bytes"] > MAX_INPUT_BYTES:
+                raise ProfileError(f"sha256 input {name} needs a max_bytes of at most {MAX_INPUT_BYTES}, got {spec['max_bytes']}")
             # The call names the hash of the member it hands over, so args_sha256 binds that member and no other.
             if "default" in spec:
                 raise ProfileError(f"sha256 input {name} takes no default; the call names the hash")
