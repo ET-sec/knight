@@ -1074,6 +1074,60 @@ def test_a_plan_file_no_chain_entry_names_is_refused_without_unwrapping(home, tm
     assert path.read_bytes() == blob
 
 
+@pytest.mark.parametrize("theirs", ["unrecorded", "another plan", "this plan"])
+@needs_opa
+def test_a_plan_file_another_run_links_first_is_judged_by_the_chain(home, tmp_path, keys, monkeypatch, theirs):
+    # Another plan run takes the plan's name between the writer's check that it is free and its link. The link never
+    # replaces it, so the file there is judged as one found at the check would be: another run's file is refused and
+    # left as it was, and this plan's own seal is kept with nothing written.
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    folder = records.plans_dir("lab-001")
+    name = records._plan_name(doc)
+    path = folder / name
+    if theirs == "this plan":
+        # Today's plan, sealed and recorded by the other run; it is not at its name yet when this run checks.
+        blob = written(doc).read_bytes()
+        path.unlink()
+    else:
+        blob = b"THEIRS"
+        if theirs == "another plan":
+            # The chain names the file, with another plan's plaintext hash.
+            other = plan.make("lab-001", signed(tmp_path, keys, targets=["a.lab.test"]), keys[1])
+            decision.record_plan(other, name)
+    raced = []
+
+    def racing(real):
+        def move(src, dst, *args, **kwargs):
+            if dst == name and not raced:
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=kwargs["dst_dir_fd"])
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(blob)
+                raced.append(dst)
+            return real(src, dst, *args, **kwargs)
+        return move
+
+    no_unwrap(monkeypatch)
+    with monkeypatch.context() as m:
+        # A writer that moves the temporary file into place by rename is raced the same way, so it cannot pass here.
+        m.setattr(os, "link", racing(os.link))
+        m.setattr(os, "rename", racing(os.rename))
+        if theirs == "this plan":
+            assert plan.write(doc) == path
+        else:
+            with pytest.raises(plan.PlanError) as refused:
+                plan.write(doc)
+    assert raced == [name]
+    if theirs == "unrecorded":
+        assert str(refused.value) == (
+            f"{path} exists, and no plan entry in lab-001's chain names it: it was left by a write cut short, was never "
+            f"recorded, or is being recorded by another plan run; if no other knight plan is running, remove {path} and "
+            "plan again")
+    elif theirs == "another plan":
+        assert str(refused.value) == f"{path} exists and holds something other than this plan"
+    assert path.read_bytes() == blob
+    assert [p.name for p in folder.iterdir()] == [name]
+
+
 @pytest.mark.parametrize("cut", [OSError(errno.ENOSPC, "No space left on device"), KeyboardInterrupt()])
 @needs_opa
 def test_a_write_cut_short_leaves_no_plan_file_and_the_retry_writes_it(home, tmp_path, keys, monkeypatch, cut):
@@ -1163,6 +1217,28 @@ def test_a_letter_mode_first_plan_makes_no_file_custody_key(home, tmp_path, keys
     with pytest.raises(plan.PlanError, match="file custody is refused for a letter mode scope"):
         plan.make("lab-001", path, keys[1])
     assert audit.read("lab-001") == []
+
+
+def test_the_first_plan_key_is_made_from_the_scope_that_verified(home, tmp_path, keys, monkeypatch):
+    # The key check reads the scope scope.verify returned, never the file again: a letter mode scope that verified is
+    # refused file custody even when the file on disk now reads otherwise, and no key is made.
+    path = signed(tmp_path, keys)
+    assert yaml.safe_load(path.read_text())["scope"]["authorization"]["mode"] != "letter"
+    real = scope.verify
+    letter = {"mode": "letter", "letter_sha256": "a" * 64, "token": "engagementlabel0123"}
+    monkeypatch.setattr(scope, "verify", lambda *args, **kwargs: {**real(*args, **kwargs), "authorization": letter})
+    plan_key = records.plan_key
+
+    def handed(engagement, verified):
+        # Checked before the key is made, so a scope read from the file fails here and makes nothing.
+        assert verified.get("authorization") == letter, verified.get("authorization")
+        plan_key(engagement, verified)
+
+    monkeypatch.setattr(records, "plan_key", handed)
+    with pytest.raises(plan.PlanError, match="file custody is refused for a letter mode scope"):
+        plan.make("lab-001", path, keys[1])
+    assert audit.read("lab-001") == []
+    assert not records.engagement_dir("lab-001").exists()
 
 
 @pytest.mark.parametrize("why", ["edited", "halted"])
