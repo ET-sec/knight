@@ -48,9 +48,7 @@ import base64
 import hashlib
 import ipaddress
 import json
-import os
 import re
-import stat
 import tomllib
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation, localcontext
@@ -59,7 +57,7 @@ from typing import Any, Callable
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import addresses, audit, authorize, binding, decision, gate, graph, opa, paths, profile, run, scope
+from knight import addresses, audit, authorize, binding, decision, gate, graph, opa, paths, profile, records, scope
 from knight.gate import repo_root
 
 FORMAT = "knight-plan/1"
@@ -776,24 +774,6 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     return doc
 
 
-def _open_folder(parent_fd: int, name: str, where: Path) -> int:
-    """Open (creating if missing) an owner-only folder under parent_fd, never through a symbolic link."""
-    try:
-        os.mkdir(name, 0o700, dir_fd=parent_fd)
-    except FileExistsError:
-        pass
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-    except OSError as exc:
-        if os.path.islink(where):
-            raise PlanError(f"{where} is a symbolic link; plans are written only to a real folder") from exc
-        raise PlanError(f"cannot open {where}: {exc}") from exc
-    if os.fstat(fd).st_mode & 0o077:
-        os.close(fd)
-        raise PlanError(f"{where} can be read or written by other users; make it owner-only (chmod 700)")
-    return fd
-
-
 def policy_sha256() -> str:
     """The gate's policy and catalog as this machine has them, so a plan names the rules it was checked against."""
     root = repo_root()
@@ -872,46 +852,11 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
 
 
 def write(doc: dict[str, Any]) -> Path:
-    """Keep the plan under its hashes. The same plan is stored once; a different file at that path is refused.
-
-    Every folder and the file are opened relative to an open folder with
-    O_NOFOLLOW, so a symbolic link swapped in between a check and the write
-    cannot redirect it, and an existing path is read only if it is a regular file.
-    """
-    home = paths.private_dir(run.knight_home())
-    plans, folder = home / "plans", home / "plans" / audit._safe(doc["engagement"])
-    # The same plan can rest on recorded inputs that differ outside its hash (a
-    # new signature over the same scope, a chain head moved by a refused call),
-    # so the file name carries both hashes.
-    name = f"{doc['sha256']}-{_hash(doc['recorded'])[:16]}.json"
-    path = folder / name
-    data = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
-    fds: list[int] = []
+    """Keep the plan sealed under its engagement's key and its hashes, through records.write_plan, the one plan writer."""
     try:
-        fds.append(os.open(home, os.O_RDONLY | os.O_DIRECTORY))
-        fds.append(_open_folder(fds[-1], "plans", plans))
-        fds.append(_open_folder(fds[-1], folder.name, folder))
-        try:
-            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fds[-1])
-        except FileExistsError:
-            try:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1])
-            except OSError as exc:
-                raise PlanError(f"{path} is a symbolic link or cannot be read; refused") from exc
-            with os.fdopen(fd, "rb") as fh:
-                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                    raise PlanError(f"{path} is not a regular file; refused") from None
-                if fh.read() != data:
-                    raise PlanError(f"{path} exists and holds something other than this plan") from None
-            return path
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-    except OSError as exc:
-        raise PlanError(f"cannot write {path}: {exc}") from exc
-    finally:
-        for fd in fds:
-            os.close(fd)
-    return path
+        return records.write_plan(doc)
+    except records.RecordError as exc:
+        raise PlanError(str(exc)) from exc
 
 
 def check(doc: Any, pub: Path) -> list[str]:

@@ -6,7 +6,8 @@ from datetime import timedelta
 import pytest
 from opabin import needs_opa
 
-from knight import approval, audit, batch, cli, dispatch, failure, gate, run, scope
+import planfile
+from knight import approval, audit, batch, cli, decision, dispatch, failure, gate, records, run, scope
 from knight.gate import repo_root
 from test_binding import read_from
 from test_decision import EXAMPLE, docker, home, keys, planned, signed  # noqa: F401 - fixtures
@@ -19,8 +20,11 @@ def sign_batch(tmp_path, keys, capsys, *extra, run_id="r9", path=None, doc=None)
     calls = None
     if doc is None:
         path, doc, calls = planned(tmp_path, keys, capsys, run_id=run_id)
-    plan_file = tmp_path / "plan.json"
-    plan_file.write_text(json.dumps(doc))
+        # The file knight plan sealed, which the plan's newest record in the chain names.
+        plan_file = records.plans_dir(doc["engagement"]) / decision.plan_entry(audit.read(doc["engagement"]), doc["sha256"])["data"]["file"]
+    else:
+        # A document the test hands in, changed or not, is sealed and named in the chain as a plan file would be.
+        plan_file = planfile.sealed_copy(doc, tmp_path / "plan.plan")
     out = tmp_path / "batch.json"
     out.unlink(missing_ok=True)
     code = cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]), "--plan", str(plan_file), "--run-id", run_id, "--out", str(out), *extra])
@@ -367,10 +371,28 @@ def test_approve_needs_exactly_one_of_call_and_plan(home, tmp_path, keys, capsys
 
 def test_an_unreadable_plan_is_refused(home, tmp_path, keys, capsys):
     path = signed(tmp_path, keys)
-    bad = tmp_path / "plan.json"
-    bad.write_text("{")
+    bad = tmp_path / "missing.plan"
     assert cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]), "--plan", str(bad), "--run-id", "r9", "--out", str(tmp_path / "b.json")]) != 0
     assert "cannot read plan" in capsys.readouterr().err
+
+
+def test_approve_reads_a_sealed_plan_and_refuses_without_the_key(home, tmp_path, keys, capsys):
+    # Slice 2.2: approve --plan reads the plan file through records.py, so it signs a sealed plan with the key and
+    # signs nothing without it.
+    path = signed(tmp_path, keys)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
+    record = capsys.readouterr().out.split("\nrecord: ")[1].split()[0]
+    out = tmp_path / "batch.json"
+    argv = ["approve", "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]), "--plan", record, "--run-id", "r9", "--out", str(out)]
+    assert cli.main(argv) == 0 and out.exists()
+    out.unlink()
+    capsys.readouterr()
+    planfile.take_key()
+    assert cli.main(argv) == 2
+    said = capsys.readouterr()
+    assert not out.exists() and "approved plan" not in said.out
+    (line,) = said.err.splitlines()
+    assert line.startswith("refuse: the plan for lab-001 is sealed and its key is not available here (file): "), line
 
 
 def test_an_unreadable_batch_is_refused(tmp_path):

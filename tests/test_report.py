@@ -246,7 +246,7 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     # The sanitized tier keys its handles under the engagement's writer card, so the engagement has its key first.
     sealed.key(ENGAGEMENT)
     assert cli.main(["plan", ENGAGEMENT, "--scope", str(path), "--pub", str(pub)]) == 0
-    (plan_record,) = sorted((home / "plans" / ENGAGEMENT).iterdir())
+    (plan_record,) = sorted(records.plans_dir(ENGAGEMENT).iterdir())
     plan_entry = audit.entries(ENGAGEMENT)[-1]
     out = tmp_path / "out"
     assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(out)]) == 0
@@ -765,7 +765,7 @@ def test_report_signed_stales_no_plan(home, tmp_path, keys, signed, idle_daemons
     # The sanitized tier keys its handles under the engagement's writer card, so the engagement has its key first.
     sealed.key(ENGAGEMENT)
     assert cli.main(["plan", ENGAGEMENT, "--scope", str(path), "--pub", str(pub)]) == 0
-    (plan_record,) = sorted((home / "plans" / ENGAGEMENT).iterdir())
+    (plan_record,) = sorted(records.plans_dir(ENGAGEMENT).iterdir())
     full, clean = render_both(path, pub, tmp_path / "out")
     assert cli.main(sign_args(path, keys, full, clean)) == 0
     assert signatures()

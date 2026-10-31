@@ -11,8 +11,9 @@ import yaml
 from opabin import needs_opa
 
 import livelab
+import planfile
 import sealed
-from knight import audit, binding, cli, decision, gate, graph, parse, paths, plan, profile, run, scope
+from knight import audit, binding, cli, decision, evidence, gate, graph, parse, paths, plan, profile, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -463,8 +464,8 @@ def test_a_plan_reproduces_from_its_recorded_inputs(home, tmp_path, keys, capsys
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
     out = capsys.readouterr().out
     record = Path(out.strip().splitlines()[-1].removeprefix("record: "))
-    stored = json.loads(record.read_text())
-    assert record.name == f"{stored['sha256']}-{plan._hash(stored['recorded'])[:16]}.json"
+    stored = records.read_plan(record)
+    assert record.name == f"{stored['sha256']}-{plan._hash(stored['recorded'])[:16]}.plan"
     assert oct(record.stat().st_mode & 0o777) == "0o600"
     assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
     assert "reproduces: 2 candidates, rank for rank" in capsys.readouterr().out
@@ -727,10 +728,173 @@ def test_a_plan_file_that_differs_from_the_plan_is_refused(home, tmp_path, keys)
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     path = plan.write(doc)
     assert plan.write(doc) == path  # the same plan is stored once
-    path.chmod(0o600)
-    path.write_text("{}")
+    # The file there is another sealed plan of the same engagement, which opens under the same key.
+    planfile.sealed_copy(plan.make("lab-001", signed(tmp_path, keys, targets=["a.lab.test"]), keys[1]), path)
     with pytest.raises(plan.PlanError, match="holds something other than this plan"):
         plan.write(doc)
+
+
+# --- sealed plan files ---------------------------------------------------
+
+
+def planned_record(tmp_path, keys, capsys, **changes) -> Path:
+    """Plan lab-001 through the command line; return the plan file `knight plan` printed."""
+    assert cli.main(["plan", "lab-001", "--scope", str(signed(tmp_path, keys, **changes)), "--pub", str(keys[1])]) == 0
+    return Path(capsys.readouterr().out.split("\nrecord: ")[1].split()[0])
+
+
+def written(doc) -> Path:
+    """Write a plan the way `knight plan` does, sealed and then named by its record in the chain, so it can be read."""
+    path = plan.write(doc)
+    decision.record_plan(doc, path.name)
+    return path
+
+
+@needs_opa
+def test_plan_check_passes_with_the_key_and_refuses_cleanly_without_it(home, tmp_path, keys, capsys):
+    # Slice 2.2's exit test: the plan file is sealed, so checking it needs the engagement's key, and without the key
+    # the refusal is one line that names the engagement and why its key is not here.
+    scan("top100")
+    record = planned_record(tmp_path, keys, capsys)
+    assert record.suffix == ".plan" and record.read_bytes().startswith(evidence.MAGIC)
+    assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
+    assert "reproduces: 2 candidates, rank for rank" in capsys.readouterr().out
+    planfile.take_key()
+    assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and "Traceback" not in said.err
+    (line,) = said.err.splitlines()
+    assert line.startswith("refuse: the plan for lab-001 is sealed and its key is not available here (file): "), line
+    assert "no key encryption key" in line
+
+
+@needs_opa
+def test_a_plan_file_holds_no_plaintext(home, tmp_path, keys, capsys):
+    # Slice 2.2's exit test: the plan copies the scope, its signature and the graph the scans reported; none of it
+    # may be readable on disk.
+    scan("top100")
+    record = planned_record(tmp_path, keys, capsys)
+    blob = record.read_bytes()
+    signature = scope.signature_path(tmp_path / "scope.yaml").read_text(encoding="ascii").strip()
+    for clear in (TARGET.encode(), b"172.18.0.2", signature.encode(), b"knight-plan/1"):
+        assert clear not in blob, clear
+    with pytest.raises(ValueError):
+        json.loads(blob)
+
+
+def _relabel_engagement(blob: bytes) -> bytes:
+    # The header is the magic, the version, the suite, the kind's length and kind, then the engagement's length and id.
+    start = 7 + blob[6] + 1
+    assert blob[start:start + 7] == b"lab-001"
+    return blob[:start] + b"lab-002" + blob[start + 7:]
+
+
+def _relabel_kind(blob: bytes) -> bytes:
+    assert blob[7:11] == b"plan"
+    return blob[:7] + b"loot" + blob[11:]
+
+
+@pytest.mark.parametrize("change", ["engagement", "kind", "body", "swap"])
+@needs_opa
+def test_a_sealed_plan_relabeled_for_another_engagement_or_name_does_not_open(home, tmp_path, keys, capsys, change):
+    # Slice 2.2's exit test: the header names the engagement and the kind, and the chain entry that names the file
+    # holds the SHA-256 of its plaintext, so an edited header, a changed byte or another plan of the same engagement
+    # under this one's name opens nothing.
+    scan("top100")
+    record = planned_record(tmp_path, keys, capsys)
+    blob = record.read_bytes()
+    if change == "engagement":
+        sealed.key("lab-002")
+        blob = _relabel_engagement(blob)
+    elif change == "kind":
+        blob = _relabel_kind(blob)
+    elif change == "body":
+        blob = blob[:-1] + bytes([blob[-1] ^ 1])
+    else:
+        other = planned_record(tmp_path, keys, capsys, targets=[TARGET, "b.lab.test"])
+        assert other != record
+        blob = other.read_bytes()
+    record.write_bytes(blob)
+    assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 2
+    said = capsys.readouterr()
+    assert said.out == ""
+    assert said.err.strip() == f"refuse: {record} does not open: it was changed, or is not the plan the chain names"
+
+
+@needs_opa
+def test_a_sealed_plan_under_another_name_does_not_open(home, tmp_path, keys, capsys):
+    # A copy keeps working anywhere under its own name; the chain names the file, so a renamed copy opens nothing.
+    scan("top100")
+    record = planned_record(tmp_path, keys, capsys)
+    kept = tmp_path / "kept" / record.name
+    kept.parent.mkdir()
+    shutil.copy(record, kept)
+    assert cli.main(["plan", "--check", str(kept), "--pub", str(keys[1])]) == 0
+    renamed = tmp_path / "renamed.plan"
+    shutil.copy(record, renamed)
+    assert cli.main(["plan", "--check", str(renamed), "--pub", str(keys[1])]) == 2
+    assert "does not open: it was changed, or is not the plan the chain names" in capsys.readouterr().err
+
+
+@needs_opa
+def test_a_plaintext_plan_file_is_refused(home, tmp_path, keys, capsys):
+    # A plan document that reproduces is still refused as a file: plans are read only sealed, by every route.
+    scan("top100")
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    plain = tmp_path / "plain.json"
+    plain.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    assert cli.main(["plan", "--check", str(plain), "--pub", str(keys[1])]) == 2
+    said = capsys.readouterr()
+    assert said.out == ""
+    assert said.err.strip() == f"refuse: {plain} is a plaintext plan; plans are read only sealed"
+    assert "knight evidence migrate" not in said.err
+
+
+@needs_opa
+def test_the_same_plan_is_stored_once_when_sealed(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    path = plan.write(doc)
+    # The seal's nonce is new each time, so the second write compares the plaintext it opens to, not the bytes.
+    assert plan.write(doc) == path
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
+    assert path.read_bytes().startswith(evidence.MAGIC)
+    # The same plan in plaintext at that name opens to nothing, so it is something other than this plan.
+    path.write_bytes(records.plan_bytes(doc))
+    with pytest.raises(plan.PlanError, match="holds something other than this plan"):
+        plan.write(doc)
+
+
+@needs_opa
+def test_a_plan_file_and_its_folder_are_flushed(home, tmp_path, keys, monkeypatch):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    sealed.key("lab-001")
+    flushed, synced = [], []
+    real_flush, real_sync = paths.flush, paths.fsync_dir
+
+    def flush(fd):
+        flushed.append(os.fstat(fd).st_ino)
+        real_flush(fd)
+
+    def fsync_dir(path):
+        synced.append(Path(path))
+        real_sync(path)
+
+    monkeypatch.setattr(paths, "flush", flush)
+    monkeypatch.setattr(paths, "fsync_dir", fsync_dir)
+    path = plan.write(doc)
+    assert path.stat().st_ino in flushed
+    assert path.parent in synced
+
+
+@needs_opa
+def test_reading_a_sealed_plan_twice_leaves_it_current(home, tmp_path, keys, capsys):
+    # Unwrapping the key to read a plan appends nothing that changes a fact, so the second check is as current as the first.
+    scan("top100")
+    record = planned_record(tmp_path, keys, capsys)
+    for _ in range(2):
+        assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
+        out = capsys.readouterr().out
+        assert "graph and jobs done match the audit chain" in out and "stale" not in out
 
 
 # --- the command -----------------------------------------------------------------
@@ -759,8 +923,7 @@ def test_cli_json_prints_the_whole_plan(home, tmp_path, keys, capsys):
 def test_cli_check_reports_why_a_plan_does_not_reproduce(home, tmp_path, keys, capsys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     doc["candidates"][0]["priority"] = "1.000000"
-    bad = tmp_path / "bad.json"
-    bad.write_text(json.dumps(doc))
+    bad = planfile.sealed_copy(doc, tmp_path / "bad.plan")
     assert cli.main(["plan", "--check", str(bad), "--pub", str(keys[1])]) == 2
     out = capsys.readouterr().out
     assert out.startswith("does not reproduce\n  - the plan's sha256 does not match its contents")
@@ -942,7 +1105,7 @@ def test_the_same_scope_signed_with_a_new_key_is_stored_beside_the_first(home, t
 def test_a_missing_key_is_a_refusal_not_a_traceback(home, tmp_path, keys, capsys):
     path = signed(tmp_path, keys)
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(tmp_path / "missing.pub")]) == 2
-    record = plan.write(plan.make("lab-001", path, keys[1]))
+    record = written(plan.make("lab-001", path, keys[1]))
     assert cli.main(["plan", "--check", str(record), "--pub", str(tmp_path / "missing.pub")]) == 2
     assert "FileNotFoundError" in capsys.readouterr().out
 
@@ -950,20 +1113,21 @@ def test_a_missing_key_is_a_refusal_not_a_traceback(home, tmp_path, keys, capsys
 @needs_opa
 def test_symlinks_and_shared_folders_are_refused_for_plans(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    folder = records.plans_dir("lab-001")
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir(mode=0o700)
-    paths.private_dir(home / "plans")
-    (home / "plans" / "lab-001").symlink_to(elsewhere)
+    paths.private_dir(folder.parent)
+    folder.symlink_to(elsewhere)
     with pytest.raises(plan.PlanError, match="symbolic link"):
         plan.write(doc)
-    (home / "plans" / "lab-001").unlink()
+    folder.unlink()
     path = plan.write(doc)
     path.unlink()
     path.symlink_to(tmp_path / "dangling")
     with pytest.raises(plan.PlanError, match="symbolic link"):
         plan.write(doc)
     path.unlink()
-    (home / "plans" / "lab-001").chmod(0o770)
+    folder.chmod(0o770)
     with pytest.raises(plan.PlanError, match="owner-only"):
         plan.write(doc)
 
@@ -1064,14 +1228,18 @@ def test_a_plan_made_before_any_call_must_hold_no_facts(home, tmp_path, keys):
 @needs_opa
 def test_cli_check_says_whether_the_chain_was_compared(home, tmp_path, keys, capsys):
     scan("top100")
-    record = plan.write(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
+    record = written(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
     assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
     assert "graph and jobs done match the audit chain at the plan's head" in capsys.readouterr().out
-    copied = tmp_path / "copy.json"
+    # A copy under the name the chain records opens and is compared; since slice 2.2 a plan opens only through its
+    # chain entry, so with no chain here the check refuses where it used to note that it compared nothing.
+    copied = tmp_path / record.name
     shutil.copy(record, copied)
-    audit.chain_path("lab-001").rename(tmp_path / "chain.jsonl")
     assert cli.main(["plan", "--check", str(copied), "--pub", str(keys[1])]) == 0
-    assert "note: no audit chain for this engagement here" in capsys.readouterr().out
+    assert "graph and jobs done match the audit chain at the plan's head" in capsys.readouterr().out
+    audit.chain_path("lab-001").rename(tmp_path / "chain.jsonl")
+    assert cli.main(["plan", "--check", str(copied), "--pub", str(keys[1])]) == 2
+    assert "no audit chain" in capsys.readouterr().err
 
 
 @needs_opa
@@ -1080,8 +1248,7 @@ def test_cli_check_fails_on_a_forged_done_list(home, tmp_path, keys, capsys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     forged = copy.deepcopy(doc["recorded"])
     forged["done"].append({"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top1000"}})
-    bad = tmp_path / "forged.json"
-    bad.write_text(json.dumps(plan._assemble("lab-001", forged)))
+    bad = planfile.sealed_copy(plan._assemble("lab-001", forged), tmp_path / "forged.plan")
     assert cli.main(["plan", "--check", str(bad), "--pub", str(keys[1])]) == 2
     assert "the recorded jobs done differ" in capsys.readouterr().out
 
@@ -1090,14 +1257,15 @@ def test_cli_check_fails_on_a_forged_done_list(home, tmp_path, keys, capsys):
 def test_a_plan_that_cannot_be_written_is_a_refusal(home, tmp_path, keys, monkeypatch):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
 
-    real_open = plan.os.open
+    real_open = records.os.open
 
     def full(path, flags, *args, **kwargs):
-        if flags & plan.os.O_CREAT:
+        # Only the plan file: the engagement's key is made first, under its own name.
+        if flags & records.os.O_CREAT and str(path).endswith(".plan"):
             raise OSError(28, "disk full")
         return real_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(plan.os, "open", full)
+    monkeypatch.setattr(records.os, "open", full)
     with pytest.raises(plan.PlanError, match="cannot write .*disk full"):
         plan.write(doc)
 
@@ -1126,9 +1294,10 @@ def test_any_one_resolved_address_is_enough_to_exclude():
 @needs_opa
 def test_a_plans_folder_others_can_read_or_write_is_refused(home, tmp_path, keys, mode):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    paths.private_dir(home)
-    (home / "plans").mkdir(mode=0o700)
-    (home / "plans").chmod(mode)
+    folder = records.plans_dir("lab-001")
+    paths.private_dir(folder.parent)
+    folder.mkdir(mode=0o700)
+    folder.chmod(mode)
     with pytest.raises(plan.PlanError, match="owner-only"):
         plan.write(doc)
 
@@ -1136,9 +1305,10 @@ def test_a_plans_folder_others_can_read_or_write_is_refused(home, tmp_path, keys
 @needs_opa
 def test_a_plans_folder_that_is_a_symlink_is_refused(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    paths.private_dir(home)
+    folder = records.plans_dir("lab-001")
+    paths.private_dir(folder.parent)
     (tmp_path / "other").mkdir(mode=0o700)
-    (home / "plans").symlink_to(tmp_path / "other")
+    folder.symlink_to(tmp_path / "other")
     with pytest.raises(plan.PlanError, match="symbolic link"):
         plan.write(doc)
 
@@ -1173,19 +1343,20 @@ def test_a_forged_edge_alone_is_caught_by_the_chain(made):
 @needs_opa
 def test_a_stale_plan_reproduces_and_says_it_is_stale(home, tmp_path, keys, capsys):
     scan("top100")
-    record = plan.write(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
+    record = written(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
     scan("top1000")
     assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 3
     out = capsys.readouterr().out
     assert "stale: the audit chain has 1 entries newer than this plan; run knight plan again" in out
-    assert f"  entry 2: call done scout nmap {TARGET}" in out
-    assert plan.against_chain(json.loads(record.read_text()))["behind"] == 1
+    assert f"  entry 2: plan {record.name[:12]} (recording a plan changes nothing)" in out
+    assert f"  entry 3: call done scout nmap {TARGET}" in out
+    assert plan.against_chain(records.read_plan(record))["behind"] == 1
 
 
 @needs_opa
 def test_a_current_plan_is_not_called_stale(home, tmp_path, keys, capsys):
     scan("top100")
-    record = plan.write(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
+    record = written(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
     assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
     assert "stale" not in capsys.readouterr().out
 
@@ -1276,8 +1447,9 @@ def test_the_planner_proposes_a_target_exactly_when_the_gate_allows_it(target, c
 @needs_opa
 def test_a_plans_path_that_is_a_file_is_a_refusal(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    paths.private_dir(home)
-    (home / "plans").write_text("not a folder")
+    folder = records.plans_dir("lab-001")
+    paths.private_dir(folder.parent)
+    folder.write_text("not a folder")
     with pytest.raises(plan.PlanError, match="cannot open"):
         plan.write(doc)
 
@@ -1303,7 +1475,7 @@ def test_a_gate_that_refuses_a_candidate_stops_planning(home, tmp_path, keys, mo
     monkeypatch.setattr(plan.gate, "ask", lambda call, verified, **k: gate.Decision(False, ["a rule the planner does not know"]))
     with pytest.raises(plan.PlanError, match=f"the gate refuses candidate scout/naabu/top100/{TARGET}, so the planner and the gate disagree and no plan is made: a rule the planner does not know"):
         plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    assert not (home / "plans").exists()
+    assert not records.plans_dir("lab-001").exists()
 
 
 def test_a_gate_that_cannot_be_asked_stops_planning(home, tmp_path, keys, monkeypatch):
@@ -1432,13 +1604,13 @@ def test_calls_out_is_checked_before_planning(home, tmp_path, keys, capsys, wher
     target = {"exists": tmp_path / "scope.yaml", "nofolder": tmp_path / "missing" / "c.json", "folder": tmp_path}[where]
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(target), "--run-id", "r1"]) == 2
     assert "must be a new file in an existing folder" in capsys.readouterr().err
-    assert not (home / "plans").exists()
+    assert not records.plans_dir("lab-001").exists()
 
 
 def test_a_bad_run_id_for_calls_out_is_refused_before_planning(home, tmp_path, keys, capsys):
     path = signed(tmp_path, keys)
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(tmp_path / "c.json"), "--run-id", ".."]) == 2
-    assert not (home / "plans").exists()
+    assert not records.plans_dir("lab-001").exists()
 
 
 @needs_opa

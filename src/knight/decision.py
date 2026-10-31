@@ -64,7 +64,7 @@ import re
 from collections.abc import Iterator
 from typing import Any
 
-from knight import audit, scope
+from knight import audit, records, scope
 
 PLAN = "plan"
 CLAIM = "plan_claim"
@@ -263,6 +263,8 @@ def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | Non
     data = {
         "sha256": doc["sha256"],
         "file": file_name,
+        # The SHA-256 of the plaintext the plan file seals (records.plan_bytes): records.read_plan opens the file only to it.
+        "file_sha256": hashlib.sha256(records.plan_bytes(doc)).hexdigest(),
         "format": doc["format"],
         "rules": doc["rules"],
         "advisor": doc["advisor"],

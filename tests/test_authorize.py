@@ -2328,7 +2328,7 @@ def test_planning_in_letter_mode_checks_the_owners_proof_first(lab):
 def test_a_plan_made_in_letter_mode_is_current_right_after(lab, world_cli, monkeypatch, capsys):
     # Failed before its fix: planning checks the owner's proof after it takes the chain head, and plan check
     # counted that authorization_check entry as a new fact, so a plan made in letter mode was stale on arrival.
-    from knight import estimate, plan
+    from knight import estimate, plan, records
 
     verified, pub, sc = lab
     world_cli(World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,)))
@@ -2346,7 +2346,7 @@ def test_a_plan_made_in_letter_mode_is_current_right_after(lab, world_cli, monke
     assert "authorization_check" in [e["kind"] for e in audit.read("eng-1")]
     assert cli.main(["plan", "--check", str(record), "--pub", str(pub)]) == 0
     assert "stale" not in capsys.readouterr().out
-    estimate.estimate(json.loads(record.read_text()), pub)
+    estimate.estimate(records.read_plan(record), pub)
 
 
 # --- living beside passkeys (decision 0013) -------------------------------------------------

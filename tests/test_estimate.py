@@ -7,7 +7,8 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import binding, cli, estimate, gate, plan, profile, scope
+import planfile
+from knight import audit, binding, cli, decision, estimate, gate, plan, profile, records, scope
 from test_decision import EXAMPLE, docker, home, keys, planned, signed  # noqa: F401 - fixtures
 from test_plan import crawled, scan
 
@@ -22,8 +23,8 @@ PINNED_LAB_FIGURES = "9ad171d442d4930f73e1ef9079b0d4ff3db6b6d4f13ac38f893ee11bc6
 
 def plan_file(tmp_path, keys, capsys, **changes):
     path, doc, _ = planned(tmp_path, keys, capsys, **changes)
-    out = tmp_path / "plan.json"
-    out.write_text(json.dumps(doc))
+    # The file knight plan sealed, which the plan's newest record in the chain names.
+    out = records.plans_dir(doc["engagement"]) / decision.plan_entry(audit.read(doc["engagement"]), doc["sha256"])["data"]["file"]
     return path, doc, out
 
 
@@ -53,8 +54,8 @@ def test_the_lab_plan_estimate_runs_nothing_and_says_what_it_would_send(home, tm
     assert "approvals  none needed" in text
     assert "model use  advisor off: 0 calls, 0 input tokens, spend none: the advisor is off" in text
     assert "profiles/scout/naabu.yaml" in text and "catalog/tools.yaml" in text
-    # Nothing was written: the audit chain holds the plan entry and nothing after it.
-    assert [e["kind"] for e in __import__("knight").audit.read("lab-001")] == ["plan"]
+    # Nothing was written: the audit chain holds the key the plan was sealed under, the plan entry and nothing after.
+    assert [e["kind"] for e in __import__("knight").audit.read("lab-001")] == ["evidence_key", "plan"]
 
 
 def test_the_json_estimate_hashes_every_input_it_read(home, tmp_path, keys, capsys):
@@ -75,17 +76,18 @@ def test_the_json_estimate_hashes_every_input_it_read(home, tmp_path, keys, caps
 
 def test_the_same_files_give_the_same_estimate_on_another_machine(home, tmp_path, keys, capsys, monkeypatch):
     _, doc, out = plan_file(tmp_path, keys, capsys)
-    first = estimate.estimate(json.loads(out.read_text()), keys[1])
+    stored = records.read_plan(out)
+    first = estimate.estimate(stored, keys[1])
     # Another machine: no audit chain at all, so only the plan's own hashes vouch for it.
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "elsewhere"))
-    assert estimate.estimate(json.loads(out.read_text()), keys[1]) == first
+    assert estimate.estimate(stored, keys[1]) == first
 
 
 def test_the_lab_estimate_hash_is_pinned(home, tmp_path, keys, capsys, monkeypatch):
     # The plan's exec_sha256 per candidate is held fixed, as in test_plan's pin, so a profile or build folder edit leaves it.
     monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: "e" * 64)
     _, doc, out = plan_file(tmp_path, keys, capsys)
-    est = estimate.estimate(json.loads(out.read_text()), keys[1])
+    est = estimate.estimate(records.read_plan(out), keys[1])
     assert est["plan_sha256"] == "521c2c05e39e70a3768155bf5ba23f2c467b3226c54218947d48d977562cbe41"
     assert estimate._hash({k: v for k, v in est.items() if k not in ("inputs", "sha256")}) == PINNED_LAB_FIGURES
 
@@ -93,14 +95,14 @@ def test_the_lab_estimate_hash_is_pinned(home, tmp_path, keys, capsys, monkeypat
 def test_the_rate_comes_from_the_signed_scope_and_rounds_up(home, tmp_path, keys, capsys):
     doc_scope = yaml.safe_load(EXAMPLE.read_text())["scope"]
     _, _, out = plan_file(tmp_path, keys, capsys, limits={**(doc_scope.get("limits") or {}), "requests_per_second_per_target": 7})
-    est = estimate.estimate(json.loads(out.read_text()), keys[1])
+    est = estimate.estimate(records.read_plan(out), keys[1])
     assert est["rate"] == 7 and est["jobs"][0]["seconds"] == 14  # 99 gaps at 7 a second, rounded down
 
 
 def test_the_wider_scan_counts_a_thousand_attempts(home, tmp_path, keys, capsys):
     scan("top100")
     _, _, out = plan_file(tmp_path, keys, capsys)
-    job = estimate.estimate(json.loads(out.read_text()), keys[1])["jobs"][0]
+    job = estimate.estimate(records.read_plan(out), keys[1])["jobs"][0]
     assert job["key"] == f"scout/naabu/top1000/{TARGET}"
     assert (job["requests"], job["requests_bound"], job["seconds"]) == (1000, "at_least", 19)
 
@@ -144,7 +146,7 @@ def test_a_plan_that_does_not_reproduce_is_not_estimated(home, tmp_path, keys, c
     _, doc, out = plan_file(tmp_path, keys, capsys)
     bad = copy.deepcopy(doc)
     bad["candidates"][0]["priority"] = "9.000000"
-    out.write_text(json.dumps(bad))
+    out = planfile.sealed_copy(bad, tmp_path / "bad.plan")
     code, said = est_cli(out, keys, capsys)
     assert code == 2 and "the plan does not reproduce, so there is nothing to estimate" in said.err
 
@@ -189,8 +191,7 @@ def test_workers_and_per_target_go_only_with_estimate(home, tmp_path, keys, caps
 
 
 def test_an_unreadable_plan_is_refused(home, tmp_path, keys, capsys):
-    bad = tmp_path / "bad.json"
-    bad.write_text("{")
+    bad = tmp_path / "missing.plan"
     code, said = est_cli(bad, keys, capsys)
     assert code == 2 and "cannot read plan" in said.err
 
@@ -653,6 +654,20 @@ def test_approve_plan_shows_nothing_for_a_plan_it_refuses(home, tmp_path, keys, 
     assert cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]), "--plan", str(out), "--run-id", "r9", "--out", str(tmp_path / "b.json")]) == 2
     said = capsys.readouterr()
     assert "stale" in said.err and "runs nothing" not in said.out
+
+
+def test_estimate_reads_a_sealed_plan_and_refuses_without_the_key(home, tmp_path, keys, capsys):
+    # Slice 2.2: --estimate reads the plan file through records.py, so it needs the key a sealed plan opens with.
+    path = signed(tmp_path, keys)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
+    record = capsys.readouterr().out.split("\nrecord: ")[1].split()[0]
+    code, said = est_cli(record, keys, capsys)
+    assert code == 0 and "runs nothing, sends nothing" in said.out, said.err
+    planfile.take_key()
+    code, said = est_cli(record, keys, capsys)
+    assert code == 2 and said.out == ""
+    (line,) = said.err.splitlines()
+    assert line.startswith("refuse: the plan for lab-001 is sealed and its key is not available here (file): "), line
 
 
 # --- what a profile must declare -------------------------------------------------------

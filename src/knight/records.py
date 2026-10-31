@@ -60,7 +60,9 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
 import re
+import stat
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,6 +89,8 @@ EVIDENCE, RUN, FACTS = "evidence", "run", "facts"
 RAW, LOOT = "raw", "loot"
 # A loot handle as loot.handle makes it.
 LOOT_HANDLE = re.compile(r"L-[0-9a-f]{12}")
+# The folder of an engagement's sealed plan files, and the kind a sealed plan names in its header (decision.PLAN).
+PLANS, PLAN = "plans", "plan"
 
 
 class RecordError(Exception):
@@ -144,6 +148,11 @@ def engagement_dir(engagement: str) -> Path:
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
         raise RecordError(f"engagement id {engagement!r} cannot name a folder")
     return home() / "engagements" / f"{engagement}.noindex"
+
+
+def plans_dir(engagement: str) -> Path:
+    """The folder that holds one engagement's sealed plan files, which only write_plan writes and read_plan reads."""
+    return engagement_dir(engagement) / PLANS
 
 
 def keys_dir(engagement: str) -> Path:
@@ -264,6 +273,178 @@ def keep_sealed(engagement: str, digest: str, data: bytes) -> Path:
     except FileExistsError:
         pass
     return path
+
+
+# --- plans --------------------------------------------------------------------------
+
+
+def plan_bytes(doc: dict[str, Any]) -> bytes:
+    """The plaintext a plan file seals: the plan document as indented JSON with sorted keys and a final newline.
+
+    decision.record_plan records its SHA-256 in the chain's `plan` entry, and read_plan opens the file only to it.
+    """
+    return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
+
+
+def _plan_name(doc: dict[str, Any]) -> str:
+    """`<plan hash>-<recorded inputs hash, 16 characters>.plan`.
+
+    The same plan can rest on recorded inputs that differ outside its hash (a new signature over the same scope, a
+    chain head moved by a refused call), so the name carries both hashes. The second is plan._hash over `recorded`.
+    """
+    sha = doc.get("sha256")
+    if not isinstance(sha, str) or not SHA256.fullmatch(sha):
+        raise RecordError(f"plan hash {sha!r} is not a SHA-256 in lower-case hexadecimal")
+    inputs = hashlib.sha256(json.dumps(doc["recorded"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return f"{sha}-{inputs[:16]}.plan"
+
+
+def _open_folder(parent_fd: int, name: str, where: Path) -> int:
+    """Open (creating if missing) an owner-only folder under parent_fd, never through a symbolic link."""
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as exc:
+        if os.path.islink(where):
+            raise RecordError(f"{where} is a symbolic link; plans are written only to a real folder") from exc
+        raise RecordError(f"cannot open {where}: {exc}") from exc
+    if os.fstat(fd).st_mode & 0o077:
+        os.close(fd)
+        raise RecordError(f"{where} can be read or written by other users; make it owner-only (chmod 700)")
+    return fd
+
+
+def write_plan(doc: dict[str, Any]) -> Path:
+    """Keep the plan sealed to its engagement's key under its hashes. The same plan is stored once; a different file at
+    that path is refused.
+
+    It seals with the writer card, so planning unwraps nothing; an engagement with no key gets one under file custody,
+    as its first run would (keystore.ensure, with the plan's recorded scope). Every folder and the file are opened
+    relative to an open folder with O_NOFOLLOW, so a symbolic link swapped in between a check and the write cannot
+    redirect it, and an existing path is read only if it is a regular file. A sealed object never repeats its bytes, so
+    a plan already there is opened and its plaintext compared: that one read unwraps the key.
+    """
+    engagement = doc["engagement"]
+    folder = plans_dir(engagement)
+    name = _plan_name(doc)
+    path = folder / name
+    data = plan_bytes(doc)
+    try:
+        keystore.ensure(engagement, scope=doc["recorded"]["scope"])
+    except (keystore.KeystoreError, audit.AuditError) as exc:
+        raise RecordError(f"nothing can be sealed for engagement {engagement!r}: {exc}") from exc
+    card = _card(engagement)
+    root = paths.private_dir(home())
+    fds: list[int] = []
+    try:
+        fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+        for level in (folder.parent.parent, folder.parent, folder):
+            fds.append(_open_folder(fds[-1], level.name, level))
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fds[-1])
+        except FileExistsError:
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1])
+            except OSError as exc:
+                raise RecordError(f"{path} is a symbolic link or cannot be read; refused") from exc
+            with os.fdopen(fd, "rb") as fh:
+                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    raise RecordError(f"{path} is not a regular file; refused") from None
+                blob = fh.read()
+            try:
+                open(engagement)._open(blob, PLAN, hashlib.sha256(data).hexdigest())
+            except evidence.EvidenceError:
+                raise RecordError(f"{path} exists and holds something other than this plan") from None
+            return path
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(_seal(card, PLAN, data))
+            fh.flush()
+            paths.flush(fh.fileno())
+        paths.fsync_dir(folder)
+    except OSError as exc:
+        raise RecordError(f"cannot write {path}: {exc}") from exc
+    finally:
+        for fd in fds:
+            os.close(fd)
+    return path
+
+
+def _plan_closed(engagement: str, entries: list[dict[str, Any]] | None = None) -> bool:
+    try:
+        return audit.closed_path(engagement).exists() or (entries is not None and audit.closed_entry(entries) is not None)
+    except audit.AuditError:
+        return False
+
+
+def read_plan(path: str | Path) -> Any:
+    """The plan document in the sealed plan file at `path`, opened only through the verified chain's `plan` entry that
+    names its file, and checked against the SHA-256 of the plaintext that entry holds.
+
+    The header names the engagement, so a copy opens anywhere under its own name; an edited header, a changed byte, a
+    renamed file, or another plan of the engagement under this one's name opens nothing. A plaintext plan is refused:
+    plans are read only sealed. Each refusal is one RecordError line.
+    """
+    path = Path(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise RecordError(f"cannot read plan {path}: it is not a regular file")
+            blob = fh.read()
+    except OSError as exc:
+        raise RecordError(f"cannot read plan {path}: {exc}") from exc
+    if blob.lstrip().startswith(b"{"):
+        raise RecordError(f"{path} is a plaintext plan; plans are read only sealed")
+    try:
+        _, header, _ = evidence._read_header(blob)
+    except evidence.EvidenceError as exc:
+        raise RecordError(f"{path} is not a sealed plan: {exc}") from exc
+    engagement = header.engagement
+    if not paths.safe_id(engagement):
+        raise RecordError(f"{path} is not a sealed plan: its header names engagement {engagement!r}, which cannot name a folder")
+    closed = f"engagement {engagement} is closed; its plans cannot be read"
+    if _plan_closed(engagement):
+        raise RecordError(closed)
+    entries = chain(engagement)
+    if _plan_closed(engagement, entries):
+        raise RecordError(closed)
+    reader = open(engagement)
+    prefix = f"the evidence key for {engagement} is unavailable"
+    try:
+        reader._keys()
+    except RecordError as exc:
+        message = str(exc)
+        if not message.startswith(prefix):
+            raise
+        try:
+            kind = keystore.custody_of(entries).kind
+        except keystore.KeystoreError:
+            kind = "unknown custody"
+        reason = message.removeprefix(prefix).removeprefix(":").strip()
+        raise RecordError(f"the plan for {engagement} is sealed and its key is not available here ({kind}): {reason}") from exc
+    hashes: list[str] = []
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") == PLAN and isinstance(data, dict) and data.get("file") == path.name:
+            sha = data.get("file_sha256")
+            if isinstance(sha, str) and SHA256.fullmatch(sha) and sha not in hashes:
+                hashes.append(sha)
+    raw: bytes | None = None
+    for sha in hashes:
+        try:
+            raw = reader._open(blob, PLAN, sha)
+            break
+        except evidence.EvidenceError:
+            continue
+    if raw is None:
+        raise RecordError(f"{path} does not open: it was changed, or is not the plan the chain names")
+    try:
+        return json.loads(raw)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise RecordError(f"cannot read plan {path}: {exc}") from exc
 
 
 def canonical_target(target: str) -> str:

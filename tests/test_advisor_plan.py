@@ -20,7 +20,7 @@ import childenv
 from fakeadvisor import Fake, ollama_reply
 from opabin import needs_opa
 
-from knight import advisor, audit, binding, cli, consult, decision, estimate, gate, notes, parse, plan, providers, run, scope
+from knight import advisor, audit, binding, cli, consult, decision, estimate, gate, notes, parse, plan, providers, records, run, scope
 from test_decision import docker, home  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -381,7 +381,7 @@ def test_check_reproduces_an_advised_plan_byte_for_byte_with_no_model_call(tmp_p
     path = plan.write(doc)
     decision.record_plan(doc, path.name, notes.for_plan(doc))
     monkeypatch.setattr(providers, "send", no_model)
-    stored = json.loads(path.read_text())
+    stored = records.read_plan(path)
     assert plan.check(stored, keys[1]) == []
     assert plan._assemble(stored["engagement"], stored["recorded"])["sha256"] == doc["sha256"]
     assert cli.main(["plan", "--check", str(path), "--pub", str(keys[1])]) == 0
@@ -426,6 +426,19 @@ def test_a_reply_written_in_after_the_call_fails_against_the_chain(tmp_path, key
 
 # The field's name, kept apart from its values so a secret scanner does not read them as a key.
 COST = "cost_key"
+
+
+@needs_opa
+def test_the_advisor_reply_is_sealed_in_the_plan_file(tmp_path, keys):
+    # Slice 2.2's exit test: the model's reply is kept in the plan file and nowhere else, so the file seals it.
+    sweep()
+    why = "a reason the model gave that only the plan file keeps"
+    doc = make(tmp_path, keys, gemma_says(job(why=why)))
+    assert why in json.dumps(doc)
+    path = plan.write(doc)
+    decision.record_plan(doc, path.name, notes.for_plan(doc))
+    assert why.encode() not in path.read_bytes()
+    assert records.read_plan(path) == doc
 
 
 @needs_opa
@@ -787,9 +800,9 @@ def test_knight_run_and_checking_an_unadvised_plan_never_load_a_model_client(tmp
     run_path = "from knight import cli, run, dispatch\ntry:\n    cli.main(['run', '--help'])\nexcept SystemExit:\n    pass"
     assert model_clients_after(run_path) == "[]"
     check = (
-        "import json\nfrom pathlib import Path\nfrom knight import cli, plan\n"
+        "from pathlib import Path\nfrom knight import cli, plan, records\n"
         f"assert cli.main(['plan', '--check', {str(path)!r}, '--pub', {str(keys[1])!r}]) == 0\n"
-        f"doc = json.loads(Path({str(path)!r}).read_text())\n"
+        f"doc = records.read_plan(Path({str(path)!r}))\n"
         f"assert plan.check(doc, Path({str(keys[1])!r})) == [] and plan.against_chain(doc)['problems'] == []"
     )
     assert model_clients_after(check) == "[]"

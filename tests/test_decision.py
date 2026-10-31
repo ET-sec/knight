@@ -10,8 +10,9 @@ import yaml
 from opabin import needs_opa
 
 import dockerargv
+import planfile
 import sealed
-from knight import audit, binding, cli, decision, gate, plan, run, scope, records
+from knight import audit, binding, cli, decision, gate, keystore, plan, run, scope, records
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -111,8 +112,10 @@ def test_knight_plan_records_its_decision_in_the_audit_chain(home, tmp_path, key
     path = signed(tmp_path, keys, targets=["b.lab.test", "a.lab.test"])
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
     out = capsys.readouterr().out
-    assert "decision record: audit chain entry 0" in out
-    (entry,) = audit.read("lab-001")
+    # The engagement's first plan makes its evidence key, so the key's entry comes first.
+    assert "decision record: audit chain entry 1" in out
+    key, entry = audit.read("lab-001")
+    assert key["kind"] == "evidence_key"
     data = entry["data"]
     assert entry["kind"] == "plan" and data["chain_head"] is None and data["selected"] == "scout/naabu/top100/a.lab.test"
     assert [(c["rank"], c["target"]) for c in data["candidates"]] == [(1, "a.lab.test"), (2, "b.lab.test")]
@@ -153,8 +156,8 @@ def test_planning_twice_is_fine_because_a_plan_record_changes_nothing(home, tmp_
     path = signed(tmp_path, keys)
     for _ in range(2):
         assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
-    assert kinds() == ["plan", "plan"]
-    plans = sorted((home / "plans" / "lab-001").iterdir())
+    assert kinds() == ["evidence_key", "plan", "plan"]
+    plans = sorted(records.plans_dir("lab-001").iterdir())
     capsys.readouterr()
     for p in plans:
         assert cli.main(["plan", "--check", str(p), "--pub", str(keys[1])]) == 0
@@ -182,14 +185,14 @@ def test_a_planned_call_is_claimed_then_run_and_both_are_recorded(home, tmp_path
     assert result.status == "done", result.reasons
     entries = audit.read("lab-001")
     # The claim sits inside the call's one start entry, its commit, with the run and daemon beside it.
-    # The engagement's evidence key lands at its first call, right after the plan.
-    assert [e["kind"] for e in entries] == ["plan", "evidence_key", "call_started", "call"]
-    assert entries[2]["data"]["claim"] == {"plan_sha256": doc["sha256"], "plan_entry": 0, "rank": 1, "key": "scout/naabu", "target": calls[0]["target"]}
+    # The engagement's evidence key lands at its first plan, right before the plan record.
+    assert [e["kind"] for e in entries] == ["evidence_key", "plan", "call_started", "call"]
+    assert entries[2]["data"]["claim"] == {"plan_sha256": doc["sha256"], "plan_entry": 1, "rank": 1, "key": "scout/naabu", "target": calls[0]["target"]}
     assert entries[2]["data"]["run_id"] == "r9" and entries[2]["data"]["daemon"] == DAEMON
     # The start names the plan record its claim was checked against, so it is the plan's own work.
-    assert entries[2]["data"]["plan"] == entries[3]["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
+    assert entries[2]["data"]["plan"] == entries[3]["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 1}
     record = sealed.body(records.run_dir("lab-001", "r9") / entries[3]["data"]["record"])
-    assert record["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
+    assert record["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 1}
     assert "plan_sha256" not in record["call"] and "rank" not in record["call"]
 
 
@@ -217,7 +220,7 @@ def test_a_planned_job_runs_once(home, tmp_path, keys, capsys, docker):
     assert run.execute(calls[0], verified, keys[1]).status == "done"
     again = run.execute(calls[0], verified, keys[1])
     assert again.status == "refused" and "already claimed at entry 2 by run r9" in again.reasons[0]
-    assert kinds() == ["plan", "evidence_key", "call_started", "call", "call"]
+    assert kinds() == ["evidence_key", "plan", "call_started", "call", "call"]
 
 
 def test_two_runs_racing_for_one_planned_job_claim_it_once(home, tmp_path, keys, capsys, docker, monkeypatch):
@@ -272,7 +275,7 @@ def test_legacy_two_claims_racing_for_one_planned_job_through_decision_claim_cla
     for t in threads:
         t.join()
     assert len(won) == 1 and len(lost) == 7
-    assert audit.verify(audit.chain_path("lab-001")) == 2
+    assert audit.verify(audit.chain_path("lab-001")) == 3
 
 
 @pytest.mark.parametrize(
@@ -327,11 +330,11 @@ def test_a_halt_and_resume_make_the_plan_stale(home, tmp_path, keys, capsys, doc
 def test_a_stale_plan_names_the_claims_and_calls_but_not_plan_records(home, tmp_path, keys, capsys, docker):
     path, _, calls = planned(tmp_path, keys, capsys)
     run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
-    (first,) = sorted((home / "plans" / "lab-001").iterdir())
+    (first,) = sorted(records.plans_dir("lab-001").iterdir())
     assert cli.main(["plan", "--check", str(first), "--pub", str(keys[1])]) == 3
     out = capsys.readouterr().out
     assert "stale: the audit chain has 2 entries newer than this plan" in out
-    assert "entry 0: plan" in out and "entry 1: evidence_key (changes no fact)" in out
+    assert "entry 0: evidence_key (changes no fact)" in out and "entry 1: plan" in out
     assert "entry 2: call_started scout naabu" in out and "claims " in out and "entry 3: call done scout naabu" in out
 
 
@@ -385,9 +388,9 @@ def test_audit_decisions_shows_every_candidate_and_what_became_of_it(home, tmp_p
 
 def test_a_claim_without_its_call_shows_as_claimed(home, tmp_path, keys, capsys):
     _, doc, _ = planned(tmp_path, keys, capsys)
-    committed(doc["sha256"], 0, 1)
+    committed(doc["sha256"], 1, 1)
     assert cli.main(["audit", "decisions", "lab-001"]) == 0
-    assert "claimed by run r9 (entry 1)" in capsys.readouterr().out
+    assert "claimed by run r9 (entry 2)" in capsys.readouterr().out
 
 
 def test_audit_attempts_lists_every_call_with_its_plan(home, tmp_path, keys, capsys, docker):
@@ -427,6 +430,21 @@ def test_audit_show_names_plans_and_claims(home, tmp_path, keys, capsys):
     assert cli.main(["audit", "show", "lab-001"]) == 0
     out = capsys.readouterr().out
     assert f"{doc['sha256']} selected {doc['selected']}" in out and f"{doc['sha256'][:12]} rank 1 run r9" in out
+
+
+def test_a_claim_needs_no_plan_file_and_no_plan_key(home, tmp_path, keys, capsys, docker):
+    # Slice 2.2 pin: a planned call is checked against the plan's chain record, never its file, so it runs with the
+    # plan file gone and no key here that could open one.
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    (record,) = [e for e in audit.read("lab-001") if e["kind"] == "plan"]
+    (plan_file,) = home.rglob(record["data"]["file"])
+    plan_file.unlink()
+    if keystore.FileCustody.path().exists():
+        planfile.take_key()
+    result = run.execute(dict(calls[0]), scope.verify(path, keys[1]), keys[1])
+    assert result.status == "done", result.reasons
+    (started,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call_started"]
+    assert started["plan"]["sha256"] == doc["sha256"] and started["plan"]["rank"] == calls[0]["rank"] and started["claim"]
 
 
 def test_a_refusing_check_leaves_the_chain_untouched(home):
@@ -527,7 +545,7 @@ def test_a_profile_refusal_keeps_its_plan_in_the_attempt_log(home, tmp_path, key
 
 def test_plan_records_that_disagree_refuse_every_claim(home, tmp_path, keys, capsys):
     path, doc, calls = planned(tmp_path, keys, capsys)
-    forged = dict(audit.read("lab-001")[0]["data"])
+    forged = dict(audit.read("lab-001")[1]["data"])
     forged["candidates"] = [{**forged["candidates"][0], "target": "evil.lab.test"}]
     audit.append("lab-001", "plan", forged)
     with pytest.raises(decision.DecisionError, match="that disagree"):
@@ -551,7 +569,7 @@ def test_a_negative_chain_head_is_refused(home):
 
 def test_inputs_compare_as_json(home, tmp_path, keys, capsys):
     path, doc, calls = planned(tmp_path, keys, capsys)
-    entry = audit.read("lab-001")[0]
+    entry = audit.read("lab-001")[1]
     assert decision._same({"n": 1}, {"n": 1}) and not decision._same({"n": True}, {"n": 1}) and not decision._same(80, 80.0)
     with pytest.raises(decision.DecisionError, match="in inputs"):
         decision.claim({**calls[0], "inputs": {"port_profile": True}}, {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]))
@@ -588,8 +606,8 @@ def test_check_lists_plan_and_claim_lines_in_full(home, tmp_path, keys, capsys):
     path, doc, calls = planned(tmp_path, keys, capsys)
     decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]))
     lines = plan._newer(audit.read("lab-001"))
-    assert lines[0] == f"entry 0: plan {doc['sha256'][:12]} (recording a plan changes nothing)"
-    assert lines[1] == f"entry 1: plan_claim {doc['sha256'][:12]} rank 1 run r9"
+    assert lines[1] == f"entry 1: plan {doc['sha256'][:12]} (recording a plan changes nothing)"
+    assert lines[2] == f"entry 2: plan_claim {doc['sha256'][:12]} rank 1 run r9"
 
 
 def test_check_says_so_when_the_chain_disappears_while_read(home, tmp_path, keys, monkeypatch):
@@ -605,9 +623,9 @@ def test_check_says_so_when_the_chain_disappears_while_read(home, tmp_path, keys
 
 def test_planning_while_a_claimed_job_runs_is_refused_until_it_finishes_or_a_halt(home, tmp_path, keys, capsys):
     path, doc, _ = planned(tmp_path, keys, capsys)
-    committed(doc["sha256"], 0, 1)
+    committed(doc["sha256"], 1, 1)
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
-    assert "claimed work is still running (entry 1)" in capsys.readouterr().err
+    assert "claimed work is still running (entry 2)" in capsys.readouterr().err
     audit.halt("lab-001", "drill", "tester")
     audit.resume("lab-001", "operator", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
@@ -643,18 +661,18 @@ def test_planning_refused_by_an_open_claim_says_its_halt_must_reach_the_claims_d
     # Failed before its fix: the refusal still said "or halt", but a halt closes a claim only when it
     # reaches the claim's daemon, so an operator whose daemon did not answer halted again and again to no effect.
     path, doc, _ = planned(tmp_path, keys, capsys)
-    committed(doc["sha256"], 0, 1)
+    committed(doc["sha256"], 1, 1)
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
     err = capsys.readouterr().err
-    assert f"claimed work is still running (entry 1); wait for it to finish, or halt once the Docker daemon it runs on (test at {DAEMON['host']}) answers, then plan again" in err
+    assert f"claimed work is still running (entry 2); wait for it to finish, or halt once the Docker daemon it runs on (test at {DAEMON['host']}) answers, then plan again" in err
 
 
 def test_a_claim_whose_call_was_not_stopped_stays_open_until_a_halt(home, tmp_path, keys, capsys):
     # Failed before its fix: a call entry closed its claim even when it said a container of the call may
     # still run, so a new plan could fire the same job again while the first container ran.
     path, doc, _ = planned(tmp_path, keys, capsys)
-    claimed = committed(doc["sha256"], 0, 1)
-    audit.append("lab-001", "call", {"status": "failed", "unstopped": True, "plan": {"sha256": doc["sha256"], "rank": 1, "entry": 0}, "start_entry": claimed["seq"]})
+    claimed = committed(doc["sha256"], 1, 1)
+    audit.append("lab-001", "call", {"status": "failed", "unstopped": True, "plan": {"sha256": doc["sha256"], "rank": 1, "entry": 1}, "start_entry": claimed["seq"]})
     assert [c["seq"] for c in decision.open_claims(audit.read("lab-001"))] == [claimed["seq"]]
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
     assert f"claimed work is still running (entry {claimed['seq']})" in capsys.readouterr().err
@@ -691,8 +709,8 @@ def test_a_job_still_running_under_an_older_plan_record_is_not_claimed_again(hom
     verified = scope.verify(path, keys[1])
     decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, verified)
     # A newer record of the same plan, written past the guard in record_plan.
-    audit.append("lab-001", "plan", dict(audit.read("lab-001")[0]["data"], chain_head={"seq": 1, "hash": audit.read("lab-001")[1]["hash"]}))
-    with pytest.raises(decision.DecisionError, match="still running under the claim at entry 1"):
+    audit.append("lab-001", "plan", dict(audit.read("lab-001")[1]["data"], chain_head={"seq": 2, "hash": audit.read("lab-001")[2]["hash"]}))
+    with pytest.raises(decision.DecisionError, match="still running under the claim at entry 2"):
         decision.claim({**calls[0], "run_id": "r2"}, {"sha256": doc["sha256"], "rank": 1}, verified)
 
 
@@ -756,9 +774,9 @@ def test_a_rank_claimed_in_either_shape_cannot_be_claimed_again(home, tmp_path, 
     path, doc, calls = planned(tmp_path, keys, capsys)
     verified = scope.verify(path, keys[1])
     ref = {"sha256": doc["sha256"], "rank": 1}
-    first = decision.claim(calls[0], ref, verified, daemon=DAEMON) if shape == "plan_claim" else committed(doc["sha256"], 0, 1)
+    first = decision.claim(calls[0], ref, verified, daemon=DAEMON) if shape == "plan_claim" else committed(doc["sha256"], 1, 1)
     # The first call finished, so only the already-claimed rule can refuse the second.
-    audit.append("lab-001", "call", {"status": "done", "run_id": "r9", "plan": {"sha256": doc["sha256"], "rank": 1, "entry": 0}, "start_entry": first["seq"]})
+    audit.append("lab-001", "call", {"status": "done", "run_id": "r9", "plan": {"sha256": doc["sha256"], "rank": 1, "entry": 1}, "start_entry": first["seq"]})
     assert decision.open_claims(audit.read("lab-001")) == []
     with pytest.raises(decision.DecisionError, match=f"plan {doc['sha256'][:12]} rank 1 was already claimed at entry {first['seq']} by run r9; plan again to retry"):
         decision.claim({**calls[0], "run_id": "r2"}, ref, verified)
@@ -818,13 +836,13 @@ def test_old_and_new_chains_with_one_story_read_alike(home, shape):
 def test_the_chain_views_show_a_claim_and_a_spend_inside_a_start(home, tmp_path, keys, capsys):
     # audit show, audit decisions and plan check read a claim and a spend through the same views in either shape.
     path, doc, calls = planned(tmp_path, keys, capsys)
-    start = committed(doc["sha256"], 0, 1, nonce="n1")
+    start = committed(doc["sha256"], 1, 1, nonce="n1")
     assert cli.main(["audit", "show", "lab-001"]) == 0
     assert f"scout/naabu run r9 on test; claims {doc['sha256'][:12]} rank 1; spends approval nonce n1" in capsys.readouterr().out
     assert cli.main(["audit", "decisions", "lab-001"]) == 0
     assert f"claimed by run r9 (entry {start['seq']})" in capsys.readouterr().out
     lines = plan._newer(audit.read("lab-001"))
-    assert lines[1] == f"entry 1: call_started scout naabu juice-shop.lab.test; claims {doc['sha256'][:12]} rank 1 run r9"
+    assert lines[2] == f"entry 2: call_started scout naabu juice-shop.lab.test; claims {doc['sha256'][:12]} rank 1 run r9"
 
 
 # --- review findings, round two mutants ------------------------------------------------
@@ -854,7 +872,7 @@ def test_passkey_bookkeeping_does_not_make_a_plan_stale(home):
 @pytest.mark.parametrize("field", ["scope_sha256", "selected"])
 def test_records_that_disagree_on_any_field_refuse(home, tmp_path, keys, capsys, field):
     path, doc, calls = planned(tmp_path, keys, capsys)
-    audit.append("lab-001", "plan", dict(audit.read("lab-001")[0]["data"], **{field: "forged"}))
+    audit.append("lab-001", "plan", dict(audit.read("lab-001")[1]["data"], **{field: "forged"}))
     with pytest.raises(decision.DecisionError, match="that disagree"):
         decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]))
 
@@ -873,7 +891,7 @@ def test_a_rank_claimed_under_an_older_record_can_be_claimed_under_a_newer_one(h
     audit.resume("lab-001", "operator", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
     _, again, calls2 = planned(tmp_path, keys, capsys, run_id="r10")
     assert again["sha256"] == doc["sha256"]
-    assert decision.claim(calls2[0], {"sha256": doc["sha256"], "rank": 1}, verified)["data"]["plan_entry"] == 4
+    assert decision.claim(calls2[0], {"sha256": doc["sha256"], "rank": 1}, verified)["data"]["plan_entry"] == 5
 
 
 def test_a_candidate_with_integer_inputs_does_not_match_true(home, tmp_path, keys):

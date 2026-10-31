@@ -374,10 +374,7 @@ def _approve(args: argparse.Namespace) -> int:
             raise batch.BatchError("--plan needs --pub and --run-id")
         # The signed scope as is: the plan was made from it, and batch.sign checks the halt itself.
         verified = scope.verify(Path(args.scope), Path(args.pub))
-        try:
-            doc = json.loads(Path(args.plan).read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
-            raise batch.BatchError(f"cannot read plan {args.plan}: {exc}") from exc
+        doc = _read_plan(args.plan)
         if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
             raise batch.BatchError("this scope does not accept the key file alone; drop --no-passkey")
         signer = None if args.no_passkey else _signer(args)
@@ -1197,10 +1194,8 @@ def _verify_findings(args: argparse.Namespace) -> int:
 
 
 def _read_plan(path: str) -> dict:
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
-        raise plan.PlanError(f"cannot read plan {path}: {exc}") from exc
+    """The plan in a sealed plan file, opened through records.py, the one plan reader; it refuses with one line."""
+    return records.read_plan(path)
 
 
 def _plan(args: argparse.Namespace) -> int:

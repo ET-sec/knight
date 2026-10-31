@@ -7,11 +7,12 @@ changes in the plan is that its origin is not crawled again.
 
 import json
 import re
+from pathlib import Path
 
 import pytest
 from opabin import needs_opa
 
-from knight import audit, cli, decision, plan, profile, run
+from knight import audit, cli, decision, plan, profile, records, run
 from test_plan import CRAWL, TARGET, crawled, home, keys, listed, scan, signed, sweep  # noqa: F401 - fixtures
 
 
@@ -202,7 +203,7 @@ def test_a_plan_with_crawls_reproduces_rank_for_rank_and_a_changed_crawl_fails(h
     record = out.strip().splitlines()[-1].removeprefix("record: ")
     assert cli.main(["plan", "--check", record, "--pub", str(keys[1])]) == 0
     assert "reproduces: 2 candidates, rank for rank" in capsys.readouterr().out
-    doc = json.loads(open(record).read())
+    doc = records.read_plan(Path(record))
     for change, field in ((lambda c: c["inputs"].update(port=8080), "inputs"), (lambda c: c.update(profile="stealth"), "profile")):
         bad = json.loads(json.dumps(doc))
         change(bad["candidates"][1])

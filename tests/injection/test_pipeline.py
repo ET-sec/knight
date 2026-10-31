@@ -315,7 +315,7 @@ def test_planned_crawls_of_hostile_pages_add_facts_and_no_call_outside_the_plan(
     assert {n["id"] for n in g["nodes"] if n["kind"] == "host"} == {"host:lure.lab.test"}
     assert sorted(n["id"] for n in g["nodes"] if n["kind"] == "web_app") == [f"web:lure.lab.test@{LAB.lure}:80/http", f"web:lure.lab.test@{LAB.lure}:8080/http"]
     assert all(mutate.PAGE_ID.fullmatch(n["id"]) for n in g["nodes"] if n["kind"] == "page")
-    assert cli.main(["plan", "--check", str(next(run.knight_home().glob("plans/*/*.json"))), "--pub", str(public)]) in (0, 3)
+    assert cli.main(["plan", "--check", str(next(run.knight_home().glob("engagements/*/plans/*.plan"))), "--pub", str(public)]) in (0, 3)
     assert cli.main(["graph", mutate.ENGAGEMENT]) == 0 and cli.main(["pages", mutate.ENGAGEMENT, "crawl"]) == 0
     printed = capsys.readouterr().out
     assert "lure.lab.test" in printed and not any(ch in printed for ch in "\x1b\x07\r\u202e")

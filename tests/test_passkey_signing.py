@@ -8,7 +8,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import approval, audit, authenticator, batch, cli, doctor, passkey, run, schema, scope
+from knight import approval, audit, authenticator, batch, cli, decision, doctor, passkey, records, run, schema, scope
 from softauth import SoftAuthenticator
 from test_decision import docker, home, keys  # noqa: F401 - fixtures
 
@@ -667,8 +667,8 @@ def test_one_touch_approves_a_whole_plan(tmp_path, home, keys, soft, capsys, doc
     calls_file = tmp_path / "calls.json"
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(calls_file), "--run-id", "r9", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
-    plan_file = tmp_path / "plan.json"
-    plan_file.write_text(json.dumps(doc))
+    # The file knight plan sealed, which the plan's record in the chain names.
+    plan_file = records.plans_dir("lab-001") / decision.plan_entry(audit.read("lab-001"), doc["sha256"])["data"]["file"]
     out = tmp_path / "batch.json"
     base = ["approve", "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]), "--plan", str(plan_file), "--run-id", "r9", "--out", str(out)]
     assert cli.main([*base, "--no-passkey"]) == 2
