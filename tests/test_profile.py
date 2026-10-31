@@ -339,3 +339,17 @@ def test_an_osint_profile_takes_no_class_but_runc(tmp_path, tool):
         assert str(refused.value) == f"isolation {name!r} is refused in the osint lane, which runs every source under runc"
     with pytest.raises(profile.ProfileError, match=r"^isolation 'kata' must be one of runc, gvisor and vm$"):
         profile.load("osint", tool, _osint_root(tmp_path / "kata", tool, "kata"))
+
+
+@pytest.mark.parametrize("name", ["gvisor", "vm"])
+@pytest.mark.parametrize("lane", ["scout", "web"])
+def test_a_class_above_runc_is_refused_in_the_osint_lane_alone(lane, name):
+    # profile.validate's runc rule is the osint lane's alone: a scout or web profile may name gvisor or vm at load,
+    # and the run loop judges the class there (container.class_refusal), so the rule widened to another lane refuses
+    # a profile it should load.
+    file = {"scout": "nmap", "web": "zap.baseline"}[lane]
+    data = yaml.safe_load((ROOT / "profiles" / lane / f"{file}.yaml").read_text())
+    profile.validate(dict(data, isolation=name), lane, data["tool"])
+    osint = yaml.safe_load((ROOT / "profiles" / "osint" / "rdap.yaml").read_text())
+    with pytest.raises(profile.ProfileError, match="refused in the osint lane"):
+        profile.validate(dict(osint, isolation=name), "osint", "rdap")
