@@ -151,6 +151,7 @@ command of one call goes to the one daemon its backend names with `--host`
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -243,26 +244,39 @@ def store_evidence(engagement: str, data: bytes) -> str:
 def check_input_members(prof: profile.Profile, values: dict[str, Any]) -> str | None:
     """Why a member the call hands the tool does not match the hash its sha256 input pins, or None when each one does.
 
-    A member lives under the Knight home at `inputs/<its pinned hex>`. Its size is read from the open file before
-    any byte is, and at most its input's max_bytes plus one bytes are read and hashed, so a large file is never held.
+    A member lives under the Knight home at `inputs/<its pinned hex>`. It is opened without following a symlink, and
+    its type and size are read from the open descriptor before any file object is made or any byte is read, so a
+    directory, a pipe or a symlink is refused and its descriptor closed. At most its input's max_bytes plus one bytes
+    are read and hashed, so a large file is never held.
     """
     for name, spec in prof.data["inputs"].items():
         if spec["type"] != "sha256":
             continue
         pin, cap = values[name], spec["max_bytes"]
+        not_regular = f"input {name}: the member inputs/{pin} is not a regular file"
         try:
             # Nonblocking, so a pipe planted in the file's place is refused below instead of hanging the open.
-            fd = os.open(paths.home() / "inputs" / pin, os.O_RDONLY | os.O_NONBLOCK)
+            fd = os.open(paths.home() / "inputs" / pin, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         except FileNotFoundError:
             return f"input {name}: no member file inputs/{pin} under the Knight home for its pinned hash"
         except OSError as exc:
+            # O_NOFOLLOW refuses a symlink with ELOOP.
+            if exc.errno == errno.ELOOP:
+                return not_regular
             return f"input {name}: the member file inputs/{pin} could not be opened: {exc}"
-        with os.fdopen(fd, "rb") as handle:
+        handle = None
+        try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
-                return f"input {name}: the member inputs/{pin} is not a regular file"
+                return not_regular
             if info.st_size > cap:
                 return f"input {name}: the member inputs/{pin} is {info.st_size} bytes, larger than its {cap} byte cap"
+            handle = os.fdopen(fd, "rb")
+        finally:
+            # Until the file object owns the descriptor, every way out closes it here.
+            if handle is None:
+                os.close(fd)
+        with handle:
             data = handle.read(cap + 1)
         if len(data) > cap:
             return f"input {name}: the member inputs/{pin} grew past its {cap} byte cap while it was read"
@@ -287,8 +301,8 @@ def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]
 
     Every frame is read before any member is returned, so a violation anywhere in the stream leaves nothing to store.
     Raises frames.FrameError for any violation the reader finds, and with two reasons of the harness's own: `status`
-    when the final frame's exit status is not the process's exit code, and `missing` when a profile with a parser got
-    no member for it to read.
+    when the final frame's exit status is not the process's exit code, and `missing` when a tool that exited 0 under a
+    profile with a parser wrote no member for it to read. _execute reads the frames of a tool that exited 0 only.
     """
     items = list(frames.read(io.BytesIO(proc.stdout), prof.output_manifest or {}))
     end = items[-1]
@@ -296,7 +310,7 @@ def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]
         claimed = end.status if isinstance(end, frames.End) else None
         raise frames.FrameError("status", f"the final frame says the tool exited with {claimed}, the process exited with {proc.returncode}")
     members = [item for item in items if isinstance(item, frames.Member)]
-    if prof.data.get("parser") and not members:
+    if prof.data.get("parser") and not members and proc.returncode == 0:
         raise frames.FrameError("missing", "the stream carried no member for the profile's parser to read")
     return members
 
@@ -1445,10 +1459,11 @@ def _execute(
         result.record = write_record(result, extra)
         return result
     # A tool that declares `output` writes its members in frames: all are read and verified before any is stored or
-    # parsed, and a violation fails the call as the tool's with nothing stored, whatever its exit code.
+    # parsed, and a violation fails the call as the tool's with nothing stored. A framed tool that exited non-zero, was
+    # killed or never started under docker run is classed by that exit below, and its frames are never read or stored.
     extra["output"] = "unwrapped" if prof.output_manifest is None else "framed"
     members: list[frames.Member] | None = None
-    if prof.output_manifest is not None:
+    if prof.output_manifest is not None and proc.returncode == 0:
         try:
             members = read_members(prof, proc)
         except frames.FrameError as exc:
@@ -1461,9 +1476,9 @@ def _execute(
     result = Result("done" if proc.returncode == 0 else "failed", call, argv=argv, exit_code=proc.returncode)
     # What the parser reads: the whole output, or the one member a profile with a parser declares.
     output = proc.stdout if members is None else (members[0].data if members else b"")
-    if members is None:
+    if prof.output_manifest is None:
         result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
-    else:
+    elif members is not None:
         extra["members"] = store_members(call["engagement"], members)
         result.evidence_sha256 = members[0].sha256 if members else None
     if proc.stderr:

@@ -1791,6 +1791,28 @@ def test_an_input_member_with_a_wrong_hash_never_starts_the_tool(verified, home,
     assert fake.runs == [] and fake.events == []
 
 
+@pytest.mark.parametrize("kind", ["directory", "fifo", "symlink"])
+def test_an_input_member_that_is_not_a_regular_file_never_starts_the_tool(verified, home, monkeypatch, kind):
+    # The member is checked from its open descriptor before any file object is made, and a symlink is never followed,
+    # so each of these is the harness's own refusal with nothing started.
+    fake = _hashed_nmap(monkeypatch, cap=len(WORDS))
+    pin = hashlib.sha256(WORDS).hexdigest()
+    (home / "inputs").mkdir(parents=True)
+    held = home / "inputs" / pin
+    if kind == "directory":
+        held.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(held)
+    else:
+        (home / "words").write_bytes(WORDS)
+        held.symlink_to(home / "words")
+    result = run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
+    assert result.status == "failed", result.reasons
+    assert "is not a regular file" in result.reasons[0] and "wordlist" in result.reasons[0]
+    assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
+    assert fake.runs == [] and fake.events == []
+
+
 def test_an_input_member_that_matches_its_hash_reaches_the_tool(verified, home, monkeypatch):
     fake = _hashed_nmap(monkeypatch, cap=len(WORDS))
     pin = hashlib.sha256(WORDS).hexdigest()
@@ -1882,6 +1904,32 @@ def test_a_manifest_violation_writes_no_tool_text_to_the_chain(verified, home, m
     assert entry["reasons"] == result.reasons and entry["reason_code"] == run.OUTPUT_MANIFEST
     assert "knightcanary36sealme" not in audit.chain_path("lab-001").read_text()
     assert any("knightcanary36sealme" in line for line in sealed.body(result.record)["detail"])
+
+
+@pytest.mark.parametrize(
+    ("code", "written", "kind", "klass"),
+    [
+        (1, b"", "tool_exit", failure.TOOL),
+        (1, fakebackend.framed([("scan.xml", MEMBER)], status=1), "tool_exit", failure.TOOL),
+        (137, GOOD[:HEADER], "tool_exit", failure.TOOL),
+        (125, b"", "docker", failure.INFRA_TRANSIENT),
+        (126, b"", "docker", failure.INFRA_TRANSIENT),
+        (127, b"", "docker", failure.INFRA_TRANSIENT),
+    ],
+    ids=["exit-1-no-member", "exit-1-whole-stream", "killed", "docker-125", "docker-126", "docker-127"],
+)
+def test_a_framed_call_that_exits_non_zero_keeps_its_exit_class(verified, home, monkeypatch, code, written, kind, klass):
+    # The exit is classed before any frame is read, so a tool that failed, was killed or never started under docker run
+    # is recorded as that, never as a broken manifest, and nothing of its stream is stored.
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: (code, written, b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code
+    assert _failure(result) == kind and result.failure_class == klass
+    assert result.reasons[0].startswith(f"tool exited with {code}")
+    assert result.evidence_sha256 is None and result.assets is None
+    body = sealed.body(result.record)
+    assert body["output"] == "framed" and "members" not in body
 
 
 def _files(*roots):
