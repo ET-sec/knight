@@ -694,3 +694,42 @@ def test_a_bake_on_a_hung_daemon_is_an_image_error(tmp_path, monkeypatch):
     with pytest.raises(images.ImageError, match=rf"took longer than {daemons.INSPECT_SECONDS} seconds") as caught:
         images.bake("box", tmp_path, daemon=daemons.Daemon("knight-re", RE_DAEMON))
     assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)
+
+
+# --- An id the daemon fails to give is never read as a missing image -------------------
+# The first test below failed before images.image_id told Docker's "No such image" apart from any other failure.
+
+DOWN = "Cannot connect to the Docker daemon at unix:///knight-test/docker.sock. Is the docker daemon running?"
+
+
+def _inspect_fails(monkeypatch, stderr):
+    """A docker command line whose `image inspect --format {{.Id}}` exits 1 with `stderr`."""
+
+    def inspect(cmd, **kw):
+        assert dockerargv.args(cmd) == ["image", "inspect", "--format", "{{.Id}}", "knight-box:test"], cmd
+        assert kw.get("timeout") == daemons.INSPECT_SECONDS
+        return subprocess.CompletedProcess(cmd, 1, "", stderr)
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", inspect)
+
+
+@pytest.mark.parametrize(("stderr", "said"), [
+    (DOWN + "\n", DOWN),
+    ("Error response from daemon: context deadline exceeded\n", "Error response from daemon: context deadline exceeded"),
+    ("", "no reason given"),
+], ids=["down", "deadline", "silent"])
+def test_an_id_read_the_daemon_fails_raises_rather_than_read_as_no_image(monkeypatch, stderr, said):
+    # A daemon that fails between images.ready and the id read did not say it lacks the image, so its failure is a
+    # DaemonError, which the run loop refuses as infra_transient, never a None that a done call records as a null id.
+    _inspect_fails(monkeypatch, stderr)
+    daemon = daemons.lanes()
+    with pytest.raises(daemons.DaemonError) as failed:
+        images.image_id("knight-box:test", daemon=daemon)
+    assert str(failed.value) == f"the Docker daemon {daemon.name} at {daemon.host} could not give the id of knight-box:test: {said}"
+
+
+@pytest.mark.parametrize("stderr", ["Error: No such image: knight-box:test\n", "Error response from daemon: No such image: knight-box:test\n"])
+def test_only_dockers_no_such_image_reads_as_no_id(monkeypatch, stderr):
+    _inspect_fails(monkeypatch, stderr)
+    assert images.image_id("knight-box:test", daemon=daemons.lanes()) is None

@@ -324,7 +324,8 @@ class Backend(Protocol):
 
         The daemon's own word, asked before the run: it says which image the daemon held then, never what ran,
         and a container still runs by its image's name. Raises images.ImageError when the daemon does not answer in time
-        or gives an id that is not sha256:<64 hexadecimal characters>.
+        or gives an id that is not sha256:<64 hexadecimal characters>, and daemons.DaemonError when it fails in any way
+        other than saying it has no such image.
         """
         ...
 

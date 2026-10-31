@@ -62,6 +62,7 @@ REAL_WHICH = shutil.which
 # Taken before any fixture stands in for them, for the tests that run the real guard start and the real subnet reading.
 REAL_GUARD_START = guard.start
 REAL_LAB_SUBNETS = container.Docker.lab_subnets
+REAL_IMAGE_ID = run.images.image_id
 
 
 def only_docker(name):
@@ -3113,6 +3114,30 @@ def test_an_image_id_the_daemon_cannot_give_refuses_the_call_before_any_containe
     result = run.execute(dict(SCAN, tool="naabu"), verified[0], verified[2])
     assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL and result.reasons == [why]
     assert fake.runs == [] and fake.events == [] and _claims() == []
+    assert "image_id" not in json.loads(sealed.text(result.record))
+
+
+@needs_opa
+def test_an_image_id_read_the_daemon_fails_refuses_the_call_as_transient(verified, home, docker, monkeypatch):
+    # The real images.image_id on Docker's backend: a daemon that answers an id read with an error other than Docker's
+    # "No such image" (here it stopped answering after the images were ready) refuses the call as infra_transient,
+    # before the claim and any container, instead of recording null ids on a call that then runs.
+    monkeypatch.setattr(run.images, "image_id", REAL_IMAGE_ID)
+    down = "Cannot connect to the Docker daemon at unix:///knight-test/docker.sock. Is the docker daemon running?"
+
+    def inspect(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/docker" and dockerargv.args(cmd)[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
+            docker.calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, "", down + "\n")
+        return docker(cmd, **kwargs)
+
+    monkeypatch.setattr(run.subprocess, "run", inspect)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    daemon = daemons.lanes()
+    assert result.status == "refused" and result.failure_class == failure.INFRA_TRANSIENT, (result.status, result.reasons)
+    assert result.reasons == [f"the Docker daemon {daemon.name} at {daemon.host} could not give the id of knight-nmap:test: {down}"]
+    assert [dockerargv.args(c)[-1] for c in docker.calls] == ["knight-nmap:test"]
+    assert _claims() == [] and docker.guard_events == []
     assert "image_id" not in json.loads(sealed.text(result.record))
 
 
