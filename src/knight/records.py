@@ -435,9 +435,10 @@ def write_plan(doc: dict[str, Any]) -> tuple[Path, tuple[int, int] | None]:
     (`plan_key`), and an engagement with none here is refused. The plan is sealed in memory first, then
     written to a temporary name in the plans folder, flushed, and linked to the plan's name, which a link never
     replaces; the temporary name is removed whatever happens, so a write cut short leaves nothing at the plan's name.
-    The folder is flushed through the descriptor held for it. Every folder and the file are opened relative to an open
-    folder with O_NOFOLLOW, so a symbolic link swapped in between a check and the write cannot redirect it. A file
-    already at the plan's name is judged by the chain (`_plan_kept`), never opened.
+    The folder is flushed through the descriptor held for it, and when that fails the name this call linked is removed
+    too. Every folder and the file are opened relative to an open folder with O_NOFOLLOW, so a symbolic link swapped in
+    between a check and the write cannot redirect it. A file already at the plan's name is judged by the chain
+    (`_plan_kept`), never opened.
     """
     engagement = doc["engagement"]
     folder = plans_dir(engagement)
@@ -481,7 +482,17 @@ def write_plan(doc: dict[str, Any]) -> tuple[Path, tuple[int, int] | None]:
         except FileExistsError:
             # Another plan run linked the same name between the check above and this link.
             return _plan_kept(at, name, path, engagement, data, blob), None
-        paths.flush(at)
+        try:
+            paths.flush(at)
+        except BaseException:
+            # The name is this call's own link, so a folder flush that fails takes it back and leaves nothing there.
+            try:
+                there = os.stat(name, dir_fd=at, follow_symlinks=False)
+                if (there.st_dev, there.st_ino) == (made.st_dev, made.st_ino):
+                    os.unlink(name, dir_fd=at)
+            except OSError:
+                pass
+            raise
     except OSError as exc:
         raise RecordError(f"cannot write {path}: {exc}") from exc
     finally:

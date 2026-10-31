@@ -1148,6 +1148,56 @@ def test_a_write_cut_short_leaves_no_plan_file_and_the_retry_writes_it(home, tmp
     assert records.read_plan(path) == doc
 
 
+@pytest.mark.parametrize("cut", [OSError(errno.EIO, "Input/output error"), KeyboardInterrupt()])
+@needs_opa
+def test_a_folder_flush_that_fails_after_the_link_leaves_no_plan_file_and_the_retry_writes_it(home, tmp_path, keys, monkeypatch, cut):
+    # Failed before its fix: the folder flush after the link sat outside the cleanup, so a flush that
+    # failed left this run's plan at its name, unrecorded, and the next identical plan refused it as a write cut short.
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    path = records.plans_dir("lab-001") / records._plan_name(doc)
+    real, calls = paths.flush, []
+
+    def flush(fd):
+        # The first flush is the file's, the second the folder's once the name is in place.
+        calls.append(path.exists())
+        if len(calls) == 2:
+            raise cut
+        real(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(paths, "flush", flush)
+        with pytest.raises(plan.PlanError if isinstance(cut, OSError) else KeyboardInterrupt) as refused:
+            plan.write(doc)
+    assert calls == [False, True]
+    if isinstance(cut, OSError):
+        assert str(refused.value) == f"cannot write {path}: [Errno 5] Input/output error"
+    assert list(path.parent.iterdir()) == []
+    assert written(doc) == path
+    assert records.read_plan(path) == doc
+
+
+
+@needs_opa
+def test_a_folder_flush_that_fails_leaves_a_file_another_writer_put_at_the_name(home, tmp_path, keys, monkeypatch):
+    # The cleanup takes back only the file this call linked: one put at the name since, by rename, stays.
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    path = records.plans_dir("lab-001") / records._plan_name(doc)
+    real, calls = paths.flush, []
+
+    def flush(fd):
+        calls.append(fd)
+        if len(calls) == 2:
+            theirs = path.with_name("theirs")
+            theirs.write_bytes(b"THEIRS")
+            os.replace(theirs, path)
+            raise OSError(errno.EIO, "Input/output error")
+        real(fd)
+
+    monkeypatch.setattr(paths, "flush", flush)
+    with pytest.raises(plan.PlanError, match="cannot write"):
+        plan.write(doc)
+    assert [p.name for p in path.parent.iterdir()] == [path.name] and path.read_bytes() == b"THEIRS"
+
 @needs_opa
 def test_a_seal_that_fails_leaves_no_file_and_refuses_in_one_line(home, tmp_path, keys, monkeypatch, capsys):
     sealed.key("lab-001")
