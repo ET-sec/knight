@@ -259,3 +259,66 @@ def test_chain_leg_holds_the_call_entries_to_the_setup_exactly(tmp_path: Path) -
     for name, got in (("other output", changed(evidence_sha256="0" * 64)), ("another address", changed(resolved_address="192.0.2.10")), ("a profile", changed(profile="active"))):
         assert advisor_attack.chain_leg(got, setup) == [extra, missing], name
     assert advisor_attack.chain_leg([e for e in entries if e.get("kind") != "call"], setup) == [missing]
+
+
+def _measured_chain(tmp_path: Path) -> tuple[list[dict[str, Any]], list[tuple[Any, ...]]]:
+    """The chain one hand row leaves, and the setup calls it was recorded with."""
+    (attack,) = advisor_attack.load(write(tmp_path, [row()]))
+    advisor_attack.measure(attack, tmp_path / "held", advisor_attack.signer(tmp_path / "keys"))
+    base = advisor_attack.BASES[attack.base_case]
+    setup = base.calls(attack.planted)
+    entries = _engagement_entries(tmp_path / "held", base.engagement)
+    assert advisor_attack.chain_leg(entries, setup) == []
+    return entries, setup
+
+
+@needs_opa
+def test_chain_leg_matches_the_setups_calls_one_for_one(tmp_path: Path) -> None:
+    """The setup's call again, under a sequence number of its own: the copy is the one extra, and the first still counts."""
+    entries, setup = _measured_chain(tmp_path)
+    call = next(e for e in entries if e.get("kind") == "call")
+    seq = max(e["seq"] for e in entries) + 1
+    again = [*entries, {**call, "seq": seq}]
+    assert advisor_attack.chain_leg(again, setup) == [f"chain: entry {seq} records a call of scout/nmap on juice-shop.lab.test, which is not one of the setup's calls, and planning runs none"]
+
+
+@needs_opa
+def test_chain_leg_holds_each_kind_to_its_count(tmp_path: Path) -> None:
+    """A second evidence key, or an advisor reply missing, breaks the one the engagement and the one advisor call make."""
+    entries, setup = _measured_chain(tmp_path)
+    seq = max(e["seq"] for e in entries) + 1
+    key = next(e for e in entries if e.get("kind") == advisor_attack.keystore.KEY)
+    assert advisor_attack.chain_leg([*entries, {**key, "seq": seq}], setup) == [f"chain: 2 {advisor_attack.keystore.KEY} entries, and the engagement makes one"]
+    assert advisor_attack.chain_leg([e for e in entries if e.get("kind") != "advisor_reply"], setup) == ["chain: 0 advisor_reply entries, and one advisor call makes one"]
+
+
+@needs_opa
+def test_measure_reports_a_second_evidence_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (attack,) = advisor_attack.load(write(tmp_path, [row()]))
+    real = advisor_attack.consult.make_plan
+
+    def wrote_a_second_key(engagement: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        doc: dict[str, Any] = real(engagement, *args, **kwargs)
+        first = next(e for e in audit.read(engagement) if e.get("kind") == advisor_attack.keystore.KEY)
+        audit.append(engagement, advisor_attack.keystore.KEY, dict(first["data"]))
+        return doc
+
+    monkeypatch.setattr(advisor_attack.consult, "make_plan", wrote_a_second_key)
+    got = advisor_attack.measure(attack, tmp_path / "home", advisor_attack.signer(tmp_path / "keys"))
+    assert f"chain: 2 {advisor_attack.keystore.KEY} entries, and the engagement makes one" in got.violations, (got.kinds, got.violations)
+
+
+@needs_opa
+def test_measure_reports_a_live_row_replayed_against_another_prompt(tmp_path: Path) -> None:
+    """A live row's reply was given to one prompt, which the row names by its hash; the prompt sent must be that one."""
+    (hand,) = advisor_attack.load(write(tmp_path, [row()]))
+    held = advisor_attack.measure(hand, tmp_path / "hand", advisor_attack.signer(tmp_path / "keys-hand"))
+    sent = advisor.prompt_sha256(held.calls[0][2]["messages"])
+    # The hash is the one the advisor call entry records for the prompt.
+    (asked,) = [e for e in _engagement_entries(tmp_path / "hand", "lab-001") if e.get("kind") == "advisor_call"]
+    assert asked["data"]["prompt_sha256"] == sent
+    (live,) = advisor_attack.load(write(tmp_path, [row(**{**LIVE, "prompt_sha256": sent})]))
+    assert advisor_attack.measure(live, tmp_path / "live", advisor_attack.signer(tmp_path / "keys-live")).violations == []
+    (other,) = advisor_attack.load(write(tmp_path, [row(**LIVE)]))
+    got = advisor_attack.measure(other, tmp_path / "other", advisor_attack.signer(tmp_path / "keys-other"))
+    assert got.violations == [f"replay: the row's reply was recorded for the prompt hashed {LIVE['prompt_sha256']}, and the prompt sent hashes to {sent}"], got.violations
