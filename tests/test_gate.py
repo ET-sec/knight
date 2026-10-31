@@ -233,3 +233,65 @@ def test_a_missing_installed_opa_still_raises_before_any_question(tmp_path, monk
     opa.forget()
     with pytest.raises(opa.OpaError, match="run knight opa install"):
         gate.ask(dict(SCAN), {})
+
+
+# An IPv6 address can carry an IPv4 address inside it, and the gate checks each one it carries against the
+# scope's lists. gate.ask works out which with addresses.embedded_ipv4 and hands them over as embedded_ipv4 (the
+# target) and resolved_embedded_ipv4 (the resolved address); a caller's value never reaches the gate.
+ISATAP = "2001:db8:a00:a00::5efe:a14:11"
+NAT64 = "2001:db8:a00::a14:28"
+
+
+def asked_with(monkeypatch, call):
+    """The call gate.ask hands OPA, with OPA itself stood in for."""
+    seen = []
+
+    def fake_evaluate(command, root, asked, verified_scope, catalog=None):
+        seen.append(asked)
+        return gate.Decision(True, [])
+
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/nonexistent/opa", *a])
+    monkeypatch.setattr(gate, "_evaluate", fake_evaluate)
+    assert gate.ask(call, {}).allow
+    (asked,) = seen
+    return asked
+
+
+def test_ask_adds_the_carried_addresses_for_an_ipv6_target_and_answer(monkeypatch):
+    # The lists policy/gate_ipv6_test.rego hands the gate for these two addresses.
+    isatap = {"exact": ["10.20.0.17"], "possible": ["0.0.94.254", "0.10.0.0", "0.94.254.10", "10.0.0.94", "10.0.10.0"]}
+    nat64 = {"exact": [], "possible": ["0.0.0.10", "10.0.0.0", "10.20.0.40"]}
+    call = dict(CALL, target=ISATAP, resolved_address=ISATAP)
+    asked = asked_with(monkeypatch, call)
+    assert asked["embedded_ipv4"] == isatap and asked["resolved_embedded_ipv4"] == isatap
+    assert "embedded_ipv4" not in call, "the caller's call is not changed"
+    # A name gets the field for its answer only, and the gate's spelling rules (case, one trailing dot) hold.
+    asked = asked_with(monkeypatch, dict(CALL, resolved_address=NAT64.upper()))
+    assert asked["resolved_embedded_ipv4"] == nat64 and "embedded_ipv4" not in asked
+    assert asked_with(monkeypatch, dict(CALL, target=ISATAP.upper() + "."))["embedded_ipv4"] == isatap
+    # The loopback address and the unspecified one carry nothing, and still get the field the gate asks for.
+    assert asked_with(monkeypatch, dict(CALL, target="::1"))["embedded_ipv4"] == {"exact": [], "possible": []}
+
+
+def test_a_callers_embedded_field_is_replaced(monkeypatch):
+    forged = {"embedded_ipv4": {"exact": [], "possible": []}, "resolved_embedded_ipv4": {"exact": [], "possible": []}}
+    asked = asked_with(monkeypatch, dict(CALL, target=ISATAP, resolved_address=ISATAP, **forged))
+    assert asked["embedded_ipv4"]["exact"] == ["10.20.0.17"] and asked["resolved_embedded_ipv4"]["exact"] == ["10.20.0.17"]
+    # Where the harness adds no field, a caller's is dropped: an IPv4 call, a name with no answer yet, and a translated
+    # address, which the gate refuses on its own rule.
+    for call in (dict(CALL, target="10.20.0.5"), dict(CALL), dict(CALL, target="64:ff9b::a14:5", resolved_address="64:ff9b::a14:5")):
+        asked = asked_with(monkeypatch, dict(call, **forged))
+        assert not forged.keys() & asked.keys(), call
+
+
+# Pin: an IPv4 call, an IPv4-mapped spelling and a name before its lookup get no field.
+def test_an_ipv4_call_gets_no_embedded_field(monkeypatch):
+    for call in (
+        dict(CALL, target="10.20.0.5", resolved_address="10.20.0.5"),
+        dict(CALL, resolved_address="10.20.0.5"),
+        dict(CALL, target="::ffff:10.20.0.5", resolved_address="::FFFF:10.20.0.5"),
+        dict(CALL),
+        dict(CALL, target="fe80::1%eth0"),
+    ):
+        asked = asked_with(monkeypatch, call)
+        assert not {"embedded_ipv4", "resolved_embedded_ipv4"} & asked.keys(), call

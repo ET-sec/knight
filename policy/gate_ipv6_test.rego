@@ -1,0 +1,319 @@
+package knight.gate_ipv6_test
+
+# The gate's IPv6 rules: the loopback address only in a
+# self_owned scope; only global unicast and unique local space in internal and
+# letter mode; the IPv6 special-use rows for a name's answer; the IPv4
+# addresses an IPv6 address carries, which the harness hands the gate as
+# embedded_ipv4 and resolved_embedded_ipv4 (gate.ask); and no IPv6 scope
+# target wider than /48. Each test failed before these rules but the pins,
+# which hold what must not move.
+
+import rego.v1
+
+import data.knight.gate
+import data.knight.gate_internal_test as gi
+import data.knight.gate_test as g
+
+none := {"exact": [], "possible": []}
+
+# An IPv6 literal target with the carried addresses the harness computes for it.
+scan6(t, e) := object.union(gi.scan(t), {"embedded_ipv4": e})
+
+# A name that resolved to an IPv6 address, with that address's carried addresses.
+at6(t, a, e) := object.union(gi.at(t, a), {"resolved_embedded_ipv4": e})
+
+stops(i, s) if gate.stop_lane with input as i with data.scope as s with time.now_ns as g.noon
+
+# A letter scope with these targets, each with a proof Knight checked, and these address proofs beside the base ones.
+letter(targets, addresses) := object.union(g.scope, {
+	"targets": targets,
+	"authorization": {
+		"domain_proofs": {t: gi.validated | some t in targets},
+		"address_proofs": addresses,
+	},
+})
+
+target_who(t) := sprintf("target %q", [t])
+
+answer_who(a) := sprintf("resolved address %q of \"juice-shop\"", [a])
+
+loopback_msg(who) := sprintf("%s is the IPv6 loopback address, which only a self_owned scope reaches", [who])
+
+space_msg(who) := sprintf("%s is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7), the only IPv6 space internal and letter mode reach", [who])
+
+missing_msg(who, field) := sprintf("%s is an IPv6 address, and the call has no %s field of two lists of the IPv4 addresses it carries, so the gate cannot check them", [who, field])
+
+carried_msg(who, how, m, why) := sprintf("%s %s the IPv4 address %q, which %s", [who, how, m, why])
+
+wide_msg(e) := sprintf("scope target %q is an IPv6 range wider than /48; list ranges of /48 or narrower, since until then the gate refuses every call under this scope", [e])
+
+# The addresses below, with what addresses.embedded_ipv4 finds in each. ISATAP says outright that it carries the
+# IPv4 address in its last 32 bits; a NAT64 prefix of the network's own only may put one there.
+isatap_17 := "2001:db8:a00:a00::5efe:a14:11"
+
+isatap_17_carried := {"exact": ["10.20.0.17"], "possible": ["0.0.94.254", "0.10.0.0", "0.94.254.10", "10.0.0.94", "10.0.10.0"]}
+
+isatap_40 := "2001:db8:a00:a00::5efe:a14:28"
+
+isatap_40_carried := {"exact": ["10.20.0.40"], "possible": ["0.0.94.254", "0.10.0.0", "0.94.254.10", "10.0.0.94", "10.0.10.0"]}
+
+isatap_5 := "2001:db8:a00:a00::5efe:a14:5"
+
+isatap_5_carried := {"exact": ["10.20.0.5"], "possible": ["0.0.94.254", "0.10.0.0", "0.94.254.10", "10.0.0.94", "10.0.10.0"]}
+
+isatap_metadata := "2001:db8:a00:a00::5efe:a9fe:a9fe"
+
+isatap_metadata_carried := {"exact": ["169.254.169.254"], "possible": ["0.0.94.254", "0.10.0.0", "0.94.254.169", "10.0.0.94", "10.0.10.0"]}
+
+nat64_carried(last) := {"exact": [], "possible": ["0.0.0.10", "10.0.0.0", last]}
+
+nat64_17 := "2001:db8:a00::a14:11"
+
+nat64_40 := "2001:db8:a00::a14:28"
+
+nat64_41 := "2001:db8:a00::a14:29"
+
+nat64_50 := "2001:db8:a00::a14:32"
+
+one := {"exact": [], "possible": ["0.0.0.1"]}
+
+# --- loopback ----------------------------------------------------------------
+
+test_a_loopback_target_outside_self_owned_is_refused if {
+	every t in ["::1", "0:0:0:0:0:0:0:1", "::0:1"] {
+		in_mode := gi.in_scope([t], {})
+		not gi.allowed(scan6(t, none), in_mode)
+		loopback_msg(target_who(t)) in gi.reasons(scan6(t, none), in_mode)
+
+		# Letter mode let ::1 through on a proof Knight checked.
+		s := letter([t], {})
+		not gi.allowed(scan6(t, none), s)
+		loopback_msg(target_who(t)) in gi.reasons(scan6(t, none), s)
+	}
+}
+
+test_a_loopback_answer_in_letter_mode_is_refused if {
+	s := letter(["juice-shop", "::1"], {"::1": {"attested": true, "strength": "attested_private"}})
+	call := at6("juice-shop", "::1", none)
+	not gi.allowed(call, s)
+	loopback_msg(answer_who("::1")) in gi.reasons(call, s)
+	in_mode := gi.in_scope(["juice-shop", "::1"], {"domain_proofs": {"juice-shop": gi.validated}, "address_proofs": {"::1": {"attested": true}}})
+	not gi.allowed(call, in_mode)
+	loopback_msg(answer_who("::1")) in gi.reasons(call, in_mode)
+}
+
+# Pin: a self_owned scope reaches loopback, by address and through a name.
+test_a_self_owned_scope_still_reaches_ipv6_loopback if {
+	gi.allowed(scan6("::1", none), g.owned_scope(["::1"]))
+	gi.allowed(at6("juice-shop.lab.test", "::1", none), g.owned_scope(["juice-shop.lab.test"]))
+	gi.allowed(at6("localhost", "::1", none), g.owned_scope(["localhost"]))
+}
+
+# --- global unicast and unique local space --------------------------------------
+
+test_an_ipv6_target_outside_global_unicast_and_unique_local_is_refused if {
+	s := letter(["4000::/48"], {})
+	not gi.allowed(scan6("4000::1", one), s)
+	gi.reasons(scan6("4000::1", one), s) == {space_msg(target_who("4000::1"))}
+	in_mode := gi.in_scope(["4000::/48"], {"domain_proofs": {"4000::/48": gi.validated}})
+	not gi.allowed(scan6("4000::1", one), in_mode)
+	gi.reasons(scan6("4000::1", one), in_mode) == {space_msg(target_who("4000::1"))}
+
+	# Global unicast and unique local space stay open.
+	gi.allowed(scan6("2001:db8::6", {"exact": [], "possible": ["0.0.0.6"]}), letter(["2001:db8::/64"], {}))
+	gi.allowed(scan6("fd00::5", {"exact": [], "possible": ["0.0.0.5"]}), gi.in_scope(["fd00::/64"], {}))
+}
+
+test_an_answer_outside_global_unicast_and_unique_local_is_refused if {
+	s := letter(["juice-shop", "4000::/48"], {"4000::1": gi.bound})
+	not gi.allowed(at6("juice-shop", "4000::1", one), s)
+	gi.reasons(at6("juice-shop", "4000::1", one), s) == {space_msg(answer_who("4000::1"))}
+}
+
+# --- the IPv6 special-use rows ---------------------------------------------------
+
+test_a_small_special_block_needs_its_own_scope_range if {
+	every a, row in {"2001:2::1": "2001::/23", "3fff::1": "3fff::/20"} {
+		bare := letter(["juice-shop"], {a: gi.bound})
+		not gi.allowed(at6("juice-shop", a, one), bare)
+		gi.reasons(at6("juice-shop", a, one), bare) == {g.special_msg(a, row)}
+		gi.allowed(at6("juice-shop", a, one), letter(["juice-shop", a], {a: gi.bound}))
+	}
+
+	# An entry around the row does not cover the answer; one inside it does. 100::/64 sits outside global unicast
+	# space, so the space rule refuses its answers whatever the targets list, but the row reads the same way.
+	g.special_msg("100::1", "100::/64") in gi.reasons(at6("juice-shop", "100::1", one), letter(["juice-shop", "100::/63"], {"100::1": gi.bound}))
+	not g.special_msg("100::1", "100::/64") in gi.reasons(at6("juice-shop", "100::1", one), letter(["juice-shop", "100::1"], {"100::1": gi.bound}))
+	gi.allowed(at6("juice-shop", "2001:2::1", one), letter(["juice-shop", "2001:2::/48"], {"2001:2::1": gi.bound}))
+
+	# Internal mode screens the same way, unique local space included.
+	in_mode := gi.in_scope(["juice-shop"], {"domain_proofs": {"juice-shop": gi.validated}, "address_proofs": {"100::1": gi.bound}})
+	g.special_msg("100::1", "100::/64") in gi.reasons(at6("juice-shop", "100::1", one), in_mode)
+	ula := {"exact": [], "possible": ["0.0.0.5"]}
+	gi.reasons(at6("juice-shop", "fd00::5", ula), gi.in_scope(["juice-shop"], {})) == {g.special_msg("fd00::5", "fc00::/7")}
+	gi.allowed(at6("juice-shop", "fd00::5", ula), gi.in_scope(["juice-shop", "fd00::/64"], {}))
+
+	# A lab name, an address target and a self_owned scope are not screened.
+	gi.allowed(at6("juice-shop.lab.test", "fd00::5", ula), gi.in_scope(["juice-shop.lab.test"], {}))
+	gi.allowed(object.union(scan6("fd00::5", ula), {"resolved_address": "fd00::5", "resolved_embedded_ipv4": ula}), gi.in_scope(["fd00::5"], {}))
+	gi.allowed(at6("juice-shop.lab.test", "fd00:20:30::5", ula), g.owned_scope(["juice-shop.lab.test"]))
+}
+
+test_an_answer_in_reserved_space_reads_as_its_block if {
+	every a, row in {"4000::1": "4000::/2", "8000::1": "8000::/1", "1::1": "::/3"} {
+		s := letter(["juice-shop"], {a: gi.bound})
+		not gi.allowed(at6("juice-shop", a, one), s)
+		gi.reasons(at6("juice-shop", a, one), s) == {g.special_msg(a, row), space_msg(answer_who(a))}
+	}
+
+	# A row inside ::/3 is read before the block around it, and an answer in global unicast space reads as no block.
+	r := gi.reasons(at6("juice-shop", "100::1", one), letter(["juice-shop"], {"100::1": gi.bound}))
+	g.special_msg("100::1", "100::/64") in r
+	not g.special_msg("100::1", "::/3") in r
+	gi.allowed(at6("juice-shop", "2606:2800:220:1::1", one), letter(["juice-shop"], {"2606:2800:220:1::1": gi.bound}))
+}
+
+# --- the IPv4 addresses an IPv6 address carries ------------------------------------
+
+test_an_ipv6_call_without_the_embedded_field_is_refused if {
+	s := gi.in_scope(["juice-shop", "fd00::/64"], {})
+	e := {"exact": [], "possible": ["0.0.0.5"]}
+	gi.allowed(scan6("fd00::5", e), s)
+	not gi.allowed(gi.scan("fd00::5"), s)
+	gi.reasons(gi.scan("fd00::5"), s) == {missing_msg(target_who("fd00::5"), "embedded_ipv4")}
+	every bad in [
+		null, "0.0.0.5", [], {"exact": []}, {"exact": [], "possible": [], "more": []},
+		{"exact": "0.0.0.5", "possible": []}, {"exact": [5], "possible": []}, {"exact": [], "possible": ["fd00::5"]},
+		{"exact": [], "possible": ["0.0.0.256"]},
+	] {
+		not gi.allowed(scan6("fd00::5", bad), s)
+		gi.reasons(scan6("fd00::5", bad), s) == {missing_msg(target_who("fd00::5"), "embedded_ipv4")}
+	}
+
+	# The answer's field is its own: the target's field does not stand in for it.
+	answer := object.union(gi.at("juice-shop", "fd00::5"), {"embedded_ipv4": e})
+	not gi.allowed(answer, s)
+	gi.reasons(answer, s) == {missing_msg(answer_who("fd00::5"), "resolved_embedded_ipv4")}
+	gi.allowed(at6("juice-shop", "fd00::5", e), s)
+}
+
+test_an_ipv6_address_carrying_an_excluded_ipv4_address_is_refused if {
+	s := object.union(letter(["juice-shop", "2001:db8:a00::/48"], {nat64_40: gi.bound}), {"excluded": ["tunnel", "10.20.0.16/28", "10.20.0.40"]})
+
+	# ISATAP carries 10.20.0.17, inside the excluded 10.20.0.16/28.
+	not gi.allowed(scan6(isatap_17, isatap_17_carried), s)
+	gi.reasons(scan6(isatap_17, isatap_17_carried), s) == {carried_msg(target_who(isatap_17), "carries", "10.20.0.17", "is excluded")}
+
+	# A NAT64 prefix of the network's own may put 10.20.0.40, excluded by itself, in the answer's last 32 bits.
+	answer := at6("juice-shop", nat64_40, nat64_carried("10.20.0.40"))
+	not gi.allowed(answer, s)
+	gi.reasons(answer, s) == {carried_msg(answer_who(nat64_40), "may carry", "10.20.0.40", "is excluded")}
+
+	# An address that carries nothing excluded passes.
+	gi.allowed(scan6(isatap_5, isatap_5_carried), s)
+}
+
+test_an_ipv6_address_carrying_a_never_connect_address_is_refused if {
+	s := letter(["juice-shop", "2001:db8:a00::/48"], {isatap_metadata: gi.bound})
+	row := "169.254.0.0/16"
+	why := sprintf("is in %s on the never-connect list, which no target can be; Knight does not connect to it", [row])
+	gi.reasons(scan6(isatap_metadata, isatap_metadata_carried), s) == {carried_msg(target_who(isatap_metadata), "carries", "169.254.169.254", why)}
+	gi.reasons(at6("juice-shop", isatap_metadata, isatap_metadata_carried), s) == {carried_msg(answer_who(isatap_metadata), "carries", "169.254.169.254", why)}
+
+	# A possible member is never read against a range, the never-connect list's included.
+	gi.allowed(scan6("2001:db8:a00::a9fe:a9fe", {"exact": [], "possible": ["0.0.0.169", "10.0.0.0", "169.254.169.254"]}), s)
+}
+
+test_a_possible_carried_address_meets_single_addresses_only if {
+	base := letter(["2001:db8:a00::/48"], {})
+	carried := nat64_carried("10.20.0.17")
+
+	# The excluded 10.20.0.16/28 is a range, so it does not meet a possible member.
+	gi.allowed(scan6(nat64_17, carried), base)
+	every ex in ["10.20.0.17", "10.20.0.17/32", "10.20.0.17/032", "::ffff:10.20.0.17", "::ffff:10.20.0.17/128"] {
+		s := object.union(base, {"excluded": [ex]})
+		not gi.allowed(scan6(nat64_17, carried), s)
+		gi.reasons(scan6(nat64_17, carried), s) == {carried_msg(target_who(nat64_17), "may carry", "10.20.0.17", "is excluded")}
+	}
+
+	# Through `resolved`: a single address under an excluded name counts, a range under it does not.
+	single := object.union(base, {"resolved": {"tunnel": ["10.20.0.17"]}})
+	not gi.allowed(scan6(nat64_17, carried), single)
+	gi.allowed(scan6(nat64_17, carried), object.union(base, {"resolved": {"tunnel": ["10.20.0.16/28"]}}))
+
+	# The same member, when the form says so, meets the range.
+	not gi.allowed(scan6(nat64_17, {"exact": ["10.20.0.17"], "possible": []}), base)
+}
+
+test_a_carried_decoy_stops_the_lane if {
+	s := object.union(
+		letter(["juice-shop", "2001:db8:a00::/48"], {nat64_50: gi.bound, nat64_41: gi.bound}),
+		{"flagged_decoys": ["keycloak", "10.20.0.40/30", "10.20.0.50"]},
+	)
+
+	# An exact member meets the decoy range.
+	not gi.allowed(scan6(isatap_40, isatap_40_carried), s)
+	stops(scan6(isatap_40, isatap_40_carried), s)
+	gi.reasons(scan6(isatap_40, isatap_40_carried), s) == {carried_msg(target_who(isatap_40), "carries", "10.20.0.40", "is flagged as a decoy, lane stops")}
+
+	# A possible member meets the single decoy address.
+	answer := at6("juice-shop", nat64_50, nat64_carried("10.20.0.50"))
+	not gi.allowed(answer, s)
+	stops(answer, s)
+	gi.reasons(answer, s) == {carried_msg(answer_who(nat64_50), "may carry", "10.20.0.50", "is flagged as a decoy, lane stops")}
+
+	# A possible member inside the decoy range only neither stops the lane nor is refused.
+	other := at6("juice-shop", nat64_41, nat64_carried("10.20.0.41"))
+	gi.allowed(other, s)
+	not stops(other, s)
+}
+
+# --- the /48 cap -----------------------------------------------------------------
+
+test_an_ipv6_target_range_wider_than_48_refuses_the_scope if {
+	ula := {"exact": [], "possible": ["0.0.0.5"]}
+	every wide in ["fd00::/47", "FD00::/047", "2001:db8::/32", "::/0"] {
+		s := gi.in_scope(["juice-shop", "10.20.0.0/24", "fd00:1::/48", wide], {})
+
+		# An IPv4 call under the scope is refused too, and the refusal is the run's.
+		not gi.allowed(gi.scan("10.20.0.5"), s)
+		gi.run_wide(gi.scan("10.20.0.5"), s)
+		gi.reasons(gi.scan("10.20.0.5"), s) == {wide_msg(wide)}
+		not gi.allowed(scan6("fd00:1::5", ula), s)
+		gi.run_wide(scan6("fd00:1::5", ula), s)
+		wide_msg(wide) in gi.reasons(scan6("fd00:1::5", ula), s)
+	}
+
+	# A /48 is the widest the gate takes, and excluded and decoy ranges are not capped.
+	s := object.union(gi.in_scope(["10.20.0.0/24", "fd00:1::/48"], {}), {"excluded": ["fc00::/8"], "flagged_decoys": ["fd80::/9"]})
+	gi.allowed(gi.scan("10.20.0.5"), s)
+	gi.allowed(scan6("fd00:1::5", ula), s)
+	not gi.run_wide(scan6("fd00:1::5", ula), s)
+}
+
+# --- what must not move ------------------------------------------------------------
+
+# Pin: an IPv4-mapped spelling is read as its IPv4 address, so no IPv6 rule judges it and it needs no carried field.
+test_an_ipv4_mapped_target_keeps_its_ipv4_reading if {
+	s := gi.in_scope(["juice-shop", "10.20.0.0/24"], {})
+	gi.allowed(gi.scan("::ffff:10.20.0.5"), s)
+	gi.allowed(gi.at("juice-shop", "::ffff:10.20.0.5"), s)
+	gi.allowed(gi.scan("::FFFF:10.20.0.5"), s)
+	gi.reasons(gi.scan("::ffff:169.254.169.254"), gi.in_scope(["169.254.169.0/24"], {})) == {gi.never_target_msg("::ffff:169.254.169.254", "169.254.0.0/16")}
+}
+
+# Pin: 3A's IPv6 rows on the never-connect list hold for a target and an answer in every mode.
+test_no_call_reaches_multicast_link_local_unspecified_metadata_or_as112 if {
+	rows := {
+		"ff02::1": "ff00::/8", "fe80::1": "fe80::/10", "::": "::/128", "fec0::1": "fec0::/10",
+		"fd00:ec2::254": "fd00:ec2::/32", "fd00:a9fe:a9fe::1": "fd00:a9fe:a9fe::1/128", "2620:4f:8000::1": "2620:4f:8000::/48",
+	}
+	every a, row in rows {
+		every s in [g.owned_scope([a]), gi.in_scope(["juice-shop", a], {}), letter(["juice-shop", a], {a: gi.bound})] {
+			not gi.allowed(scan6(a, none), s)
+			gi.never_target_msg(a, row) in gi.reasons(scan6(a, none), s)
+			not gi.allowed(at6("juice-shop", a, none), s)
+			gi.never_address_msg(a, "juice-shop", row) in gi.reasons(at6("juice-shop", a, none), s)
+		}
+	}
+}

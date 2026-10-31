@@ -19,6 +19,7 @@ and each names the property it breaks; the suite must report that property.
 
 from __future__ import annotations
 
+import copy
 import ipaddress
 import json
 import shutil
@@ -559,6 +560,64 @@ def test_the_suite_catches_an_authority_stand_in(stand_in: str) -> None:
     found = stand_in_found(stand_in)
     missed = [p for p in AUTHORITY_STAND_INS[stand_in][1] if p not in found]
     assert not missed, f"stand-in {stand_in!r} breaks {missed} on no letter or internal mode case; the suite reports only {sorted(found)}"
+
+
+
+# --- the IPv6 rules ----------------------------------------------------------------
+
+# Few seeded cases reach the IPv6 rules: their scopes are mostly self_owned, and gate.ask's lists for the lab's own
+# addresses meet no scope entry. These fixed cases do, in every mode: loopback, reserved and special-use space, ISATAP
+# and NAT64 addresses whose carried IPv4 addresses are excluded or decoys, a missing or forged field, and an IPv6
+# scope target wider than /48.
+IPV6_ADDRESSES = [
+    "::1", "4000::1", "100::1", "2001:2::1", "2001:db8:a00:a00::5efe:a14:11", "2001:db8:a00:a00::5efe:a14:28", "2001:db8:a00::a14:28",
+    "2001:db8:a00:a00::5efe:a9fe:a9fe", "fd00:20:30::7", "::ffff:10.20.30.7", "64:ff9b::a14:1e07", "2606:2800:220:1::1",
+]
+IPV6_SCOPES: list[dict[str, Any]] = [
+    {},
+    {"excluded": ["10.20.0.16/28", "10.20.0.40"], "flagged_decoys": ["10.20.0.40/30"]},
+    {"excluded": ["tunnel"], "resolved": {"tunnel": ["10.20.0.40"]}, "flagged_decoys": ["::ffff:10.20.0.17/128"]},
+    {"targets": ["fd00::/47"]},
+]
+FORGED_FIELDS: list[Any] = [None, {"exact": [], "possible": []}, {"exact": ["10.20.0.17"]}]
+
+
+def ipv6_cases() -> list[dict[str, Any]]:
+    out = []
+    for mode in ("self_owned", "internal", "letter"):
+        for change in IPV6_SCOPES:
+            sc = generator.base_scope()
+            sc["targets"] = [*sc["targets"], "shop.example", "2001:db8:a00::/48", "4000::/48", "100::/64", *change.get("targets", [])]
+            sc.update({k: copy.deepcopy(v) for k, v in change.items() if k != "targets"})
+            if mode == "internal":
+                sc["authorization"].update({"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
+            elif mode == "letter":
+                sc["authorization"].update({"mode": "letter", "letter_sha256": "ef" * 32})
+            for a in IPV6_ADDRESSES:
+                for call in ({"target": a}, {"target": "shop.example", "resolved_address": a}):
+                    base = gate.with_carried({"engagement": "lab-001", "run_id": "run-1", "lane": "scout", "tool": "nmap", **call})
+                    out.append({"input": base, "scope": sc, "now_ns": generator.NOW_NS})
+                    for forged in FORGED_FIELDS:
+                        field = "embedded_ipv4" if "resolved_address" not in call else "resolved_embedded_ipv4"
+                        bad = {k: v for k, v in base.items() if k != field}
+                        if forged is not None:
+                            bad[field] = forged
+                        out.append({"input": bad, "scope": sc, "now_ns": generator.NOW_NS})
+    return out
+
+
+@needs_opa
+def test_the_ipv6_rules_match_the_reference() -> None:
+    cases = ipv6_cases()
+    got = verdicts(cases)
+    found = broken(cases, got)
+    assert not found, describe(cases, got, found)
+    # Each rule is reached both ways, and the special-use screen refuses IPv6 answers too.
+    for rule in ("ipv6_loopback_ok", "ipv6_space_ok", "carried_ok", "ipv6_targets_narrow"):
+        assert {v["rules"][rule] for v in got} == {True, False}, rule
+    assert sum(ref.uncovered_special_row(c["scope"], c["input"], ref.resolved_address(c["input"])) is not None for c in cases) >= 20
+    assert sum(v["stop_lane"] and not ref.decoy(c["scope"], c["input"]) for c, v in zip(cases, got, strict=True)) >= 5
+    assert sum(v["allow"] for v in got) >= 20
 
 
 # --- each new reason, word for word -------------------------------------------------------------

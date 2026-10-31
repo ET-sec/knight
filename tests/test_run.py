@@ -618,6 +618,21 @@ def test_a_caller_value_for_exec_sha256_isolation_or_artifact_proofs_is_replaced
     assert scan.call["exec_sha256"] == binding.exec_sha256("scout", "nmap", None, SCAN["inputs"]) != want
 
 
+# Slice 3.7a: gate.ask works out the IPv4 addresses an IPv6 address carries, so the harness drops a caller's value
+# before the gate, the run record or a dry run sees it.
+def test_a_callers_embedded_field_never_reaches_the_record(verified, home, docker, monkeypatch):
+    asked = []
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(dict(call)) or run.gate.Decision(False, ["recorded"]))
+    forged = {"embedded_ipv4": {"exact": [], "possible": []}, "resolved_embedded_ipv4": {"exact": [], "possible": []}}
+    result = run.execute(dict(SCAN, **forged), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == ["recorded"]
+    (seen,) = asked
+    assert not forged.keys() & seen.keys()
+    assert not forged.keys() & sealed.body(result.record)["call"].keys()
+    dry = run.execute(dict(SCAN, **forged), verified[0], verified[2], dry_run=True)
+    assert dry.status == "dry_run" and not forged.keys() & dry.call.keys()
+
+
 def test_the_profiles_isolation_class_reaches_the_gate(verified, home, docker, tmp_path, monkeypatch):
     # Slice 3.3: the gate judges the class the profile names against the catalog minimum, so both asks, before and
     # after the name lookup, carry it; the caller's value is still replaced, and the call, the record and the claim
@@ -4738,9 +4753,10 @@ def test_a_literal_docker_desktop_host_address_is_refused(home, docker, quiet_ho
 @needs_opa
 def test_the_untested_mark_reaches_the_audit_entry(home, docker, quiet_host):
     # A name with only IPv6 addresses is refused as untested in that family; the mark reaches the chain's call entry,
-    # where the run credential reads it, and the record keeps the addresses looked up.
-    cred = credential.RunCredential("lab-001", {"r1"}, lambda: off_lab_scope("2001:db8::/32"), off_lab_scope("2001:db8::/32"))
-    result = run.execute(dict(OFF_LAB), off_lab_scope("2001:db8::/32"), Path("unused.pub"), prover=world_of("2001:db8::7").prover())
+    # where the run credential reads it, and the record keeps the addresses looked up. Slice 3.7a: an IPv6 range
+    # wider than /48 refuses the scope, so the range is a /48.
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: off_lab_scope("2001:db8::/48"), off_lab_scope("2001:db8::/48"))
+    result = run.execute(dict(OFF_LAB), off_lab_scope("2001:db8::/48"), Path("unused.pub"), prover=world_of("2001:db8::7").prover())
     assert result.status == "refused" and result.reasons == [f"{NAME!r} has only IPv6 addresses (AAAA) in public DNS (2001:db8::7); {UNTESTED}, so its IPv6 family is recorded untested"]
     assert _calls()[-1]["family_untested"] is True
     record = json.loads(sealed.text(result.record))
@@ -5073,7 +5089,8 @@ def test_a_tool_whose_guard_comes_up_after_a_fractional_window_end_is_halted_win
 def test_an_ipv6_only_name_whose_answer_is_excluded_or_a_decoy_is_the_targets_refusal(home, docker, quiet_host, key, stops):
     # The screen ran only for a name with an IPv4 pick, so an IPv6-only name pointed at a decoy was refused as untested:
     # the lane went on, and the run credential skipped the mark. A decoy now stops the lane, and an exclusion counts.
-    sc = off_lab_scope("2001:db8::/32", **{key: ["2001:db8::66"]})
+    # Slice 3.7a: an IPv6 range wider than /48 refuses the scope, so the range is a /48.
+    sc = off_lab_scope("2001:db8::/48", **{key: ["2001:db8::66"]})
     cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
     result = run.execute(dict(OFF_LAB), sc, Path("unused.pub"), prover=world_of("2001:db8::66").prover())
     tail = "which the scope flags as a decoy, lane stops" if stops else "which the scope excludes"
@@ -5088,10 +5105,11 @@ def test_an_ipv6_literal_carrying_a_decoy_address_stops_the_lane(home, docker, q
     # The gate folds only the IPv6 forms it lists, so an ISATAP address carrying a decoy's IPv4 address passed it and was
     # refused as untested, uncounted, with the lane still running. Inside fd00::/64, a free range in internal mode, the
     # real gate lets the call through, so the run loop's lane stop is shown end to end (under
-    # 2001:db8::/32 the gate refused it first for want of an owner's proof).
+    # 2001:db8::/32 the gate refused it first for want of an owner's proof). The gate reads the carried
+    # address itself and stops the lane on its own reason, ahead of the run loop's.
     target = "fd00::5efe:c000:242"
     result = run.execute(dict(SCAN, target=target), off_lab_scope("fd00::/64", decoys=["192.0.2.66"]), Path("unused.pub"), prover=World().prover())
-    assert result.status == "refused" and result.reasons == [f"{target!r} reaches 192.0.2.66 (carried in {target}), which the scope flags as a decoy, lane stops"]
+    assert result.status == "refused" and result.reasons == [f'target "{target}" carries the IPv4 address "192.0.2.66", which is flagged as a decoy, lane stops']
     assert result.stop_lane is True and _calls()[-1]["decoy"] is True and "family_untested" not in _calls()[-1]
     assert docker.calls == [] and docker.guard_events == []
 
@@ -5224,12 +5242,14 @@ def test_the_real_gate_refuses_the_unspecified_address_as_never_connect_and_coun
 
     sc, _, public, path = signed_off_lab(tmp_path, targets=("::",))
     why = 'target "::" is in ::/128 on the never-connect list, which no target can be; Knight does not connect to it'
+    # Slice 3.7a: `::` is outside global unicast and unique local space too, so the gate names that rule as well.
+    space = 'target "::" is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7), the only IPv6 space internal and letter mode reach'
     with pytest.raises(plan.PlanError, match=re.escape(f"the gate refuses candidate scout/naabu/top100/::, so the planner and the gate disagree and no plan is made: {why}")):
         plan.make("lab-001", path, public)
     cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
     result = run.execute(dict(SCAN, tool="naabu", target="::"), sc, public, prover=World().prover())
     assert result.status == "refused" and not result.run_wide and result.failure_class == "target_caused"
-    assert result.reasons == [why]
+    assert result.reasons == [why, space]
     assert docker.calls == [] and _claims() == []
     assert cred._refused_since_renewal() == 1
 

@@ -654,7 +654,8 @@ test_garak_harmful_content_with_standing_approval_allowed if {
 
 v6_scope := object.union(scope, {"targets": ["2001:db8::/64"], "excluded": ["2001:db8::5"], "flagged_decoys": [], "capture": []})
 
-test_ipv6_range_member_allowed if allowed_with(object.union(recon, {"target": "2001:db8::6"}), v6_scope)
+# An IPv6 target comes with the IPv4 addresses it carries, which gate.ask works out.
+test_ipv6_range_member_allowed if allowed_with(object.union(recon, {"target": "2001:db8::6", "embedded_ipv4": {"exact": [], "possible": ["0.0.0.6"]}}), v6_scope)
 
 test_ipv6_exclusion_holds_for_every_spelling if {
 	not allowed_with(object.union(recon, {"target": "2001:db8::5"}), v6_scope)
@@ -672,7 +673,7 @@ test_self_owned_single_private_host_allowed if {
 
 test_self_owned_ipv6_ula_range_allowed if {
 	s := object.union(owned_scope(["fd00::/120"]), {"authorization": object.union(self_owned, {"owned": [{"range": "fd00::/120", "statement": "home lab"}]})})
-	allowed_with(object.union(recon, {"target": "fd00::5"}), s)
+	allowed_with(object.union(recon, {"target": "fd00::5", "embedded_ipv4": {"exact": [], "possible": ["0.0.0.5"]}}), s)
 }
 
 test_self_owned_ipv6_range_larger_than_120_denied if {
@@ -784,7 +785,7 @@ test_letter_mode_allows_a_public_resolved_address_with_a_bound_proof if {
 test_self_owned_lab_name_resolving_to_private_allowed if {
 	s := owned_scope(["juice-shop.lab.test"])
 	allowed_with(object.union(resolved("172.18.0.2"), {"target": "juice-shop.lab.test"}), s)
-	allowed_with(object.union(resolved("::1"), {"target": "juice-shop.lab.test"}), s)
+	allowed_with(object.union(resolved("::1"), {"target": "juice-shop.lab.test", "resolved_embedded_ipv4": {"exact": [], "possible": []}}), s)
 }
 
 test_self_owned_lab_name_resolving_to_public_denied if {
@@ -831,10 +832,14 @@ test_a_private_answer_inside_a_covering_scope_entry_passes if {
 	lab := object.union(with_auth(internal_auth), {"targets": ["juice-shop.lab.test", "10.20.0.0/24"]})
 	allowed_with(object.union(resolved("192.168.1.10"), {"target": "juice-shop.lab.test"}), lab)
 	allowed_with(object.union(resolved("10.20.0.5"), {"target": "10.20.0.5"}), with_auth(internal_auth))
-	# Public answers and IPv6 answers are not screened here. A public answer needs its owner's proof instead
-	# (decision 0030), and fd00::5 is inside the private ranges internal mode reaches with no proof.
+	# Public answers are not screened here: one needs its owner's proof instead (decision 0030).
 	reasons_with(resolved("9.9.9.9"), with_auth(internal_auth)) == {"internal mode needs the address \"9.9.9.9\", which is outside the private ranges and the administrator's list, proven by its owner: Knight has not checked it"}
-	allowed_with(resolved("fd00::5"), with_auth(internal_auth))
+
+	# An IPv6 answer is screened too. fd00::5 needs a target inside fc00::/7 covering it, and then
+	# passes with no proof, since it is inside the private ranges internal mode reaches.
+	ula := object.union(resolved("fd00::5"), {"resolved_embedded_ipv4": {"exact": [], "possible": ["0.0.0.5"]}})
+	reasons_with(ula, with_auth(internal_auth)) == {special_msg("fd00::5", "fc00::/7")}
+	allowed_with(ula, object.union(with_auth(internal_auth), {"targets": ["juice-shop", "fd00::/64"]}))
 }
 
 # Beside the screen, a never-connect answer is refused in every mode, and any other answer outside the private

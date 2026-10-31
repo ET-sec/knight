@@ -27,10 +27,12 @@ test_a_carried_target_is_refused_even_when_the_scope_lists_its_range if {
 	s := object.union(object.remove(internal_scope, ["targets"]), {"targets": ["64:ff9b::/96"]})
 	call := object.union(recon, {"target": "64:ff9b::a14:5"})
 	not allowed_with(call, s)
-	# The range is outside the private ranges, so internal mode asks for its owner's proof too (decision 0030).
+	# The range is outside the private ranges, so internal mode asks for its owner's proof too (decision 0030), and
+	# outside global unicast space, which internal mode reaches with unique local space only.
 	reasons_with(call, s) == {
 		"target \"64:ff9b::a14:5\" carries another IPv4 address inside it (NAT64, 6to4, Teredo or IPv4-compatible); scope that IPv4 address itself",
 		"internal mode needs proof from the owner of \"64:ff9b::a14:5\", which is outside the private ranges and the administrator's list: Knight has not checked it",
+		"target \"64:ff9b::a14:5\" is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7), the only IPv6 space internal and letter mode reach",
 	}
 }
 

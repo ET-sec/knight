@@ -23,6 +23,7 @@ import importlib.machinery
 import importlib.util
 import ipaddress
 import json
+import re
 import subprocess
 import tempfile
 import types
@@ -30,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from knight import failure, opa
+from knight import addresses, failure, opa
 
 # The only files the gate loads, relative to its root. Loading a whole folder would let one planted rule file in the
 # gate's package change every decision, so each file is named here and must be one git tracks.
@@ -88,6 +89,43 @@ def is_ip_literal(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+# The fields that hold the IPv4 addresses the target and the resolved address carry. Only gate.ask
+# sets them; a caller's value is dropped.
+EMBEDDED_FIELDS = ("embedded_ipv4", "resolved_embedded_ipv4")
+
+
+def carried(value: Any) -> dict[str, list[str]] | None:
+    """The IPv4 addresses `value` carries, in the two lists the gate reads, or None where the gate asks for none.
+
+    The gate asks for them for an IPv6 address after its own spelling rule (lower case, one trailing dot dropped),
+    except an IPv4-mapped spelling, which it reads as IPv4, and a translated address (NAT64, 6to4, Teredo,
+    IPv4-compatible), which it refuses on its own rule. `::` and `::1` carry nothing and still get empty lists.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.lower().removesuffix(".")
+    if ":" not in text or not re.fullmatch(r"[0-9a-f:.]+", text):
+        return None
+    try:
+        ip = ipaddress.IPv6Address(text)
+    except ValueError:
+        return None
+    if ip.ipv4_mapped is not None or (any(ip in net for net in addresses.CARRYING) and ip not in addresses.CARVE_OUT):
+        return None
+    found = addresses.embedded_ipv4(text)
+    return {"exact": found.exact, "possible": found.possible}
+
+
+def with_carried(call: dict[str, Any]) -> dict[str, Any]:
+    """A copy of `call` with the carried addresses of its target and resolved address in place of any the caller set."""
+    out = {k: v for k, v in call.items() if k not in EMBEDDED_FIELDS}
+    for field, source in zip(EMBEDDED_FIELDS, ("target", "resolved_address"), strict=True):
+        found = carried(call.get(source))
+        if found is not None:
+            out[field] = found
+    return out
 
 
 def _root_for(module: Path) -> Path:
@@ -258,7 +296,11 @@ def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None 
 
     With no checked OPA installed this raises opa.OpaError, a ScopeError. cli.main reports it as a refusal and runs
     nothing; the run loops do not catch it.
+
+    The gate is handed the IPv4 addresses an IPv6 target or resolved address carries (with_carried), never the
+    caller's own.
     """
+    call = with_carried(call)
     root = root or repo_root()
     refusal = colon_refusal(root)
     if refusal is not None:

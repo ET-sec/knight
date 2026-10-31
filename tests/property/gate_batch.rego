@@ -48,6 +48,10 @@ verdict := {
 		"osint_address_ok": osint_address_ok,
 		"osint_subject_excluded": osint_subject_excluded,
 		"osint_subject_is_decoy": osint_subject_is_decoy,
+		"ipv6_loopback_ok": ipv6_loopback_ok,
+		"ipv6_space_ok": ipv6_space_ok,
+		"carried_ok": carried_ok,
+		"ipv6_targets_narrow": ipv6_targets_narrow,
 	},
 }
 
@@ -111,6 +115,14 @@ osint_address_ok := true if g.osint_address_ok else := false
 osint_subject_excluded := true if g.osint_subject_excluded else := false
 
 osint_subject_is_decoy := true if g.osint_subject_is_decoy else := false
+
+ipv6_loopback_ok := true if g.ipv6_loopback_ok else := false
+
+ipv6_space_ok := true if g.ipv6_space_ok else := false
+
+carried_ok := true if g.carried_ok else := false
+
+ipv6_targets_narrow := true if g.ipv6_targets_narrow else := false
 
 target_is_ip := true if g.is_ip(g.target) else := false
 

@@ -522,21 +522,34 @@ def _mode(scope: dict[str, Any]) -> Any:
     return auth.get("mode") if isinstance(auth, dict) else None
 
 
+def _row_covered(scope: dict[str, Any], r: str, a: str) -> bool:
+    for e in _items(scope.get("targets")):
+        n = net_of(canonical(e))
+        if n is not None and cidr_contains_net(r, n) and cidr_contains_net(n, a):
+            return True
+    return False
+
+
+def special_row_v6(a: str) -> str | None:
+    """The IPv6 special-use row an IPv6 address sits in, else the reserved block outside global unicast space."""
+    for r in SPECIAL_RANGES:
+        if ":" in r and cidr_contains(r, a):
+            return r
+    return next((r for r in RESERVED_V6 if cidr_contains(r, a)), None)
+
+
 def uncovered_special_row(scope: dict[str, Any], call: dict[str, Any], a: str | None) -> str | None:
-    """The private or special-use IPv4 block a name off the lab resolved into, in internal or letter mode, when no
-    IP address or range under the scope's targets lies inside the block and covers the answer; else None."""
+    """The private or special-use block a name off the lab resolved into, in internal or letter mode, when no IP
+    address or range under the scope's targets lies inside the block and covers the answer; else None. An IPv6
+    answer in no row reads as the reserved block around it when it is outside global unicast space."""
     t = target_of(call)
     if a is None or t is None or is_ip(t) or t.endswith(".lab.test") or _mode(scope) not in ("internal", "letter"):
         return None
+    if v6_address(a):
+        r6 = special_row_v6(a)
+        return r6 if r6 is not None and not _row_covered(scope, r6, a) else None
     for r in SPECIAL_RANGES:
-        if "." not in r or not cidr_contains(r, a):
-            continue
-        covered = False
-        for e in _items(scope.get("targets")):
-            n = net_of(canonical(e))
-            if n is not None and cidr_contains_net(r, n) and cidr_contains_net(n, a):
-                covered = True
-        if not covered:
+        if "." in r and cidr_contains(r, a) and not _row_covered(scope, r, a):
             return r
     return None
 
@@ -709,6 +722,106 @@ def osint_call(call: dict[str, Any]) -> bool:
     return call.get("lane") == "osint"
 
 
+# --- the IPv6 rules --------------------------------------------------------
+
+RESERVED_V6 = ["::/3", "4000::/2", "8000::/1"]
+SINGLE_V4_PREFIX_RE = re.compile(r"0*32")
+SINGLE_V6_PREFIX_RE = re.compile(r"0*128")
+DIGITS_RE = re.compile(r"[0-9]+")
+WIDEST_V6_TARGET = 48
+
+
+def v6_address(a: Any) -> bool:
+    """An IPv6 address the IPv6 rules judge: an IPv4-mapped spelling reads as IPv4."""
+    return is_ipv6(a) and not cidr_contains("0.0.0.0/0", a)
+
+
+def v6_named(call: dict[str, Any]) -> list[tuple[str, str]]:
+    """The IPv6 target and resolved address of a target-lane call, each with the field of what it carries."""
+    if osint_call(call):
+        return []
+    named = []
+    t, a = target_of(call), resolved_address(call)
+    if v6_address(t):
+        named.append((t, "embedded_ipv4"))
+    if v6_address(a):
+        named.append((a, "resolved_embedded_ipv4"))
+    return named
+
+
+def ipv6_loopback_ok(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    return not any(_mode(scope) in ("internal", "letter") and cidr_contains("::1/128", a) for a, _ in v6_named(call))
+
+
+def ipv6_space_ok(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    return not any(
+        _mode(scope) in ("internal", "letter") and not any(cidr_contains(r, a) for r in ("2000::/3", "fc00::/7", "::1/128")) for a, _ in v6_named(call)
+    )
+
+
+def carried_typed(e: Any) -> bool:
+    if not isinstance(e, dict) or set(e) != {"exact", "possible"}:
+        return False
+    return all(isinstance(e[k], list) and all(isinstance(m, str) and is_ipv4(m) for m in e[k]) for k in ("exact", "possible"))
+
+
+def single_address(e: str) -> bool:
+    if is_ip(e):
+        return True
+    p = e.split("/")
+    if len(p) != 2:
+        return False
+    return (is_ipv4(p[0]) and SINGLE_V4_PREFIX_RE.fullmatch(p[1]) is not None) or (is_ipv6(p[0]) and SINGLE_V6_PREFIX_RE.fullmatch(p[1]) is not None)
+
+
+def single_address_in(entry: Any, m: str) -> bool:
+    c = canonical(entry)
+    return c is not None and single_address(c) and address_in(entry, m)
+
+
+def carried_meets(scope: dict[str, Any], entry: Any, exact: bool, m: str) -> bool:
+    """An exact member meets an entry as any address does; a possible one only a single address, by itself or resolved."""
+    if exact:
+        return address_in_entry_or_resolved(entry, m, scope)
+    if single_address_in(entry, m):
+        return True
+    ce = canonical(entry)
+    if ce is None:
+        return False
+    return any(canonical(name) == ce and any(single_address_in(x, m) for x in _items(addrs)) for name, addrs in _pairs(_resolved(scope)))
+
+
+def carried_ok(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    """Every IPv6 address the call names that is not translated has its field, and nothing it carries is excluded, a
+    decoy or, for an exact member, on the never-connect list."""
+    for a, field in v6_named(call):
+        if translated(a):
+            continue
+        e = call.get(field)
+        if not carried_typed(e):
+            return False
+        members = [(m, True) for m in e["exact"]] + [(m, False) for m in e["possible"]]
+        for m, exact in members:
+            listed = _items(scope.get("excluded")) + _items(scope.get("flagged_decoys"))
+            if any(carried_meets(scope, x, exact, m) for x in listed):
+                return False
+            if exact and never_connect(m) is not None:
+                return False
+    return True
+
+
+def ipv6_targets_narrow(scope: dict[str, Any]) -> bool:
+    """No scope target is an IPv6 range wider than /48."""
+    for e in _items(scope.get("targets")):
+        c = canonical(e)
+        if c is None:
+            continue
+        p = c.split("/")
+        if len(p) == 2 and v6_address(p[0]) and DIGITS_RE.fullmatch(p[1]) is not None and int(p[1]) < WIDEST_V6_TARGET:
+            return False
+    return True
+
+
 def osint_source(tools: dict[str, Any], call: dict[str, Any]) -> dict[str, Any] | None:
     """The catalog's osint map for the call's tool: None when the catalog has no such tool, {} when it has no map."""
     tool = tools.get(call.get("tool")) if isinstance(call.get("tool"), str) else None
@@ -856,4 +969,8 @@ def rules(scope: dict[str, Any], call: dict[str, Any], now_ns: int, tools: dict[
         "osint_address_ok": osint_address_ok(scope, call),
         "osint_subject_excluded": osint_subject_excluded(scope, call),
         "osint_subject_is_decoy": osint_subject_is_decoy(scope, call),
+        "ipv6_loopback_ok": ipv6_loopback_ok(scope, call),
+        "ipv6_space_ok": ipv6_space_ok(scope, call),
+        "carried_ok": carried_ok(scope, call),
+        "ipv6_targets_narrow": ipv6_targets_narrow(scope),
     }

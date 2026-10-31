@@ -867,7 +867,7 @@ def _execute(
         raise RunError(f"per_target {per_target!r} must be a whole number from 1")
     attempt = 1
     # Fields only the harness may set; a caller's value is discarded.
-    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port", "replay_of", *EXEC_FIELDS)}
+    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port", "replay_of", *gate.EMBEDDED_FIELDS, *EXEC_FIELDS)}
     try:
         # The plan reference is the harness's business; the gate never sees it.
         ref = decision.plan_ref(call)

@@ -51,6 +51,10 @@ checks_but_approval if {
 	in_window
 	autonomy_sound
 	isolation_ok
+	ipv6_loopback_ok
+	ipv6_space_ok
+	carried_ok
+	ipv6_targets_narrow
 	replay_ok
 	not target_never_connect
 	not address_never_connect
@@ -770,8 +774,11 @@ address_ok if {
 # before the claim refuses it (authorize.screen, step 5). A record pointing a
 # public name at the operator's own network is how a poisoned or rebinding
 # answer reaches it. The IPv4 rows of special_ranges never nest, so an answer
-# sits in at most one; IPv6 rows wait for their own slice. A self_owned scope
-# has its own rule above, and a lab name or an address target is not screened.
+# sits in at most one, and the IPv6 rows never nest either. An IPv6 answer in
+# no row and outside global unicast space reads as the reserved block around it
+# (::/3, 4000::/2 or 8000::/1), so a scope range inside that block covers it.
+# A self_owned scope has its own rule above, and a lab name or an address
+# target is not screened.
 uncovered_special_row(a) := r if {
 	t := target
 	not is_ip(t)
@@ -781,6 +788,28 @@ uncovered_special_row(a) := r if {
 	contains(r, ".")
 	net.cidr_contains(r, a)
 	not special_row_covered(r, a)
+}
+
+uncovered_special_row(a) := r if {
+	v6_address(a)
+	screened_name
+	r := special_row_v6(a)
+	not special_row_covered(r, a)
+}
+
+screened_name if {
+	not is_ip(target)
+	not endswith(target, ".lab.test")
+	auth.mode in {"internal", "letter"}
+}
+
+special_row_v6(a) := r if {
+	some r in special_ranges
+	contains(r, ":")
+	net.cidr_contains(r, a)
+} else := r if {
+	some r in ["::/3", "4000::/2", "8000::/1"]
+	net.cidr_contains(r, a)
 }
 
 special_row_covered(r, a) if {
@@ -1062,6 +1091,170 @@ standing_bound(s) if {
 	is_object(s)
 	nonempty(s.exec_sha256)
 }
+
+# --- IPv6 -------------------------------------------------------
+
+# An IPv6 address the IPv6 rules judge. An IPv4-mapped spelling is read as its
+# IPv4 address, so the IPv4 rules judge it and these do not.
+v6_address(a) if {
+	is_ipv6(a)
+	not net.cidr_contains("0.0.0.0/0", a)
+}
+
+# The IPv6 addresses a target-lane call names: an IPv6 address target and the
+# address a name resolved to. Each comes with the input field the harness puts
+# the IPv4 addresses it carries in (gate.ask), and how a reason names it.
+v6_named contains {"address": a, "field": "embedded_ipv4", "who": sprintf("target %q", [input.target])} if {
+	not osint_call
+	a := target
+	v6_address(a)
+}
+
+v6_named contains {"address": a, "field": "resolved_embedded_ipv4", "who": sprintf("resolved address %q of %q", [a, input.target])} if {
+	not osint_call
+	a := resolved_address
+	v6_address(a)
+}
+
+# ::1 is the host Knight runs on. A self_owned scope may name it; internal and
+# letter mode reach only another host's address.
+v6_loopback contains n if {
+	some n in v6_named
+	auth.mode in {"internal", "letter"}
+	net.cidr_contains("::1/128", n.address)
+}
+
+ipv6_loopback_ok if count(v6_loopback) == 0
+
+# Internal and letter mode reach global unicast space (2000::/3, RFC 4291) and
+# unique local space (fc00::/7) only. Every other block is reserved, link
+# local, multicast or the loopback address, which has its own reason.
+v6_outside contains n if {
+	some n in v6_named
+	auth.mode in {"internal", "letter"}
+	not net.cidr_contains("2000::/3", n.address)
+	not net.cidr_contains("fc00::/7", n.address)
+	not net.cidr_contains("::1/128", n.address)
+}
+
+ipv6_space_ok if count(v6_outside) == 0
+
+# An IPv6 address can carry an IPv4 address inside it: ISATAP, a NAT64 prefix
+# or a host's own numbering puts one in its last 32 bits, and a router or a
+# relay may reach that IPv4 host for it. The harness hands the gate what
+# addresses.embedded_ipv4 finds, as two lists: `exact`, which the form says
+# the address carries, and `possible`, which a prefix of the network's own may
+# put there. A translated address has its own refusal above and needs none.
+# A call without the field, or with a field of another shape, is refused,
+# since the gate cannot check what it does not hold.
+carrier contains n if {
+	some n in v6_named
+	not translated(n.address)
+}
+
+carried_typed(e) if {
+	is_object(e)
+	object.keys(e) == {"exact", "possible"}
+	every k in ["exact", "possible"] {
+		is_array(e[k])
+		every m in e[k] {
+			is_string(m)
+			is_ipv4(m)
+		}
+	}
+}
+
+carried_untyped contains n if {
+	some n in carrier
+	not carried_typed(object.get(input, n.field, null))
+}
+
+carried contains [n, "carries", m] if {
+	some n in carrier
+	carried_typed(input[n.field])
+	some m in input[n.field].exact
+}
+
+carried contains [n, "may carry", m] if {
+	some n in carrier
+	carried_typed(input[n.field])
+	some m in input[n.field].possible
+}
+
+# An exact member meets a scope list as any address does. A possible member
+# is only a guess at what a router reads, often a low address such as
+# 0.0.0.10 inside a range by chance, so it meets single addresses only: an
+# entry that names one address, or one address a name resolved to.
+carried_meets(e, "carries", m) if address_in_entry_or_resolved(e, m)
+
+carried_meets(e, "may carry", m) if single_address_in(e, m)
+
+carried_meets(e, "may carry", m) if {
+	some name, addrs in object.get(data.scope, "resolved", {})
+	canonical(name) == canonical(e)
+	some x in addrs
+	single_address_in(x, m)
+}
+
+single_address_in(entry, m) if {
+	single_address(canonical(entry))
+	address_in(entry, m)
+}
+
+single_address(e) if is_ip(e)
+
+single_address(e) if {
+	p := split(e, "/")
+	count(p) == 2
+	is_ipv4(p[0])
+	regex.match(`^0*32$`, p[1])
+}
+
+single_address(e) if {
+	p := split(e, "/")
+	count(p) == 2
+	is_ipv6(p[0])
+	regex.match(`^0*128$`, p[1])
+}
+
+carried_excluded contains [n, how, m] if {
+	some [n, how, m] in carried
+	some e in data.scope.excluded
+	carried_meets(e, how, m)
+}
+
+carried_decoy contains [n, how, m] if {
+	some [n, how, m] in carried
+	some e in data.scope.flagged_decoys
+	carried_meets(e, how, m)
+}
+
+carried_never contains [n, m, r] if {
+	some [n, "carries", m] in carried
+	r := never_connect_row(m)
+}
+
+carried_ok if {
+	count(carried_untyped) == 0
+	count(carried_excluded) == 0
+	count(carried_decoy) == 0
+	count(carried_never) == 0
+}
+
+# A scope target wider than /48 is a whole site's space or more, past what a
+# letter or an owner's word can be read to cover. Until it is narrowed the
+# gate refuses every call under the scope; excluded and decoy ranges may be
+# as wide as they like.
+v6_wide_targets contains e if {
+	some e in data.scope.targets
+	p := split(canonical(e), "/")
+	count(p) == 2
+	v6_address(p[0])
+	regex.match(`^[0-9]+$`, p[1])
+	to_number(p[1]) < 48
+}
+
+ipv6_targets_narrow if count(v6_wide_targets) == 0
 
 # --- reasons, for the decision record --------------------------------------
 
@@ -1358,6 +1551,8 @@ stop_lane if {
 	address_is_decoy(destination_address)
 }
 
+stop_lane if count(carried_decoy) > 0
+
 # A refusal every call in the run shares: the scope, its signature or its
 # lists, the owner's proof, the halt, the engagement id, the window or the
 # autonomy block. No target caused it, so the dispatcher does not count it
@@ -1437,6 +1632,12 @@ run_wide if {
 	not isolation_ok
 }
 
+# A wide IPv6 target is the scope's own, so the refusal is the run's.
+run_wide if {
+	not osint_call
+	count(v6_wide_targets) > 0
+}
+
 deny contains msg if {
 	present("target")
 	target_is_decoy
@@ -1484,6 +1685,42 @@ deny contains msg if {
 	not osint_call
 	r := uncovered_special_row(resolved_address)
 	msg := sprintf("resolved address %q of %q is a private or special-use address in %s, and no IP address or range inside it under the scope's targets covers it; add one to the targets to test it", [resolved_address, input.target, r])
+}
+
+deny contains msg if {
+	some n in v6_loopback
+	msg := sprintf("%s is the IPv6 loopback address, which only a self_owned scope reaches", [n.who])
+}
+
+deny contains msg if {
+	some n in v6_outside
+	msg := sprintf("%s is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7), the only IPv6 space internal and letter mode reach", [n.who])
+}
+
+deny contains msg if {
+	some n in carried_untyped
+	msg := sprintf("%s is an IPv6 address, and the call has no %s field of two lists of the IPv4 addresses it carries, so the gate cannot check them", [n.who, n.field])
+}
+
+deny contains msg if {
+	some [n, how, m] in carried_excluded
+	msg := sprintf("%s %s the IPv4 address %q, which is excluded", [n.who, how, m])
+}
+
+deny contains msg if {
+	some [n, how, m] in carried_decoy
+	msg := sprintf("%s %s the IPv4 address %q, which is flagged as a decoy, lane stops", [n.who, how, m])
+}
+
+deny contains msg if {
+	some [n, m, r] in carried_never
+	msg := sprintf("%s carries the IPv4 address %q, which is in %s on the never-connect list, which no target can be; Knight does not connect to it", [n.who, m, r])
+}
+
+deny contains msg if {
+	not osint_call
+	some e in v6_wide_targets
+	msg := sprintf("scope target %q is an IPv6 range wider than /48; list ranges of /48 or narrower, since until then the gate refuses every call under this scope", [e])
 }
 
 deny contains "scope knowledge must name a level of black_box, gray_box or white_box, and list only known provided material" if {
