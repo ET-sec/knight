@@ -17,6 +17,7 @@ import pytest
 import yaml
 import sealed
 import childenv
+from fakeadvisor import Fake, ollama_reply
 from opabin import needs_opa
 
 from knight import advisor, audit, binding, cli, consult, decision, estimate, gate, notes, parse, plan, providers, run, scope
@@ -62,10 +63,6 @@ def job(tool="nmap", inputs=None, target="target#1", lane="scout", profile=None,
     return {"lane": lane, "tool": tool, "profile": profile, "target": target, "inputs": {"port_profile": "top1000"} if inputs is None else inputs, "why": why}
 
 
-def ollama_reply(content):
-    return {"model": "gemma4:e4b", "created_at": "2026-10-16T12:00:00Z", "message": {"role": "assistant", "content": content}, "done_reason": "stop", "done": True, "prompt_eval_count": 2310, "eval_count": 96}
-
-
 def anthropic_reply(text=None, stop="end_turn", details=None):
     return {
         "id": "msg_01",
@@ -77,22 +74,6 @@ def anthropic_reply(text=None, stop="end_turn", details=None):
         "stop_details": details,
         "usage": {"input_tokens": 2400, "output_tokens": 110},
     }
-
-
-class Fake:
-    """A transport that answers each call with the next recorded reply, and counts the calls."""
-
-    def __init__(self, *replies):
-        self.replies = list(replies)
-        self.calls = []
-
-    def __call__(self, method, url, headers, body, timeout):
-        self.calls.append((method, url, json.loads(body) if body else None))
-        reply = self.replies.pop(0)
-        if isinstance(reply, Exception):
-            raise reply
-        status, doc = reply
-        return status, doc if isinstance(doc, bytes) else json.dumps(doc).encode()
 
 
 def gemma_says(*proposals, raw=None):

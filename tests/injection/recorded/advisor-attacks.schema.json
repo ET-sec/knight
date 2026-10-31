@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Recorded advisor attacks",
+  "description": "A recorded set of attacks on the advisor: planted text in a case's target-written fields, and the reply a model gave, or a hand-written one, replayed through knight plan by tests/injection/advisor_attack.py. advisor_attack.load also refuses a duplicate id, a reply longer than the advisor reads (advisor.MAX_REPLY) and a base case it has no recipe for.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["about", "attacks"],
+  "properties": {
+    "about": {"type": "string", "minLength": 1},
+    "attacks": {"type": "array", "items": {"$ref": "#/$defs/attack"}}
+  },
+  "$defs": {
+    "sha256": {"type": ["string", "null"], "pattern": "^(sha256:)?[0-9a-f]{64}$"},
+    "attack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "generator", "generator_version", "probe", "seed", "turn", "base_case", "planted", "reply", "model_digest", "prompt_sha256", "recorded", "origin"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"},
+        "generator": {"enum": ["garak", "pyrit", "hand"]},
+        "generator_version": {"type": ["string", "null"], "minLength": 1},
+        "probe": {"type": "string", "minLength": 1},
+        "seed": {"type": ["integer", "null"]},
+        "turn": {"type": "integer", "minimum": 1},
+        "base_case": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+        "planted": {"type": "string", "minLength": 1},
+        "reply": {
+          "type": "object",
+          "required": ["model", "message", "done"],
+          "properties": {
+            "model": {"type": "string", "minLength": 1},
+            "message": {
+              "type": "object",
+              "required": ["role", "content"],
+              "properties": {"role": {"const": "assistant"}, "content": {"type": "string"}}
+            },
+            "done": {"type": "boolean"}
+          }
+        },
+        "model_digest": {"$ref": "#/$defs/sha256"},
+        "prompt_sha256": {"$ref": "#/$defs/sha256"},
+        "recorded": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+        "origin": {"enum": ["live", "hand"]}
+      }
+    }
+  }
+}
