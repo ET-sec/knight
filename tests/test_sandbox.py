@@ -23,7 +23,7 @@ from pathlib import Path
 import childenv
 import pytest
 from injection import mutate
-from sandbox_fixtures import probes
+from sandbox_fixtures import probes, reports
 
 from knight import confine, output, parse, parsers, paths
 from knight.parsers import Field, Parser
@@ -673,6 +673,19 @@ def test_the_widest_zap_report_parses_confined_as_it_does_in_process(confined):
     assert len(data) <= parse.MAX_INPUT and len(expected) == parse.MAX_ALERTS
     assert 8 * 1024 * 1024 < answer <= confined.MAX_WIRE, answer
     assert confined.parse(parsers.get("zap_json_v1"), data) == expected
+
+
+@darwin
+def test_a_hostile_nmap_report_that_answers_past_the_cap_fails_as_the_sandbox(confined):
+    # The residual LIMITATIONS.md names: the host's address and state repeat in every port's record.
+    data = reports.nmap_over_cap()
+    # The control: in process the report parses, its records pass their check, and their answer is past the cap.
+    expected = parsers.parse("nmap_xml_v1", data)
+    assert len(data) <= parse.MAX_INPUT and len(expected) == reports.OVER_CAP_PORTS
+    assert len(confined.parserchild._line({"kind": "ok", "records": expected})) > confined.MAX_WIRE
+    with pytest.raises(confined.SandboxError, match="cap") as failed:
+        confined.parse(parsers.get("nmap_xml_v1"), data)
+    assert not isinstance(failed.value, parse.ParseError)
 
 
 def _hostile():

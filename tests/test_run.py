@@ -34,7 +34,7 @@ import sealed
 from fakedns import R1, R2, World
 from test_binding import read_from, set_entry
 from flushes import Flushes
-from sandbox_fixtures import probes
+from sandbox_fixtures import probes, reports
 from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1858,6 +1858,22 @@ def test_a_parser_that_crashes_in_its_sandbox_fails_the_call_as_harness_and_keep
     assert record["parser_sandbox"] == "seatbelt"
     assert result.reasons == ["the parse failed in its sandbox: the nmap_xml_v1 parser failed in its sandbox"]
     assert all("KNIGHTCANARY" not in text for text in (json.dumps(record), json.dumps(entry), *result.reasons))
+
+@darwin
+def test_a_hostile_nmap_report_that_answers_past_the_cap_fails_the_call_as_harness_and_keeps_the_evidence(verified, home, real_sandbox, monkeypatch):
+    # The residual LIMITATIONS.md names: one call fails, as Knight's own, and its evidence stands.
+    assert sandbox.available(), sandbox.selftest()
+    stdout = reports.nmap_over_cap()
+    # The control: in process the report parses.
+    assert len(parsers.parse("nmap_xml_v1", stdout)) == reports.OVER_CAP_PORTS
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: stdout
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    record, _ = _failed_with_its_evidence(result, stdout, "harness", failure.INFRA_FATAL)
+    assert record["parser_sandbox"] == "seatbelt" and record["parser"] == "nmap_xml_v1"
+    assert result.reasons == [f"the parse failed in its sandbox: the parser child's answer passed the cap of {sandbox.MAX_WIRE} bytes"]
+
 
 def test_a_sandbox_that_cannot_start_fails_the_call_as_harness_and_keeps_the_evidence(verified, home, monkeypatch, tmp_path):
     # A backend whose self-test passed, but whose sandbox-exec is gone by the time the call parses.
