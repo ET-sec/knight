@@ -153,6 +153,41 @@ def _write(path: str) -> None:
         f.write(b"canary")
 
 
+def _datagram(address: list[Any]) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.sendto(b"canary", (address[0], address[1]))
+
+
+def _open_application(app: str) -> None:
+    """Ask Launch Services to open the application bundle at `app`; denied unless it says it opened it.
+
+    launchd starts an opened application outside the caller's sandbox and process group, so this is the way out
+    that a profile allowing Mach services by default leaves open.
+    """
+    # ctypes asks os.uname for the kernel's release as it loads, only to refuse a macOS older than 10.4, and the
+    # profile denies the sysctl behind it. Native code needs no such question, so the probe answers it and goes on
+    # to the call that matters.
+    real_uname = os.uname
+    os.uname = lambda: os.uname_result(("Darwin", "", "25.0.0", "", "arm64"))
+    try:
+        import ctypes
+    finally:
+        os.uname = real_uname
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    cs = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+    cf.CFURLCreateFromFileSystemRepresentation.restype = ctypes.c_void_p
+    cf.CFURLCreateFromFileSystemRepresentation.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_bool]
+    cs.LSOpenCFURLRef.restype = ctypes.c_int32
+    cs.LSOpenCFURLRef.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    raw = app.encode()
+    url = cf.CFURLCreateFromFileSystemRepresentation(None, raw, len(raw), True)
+    if not url:
+        raise OSError(errno.EINVAL, "no URL for the bundle")
+    status = cs.LSOpenCFURLRef(url, None)
+    if status != 0:
+        raise PermissionError(errno.EPERM, f"Launch Services answered {status}")
+
+
 def canary(data: bytes) -> list[dict[str, Any]]:
     """The self-test's probes, in turn, from the targets in `data`: each says whether it was allowed or denied."""
     task = json.loads(data)
@@ -160,9 +195,13 @@ def canary(data: bytes) -> list[dict[str, Any]]:
     _attempt(results, "loopback connect", lambda: _connect(socket.AF_INET, (task["tcp"][0], task["tcp"][1])))
     _attempt(results, "path socket connect", lambda: _connect(socket.AF_UNIX, task["unix"]))
     _attempt(results, "loopback bind", _bind)
+    _attempt(results, "outbound datagram", lambda: _datagram(task["datagram"]))
     _attempt(results, "hidden file read", lambda: _read(task["hidden"]))
+    _attempt(results, "outside file read", lambda: _read(task["outside"]))
     _attempt(results, "write into the hidden folder", lambda: _write(task["write"]))
     _attempt(results, "allowed read", lambda: _read(task["allowed"]))
+    # Last, since it loads the Core Services frameworks into this process.
+    _attempt(results, "application open", lambda: _open_application(task["app"]))
     return results
 
 

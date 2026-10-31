@@ -71,3 +71,50 @@ def probe_sleep(data: bytes) -> list[dict]:
 def probe_lie(data: bytes) -> list[dict]:
     """A record with a field its declaration does not name."""
     return [{"result": "fine", "extra": "undeclared"}]
+
+
+def probe_fork(data: bytes) -> list[dict]:
+    """Fork, and in the new process exit at once; the parent waits for it."""
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+    return [{"result": "forked"}]
+
+
+def probe_launch(data: bytes) -> list[dict]:
+    """Ask Launch Services to open the application bundle the input names, as a parser running native code could.
+
+    launchd starts an opened application, outside the caller's process group and outside its sandbox, so this is the
+    way out of the parser sandbox that worked under an older profile. The result is the call's status: 0 opened.
+    """
+    return [{"result": str(launch_status(data.decode()))}]
+
+
+def launch_status(app: str) -> int:
+    """LSOpenCFURLRef's status for the bundle at `app`: 0 when Launch Services opened it."""
+    # ctypes asks os.uname for the kernel's release as it loads, only to refuse a macOS older than 10.4, and the
+    # profile denies the sysctl behind it. Native code needs no such question, so the probe answers it and goes on
+    # to the call that matters.
+    real_uname = os.uname
+    os.uname = lambda: os.uname_result(("Darwin", "", "25.0.0", "", "arm64"))
+    try:
+        import ctypes
+    finally:
+        os.uname = real_uname
+
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    cs = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+    cf.CFURLCreateFromFileSystemRepresentation.restype = ctypes.c_void_p
+    cf.CFURLCreateFromFileSystemRepresentation.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_bool]
+    cs.LSOpenCFURLRef.restype = ctypes.c_int32
+    cs.LSOpenCFURLRef.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    raw = app.encode()
+    url = cf.CFURLCreateFromFileSystemRepresentation(None, raw, len(raw), True)
+    if not url:
+        raise OSError("no URL for the bundle")
+    try:
+        return int(cs.LSOpenCFURLRef(url, None))
+    finally:
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease(url)

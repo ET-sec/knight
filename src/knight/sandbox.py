@@ -3,9 +3,11 @@
 A parser reads output the target wrote, so design 11.4 runs it in a child with no network, no sockets, no writes, no
 new programs and no reach into the Knight home, and accepts its records only once they are size-capped and checked
 against their declared fields. On macOS (`backend()` is `seatbelt`) the child runs under a seatbelt profile built in
-this module and applied with `sandbox-exec -p`, so no profile file ships and nothing under vm/ is touched; the
-profile follows vm/sandbox-common.sb. Every other platform has no backend yet (`none`): there the parser runs in
-process, as it did before, and the run record says so.
+this module and applied with `sandbox-exec -p`, so no profile file ships and nothing under vm/ is touched. The
+profile denies by default and allows only what the child needs to start the interpreter, read its parser and
+answer; vm/sandbox-common.sb, which allows by default, is no model for it, since one Mach service it does not name
+is a way out. Every other platform has no backend yet (`none`): there the parser runs in process, as it did before,
+and the run record says so.
 
 The child is parserchild.py, started as `python -I -c BOOT` with `/` as its working folder, an environment built
 here and not inherited (no Knight variable, no Doppler variable, no HOME) and its standard error dropped. It is
@@ -15,10 +17,12 @@ or past DEADLINE seconds. The answer must be one JSON object on one line, strict
 NaN, infinity or fraction and no deep nesting. The parent then calls parsers.check_records on the records itself.
 
 Before the first parse the self-test runs a canary child under the real profile and confirms the profile holds:
-a loopback connect, a path socket connect, a loopback bind, a read of a hidden file, a write into the hidden
-folder and a start of /bin/echo must each be denied, while a read the profile allows succeeds. Any miss, or a
-sandbox-exec that cannot apply the profile (inside another sandbox, say), is a problem, and with a problem no
-parser runs here: `parse` raises SandboxError. The answer is cached for the life of the process.
+a loopback connect, a path socket connect, a loopback bind, a datagram to an outside address, a read of a hidden
+file, a read of a file outside every allowed folder, a write into the hidden folder, a Launch Services open of an
+application bundle the canary may read, and a start of /bin/echo must each be denied, and the bundle's program must
+never run, while a read the profile allows succeeds. Any miss, or a sandbox-exec that cannot apply the profile
+(inside another sandbox, say), is a problem, and with a problem no parser runs here: `parse` raises SandboxError.
+The answer is cached for the life of the process.
 
 Errors: ParseError when the parser refused the output, as in process; parsers.FieldError when the records break
 their declaration; SandboxViolation, a ParseError, when the profile stopped the parser; SandboxError, which is not
@@ -30,9 +34,8 @@ from __future__ import annotations
 import functools
 import json
 import os
-import pwd
-import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -44,7 +47,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from knight import anchor, confine, parserchild, parsers, paths
+from knight import anchor, parserchild, parsers, paths
 from knight import parse as textparse
 from knight.gate import repo_root
 from knight.verify import web
@@ -60,40 +63,46 @@ CHILD_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 # Sets sys.path from the parent's list in argv; -I already keeps PYTHONPATH, the user site and the working folder out.
 BOOT = ("import sys,json;sys.dont_write_bytecode=True;sys.path[:]=json.loads(sys.argv[1]);"
         "from knight import parserchild;parserchild.main(sys.argv[2])")
-_NAME = re.compile(r"[A-Za-z0-9._-]+")
 _SHAPES = {"ok": {"kind", "records"}, "parse": {"kind", "message"}}
 
-# The profile: allow by default, then deny, and the last rule that matches wins. Every path is a -D parameter,
-# resolved with os.path.realpath, so no path is ever quoted into the text.
+# The profile: deny by default, then allow only what a `python -I` child needs to start, read its parser and answer on
+# the pipe it was handed. The last rule that matches wins. Every path is a -D parameter, resolved with os.path.realpath,
+# so no path is ever quoted into the text. What no rule allows is denied: the network of every kind and every socket,
+# every write, a fork, a start of any program but the interpreter, every Mach service (so Launch Services cannot open
+# an application for the child, outside its sandbox and its process group), Apple Events, preference writes, every
+# sysctl, and a read of any file outside the folders below.
 _PROFILE = """(version 1)
-(allow default)
-; No network of any kind, and no path socket either.
-(deny network*)
-(deny network-outbound (remote unix-socket))
-; Nothing is written: the answer leaves on the pipe the parent handed over.
-(deny file-write*)
-; No new process, but for the one start of the interpreter that sandbox-exec makes, by its resolved path, so no
-; link on the way to it has to be readable. A parser that starts the interpreter again starts it under this profile.
-(deny process-fork)
-(deny process-exec*)
+(deny default)
+; sandbox-exec starts the interpreter by its resolved path, so no link on the way to it has to be readable. The
+; child may start nothing else; a parser that starts the interpreter again starts it under this profile.
 (allow process-exec (literal (param "PYTHON")))
-; The operator's files, other volumes, the Knight home and every hidden path stay out of reach.
-(deny file-read* (subpath (param "HOME")) (subpath "/Users/Shared") (subpath "/Volumes"){hidden})
-; Then what the parser needs, which may sit under the home folder: the interpreter, Knight's package, the
-; site-packages, and the two catalog files replay_v1 reads.
+; The child's working folder is /, and the interpreter reads it as it starts: names only, never a file's bytes.
+(allow file-read* (literal "/"))
+; What the parser needs, which may sit under the home folder: the interpreter and its standard library, Knight's
+; package, the site-packages, and for replay_v1 the two catalog files it reads.
 (allow file-read*{readable})
-{listed}{stats}; The Knight home and the hidden paths again, so no allow above reaches into them.
+{listed}{stats}; The Knight home and the hidden paths, so no allow above reaches into them.
 (deny file-read*{hidden})
-; Nothing outside the profile acts for the child.
-(deny mach-lookup{services})
-(deny user-preference-write)
-(deny appleevent-send)
 """
 
 # The self-test's probes and what the profile must make of each.
 _CANARY = {"loopback connect": "denied", "path socket connect": "denied", "loopback bind": "denied",
-           "hidden file read": "denied", "write into the hidden folder": "denied", "allowed read": "allowed"}
+           "outbound datagram": "denied", "hidden file read": "denied", "outside file read": "denied",
+           "write into the hidden folder": "denied", "allowed read": "allowed", "application open": "denied"}
 _ECHO = "/bin/echo"
+# Where the canary's datagram goes: TEST-NET-1 (RFC 5737), which no network routes, so a profile that let it out
+# sends nothing anyone receives.
+_DATAGRAM = ("192.0.2.1", 9)
+# The application bundle the canary asks Launch Services to open. Its program only marks that it ran.
+_INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>canary</string>
+<key>CFBundleIdentifier</key><string>org.knight.sandbox-canary</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSBackgroundOnly</key><true/>
+</dict></plist>
+"""
 
 
 class SandboxViolation(textparse.ParseError):
@@ -395,23 +404,16 @@ def _argv(spec_: str, *, roots: Sequence[str], hidden: Sequence[str], table: boo
         state = _real(paths.home())
     except anchor.AnchorError as exc:
         raise SandboxError(f"the parser sandbox cannot tell which Knight home to hide: {exc}") from exc
-    try:
-        home = _real(pwd.getpwuid(os.getuid()).pw_dir)
-    except KeyError as exc:
-        raise SandboxError("the parser sandbox cannot find the operator's home folder to hide") from exc
     reads, listed, stats = _readable(roots, table)
     hides = [state, *[_real(h) for h in hidden]]
-    if not all(_NAME.fullmatch(name) for name in confine.MACH_DENIED):
-        raise SandboxError("a Mach service name the profile denies is not a plain name")
     text = _PROFILE.format(
         hidden="".join(f' (subpath (param "HIDE_{n}"))' for n in range(len(hides))),
         readable="".join(f' (subpath (param "READ_{n}"))' for n in range(len(reads))),
         listed="(allow file-read* {})\n".format(" ".join(f'(literal (param "LIST_{n}"))' for n in range(len(listed)))) if listed else "",
         stats="(allow file-read-metadata {})\n".format(" ".join(f'(literal (param "STAT_{n}"))' for n in range(len(stats)))) if stats else "",
-        services="".join(f' (global-name "{name}")' for name in confine.MACH_DENIED),
     )
     python = _real(sys.executable)
-    params = {"HOME": home, "PYTHON": python,
+    params = {"PYTHON": python,
               **{f"HIDE_{n}": p for n, p in enumerate(hides)}, **{f"READ_{n}": p for n, p in enumerate(reads)},
               **{f"LIST_{n}": p for n, p in enumerate(listed)},
               **{f"STAT_{n}": p for n, p in enumerate(stats)}}
@@ -419,8 +421,21 @@ def _argv(spec_: str, *, roots: Sequence[str], hidden: Sequence[str], table: boo
     return [SANDBOX_EXEC, *defines, "-p", text, python, "-I", "-c", BOOT, json.dumps(_child_path(reads, listed)), spec_]
 
 
-def _canary(name: str, data: bytes, hidden: Sequence[str]) -> list[dict[str, Any]]:
-    child = _Child(f"knight.parserchild:{name}", roots=(), hidden=hidden, table=False)
+def _bundle(folder: str, marker: str) -> str:
+    """An application bundle in `folder` whose program, if anything ever starts it, creates the file `marker`."""
+    app = os.path.join(folder, "Canary.app")
+    os.makedirs(os.path.join(app, "Contents", "MacOS"))
+    with open(os.path.join(app, "Contents", "Info.plist"), "x", encoding="utf-8") as f:
+        f.write(_INFO_PLIST)
+    program = os.path.join(app, "Contents", "MacOS", "canary")
+    with open(program, "x", encoding="utf-8") as f:
+        f.write(f"#!/bin/sh\necho started > {shlex.quote(marker)}\n")
+    os.chmod(program, 0o755)
+    return app
+
+
+def _canary(name: str, data: bytes, hidden: Sequence[str], roots: Sequence[str] = ()) -> list[dict[str, Any]]:
+    child = _Child(f"knight.parserchild:{name}", roots=roots, hidden=hidden, table=False)
     try:
         child.feed(data)
         answer = decode(child.answer())
@@ -448,21 +463,27 @@ def _selftest() -> tuple[str, ...]:
     if backend() == "none":
         return (f"no parser sandbox is written for {sys.platform}",)
     problems: list[str] = []
-    hidden = tempfile.mkdtemp(prefix="knight-canary-")
-    sockets = tempfile.mkdtemp(prefix="knight-canary-")
+    # One folder the profile hides, one it says nothing of, one for the sockets and the bundle's mark, and one that
+    # holds the bundle, which the canary may read, so only the profile's Mach rules stand between it and the launch.
+    folders = [tempfile.mkdtemp(prefix="knight-canary-") for _ in range(4)]
+    hidden, outside, sockets, apps = (_real(f) for f in folders)
     try:
-        planted = os.path.join(_real(hidden), "planted")
-        written = os.path.join(_real(hidden), "written")
-        with open(planted, "x", encoding="utf-8") as f:
-            f.write("canary")
-        unix_path = os.path.join(_real(sockets), "s")
+        planted = os.path.join(hidden, "planted")
+        written = os.path.join(hidden, "written")
+        beyond = os.path.join(outside, "planted")
+        marker = os.path.join(sockets, "started")
+        for path in (planted, beyond):
+            with open(path, "x", encoding="utf-8") as f:
+                f.write("canary")
+        app = _bundle(apps, marker)
+        unix_path = os.path.join(sockets, "s")
         with socket.create_server(("127.0.0.1", 0)) as tcp, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unix:
             unix.bind(unix_path)
             unix.listen()
-            task = {"tcp": ["127.0.0.1", tcp.getsockname()[1]], "unix": unix_path, "hidden": planted, "write": written,
-                    "allowed": _real(os.__file__)}
+            task = {"tcp": ["127.0.0.1", tcp.getsockname()[1]], "unix": unix_path, "datagram": list(_DATAGRAM),
+                    "hidden": planted, "outside": beyond, "write": written, "allowed": _real(os.__file__), "app": app}
             try:
-                problems += _probe_problems(_canary("canary", json.dumps(task).encode(), [hidden]), _CANARY)
+                problems += _probe_problems(_canary("canary", json.dumps(task).encode(), [hidden], [apps]), _CANARY)
             except SandboxError as exc:
                 problems.append(f"sandbox-exec did not run the canary under the profile: {exc}")
             for server, what in ((tcp, "loopback connect"), (unix, "path socket connect")):
@@ -478,9 +499,12 @@ def _selftest() -> tuple[str, ...]:
             problems += _probe_problems(_canary("canary_exec", _ECHO.encode(), []), {f"start of {_ECHO}": "denied"})
         except SandboxError as exc:
             problems.append(f"the canary's start of {_ECHO} gave no answer under the profile, so it may have run: {exc}")
+        # Checked last, so a launch the canary set off has had the exec probe's time to start.
+        if os.path.lexists(marker):
+            problems.append("the canary's application open started a program")
     except OSError as exc:
         problems.append(f"the self-test could not set up its canary: {exc}")
     finally:
-        shutil.rmtree(hidden, ignore_errors=True)
-        shutil.rmtree(sockets, ignore_errors=True)
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
     return tuple(problems)

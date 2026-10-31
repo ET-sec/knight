@@ -6,8 +6,10 @@ reason would not pass. On a Mac a self-test problem fails every test that needs 
 fixture), never skips it; off macOS those tests skip.
 """
 import ast
+import contextlib
 import json
 import os
+import pwd
 import shutil
 import socket
 import subprocess
@@ -21,7 +23,7 @@ import childenv
 import pytest
 from sandbox_fixtures import probes
 
-from knight import parse, parsers, paths
+from knight import confine, parse, parsers, paths
 from knight.parsers import Field, Parser
 
 TESTS = Path(__file__).resolve().parent
@@ -30,6 +32,14 @@ ROOTS = (TESTS,)
 RESULT = {"result": Field("text", parse.MAX_FIELD)}
 
 darwin = pytest.mark.skipif(sys.platform != "darwin", reason="the seatbelt backend runs only on macOS")
+# Services a parser running native code could ask to act for it, outside its sandbox: fetch for it, open an
+# application through Launch Services (launchd starts it outside the child's sandbox and process group), drive
+# another application, read the clipboard, resolve a name or reach the keychain. The profile allows no Mach service.
+MACH_NAMES = (*confine.MACH_DENIED, "com.apple.coreservices.launchservicesd", "com.apple.CoreServices.coreservicesd",
+              "com.apple.lsd.mapdb", "com.apple.lsd.modifydb", "com.apple.runningboard", "com.apple.dnssd.service",
+              "com.apple.SecurityServer", "com.apple.windowserver.active", "com.apple.system.opendirectoryd.libinfo")
+# sandbox_check's filter kinds past confine's path and Mach name: none, an Apple Event's target, a preference domain.
+FILTER_NONE, FILTER_APPLEEVENT_DESTINATION, FILTER_PREFERENCE_DOMAIN = 0, 4, 6
 
 
 @pytest.fixture
@@ -290,6 +300,158 @@ def test_the_kernel_agrees_the_child_is_sandboxed(confined, monkeypatch):
         session.close()
 
 
+@contextlib.contextmanager
+def _waiting_child(confined, monkeypatch):
+    """The process id of a confined child that waits on its input, once the kernel says it is sandboxed."""
+    session = confined.Session.open(probe(monkeypatch, "probe_sleep"), extra_roots=ROOTS)
+    try:
+        deadline = time.monotonic() + 10
+        while not confine._sandboxed(session.pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert confine._sandboxed(session.pid)
+        yield session.pid
+        session.feed(b"0")
+        assert session.finish() == []
+    finally:
+        session.close()
+
+
+def _mach_denied(pid):
+    return [name for name in MACH_NAMES if confine._sandbox_denies(pid, "mach-lookup", name, confine._FILTER_GLOBAL_NAME)]
+
+
+@darwin
+def test_the_kernel_denies_the_child_every_mach_service(confined, monkeypatch):
+    # The control: this process is not sandboxed, and the kernel lets it look up each service.
+    assert _mach_denied(os.getpid()) == []
+    with _waiting_child(confined, monkeypatch) as pid:
+        assert _mach_denied(pid) == list(MACH_NAMES)
+
+
+def _operator_paths():
+    """The operator's home, the dotfiles in it that exist, and the other places outside the readable roots."""
+    home = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    dotfiles = [os.path.join(home, name) for name in (".zshrc", ".zprofile", ".bash_history", ".ssh", ".aws")]
+    places = [home, *dotfiles, "/Users/Shared", "/Volumes", os.path.realpath(tempfile.gettempdir()), "/private/tmp",
+              "/private/etc/hosts"]
+    # A path that does not exist always reads as denied, so only those that do are asked about.
+    return [p for p in places if os.path.exists(p)]
+
+
+@darwin
+def test_the_kernel_denies_the_child_a_read_of_the_operators_files(confined, monkeypatch):
+    places = _operator_paths()
+    assert {os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir), "/Users/Shared", "/Volumes"} <= set(places)
+    # The control: the kernel lets this process read each one.
+    assert [p for p in places if confine._sandbox_denies(os.getpid(), "file-read-data", p)] == []
+    with _waiting_child(confined, monkeypatch) as pid:
+        assert [p for p in places if not confine._sandbox_denies(pid, "file-read-data", p)] == []
+
+
+@darwin
+def test_a_parser_that_reads_the_operators_key_is_denied(confined, monkeypatch, tmp_path):
+    entry = probe(monkeypatch, "probe_read", {"result": Field("text", 1 << 20)})
+    operator = tmp_path / "operator"
+    (operator / ".ssh").mkdir(parents=True)
+    key = operator / ".ssh" / "id_ed25519"
+    key.write_text("a planted private key", encoding="utf-8")
+    real = pwd.getpwuid(os.getuid())
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: types.SimpleNamespace(pw_name=real.pw_name, pw_uid=uid, pw_dir=str(operator)))
+    assert pwd.getpwuid(os.getuid()).pw_dir == str(operator)
+    # The control: unconfined, the probe reads the key.
+    assert probes.probe_read(str(key).encode()) == [{"result": "a planted private key"}]
+    with pytest.raises(confined.SandboxViolation) as refused:
+        confined.parse(entry, str(key).encode(), extra_roots=ROOTS)
+    assert "planted" not in str(refused.value)
+
+
+@darwin
+def test_a_parser_that_forks_is_denied(confined, monkeypatch):
+    entry = probe(monkeypatch, "probe_fork")
+    # The control: unconfined, the probe forks and its new process exits.
+    assert probes.probe_fork(b"") == [{"result": "forked"}]
+    with pytest.raises(confined.SandboxViolation):
+        confined.parse(entry, b"", extra_roots=ROOTS)
+
+
+@darwin
+def test_the_kernel_denies_the_child_apple_events_and_preference_writes(confined, monkeypatch):
+    asked = [("appleevent-send", "", FILTER_NONE), ("appleevent-send", "com.apple.finder", FILTER_APPLEEVENT_DESTINATION),
+             ("user-preference-write", "", FILTER_NONE), ("user-preference-write", "com.apple.Terminal", FILTER_PREFERENCE_DOMAIN)]
+    # The control: the kernel lets this process send an Apple Event and write another application's preferences.
+    assert [a for a in asked if confine._sandbox_denies(os.getpid(), *a)] == []
+    with _waiting_child(confined, monkeypatch) as pid:
+        assert [a for a in asked if not confine._sandbox_denies(pid, *a)] == []
+
+
+@darwin
+def test_the_knight_home_stays_hidden_under_a_folder_the_child_may_read(confined, monkeypatch, tmp_path):
+    entry = probe(monkeypatch, "probe_read")
+    root = tmp_path / "root"
+    (root / "knight-home").mkdir(parents=True)
+    monkeypatch.setenv("KNIGHT_HOME", str(root / "knight-home"))
+    assert paths.home() == root / "knight-home"
+    beside = root / "beside.txt"
+    beside.write_text("beside the home", encoding="utf-8")
+    planted = paths.home() / "approvals.db"
+    planted.write_text("the home holds this", encoding="utf-8")
+    assert probes.probe_read(str(planted).encode()) == [{"result": "the home holds this"}]
+    # The root is readable, so the file beside the home comes back, and the home inside it stays hidden.
+    assert confined.parse(entry, str(beside).encode(), extra_roots=(TESTS, root)) == [{"result": "beside the home"}]
+    with pytest.raises(confined.SandboxViolation):
+        confined.parse(entry, str(planted).encode(), extra_roots=(TESTS, root))
+
+
+def _started(marker, seconds):
+    """Whether the bundle's program left its mark within `seconds`."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if marker.exists():
+            return True
+        time.sleep(0.1)
+    return marker.exists()
+
+
+@darwin
+def test_a_parser_that_asks_launch_services_to_open_an_application_starts_nothing(confined, monkeypatch, tmp_path):
+    # An escape that worked once: under a profile that allowed Mach services by default, launchd started the
+    # application outside the child's sandbox and its process group.
+    entry = probe(monkeypatch, "probe_launch")
+    apps, marks = tmp_path / "apps", tmp_path / "marks"
+    apps.mkdir()
+    marks.mkdir()
+    # The control: unconfined, Launch Services opens the bundle and its program runs.
+    opened = confined._bundle(str(apps), str(marks / "control"))
+    assert probes.probe_launch(opened.encode()) == [{"result": "0"}]
+    assert _started(marks / "control", 30)
+    # The child may read the bundle, so only the profile's Mach rules stand between it and the launch.
+    app = confined._bundle(str(tmp_path / "confined-apps"), str(marks / "confined"))
+    try:
+        records = confined.parse(entry, app.encode(), extra_roots=(TESTS, tmp_path / "confined-apps"))
+    except confined.SandboxViolation:
+        pass
+    else:
+        assert records != [{"result": "0"}] and len(records) == 1 and int(records[0]["result"]) != 0
+    assert not _started(marks / "confined", 3)
+
+
+@darwin
+def test_the_selftest_refuses_a_profile_that_allows_by_default(sandbox, monkeypatch):
+    # The older profile, which was open: allow by default, deny a list. The canary must find the holes it left.
+    services = "".join(f' (global-name "{name}")' for name in confine.MACH_DENIED)
+    monkeypatch.setattr(sandbox, "_PROFILE", "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n"
+                        "(deny process-fork)\n(deny process-exec*)\n(allow process-exec (literal (param \"PYTHON\")))\n"
+                        "(allow file-read*{readable})\n{listed}{stats}(deny file-read*{hidden})\n"
+                        f"(deny mach-lookup{services})\n(deny appleevent-send)\n")
+    sandbox._selftest.cache_clear()
+    try:
+        text = " ".join(sandbox.selftest())
+        assert "outside file read was allowed" in text and "application open was allowed" in text, text
+        assert not sandbox.available()
+    finally:
+        sandbox._selftest.cache_clear()
+
+
 @darwin
 def test_a_child_that_answers_past_the_cap_is_killed_with_its_group(confined, monkeypatch):
     entry = probe(monkeypatch, "probe_big")
@@ -409,7 +571,8 @@ def test_the_selftest_fails_closed_when_the_profile_cannot_be_applied(sandbox, m
             if fake is ignores:
                 # Every probe the profile should have stopped is named.
                 text = " ".join(problems)
-                for probe_name in ("loopback connect", "path socket", "bind", "hidden file", "write", "/bin/echo"):
+                for probe_name in ("loopback connect", "path socket", "bind", "outbound datagram", "hidden file", "outside file",
+                                   "write", "/bin/echo", "application open"):
                     assert probe_name in text, (probe_name, problems)
     finally:
         monkeypatch.undo()
