@@ -184,8 +184,9 @@ GATED_CLASSES = {"exploit", "capture"}
 # the tool's own exit, and output the parser refused. output_manifest, a stream that broke its declared output
 # manifest, is class tool (failure.TOOL) and still never counts: it is left out of graph.COUNTED_FAILURES on purpose.
 # sandbox_violation, a parser its sandbox stopped, is class target_caused, and nothing counts it yet:
-# it is left out of graph.COUNTED_FAILURES on purpose, and since the call failed rather than being
-# refused, neither the injection pause nor a run credential counts it. Counting it is slice 3.10, pull request 2.
+# the call failed rather than being refused, so neither the injection pause nor a run credential
+# counts it, and it is left out of graph.COUNTED_FAILURES on purpose, so a crawl its sandbox stopped is planned again,
+# as after a harness error. Counting it toward the injection pause is not built yet.
 FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
@@ -1511,15 +1512,19 @@ def _execute(
                 # the raw output above is stored whole, so the chain's evidence hash is still the tool's own bytes.
                 records, _ = loot.scrub(call["engagement"], call["run_id"], call["tool"], records, fields)
         except sandbox.SandboxViolation:
-            # The parser reached for something its sandbox denies, which only output the target wrote can steer it to.
+            # The parser reached for something its sandbox denies. Output the target wrote can steer it there, and so can a
+            # change to a parser, or to a library it loads, that needs a file, a sysctl or a Mach service the profile does
+            # not allow: both are recorded the same way, so counting this toward the pause has to tell them apart first.
             # The reason is fixed, so no text the parser saw reaches the chain.
             result.status = "failed"
             result.reasons = ["the parser tried something its sandbox denies; nothing it returned is used"]
             extra["failure"] = "sandbox_violation"
             result.failure_class = failure.TARGET_CAUSED
         except sandbox.SandboxError as exc:
-            # The sandbox failed its self-test or could not start the child, or the child crashed, passed the answer cap or
-            # the deadline, or broke the wire: Knight's own fault, counted by nothing, as a field error.
+            # The sandbox failed its self-test, could not name the parser to the child, could not resolve the Knight home
+            # or could not start the child, or the child crashed, ended with a status other than 0 (past its CPU limit,
+            # say), passed a cap or the deadline, or broke the wire: Knight's own fault, counted by nothing, as a field
+            # error.
             result.status = "failed"
             result.reasons = [f"the parse failed in its sandbox: {exc}"]
             extra["failure"] = "harness"

@@ -1,9 +1,9 @@
 """The parser sandbox: a parser runs in a confined child, and the parent trusts nothing it says.
 
-The wire and spec tests run everywhere. The rest need macOS, where the child runs under a seatbelt profile; each
-denial has its control, the same probe called unconfined, where it succeeds, so a probe that failed for another
-reason would not pass. On a Mac a self-test problem fails every test that needs the profile (the `confined`
-fixture), never skips it; off macOS those tests skip.
+The wire, record cap, framework interpreter, spec, answer cap, refusal and run.py tests run everywhere. The rest need
+macOS, where the child runs under a seatbelt profile; each denial has its control, the same probe called unconfined,
+where it succeeds, so a probe that failed for another reason would not pass. On a Mac a self-test problem fails
+every test that needs the profile (the `confined` fixture), never skips it; off macOS those tests skip.
 """
 import ast
 import contextlib
