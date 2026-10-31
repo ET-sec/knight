@@ -323,9 +323,9 @@ class Backend(Protocol):
         """The id this backend's daemon gives the image `wanted` now, or None when it has no such image.
 
         The daemon's own word, asked before the run: it says which image the daemon held then, never what ran,
-        and a container still runs by its image's name. Raises images.ImageError when the daemon does not answer in time
-        or gives an id that is not sha256:<64 hexadecimal characters>, and daemons.DaemonError when it fails in any way
-        other than saying it has no such image.
+        and a container still runs by its image's name. Raises daemons.DaemonError when the daemon fails in any way
+        other than saying it has no such image, a daemon that does not answer in time included (daemons.DaemonTimeout),
+        and images.ImageError when it gives an id that is not sha256:<64 hexadecimal characters>.
         """
         ...
 
@@ -380,7 +380,8 @@ class Backend(Protocol):
         under runsc, both before anything is asked or started, and when the
         container could not run or was killed at its timeout; UnstoppedError, a RunError, when the daemon did not
         confirm the kill at the timeout or, after a run that failed, the guard's removal; guard.GuardError when the
-        guard does not come up; and daemons.DaemonError when no docker command line can be found. A call stopped
+        guard does not come up; and daemons.DaemonError when no docker command line can be found or, for a gvisor spec,
+        when the daemon's identity cannot be read (check_runtime asks for it). A call stopped
         before its tool started returns its stop, with `unstopped` set when its guard may not have been removed. A
         tool that finished returns its output, with `unstopped` set and `cleanup` naming why when its guard's removal
         was not confirmed. `ran`, when

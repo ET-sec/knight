@@ -50,18 +50,24 @@ Order matters, and every step fails closed:
    Choose the call's network, make its images ready and read the id the
    daemon gives each (the tool's, the guard's and, for a lab name looked up
    in a container, the resolver's) into the run record: an image the daemon
-   holds no id for ("No such image") records null, and a daemon that fails
-   the read refuses the call, `infra_transient`. Then ask the call's
+   holds no id for ("No such image") records null, and a daemon that errors
+   or does not answer on the read refuses the call, `infra_transient`, with
+   its last stderr line cleaned and capped; only an id that is not
+   sha256:<64 hexadecimal characters> is `infra_fatal`. Then ask the call's
    Docker daemon who it is: its name, socket and id go into the run record,
    the chain's `call` entry and the call's commit, and a daemon that does not
    answer refuses the call before any claim or spend. The same reply gives
-   the record's `runtime` entry for the profile's isolation class. A class
-   the call cannot run in, `vm` or a `gvisor` call the daemon has no sound
-   `runsc` runtime for, fails the call `infra_fatal` before the run stop, any
-   claim or spend, with the record naming the class and why. So does a lab
+   the record's `runtime` entry for the profile's isolation class. A lab
    name on a Docker Engine older than 26, whose internal networks may still forward
-   lookups from the host; that refusal is Knight's own limit, so a run
-   credential does not count it. Then a name off the lab is looked up by
+   lookups from the host, fails the call `infra_fatal` before the run stop, any
+   claim or spend; that refusal is Knight's own limit, so a run credential
+   does not count it. So does a class the call cannot run in
+   (container.class_refusal): `vm`, which no backend runs, and every `gvisor`
+   call, since the run loop's tool specs are guarded and `gvisor` runs only with
+   no network; the record names the class and why. The daemon's `runsc` check
+   (daemons.runtime_refusal) never fires in the run loop, since the class
+   refusal already refused every `gvisor` call; a direct backend call to a
+   `gvisor` spec reaches it. Then a name off the lab is looked up by
    the harness over DNS over HTTPS through every configured resolver, for
    its A and AAAA records, DNSSEC validated where its zone is signed
    (authorize.py, doh.py, decision 0023). Every address any resolver
@@ -1226,10 +1232,11 @@ def _execute(
             extra["lookup_refused"] = True
             return refuse([refused_lookup], failure.INFRA_FATAL)
         # The profile's isolation class, judged on the same daemon reply and in the same place: a class this call's
-        # guarded tool spec cannot run in (container.class_refusal) or one the daemon cannot run (a gvisor call with no
-        # sound runsc entry, vm on any daemon) fails the call before the run stop, the claim and the start, so no plan
-        # rank is spent, no container starts and the call never runs under a weaker class. Knight's own failure, which
-        # no target caused, so a run credential does not count it.
+        # guarded tool spec cannot run in (container.class_refusal: vm, and every gvisor call, since gvisor runs only
+        # with no network) fails the call before the run stop, the claim and the start, so no plan rank is spent, no
+        # container starts and the call never runs under a weaker class. Knight's own failure, which no target caused,
+        # so a run credential does not count it. class_refusal answers first for every class the run loop meets, so
+        # daemons.runtime_refusal is a second check that does not fire here; a direct backend call reaches it.
         refused_class = container.class_refusal(isolation_class, container.GUARDED) or daemons.runtime_refusal(ident, isolation_class)
         if refused_class:
             unavailable = Result("failed", call, reasons=[refused_class], argv=template, failure_class=failure.INFRA_FATAL)

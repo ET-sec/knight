@@ -59,8 +59,9 @@ MAX_INPUT_BYTES = 64 * 1024 * 1024
 DEFAULT_TMP_MB = 16
 MAX_TMP_MB = 1024
 # The isolation class a profile may name, weakest first, the order the gate ranks them in against the
-# catalog's isolation_min. A profile that names none runs under runc, Docker's default runtime. vm parses; the run
-# loop's runtime check (daemons.runtime_refusal, in run.execute) refuses it as unavailable.
+# catalog's isolation_min. A profile that names none runs under runc, Docker's default runtime. vm and gvisor parse;
+# the run loop's class check (container.class_refusal, in run.execute) refuses vm as unavailable and every gvisor
+# call, since the loop's tool specs are guarded and gvisor runs only with no network.
 DEFAULT_ISOLATION = "runc"
 ISOLATION_CLASSES = ("runc", "gvisor", "vm")
 # What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).

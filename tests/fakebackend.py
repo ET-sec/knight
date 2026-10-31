@@ -27,7 +27,8 @@ what a halt finds; a halt's `remove_created` removes the created ones. A
 placed container may carry a call's labels, for a test of what reconcile
 finds by `labelled` and removes by `kill_call`. It answers who
 its daemon is as conftest's test daemon does (rootful, id `test-daemon`,
-Docker Engine 28.5.1, runc its one runtime), or, with `down` set, refuses that question, the lab's
+Docker Engine 28.5.1), with one difference: it registers `runc` as its one
+runtime, which conftest's TEST_IDENTITY does not name. With `down` set it refuses that question, the lab's
 subnets, a kill and a guard drop in the words container.Docker uses for a
 daemon that does not answer; `lab_down` fails the subnets alone. It gives each
 image an id made from its name (`fake_image_id`) unless `image_ids` says

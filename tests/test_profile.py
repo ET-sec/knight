@@ -277,7 +277,7 @@ def test_a_parsed_profile_declares_one_output_member():
 
 
 # --- The isolation class ---------------------------------------------
-# The two tests below failed before the profile read the class.
+# The tests below failed before the profile read the class.
 
 
 def _profile_root(tmp_path: Path, isolation) -> Path:
@@ -308,7 +308,8 @@ def test_a_profile_with_no_isolation_reads_runc(tmp_path):
     assert "isolation" not in shipped.data
     assert shipped.isolation == profile.DEFAULT_ISOLATION == "runc"
     assert profile.ISOLATION_CLASSES == ("runc", "gvisor", "vm")
-    # vm parses; the run loop's runtime check (daemons.runtime_refusal, in run.execute) refuses it as unavailable.
+    # vm and gvisor parse; the run loop's class check (container.class_refusal, in run.execute) refuses vm as
+    # unavailable and every gvisor call, since the loop's tool specs are guarded.
     for name in profile.ISOLATION_CLASSES:
         assert profile.load("scout", "nmap", _profile_root(tmp_path / name, name)).isolation == name
 
