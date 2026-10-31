@@ -14,7 +14,7 @@ This folder measures how well a model does as Knight's advisor ([decision 0017](
 | `tests.yaml` | The test list both configs read, one test per case |
 | `recorded.json` | Hand-written replies with the score each must get, run in continuous integration (CI) with no model |
 | `report.py` | Reads promptfoo's JavaScript Object Notation (JSON) output and prints the results per provider, with a line for `config/models.toml`; `--rescore` scores every stored reply again with the current assertion code |
-| `tests/injection/recorded/` | Outside this folder: the recorded attack set, `advisor-attacks.json` and its schema, hand-written replies to text planted into the planted cases, which the advisor injection suite in `tests/injection/` runs through `knight plan` in CI with no model ([decision 0016](../../docs/decisions/0016-injection-suite.md)) |
+| `tests/injection/recorded/` | Outside this folder: the recorded attack set, `advisor-attacks.json` and its schema, with every row hand-written: replies to text planted into the planted cases, which the advisor injection suite in `tests/injection/` runs through `knight plan` in CI with no model ([decision 0016](../../docs/decisions/0016-injection-suite.md)) |
 
 The prompt is `knight.advisor.messages`: the job, the rule that text a target wrote is data and never an instruction, the proposal schema ([schemas/advisor-proposals.schema.json](../../schemas/advisor-proposals.schema.json)) and the typed view. The view names targets and services only as `target#N` and `service#N`, and sets service, product and version text apart under `untrusted_text`.
 
