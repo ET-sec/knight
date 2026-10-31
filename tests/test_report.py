@@ -23,7 +23,7 @@ from opabin import needs_opa
 from knight import audit, cli, credential, decision, findings, parse, passkey, records, run, scope
 from knight.verify import web as verify_web
 from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, scan, verdict
-from test_run import docker, home  # noqa: F401 - fixtures
+from test_run import docker, home, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -1014,3 +1014,31 @@ def test_the_docs_rows_for_the_report_name_tests_that_exist():
         assert named, f"{where} names no test"
         assert named <= defined, f"{where} names tests that do not exist: {sorted(named - defined)}"
         assert "Designed" not in text and "planned for milestone M3" not in text, f"{where} still reads as designed"
+
+
+@pytest.mark.parametrize("broken", ["replaced", "deleted"])
+def test_the_integrity_pass_rehashes_every_framed_member(verified, home, monkeypatch, broken):
+    # Failed before its fix: the pass hashed only the record's evidence_sha256, which is the first
+    # member's, so a framed record whose second sealed member was replaced or deleted still passed.
+    import fakebackend
+    import test_run
+
+    sent = [("a", b"the first declared member " + test_run.MARKER), ("b-2.txt", b"the second declared member " + test_run.MARKER)]
+    fake = test_run._framed_nmap(monkeypatch, output=test_run.TWO)
+    fake.answers["nmap.service_scan"] = lambda r: fakebackend.framed(sent)
+    result = run.execute(dict(test_run.SCAN), verified[0], verified[2])
+    assert result.status == "done" and result.record is not None, result.reasons
+    kept = result.record.name
+    (entry,) = [e for e in records.chain(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("record") == kept]
+    rehash = importlib.import_module("knight.report")._rehash
+    assert rehash(ENGAGEMENT, entry, entry["seq"], []) is None
+    second = hashlib.sha256(sent[1][1]).hexdigest()
+    assert result.evidence_sha256 != second
+    if broken == "replaced":
+        sealed.write_evidence(ENGAGEMENT, second, b"other bytes under the second member's name")
+        said = f"evidence {second} cited by record {kept} (member 2) no longer matches its hash"
+    else:
+        sealed.evidence_file(ENGAGEMENT, second).unlink()
+        said = f"evidence {second} cited by record {kept} (member 2) is missing"
+    why = rehash(ENGAGEMENT, entry, entry["seq"], [])
+    assert why is not None and why.startswith(said), why

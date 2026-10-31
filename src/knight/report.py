@@ -1701,8 +1701,8 @@ def _claims(engagement: str, lines: list[str], marks: list[int], first: int, bod
 
 
 def _rehash(engagement: str, entry: dict[str, Any], seq: int, osint: list[str | int]) -> str | None:
-    """Read the record, OSINT record or evidence file one chain entry names through records.py and hash it again; what
-    is wrong, or None. `osint` keeps the OSINT records read at the head, or the reason they cannot be, for the next call."""
+    """Read the record, OSINT record or evidence file one chain entry names through records.py and hash it again, with
+    each member a framed record lists; what is wrong, or None. `osint` keeps the OSINT records read at the head, or the reason they cannot be, for the next call."""
     data: dict[str, Any] = entry["data"] if isinstance(entry.get("data"), dict) else {}
     name = data.get("record") if isinstance(data.get("record"), str) else f"of audit entry {entry['seq']}"
     try:
@@ -1720,6 +1720,13 @@ def _rehash(engagement: str, entry: dict[str, Any], seq: int, osint: list[str | 
             body = reader.read_record(data)
             if body.get("evidence_sha256") is not None:
                 reader.evidence_digest(body, str(name))
+            # A framed record's evidence_sha256 is its first member's, so every member it lists is hashed again too.
+            members = body.get("members", [])
+            if not isinstance(members, list):
+                return f"record {name} has a members value that is not a list"
+            for i, member in enumerate(members, start=1):
+                digest = member.get("sha256") if isinstance(member, dict) else None
+                reader.evidence_digest({"evidence_sha256": digest}, f"{name} (member {i})")
         elif data.get("evidence_sha256") is not None:
             reader.evidence_digest(data, str(name))
     except records.RecordError as exc:
