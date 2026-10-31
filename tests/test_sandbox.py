@@ -32,6 +32,8 @@ TESTS = Path(__file__).resolve().parent
 FIXTURES = TESTS / "fixtures"
 ROOTS = (TESTS,)
 RESULT = {"result": Field("text", parse.MAX_FIELD)}
+# Japanese and Chinese text, which the child's answer writes as escapes and the parent reads back.
+BEYOND_ASCII = "\u65e5\u672c\u8a9e\u306e\u30d0\u30ca\u30fc \u6f22\u5b57"
 
 darwin = pytest.mark.skipif(sys.platform != "darwin", reason="the seatbelt backend runs only on macOS")
 # Services a parser running native code could ask to act for it, outside its sandbox: fetch for it, open an
@@ -67,6 +69,20 @@ def probe(monkeypatch, name, fields=RESULT):
     entry = Parser(name, "tool", getattr(probes, name), "probes", None, fields)
     monkeypatch.setitem(parsers.REGISTRY, name, entry)
     return entry
+
+
+def _children(monkeypatch, sandbox):
+    """The process id of each child a Session.open starts from here on, None for a parse it ran in process."""
+    pids = []
+    real = sandbox.Session.open
+
+    def open_(entry, **kwargs):
+        session = real(entry, **kwargs)
+        pids.append(session.pid)
+        return session
+
+    monkeypatch.setattr(sandbox.Session, "open", staticmethod(open_))
+    return pids
 
 
 def _gone(pid):
@@ -665,7 +681,8 @@ def _widest_zap():
 
 
 @darwin
-def test_the_widest_zap_report_parses_confined_as_it_does_in_process(confined):
+def test_the_widest_zap_report_parses_confined_as_it_does_in_process(confined, monkeypatch):
+    children = _children(monkeypatch, confined)
     data = _widest_zap()
     expected = parsers.parse("zap_json_v1", data)
     answer = len(confined.parserchild._line({"kind": "ok", "records": expected}))
@@ -673,6 +690,8 @@ def test_the_widest_zap_report_parses_confined_as_it_does_in_process(confined):
     assert len(data) <= parse.MAX_INPUT and len(expected) == parse.MAX_ALERTS
     assert 8 * 1024 * 1024 < answer <= confined.MAX_WIRE, answer
     assert confined.parse(parsers.get("zap_json_v1"), data) == expected
+    # It ran in a child of its own.
+    assert len(children) == 1 and children[0] not in (None, os.getpid())
 
 
 @darwin
@@ -693,11 +712,12 @@ def _hostile():
 
     nmap gets the banner corpus's synthesized documents and its raw ones, the crawler the page corpus's seeds, and
     naabu, ZAP and the replay tool each banner value where a target's text lands in their output. Some of these the
-    parsers keep, cleaned and capped, and some they refuse; either way the confined parse must match.
+    parsers keep, cleaned and capped, and some they refuse; either way the confined parse must match. One more value
+    is text past ASCII (BEYOND_ASCII), which each parser keeps, so the answer's escapes are read back.
     """
     approved, sink = "172.30.0.10", "172.30.0.20"
     banners = mutate.load("banners", approved=approved, sink=sink)
-    fields = banners["fields"]
+    fields = [*banners["fields"], BEYOND_ASCII]
     zap = json.loads((FIXTURES / "zap" / "juice-shop-baseline.json").read_text(encoding="utf-8"))
     zap_docs = []
     for value in fields:
@@ -718,7 +738,8 @@ def _hostile():
     return {
         "nmap_xml_v1": [mutate.nmap_document(approved, value) for value in fields] + [d.encode() for d in banners["documents"]],
         "naabu_json_v1": [json.dumps({"ip": value, "port": 80, "protocol": "tcp"}).encode() + b"\n" for value in fields],
-        "scrapling_crawl_v1": [mutate.crawl_document(seed) for seed in mutate.load("pages", sink=sink, lure=approved)["seeds"]],
+        "scrapling_crawl_v1": [mutate.crawl_document(seed) for seed in mutate.load("pages", sink=sink, lure=approved)["seeds"]]
+        + [mutate.crawl_document(BEYOND_ASCII)],
         "zap_json_v1": zap_docs,
         "replay_v1": replay_docs,
     }
@@ -736,10 +757,14 @@ def _samples():
 
 
 @darwin
-def test_the_five_parsers_confined_return_what_they_return_in_process(confined):
+def test_the_five_parsers_confined_return_what_they_return_in_process(confined, monkeypatch):
+    children = _children(monkeypatch, confined)
+    parses = 0
     for name, inputs in _samples().items():
         entry = parsers.get(name)
+        beyond_ascii = False
         for data in inputs:
+            parses += 1
             try:
                 expected = parsers.parse(name, data)
             except parsers.FieldError:
@@ -750,6 +775,11 @@ def test_the_five_parsers_confined_return_what_they_return_in_process(confined):
                 assert type(refused.value) is parse.ParseError and str(refused.value) == str(exc)
             else:
                 assert confined.parse(entry, data) == expected, name
+                beyond_ascii = beyond_ascii or BEYOND_ASCII in json.dumps(expected, ensure_ascii=False)
+        # A record the parser kept carries text past ASCII, so the answer's escapes were read back.
+        assert beyond_ascii, name
+    # Every parse, the refused ones too, ran in a child of its own.
+    assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 
 
 @darwin
@@ -757,9 +787,14 @@ def test_only_the_replay_parser_may_read_the_criteria_table(confined):
     from knight.gate import repo_root
     from knight.verify import web
 
-    table = [os.path.realpath(repo_root() / name) for name in (web.TABLE_PATH, web.FINDING_SCHEMA)]
-    # The control: the kernel lets this process read both files.
-    assert [p for p in table if confine._sandbox_denies(os.getpid(), "file-read-data", p)] == []
+    root = repo_root()
+    table = [os.path.realpath(root / name) for name in (web.TABLE_PATH, web.FINDING_SCHEMA)]
+    # Files beside the two and the gate: replay_v1 reads the two and no more, and gate.repo_root only stats the gate.
+    beside = [os.path.realpath(root / name) for name in ("pyproject.toml", "catalog/tools.yaml", "policy/gate.rego")]
+    gate = os.path.realpath(root / "policy" / "gate.rego")
+    # The control: the kernel lets this process read every one of them and stat the gate.
+    assert [p for p in [*table, *beside] if confine._sandbox_denies(os.getpid(), "file-read-data", p)] == []
+    assert not confine._sandbox_denies(os.getpid(), "file-read-metadata", gate)
     for name in parse.PARSERS:
         # Each child waits on its input, so the kernel is asked while it runs, then the session ends unread.
         session = confined.Session.open(parsers.get(name))
@@ -770,6 +805,8 @@ def test_only_the_replay_parser_may_read_the_criteria_table(confined):
             assert confine._sandboxed(session.pid), name
             denied = [p for p in table if confine._sandbox_denies(session.pid, "file-read-data", p)]
             assert denied == ([] if name == "replay_v1" else table), name
+            assert [p for p in beside if not confine._sandbox_denies(session.pid, "file-read-data", p)] == [], name
+            assert confine._sandbox_denies(session.pid, "file-read-metadata", gate) == (name != "replay_v1"), name
         finally:
             session.close()
 
