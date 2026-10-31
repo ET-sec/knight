@@ -154,3 +154,96 @@ def test_the_declared_fields_match_what_each_parser_emits_on_its_fixture():
 
 def test_parse_record_field_still_reads_the_same_table():
     assert parse.RECORD_FIELD == {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses"}
+
+
+# --- The check a parent runs on what a child returns ------------------------
+# Each test below failed before its fix.
+
+NAABU = {"address": "192.0.2.10", "port": 80, "protocol": "tcp", "state": "open", "basis": {"state": "observed"}}
+
+
+def test_check_records_accepts_what_parse_returns():
+    from knight import parsers
+
+    for name, outputs in OUTPUTS.items():
+        for data in outputs:
+            records = parsers.parse(name, data)
+            assert parsers.run_parser(name, data) == records
+            parsers.check_records(name, records)
+            # A child hands its records over as JSON, so the parent checks what JSON gives back.
+            parsers.check_records(name, json.loads(json.dumps(records)))
+
+
+def test_check_records_refuses_an_undeclared_field_it_was_handed_from_outside():
+    from knight import parsers
+
+    parsers.check_records("naabu_json_v1", [NAABU])
+    with pytest.raises(parsers.FieldError, match="naabu_json_v1 record 1 has a field no declaration names: 'banner'"):
+        parsers.check_records("naabu_json_v1", [NAABU, {**NAABU, "banner": "nginx"}])
+    with pytest.raises(parse.ParseError, match="no parser named"):
+        parsers.check_records("nmap_xlm_v1", [NAABU])
+    with pytest.raises(parsers.FieldError, match="did not return a list of records"):
+        parsers.check_records("naabu_json_v1", {"0": NAABU})
+    for record in (["192.0.2.10", 80], "record"):
+        with pytest.raises(parsers.FieldError, match="record 0 is not a mapping"):
+            parsers.check_records("naabu_json_v1", [record])
+
+    class Shaped(dict):
+        pass
+
+    with pytest.raises(parsers.FieldError, match="record 0 is not a plain mapping"):
+        parsers.check_records("naabu_json_v1", [Shaped(NAABU)])
+    # A form is a list item the declaration does not open, so the JSON rule reaches inside it.
+    page = parsers.parse("scrapling_crawl_v1", OUTPUTS["scrapling_crawl_v1"][1])[0]
+    parsers.check_records("scrapling_crawl_v1", [page])
+    for form, text in (
+        ({1: "/login"}, "field 'forms' holds a key that is not text"),
+        ({"action": 1.5}, "field 'forms' holds a float, which is not a JSON value"),
+        ({"inputs": ("user",)}, "field 'forms' holds a tuple, which is not a JSON value"),
+        ({"action": b"/login"}, "field 'forms' holds a bytes, which is not a JSON value"),
+    ):
+        with pytest.raises(parsers.FieldError, match=text):
+            parsers.check_records("scrapling_crawl_v1", [{**page, "forms": [form]}])
+
+
+def test_check_records_refuses_more_records_than_the_cap(monkeypatch):
+    from knight import parsers
+
+    assert parsers.MAX_RECORDS == 100_000 and parsers.MAX_WIRE == 8 * 1024 * 1024
+    with pytest.raises(parsers.FieldError, match="naabu_json_v1 returned 100001 records, more than the cap of 100000"):
+        parsers.check_records("naabu_json_v1", [NAABU] * (parsers.MAX_RECORDS + 1))
+    monkeypatch.setattr(parsers, "MAX_RECORDS", 2)
+    parsers.check_records("naabu_json_v1", [NAABU] * 2)
+    with pytest.raises(parsers.FieldError, match="more than the cap of 2"):
+        parsers.check_records("naabu_json_v1", [NAABU] * 3)
+    real = parsers.REGISTRY["naabu_json_v1"]
+    monkeypatch.setitem(parsers.REGISTRY, "naabu_json_v1", dataclasses.replace(real, function=lambda data: [NAABU] * 3))
+    with pytest.raises(parsers.FieldError, match="more than the cap of 2"):
+        parsers.parse("naabu_json_v1", b"")
+
+
+def test_parse_still_refuses_what_it_refused(monkeypatch):
+    from knight import parsers
+
+    real = parsers.REGISTRY["naabu_json_v1"]
+    for records in (
+        [{**NAABU, "banner": "nginx"}],
+        [{k: v for k, v in NAABU.items() if k != "state"}],
+        [{**NAABU, "address": "a" * (parse.MAX_FIELD + 1)}],
+        [{**NAABU, "port": True}],
+        [NAABU, None],
+    ):
+        monkeypatch.setitem(parsers.REGISTRY, "naabu_json_v1", dataclasses.replace(real, function=lambda data, r=records: r))
+        with pytest.raises(parsers.FieldError) as by_parse:
+            parsers.parse("naabu_json_v1", b"")
+        with pytest.raises(parsers.FieldError) as by_check:
+            parsers.check_records("naabu_json_v1", records)
+        assert str(by_parse.value) == str(by_check.value)
+    # parse runs the parser and then the check, in that order, and returns what the parser returned.
+    calls = []
+    monkeypatch.setitem(parsers.REGISTRY, "naabu_json_v1", dataclasses.replace(real, function=lambda data: [NAABU]))
+    run, check = parsers.run_parser, parsers.check_records
+    monkeypatch.setattr(parsers, "run_parser", lambda name, data: calls.append("run") or run(name, data))
+    monkeypatch.setattr(parsers, "check_records", lambda name, records: calls.append("check") or check(name, records))
+    assert parsers.parse("naabu_json_v1", b"") == [NAABU]
+    assert calls == ["run", "check"]

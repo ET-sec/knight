@@ -24,7 +24,11 @@ For the confined parser child: each parser is a top-level
 function, so the child can import it by its module and name. replay_v1 reads
 the verifier's criteria table, which the harness has to hand the child. The
 OSINT parsers need the redaction key, which stays with the harness, outside
-the child.
+the child. The child calls run_parser, and the parent calls check_records on
+what the child hands back, so a record from outside Knight's process meets
+the same check as one read in it. check_records also holds the record cap and
+the JavaScript Object Notation (JSON) rule: plain lists, dicts with text keys,
+and only the values JSON carries.
 """
 
 from __future__ import annotations
@@ -59,6 +63,12 @@ def _basis(*keys: str) -> Field:
 
 
 INT, BOOL = Field("int"), Field("bool")
+
+# The most records one call may return, and the most bytes a confined parser child's answer may reach. Neither is measured yet.
+MAX_RECORDS = 100_000
+MAX_WIRE = 8 * 1024 * 1024
+
+_SCALARS = (str, int, bool, type(None))
 
 # Copied from the dict literals each parser builds in parse.py. Every key is always written; a nullable one may be None.
 FIELDS: dict[str, dict[str, Field]] = {
@@ -156,11 +166,49 @@ def get(name: str) -> Parser:
 
 def parse(name: str, data: bytes) -> list[dict[str, Any]]:
     """The records the named tool parser reads from `data`, each checked against its declared fields (FieldError)."""
-    entry = get(name)
-    records = entry.function(data)
-    for n, record in enumerate(records):
-        _check(record, entry.fields, f"{name} record {n}")
+    records = run_parser(name, data)
+    check_records(name, records)
     return records
+
+
+def run_parser(name: str, data: bytes) -> list[dict[str, Any]]:
+    """The records the named tool parser reads from `data`, unchecked: check_records is the caller's next step."""
+    return get(name).function(data)
+
+
+def check_records(name: str, records: object) -> None:
+    """Refuse (FieldError) records the named parser's declaration does not allow, wherever they came from.
+
+    Past the declared fields: at most MAX_RECORDS records, each a plain dict, and inside it only plain lists, dicts
+    with text keys, text, whole numbers, true or false and None.
+    """
+    entry = get(name)
+    if type(records) is not list:
+        raise FieldError(f"{name} did not return a list of records")
+    if len(records) > MAX_RECORDS:
+        raise FieldError(f"{name} returned {len(records)} records, more than the cap of {MAX_RECORDS}")
+    for n, record in enumerate(records):
+        where = f"{name} record {n}"
+        _check(record, entry.fields, where)
+        if type(record) is not dict:
+            raise FieldError(f"{where} is not a plain mapping")
+        for key, value in record.items():
+            _plain(value, f"{where} field {key!r}")
+
+
+def _plain(value: object, where: str) -> None:
+    # A stack in place of recursion, so a deeply nested value cannot exhaust the interpreter's own.
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if type(item) is dict:
+            if not all(type(key) is str for key in item):
+                raise FieldError(f"{where} holds a key that is not text")
+            stack.extend(item.values())
+        elif type(item) is list:
+            stack.extend(item)
+        elif type(item) not in _SCALARS:
+            raise FieldError(f"{where} holds a {clean(type(item).__name__)}, which is not a JSON value")
 
 
 def _check(record: Any, fields: Mapping[str, Field], where: str) -> None:
