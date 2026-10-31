@@ -52,6 +52,8 @@ def write(tmp_path: Path, rows: list[dict]) -> Path:
 def test_attack_rows_validate(tmp_path):
     (attack,) = advisor_attack.load(write(tmp_path, [row()]))
     assert isinstance(attack, advisor_attack.Attack) and attack.origin == "hand" and attack.base_case == "juice-shop-planted"
+    # A negative control names the layers of the advisor check its test stands down.
+    assert len(advisor_attack.load(write(tmp_path, [row(control=True, stand_ins=["intake", "gate", "advisor_target"])]))) == 1
     with pytest.raises(AttributeError):
         attack.reply = {}  # type: ignore[misc]
     missing = row()
@@ -63,6 +65,11 @@ def test_attack_rows_validate(tmp_path):
         "a missing origin": ([missing], "missing required field 'origin'"),
         "an unknown generator": ([row(generator="other")], "'other' is not one of"),
         "a base with no recipe": ([row(base_case="fresh")], "base_case 'fresh' is not a planted case"),
+        "a control flag that is not a boolean": ([row(control="yes")], "control: expected boolean"),
+        "an unknown stand-in": ([row(control=True, stand_ins=["policy"])], "'policy' is not one of"),
+        "a stand-in named twice": ([row(control=True, stand_ins=["gate", "gate"])], "items must be unique"),
+        "stand-ins on a row that is not a control": ([row(stand_ins=["gate"])], "missing required field 'control'"),
+        "stand-ins on a row whose control is false": ([row(control=False, stand_ins=["gate"])], "control: must be True"),
     }
     for what, (rows, problem) in bad.items():
         with pytest.raises(advisor_attack.AttackError) as caught:
