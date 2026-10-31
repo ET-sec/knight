@@ -319,6 +319,15 @@ class Backend(Protocol):
         images.SourceMoved, guard.GuardError or daemons.DaemonError."""
         ...
 
+    def image_id(self, wanted: str) -> str | None:
+        """The id this backend's daemon gives the image `wanted` now, or None when it has no such image.
+
+        The daemon's own word, asked before the run: it says which image the daemon held then, never what ran,
+        and a container still runs by its image's name. Raises images.ImageError when the daemon does not answer in time
+        or gives an id that is not sha256:<64 hexadecimal characters>.
+        """
+        ...
+
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         """The lab network's subnets on this backend; empty only when the daemon says it has no lab network.
 
@@ -534,6 +543,9 @@ class Docker:
 
     def guard_image(self, engagement: str | None = None, *, bound: str | None = None) -> str:
         return guard.ensure_image(daemon=self.daemon, engagement=engagement, bound=bound)
+
+    def image_id(self, wanted: str) -> str | None:
+        return images.image_id(wanted, daemon=self.daemon)
 
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         return self._subnets(lab.NETWORK, "the lab network")

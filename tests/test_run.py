@@ -161,6 +161,15 @@ def docker(monkeypatch):
     monkeypatch.setattr(run.guard, "ensure_image", lambda **_: "knight-guard:test")
     # nmap and naabu are built from folders in the repository; here no image is built at all.
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    # Each image's id, as the daemon would give it, made from its name as the fake backend's is; kept with how many
+    # docker commands had run by then, so a test sees the ids read before any container.
+    fake.inspected = []
+
+    def image_id(wanted, *, daemon):
+        fake.inspected.append((wanted, len(fake.calls)))
+        return fakebackend.fake_image_id(wanted)
+
+    monkeypatch.setattr(run.images, "image_id", image_id)
 
     # The lab's subnets, as the call's daemon would report them for a lab address.
     monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: [run.ipaddress.ip_network("172.18.0.0/16")])
@@ -1259,6 +1268,7 @@ def test_a_hung_tool_is_killed(verified, home, monkeypatch):
     monkeypatch.setattr(run.guard, "ensure_image", lambda **_: "knight-guard:test")
     monkeypatch.setattr(run.guard, "start", lambda *a, **k: a[2])
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    monkeypatch.setattr(run.images, "image_id", lambda wanted, **_: fakebackend.fake_image_id(wanted))
     stopped = []
     monkeypatch.setattr(run.guard, "stop", lambda name, **_: stopped.append(name))
     killed = []
@@ -1438,6 +1448,29 @@ def test_real_scan_of_the_lab_finds_juice_shop(verified, home):
     xml = sealed.evidence_bytes(eng, result.evidence_sha256).decode()
     assert 'portid="3000"' in xml and 'state="open"' in xml
     assert any(a["port"] == 3000 and a["state"] == "open" for a in result.assets)
+
+
+@live
+def test_the_recorded_image_ids_match_docker_image_inspect(verified, home, monkeypatch):
+    # The exit sentence: run records carry image ids that docker image inspect matches. A lab name scan readies nmap's
+    # image for the lookup and the scan and the guard's image; each id the record holds is the one docker image
+    # inspect gives that image on the lanes daemon.
+    from knight import lab
+
+    lab.up()
+    guards = []
+    real = container.Docker.guard_image
+    monkeypatch.setattr(container.Docker, "guard_image", lambda self, *a, **k: guards.append(real(self, *a, **k)) or guards[-1])
+    eng = livelab.engagement("image-ids")
+    _, public, scope_doc = livelab.signed(home.parent, eng)
+    result = run.execute(dict(SCAN, engagement=eng), scope_doc, public)
+    assert result.status == "done", result.reasons
+    record = json.loads(sealed.text(result.record))
+    (guard_image,) = guards
+    for key, name in (("image_id", record["image"]), ("resolve_image_id", record["resolve_image"]), ("guard_image_id", guard_image)):
+        inspected = livelab.docker("image", "inspect", "--format", "{{.Id}}", name)
+        assert inspected.returncode == 0, inspected.stderr
+        assert record[key] == inspected.stdout.strip(), key
 
 
 # --- audit chain and halt in the run loop ---------------------------------------
@@ -2494,6 +2527,9 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
         def guard_image(self, engagement=None, *, bound=None):
             return "guard-img"
 
+        def image_id(self, wanted):
+            return fakebackend.fake_image_id(wanted)
+
         def lab_subnets(self):
             return []
 
@@ -2991,6 +3027,134 @@ def test_a_refused_lookup_is_read_before_the_class(verified, home, docker, monke
     ]
     assert _calls()[-1]["lookup_refused"] is True
     assert _claims() == [] and docker.calls == [] and docker.guard_events == []
+
+
+# --- The record names the runtime and the image ids ----------------------------------
+# Each test below failed before its change.
+
+TOOL_IMAGE, LOOKUP_IMAGE, GUARD_IMAGE = "knight-naabu:fake", "knight-nmap:fake", "knight-guard:fake"
+ID_KEYS = {TOOL_IMAGE: "image_id", GUARD_IMAGE: "guard_image_id", LOOKUP_IMAGE: "resolve_image_id"}
+
+
+def _naabu_on_fake(monkeypatch, **daemon):
+    """The fake backend, its daemon described by `daemon`, answering naabu's sweep of the lab's Juice Shop by name."""
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, **daemon))
+    fake.answers = {"naabu.port_discovery": lambda r: NAABU_JSON}
+    return fake
+
+
+@needs_opa
+def test_a_run_record_carries_the_image_ids_the_daemon_reports(verified, home, monkeypatch):
+    # The exit sentence's last clause: run records carry image ids. A naabu call on a lab name readies three images, its
+    # own, nmap's for the name lookup and the egress guard's, and the record names each by the id the call's daemon
+    # gives it, read once the images are ready and before any container starts: a daemon that gives other ids once a
+    # container runs moves no record.
+    fake = _naabu_on_fake(monkeypatch)
+    fake.on_tool = lambda r: fake.image_ids.update(dict.fromkeys(ID_KEYS, "sha256:" + "f" * 64))
+    result = run.execute(dict(SCAN, tool="naabu"), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    record = json.loads(sealed.text(result.record))
+    assert (record["image"], record["resolve_image"]) == (TOOL_IMAGE, LOOKUP_IMAGE)
+    for name, key in ID_KEYS.items():
+        assert record[key] == fakebackend.fake_image_id(name), key
+    assert len({record[key] for key in ID_KEYS.values()}) == 3
+    # Each id asked once, with no container started yet.
+    assert sorted(fake.id_reads) == sorted((name, 0) for name in ID_KEYS)
+
+
+@needs_opa
+def test_the_docker_backend_records_the_ids_it_read_before_its_first_docker_command(verified, home, docker):
+    # The same on container.Docker: each id is asked of the daemon before the lookup's docker run, and the record holds
+    # what it said. nmap resolves its own target, so its one image is the tool's and the lookup's.
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    record = json.loads(sealed.text(result.record))
+    assert record["image_id"] == record["resolve_image_id"] == fakebackend.fake_image_id("knight-nmap:test")
+    assert record["guard_image_id"] == fakebackend.fake_image_id("knight-guard:test")
+    assert sorted(docker.inspected) == [("knight-guard:test", 0), ("knight-nmap:test", 0), ("knight-nmap:test", 0)]
+    assert len(docker.calls) == 2
+
+
+@needs_opa
+def test_a_call_with_no_name_lookup_records_no_lookup_image_id(verified, home, docker, monkeypatch):
+    # A lab address needs no list scan, so no lookup image is readied and none is named: the record carries the
+    # tool's and the guard's ids alone, as it carries no resolve_image.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    result = run.execute(dict(SCAN, target="172.18.0.2"), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    record = json.loads(sealed.text(result.record))
+    assert "resolve_image" not in record and "resolve_image_id" not in record
+    assert (record["image_id"], record["guard_image_id"]) == (fakebackend.fake_image_id("knight-nmap:test"), fakebackend.fake_image_id("knight-guard:test"))
+    assert sorted(name for name, _ in docker.inspected) == ["knight-guard:test", "knight-nmap:test"]
+
+
+@needs_opa
+@pytest.mark.parametrize("lacked", list(ID_KEYS))
+def test_an_image_the_daemon_lacks_is_recorded_as_null(verified, home, monkeypatch, lacked):
+    # Map section 8 item 14: an image the daemon gives no id before the run, as for a digest pinned image it has not
+    # pulled, is recorded as null, never as a string, and only under its own key; the call still runs.
+    fake = _naabu_on_fake(monkeypatch)
+    fake.image_ids = {lacked: None}
+    result = run.execute(dict(SCAN, tool="naabu"), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    record = json.loads(sealed.text(result.record))
+    for name, key in ID_KEYS.items():
+        assert record[key] == (None if name == lacked else fakebackend.fake_image_id(name)), key
+
+
+@needs_opa
+def test_an_image_id_the_daemon_cannot_give_refuses_the_call_before_any_container(verified, home, monkeypatch):
+    # images.image_id raises when the daemon does not answer in time or gives an id that is not sha256:<64 hex>: the
+    # call is refused as Knight's own failure, before the claim and before any container, as an image that cannot be
+    # readied is, and never runs with an id the record cannot hold.
+    fake = _naabu_on_fake(monkeypatch)
+    fake.image_ids = {GUARD_IMAGE: "latest"}
+    why = "the Docker daemon gave knight-guard:fake the id 'latest', which is not sha256:<64 hexadecimal characters>"
+    result = run.execute(dict(SCAN, tool="naabu"), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL and result.reasons == [why]
+    assert fake.runs == [] and fake.events == [] and _claims() == []
+    assert "image_id" not in json.loads(sealed.text(result.record))
+
+
+RUNC_ENTRY, RUNSC_ENTRY = {"path": "/usr/bin/runc"}, {"path": "/usr/local/bin/runsc", "runtimeArgs": ["--platform=systrap"]}
+
+
+@needs_opa
+@pytest.mark.parametrize(("isolation", "status", "name", "entry"), [
+    (None, "done", "runc", {"path": "/usr/bin/runc", "args": []}),
+    ("runc", "done", "runc", {"path": "/usr/bin/runc", "args": []}),
+    ("gvisor", "failed", "runsc", {"path": "/usr/local/bin/runsc", "args": ["--platform=systrap"]}),
+    ("vm", "failed", None, None),
+])
+def test_a_run_record_names_the_runtime(verified, home, monkeypatch, isolation, status, name, entry):
+    # The record names the call's isolation class, the runtime Docker runs that class under (runsc for gvisor, runc
+    # for runc, none for vm, which no backend runs), that runtime's entry as the call's daemon registers it, and the
+    # Docker Engine version the daemon reports, all from the one identity the call asked for. A refused class is
+    # recorded the same way, so the refusal says what the daemon offered.
+    if isolation:
+        _isolated_naabu(monkeypatch, isolation)
+    fake = _naabu_on_fake(monkeypatch, version="27.3.1", runtimes={"runc": RUNC_ENTRY, "runsc": RUNSC_ENTRY})
+    asked = []
+    real = fake.identity
+    monkeypatch.setattr(fake, "identity", lambda: asked.append(1) or real())
+    _, call = _planned_sweep(verified, monkeypatch)
+    result = run.execute(dict(call), verified[0], verified[2])
+    assert result.status == status, result.reasons
+    record = json.loads(sealed.text(result.record))
+    assert record["runtime"] == {"class": isolation or "runc", "name": name, "entry": entry, "engine_version": "27.3.1"}
+    assert len(asked) == 1
+
+
+@needs_opa
+def test_a_runtime_the_daemon_does_not_report_is_recorded_as_null(verified, home, monkeypatch):
+    # A daemon that registers no runc entry and names no engine version Knight would print: the record says null for
+    # both, and the call still runs, since a runc call passes Docker no runtime (map section 8 item 15). The target is
+    # a lab address, since a lab name is looked up only on an engine whose version is known.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    _naabu_on_fake(monkeypatch, version=None, runtimes={"runsc": RUNSC_ENTRY}, subnets=["172.18.0.0/16"])
+    result = run.execute(dict(SCAN, tool="naabu", target="172.18.0.2"), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert json.loads(sealed.text(result.record))["runtime"] == {"class": "runc", "name": "runc", "entry": None, "engine_version": None}
 
 
 @needs_opa
@@ -4321,6 +4485,9 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
 
         def guard_image(self, engagement=None, *, bound=None):
             return "guard-img"
+
+        def image_id(self, wanted):
+            return fakebackend.fake_image_id(wanted)
 
         def lab_subnets(self):
             return []

@@ -632,6 +632,24 @@ def rootless_refusal(prof: profile.Profile, ident: dict[str, Any], allow_rootful
     return f"{prof.tool_class} class work needs a rootless runtime: the Docker daemon {ident['name']} at {ident['host']} is rootful", False
 
 
+# The runtime Docker runs each isolation class under: runc's is the one a call that names no runtime gets on a daemon
+# that keeps runc its default, and gvisor's is the one container_argv passes. vm has none, since no backend runs it.
+CLASS_RUNTIMES = {"runc": "runc", "gvisor": "runsc"}
+
+
+def runtime_record(ident: dict[str, Any], isolation_class: str) -> dict[str, Any]:
+    """What a run record says the call's class runs under, from the daemon reply `ident` (Backend.identity).
+
+    The class, the runtime Docker runs it under (CLASS_RUNTIMES, None for vm), that runtime's entry with its path and
+    arguments as the daemon registers it (daemons.runtimes_from_info), None when it registers none, and the Docker
+    Engine version the daemon reports. The daemon's own word, read before the run, never proof of what ran.
+    """
+    name = CLASS_RUNTIMES.get(isolation_class)
+    runtimes = ident.get("runtimes")
+    entry = runtimes.get(name) if name and isinstance(runtimes, dict) else None
+    return {"class": isolation_class, "name": name, "entry": dict(entry) if isinstance(entry, dict) else None, "engine_version": ident.get("version")}
+
+
 def lookup_refusal(target: str, network: str, ident: dict[str, Any]) -> str | None:
     """Why this call's lab name will not be looked up on the daemon `ident` describes, or None, decided before any claim.
 
@@ -1154,6 +1172,12 @@ def _execute(
                             f"the resolver image {resolve_image!r} is not {bound['resolver']['image']!r}, the one the call's exec_sha256 is bound to; nothing was run"
                         )
             guard_image = box.guard_image(call["engagement"], bound=bound["guard_image"])
+            # The id the daemon gives each image the call readied, asked now, before any container: the record says
+            # which images the daemon held when the call was let through, None for one it has no id for (a pinned image
+            # it has not pulled). The daemon's own word, never what ran, and nothing runs by id (GA-032).
+            image_ids = {"image_id": box.image_id(image), "guard_image_id": box.image_id(guard_image)}
+            if resolve_image:
+                image_ids["resolve_image_id"] = box.image_id(resolve_image)
         except daemons.DaemonError as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
         except images.SourceMoved as exc:
@@ -1166,6 +1190,7 @@ def _execute(
         extra["image"] = image
         if resolve_image:
             extra["resolve_image"] = resolve_image
+        extra.update(image_ids)
         # The call's budget before its commit starts now, the builds done: every step from here to the commit waits
         # for the smaller of its own limit and what is left (commit.Deadline). The hard deadline counts from the
         # budget's end, the latest the commit can land, so it is known before the first container and labels them all.
@@ -1181,6 +1206,10 @@ def _execute(
         except daemons.DaemonError as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
         extra["daemon"] = {k: ident[k] for k in ("name", "host", "id")}
+        # The class and what the daemon registers for it, from the same reply, so a record says what the daemon offered
+        # the call, a refused class's too.
+        isolation_class = prof.data.get("isolation", profile.DEFAULT_ISOLATION)
+        extra["runtime"] = runtime_record(ident, isolation_class)
         # Decided by the target, its network and the daemon alone, so before the run stop, the claim and the start:
         # a call refused here spends no plan rank, and no target caused it, so a run credential does not count it.
         refused_lookup = lookup_refusal(target, network, ident)
@@ -1192,7 +1221,6 @@ def _execute(
         # sound runsc entry, vm on any daemon) fails the call before the run stop, the claim and the start, so no plan
         # rank is spent, no container starts and the call never runs under a weaker class. Knight's own failure, which
         # no target caused, so a run credential does not count it.
-        isolation_class = prof.data.get("isolation", profile.DEFAULT_ISOLATION)
         refused_class = container.class_refusal(isolation_class, container.GUARDED) or daemons.runtime_refusal(ident, isolation_class)
         if refused_class:
             unavailable = Result("failed", call, reasons=[refused_class], argv=template, failure_class=failure.INFRA_FATAL)

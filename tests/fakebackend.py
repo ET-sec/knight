@@ -29,7 +29,9 @@ finds by `labelled` and removes by `kill_call`. It answers who
 its daemon is as conftest's test daemon does (rootful, id `test-daemon`,
 Docker Engine 28.5.1, runc its one runtime), or, with `down` set, refuses that question, the lab's
 subnets, a kill and a guard drop in the words container.Docker uses for a
-daemon that does not answer; `lab_down` fails the subnets alone. A tool run it
+daemon that does not answer; `lab_down` fails the subnets alone. It gives each
+image an id made from its name (`fake_image_id`) unless `image_ids` says
+otherwise. A tool run it
 has no answer for fails the test instead of getting a reply made up for it.
 
 `install` puts it behind container.backend, for a call's own backend and for
@@ -44,6 +46,7 @@ stdout of a scripted tool that writes its members in frames (frames.py).
 
 from __future__ import annotations
 
+import hashlib
 import io
 import ipaddress
 import itertools
@@ -59,7 +62,7 @@ from typing import Any
 
 import pytest
 
-from knight import container, daemons, frames, guard, lab, profile
+from knight import container, daemons, frames, guard, images, lab, profile
 
 REAL_WHICH = shutil.which
 
@@ -106,6 +109,11 @@ class Run:
 Answer = Callable[[Run], "bytes | tuple[int, bytes, bytes]"]
 
 
+def fake_image_id(wanted: str) -> str:
+    """The id the fake daemon gives the image `wanted` by default: the same for the same name, so a run is repeatable."""
+    return "sha256:" + hashlib.sha256(wanted.encode()).hexdigest()
+
+
 def framed(members: list[tuple[str, bytes]], status: int = 0, caps: dict[str, int] | None = None) -> bytes:
     """What a tool that declares `output` writes to stdout: its members, each name with its body, in frames.
 
@@ -132,7 +140,10 @@ class FakeBackend:
     `subnets` are the lab network's and `egress` the egress network's, as the daemon would report them. `daemon`,
     `daemon_id`, `rootless`, `version` and `runtimes` are what the fake daemon says about itself, `runtimes` in docker
     info's own shape (read through daemons.runtimes_from_info, as Docker's are), and `down`, when set, is why it does
-    not answer.
+    not answer. `image_ids` maps an image to the id the daemon gives it, None for one it lacks, and an id that is not
+    sha256:<64 hexadecimal characters> raises images.ImageError as Docker's does; any other image has the id
+    `fake_image_id` makes from its name. `id_reads` keeps each image whose id was asked, with how many
+    containers had started by then.
     """
 
     def __init__(
@@ -156,6 +167,8 @@ class FakeBackend:
         self.daemon_id, self.rootless, self.down, self.version = daemon_id, rootless, down, version
         # A host with no gVisor registers runc alone.
         self.runtimes: dict[str, Any] = {"runc": {"path": "runc"}} if runtimes is None else runtimes
+        self.image_ids: dict[str, str | None] = {}
+        self.id_reads: list[tuple[str, int]] = []
         # Why the daemon, answering who it is, fails `docker network inspect` on the lab network, or None.
         self.lab_down: str | None = None
         self.answers: dict[str, Answer] = {}
@@ -191,6 +204,15 @@ class FakeBackend:
 
     def guard_image(self, engagement: str | None = None, *, bound: str | None = None) -> str:
         return "knight-guard:fake"
+
+    def image_id(self, wanted: str) -> str | None:
+        # Docker asks its daemon (images.image_id); the fake answers from `image_ids`, else with an id made from the name.
+        with self._lock:
+            self.id_reads.append((wanted, sum(1 for e in self.events if e[0] == "start")))
+        found = self.image_ids[wanted] if wanted in self.image_ids else fake_image_id(wanted)
+        if found is not None and not images.IMAGE_ID.fullmatch(found):
+            raise images.ImageError(f"the Docker daemon gave {wanted} the id {found[:80]!r}, which is not sha256:<64 hexadecimal characters>")
+        return found
 
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         # As container.Docker does: a daemon that cannot name the lab's subnets raises, so a lab address is never

@@ -10,6 +10,7 @@ import yaml
 from opabin import needs_opa
 
 import dockerargv
+import fakebackend
 import planfile
 import sealed
 from knight import audit, binding, cli, decision, gate, notes, plan, run, scope, records
@@ -83,6 +84,8 @@ def docker(monkeypatch):
     monkeypatch.setattr(run.guard, "ensure_image", lambda **_: "knight-guard:test")
     # nmap and naabu are built from folders in the repository; here no image is built at all.
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    # Each image's id, as the daemon would give it before the run, made from its name as the fake backend's is.
+    monkeypatch.setattr(run.images, "image_id", lambda wanted, **_: fakebackend.fake_image_id(wanted))
 
     return seen
 

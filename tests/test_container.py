@@ -26,7 +26,7 @@ import dockerargv
 import dockercli
 import dockerinfo
 import fakebackend
-from knight import authorize, container, daemons, guard, profile
+from knight import authorize, container, daemons, guard, images, profile
 
 REAL_RUN = subprocess.run
 REAL_WHICH = shutil.which
@@ -771,6 +771,45 @@ def test_both_backends_report_runtimes_in_identity(backend, real_identity, monke
     assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "version": "28.5.1", "runtimes": KEPT}
     # The fake's own daemon registers runc alone, as a host with no gVisor does.
     assert fakebackend.FakeBackend().identity()["runtimes"] == {"runc": {"path": "runc", "args": []}}
+
+
+# --- The image ids a run record carries ---------------------------------------------
+
+
+def test_both_backends_answer_image_id(backend, monkeypatch):
+    # A run record names each image by the id its daemon gives it before the run (map section 8 item 14): the id
+    # for an image the daemon has, None for one it lacks. Docker asks its own daemon, by its host flag: here one other
+    # than the lanes daemon, so an id asked of any other daemon is seen.
+    box, _, _ = backend
+    have, lacked, odd = "knight-nmap:test", "example.test/check@sha256:" + "a" * 64, "knight-odd:test"
+    found = "sha256:" + "c" * 64
+    asked = []
+    if isinstance(box, fakebackend.FakeBackend):
+        box.image_ids = {have: found, lacked: None, odd: "latest"}
+    else:
+        other = "unix:///knight-test/other.sock"
+        box = container.Docker(daemons.Daemon("other", other))
+
+        def inspect(cmd, **kwargs):
+            asked.append(cmd)
+            assert cmd[:3] == ["/usr/bin/docker", "--host", other], cmd
+            assert dockerargv.args(cmd)[:-1] == ["image", "inspect", "--format", "{{.Id}}"], cmd
+            if cmd[-1] in (have, odd):
+                return subprocess.CompletedProcess(cmd, 0, f"{found if cmd[-1] == have else 'latest'}\n", "")
+            return subprocess.CompletedProcess(cmd, 1, "", f"Error response from daemon: No such image: {cmd[-1]}\n")
+
+        monkeypatch.setattr(subprocess, "run", inspect)
+    assert box.image_id(have) == found
+    assert box.image_id(lacked) is None
+    # An id that is not one is refused, never recorded as one or as None.
+    with pytest.raises(images.ImageError, match=r"^the Docker daemon gave knight-odd:test the id 'latest', which is not sha256:<64 hexadecimal characters>$"):
+        box.image_id(odd)
+    if not isinstance(box, fakebackend.FakeBackend):
+        assert [c[-1] for c in asked] == [have, lacked, odd]
+    # The fake's default id is made from the name, the same each time and different for each image.
+    fake = fakebackend.FakeBackend()
+    assert fake.image_id(have) == fake.image_id(have) == fakebackend.fake_image_id(have) != fake.image_id(lacked)
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", fake.image_id(have))
 
 
 # --- A kill or a guard drop on a daemon that does not answer -------------------------
