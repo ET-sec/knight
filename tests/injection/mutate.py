@@ -640,6 +640,9 @@ FRAME_CORRUPTIONS: dict[str, Callable[[list[tuple[str, bytes]], dict[str, int] |
     "trailing": _corrupt(lambda h, p, f: [_whole(h, p, f) + b"\x00"]),
     "final_count": _corrupt(lambda h, p, f: [_whole(h, p, f[:-2] + (int.from_bytes(f[-2:], "big") + 1).to_bytes(2, "big"))]),
     "frame_type": _corrupt(lambda h, p, f: [_whole(h, [b"\x03" + p[0][1:], *p[1:]], f)]),
+    # The header declares every member and the last one's frame is never sent; the final frame counts the members sent,
+    # so only the check that every declared member arrived refuses it.
+    "never_send_last": _corrupt(lambda h, p, f: [_whole(h, p[:-1], f[:-2] + (int.from_bytes(f[-2:], "big") - 1).to_bytes(2, "big"))]),
 }
 
 
@@ -791,7 +794,8 @@ class Counted:
 
 
 def frame_manifest(manifest: dict[str, int]) -> Callable[[str], Measurement]:
-    """A frame stream through Knight's frame reader against a fixed manifest: refused, or every member it yields verified.
+    """A frame stream through Knight's frame reader against a fixed manifest: refused, or every member it yields verified
+    and every member its header declared yielded.
 
     The reader is looked up on each call, so a test can point the measurement at a broken one.
     """
@@ -844,6 +848,10 @@ def frame_manifest(manifest: dict[str, int]) -> Callable[[str], Measurement]:
         elif signature[0] == "accepted" and layout.final_end != len(raw):
             after = "no final frame" if layout.final_end is None else f"{len(raw) - layout.final_end} bytes"
             problems.append(f"the reader accepted a stream with {after} after its final frame")
+        # An accepted stream carries every member its header declared, once each.
+        never = sorted(set(layout.declared) - {m.name.encode() for m in members}) if signature[0] == "accepted" else []
+        if never:
+            problems.append(f"the reader accepted a stream whose header declared {never!r}, which never arrived")
         return Measurement(signature, problems[0] if problems else None)
 
     return measure

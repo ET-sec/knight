@@ -470,6 +470,7 @@ def _broken_reader(
     drain_trailing: bool = False,
     manifest_cap: bool = False,
     mislabel: bool = False,
+    skip_missing: bool = False,
 ) -> Callable[[frames.Readable, Mapping[str, int]], Iterator[frames.Member | frames.End]]:
     """A copy of frames.read with one check or the chunk loop taken out, or one label changed, for the stand-ins below."""
 
@@ -485,6 +486,8 @@ def _broken_reader(
                 (written,) = frames._U16.unpack(frames._exact(stream, 2, "truncated"))
                 if written != len(seen):
                     raise frames.FrameError("count", "final count")
+                if not skip_missing and set(declared) - seen:
+                    raise frames.FrameError("count", "never arrived")
                 if drain_trailing:
                     # Reads every byte after the final frame, a chunk at a time, and refuses none of them.
                     while stream.read(frames.CHUNK):
@@ -535,6 +538,7 @@ def _broken_reader(
         (_broken_reader(drain_trailing=True), "after its final frame"),
         (_broken_reader(manifest_cap=True), "the cap its header declared"),
         (_broken_reader(mislabel=True), "for a member frame named"),
+        (_broken_reader(skip_missing=True), "which never arrived"),
     ],
     ids=[
         "skips-the-hash-after-the-first",
@@ -543,6 +547,7 @@ def _broken_reader(
         "reads-past-the-final-frame",
         "checks-the-manifest-cap-only",
         "labels-by-header-order",
+        "accepts-a-declared-member-never-sent",
     ],
 )
 def test_the_manifest_measurement_reports_a_reader_that_skips_a_check_or_reads_a_body_whole(monkeypatch, broken, said):

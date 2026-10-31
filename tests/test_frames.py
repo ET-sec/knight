@@ -2,9 +2,11 @@
 
 The byte files under tests/fixtures/frames/ and their manifest.json say what each
 stream must read as: a verified set of members and an exit status, or a single
-reason code for a refusal. A Go codec reads the same files in a later pull request,
-so the layout is fixed width and big endian. These tests read the committed bytes;
-they never regenerate them.
+reason code for a refusal. A refusal also names its check, a fragment of the
+message this reader gives, so a vector that is refused for the right reason by the
+wrong check fails; a codec in another language matches the reason alone. A Go codec
+reads the same files in a later pull request, so the layout is fixed width and big
+endian. These tests read the committed bytes; they never regenerate them.
 """
 
 from __future__ import annotations
@@ -25,6 +27,15 @@ MANIFEST = FIXTURES / "manifest.json"
 FRAMES_PY = Path(frames.__file__)
 # The codes run.py adds on top of the reader's own (run.read_members); no vector pins them, since the reader never raises them.
 HARNESS_REASONS = {"status"}
+# Every vector, by file name, so a vector removed from both the folder and manifest.json still fails.
+VECTORS = {
+    "bad_magic.bin", "count_over_64.bin", "count_over_manifest.bin", "count_zero.bin", "duplicate_decl.bin",
+    "duplicate_member.bin", "extra_member.bin", "good.bin", "name_control.bin", "name_empty_header.bin",
+    "name_empty_member.bin", "name_length_65.bin", "name_nul.bin", "never_sent.bin", "oversize.bin",
+    "oversize_body_under_manifest.bin", "oversize_header_cap.bin", "oversize_u64_max.bin", "status_01020304.bin",
+    "status_minus_two.bin", "trailing.bin", "truncated.bin", "truncated_header.bin", "undeclared_header.bin",
+    "undeclared_member.bin", "unknown_type.bin", "wrong_count.bin", "wrong_hash.bin", "zero_length.bin",
+}
 
 
 def _cases() -> list[tuple[str, dict[str, Any]]]:
@@ -51,6 +62,7 @@ def test_every_golden_vector_reads_as_its_manifest() -> None:
     listed = {name for name, _ in cases}
     on_disk = {p.name for p in FIXTURES.glob("*.bin")}
     assert listed == on_disk, f"manifest and folder disagree: {listed ^ on_disk}"
+    assert on_disk == VECTORS, f"vectors missing: {sorted(VECTORS - on_disk)}, not listed here: {sorted(on_disk - VECTORS)}"
     # The Go codec reads only these bytes, so every reason the reader can give is pinned by at least one vector.
     pinned = {case["reason"] for _, case in cases if "reason" in case}
     assert pinned == set(frames.REASONS), f"reasons no vector pins: {sorted(set(frames.REASONS) - pinned)}, unknown: {sorted(pinned - set(frames.REASONS))}"
@@ -59,6 +71,7 @@ def test_every_golden_vector_reads_as_its_manifest() -> None:
             with pytest.raises(frames.FrameError) as caught:
                 _run(name, case)
             assert caught.value.reason == case["reason"], name
+            assert case["check"] in str(caught.value), (name, case["check"], str(caught.value))
         else:
             members, end = _run(name, case)
             got = [(m.name, len(m.data), m.sha256) for m in members]
@@ -188,23 +201,40 @@ def test_a_member_over_one_chunk_is_read_in_chunks() -> None:
 
 
 def _raised_reasons(path: Path) -> set[str]:
-    """Every reason passed to FrameError( in a module: the first argument, or the one _exact passes on for it."""
+    """Every reason passed to FrameError( in a module: the first argument or the reason= keyword, or the one _exact
+    passes on for it."""
     found: set[str] = set()
     for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
         if not isinstance(node, ast.Call):
             continue
         func = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
         # FrameError(reason, message) raises its first argument, as frames.FrameError does in run.py; _exact(stream, n,
-        # reason) raises its third.
+        # reason) raises its third. Either may take it as the keyword reason= instead.
         at = {"FrameError": 0, "_exact": 2}.get(func)
-        if at is None or len(node.args) <= at:
+        if at is None:
             continue
-        arg = node.args[at]
+        keyword = [k.value for k in node.keywords if k.arg == "reason"]
+        if len(node.args) > at:
+            arg = node.args[at]
+        elif keyword:
+            arg = keyword[0]
+        else:
+            raise AssertionError(f"{func} at line {node.lineno} passes no reason, positional or reason=")
         if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
             found.add(arg.value)
         elif not (isinstance(arg, ast.Name) and arg.id == "reason"):
             raise AssertionError(f"{func} at line {node.lineno} takes a reason that is not a string literal")
     return found
+
+
+def test_the_reason_scan_reads_a_keyword_reason_and_refuses_a_call_with_none(tmp_path: Path) -> None:
+    # A reason passed as reason= counts, and a call that passes none fails the scan instead of being skipped.
+    module = tmp_path / "module.py"
+    module.write_text('FrameError(reason="kw", message="m")\n_exact(stream, 4, reason="also")\nFrameError("pos", "m")\n', encoding="utf-8")
+    assert _raised_reasons(module) == {"kw", "also", "pos"}
+    module.write_text('FrameError(message="m")\n', encoding="utf-8")
+    with pytest.raises(AssertionError, match="passes no reason"):
+        _raised_reasons(module)
 
 
 def test_every_reason_code_is_documented() -> None:

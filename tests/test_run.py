@@ -1765,6 +1765,39 @@ def _hashed_nmap(monkeypatch, cap=16, output=None):
     return fake
 
 
+def _input_fds(monkeypatch):
+    """Record each descriptor check_input_members opens on an input member, and those still open when it returns.
+
+    The second list is filled as the check returns, since a later open in the call can reuse the number of one it closed.
+    """
+    opened: list[int] = []
+    left: list[int] = []
+    real_open, real_check = os.open, run.check_input_members
+
+    def open_(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if Path(os.fsdecode(path)).parent.name == "inputs":
+            opened.append(fd)
+        return fd
+
+    def still_open(fd):
+        try:
+            os.fstat(fd)
+        except OSError:
+            return False
+        return True
+
+    def check(prof, values):
+        try:
+            return real_check(prof, values)
+        finally:
+            left.extend(fd for fd in opened if still_open(fd))
+
+    monkeypatch.setattr(run.os, "open", open_)
+    monkeypatch.setattr(run, "check_input_members", check)
+    return opened, left
+
+
 @pytest.mark.parametrize(
     ("held", "pinned", "said"),
     [
@@ -1782,6 +1815,7 @@ def test_an_input_member_with_a_wrong_hash_never_starts_the_tool(verified, home,
     if held is not None:
         (home / "inputs").mkdir(parents=True, exist_ok=True)
         (home / "inputs" / pin).write_bytes(held)
+    opened, left = _input_fds(monkeypatch)
     result = run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
     assert result.status == "failed", result.reasons
     assert said in result.reasons[0] and "wordlist" in result.reasons[0]
@@ -1789,6 +1823,9 @@ def test_an_input_member_with_a_wrong_hash_never_starts_the_tool(verified, home,
     assert result.failure_class not in failure.COUNTED
     assert records.chain("lab-001")[-1]["data"]["args_sha256"] == result.call["args_sha256"]
     assert fake.runs == [] and fake.events == []
+    if said.startswith("larger than"):
+        # Refused from the descriptor's size before any file object owns it, so the check closes the descriptor itself.
+        assert len(opened) == 1 and left == [], (opened, left)
 
 
 @pytest.mark.parametrize("kind", ["directory", "fifo", "symlink"])
@@ -1806,11 +1843,69 @@ def test_an_input_member_that_is_not_a_regular_file_never_starts_the_tool(verifi
     else:
         (home / "words").write_bytes(WORDS)
         held.symlink_to(home / "words")
+    opened, left = _input_fds(monkeypatch)
     result = run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
     assert result.status == "failed", result.reasons
     assert "is not a regular file" in result.reasons[0] and "wordlist" in result.reasons[0]
     assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
     assert fake.runs == [] and fake.events == []
+    # A directory and a pipe open and are refused from the descriptor, which is closed; a symlink never opens.
+    assert len(opened) == (0 if kind == "symlink" else 1) and left == [], (opened, left)
+
+
+def test_an_input_member_that_grows_past_its_cap_while_it_is_read_never_starts_the_tool(verified, home, monkeypatch):
+    # The descriptor says the member is exactly its cap and the file holds one byte more: the check reads one byte past
+    # the size it was told, never more, so it sees the growth and refuses the member though its first cap bytes hash to the pin.
+    cap = 16
+    fake = _hashed_nmap(monkeypatch, cap=cap)
+    held = b"y" * (cap + 1)
+    pin = hashlib.sha256(held[:cap]).hexdigest()
+    (home / "inputs").mkdir(parents=True)
+    (home / "inputs" / pin).write_bytes(held)
+    opened, left = _input_fds(monkeypatch)
+    real_fstat, real_fdopen = os.fstat, os.fdopen
+    told: list[int] = []
+    asked: list[int] = []
+    wrapped: list[int] = []
+
+    # Only the member's own descriptor, the first time each is asked of it: a later open can reuse its number.
+    def fstat(fd):
+        info = real_fstat(fd)
+        if fd not in opened or told:
+            return info
+        told.append(cap)
+        return os.stat_result((*tuple(info)[:6], cap, *tuple(info)[7:10]))
+
+    class Counted:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._handle.close()
+
+        def read(self, n=-1):
+            asked.append(n)
+            return self._handle.read(n)
+
+    def fdopen(fd, *args, **kwargs):
+        handle = real_fdopen(fd, *args, **kwargs)
+        if fd not in opened or wrapped:
+            return handle
+        wrapped.append(fd)
+        return Counted(handle)
+
+    monkeypatch.setattr(run.os, "fstat", fstat)
+    monkeypatch.setattr(run.os, "fdopen", fdopen)
+    result = run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
+    assert result.status == "failed", result.reasons
+    assert result.reasons[0] == f"input wordlist: the member inputs/{pin} grew past its {cap} byte cap while it was read"
+    assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
+    assert fake.runs == [] and fake.events == []
+    assert told == [cap] and asked == [min(cap, cap) + 1], (told, asked)
+    assert len(opened) == 1 and left == [], (opened, left)
 
 
 def test_an_input_member_that_matches_its_hash_reaches_the_tool(verified, home, monkeypatch):

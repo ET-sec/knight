@@ -8,7 +8,8 @@
 # broken one with a FrameError, and every member it yields must be named in
 # the manifest, carry the name its own frame carries, fit both the cap its
 # header declared and the manifest's, not be empty, be sent once and match its
-# hash. A stream it accepts must end where its final frame ends.
+# hash. A stream it accepts must end where its final frame ends and carry
+# every member its header declared.
 # Each seed's expect is the outcome every stream it makes must have: accepted,
 # or the frames.REASONS code the reader refuses it with.
 manifest:
@@ -100,6 +101,11 @@ seeds:
     expect: trailing
     members: [[scan.xml, "<nmaprun/>"]]
     corrupt: trailing
+  # The final frame counts the one member sent, so a reader that checks only that count accepts it.
+  - name: a declared member never sent
+    expect: count
+    members: [[scan.xml, "<nmaprun/>"], [ports.json, "[80]"]]
+    corrupt: never_send_last
   - name: final count off by one
     expect: count
     members: [[scan.xml, "<nmaprun/>"]]

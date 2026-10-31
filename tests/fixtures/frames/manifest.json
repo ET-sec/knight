@@ -1,11 +1,13 @@
 {
   "bad_magic.bin": {
+    "check": "bad magic",
     "manifest": {
       "alpha": 1024
     },
     "reason": "header"
   },
   "count_over_64.bin": {
+    "check": "member count 65 is outside",
     "manifest": {
       "m00": 1024,
       "m01": 1024,
@@ -76,18 +78,21 @@
     "reason": "header"
   },
   "count_over_manifest.bin": {
+    "check": "the manifest allows 1",
     "manifest": {
       "alpha": 1024
     },
     "reason": "header"
   },
   "count_zero.bin": {
+    "check": "member count 0 is outside",
     "manifest": {
       "alpha": 1024
     },
     "reason": "header"
   },
   "duplicate_decl.bin": {
+    "check": "declared twice in the header",
     "manifest": {
       "alpha": 1024,
       "beta": 1024
@@ -95,6 +100,7 @@
     "reason": "duplicate"
   },
   "duplicate_member.bin": {
+    "check": "was sent twice",
     "manifest": {
       "alpha": 1024,
       "beta": 1024
@@ -102,6 +108,7 @@
     "reason": "duplicate"
   },
   "extra_member.bin": {
+    "check": "a member frame beyond the 1 the header declared",
     "manifest": {
       "alpha": 1024
     },
@@ -127,30 +134,42 @@
     "status": 0
   },
   "name_control.bin": {
+    "check": "a name must match",
     "manifest": {
       "alpha": 1024
     },
     "reason": "name"
   },
   "name_empty_header.bin": {
+    "check": "name: name length 0 is outside",
     "manifest": {
       "alpha": 1024
     },
     "reason": "name"
   },
   "name_empty_member.bin": {
+    "check": "member name length 0 is outside",
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "name"
+  },
+  "name_length_65.bin": {
+    "check": "name: name length 65 is outside",
     "manifest": {
       "alpha": 1024
     },
     "reason": "name"
   },
   "name_nul.bin": {
+    "check": "a name must match",
     "manifest": {
       "alpha": 1024
     },
     "reason": "name"
   },
   "never_sent.bin": {
+    "check": "which never arrived",
     "manifest": {
       "alpha": 1024,
       "beta": 1024
@@ -158,24 +177,28 @@
     "reason": "count"
   },
   "oversize.bin": {
+    "check": "over its cap 16",
     "manifest": {
       "alpha": 16
     },
     "reason": "oversize"
   },
   "oversize_body_under_manifest.bin": {
+    "check": "over its cap 16",
     "manifest": {
       "alpha": 1024
     },
     "reason": "oversize"
   },
   "oversize_header_cap.bin": {
+    "check": "declared cap 2048",
     "manifest": {
       "alpha": 1024
     },
     "reason": "oversize"
   },
   "oversize_u64_max.bin": {
+    "check": "is 18446744073709551615 bytes",
     "manifest": {
       "alpha": 1024
     },
@@ -208,24 +231,35 @@
     "status": -2
   },
   "trailing.bin": {
+    "check": "a byte follows the final frame",
     "manifest": {
       "alpha": 1024
     },
     "reason": "trailing"
   },
   "truncated.bin": {
+    "check": "truncated: wanted 50 bytes",
     "manifest": {
       "alpha": 1024
     },
     "reason": "truncated"
   },
+  "truncated_header.bin": {
+    "check": "header: wanted 5 bytes, got 3",
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "header"
+  },
   "undeclared_header.bin": {
+    "check": "is not in the manifest",
     "manifest": {
       "alpha": 1024
     },
     "reason": "undeclared"
   },
   "undeclared_member.bin": {
+    "check": "was not declared in the header",
     "manifest": {
       "alpha": 1024,
       "omega": 1024
@@ -233,24 +267,28 @@
     "reason": "undeclared"
   },
   "unknown_type.bin": {
+    "check": "unknown frame type byte 0x03",
     "manifest": {
       "alpha": 1024
     },
     "reason": "header"
   },
   "wrong_count.bin": {
+    "check": "final count 2 does not equal",
     "manifest": {
       "alpha": 1024
     },
     "reason": "count"
   },
   "wrong_hash.bin": {
+    "check": "does not match its SHA-256",
     "manifest": {
       "alpha": 1024
     },
     "reason": "hash"
   },
   "zero_length.bin": {
+    "check": "zero length body",
     "manifest": {
       "alpha": 1024
     },
