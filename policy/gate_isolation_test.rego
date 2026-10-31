@@ -107,6 +107,8 @@ ct := {
 
 test_an_osint_call_needs_no_isolation if {
 	gate.allow with input as ct with data.scope as osint_scope with time.now_ns as g.noon with data.catalog.tools as osint_tools("gvisor")
+	below := gate.deny with input as ct with data.scope as osint_scope with time.now_ns as g.noon with data.catalog.tools as osint_tools("gvisor")
+	count(isolation_reasons(below)) == 0
 	r := gate.deny with input as ct with data.scope as osint_scope with time.now_ns as g.noon with data.catalog.tools as osint_tools("kata")
 	count(isolation_reasons(r)) == 0
 	not gate.run_wide with input as ct with data.scope as osint_scope with time.now_ns as g.noon with data.catalog.tools as osint_tools("kata")
