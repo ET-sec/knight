@@ -12,7 +12,7 @@ and the run record says so.
 The child is parserchild.py, started as `python -I -c BOOT` with `/` as its working folder, an environment built
 here and not inherited (no Knight variable, no Doppler variable, no HOME) and its standard error dropped. It is
 named by `spec`, from the registry entry and never from the call. The parent hands it at most parse.MAX_INPUT plus
-one bytes, reads at most parsers.MAX_WIRE bytes of answer, and kills the child's whole process group past that cap
+one bytes, reads at most MAX_WIRE bytes of answer, and kills the child's whole process group past that cap
 or past DEADLINE seconds. The answer must be one JSON object on one line, strict UTF-8, with no repeated key, no
 NaN, infinity or fraction and no deep nesting. The parent then calls parsers.check_records on the records itself.
 
@@ -47,12 +47,19 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from knight import anchor, parserchild, parsers, paths
+from knight import anchor, container, parserchild, parsers, paths
 from knight import parse as textparse
 from knight.gate import repo_root
 from knight.verify import web
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+# The most bytes a child's answer may reach: the harness's own cap on a tool's output (container.MAX_OUTPUT, the
+# harness_output_cap_mb fact), read from that constant. The answer writes every character past ASCII as an escape,
+# so a ZAP report at parse.MAX_INPUT built to grow the most (one alert, MAX_ALERTS instances, every text field and
+# the path non-ASCII) answers 67058002 bytes, just under it; the recorded fixtures answer at most 14105. An nmap
+# scan writes its host's address and state into every port's record, so a hostile one can answer past the cap, and
+# that call fails with SandboxError.
+MAX_WIRE = container.MAX_OUTPUT
 # Seconds from a child's start to its answer. A guess, like the caps in parsers.py; see the module docstring.
 DEADLINE = 30.0
 # The size of daemons.bounded's reads, so a caller that streams output feeds it as it reads it.
@@ -161,8 +168,8 @@ def parse(entry: parsers.Parser, data: bytes, *, extra_roots: Sequence[str | os.
 
 def decode(raw: bytes) -> dict[str, Any]:
     """The child's answer as one JSON object, or SandboxError for anything outside the wire format."""
-    if len(raw) > parsers.MAX_WIRE:
-        raise SandboxError(f"the parser child's answer is larger than the cap of {parsers.MAX_WIRE} bytes")
+    if len(raw) > MAX_WIRE:
+        raise SandboxError(f"the parser child's answer is larger than the cap of {MAX_WIRE} bytes")
     if not raw.endswith(b"\n") or raw.count(b"\n") != 1:
         raise SandboxError("the parser child's answer is not one line")
     try:
@@ -293,9 +300,9 @@ class _Child:
             if not chunk:
                 break
             out += chunk
-            if len(out) > parsers.MAX_WIRE:
+            if len(out) > MAX_WIRE:
                 self.kill()
-                raise SandboxError(f"the parser child's answer passed the cap of {parsers.MAX_WIRE} bytes")
+                raise SandboxError(f"the parser child's answer passed the cap of {MAX_WIRE} bytes")
         exited = _exited(self.pid, self._left())
         self.kill()
         if not exited:

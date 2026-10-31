@@ -209,7 +209,7 @@ def test_check_records_refuses_an_undeclared_field_it_was_handed_from_outside():
 def test_check_records_refuses_more_records_than_the_cap(monkeypatch):
     from knight import parsers
 
-    assert parsers.MAX_RECORDS == 100_000 and parsers.MAX_WIRE == 8 * 1024 * 1024
+    assert parsers.MAX_RECORDS == 100_000
     with pytest.raises(parsers.FieldError, match="naabu_json_v1 returned 100001 records, more than the cap of 100000"):
         parsers.check_records("naabu_json_v1", [NAABU] * (parsers.MAX_RECORDS + 1))
     monkeypatch.setattr(parsers, "MAX_RECORDS", 2)

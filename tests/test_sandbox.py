@@ -459,10 +459,10 @@ def test_the_selftest_refuses_a_profile_that_allows_by_default(sandbox, monkeypa
 @darwin
 def test_a_child_that_answers_past_the_cap_is_killed_with_its_group(confined, monkeypatch):
     entry = probe(monkeypatch, "probe_big")
-    count = b"50000"
+    count = b"40000 2000"
     # The control: unconfined, the probe's answer is past the cap and within the record cap.
     answer = probes.probe_big(count)
-    assert len(json.dumps(answer)) > parsers.MAX_WIRE and len(answer) <= parsers.MAX_RECORDS
+    assert len(json.dumps(answer)) > confined.MAX_WIRE and len(answer) <= parsers.MAX_RECORDS
     session = confined.Session.open(entry, extra_roots=ROOTS)
     pid = session.pid
     session.feed(count)
@@ -559,6 +559,46 @@ def test_what_the_child_writes_to_standard_error_never_reaches_knights(confined,
     assert "KNIGHTCANARY" in capfd.readouterr().err
     assert confined.parse(entry, text, extra_roots=ROOTS) == [{"result": "written"}]
     assert "KNIGHTCANARY" not in capfd.readouterr().err
+
+def test_the_answer_cap_is_the_harness_output_cap(sandbox):
+    from knight import container
+
+    assert sandbox.MAX_WIRE == container.MAX_OUTPUT == 64 * 1024 * 1024 and not hasattr(parsers, "MAX_WIRE")
+
+
+def _widest_zap():
+    """A ZAP report at parse.MAX_INPUT built so its records' answer is as large as it can be.
+
+    One alert, so its name and codes repeat in every instance's record, and parse.MAX_ALERTS instances. Every text
+    field is non-ASCII, which the child's answer writes as escapes: an astral character takes 4 bytes in the report
+    and 12 in the answer, and so does one in the path, percent-encoded. The host is an IPv6 address whose zone is
+    dotted capital I's, which lower to two characters each, 2 bytes in and 7 out.
+    """
+    astral, dotted = "\U0001F600", "\u0130"
+
+    def report(params):
+        instances = [{"uri": f"http://[::%{dotted * 126}]/{astral * 85}", "param": astral * n, "attack": astral * 256,
+                      "evidence": astral * 256} for n in params]
+        alert = {"pluginid": "2147483647", "alertRef": "2147483647-9999", "alert": astral * 256, "riskcode": "0",
+                 "confidence": "0", "cweid": "2147483647", "wascid": "2147483647", "instances": instances}
+        return json.dumps({"@programName": "ZAP", "site": [{"alerts": [alert]}]}, ensure_ascii=False,
+                          separators=(",", ":")).encode()
+
+    # Every instance's param takes its share of the room left under the input cap.
+    room, count = (parse.MAX_INPUT - len(report([0] * parse.MAX_ALERTS))) // 4, parse.MAX_ALERTS
+    return report([room // count + (1 if i < room % count else 0) for i in range(count)])
+
+
+@darwin
+def test_the_widest_zap_report_parses_confined_as_it_does_in_process(confined):
+    data = _widest_zap()
+    expected = parsers.parse("zap_json_v1", data)
+    answer = len(confined.parserchild._line({"kind": "ok", "records": expected}))
+    # The control: the report is within the input cap, and its answer is past the 8 MiB the cap once was.
+    assert len(data) <= parse.MAX_INPUT and len(expected) == parse.MAX_ALERTS
+    assert 8 * 1024 * 1024 < answer <= confined.MAX_WIRE, answer
+    assert confined.parse(parsers.get("zap_json_v1"), data) == expected
+
 
 def _samples():
     """Each parser's recorded tool output in tests/fixtures, and one input each parser refuses."""

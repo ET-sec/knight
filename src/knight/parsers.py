@@ -64,9 +64,9 @@ def _basis(*keys: str) -> Field:
 
 INT, BOOL = Field("int"), Field("bool")
 
-# The most records one call may return, and the most bytes a confined parser child's answer may reach. Neither is measured yet.
+# The most records one call may return. The recorded fixtures return at most 37, and a ZAP report at most
+# parse.MAX_ALERTS (5000).
 MAX_RECORDS = 100_000
-MAX_WIRE = 8 * 1024 * 1024
 
 _SCALARS = (str, int, bool, type(None))
 

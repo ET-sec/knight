@@ -58,8 +58,9 @@ def probe_env(data: bytes) -> list[dict]:
 
 
 def probe_big(data: bytes) -> list[dict]:
-    """As many records as the input says, each holding 200 characters."""
-    return [{"result": "x" * 200} for _ in range(int(data))]
+    """As many records as the input's first number says, each holding as many characters as its second."""
+    count, width = data.split()
+    return [{"result": "x" * int(width)} for _ in range(int(count))]
 
 
 def probe_sleep(data: bytes) -> list[dict]:
