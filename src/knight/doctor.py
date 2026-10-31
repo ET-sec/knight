@@ -415,15 +415,21 @@ def volume_encryption(path: Path) -> tuple[Path, bool | None]:
 
 
 def disk_encryption() -> Check:
-    """The volume holding Knight's home should be encrypted: evidence and run records are sealed, but the audit chains,
-    plans and reports are plaintext files, and so is the key encryption key of file custody (DATA-06).
+    """The volume holding Knight's home should be encrypted: evidence, run records, loot and, plans are
+    sealed to the engagement's key, but the audit chains, rendered reports, approval ledger, passkey pins, halt files,
+    writer cards and configuration are plaintext files, and so are plans an older Knight wrote and the key
+    encryption key of file custody (DATA-06). The signed scope, the catalog and the planner configuration sit outside
+    the sealed store too.
 
     OK only when the volume is confirmed encrypted; otherwise WARN, never FAIL, since the files are the operator's own.
     """
     home = approval.default_ledger().parent
     mount, encrypted = volume_encryption(home)
-    plaintext = (f"the audit chains, plans and reports under {home} are plaintext at rest, and so is the key encryption "
-                 "key of file custody; keep KNIGHT_HOME on an encrypted disk")
+    plaintext = (f"the audit chains, rendered reports, approval ledger, passkey pins, halt files, writer cards and "
+                 f"configuration under {home}, any plan an older Knight wrote, and the key encryption key of file "
+                 "custody are plaintext at rest, as are the signed scope, the catalog and the planner configuration wherever "
+                 "they are kept; evidence, run records, loot and plans written since are sealed to the engagement's key, "
+                 "which is wrapped on the same disk; keep KNIGHT_HOME on an encrypted disk")
     if encrypted is True:
         return Check("disk encryption", OK, f"{mount}, which holds {home}, is encrypted")
     if encrypted is False:

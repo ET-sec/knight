@@ -609,8 +609,13 @@ def test_doctor_warns_without_disk_encryption(home, monkeypatch, platform, verdi
     assert phrase in row.detail and str(home) in row.detail, row
     assert "is not encrypted" not in row.detail, row
     if verdict is not True:
-        # Slice 2.1 seals evidence, so the row no longer says it waits for it; the chains, plans and reports stay plaintext.
+        # Evidence and plans are both sealed, so the row says neither waits; it names what stays plaintext.
         assert "plaintext at rest" in row.detail and "encrypted disk" in row.detail, row
+        for named in ("audit chains", "rendered reports", "approval ledger", "passkey pins", "halt files", "writer cards",
+                      "configuration", "any plan an older Knight wrote", "key encryption key of file custody",
+                      "signed scope", "catalog", "plans written since are sealed"):
+            assert named in row.detail, (named, row)
+        assert "chains, plans and reports" not in row.detail, row
         assert "slice 2.1" not in row.detail and "evidence under" not in row.detail, row
     # The row sits in the machine group, so every role runs it.
     for _, name, function in doctor.ROWS:

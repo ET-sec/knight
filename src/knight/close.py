@@ -19,7 +19,8 @@ shared file another chain needs is kept and named as a step by hand; `knight evi
 engagement deletes it later (migrate.py).
 
 What close cannot reach is said, never claimed: UNREACHED, the rendered reports, which are the operator's deliverable
-and stay where they are, and the plans, which hold the graph a plan read in plaintext until slice 2.2 seals them.
+and stay where they are, and the plans an older Knight wrote, which hold the graph a plan read in plaintext
+(a plan sealed since lies in the engagement's folder, which the store row removes whole).
 """
 from __future__ import annotations
 
@@ -273,7 +274,8 @@ def _purge(engagement: str, out: Outcome) -> Outcome:
     records.forget()
     reports = records.report_dir(engagement)
     out.reports = reports if reports.exists() else None
-    # Plans hold the graph a plan read, in plaintext until slice 2.2 seals them: named as kept, never claimed shredded.
+    # Plans an older Knight wrote hold the graph a plan read, in plaintext: named as kept, never claimed shredded. A plan
+    # sealed since lies in the engagement's folder, which _store removes whole.
     plans = records.plaintext_plans(engagement)
     out.plans = plans if plans.exists() else None
     return out

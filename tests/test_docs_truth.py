@@ -7,7 +7,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_the_data_handling_template_says_what_sealing_covers_and_what_it_leaves():
     """DATA-06: evidence, run records and loot are sealed per engagement and close shreds them; the audit
-    chain, plans and reports stay plaintext, and close cannot reach backups, snapshots or quoted text."""
+    chain and reports stay plaintext, plans are sealed, and close cannot reach backups, snapshots or quoted
+    text."""
     data = (ROOT / "templates" / "data-handling.md").read_text()
     roe = (ROOT / "templates" / "rules-of-engagement.md").read_text()
     for text in (data, roe):
@@ -20,6 +21,10 @@ def test_the_data_handling_template_says_what_sealing_covers_and_what_it_leaves(
     assert "passphrase" in notice and "letter" in notice
     assert "knight engagement close" in notice and "Time Machine" in notice and "agent client" in notice
     assert "Access logging and the vault are planned" in notice
+    # The 2026-10-30 notice is kept as dated; a later line says plans are sealed now and what stays plaintext.
+    assert "Notice (2026-10-31)" in notice and "plan file" in notice and "slice 2.2" in notice
+    later = notice.split("**Notice (2026-10-31):**", 1)[1]
+    assert "sealed to the engagement's key" in later and "written before slice 2.2" in later and "audit chain" in later
     # Retention and destruction name close, and the copies close cannot reach are still deleted by hand.
     retention = data.split("## 6. Retention", 1)[1].split("## 7.", 1)[0]
     for item in ("Raw evidence", "Traffic captures"):

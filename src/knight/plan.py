@@ -746,7 +746,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         # the preflight's own reading never makes this plan stale (decision 0030).
         prover.admin_ranges(verified)
     if not audit.chain_path(engagement).exists():
-        # No call has run yet: plan from the scope alone.
+        # No chain, which plan_key leaves only by a race: plan from the scope alone, as before a first call.
         g: dict[str, Any] = {"nodes": [], "edges": [], "done": [], "failed": [], "chain_head": None}
     else:
         try:

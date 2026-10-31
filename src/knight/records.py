@@ -42,7 +42,7 @@ spent. The chain's `plan` entry names the file and holds `file_sha256`, the
 SHA-256 of the plaintext sealed, and `read_plan` opens a file only through a
 verified `plan` entry that names it, against that hash; it takes the
 engagement from the file's header, a path anywhere on disk, and refuses in one
-RecordError line, in this order: unreadable, a plaintext plan, not a sealed
+RecordError line, in this order: unreadable or not a regular file, a plaintext plan, not a sealed
 plan, a closed engagement, a file no verified `plan` entry names (before any
 key is unwrapped), the key not available here, a file that does not open to
 the hash. A plan an older Knight wrote is plaintext and is refused;

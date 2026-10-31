@@ -365,8 +365,8 @@ def test_migrate_on_a_closed_engagement_sweeps_without_its_card(home, tmp_path, 
 
 
 def test_close_names_the_plans_it_keeps_and_claims_no_complete_shred(two, keys, tmp_path, capsys):
-    # Failed before its fix: plans/<engagement>/ holds the graph a plan read, in plaintext until slice
-    # 2.2, and close never named it while it said the shred was complete for everything Knight kept on this disk.
+    # Failed before its fix: plans/<engagement>/ holds the graph a plan read, in plaintext (plans of an older Knight;
+    # later ones are sealed in the engagement's folder), and close never named it while it said the shred was complete for everything Knight kept on this disk.
     plans = records.home() / "plans" / ENGAGEMENT
     plans.mkdir(parents=True)
     (plans / "plan.json").write_text("{}")
@@ -376,7 +376,9 @@ def test_close_names_the_plans_it_keeps_and_claims_no_complete_shred(two, keys, 
     path = tmp_path / f"{ENGAGEMENT}.yaml"
     assert cli.main(["engagement", "close", ENGAGEMENT, "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1])]) == 0
     printed = capsys.readouterr().out
-    assert f"kept: the plans in {plans}" in printed
+    assert f"kept: the plans in {plans}, written by an older Knight and plaintext;" in printed
+    assert "until slice 2.2 seals them" not in printed
+    assert "Plans sealed since lie in the engagement's folder, which is part of the sealed store purged above" in printed
     assert "shred complete for what Knight kept on this disk" not in printed
 
 

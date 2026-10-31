@@ -1234,7 +1234,8 @@ def _plan(args: argparse.Namespace) -> int:
             return 2
         print(f"reproduces: {len(doc['candidates'])} candidates, rank for rank; sha256 {doc['sha256']}")
         if chained is None:
-            print("  note: no audit chain for this engagement here, so the graph and the jobs done were checked only against the plan's own hashes")
+            # read_plan opened the plan through the chain, so the chain was here a moment ago; this is only a race with its removal.
+            print("  note: the audit chain for this engagement went away while the plan was checked, so the graph and the jobs done were checked only against the plan's own hashes")
         else:
             print("  graph and jobs done match the audit chain at the plan's head")
             if chained["behind"]:
@@ -1272,7 +1273,7 @@ def _plan(args: argparse.Namespace) -> int:
         except OSError as exc:
             raise plan.PlanError(f"cannot write {args.calls_out}: {exc}") from exc
     if args.json:
-        # The plan itself, byte for byte as a plan file; its notes are in the decision record (knight audit decisions --json).
+        # The plan itself, byte for byte as the plaintext a plan file seals; its notes are in the decision record (knight audit decisions --json).
         print(json.dumps(doc, indent=2, sort_keys=True))
     else:
         print(f"plan {t(doc['engagement'])}  sha256 {doc['sha256']}  rules {doc['rules']}  advisor {doc['advisor']}")
@@ -1817,8 +1818,9 @@ def _engagement_close(args: argparse.Namespace) -> int:
     if out.reports is not None:
         print(f"kept: the rendered reports in {t(str(out.reports))}, the engagement's deliverable; delete them by hand when they are no longer needed")
     if out.plans is not None:
-        print(f"kept: the plans in {t(str(out.plans))}, in plaintext until slice 2.2 seals them; they hold the graph each plan "
-              "read (hosts, services, pages, headers), so delete them by hand when they are no longer needed")
+        print(f"kept: the plans in {t(str(out.plans))}, written by an older Knight and plaintext; they hold the graph each plan "
+              "read (hosts, services, pages, headers), so delete them by hand when they are no longer needed. Plans sealed "
+              "since lie in the engagement's folder, which is part of the sealed store purged above")
     print("close cannot reach:")
     for row in close.UNREACHED:
         print(f"  {row}")
