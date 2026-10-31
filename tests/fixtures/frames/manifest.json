@@ -1,5 +1,100 @@
 {
+  "bad_magic.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "header"
+  },
+  "count_over_64.bin": {
+    "manifest": {
+      "m00": 1024,
+      "m01": 1024,
+      "m02": 1024,
+      "m03": 1024,
+      "m04": 1024,
+      "m05": 1024,
+      "m06": 1024,
+      "m07": 1024,
+      "m08": 1024,
+      "m09": 1024,
+      "m10": 1024,
+      "m11": 1024,
+      "m12": 1024,
+      "m13": 1024,
+      "m14": 1024,
+      "m15": 1024,
+      "m16": 1024,
+      "m17": 1024,
+      "m18": 1024,
+      "m19": 1024,
+      "m20": 1024,
+      "m21": 1024,
+      "m22": 1024,
+      "m23": 1024,
+      "m24": 1024,
+      "m25": 1024,
+      "m26": 1024,
+      "m27": 1024,
+      "m28": 1024,
+      "m29": 1024,
+      "m30": 1024,
+      "m31": 1024,
+      "m32": 1024,
+      "m33": 1024,
+      "m34": 1024,
+      "m35": 1024,
+      "m36": 1024,
+      "m37": 1024,
+      "m38": 1024,
+      "m39": 1024,
+      "m40": 1024,
+      "m41": 1024,
+      "m42": 1024,
+      "m43": 1024,
+      "m44": 1024,
+      "m45": 1024,
+      "m46": 1024,
+      "m47": 1024,
+      "m48": 1024,
+      "m49": 1024,
+      "m50": 1024,
+      "m51": 1024,
+      "m52": 1024,
+      "m53": 1024,
+      "m54": 1024,
+      "m55": 1024,
+      "m56": 1024,
+      "m57": 1024,
+      "m58": 1024,
+      "m59": 1024,
+      "m60": 1024,
+      "m61": 1024,
+      "m62": 1024,
+      "m63": 1024,
+      "m64": 1024
+    },
+    "reason": "header"
+  },
+  "count_over_manifest.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "header"
+  },
+  "count_zero.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "header"
+  },
   "duplicate_decl.bin": {
+    "manifest": {
+      "alpha": 1024,
+      "beta": 1024
+    },
+    "reason": "duplicate"
+  },
+  "duplicate_member.bin": {
     "manifest": {
       "alpha": 1024,
       "beta": 1024
@@ -31,17 +126,123 @@
     ],
     "status": 0
   },
+  "name_control.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "name"
+  },
+  "name_empty_header.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "name"
+  },
+  "name_empty_member.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "name"
+  },
+  "name_nul.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "name"
+  },
+  "never_sent.bin": {
+    "manifest": {
+      "alpha": 1024,
+      "beta": 1024
+    },
+    "reason": "count"
+  },
   "oversize.bin": {
     "manifest": {
       "alpha": 16
     },
     "reason": "oversize"
   },
+  "oversize_body_under_manifest.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "oversize"
+  },
+  "oversize_header_cap.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "oversize"
+  },
+  "oversize_u64_max.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "oversize"
+  },
+  "status_01020304.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "members": [
+      {
+        "name": "alpha",
+        "sha256": "920de5214f0d1366297d417e04180cfe6939c853d544ddfeea9e9c030ced9c41",
+        "size": 10
+      }
+    ],
+    "status": 16909060
+  },
+  "status_minus_two.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "members": [
+      {
+        "name": "alpha",
+        "sha256": "920de5214f0d1366297d417e04180cfe6939c853d544ddfeea9e9c030ced9c41",
+        "size": 10
+      }
+    ],
+    "status": -2
+  },
+  "trailing.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "trailing"
+  },
   "truncated.bin": {
     "manifest": {
       "alpha": 1024
     },
     "reason": "truncated"
+  },
+  "undeclared_header.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "undeclared"
+  },
+  "undeclared_member.bin": {
+    "manifest": {
+      "alpha": 1024,
+      "omega": 1024
+    },
+    "reason": "undeclared"
+  },
+  "unknown_type.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "header"
+  },
+  "wrong_count.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "count"
   },
   "wrong_hash.bin": {
     "manifest": {

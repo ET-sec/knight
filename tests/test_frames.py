@@ -9,6 +9,7 @@ they never regenerate them.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import json
@@ -21,6 +22,9 @@ from knight import frames
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "frames"
 MANIFEST = FIXTURES / "manifest.json"
+FRAMES_PY = Path(frames.__file__)
+# The codes run.py adds on top of the reader's own (run.read_members); no vector pins them, since the reader never raises them.
+HARNESS_REASONS = {"status", "missing"}
 
 
 def _cases() -> list[tuple[str, dict[str, Any]]]:
@@ -47,6 +51,9 @@ def test_every_golden_vector_reads_as_its_manifest() -> None:
     listed = {name for name, _ in cases}
     on_disk = {p.name for p in FIXTURES.glob("*.bin")}
     assert listed == on_disk, f"manifest and folder disagree: {listed ^ on_disk}"
+    # The Go codec reads only these bytes, so every reason the reader can give is pinned by at least one vector.
+    pinned = {case["reason"] for _, case in cases if "reason" in case}
+    assert pinned == set(frames.REASONS), f"reasons no vector pins: {sorted(set(frames.REASONS) - pinned)}, unknown: {sorted(pinned - set(frames.REASONS))}"
     for name, case in cases:
         if "reason" in case:
             with pytest.raises(frames.FrameError) as caught:
@@ -78,14 +85,33 @@ class _Counter:
 def test_an_oversize_member_is_refused_before_it_is_read() -> None:
     case = json.loads(MANIFEST.read_text(encoding="utf-8"))["oversize.bin"]
     manifest = {n: int(cap) for n, cap in case["manifest"].items()}
-    counter = _Counter((FIXTURES / "oversize.bin").read_bytes())
+    data = (FIXTURES / "oversize.bin").read_bytes()
+    counter = _Counter(data)
     with pytest.raises(frames.FrameError) as caught:
         for _ in frames.read(counter, manifest):
             pass
     assert caught.value.reason == "oversize"
-    # The reader stopped at the length field: it never asked for a chunk the size of the oversize body,
+    # The reader stopped where the member's length field ends: the header frame (magic, count, one entry), then the
+    # member's type, name length, name and the 8 byte body length. It never asked for the body, nor a chunk its size,
     # and it never asked for more than one 64 KiB chunk at a time.
+    (name,) = manifest
+    stop = len(frames.MAGIC) + 2 + (1 + len(name) + 8) + (1 + 1 + len(name) + 8)
+    assert counter.read_bytes == stop, counter.read_bytes
+    body = int.from_bytes(data[stop - 8 : stop], "big")
+    assert body > manifest[name] and body not in counter.sizes, (body, counter.sizes)
     assert all(n <= 64 * 1024 for n in counter.sizes), counter.sizes
+
+
+def test_the_exit_status_is_signed_and_big_endian() -> None:
+    # good.bin carries status 0, which reads the same in any byte order and either sign, so two vectors pin the rest.
+    doc = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    for name, raw, status in [("status_minus_two.bin", b"\xff\xff\xff\xfe", -2), ("status_01020304.bin", b"\x01\x02\x03\x04", 0x01020304)]:
+        data = (FIXTURES / name).read_bytes()
+        # The final frame is its type byte, the 4 byte status and the 2 byte count.
+        assert data[-7] == frames.FINAL and data[-6:-2] == raw, name
+        members, end = _run(name, doc[name])
+        assert end is not None and end.status == status == int(doc[name]["status"]), name
+        assert end.count == len(members) == 1, name
 
 
 def test_a_wrong_hash_is_refused() -> None:
@@ -161,11 +187,32 @@ def test_a_member_over_one_chunk_is_read_in_chunks() -> None:
     assert counter.read_bytes == len(out.getvalue())
 
 
+def _raised_reasons(path: Path) -> set[str]:
+    """Every reason passed to FrameError( in a module: the first argument, or the one _exact passes on for it."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
+        # FrameError(reason, message) raises its first argument, as frames.FrameError does in run.py; _exact(stream, n,
+        # reason) raises its third.
+        at = {"FrameError": 0, "_exact": 2}.get(func)
+        if at is None or len(node.args) <= at:
+            continue
+        arg = node.args[at]
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            found.add(arg.value)
+        elif not (isinstance(arg, ast.Name) and arg.id == "reason"):
+            raise AssertionError(f"{func} at line {node.lineno} takes a reason that is not a string literal")
+    return found
+
+
 def test_every_reason_code_is_documented() -> None:
-    # Every reason a FrameError can carry is in the module tuple, so a reader can enumerate them.
-    assert "oversize" in frames.REASONS
-    assert "truncated" in frames.REASONS
-    assert set(frames.REASONS) == set(frames.REASONS)
+    # Every reason the reader can raise is in the module tuple and no other is, so a codec can enumerate them.
+    assert _raised_reasons(FRAMES_PY) == set(frames.REASONS)
+    # run.py's own codes are a separate set the reader never raises.
+    assert not HARNESS_REASONS & set(frames.REASONS)
+    assert _raised_reasons(Path(frames.__file__).with_name("run.py")) == HARNESS_REASONS
 
 
 def _header(entries: list[tuple[bytes, int]]) -> bytes:
