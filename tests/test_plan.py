@@ -1,4 +1,5 @@
 import copy
+import errno
 import hashlib
 import os
 import json
@@ -13,7 +14,7 @@ from opabin import needs_opa
 import livelab
 import planfile
 import sealed
-from knight import audit, binding, cli, decision, evidence, gate, graph, parse, paths, plan, profile, records, run, scope
+from knight import audit, binding, cli, decision, evidence, gate, graph, keystore, parse, paths, plan, profile, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -724,14 +725,18 @@ def test_a_non_ascii_scope_entry_is_refused(home, tmp_path, keys):
 
 
 @needs_opa
-def test_a_plan_file_that_differs_from_the_plan_is_refused(home, tmp_path, keys):
+def test_a_plan_file_that_differs_from_the_plan_is_refused(home, tmp_path, keys, monkeypatch):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    path = plan.write(doc)
-    assert plan.write(doc) == path  # the same plan is stored once
-    # The file there is another sealed plan of the same engagement, which opens under the same key.
+    path = records.plans_dir("lab-001") / records._plan_name(doc)
+    # Another sealed plan of the same engagement at this plan's name, and a chain entry that names it with its own hash.
+    paths.private_dir(path.parent)
     planfile.sealed_copy(plan.make("lab-001", signed(tmp_path, keys, targets=["a.lab.test"]), keys[1]), path)
-    with pytest.raises(plan.PlanError, match="holds something other than this plan"):
+    blob = path.read_bytes()
+    no_unwrap(monkeypatch)
+    with pytest.raises(plan.PlanError) as refused:
         plan.write(doc)
+    assert str(refused.value) == f"{path} exists and holds something other than this plan"
+    assert path.read_bytes() == blob
 
 
 # --- sealed plan files ---------------------------------------------------
@@ -850,40 +855,130 @@ def test_a_plaintext_plan_file_is_refused(home, tmp_path, keys, capsys):
     assert "knight evidence migrate" not in said.err
 
 
+def no_unwrap(monkeypatch) -> None:
+    """Fail the test if anything unwraps an engagement's key or asks for a passphrase from here on."""
+    records.forget()
+
+    def refused(*args, **kwargs):
+        raise AssertionError("the plan writer unwrapped a key or asked for a passphrase")
+
+    monkeypatch.setattr(keystore, "unwrapped", refused)
+    monkeypatch.setattr(keystore, "passphrase_prompt", refused)
+    monkeypatch.setattr(records, "passphrase", refused)
+
+
 @needs_opa
-def test_the_same_plan_is_stored_once_when_sealed(home, tmp_path, keys):
+def test_the_same_plan_again_unwraps_no_key_and_writes_nothing(home, tmp_path, keys, monkeypatch):
+    # Decision B: the chain's entry for the file already holds this plan's plaintext hash, so the same plan made again
+    # is known to be there without opening the file. Under passphrase custody nothing asks for the passphrase.
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "knight.toml").write_text('[evidence]\ncustody = "passphrase"\n')
+    sealed.key("lab-001")
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    path = written(doc)
+    before = path.read_bytes(), sorted(p.name for p in path.parent.iterdir()), path.stat().st_mtime_ns
+    no_unwrap(monkeypatch)
+    assert plan.write(doc) == path
+    assert (path.read_bytes(), sorted(p.name for p in path.parent.iterdir()), path.stat().st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("left", ["plaintext", "cut short", "empty"])
+@needs_opa
+def test_the_same_plan_over_a_file_that_is_not_its_seal_is_refused(home, tmp_path, keys, monkeypatch, left):
+    # The chain names this plan at this name, but the file there cannot be its seal: today's seal has the same clear
+    # header and the same length, so a plaintext, cut short or empty file is refused, still without unwrapping.
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    path = written(doc)
+    assert path.read_bytes().startswith(evidence.MAGIC)
+    path.write_bytes({"plaintext": records.plan_bytes(doc), "cut short": path.read_bytes()[:-1], "empty": b""}[left])
+    no_unwrap(monkeypatch)
+    with pytest.raises(plan.PlanError) as refused:
+        plan.write(doc)
+    assert str(refused.value) == f"{path} exists and holds something other than this plan"
+
+
+@needs_opa
+def test_a_plan_file_no_chain_entry_names_is_refused_without_unwrapping(home, tmp_path, keys, monkeypatch):
+    # Written and never recorded (record_plan refused, or the process stopped between the two), or another plan run is
+    # recording it now: the writer cannot tell which without the key, so it refuses and names the file to remove.
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     path = plan.write(doc)
-    # The seal's nonce is new each time, so the second write compares the plaintext it opens to, not the bytes.
-    assert plan.write(doc) == path
-    assert [p.name for p in path.parent.iterdir()] == [path.name]
-    assert path.read_bytes().startswith(evidence.MAGIC)
-    # The same plan in plaintext at that name opens to nothing, so it is something other than this plan.
-    path.write_bytes(records.plan_bytes(doc))
-    with pytest.raises(plan.PlanError, match="holds something other than this plan"):
+    blob = path.read_bytes()
+    no_unwrap(monkeypatch)
+    with pytest.raises(plan.PlanError) as refused:
         plan.write(doc)
+    assert str(refused.value) == (
+        f"{path} exists, and no plan entry in lab-001's chain names it: it was left by a write cut short, was never "
+        f"recorded, or is being recorded by another plan run; if no other knight plan is running, remove {path} and "
+        "plan again")
+    assert path.read_bytes() == blob
+
+
+@pytest.mark.parametrize("cut", [OSError(errno.ENOSPC, "No space left on device"), KeyboardInterrupt()])
+@needs_opa
+def test_a_write_cut_short_leaves_no_plan_file_and_the_retry_writes_it(home, tmp_path, keys, monkeypatch, cut):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    sealed.key("lab-001")
+    path = records.plans_dir("lab-001") / records._plan_name(doc)
+
+    def flush(fd):
+        raise cut
+
+    with monkeypatch.context() as m:
+        m.setattr(paths, "flush", flush)
+        with pytest.raises(plan.PlanError if isinstance(cut, OSError) else KeyboardInterrupt):
+            plan.write(doc)
+    assert not path.exists()
+    assert list(path.parent.iterdir()) == []
+    assert written(doc) == path
+    assert records.read_plan(path) == doc
+
+
+@needs_opa
+def test_a_seal_that_fails_leaves_no_file_and_refuses_in_one_line(home, tmp_path, keys, monkeypatch, capsys):
+    sealed.key("lab-001")
+
+    def seal(*args, **kwargs):
+        raise evidence.EvidenceError("the hybrid suite needs the key's ML-KEM-768 part")
+
+    monkeypatch.setattr(evidence, "seal", seal)
+    assert cli.main(["plan", "lab-001", "--scope", str(signed(tmp_path, keys)), "--pub", str(keys[1])]) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and "Traceback" not in said.err
+    (line,) = said.err.splitlines()
+    assert line.startswith("refuse: cannot seal ") and line.endswith(".plan: the hybrid suite needs the key's ML-KEM-768 part"), line
+    folder = records.plans_dir("lab-001")
+    assert not folder.exists() or list(folder.iterdir()) == []
+    assert "plan" not in [e["kind"] for e in audit.read("lab-001")]
 
 
 @needs_opa
 def test_a_plan_file_and_its_folder_are_flushed(home, tmp_path, keys, monkeypatch):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     sealed.key("lab-001")
+    path = records.plans_dir("lab-001") / records._plan_name(doc)
     flushed, synced = [], []
     real_flush, real_sync = paths.flush, paths.fsync_dir
 
     def flush(fd):
-        flushed.append(os.fstat(fd).st_ino)
+        # What was flushed, how long it was then, and whether the plan's name was in place yet.
+        st = os.fstat(fd)
+        flushed.append((st.st_ino, st.st_size, path.exists()))
         real_flush(fd)
 
-    def fsync_dir(path):
-        synced.append(Path(path))
-        real_sync(path)
+    def fsync_dir(folder):
+        synced.append(Path(folder))
+        real_sync(folder)
 
     monkeypatch.setattr(paths, "flush", flush)
     monkeypatch.setattr(paths, "fsync_dir", fsync_dir)
-    path = plan.write(doc)
-    assert path.stat().st_ino in flushed
-    assert path.parent in synced
+    assert plan.write(doc) == path
+    st = path.stat()
+    # The file is flushed whole, after the write and before it takes the plan's name.
+    assert (st.st_ino, st.st_size, False) in flushed
+    # The folder is flushed through the descriptor the writer holds, once the name is in place, and never reopened by path.
+    assert any(ino == path.parent.stat().st_ino and there for ino, _, there in flushed)
+    assert path.parent not in synced
 
 
 @needs_opa
@@ -1260,14 +1355,15 @@ def test_a_plan_that_cannot_be_written_is_a_refusal(home, tmp_path, keys, monkey
     real_open = records.os.open
 
     def full(path, flags, *args, **kwargs):
-        # Only the plan file: the engagement's key is made first, under its own name.
-        if flags & records.os.O_CREAT and str(path).endswith(".plan"):
+        # Only the plan file, the one file opened in its folder: the engagement's key is made first, under its own name.
+        if flags & records.os.O_CREAT and kwargs.get("dir_fd") is not None:
             raise OSError(28, "disk full")
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(records.os, "open", full)
     with pytest.raises(plan.PlanError, match="cannot write .*disk full"):
         plan.write(doc)
+    assert list(records.plans_dir("lab-001").iterdir()) == []
 
 
 # --- the edges of what a plan takes ----------------------------------------------------

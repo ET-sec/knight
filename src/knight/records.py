@@ -29,11 +29,13 @@ store yet.
 
 A plan file is the plan document's bytes (`plan_bytes`) sealed with the writer
 card under a header that names the engagement and the kind `plan`, kept as
-`plans/<plan sha256>-<inputs hash, 16 characters>.plan`. `write_plan` seals
-without unwrapping anything, except that a plan already at the path is opened
-to compare its plaintext, since two seals of one plan never share bytes. An
-engagement with no key gets one from `keystore.ensure`, as a first run does,
-so the `evidence_key` entry comes before the first `plan` entry. The chain's
+`plans/<plan sha256>-<inputs hash, 16 characters>.plan`. `write_plan` never
+unwraps a key: it seals in memory, writes a temporary name and links it into
+place, so a write cut short leaves nothing at the plan's name, and a plan
+already there is judged by the verified chain's `plan` entries that name it,
+never by opening it. An engagement with no key gets one from `keystore.ensure`,
+as a first run does, so the `evidence_key` entry comes before the first `plan`
+entry. The chain's
 `plan` entry names the file and holds `file_sha256`, the SHA-256 of the
 plaintext sealed, and `read_plan` opens a file only through a verified `plan`
 entry that names it, against that hash; it takes the engagement from the
@@ -81,6 +83,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import stat
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -336,15 +339,70 @@ def _open_folder(parent_fd: int, name: str, where: Path) -> int:
     return fd
 
 
+def _plan_hashes(entries: list[dict[str, Any]], name: str) -> list[str]:
+    """The plaintext SHA-256 each `plan` entry of a verified chain holds for the plan file `name`, each once, in order."""
+    hashes: list[str] = []
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") == PLAN and isinstance(data, dict) and data.get("file") == name:
+            sha = data.get("file_sha256")
+            if isinstance(sha, str) and SHA256.fullmatch(sha) and sha not in hashes:
+                hashes.append(sha)
+    return hashes
+
+
+def _plan_kept(folder_fd: int, name: str, path: Path, engagement: str, data: bytes, blob: bytes) -> Path:
+    """`path`, when the file already at the plan's name is this plan, judged without unwrapping any key.
+
+    A symbolic link or anything but a regular file there is refused first. The verified chain's `plan` entries that
+    name the file hold the SHA-256 of the plaintext sealed there. When none names it, the file was left by a write cut
+    short, was never recorded, or another plan run is recording it now; without the key nothing tells these apart, so
+    it is refused with the path to remove. When entries name it with other hashes only, it is another plan. When one
+    holds this plan's hash, the file there must still look like this plan's seal, the same clear header and the same
+    length as `blob` (a seal's length follows from its plaintext's), so a file emptied, cut short or replaced with
+    plaintext is refused too. Nothing is written either way.
+    """
+    mode = os.stat(name, dir_fd=folder_fd, follow_symlinks=False).st_mode
+    if stat.S_ISLNK(mode):
+        raise RecordError(f"{path} is a symbolic link; refused")
+    if not stat.S_ISREG(mode):
+        raise RecordError(f"{path} is not a regular file; refused")
+    hashes = _plan_hashes(chain(engagement), name)
+    if not hashes:
+        raise RecordError(f"{path} exists, and no plan entry in {engagement}'s chain names it: it was left by a write "
+                          "cut short, was never recorded, or is being recorded by another plan run; if no other knight "
+                          f"plan is running, remove {path} and plan again")
+    other = RecordError(f"{path} exists and holds something other than this plan")
+    if hashlib.sha256(data).hexdigest() not in hashes:
+        raise other
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder_fd)
+    except OSError as exc:
+        raise RecordError(f"{path} is a symbolic link or cannot be read; refused") from exc
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise RecordError(f"{path} is not a regular file; refused")
+        there = fh.read(len(blob) + 1)
+    try:
+        same = len(there) == len(blob) and evidence._read_header(there) == evidence._read_header(blob)
+    except evidence.EvidenceError:
+        same = False
+    if not same:
+        raise other
+    return path
+
+
 def write_plan(doc: dict[str, Any]) -> Path:
     """Keep the plan sealed to its engagement's key under its hashes. The same plan is stored once; a different file at
     that path is refused.
 
-    It seals with the writer card, so planning unwraps nothing; an engagement with no key gets one under file custody,
-    as its first run would (keystore.ensure, with the plan's recorded scope). Every folder and the file are opened
-    relative to an open folder with O_NOFOLLOW, so a symbolic link swapped in between a check and the write cannot
-    redirect it, and an existing path is read only if it is a regular file. A sealed object never repeats its bytes, so
-    a plan already there is opened and its plaintext compared: that one read unwraps the key.
+    It seals with the writer card and never unwraps a key; an engagement with no key gets one under file custody, as
+    its first run would (keystore.ensure, with the plan's recorded scope). The plan is sealed in memory first, then
+    written to a temporary name in the plans folder, flushed, and linked to the plan's name, which a link never
+    replaces; the temporary name is removed whatever happens, so a write cut short leaves nothing at the plan's name.
+    The folder is flushed through the descriptor held for it. Every folder and the file are opened relative to an open
+    folder with O_NOFOLLOW, so a symbolic link swapped in between a check and the write cannot redirect it. A file
+    already at the plan's name is judged by the chain (`_plan_kept`), never opened.
     """
     engagement = doc["engagement"]
     folder = plans_dir(engagement)
@@ -356,33 +414,42 @@ def write_plan(doc: dict[str, Any]) -> Path:
     except (keystore.KeystoreError, audit.AuditError) as exc:
         raise RecordError(f"nothing can be sealed for engagement {engagement!r}: {exc}") from exc
     card = _card(engagement)
+    try:
+        blob = _seal(card, PLAN, data)
+    except evidence.EvidenceError as exc:
+        raise RecordError(f"cannot seal {path}: {exc}") from exc
     root = paths.private_dir(home())
     fds: list[int] = []
     try:
         fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
         for level in (folder.parent.parent, folder.parent, folder):
             fds.append(_open_folder(fds[-1], level.name, level))
+        at = fds[-1]
         try:
-            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fds[-1])
+            os.stat(name, dir_fd=at, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            return _plan_kept(at, name, path, engagement, data, blob)
+        # A name no plan file takes: a dot first, and no .plan suffix.
+        temp = f".{name.removesuffix('.plan')}.{secrets.token_hex(8)}.part"
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=at)
+        try:
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(blob)
+                    fh.flush()
+                    paths.flush(fh.fileno())
+                os.link(temp, name, src_dir_fd=at, dst_dir_fd=at, follow_symlinks=False)
+            finally:
+                try:
+                    os.unlink(temp, dir_fd=at)
+                except OSError:
+                    pass
         except FileExistsError:
-            try:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1])
-            except OSError as exc:
-                raise RecordError(f"{path} is a symbolic link or cannot be read; refused") from exc
-            with os.fdopen(fd, "rb") as fh:
-                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                    raise RecordError(f"{path} is not a regular file; refused") from None
-                blob = fh.read()
-            try:
-                open(engagement)._open(blob, PLAN, hashlib.sha256(data).hexdigest())
-            except evidence.EvidenceError:
-                raise RecordError(f"{path} exists and holds something other than this plan") from None
-            return path
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(_seal(card, PLAN, data))
-            fh.flush()
-            paths.flush(fh.fileno())
-        paths.fsync_dir(folder)
+            # Another plan run linked the same name between the check above and this link.
+            return _plan_kept(at, name, path, engagement, data, blob)
+        paths.flush(at)
     except OSError as exc:
         raise RecordError(f"cannot write {path}: {exc}") from exc
     finally:
