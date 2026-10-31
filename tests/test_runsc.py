@@ -14,7 +14,8 @@ import subprocess
 
 import pytest
 
-from knight import confine
+import livelab
+from knight import confine, container, daemons, profile
 
 pytestmark = pytest.mark.skipif(os.environ.get("KNIGHT_RUNSC_TESTS") != "1",
                                 reason="set KNIGHT_RUNSC_TESTS=1 where a Docker daemon has runsc registered")
@@ -71,3 +72,21 @@ def test_gvisor_container_over_its_pids_limit_is_killed():
     roomy = docker("run", "-i", "--rm", "--network", "none", "--runtime", "runsc", "--pids-limit", "1024", ALPINE,
                    "sh", "-s", stdin=FORK)
     assert "started=400" in roomy.stdout
+
+
+def test_the_backend_runs_a_gvisor_call_under_runsc(real_identity):
+    # Slice 3.3: a none spec of the gvisor class, through container.Docker as a call's tool runs, is judged on this
+    # daemon's own docker info (real_identity lifts conftest's stand-in for it) and runs under runsc, with Knight's
+    # hardening flags and no network: the kernel it reports is gVisor's and it holds no capabilities.
+    host = os.environ.get("KNIGHT_RUNSC_DOCKER_HOST") or "unix:///var/run/docker.sock"
+    box = container.Docker(daemons.Daemon("runsc-test", host))
+    assert daemons.runtime_refusal(box.identity(), "gvisor") is None
+    prof = profile.Profile({"id": "runsc.kernel", "binary": "sh", "memory": "64m", "pids": 128, "timeout_seconds": 120, "capabilities": []})
+    spec = container.Isolation("none", "runsc-test", livelab.engagement("runsc"), "artifact", mode=container.NONE, isolation="gvisor")
+    argv = ["sh", "-c", "uname -r; grep -E '^Cap(Eff|Prm|Bnd)' /proc/1/status"]
+    outcome = box.run(prof, argv, ALPINE, spec)
+    assert outcome.proc is not None and outcome.proc.returncode == 0, outcome.proc and outcome.proc.stderr
+    out = outcome.proc.stdout.decode()
+    assert "gvisor" in out and not outcome.guarded
+    for cap in ("CapEff", "CapPrm", "CapBnd"):
+        assert f"{cap}:\t0000000000000000" in out, out

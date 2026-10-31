@@ -2,7 +2,8 @@
 
 FakeBackend implements container.Backend in container.Docker's order: the
 spec check (container.check_isolation, so a spec Docker refuses is refused
-here in the same words), the stop check, the guard (its limit asked of the
+here in the same words), the runtime check of a gvisor spec on the fake
+daemon's own identity (container.check_runtime), the stop check, the guard (its limit asked of the
 call's budget, `step`, as guard.start asks it), the stop check again,
 the window check, the call's `commit`, the stop check once more after a
 commit that went through, the window check again with the tool's timeout cut
@@ -26,7 +27,7 @@ what a halt finds; a halt's `remove_created` removes the created ones. A
 placed container may carry a call's labels, for a test of what reconcile
 finds by `labelled` and removes by `kill_call`. It answers who
 its daemon is as conftest's test daemon does (rootful, id `test-daemon`,
-Docker Engine 28.5.1), or, with `down` set, refuses that question, the lab's
+Docker Engine 28.5.1, runc its one runtime), or, with `down` set, refuses that question, the lab's
 subnets, a kill and a guard drop in the words container.Docker uses for a
 daemon that does not answer; `lab_down` fails the subnets alone. A tool run it
 has no answer for fails the test instead of getting a reply made up for it.
@@ -129,8 +130,9 @@ class FakeBackend:
     `rm_fails`, when set, is why `remove_created` could not remove a created container: it stays, and the daemon says so;
     `kill_call_fails` is the same for `kill_call`, reconcile's removal of one call's containers.
     `subnets` are the lab network's and `egress` the egress network's, as the daemon would report them. `daemon`,
-    `daemon_id`, `rootless` and `version` are what the fake daemon says about itself, and `down`, when set, is why
-    it does not answer.
+    `daemon_id`, `rootless`, `version` and `runtimes` are what the fake daemon says about itself, `runtimes` in docker
+    info's own shape (read through daemons.runtimes_from_info, as Docker's are), and `down`, when set, is why it does
+    not answer.
     """
 
     def __init__(
@@ -144,6 +146,7 @@ class FakeBackend:
         down: str | None = None,
         version: str | None = "28.5.1",
         egress: list[str] | None = None,
+        runtimes: dict[str, Any] | None = None,
     ) -> None:
         self.names = dict(names or {})
         self.default_address = default_address
@@ -151,6 +154,8 @@ class FakeBackend:
         self.egress = [ipaddress.ip_network(s) for s in egress or []]
         self.daemon = daemon or daemons.Daemon("test", "unix:///knight-test/docker.sock")
         self.daemon_id, self.rootless, self.down, self.version = daemon_id, rootless, down, version
+        # A host with no gVisor registers runc alone.
+        self.runtimes: dict[str, Any] = {"runc": {"path": "runc"}} if runtimes is None else runtimes
         # Why the daemon, answering who it is, fails `docker network inspect` on the lab network, or None.
         self.lab_down: str | None = None
         self.answers: dict[str, Answer] = {}
@@ -202,7 +207,10 @@ class FakeBackend:
     def identity(self) -> dict[str, Any]:
         if self.down is not None:
             raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {self.down}")
-        return {"name": self.daemon.name, "host": self.daemon.host, "id": self.daemon_id, "rootless": self.rootless, "version": self.version}
+        return {
+            "name": self.daemon.name, "host": self.daemon.host, "id": self.daemon_id, "rootless": self.rootless, "version": self.version,
+            "runtimes": daemons.runtimes_from_info({"Runtimes": self.runtimes}),
+        }
 
     def run(
         self,
@@ -220,8 +228,10 @@ class FakeBackend:
         commit: Callable[[], str | None] | None = None,
         step: Callable[[float], float] | None = None,
     ) -> container.Outcome:
-        # Docker.run's own first step, so a spec it refuses never reaches the fake daemon either.
+        # Docker.run's own first steps, so a spec it refuses, or a gvisor spec its daemon cannot run, never reaches the
+        # fake daemon either.
         container.check_isolation(isolation)
+        container.check_runtime(isolation, self.identity)
         run = Run(prof, list(argv), image, isolation, name or f"knight-{secrets.token_hex(6)}", prof.timeout_seconds if timeout is None else timeout)
         if run.resolving and isolation.network != lab.NETWORK:
             # A name off the lab is looked up by the harness over DNS over HTTPS (decision 0023); a list scan anywhere

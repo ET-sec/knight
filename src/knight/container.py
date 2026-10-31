@@ -21,9 +21,10 @@ a daemon that does not answer raises, so a halt can say which daemon it did
 not reach (audit.py). Docker is the only backend. Its
 isolation is a guard container per call (guard.py) whose network namespace
 the tool joins, or no network at all for a `none` spec: no capabilities, a
-read-only root, a non-root user, and memory, process and time limits. The
-seam is where a gVisor or Firecracker backend (M6) and a VM backend (M7) are
-meant to plug in. None of them is built.
+read-only root, a non-root user, and memory, process and time limits. A
+gvisor call runs on the same backend under the runsc runtime (below). The
+seam is where a Firecracker backend (M6) and a VM backend (M7) are meant to
+plug in. Neither is built.
 
 An isolation spec is in one of three modes. A `guarded` spec opens the one
 address the gate approved, for a tool. A `resolve` spec opens only Docker's
@@ -41,6 +42,15 @@ guard's `until` are refused before anything is asked or started
 (`check_isolation`, which tests/fakebackend.py keeps too). No
 container looks up the address of a target name off the lab: the harness
 does that over DNS over HTTPS before the commit (run.py, decision 0023).
+
+A spec also names its isolation class, the profile's: runc, gvisor or vm
+(decision 0020). A class outside those three is refused, vm is refused as
+unavailable, since no backend runs one yet, and a gvisor spec runs only in
+mode `none`, since the egress guard's rules fail under runsc (`class_refusal`,
+which check_isolation and the run loop share). A gvisor spec is judged on the
+backend's own daemon before anything is asked or started
+(`check_runtime`, daemons.runtime_refusal) and runs with `--runtime runsc`;
+a runc spec names no runtime, so its docker argv is what it always was.
 
 One Docker backend serves one call, on one daemon (daemons.py): every
 docker command of the call names it with `--host`, the timeout kill and the
@@ -63,12 +73,15 @@ confirms the kill and writes a `slot_release`.
 
 Once per call, after its images and before any container, the caller asks the
 backend who its daemon is: the name and socket Knight reaches it by, the id
-the daemon reports, whether it runs rootless, and its engine version, which
-decides whether a lab name may be looked up there. Docker reads that from one
-`docker info` with a time limit and a size cap, because knight-re's daemon
-answers in the words of a VM root Knight does not trust (decision 0020), and
-refuses an id that is not an engine id's letters, digits, colons and dashes,
-so nothing else from a daemon reaches a record or the audit chain.
+the daemon reports, whether it runs rootless, its engine version, which
+decides whether a lab name may be looked up there, and the runtimes it
+registers, which decide whether a gvisor call may run there. Docker reads
+that from one `docker info` with a time limit and a size cap, because
+knight-re's daemon answers in the words of a VM root Knight does not trust
+(decision 0020), refuses an id that is not an engine id's letters, digits,
+colons and dashes, and keeps a runtime's path and arguments only when they
+are already clean, so nothing else from a daemon reaches a record or the
+audit chain.
 """
 
 from __future__ import annotations
@@ -158,6 +171,39 @@ class Isolation:
     attempt: int | None = None
     deadline: datetime | None = None
     until: datetime | None = None
+    # The profile's isolation class (profile.ISOLATION_CLASSES): runc, gvisor or vm. Last, so every spec built by
+    # position reads as it did before the field.
+    isolation: str = "runc"
+
+
+def class_refusal(isolation: object, mode: object) -> str | None:
+    """Why a spec of isolation class `isolation` in mode `mode` never runs, or None: the rule check_isolation and the run loop share.
+
+    A class outside profile.ISOLATION_CLASSES is never run as runc. vm is unavailable, since no backend runs one yet,
+    and a call that needs it is refused, never run under a weaker class. gvisor runs only in mode none, with no network
+    (decision 0020): the egress guard's iptables rules fail under runsc, so a guarded or resolve spec of that class is
+    refused before its address is read.
+    """
+    if not isinstance(isolation, str) or isolation not in profile.ISOLATION_CLASSES:
+        return f"isolation class {isolation!r} is not one of {', '.join(map(repr, profile.ISOLATION_CLASSES))}"
+    if isolation == "vm":
+        return daemons.VM_UNAVAILABLE
+    if isolation == "gvisor" and mode != NONE:
+        return f"isolation gvisor runs only in mode {NONE!r}, with no network: the egress guard's rules fail under runsc, so a {mode!r} spec is refused"
+    return None
+
+
+def check_runtime(isolation: Isolation, identity: Callable[[], dict[str, Any]]) -> None:
+    """Refuse a gvisor spec its backend's daemon cannot run under runsc, asking that daemon who it is (`identity`).
+
+    Every backend calls this right after check_isolation, before the stop question, a guard or a container, so a call
+    made straight to a backend is judged as the run loop judges one. A runc spec costs no docker info.
+    """
+    if isolation.isolation != "gvisor":
+        return
+    refused = daemons.runtime_refusal(identity(), isolation.isolation)
+    if refused:
+        raise RunError(refused)
 
 
 def check_isolation(isolation: Isolation) -> None:
@@ -170,6 +216,7 @@ def check_isolation(isolation: Isolation) -> None:
     guard in front, and takes nothing a guard would use: no address, no port, no guard image and no `until`. A call
     id is 32 lowercase hexadecimal digits with a whole attempt number from 1, and a deadline and a guard's `until` each
     a time with its time zone; an attempt, a deadline or an `until` with no call id is refused, since every label of a call names the call.
+    The spec's class meets class_refusal once its call reads right and before its mode's own checks.
     """
     if isolation.call_id is None:
         if isolation.attempt is not None or isolation.deadline is not None or isolation.until is not None:
@@ -191,6 +238,9 @@ def check_isolation(isolation: Isolation) -> None:
                 raise RunError(f"guard until {drop} is not a time with its time zone")
         elif drop is not None:
             raise RunError(f"guard until {drop!r} is not a time with its time zone")
+    refused = class_refusal(isolation.isolation, isolation.mode)
+    if refused:
+        raise RunError(refused)
     if isolation.mode == NONE:
         if isolation.network != NONE:
             raise RunError(f"a none spec runs on Docker's network {NONE!r}, with no network at all; not on {isolation.network!r}")
@@ -285,7 +335,8 @@ class Backend(Protocol):
 
     def identity(self) -> dict[str, Any]:
         """Who this backend's daemon is, asked now: `name` and `host` as Knight reaches it, the `id` it reports, `rootless`,
-        and the Docker Engine `version` it reports, or None.
+        the Docker Engine `version` it reports, or None, and the `runtimes` it registers, each with its path and
+        arguments as daemons.runtimes_from_info keeps them.
 
         Raises daemons.DaemonTimeout, a daemons.DaemonError, when the daemon does not answer within INFO_SECONDS, and
         daemons.DaemonError when it does not answer otherwise or answers with something Knight cannot record.
@@ -386,7 +437,7 @@ def backend(daemon: daemons.Daemon | None = None) -> Backend:
 
 def container_argv(
     prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "", image: str | None = None, *, daemon: daemons.Daemon,
-    call_id: str | None = None, attempt: int | None = None, deadline: datetime | None = None,
+    call_id: str | None = None, attempt: int | None = None, deadline: datetime | None = None, runtime: str | None = None,
 ) -> list[str]:
     if not image:
         # The backend made the image ready before the call was claimed; a build here would land on whatever daemon built it.
@@ -408,6 +459,8 @@ def container_argv(
         "--memory", str(prof.data.get("memory", "512m")),
         "--pids-limit", str(prof.data.get("pids", 128)),
         "--cpus", "1",
+        # A gvisor call's runtime, named after --cpus so every other word stays where it was; runc names none.
+        *(("--runtime", runtime) if runtime else ()),
     )
     for cap in prof.data.get("capabilities") or []:
         cmd += ["--cap-add", cap]
@@ -554,7 +607,8 @@ class Docker:
         found = info.get("ID")
         if not isinstance(found, str) or not DAEMON_ID.fullmatch(found):
             raise daemons.DaemonError(f"{where} reported an id Knight cannot record")
-        return {"name": self.daemon.name, "host": self.daemon.host, "id": found, "rootless": daemons.rootless_from_info(info), "version": daemons.engine_version(info)}
+        return {"name": self.daemon.name, "host": self.daemon.host, "id": found, "rootless": daemons.rootless_from_info(info), "version": daemons.engine_version(info),
+                "runtimes": daemons.runtimes_from_info(info)}
 
     def _kill(self, name: str) -> str | None:
         """Kill one container by name: None once the daemon confirms it does not run, else why Knight cannot say so.
@@ -605,6 +659,7 @@ class Docker:
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
         check_isolation(isolation)
+        check_runtime(isolation, self.identity)
         why = stopped(False) if stopped else None
         if why:
             return Outcome(stopped=why)
@@ -649,6 +704,7 @@ class Docker:
                 cmd = container_argv(
                     prof, argv, f"container:{guard_name}" if guarded else NONE, name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,
                     call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
+                    runtime="runsc" if isolation.isolation == "gvisor" else None,
                 )
                 started = time.monotonic()
                 try:

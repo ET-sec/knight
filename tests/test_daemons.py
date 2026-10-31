@@ -559,3 +559,126 @@ def test_the_scrubbed_environment_keeps_everything_but_docker_variables(monkeypa
     assert env["KEEP_ME"] == "1" and env["DOCKER_CONFIG"] == str(tmp_path) and env["PATH"]
     assert "DOCKER_TLS_VERIFY" not in env and "COMPOSE_FILE" not in env
 
+
+
+# --- The runtime judge ------------------------------------------------------------------
+# Each test below failed before its fix; test_runc_needs_no_runtime_entry is the pin.
+
+RUNSC_ENTRY = {"path": "/usr/bin/runsc", "args": ["--platform=systrap"]}
+AT = f"the Docker daemon test at {HOST}"
+
+
+def ident(runsc=RUNSC_ENTRY, *, host=HOST, name="test", rootless=False, **more):
+    """What Backend.identity reports of a daemon that registers runc and, unless `runsc` is None, this runsc entry."""
+    runtimes = {"runc": {"path": "runc", "args": []}, **({"runsc": runsc} if runsc is not None else {})}
+    return {"name": name, "host": host, "id": "test-daemon", "rootless": rootless, "version": "28.5.1", "runtimes": runtimes, **more}
+
+
+@pytest.mark.parametrize("entry", [
+    {"path": "/usr/bin/runc", "args": ["--platform=systrap"]},
+    {"path": "/usr/local/bin/runsc", "args": ["--platform=systrap"]},
+    {"path": "/usr/bin/runsc", "args": []},
+    {"path": "/usr/bin/runsc", "args": ["--platform=ptrace"]},
+    {"path": "/usr/bin/runsc", "args": ["--platform=systrap", "--debug"]},
+    {"path": None, "args": ["--platform=systrap"]},
+    {"path": "/usr/bin/runsc", "args": None},
+], ids=["runc", "other-path", "no-args", "ptrace", "extra-arg", "no-path", "unread-args"])
+@pytest.mark.parametrize("by", ["socket", "name"])
+def test_the_runtime_judge_on_knight_re_needs_the_exact_runsc_entry(re_socket, entry, by):
+    # VM root can rewrite knight-re's daemon.json, and a denylist passes what it does not name, so on knight-re's
+    # daemon, known by its socket or its name, only the one registration knight-re provisions (confine.RUNSC) is
+    # gvisor. Several rows here pass the rule for any other daemon: a judge that lost the knight-re branch passes them.
+    where = {"host": f"unix://{re_socket[1]}", "name": "lima-knight-re"} if by == "socket" else {"host": HOST, "name": "knight-re"}
+    assert daemons.runtime_refusal(ident(RUNSC_ENTRY, **where), "gvisor") is None
+    why = (
+        f"isolation gvisor unavailable: knight-re's daemon registers runsc at {entry['path']!r} with {entry['args']!r}, "
+        f"not exactly {confine.RUNSC['path']!r} with {confine.RUNSC['runtimeArgs']!r}"
+    )
+    assert daemons.runtime_refusal(ident(entry, **where), "gvisor") == why
+
+
+@pytest.mark.parametrize("args", [
+    ["--ignore-cgroups"], ["--ignore-cgroups=true"], ["-ignore-cgroups"],
+    ["--host-uds=all"], ["--host-uds", "open"],
+    ["--network=host"], ["--network", "host"], ["-network=host"],
+    ["--allow-flag-override"], ["--allow-flag-override=true"],
+    ["--TESTONLY-unsafe-nonroot"], ["--TESTONLY-test-name-env=X"],
+], ids=lambda args: " ".join(args))
+def test_the_runtime_judge_elsewhere_refuses_each_unsafe_flag(args):
+    # On a daemon that is not knight-re the runsc entry may differ (another path, another platform), but never with a
+    # flag that ignores cgroup limits, reaches the host's sockets or network, lets a call override the daemon's flags,
+    # or that gVisor marks for its tests alone, however runsc's flag parser would read it.
+    flag = args[0] if len(args) == 1 or args[0] != "--network" else "--network host"
+    why = f"isolation gvisor unavailable: {AT} runs runsc with {flag}, which undoes what the gvisor class promises"
+    assert daemons.runtime_refusal(ident({"path": "/usr/bin/runsc", "args": ["--platform=systrap", *args]}), "gvisor") == why
+
+
+@pytest.mark.parametrize(("entry", "why"), [
+    ({"path": "/usr/bin/runc", "args": []}, "registers runsc at '/usr/bin/runc', which is not a runsc binary"),
+    ({"path": "/usr/bin/runsc-wrapper", "args": []}, "registers runsc at '/usr/bin/runsc-wrapper', which is not a runsc binary"),
+    ({"path": "/opt/bin/not-runsc", "args": []}, "registers runsc at '/opt/bin/not-runsc', which is not a runsc binary"),
+    ({"path": None, "args": []}, "registers runsc at None, which is not a runsc binary"),
+    ({"path": "/usr/bin/runsc", "args": None}, "runs runsc with arguments Knight cannot read"),
+    ({"path": "/usr/bin/runsc", "args": ["--platform=systrap", None]}, "runs runsc with arguments Knight cannot read"),
+    ("not an entry", "has no runsc runtime registered"),
+], ids=["runc", "wrapper", "suffix", "no-path", "unread-args", "unread-arg", "not-an-entry"])
+def test_the_runtime_judge_elsewhere_refuses_a_runsc_entry_it_cannot_trust(entry, why):
+    assert daemons.runtime_refusal(ident(entry), "gvisor") == f"isolation gvisor unavailable: {AT} {why}"
+
+
+@pytest.mark.parametrize("runtimes", ["missing", None, {}, {"runc": {"path": "runc", "args": []}}, ["runsc"]])
+def test_the_runtime_judge_refuses_gvisor_where_no_runsc_is_registered(runtimes):
+    # conftest's TEST_IDENTITY names no runtimes at all: a missing key is no runsc, never one taken on trust.
+    found = ident(None)
+    if runtimes == "missing":
+        del found["runtimes"]
+    else:
+        found["runtimes"] = runtimes
+    assert daemons.runtime_refusal(found, "gvisor") == f"isolation gvisor unavailable: {AT} has no runsc runtime registered"
+
+
+def test_the_runtime_judge_elsewhere_takes_another_sound_runsc_entry():
+    # A pin: away from knight-re the rule is the denylist above, not knight-re's exact entry, so a runner with runsc
+    # installed elsewhere or on another platform runs gvisor calls.
+    for entry in ({"path": "/usr/local/bin/runsc", "args": ["--platform=ptrace", "--debug"]}, {"path": "runsc", "args": []}, RUNSC_ENTRY):
+        assert daemons.runtime_refusal(ident(entry), "gvisor") is None
+
+
+@pytest.mark.parametrize("rootless", [True, None, "false"])
+@pytest.mark.parametrize("on_knight_re", [False, True])
+def test_a_rootless_daemon_refuses_gvisor(re_socket, rootless, on_knight_re):
+    # runsc does not run under a rootless daemon (gVisor issue 12575), so the right runsc entry is not enough; a daemon
+    # that does not say it is rootful is read as one that may be rootless.
+    where = {"host": f"unix://{re_socket[0]}", "name": "knight-re"} if on_knight_re else {}
+    shown = f"the Docker daemon knight-re at unix://{re_socket[0]}" if on_knight_re else AT
+    why = f"isolation gvisor unavailable: {shown} does not report a rootful daemon, and runsc does not run under a rootless one (gVisor issue 12575)"
+    assert daemons.runtime_refusal(ident(rootless=rootless, **where), "gvisor") == why
+    assert daemons.runtime_refusal(ident(rootless=False, **where), "gvisor") is None
+
+
+def test_runc_needs_no_runtime_entry():
+    # A pin: runc is the class every shipped profile runs, so it needs no runtime entry, no runsc and no rootful daemon.
+    bare = ident(None, rootless=True)
+    del bare["runtimes"]
+    assert daemons.runtime_refusal(bare, "runc") is None
+    assert daemons.runtime_refusal(ident(None), "runc") is None
+
+
+@pytest.mark.parametrize("isolation", ["vm", "kata", None])
+def test_the_runtime_judge_refuses_vm_and_any_class_it_does_not_know(isolation):
+    # vm parses and is refused as unavailable; a class the judge does not know is never judged as runc.
+    said = daemons.runtime_refusal(ident(), isolation)
+    if isolation == "vm":
+        assert said == "isolation vm unavailable: Knight runs no virtual machine backend yet, so a call that needs one is refused and never run under a weaker class"
+    else:
+        assert said == f"isolation class {isolation!r} is not one Knight knows a runtime for"
+
+
+def test_the_runtimes_a_daemon_reports_are_capped():
+    # A daemon VM root controls can register any number of runtimes with paths of any length: Knight keeps at most
+    # MAX_RUNTIMES, and a path past the field cap reads None, never a cut copy.
+    many = {f"r{i:02}": {"path": f"/usr/bin/r{i:02}"} for i in range(daemons.MAX_RUNTIMES + 4)}
+    kept = daemons.runtimes_from_info({"Runtimes": many})
+    assert list(kept) == [f"r{i:02}" for i in range(daemons.MAX_RUNTIMES)]
+    assert daemons.runtimes_from_info({"Runtimes": {"runsc": {"path": "/" + "a" * 300}}})["runsc"]["path"] is None
+    assert daemons.runtimes_from_info({"Runtimes": "runsc"}) == daemons.runtimes_from_info(None) == {}

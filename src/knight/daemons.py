@@ -101,6 +101,16 @@ MOBY_FLOOR = 26
 DOCKER_CALENDAR = 17
 # A server version as docker info reports one; anything else from a daemon is not kept.
 ENGINE_VERSION = re.compile(r"[0-9A-Za-z.+~-]{1,64}")
+# What Backend.identity keeps of the runtimes a daemon registers (runtimes_from_info): at most this many, each named
+# as a runtime name in daemon.json can be, with at most this many arguments.
+MAX_RUNTIMES = 16
+MAX_RUNTIME_ARGS = 32
+RUNTIME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}")
+# runsc flags that undo what the gvisor class promises: cgroup limits ignored, the host's sockets reachable, a call's
+# own flags let through. --network=host and every TESTONLY flag are refused too (_unsafe_runsc_flag).
+RUNSC_UNSAFE = ("ignore-cgroups", "host-uds", "allow-flag-override")
+VM_UNAVAILABLE = "isolation vm unavailable: Knight runs no virtual machine backend yet, so a call that needs one is refused and never run under a weaker class"
+GVISOR_UNAVAILABLE = "isolation gvisor unavailable"
 
 
 class DaemonError(Exception):
@@ -266,6 +276,99 @@ def rootless_from_info(info: object) -> bool:
     """
     options = info.get("SecurityOptions") if isinstance(info, dict) else None
     return isinstance(options, list) and any(isinstance(o, str) and "name=rootless" in o.split(",") for o in options)
+
+
+def runtimes_from_info(info: object) -> dict[str, dict[str, Any]]:
+    """The runtimes a `docker info --format {{json .}}` reply registers: each name with its path and arguments.
+
+    A daemon VM root controls answers here, so Knight keeps at most MAX_RUNTIMES runtimes, each with a name a
+    daemon.json could give, and only a path and arguments already clean, never a cleaned copy that could pass for
+    another value: a path or argument that is not reads None, and an argument list Knight cannot read whole reads None.
+    """
+    found = info.get("Runtimes") if isinstance(info, dict) else None
+    if not isinstance(found, dict):
+        return {}
+    kept: dict[str, dict[str, Any]] = {}
+    for name, entry in found.items():
+        if len(kept) == MAX_RUNTIMES:
+            break
+        if not isinstance(name, str) or not RUNTIME_NAME.fullmatch(name):
+            continue
+        entry = entry if isinstance(entry, dict) else {}
+        args = entry.get("runtimeArgs")
+        if args is None:
+            read: list[str | None] | None = []
+        elif isinstance(args, list) and len(args) <= MAX_RUNTIME_ARGS:
+            read = [_said(a) for a in args]
+        else:
+            read = None
+        kept[name] = {"path": _said(entry.get("path")), "args": read}
+    return kept
+
+
+def _said(value: object) -> str | None:
+    """A daemon's string as it gave it, when it is already clean and short enough to print; else None."""
+    return value if isinstance(value, str) and parse.clean(value) == value else None
+
+
+def runtime_refusal(ident: dict[str, Any], isolation: object) -> str | None:
+    """Why the daemon `ident` describes (Backend.identity) cannot run a call of class `isolation`, or None when it can.
+
+    runc needs no runtime entry. vm is unavailable: no backend runs one yet. gvisor needs a runsc runtime registered
+    on a rootful daemon, since runsc does not run under a rootless one (gVisor issue 12575). On knight-re's daemon,
+    known by its name or its socket, the entry must be exactly the one knight-re provisions (confine.RUNSC): VM root
+    can rewrite its daemon.json, and a denylist passes what it does not name. On any other daemon the entry's path must
+    name a runsc binary and its arguments must hold no flag RUNSC_UNSAFE names, no host network and no TESTONLY flag.
+    It is the daemon's own word, as rootless_from_info is: this reads what the daemon reports, never what it runs.
+    """
+    if isolation == "runc":
+        return None
+    if isolation == "vm":
+        return VM_UNAVAILABLE
+    if isolation != "gvisor":
+        return f"isolation class {isolation!r} is not one Knight knows a runtime for"
+    name, host = ident.get("name"), ident.get("host")
+    where = f"the Docker daemon {name} at {host}"
+    runtimes = ident.get("runtimes")
+    entry = runtimes.get("runsc") if isinstance(runtimes, dict) else None
+    if not isinstance(entry, dict):
+        return f"{GVISOR_UNAVAILABLE}: {where} has no runsc runtime registered"
+    path, args = entry.get("path"), entry.get("args")
+    if name == KNIGHT_RE or (isinstance(host, str) and is_knight_re(host)):
+        if path != confine.RUNSC["path"] or args != confine.RUNSC["runtimeArgs"]:
+            return (
+                f"{GVISOR_UNAVAILABLE}: knight-re's daemon registers runsc at {path!r} with {args!r}, "
+                f"not exactly {confine.RUNSC['path']!r} with {confine.RUNSC['runtimeArgs']!r}"
+            )
+    else:
+        if not isinstance(path, str) or path.rsplit("/", 1)[-1] != "runsc":
+            return f"{GVISOR_UNAVAILABLE}: {where} registers runsc at {path!r}, which is not a runsc binary"
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            return f"{GVISOR_UNAVAILABLE}: {where} runs runsc with arguments Knight cannot read"
+        for at, arg in enumerate(args):
+            flag = _unsafe_runsc_flag(arg, args[at + 1] if at + 1 < len(args) else None)
+            if flag:
+                return f"{GVISOR_UNAVAILABLE}: {where} runs runsc with {flag}, which undoes what the gvisor class promises"
+    if ident.get("rootless") is not False:
+        return f"{GVISOR_UNAVAILABLE}: {where} does not report a rootful daemon, and runsc does not run under a rootless one (gVisor issue 12575)"
+    return None
+
+
+def _unsafe_runsc_flag(arg: str, after: str | None) -> str | None:
+    """The flag as the daemon spelt it when `arg` is one the gvisor class cannot run with, else None.
+
+    runsc's flag parser takes one dash or two and a value after `=` or as the next argument, so each spelling is read.
+    """
+    if not arg.startswith("-"):
+        return None
+    flag, eq, value = arg.lstrip("-").partition("=")
+    if flag in RUNSC_UNSAFE or flag.upper().startswith("TESTONLY"):
+        return arg
+    if flag == "network":
+        value = value if eq else (after or "")
+        if value == "host":
+            return arg if eq else f"{arg} {value}"
+    return None
 
 
 def engine_version(info: object) -> str | None:

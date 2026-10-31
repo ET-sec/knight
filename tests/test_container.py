@@ -17,6 +17,7 @@ import json
 import re
 import shutil
 import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -258,7 +259,7 @@ def test_identity_asks_its_own_daemon_and_reads_its_id_and_runtime(real_identity
     monkeypatch.setattr(subprocess, "Popen", info)
     monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
     box = container.Docker(daemons.lanes())
-    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": dockerinfo.ENGINE_ID, "rootless": False, "version": "28.5.1"}
+    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": dockerinfo.ENGINE_ID, "rootless": False, "version": "28.5.1", "runtimes": {}}
     assert info.calls == [(dockerinfo.ARGV, daemons.lanes().env())]
     monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply(options=dockerinfo.ROOTLESS)))
     assert box.identity()["rootless"] is True
@@ -323,10 +324,11 @@ def test_a_reply_knight_cannot_read_is_refused_and_read_only_to_its_cap(real_ide
 
 def test_both_backends_describe_their_daemon_in_one_shape(backend, real_identity, monkeypatch):
     # The run loop and the osint lane record name, host and id and judge rootless and the engine version from the same
-    # five keys, whichever backend runs the call.
+    # six keys, whichever backend runs the call; the runtimes are the ones the gvisor judge reads.
     box, _, _ = backend
-    monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply("test-daemon")))
-    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "version": "28.5.1"}
+    monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply("test-daemon", Runtimes={"runc": {"path": "runc"}})))
+    want = {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "version": "28.5.1", "runtimes": {"runc": {"path": "runc", "args": []}}}
+    assert box.identity() == want
 
 
 def test_both_backends_refuse_a_daemon_that_does_not_answer_in_the_same_words(backend, real_identity, monkeypatch):
@@ -577,6 +579,198 @@ def test_a_none_container_is_found_by_its_labels(backend, monkeypatch):
         for value in filters[1::2]:
             key, _, wanted = value.removeprefix("label=").partition("=")
             assert labels[key] == wanted
+
+
+# --- The gvisor class and the runtime check ---------------------------------------------
+# Each test below failed before its fix; test_both_backends_ask_their_daemon_only_for_a_gvisor_spec is also the pin
+# that a runc spec costs no docker info.
+
+# Docker's own spelling of a daemon that registers runc and the one runsc entry knight-re provisions.
+RUNSC_INFO = {"runc": {"path": "runc"}, "runsc": {"path": "/usr/bin/runsc", "runtimeArgs": ["--platform=systrap"]}}
+NO_RUNSC = f"isolation gvisor unavailable: {WHERE} has no runsc runtime registered"
+GUARDED_GVISOR = "isolation gvisor runs only in mode 'none', with no network: the egress guard's rules fail under runsc, so a {!r} spec is refused"
+VM = "isolation vm unavailable: Knight runs no virtual machine backend yet, so a call that needs one is refused and never run under a weaker class"
+
+
+def reports(box, monkeypatch, runtimes, rootless=False):
+    """Either backend's daemon registers `runtimes`, in docker info's own shape, and says whether it runs rootless.
+
+    The Docker backend reads them from the docker info it asks, so a test using this asks for real_identity too.
+    """
+    if isinstance(box, fakebackend.FakeBackend):
+        box.runtimes, box.rootless = runtimes, rootless
+    else:
+        monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply(options=dockerinfo.ROOTLESS if rootless else None, Runtimes=runtimes)))
+
+
+def test_both_backends_refuse_gvisor_where_runsc_is_not_registered(backend, real_identity, monkeypatch):
+    # The exit sentence: a gvisor call on a host without runsc is refused with "isolation gvisor unavailable". Each
+    # backend asks its own daemon and refuses before the stop question, a guard or a container.
+    box, log, _ = backend
+    reports(box, monkeypatch, {"runc": {"path": "runc"}})
+    with pytest.raises(container.RunError, match=rf"^{re.escape(NO_RUNSC)}$"):
+        box.run(PROF, ARGV, "knight-nmap:test", none_spec(isolation="gvisor"), name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+def test_a_runsc_entry_pointing_at_runc_is_refused(backend, real_identity, monkeypatch):
+    # The exit sentence: a runsc entry that points at runc would run the call under runc while its record said gvisor,
+    # so it fails the call, naming the path the daemon gave.
+    box, log, _ = backend
+    reports(box, monkeypatch, {"runc": {"path": "runc"}, "runsc": {"path": "/usr/bin/runc"}})
+    why = f"isolation gvisor unavailable: {WHERE} registers runsc at '/usr/bin/runc', which is not a runsc binary"
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        box.run(PROF, ARGV, "knight-nmap:test", none_spec(isolation="gvisor"), name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+def test_both_backends_refuse_gvisor_on_a_rootless_daemon(backend, real_identity, monkeypatch):
+    # runsc does not run under a rootless daemon (gVisor issue 12575), whatever its entry says.
+    box, log, _ = backend
+    reports(box, monkeypatch, RUNSC_INFO, rootless=True)
+    why = f"isolation gvisor unavailable: {WHERE} does not report a rootful daemon, and runsc does not run under a rootless one (gVisor issue 12575)"
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        box.run(PROF, ARGV, "knight-nmap:test", none_spec(isolation="gvisor"), name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+@pytest.mark.parametrize(("fields", "mode"), [
+    ({"allowed": "172.18.0.2", "guard_image": "knight-guard:test"}, "guarded"),
+    ({"allowed": "172.18.0.2", "call_id": CALL_ID, "attempt": 1}, "guarded"),
+    ({}, "guarded"),
+    ({"allowed": guard.EMBEDDED_RESOLVER, "mode": "resolve"}, "resolve"),
+], ids=["guarded", "guarded-call", "guarded-no-address", "resolve"])
+def test_both_backends_refuse_a_guarded_gvisor_spec(backend, real_identity, monkeypatch, fields, mode):
+    # Decision 0020: gVisor runs with network none only, since the egress guard's rules fail under runsc. A guarded or
+    # resolve spec of that class is refused by the class rule itself, on a daemon whose runsc entry is the one knight-re
+    # provisions, before its address is read and before anything is asked or started.
+    box, log, _ = backend
+    reports(box, monkeypatch, RUNSC_INFO)
+    spec = container.Isolation("knight-lab", "r1", "lab-001", "scout", isolation="gvisor", **fields)
+    with pytest.raises(container.RunError, match=rf"^{re.escape(GUARDED_GVISOR.format(mode))}$"):
+        box.run(PROF, ARGV, "knight-nmap:test", spec, name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    ({"network": "knight-lab", "mode": "guarded", "allowed": "172.18.0.2", "call_id": "knight-x", "attempt": 1}, "call id 'knight-x' is not 32 lowercase hexadecimal digits"),
+    ({"call_id": "knight-x", "attempt": 1}, "call id 'knight-x' is not 32 lowercase hexadecimal digits"),
+    ({"attempt": 1}, "an attempt, a deadline or a guard's until belongs to a call, and this spec names no call id"),
+    ({"network": "bridge"}, "a none spec runs on Docker's network 'none', with no network at all; not on 'bridge'"),
+    ({"allowed": "172.18.0.2"}, "a none spec opens nothing and takes no address, not '172.18.0.2'"),
+    ({"guard_image": "knight-guard:test"}, "a none spec runs no guard and takes no guard image"),
+], ids=["guarded-call", "none-call", "none-attempt", "none-network", "none-address", "none-guard-image"])
+def test_a_gvisor_spec_meets_the_call_checks_first_and_the_none_checks_after_its_class(backend, change, why):
+    # The check order: a misshapen call is refused in its own words first, whatever the class, and a gvisor none spec
+    # still meets every none check. All of them come before the backend asks its daemon about runsc, which this test
+    # daemon does not register, so a check moved after the runtime judge would answer with that refusal instead.
+    box, log, _ = backend
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        box.run(PROF, ARGV, "knight-nmap:test", none_spec(isolation="gvisor", **change), name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+def test_docker_passes_runtime_runsc_for_gvisor_only(backend, real_identity, monkeypatch):
+    # A gvisor spec runs under runsc, named after --cpus, so every other argv stays byte for byte what it was; a runc
+    # spec names no runtime (map section 8 item 15), so the parity golden's argv holds. The fake keeps the class.
+    box, _, _ = backend
+    reports(box, monkeypatch, RUNSC_INFO)
+    cmds = recorded(box, monkeypatch)
+    specs = [none_spec(isolation="gvisor"), none_spec(), none_spec(isolation="runc"), GUARDED]
+    for spec in specs:
+        outcome = box.run(PROF, ARGV, "knight-nmap:test", spec, name=NAME)
+        assert outcome.proc.returncode == 0
+    if isinstance(box, fakebackend.FakeBackend):
+        assert [r.isolation.isolation for r in box.runs] == ["gvisor", "runc", "runc", "runc"]
+        assert [r.guard_box is None for r in box.runs] == [True, True, True, False]
+        return
+    gvisor, plain, runc, guarded = (dockerargv.args(cmd) for cmd in cmds)
+    at = gvisor.index("--cpus")
+    assert gvisor[at : at + 4] == ["--cpus", "1", "--runtime", "runsc"] and gvisor.count("--runtime") == 1
+    assert gvisor[: at + 2] + gvisor[at + 4 :] == plain == runc
+    assert "--runtime" not in guarded and "--runtime" not in plain
+    want = container_argv_words(daemons.lanes(), runtime=None)
+    assert container_argv_words(daemons.lanes()) == want and "--runtime" not in want
+    assert container_argv_words(daemons.lanes(), runtime="runsc") == [*want[: want.index("--cpus") + 2], "--runtime", "runsc", *want[want.index("--cpus") + 2 :]]
+
+
+def container_argv_words(daemon, **runtime):
+    """container_argv for one guarded nmap call, past the daemon's name, with `runtime` given or left out."""
+    return dockerargv.args(container.container_argv(PROF, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemon, **runtime))
+
+
+@pytest.mark.parametrize("isolation", ["kata", "", "GVISOR", "runsc", None, 1])
+@pytest.mark.parametrize("spec", ["guarded", "none"])
+def test_an_isolation_class_outside_the_known_classes_is_refused(backend, isolation, spec):
+    # A class Knight does not know is never run as runc: both backends refuse it before anything is asked or started.
+    box, log, _ = backend
+    run_spec = GUARDED if spec == "guarded" else none_spec()
+    why = f"isolation class {isolation!r} is not one of 'runc', 'gvisor', 'vm'"
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        box.run(PROF, ARGV, "knight-nmap:test", replace(run_spec, isolation=isolation), name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+@pytest.mark.parametrize("spec", ["guarded", "none"])
+def test_vm_is_refused_as_unavailable(backend, spec):
+    # vm parses in a profile, and no backend runs one yet, so a vm spec is refused, never run under runc.
+    box, log, _ = backend
+    run_spec = replace(GUARDED if spec == "guarded" else none_spec(), isolation="vm")
+    with pytest.raises(container.RunError, match=rf"^{re.escape(VM)}$"):
+        box.run(PROF, ARGV, "knight-nmap:test", run_spec, name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+def test_both_backends_ask_their_daemon_only_for_a_gvisor_spec(backend, real_identity, monkeypatch):
+    # A direct backend call is judged too (the live runsc test makes one), by the backend's own docker info, before
+    # the stop question; a runc spec, guarded or none, costs no docker info at all.
+    box, log, _ = backend
+    reports(box, monkeypatch, RUNSC_INFO)
+    real = type(box).identity
+    monkeypatch.setattr(type(box), "identity", lambda self: log.append(("identity",)) or real(self))
+
+    def stopped(guard_up):
+        log.append(("asked", guard_up))
+
+    for spec in (GUARDED, none_spec(), none_spec(isolation="runc")):
+        box.run(PROF, ARGV, "knight-nmap:test", spec, name=NAME, stopped=stopped)
+    assert ("identity",) not in log
+    log.clear()
+    box.run(PROF, ARGV, "knight-nmap:test", none_spec(isolation="gvisor"), name=NAME, stopped=stopped)
+    assert log[:2] == [("identity",), ("asked", False)] and log.count(("identity",)) == 1
+
+
+# Every runtime a daemon reports, in docker info's own shape, with what Knight keeps of each: only a name, a path and
+# arguments already clean, never a cleaned copy that could pass for another value, and no argument list past its cap.
+REPORTED = {
+    "runc": {"path": "runc", "status": {"org.opencontainers.runtime-spec.features": "{}"}},
+    "runsc": {"path": "/usr/bin/runsc", "runtimeArgs": ["--platform=systrap", "--debug-log=/tmp/x\x1b[31m"]},
+    "crun": {"path": "/usr/bin/crun‮", "runtimeArgs": None},
+    "kata": "not an entry",
+    "many": {"path": "/usr/bin/many", "runtimeArgs": ["--x"] * 33},
+    "odd": {"path": 7, "runtimeArgs": "--network=host"},
+    "bad name!": {"path": "/usr/bin/bad"},
+}
+KEPT = {
+    "runc": {"path": "runc", "args": []},
+    "runsc": {"path": "/usr/bin/runsc", "args": ["--platform=systrap", None]},
+    "crun": {"path": None, "args": []},
+    "kata": {"path": None, "args": []},
+    "many": {"path": "/usr/bin/many", "args": None},
+    "odd": {"path": None, "args": None},
+}
+
+
+def test_both_backends_report_runtimes_in_identity(backend, real_identity, monkeypatch):
+    # The runtime judge reads each registered runtime's path and arguments from identity, the sixth key, and a daemon VM
+    # root controls answers there, so both backends keep only what Knight would print, read the same way.
+    box, _, _ = backend
+    reports(box, monkeypatch, REPORTED)
+    if not isinstance(box, fakebackend.FakeBackend):
+        monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply("test-daemon", Runtimes=REPORTED)))
+    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "version": "28.5.1", "runtimes": KEPT}
+    # The fake's own daemon registers runc alone, as a host with no gVisor does.
+    assert fakebackend.FakeBackend().identity()["runtimes"] == {"runc": {"path": "runc", "args": []}}
 
 
 # --- A kill or a guard drop on a daemon that does not answer -------------------------

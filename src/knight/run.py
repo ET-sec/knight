@@ -1187,6 +1187,18 @@ def _execute(
         if refused_lookup:
             extra["lookup_refused"] = True
             return refuse([refused_lookup], failure.INFRA_FATAL)
+        # The profile's isolation class, judged on the same daemon reply and in the same place: a class this call's
+        # guarded tool spec cannot run in (container.class_refusal) or one the daemon cannot run (a gvisor call with no
+        # sound runsc entry, vm on any daemon) fails the call before the run stop, the claim and the start, so no plan
+        # rank is spent, no container starts and the call never runs under a weaker class. Knight's own failure, which
+        # no target caused, so a run credential does not count it.
+        isolation_class = prof.data.get("isolation", profile.DEFAULT_ISOLATION)
+        refused_class = container.class_refusal(isolation_class, container.GUARDED) or daemons.runtime_refusal(ident, isolation_class)
+        if refused_class:
+            unavailable = Result("failed", call, reasons=[refused_class], argv=template, failure_class=failure.INFRA_FATAL)
+            extra["failure"] = "harness"
+            unavailable.record = write_record(unavailable, extra, may_run)
+            return unavailable
         # A run paused or stopped while this call was checked or its image built: no claim, no approval spent.
         halted_why = run_stopped() if run_stopped else None
         if halted_why:
@@ -1387,7 +1399,7 @@ def _execute(
         egress = {"network": network, "allowed": address, "port": egress_port}
         isolation = container.Isolation(
             network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image, call_id=call_id, attempt=attempt,
-            deadline=hard, until=commit.guard_until(hard, window_end),
+            deadline=hard, until=commit.guard_until(hard, window_end), isolation=isolation_class,
         )
         tool_name = f"knight-{call_id}-{attempt}"
         may_run[:] = [tool_name, f"{tool_name}-guard"]

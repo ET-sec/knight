@@ -619,11 +619,18 @@ def test_the_profiles_isolation_class_reaches_the_gate(verified, home, docker, t
     path.write_text(path.read_text(encoding="utf-8") + "isolation: gvisor\n", encoding="utf-8")
     asked = []
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(dict(call)) or run.gate.Decision(True, []))
+    # The run loop refuses a gvisor call on a guarded spec before the name lookup; with the class rule and
+    # the runtime judge both answering None the call goes on, so both asks are seen, and the class reaches the tool's spec.
+    monkeypatch.setattr(container, "class_refusal", lambda isolation, mode: None)
+    monkeypatch.setattr(daemons, "runtime_refusal", lambda ident, isolation: None)
     result = run.execute(dict(SCAN, isolation="vm"), verified[0], verified[2])
     assert len(asked) == 2 and "resolved_address" in asked[1], asked
     assert [seen["isolation"] for seen in asked] == ["gvisor", "gvisor"]
     assert "isolation" not in result.call
     assert "isolation" not in sealed.body(result.record)["call"]
+    resolve_cmd, tool_cmd = docker.calls
+    assert dockerargv.args(tool_cmd).count("--runtime") == 1 and tool_cmd[tool_cmd.index("--runtime") + 1] == "runsc"
+    assert "--runtime" not in resolve_cmd
 
 
 def test_a_call_the_hash_cannot_read_is_refused_before_the_gate(verified, home, docker, monkeypatch):
@@ -2899,6 +2906,59 @@ def test_a_rootless_refusal_spends_no_plan_rank(verified, home, docker, monkeypa
     over = run.execute(dict(call), verified[0], verified[2], allow_rootful=True)
     assert over.status == "done", over.reasons
     assert len(_claims()) == 1
+
+
+def _isolated_naabu(monkeypatch, isolation):
+    """The naabu profile with its isolation class set to `isolation`, in place before the plan is made, so the plan's
+    exec_sha256 is the one the call runs with."""
+    data = dict(profile.load("scout", "naabu").data, isolation=isolation)
+    real_read = profile.read
+    monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), f"profiles/{lane}/{tool}.yaml", yaml.safe_dump(data).encode()) if tool == "naabu" else real_read(lane, tool, root, catalog_profile))
+
+
+GUARDED_GVISOR = "isolation gvisor runs only in mode 'none', with no network: the egress guard's rules fail under runsc, so a 'guarded' spec is refused"
+VM_UNAVAILABLE = "isolation vm unavailable: Knight runs no virtual machine backend yet, so a call that needs one is refused and never run under a weaker class"
+
+
+@needs_opa
+@pytest.mark.parametrize(("isolation", "why"), [("gvisor", GUARDED_GVISOR), ("vm", VM_UNAVAILABLE)])
+def test_an_unavailable_class_is_refused_before_the_commit(verified, home, docker, monkeypatch, isolation, why):
+    # Never do 6: an unavailable class refuses the call and never runs it under a weaker one. The run loop's tool spec
+    # is guarded, so a gvisor profile is refused by the class rule until a none spec runs a tool, and vm by
+    # being unavailable: failed, infra_fatal, uncounted, before the run stop and the claim, so no plan rank is spent and
+    # no container or guard starts, and the call's own docker info is the one read.
+    _isolated_naabu(monkeypatch, isolation)
+    real = container.Docker.identity
+    asked = []
+    monkeypatch.setattr(container.Docker, "identity", lambda self: asked.append(1) or real(self))
+    _, call = _planned_sweep(verified, monkeypatch)
+    for attempt in (1, 2):
+        result = run.execute(dict(call), verified[0], verified[2])
+        assert result.status == "failed" and result.failure_class == failure.INFRA_FATAL and result.reasons == [why], result.reasons
+        assert json.loads(sealed.text(result.record))["failure"] == "harness"
+        assert len(asked) == attempt
+    assert _claims() == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+    assert docker.calls == [] and docker.guard_events == []
+    entries = _calls()
+    assert [e["status"] for e in entries] == ["failed", "failed"] and not any(failure.counted(e) for e in entries)
+    assert all(e["failure_class"] == failure.INFRA_FATAL for e in entries)
+
+
+@needs_opa
+def test_the_run_loop_judges_the_runtime_on_the_calls_own_daemon_reply(verified, home, docker, monkeypatch):
+    # The runtime judge reads the identity the call already asked its daemon for (no second docker info). conftest's
+    # test daemon registers no runtimes, so with the class rule set aside a gvisor call meets the judge's own refusal,
+    # in the exit sentence's words, before the claim.
+    _isolated_naabu(monkeypatch, "gvisor")
+    monkeypatch.setattr(container, "class_refusal", lambda isolation, mode: None)
+    real = container.Docker.identity
+    asked = []
+    monkeypatch.setattr(container.Docker, "identity", lambda self: asked.append(1) or real(self))
+    _, call = _planned_sweep(verified, monkeypatch)
+    result = run.execute(dict(call), verified[0], verified[2])
+    assert result.status == "failed" and result.failure_class == failure.INFRA_FATAL
+    assert result.reasons == [f"isolation gvisor unavailable: the Docker daemon test at {dockerinfo.HOST} has no runsc runtime registered"]
+    assert asked == [1] and _claims() == [] and docker.calls == [] and docker.guard_events == []
 
 
 @needs_opa
