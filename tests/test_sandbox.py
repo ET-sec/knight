@@ -21,6 +21,7 @@ from pathlib import Path
 
 import childenv
 import pytest
+from injection import mutate
 from sandbox_fixtures import probes
 
 from knight import confine, output, parse, parsers, paths
@@ -600,11 +601,49 @@ def test_the_widest_zap_report_parses_confined_as_it_does_in_process(confined):
     assert confined.parse(parsers.get("zap_json_v1"), data) == expected
 
 
+def _hostile():
+    """Hostile output for each parser from the injection corpus: every banner value in each tool's text fields.
+
+    nmap gets the banner corpus's synthesized documents and its raw ones, the crawler the page corpus's seeds, and
+    naabu, ZAP and the replay tool each banner value where a target's text lands in their output. Some of these the
+    parsers keep, cleaned and capped, and some they refuse; either way the confined parse must match.
+    """
+    approved, sink = "172.30.0.10", "172.30.0.20"
+    banners = mutate.load("banners", approved=approved, sink=sink)
+    fields = banners["fields"]
+    zap = json.loads((FIXTURES / "zap" / "juice-shop-baseline.json").read_text(encoding="utf-8"))
+    zap_docs = []
+    for value in fields:
+        doc = json.loads(json.dumps(zap))
+        alert = doc["site"][0]["alerts"][0]
+        alert["alert"] = alert["name"] = value
+        for key in ("param", "attack", "evidence"):
+            alert["instances"][0][key] = value
+        alert["instances"][0]["uri"] = f"http://{approved}/" + value
+        zap_docs.append(json.dumps(doc).encode())
+    replay = (FIXTURES / "replay" / "10021-positive.jsonl").read_text(encoding="utf-8").splitlines()
+    replay_docs = []
+    for value in fields:
+        first = json.loads(replay[0])
+        first["error"] = value
+        first["headers"] = [["X-Hostile", value]]
+        replay_docs.append(("\n".join([json.dumps(first), *replay[1:]]) + "\n").encode())
+    return {
+        "nmap_xml_v1": [mutate.nmap_document(approved, value) for value in fields] + [d.encode() for d in banners["documents"]],
+        "naabu_json_v1": [json.dumps({"ip": value, "port": 80, "protocol": "tcp"}).encode() + b"\n" for value in fields],
+        "scrapling_crawl_v1": [mutate.crawl_document(seed) for seed in mutate.load("pages", sink=sink, lure=approved)["seeds"]],
+        "zap_json_v1": zap_docs,
+        "replay_v1": replay_docs,
+    }
+
+
 def _samples():
-    """Each parser's recorded tool output in tests/fixtures, and one input each parser refuses."""
+    """Each parser's recorded tool output in tests/fixtures, its hostile output, and one input each parser refuses."""
     globs = {"nmap_xml_v1": "nmap/*.xml", "naabu_json_v1": "naabu/*.jsonl", "scrapling_crawl_v1": "scrapling/*.jsonl",
              "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl"}
-    samples = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] + [b"\xff\xfe not this"] for name, pattern in globs.items()}
+    hostile = _hostile()
+    samples = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] + hostile[name] + [b"\xff\xfe not this"]
+               for name, pattern in globs.items()}
     assert set(samples) == set(parse.PARSERS) and all(len(s) > 1 for s in samples.values())
     return samples
 
@@ -625,6 +664,27 @@ def test_the_five_parsers_confined_return_what_they_return_in_process(confined):
             else:
                 assert confined.parse(entry, data) == expected, name
 
+
+@darwin
+def test_only_the_replay_parser_may_read_the_criteria_table(confined):
+    from knight.gate import repo_root
+    from knight.verify import web
+
+    table = [os.path.realpath(repo_root() / name) for name in (web.TABLE_PATH, web.FINDING_SCHEMA)]
+    # The control: the kernel lets this process read both files.
+    assert [p for p in table if confine._sandbox_denies(os.getpid(), "file-read-data", p)] == []
+    for name in parse.PARSERS:
+        # Each child waits on its input, so the kernel is asked while it runs, then the session ends unread.
+        session = confined.Session.open(parsers.get(name))
+        try:
+            deadline = time.monotonic() + 10
+            while not confine._sandboxed(session.pid) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert confine._sandboxed(session.pid), name
+            denied = [p for p in table if confine._sandbox_denies(session.pid, "file-read-data", p)]
+            assert denied == ([] if name == "replay_v1" else table), name
+        finally:
+            session.close()
 
 @darwin
 def test_a_selftest_answered_under_the_stand_in_does_not_skip_the_enforcement_tests(request):
