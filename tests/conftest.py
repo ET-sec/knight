@@ -88,6 +88,13 @@ the same seams before it reads anything. It turns
 installed, as every test that runs a call needs.
 The one exception is tests/test_anchor_real.py with KNIGHT_REAL_ANCHOR_TESTS=1,
 which only CI's policy job sets after it installs a real anchor.
+
+A tool parser runs through knight.sandbox, which on macOS starts
+a confined child for every parse. `_inprocess_sandbox` puts the stand-in in
+tests/inprocess_sandbox.py in place of `sandbox.backend`, so every parse runs
+in the test's own process and a run record says `parser_sandbox: none`. A
+test of the sandbox itself, or of a call parsed in it, asks for
+`real_sandbox`.
 """
 
 import hashlib
@@ -103,7 +110,10 @@ import pytest
 from knight import anchor, audit, container, daemons, doh, guard, keystore, mode, opa, providers, records
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import inprocess_sandbox  # noqa: E402
 import livelab  # noqa: E402
+
+from knight import sandbox  # noqa: E402
 
 REAL_STOP_CONTAINERS = audit.stop_containers
 REAL_SWEEP = audit.sweep
@@ -117,6 +127,7 @@ REAL_IDENTITY = container.Docker.identity
 REAL_HTTPS = doh.https
 REAL_HTTPS_AT = doh.https_at
 REAL_OPA_PATH = opa.path
+REAL_SANDBOX_BACKEND = sandbox.backend
 TEST_DAEMON = daemons.Daemon("test", "unix:///knight-test/docker.sock")
 # What the test daemon says about itself: rootful, as Docker Desktop is, so exploit and capture class work is refused on it.
 TEST_IDENTITY = {"name": TEST_DAEMON.name, "host": TEST_DAEMON.host, "id": "test-daemon", "rootless": False, "version": "28.5.1"}
@@ -387,6 +398,18 @@ def real_https(monkeypatch):
     """The real doh.https and doh.https_at, for a test of the HTTPS client itself against a TLS server on this machine."""
     monkeypatch.setattr(doh, "https", REAL_HTTPS)
     monkeypatch.setattr(doh, "https_at", REAL_HTTPS_AT)
+
+
+@pytest.fixture(autouse=True)
+def _inprocess_sandbox(monkeypatch):
+    """Every parse runs in the test's own process through the stand-in, unless the test asks for real_sandbox."""
+    monkeypatch.setattr(sandbox, "backend", inprocess_sandbox.backend)
+
+
+@pytest.fixture
+def real_sandbox(monkeypatch):
+    """The real sandbox.backend, for a test of the parser sandbox or of a call parsed in it: on macOS a confined child."""
+    monkeypatch.setattr(sandbox, "backend", REAL_SANDBOX_BACKEND)
 
 
 @pytest.fixture

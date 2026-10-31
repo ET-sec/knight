@@ -46,7 +46,7 @@ Knight is an open source red team agent that plans from threat intelligence. It 
 | Planner | Code that classifies and scores findings, builds the attack graph from parsed tool output, turns it into candidate jobs and selects the top-ranked one ([decision 0010](decisions/0010-deterministic-selector.md)); runs the decision review and assigns jobs | Typed findings, graph, knowledge base lookups. No tools. |
 | Advisor | An optional model that proposes a few extra candidate jobs by reference and writes the Skeptic and Defender notes. It never chooses: its proposals are scored and gated like every other candidate | Typed fields and references only. No tools. |
 | Quarantined reader | Reads raw text (pages, docs, banners) when a field is not enough | No tools, no memory; answers only with enums, booleans and byte-range references into stored evidence, under a fixed schema |
-| Harness | The loop: selected job, validation, gate, execution, evidence, parsing, trace | The only code path that runs tools |
+| Harness | The loop: selected job, validation, gate, execution, evidence, parsing, trace. A tool's parser runs in a confined child process on macOS (`src/knight/sandbox.py`) and in the harness process elsewhere, which the run record states as `parser_sandbox` | The only code path that runs tools |
 | Policy gate | Decides every call: authorization, lane, tool and profile class, single host, target, window, approval, decoys, kill switch | OPA policy, scope data and the tool catalog (`catalog/tools.yaml`) |
 | Lanes | Run one family of tools | Their own tools only, short-lived credentials |
 | Verifier | Reproduces each finding with a second tool | Replay and read-only rights |

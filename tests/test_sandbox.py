@@ -4,6 +4,7 @@ The wire and spec tests run everywhere. The rest need macOS, where the child run
 denial has its control, the same probe called unconfined, where it succeeds, so a probe that failed for another
 reason would not pass. On a Mac the self-test's own failure fails a test here, never skips one.
 """
+import ast
 import json
 import os
 import shutil
@@ -31,7 +32,8 @@ darwin = pytest.mark.skipif(sys.platform != "darwin", reason="the seatbelt backe
 
 
 @pytest.fixture
-def sandbox():
+def sandbox(real_sandbox):
+    """The sandbox module with its real backend: every other test parses through the in-process stand-in (tests/conftest.py)."""
     from knight import sandbox
 
     return sandbox
@@ -140,6 +142,27 @@ def test_the_spec_is_built_from_the_registry_entry_and_refuses_a_local_function(
     assert sandbox.spec(entry(probes.probe_env), extra_roots=ROOTS) == "sandbox_fixtures.probes:probe_env"
     with pytest.raises(sandbox.SandboxError):
         sandbox.spec(entry(probes.probe_env), extra_roots=(FIXTURES,))
+
+
+def test_run_py_calls_no_parser_directly():
+    # Every tool parse in the run loop goes through sandbox.parse, so no parser runs in Knight's process where a
+    # backend exists. osint.py and its osint_parse.py readers stay in process until the second pull request of 3.10.
+    source = Path(parsers.__file__).with_name("run.py")
+    tree = ast.parse(source.read_text(encoding="utf-8"), str(source))
+    parser_names = {"parse", "run_parser", *parse.PARSERS}
+    direct, through = [], []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module in ("knight.parsers", "knight.parse"):
+            direct += [f"line {node.lineno}: from {node.module} import {a.name}" for a in node.names if a.name in parser_names]
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute) or not isinstance(node.func.value, ast.Name):
+            continue
+        owner, name = node.func.value.id, node.func.attr
+        if owner in ("parsers", "parse") and name in parser_names:
+            direct.append(f"line {node.lineno}: {owner}.{name}(...)")
+        if (owner, name) == ("sandbox", "parse"):
+            through.append(node.lineno)
+    assert direct == []
+    assert len(through) == 1
 
 
 @darwin

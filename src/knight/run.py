@@ -169,7 +169,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools, keystore, frames
+from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools, keystore, frames, sandbox
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -183,8 +183,9 @@ GATED_CLASSES = {"exploit", "capture"}
 # What a failed call's record says failed (its `failure` field). Only the first two are the target's doing: the
 # tool's own exit, and output the parser refused. The graph counts only those against an origin (graph.py).
 # output_manifest, a stream that broke its declared output manifest, is class tool (failure.TOOL) and still never
-# counts: it is left out of graph.COUNTED_FAILURES on purpose.
-FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest")
+# counts: it is left out of graph.COUNTED_FAILURES on purpose. sandbox_violation, a parser its sandbox stopped,
+# is class target_caused, and the graph does not count it either.
+FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
 # Why a replay call is refused with no unlocked reader of its engagement: the run loop never asks for a passphrase.
@@ -1499,13 +1500,28 @@ def _execute(
             entry = parsers.get(prof.data["parser"])
             # Named before the parse, so a call whose output is refused names its parser too; the chain entry covers it through the record's hash.
             extra["parser"] = entry.name
-            # Through the registry, so every record is checked against its parser's declared fields before anything reads it.
-            records = parsers.parse(entry.name, output)
+            # Which sandbox the parse runs in (sandbox.py): `seatbelt` on macOS, `none` where the parser runs in this process.
+            extra["parser_sandbox"] = sandbox.backend()
+            # Through the sandbox, whose parent checks every record against its parser's declared fields before anything reads it.
+            records = sandbox.parse(entry, output)
             fields = loot.FIELDS.get(entry.name)
             if fields:
                 # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);
                 # the raw output above is stored whole, so the chain's evidence hash is still the tool's own bytes.
                 records, _ = loot.scrub(call["engagement"], call["run_id"], call["tool"], records, fields)
+        except sandbox.SandboxViolation:
+            # The parser reached for something its sandbox denies, which only output the target wrote can steer it to.
+            # The reason is fixed, so no text the parser saw reaches the chain.
+            result.status = "failed"
+            result.reasons = ["the parser tried something its sandbox denies; nothing it returned is used"]
+            extra["failure"] = "sandbox_violation"
+            result.failure_class = failure.TARGET_CAUSED
+        except sandbox.SandboxError as exc:
+            # The sandbox could not run the parser at all: Knight's own fault, counted by nothing, as a field error.
+            result.status = "failed"
+            result.reasons = [f"the parse failed in its sandbox: {exc}"]
+            extra["failure"] = "harness"
+            result.failure_class = failure.INFRA_FATAL
         except parsers.FieldError as exc:
             # The parser returned a record its declaration does not allow: Knight's own fault, so neither the injection
             # pause nor a run credential counts it (decision 0039).

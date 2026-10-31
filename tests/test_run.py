@@ -1,4 +1,6 @@
+import copy
 import dataclasses
+import functools
 import hashlib
 import json
 import os
@@ -7,6 +9,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -31,7 +34,8 @@ import sealed
 from fakedns import R1, R2, World
 from test_binding import read_from, set_entry
 from flushes import Flushes
-from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, parse, parsers, profile, records, run, scope, keystore, frames
+from sandbox_fixtures import probes
+from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -1743,6 +1747,176 @@ def test_an_undeclared_field_is_a_harness_failure_not_a_target_one(verified, hom
     assert records.chain("lab-001")[-1]["data"]["failure_class"] == failure.INFRA_FATAL
     # The injection pause counts a result of class None or target_caused (dispatch.py pause_if_due); a run credential counts failure.COUNTED.
     assert result.failure_class not in (None, failure.TARGET_CAUSED) and result.failure_class not in failure.COUNTED
+
+
+# --- The run loop parses through the parser sandbox -----------------------------------------------------
+# Each test below failed while run.py called parsers.parse in its own process.
+
+TESTS = Path(__file__).resolve().parent
+darwin = pytest.mark.skipif(sys.platform != "darwin", reason="the seatbelt backend runs only on macOS")
+DENIED = "the parser tried something its sandbox denies; nothing it returned is used"
+
+
+def _probed_scan(monkeypatch, probe, stdout):
+    """An nmap call whose parser is the probe `probe`, parsed in the real sandbox, the fake backend answering `stdout`."""
+    real = parsers.REGISTRY["nmap_xml_v1"]
+    monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", dataclasses.replace(real, function=probe))
+    # The probes live under tests/, which sandbox.spec lets the child import only when the caller names the folder.
+    monkeypatch.setattr(sandbox, "parse", functools.partial(sandbox.parse, extra_roots=(TESTS,)))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: stdout
+    return fake
+
+
+def _failed_with_its_evidence(result, stdout, failure_name, failure_class):
+    """The call failed as `failure_name`, and its evidence and its chain entry stand as for any other call."""
+    assert result.status == "failed" and result.assets is None, result.reasons
+    record = json.loads(sealed.text(result.record))
+    assert record["failure"] == failure_name and result.failure_class == failure_class, (record["failure"], result.reasons)
+    # The evidence was stored before the parse: the file its hash names exists and holds the tool's own bytes.
+    assert result.evidence_sha256 == hashlib.sha256(stdout).hexdigest()
+    assert sealed.evidence_file("lab-001", result.evidence_sha256).is_file()
+    assert hashlib.sha256(sealed.evidence_bytes("lab-001", result.evidence_sha256)).hexdigest() == result.evidence_sha256
+    entry = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == result.call["run_id"]][-1]
+    assert entry["data"]["evidence_sha256"] == result.evidence_sha256
+    assert entry["data"]["record_sha256"] == hashlib.sha256(sealed.raw(result.record)).hexdigest()
+    assert entry["data"]["failure_class"] == failure_class
+    return record, entry
+
+
+def _violated(result, stdout):
+    record, entry = _failed_with_its_evidence(result, stdout, "sandbox_violation", failure.TARGET_CAUSED)
+    # A fixed reason and nothing the child said, so the chain carries no text the parser saw.
+    assert result.reasons == [DENIED] and "detail" not in record and record["parser_sandbox"] == "seatbelt"
+    return record, entry
+
+
+@darwin
+def test_a_parser_that_tries_the_network_fails_the_call_and_the_evidence_is_recorded(verified, home, real_sandbox, monkeypatch):
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        stdout = f"127.0.0.1:{server.getsockname()[1]}".encode()
+        # The control: the probe connects when it runs unconfined.
+        assert probes.probe_connect(stdout) == [{"result": "connected"}]
+        server.accept()[0].close()
+        _probed_scan(monkeypatch, probes.probe_connect, stdout)
+        result = run.execute(dict(SCAN), verified[0], verified[2])
+        _violated(result, stdout)
+        server.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            server.accept()
+
+
+@darwin
+def test_a_parser_that_tries_a_socket_fails_the_call_and_the_evidence_is_recorded(verified, home, real_sandbox, monkeypatch):
+    # Short, under the system's temporary folder: a path socket's name holds at most 104 bytes on macOS.
+    folder = tempfile.mkdtemp()
+    try:
+        path = os.path.join(folder, "s")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(path)
+            server.listen()
+            assert probes.probe_unix(path.encode()) == [{"result": "connected"}]
+            server.accept()[0].close()
+            _probed_scan(monkeypatch, probes.probe_unix, path.encode())
+            result = run.execute(dict(SCAN), verified[0], verified[2])
+            _violated(result, path.encode())
+            server.setblocking(False)
+            with pytest.raises(BlockingIOError):
+                server.accept()
+    finally:
+        shutil.rmtree(folder)
+
+
+@darwin
+def test_a_parser_that_reads_knight_home_fails_the_call_and_the_evidence_is_recorded(verified, home, real_sandbox, monkeypatch):
+    from knight import paths
+
+    planted = paths.home() / "planted.txt"
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.write_text("the home holds this", encoding="utf-8")
+    stdout = str(planted).encode()
+    assert probes.probe_read(stdout) == [{"result": "the home holds this"}]
+    _probed_scan(monkeypatch, probes.probe_read, stdout)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    record, entry = _violated(result, stdout)
+    assert "the home holds this" not in json.dumps(record) and "the home holds this" not in json.dumps(entry)
+
+
+def test_a_sandbox_that_cannot_start_fails_the_call_as_harness_and_keeps_the_evidence(verified, home, monkeypatch, tmp_path):
+    # A backend whose self-test passed, but whose sandbox-exec is gone by the time the call parses.
+    monkeypatch.setattr(sandbox, "backend", lambda: "seatbelt")
+    monkeypatch.setattr(sandbox, "selftest", lambda: [])
+    monkeypatch.setattr(sandbox, "SANDBOX_EXEC", str(tmp_path / "no-sandbox-exec"))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    record, _ = _failed_with_its_evidence(result, NMAP_XML, "harness", failure.INFRA_FATAL)
+    assert record["parser_sandbox"] == "seatbelt" and record["parser"] == "nmap_xml_v1"
+    assert result.reasons[0].startswith("the parse failed in its sandbox: the parser sandbox could not start")
+    # Knight's own failure: neither the injection pause nor a run credential counts it, as for a field error.
+    assert result.failure_class not in (None, failure.TARGET_CAUSED) and result.failure_class not in failure.COUNTED
+
+
+def test_the_record_names_the_sandbox_that_ran(verified, home, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    parsed = run.execute(dict(SCAN), verified[0], verified[2])
+    assert parsed.status == "done", parsed.reasons
+    assert json.loads(sealed.text(parsed.record))["parser_sandbox"] == "none"
+    # Named before the parse, so output the parser refuses names the sandbox too.
+    fake.answers["nmap.service_scan"] = lambda r: b"<not-nmap/>"
+    refused = run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2])
+    assert refused.status == "failed" and _failure(refused) == "parser"
+    assert json.loads(sealed.text(refused.record))["parser_sandbox"] == "none"
+    # With the real backend the record names it: seatbelt on macOS, where the parse ran in a confined child.
+    monkeypatch.setattr(sandbox, "backend", conftest.REAL_SANDBOX_BACKEND)
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    confined = run.execute(dict(SCAN, run_id="r3"), verified[0], verified[2])
+    record = json.loads(sealed.text(confined.record))
+    assert record["parser_sandbox"] == conftest.REAL_SANDBOX_BACKEND()
+    assert confined.status == "done" and confined.assets == parsed.assets, confined.reasons
+    if sys.platform == "darwin":
+        assert record["parser_sandbox"] == "seatbelt"
+
+
+@needs_opa
+def test_the_loot_scrub_runs_in_the_parent(verified, home, docker, real_sandbox, monkeypatch):
+    # The child hands back the raw records; the parent moves their secrets to the loot store, after the parse returns.
+    real_open, real_parse, real_scrub = sandbox.Session.open, sandbox.parse, loot.scrub
+    children, parsed, scrubbed = [], [], []
+
+    def open_(entry, **kwargs):
+        session = real_open(entry, **kwargs)
+        children.append(session.pid)
+        return session
+
+    def parse_(entry, data, **kwargs):
+        out = real_parse(entry, data, **kwargs)
+        parsed.append(copy.deepcopy(out))
+        return out
+
+    def scrub(engagement, run_id, tool, rows, fields):
+        scrubbed.append((os.getpid(), copy.deepcopy(rows)))
+        return real_scrub(engagement, run_id, tool, rows, fields)
+
+    monkeypatch.setattr(sandbox.Session, "open", staticmethod(open_))
+    monkeypatch.setattr(sandbox, "parse", parse_)
+    monkeypatch.setattr(loot, "scrub", scrub)
+    docker.stdout = ZAP_SESSION_VALUES.read_bytes()
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    (records_back,) = parsed
+    assert "KNIGHTCANARY" in json.dumps(records_back)
+    assert scrubbed == [(os.getpid(), records_back)]
+    assert "KNIGHTCANARY" not in json.dumps(json.loads(sealed.text(result.record))["alerts"])
+    assert any(records.loot_dir("lab-001").iterdir())
+    if sys.platform == "darwin":
+        # The parse ran in a child of its own; the scrub ran here.
+        (child,) = children
+        assert child is not None and child != os.getpid()
 
 
 WORDS = b"admin\nroot\n"
