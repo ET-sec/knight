@@ -135,14 +135,15 @@ def test_the_wire_decoder_refuses_duplicate_keys_nan_and_a_second_line(sandbox):
 
 def test_an_answer_of_more_records_than_the_cap_is_refused_before_its_depth_is_walked(sandbox, monkeypatch):
     # Empty lists, three bytes each: an answer just under the wire cap holds over 22 million records, and walking each
-    # one for its depth once took the parent about 20 seconds and 2 GiB.
+    # one for its depth once took the parent about 20 seconds and 2 GiB. The bound is on this process's CPU time, so
+    # a loaded host under pytest -n auto, where the wall clock passed 20 seconds, does not fail it.
     count = (sandbox.MAX_WIRE - 64) // 3
     raw = b'{"kind":"ok","records":[' + b"[]," * (count - 1) + b"[]]}\n"
     assert len(raw) <= sandbox.MAX_WIRE and count > parsers.MAX_RECORDS
-    start = time.monotonic()
+    start = time.process_time()
     with pytest.raises(sandbox.SandboxError, match=f"more than the cap of {parsers.MAX_RECORDS} records"):
         sandbox.decode(raw)
-    assert time.monotonic() - start < 10
+    assert time.process_time() - start < 10
     del raw
     # The count is checked before the depth: one record past the cap never reaches the walk, one at it does.
     walked = []
