@@ -505,9 +505,16 @@ def read_plan(path: str | Path) -> Any:
     path = Path(path)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            # Before fdopen, which refuses a folder with its own error.
+            regular = stat.S_ISREG(os.fstat(fd).st_mode)
+        except OSError:
+            os.close(fd)
+            raise
+        if not regular:
+            os.close(fd)
+            raise RecordError(f"cannot read plan {path}: it is not a regular file")
         with os.fdopen(fd, "rb") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                raise RecordError(f"cannot read plan {path}: it is not a regular file")
             blob = fh.read()
     except OSError as exc:
         raise RecordError(f"cannot read plan {path}: {exc}") from exc

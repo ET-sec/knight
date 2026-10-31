@@ -921,6 +921,100 @@ def test_a_plaintext_plan_file_is_refused(home, tmp_path, keys, capsys):
     assert "knight evidence migrate" not in said.err
 
 
+def refused_line(capsys, path) -> str:
+    """The one line `knight plan --check` refuses `path` with, exit 2 and nothing on standard output."""
+    assert cli.main(["plan", "--check", str(path), "--pub", "p"]) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and "Traceback" not in said.err
+    (line,) = said.err.splitlines()
+    return line
+
+
+def named(path: Path, kind: str, raw: bytes, engagement: str = "lab-001") -> Path:
+    """`raw` sealed for the engagement as `kind` at `path`, owner-only, and a `plan` entry naming it with raw's hash."""
+    card = sealed.key(engagement)
+    path.write_bytes(records._seal(card, kind, raw))
+    audit.append(engagement, decision.PLAN, {"sha256": "0" * 64, "file": path.name, "file_sha256": hashlib.sha256(raw).hexdigest()})
+    return path
+
+
+@pytest.mark.parametrize("key", ["kept", "taken"])
+@needs_opa
+def test_a_plan_of_a_closed_engagement_is_refused_before_its_key_is_asked(home, tmp_path, keys, capsys, key):
+    # Close destroys the engagement's key, so a closed engagement is refused as closed, before the chain's entry is
+    # looked up and before any key is asked for, whether or not a key encryption key is still here.
+    scan("top100")
+    record = planned_record(tmp_path, keys, capsys)
+    kept = tmp_path / "kept" / record.name
+    kept.parent.mkdir()
+    shutil.copy(record, kept)
+    audit.halt("lab-001", "closing", "tester")
+    assert cli.main(["engagement", "close", "lab-001", "--scope", str(tmp_path / "scope.yaml"), "--key", str(keys[0]), "--pub", str(keys[1])]) == 0
+    capsys.readouterr()
+    if key == "taken":
+        planfile.take_key()
+    records.forget()
+    assert refused_line(capsys, kept) == "refuse: engagement lab-001 is closed; its plans cannot be read"
+
+
+@pytest.mark.parametrize("what", ["garbage", "directory", "fifo"])
+def test_a_file_that_is_not_a_sealed_plan_is_refused_in_one_line(home, tmp_path, capsys, what):
+    path = tmp_path / "x.plan"
+    if what == "garbage":
+        path.write_bytes(b"not a sealed plan at all")
+    elif what == "directory":
+        path.mkdir()
+    else:
+        os.mkfifo(path, 0o600)
+    line = refused_line(capsys, path)
+    if what == "garbage":
+        assert line.startswith(f"refuse: {path} is not a sealed plan: "), line
+    else:
+        assert line == f"refuse: cannot read plan {path}: it is not a regular file"
+
+
+def test_a_sealed_file_the_chain_names_that_is_not_json_is_refused_in_one_line(home, tmp_path, capsys):
+    path = named(tmp_path / "x.plan", records.PLAN, b"not json")
+    assert refused_line(capsys, path).startswith(f"refuse: cannot read plan {path}: ")
+
+
+def test_a_plan_sealed_as_another_kind_does_not_open(home, tmp_path, keys, capsys):
+    # The kind is bound into the seal: a plan document sealed as loot, with an entry naming it and the hash of what it
+    # holds, opens nothing as a plan.
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    path = named(tmp_path / "x.plan", records.LOOT, records.plan_bytes(doc))
+    assert refused_line(capsys, path) == f"refuse: {path} does not open: it was changed, or is not the plan the chain names"
+
+
+@needs_opa
+def test_a_plan_whose_passphrase_is_not_here_names_passphrase_custody(home, tmp_path, keys, capsys, monkeypatch):
+    # The refusal names the custody kind the key was made under, from the chain's evidence_key entry.
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "knight.toml").write_text('[evidence]\ncustody = "passphrase"\n')
+    sealed.key("lab-001")
+    path = written(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
+    records.forget()
+    monkeypatch.setattr(keystore, "passphrase_prompt", lambda: lambda new: b"not the passphrase")
+    assert refused_line(capsys, path) == ("refuse: the plan for lab-001 is sealed and its key is not available here "
+                                          "(passphrase): the passphrase does not open it, or it belongs to another engagement")
+
+
+@needs_opa
+def test_planning_leaves_no_plan_plaintext_anywhere_under_the_home(home, tmp_path, keys, capsys):
+    # Slice 2.2's exit test, over every file Knight keeps, not the plan file alone: the audit chain holds the plan's
+    # record in clear by design, and no other file holds the scope's signature or the plan document.
+    scan("top100")
+    planned_record(tmp_path, keys, capsys)
+    signature = scope.signature_path(tmp_path / "scope.yaml").read_text(encoding="ascii").strip()
+    chains = {audit.chain_path("lab-001")}
+    kept = [p for p in home.rglob("*") if p.is_file() and p not in chains]
+    assert any(p.suffix == ".plan" for p in kept)
+    for p in kept:
+        blob = p.read_bytes()
+        for clear in (signature.encode(), b"knight-plan/1"):
+            assert clear not in blob, (p, clear)
+
+
 def no_unwrap(monkeypatch) -> None:
     """Fail the test if anything unwraps an engagement's key or asks for a passphrase from here on."""
     records.forget()

@@ -456,6 +456,10 @@ def test_the_advisor_reply_is_sealed_in_the_plan_file(tmp_path, keys):
     decision.record_plan(doc, path.name, notes.for_plan(doc))
     assert why.encode() not in path.read_bytes()
     assert records.read_plan(path) == doc
+    # Nowhere else either: no file under the home, the audit chain included, holds the reason in clear.
+    for kept in records.home().rglob("*"):
+        if kept.is_file():
+            assert why.encode() not in kept.read_bytes(), kept
 
 
 @needs_opa

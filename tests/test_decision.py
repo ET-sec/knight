@@ -12,7 +12,7 @@ from opabin import needs_opa
 import dockerargv
 import planfile
 import sealed
-from knight import audit, binding, cli, decision, gate, keystore, plan, run, scope, records
+from knight import audit, binding, cli, decision, gate, plan, run, scope, records
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -434,15 +434,19 @@ def test_audit_show_names_plans_and_claims(home, tmp_path, keys, capsys):
     assert f"{doc['sha256']} selected {doc['selected']}" in out and f"{doc['sha256'][:12]} rank 1 run r9" in out
 
 
-def test_a_claim_needs_no_plan_file_and_no_plan_key(home, tmp_path, keys, capsys, docker):
+@pytest.mark.parametrize("gone", ["file", "key"])
+def test_a_claim_needs_no_plan_file_and_no_plan_key(home, tmp_path, keys, capsys, docker, gone):
     # Slice 2.2 pin: a planned call is checked against the plan's chain record, never its file, so it runs with the
-    # plan file gone and no key here that could open one.
+    # plan file gone, and with the file there and no key here that could open it.
     path, doc, calls = planned(tmp_path, keys, capsys)
     (record,) = [e for e in audit.read("lab-001") if e["kind"] == "plan"]
     (plan_file,) = home.rglob(record["data"]["file"])
-    plan_file.unlink()
-    if keystore.FileCustody.path().exists():
+    if gone == "file":
+        plan_file.unlink()
+    else:
         planfile.take_key()
+        with pytest.raises(records.RecordError, match="key is not available here"):
+            records.read_plan(plan_file)
     result = run.execute(dict(calls[0]), scope.verify(path, keys[1]), keys[1])
     assert result.status == "done", result.reasons
     (started,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call_started"]
