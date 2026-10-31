@@ -682,3 +682,62 @@ def test_the_runtimes_a_daemon_reports_are_capped():
     assert list(kept) == [f"r{i:02}" for i in range(daemons.MAX_RUNTIMES)]
     assert daemons.runtimes_from_info({"Runtimes": {"runsc": {"path": "/" + "a" * 300}}})["runsc"]["path"] is None
     assert daemons.runtimes_from_info({"Runtimes": "runsc"}) == daemons.runtimes_from_info(None) == {}
+
+
+# --- pins for lines no test held -------------------------------------
+# Each test below pins behavior the code already has, with the bound written as a literal, so a changed constant,
+# regex or branch fails here.
+
+
+def test_at_most_sixteen_runtimes_are_kept():
+    many = {f"r{i:02}": {"path": f"/usr/bin/r{i:02}"} for i in range(17)}
+    assert list(daemons.runtimes_from_info({"Runtimes": many})) == [f"r{i:02}" for i in range(16)]
+    sixteen = {f"r{i:02}": {"path": f"/usr/bin/r{i:02}"} for i in range(16)}
+    assert list(daemons.runtimes_from_info({"Runtimes": sixteen})) == list(sixteen)
+
+
+def test_a_runtime_keeps_thirty_two_arguments_and_reads_thirty_three_as_none():
+    thirty_two = [f"--flag{i}" for i in range(32)]
+    kept = daemons.runtimes_from_info({"Runtimes": {"runsc": {"path": "/usr/bin/runsc", "runtimeArgs": thirty_two}}})
+    assert kept["runsc"]["args"] == thirty_two
+    over = daemons.runtimes_from_info({"Runtimes": {"runsc": {"path": "/usr/bin/runsc", "runtimeArgs": [*thirty_two, "--flag32"]}}})
+    assert over["runsc"] == {"path": "/usr/bin/runsc", "args": None}
+
+
+def test_a_runtime_name_of_sixty_four_characters_is_kept_and_one_of_sixty_five_is_dropped():
+    # RUNTIME_NAME is one leading letter or digit and at most 63 more.
+    at, past = "r" + "a" * 63, "r" + "a" * 64
+    assert (len(at), len(past)) == (64, 65)
+    kept = daemons.runtimes_from_info({"Runtimes": {at: {"path": "/usr/bin/runsc"}, past: {"path": "/usr/bin/runsc"}, "r": {"path": "/usr/bin/runsc"}}})
+    assert list(kept) == [at, "r"]
+
+
+@pytest.mark.parametrize("arg", ["--testonly-x", "--TestOnly-x", "-testonly-unsafe-nonroot=true"])
+def test_a_testonly_flag_in_any_case_is_refused(arg):
+    # The TESTONLY check reads the flag name in any case, so a lowercase or mixed case spelling is refused too.
+    why = f"isolation gvisor unavailable: {AT} runs runsc with {arg}, which undoes what the gvisor class promises"
+    assert daemons.runtime_refusal(ident({"path": "/usr/bin/runsc", "args": ["--platform=systrap", arg]}), "gvisor") == why
+
+
+@pytest.mark.parametrize("args", [
+    ["--debug-log", "host-uds"],
+    ["--debug-log", "ignore-cgroups"],
+    ["--debug-log", "network=host"],
+    ["--debug-log", "TESTONLY-x"],
+], ids=lambda args: " ".join(args))
+def test_a_bare_value_is_never_read_as_a_flag(args):
+    # A pin: an argument with no leading dash is a value, never a flag, so a value that spells an unsafe flag's name
+    # does not refuse a sound runsc entry.
+    assert daemons.runtime_refusal(ident({"path": "/usr/bin/runsc", "args": ["--platform=systrap", *args]}), "gvisor") is None
+
+
+@pytest.mark.parametrize("on_knight_re", [False, True])
+def test_an_identity_with_no_rootless_key_refuses_gvisor(on_knight_re):
+    # Backend.identity always sets rootless, but an identity without the key is not read as rootful.
+    where = {"name": "knight-re"} if on_knight_re else {}
+    shown = f"the Docker daemon knight-re at {HOST}" if on_knight_re else AT
+    found = ident(**where)
+    assert daemons.runtime_refusal(found, "gvisor") is None
+    del found["rootless"]
+    why = f"isolation gvisor unavailable: {shown} does not report a rootful daemon, and runsc does not run under a rootless one (gVisor issue 12575)"
+    assert daemons.runtime_refusal(found, "gvisor") == why

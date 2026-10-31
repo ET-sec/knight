@@ -2962,6 +2962,38 @@ def test_the_run_loop_judges_the_runtime_on_the_calls_own_daemon_reply(verified,
 
 
 @needs_opa
+@pytest.mark.parametrize(("isolation", "why"), [("gvisor", GUARDED_GVISOR), ("vm", VM_UNAVAILABLE)])
+def test_an_unavailable_class_is_refused_before_the_run_stop(verified, home, docker, monkeypatch, isolation, why):
+    # A pin on the run loop's order: the class is judged before the run stop, so a stopped run still reads the
+    # class's own refusal, failed and infra_fatal, and the record does not mark the run stop.
+    _isolated_naabu(monkeypatch, isolation)
+    _, call = _planned_sweep(verified, monkeypatch)
+    stop = "run paused as likely injection: the gate refused 3"
+    result = run.execute(dict(call), verified[0], verified[2], run_stopped=lambda: stop)
+    assert result.status == "failed" and result.failure_class == failure.INFRA_FATAL and result.reasons == [why], result.reasons
+    assert _calls()[-1]["run_stopped"] is False
+    assert _claims() == [] and docker.calls == [] and docker.guard_events == []
+
+
+@needs_opa
+@pytest.mark.parametrize("isolation", ["gvisor", "vm"])
+def test_a_refused_lookup_is_read_before_the_class(verified, home, docker, monkeypatch, isolation):
+    # A pin on the run loop's order: the lookup refusal comes before the class, so a lab name on an engine below the
+    # Moby floor is refused in the lookup's words even when the profile names a class that is unavailable.
+    _isolated_naabu(monkeypatch, isolation)
+    monkeypatch.setattr(run.container.Docker, "identity", lambda self: {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "version": "24.0.7", "runtimes": {}})
+    _, call = _planned_sweep(verified, monkeypatch)
+    result = run.execute(dict(call), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL, (result.status, result.reasons)
+    assert result.reasons == [
+        f"the Docker daemon test at {dockerinfo.HOST} runs Docker Engine 24.0.7; Knight looks a lab name up only on Docker Engine 26 or later, "
+        "whose internal networks forward no DNS from the host (CVE-2024-29018); upgrade Docker, or give the target's address"
+    ]
+    assert _calls()[-1]["lookup_refused"] is True
+    assert _claims() == [] and docker.calls == [] and docker.guard_events == []
+
+
+@needs_opa
 def test_a_crash_after_the_guard_is_up_and_before_the_commit_leaves_no_claim_and_no_start(verified, home, monkeypatch):
     # A process that died once the tool's guard was up left its claim and its start in the chain: the plan rank was
     # spent on a call that never reached its tool. A child dies there now, and the job is still the plan's to run.
