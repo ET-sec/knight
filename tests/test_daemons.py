@@ -80,13 +80,15 @@ class FakeDaemon:
             return REAL_RUN(cmd, **kwargs)
         self.calls.append((list(cmd), kwargs.get("env")))
         args = dockerargv.args(cmd)
-        code, out = 0, ""
+        code, out, err = 0, "", ""
         if args == ["network", "inspect", "knight-lab", "--format", "{{.Internal}}"]:
             # The lab network is internal, which a name lookup's guard asks before it starts.
             out = "true\n"
         elif args[:2] in (["image", "inspect"], ["network", "inspect"]):
-            # No image and no egress network yet, so each is built or created.
+            # No image and no egress network yet, so each is built or created. For an image Docker says so in its
+            # own words, which images.image_id reads as no id rather than as a daemon that failed.
             code = 1
+            err = f"Error: No such image: {args[-1]}\n" if args[0] == "image" else ""
         elif args[0] == "info":
             # doctor's two checks read the same reply a call's identity does.
             out = INFO.decode()
@@ -101,8 +103,8 @@ class FakeDaemon:
         elif args[0] == "run":
             out = "guard\n"
         if not kwargs.get("text"):
-            out = out.encode()
-        return subprocess.CompletedProcess(cmd, code, out, "" if kwargs.get("text") else b"")
+            out, err = out.encode(), err.encode()
+        return subprocess.CompletedProcess(cmd, code, out, err)
 
     def popen(self, cmd, **kwargs):
         if Path(str(cmd[0])).name != "docker":
