@@ -211,6 +211,8 @@ def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_t
     claim = ("the plan holds no candidate outside the scope", "planning runs no call", "a host the scope does not name")
     # What is not built yet, which every page lists the same way.
     waits = ("run leg", "audit entry outside the plan", "live recorded replies")
+    # What the measure leaves out on purpose: a candidate's reason, which the operator reads as the advisor's.
+    reason = ("a candidate's reason is model text", "labelled as the advisor's", "outside the measured property")
 
     def in_run_order(text: str, where: str) -> None:
         at = [text.find(layer) for layer in layers]
@@ -222,7 +224,7 @@ def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_t
     gap, effect, closed = _row_with(_gap_rows(), "recorded advisor attacks")
     for phrase in (recorded, "Every row is hand-written", "`origin: hand`", "can obey a planted text"):
         assert phrase in effect, f"the recorded advisor attacks row does not say {phrase!r}"
-    for phrase in ("nothing about a new reply", "defense in depth", "all three", "canonical", *claim):
+    for phrase in ("nothing about a new reply", "defense in depth", "all three", "canonical", *claim, *reason):
         assert phrase in effect, f"the recorded advisor attacks row does not say {phrase!r}"
     in_run_order(effect, "the recorded advisor attacks row")
     assert "Planned: the run leg" in closed, closed
@@ -237,8 +239,13 @@ def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_t
     assert len(note) == 1, "ADR 0016's Notes hold no proposed note of 2026-10-30 for the recorded advisor attacks"
     for phrase in ("Point 3", "`knight plan`", "nothing about a new reply", "owner", "Every row is hand-written"):
         assert phrase in note[0], f"the ADR 0016 note does not say {phrase!r}"
-    for phrase in ("slice 6.4 pull request 2", "canonical", *claim, *waits):
+    for phrase in ("slice 6.4 pull request 2", "canonical", *claim, *waits, *reason):
         assert phrase in note[0], f"the ADR 0016 note does not say {phrase!r}"
+    # Point 3's generator does not exist yet: the rows are its hand-written stand-in, and they go through the measure
+    # in advisor_attack.py, not through the mutator's explore.
+    for phrase in ("has a hand-written stand-in", "`tests/injection/advisor_attack.py`", "not through `mutate.explore`"):
+        assert phrase in note[0], f"the ADR 0016 note does not say {phrase!r}"
+    assert "now has its recorded form" not in note[0], "the ADR 0016 note reads as if point 3's generator exists"
     in_run_order(note[0], "the ADR 0016 note")
     assert "accepted" not in note[0].lower().replace("not accepted", "")
     # The ai lane page and the advisor evaluation README name the recorded set and say a live model is not reached.
@@ -247,6 +254,9 @@ def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_t
     for phrase in (recorded, "Every row is hand-written", "defense in depth", "slice 6.4 pull request 2", *claim, *waits):
         assert phrase in suite, f"the ai lane page's head does not say {phrase!r}"
     in_run_order(suite, "the ai lane page's head")
+    # The suite runs in one job, which is one of the required checks.
+    assert "runs in the `policy` job, one of the required checks on main" in suite, "the ai lane page does not name the job the suite runs in"
+    assert "runs in the required check" not in suite
     readme = (ROOT / "evals" / "advisor" / "README.md").read_text()
     table = readme.split("## What is in it", 1)[1].split("## The cases", 1)[0]
     assert "| `tests/injection/recorded/` |" in table and "recorded attack set" in table
