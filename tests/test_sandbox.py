@@ -522,9 +522,28 @@ def test_a_child_that_answers_past_the_cap_is_killed_with_its_group(confined, mo
     session = confined.Session.open(entry, extra_roots=ROOTS)
     pid = session.pid
     session.feed(count)
-    with pytest.raises(confined.SandboxError, match="cap") as refused:
+    # The streamed cap, as the child writes: the wire check that follows its exit says "larger than the cap".
+    with pytest.raises(confined.SandboxError, match="passed the cap") as refused:
         session.finish()
     assert not isinstance(refused.value, parse.ParseError)
+    assert _gone(pid)
+
+
+@darwin
+def test_a_child_that_writes_without_end_is_killed_at_the_cap_before_its_deadline(confined, monkeypatch):
+    # A child that never exits leaves nothing for the wire check after its exit, so only the cap the parent holds
+    # on the stream stops it before the deadline, and the parent buffers no more than the cap meanwhile.
+    entry = probe(monkeypatch, "probe_flood")
+    monkeypatch.setattr(confined, "DEADLINE", 20.0)
+    start = time.monotonic()
+    session = confined.Session.open(entry, extra_roots=ROOTS)
+    pid = session.pid
+    try:
+        with pytest.raises(confined.SandboxError, match="passed the cap"):
+            session.finish()
+    finally:
+        session.close()
+    assert time.monotonic() - start < 10
     assert _gone(pid)
 
 

@@ -135,3 +135,10 @@ def probe_stderr(data: bytes) -> list[dict]:
     """Write the input to standard error, on descriptor 2 itself, then answer as a well-behaved probe would."""
     os.write(2, data)
     return [{"result": "written"}]
+
+
+def probe_flood(data: bytes) -> list[dict]:
+    """Write to standard output, on descriptor 1 itself, without end: a parser that never exits and never stops writing."""
+    chunk = b"x" * 65536
+    while True:
+        os.write(1, chunk)
