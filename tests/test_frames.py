@@ -24,7 +24,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "frames"
 MANIFEST = FIXTURES / "manifest.json"
 FRAMES_PY = Path(frames.__file__)
 # The codes run.py adds on top of the reader's own (run.read_members); no vector pins them, since the reader never raises them.
-HARNESS_REASONS = {"status", "missing"}
+HARNESS_REASONS = {"status"}
 
 
 def _cases() -> list[tuple[str, dict[str, Any]]]:

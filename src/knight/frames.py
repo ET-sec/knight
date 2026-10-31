@@ -40,7 +40,8 @@ at any point means the whole stream failed, so a caller collects every member be
 acts on any.
 
 Every refusal carries a FrameError whose reason is one short lower case code from REASONS:
-  - header      bad magic, a malformed header, or an unknown frame type byte.
+  - header      bad magic, a member count outside 1 to 64 or over the manifest's size, a header
+                cut short anywhere, or an unknown frame type byte.
   - name        a name with a byte outside the allowed set, including a trailing newline, or a name length outside 1 to 64.
   - undeclared  a declared name absent from the manifest, or a member whose name the header did not declare.
   - duplicate   a name declared twice in the header, or a member sent twice.
@@ -48,9 +49,25 @@ Every refusal carries a FrameError whose reason is one short lower case code fro
   - oversize    a body length, or a declared cap, over the cap it is checked against.
   - empty       a zero length body.
   - hash        a body whose SHA-256 does not match the 32 bytes that follow it.
-  - truncated   the stream ended before a member or the final frame was complete.
+  - truncated   the stream ended after the header, before a member or the final frame was complete.
   - count       the final frame's count did not equal the members read, or a member the header declared never arrived.
   - trailing    a byte after the final frame.
+
+When a stream breaks more than one rule, the first check in this order gives the reason, and
+a codec in another language must check in the same order:
+  - The header: the magic, then the member count against 1 to 64, then the count against the
+    manifest's size, so a count over the manifest's size is "header". Then each entry in turn:
+    its name length and its name ("name"), then a name already declared ("duplicate"), a name
+    absent from the manifest ("undeclared") and a cap over the manifest's ("oversize").
+  - Each frame after the header: its type byte, where an end of stream is "truncated" and a byte
+    other than 0x01 or 0x02 is "header".
+  - A member frame: once the header's declared count of members has been read, the next member
+    frame is "extra" before its name is read. Then its name length and its name ("name"), a name
+    the header did not declare ("undeclared"), a name already sent ("duplicate"), a body length
+    over its declared cap ("oversize"), a zero body length ("empty"), and last the body's SHA-256
+    ("hash").
+  - The final frame: its count against the members read, then a declared member that never
+    arrived (both "count"), then a byte after it ("trailing").
 
 This module reads no file and no Knight home; it names no evidence folder and imports no
 records. It is standard library only.
@@ -105,7 +122,7 @@ class FrameError(Exception):
     """A frame stream violated the format.
 
     `reason` is one code from REASONS when this module raises it. A caller may add reason codes of its
-    own: run.py adds `status` and `missing`.
+    own: run.py adds `status`.
     """
 
     def __init__(self, reason: str, message: str) -> None:

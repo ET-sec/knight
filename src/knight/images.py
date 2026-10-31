@@ -8,9 +8,11 @@ build is never reused by mistake. The folder pins its own base image by
 digest and its packages by hash; `knight tools build` builds every one ahead
 of time. The egress guard is built the same way. Each image is looked up and
 built on the daemon the caller names (daemons.py), the one its containers
-will run on. A plain build never runs on knight-re: `bake` makes its images
-from a Dockerfile that only copies files the folder hash covers onto a base
-already on the daemon, so the build has nothing to run and nothing to fetch.
+will run on. A plain build never runs on knight-re, and no image is made
+there yet: `bake`, which has no caller until a later change wires one in,
+will make those images from a Dockerfile that only copies files the folder
+hash covers onto a base already on the daemon, so the build has nothing to
+run and nothing to fetch.
 
 `knight tools scan` (imagescan.py) scans a built image with Grype and keeps
 the fixable Critical and High findings in `$KNIGHT_HOME/freshness/`, under

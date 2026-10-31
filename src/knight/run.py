@@ -198,7 +198,7 @@ ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
 # only into the sealed run record (`detail`).
 PARSER_REFUSED, FOREIGN_ADDRESSES, FOREIGN_ORIGINS = "parser_refused", "foreign_addresses", "foreign_origins"
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
-# reader's reason code (frames.REASONS, or the harness's `status` and `missing`).
+# reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
 
 
@@ -306,19 +306,17 @@ def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]
     """The members a tool that declares `output` wrote to stdout, each checked against its cap and its hash (frames.read).
 
     Every frame is read before any member is returned, so a violation anywhere in the stream leaves nothing to store.
-    Raises frames.FrameError for any violation the reader finds, and with two reasons of the harness's own: `status`
-    when the final frame's exit status is not the process's exit code, and `missing` when a tool that exited 0 under a
-    profile with a parser wrote no member for it to read. _execute reads the frames of a tool that exited 0 only.
+    Raises frames.FrameError for any violation the reader finds, and with the harness's own reason `status` when the
+    final frame's exit status is not the process's exit code. _execute reads the frames of a tool that exited 0 only.
+    The list is never empty: a header declares at least one member and the reader refuses a stream in which a declared
+    member never arrived (`count`).
     """
     items = list(frames.read(io.BytesIO(proc.stdout), prof.output_manifest or {}))
     end = items[-1]
     if not isinstance(end, frames.End) or end.status != proc.returncode:
         claimed = end.status if isinstance(end, frames.End) else None
         raise frames.FrameError("status", f"the final frame says the tool exited with {claimed}, the process exited with {proc.returncode}")
-    members = [item for item in items if isinstance(item, frames.Member)]
-    if prof.data.get("parser") and not members and proc.returncode == 0:
-        raise frames.FrameError("missing", "the stream carried no member for the profile's parser to read")
-    return members
+    return [item for item in items if isinstance(item, frames.Member)]
 
 
 def store_members(engagement: str, members: list[frames.Member]) -> list[dict[str, Any]]:
@@ -1481,12 +1479,12 @@ def _execute(
             return result
     result = Result("done" if proc.returncode == 0 else "failed", call, argv=argv, exit_code=proc.returncode)
     # What the parser reads: the whole output, or the one member a profile with a parser declares.
-    output = proc.stdout if members is None else (members[0].data if members else b"")
+    output = proc.stdout if members is None else members[0].data
     if prof.output_manifest is None:
         result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
     elif members is not None:
         extra["members"] = store_members(call["engagement"], members)
-        result.evidence_sha256 = members[0].sha256 if members else None
+        result.evidence_sha256 = members[0].sha256
     if proc.stderr:
         extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
     if proc.returncode != 0:
