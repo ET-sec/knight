@@ -180,11 +180,12 @@ REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
 # carries it.
 EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "effective_class", "artifact_proofs")
 GATED_CLASSES = {"exploit", "capture"}
-# What a failed call's record says failed (its `failure` field). Only the first two are the target's doing: the
-# tool's own exit, and output the parser refused. The graph counts only those against an origin (graph.py).
-# output_manifest, a stream that broke its declared output manifest, is class tool (failure.TOOL) and still never
-# counts: it is left out of graph.COUNTED_FAILURES on purpose. sandbox_violation, a parser its sandbox stopped,
-# is class target_caused, and the graph does not count it either.
+# What a failed call's record says failed (its `failure` field). The graph counts two against an origin (graph.py):
+# the tool's own exit, and output the parser refused. output_manifest, a stream that broke its declared output
+# manifest, is class tool (failure.TOOL) and still never counts: it is left out of graph.COUNTED_FAILURES on purpose.
+# sandbox_violation, a parser its sandbox stopped, is class target_caused, and nothing counts it yet:
+# it is left out of graph.COUNTED_FAILURES on purpose, and since the call failed rather than being
+# refused, neither the injection pause nor a run credential counts it. Counting it is slice 3.10, pull request 2.
 FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
@@ -1517,7 +1518,8 @@ def _execute(
             extra["failure"] = "sandbox_violation"
             result.failure_class = failure.TARGET_CAUSED
         except sandbox.SandboxError as exc:
-            # The sandbox could not run the parser at all: Knight's own fault, counted by nothing, as a field error.
+            # The sandbox failed its self-test or could not start the child, or the child crashed, passed the answer cap or
+            # the deadline, or broke the wire: Knight's own fault, counted by nothing, as a field error.
             result.status = "failed"
             result.reasons = [f"the parse failed in its sandbox: {exc}"]
             extra["failure"] = "harness"

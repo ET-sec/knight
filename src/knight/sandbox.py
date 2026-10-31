@@ -26,7 +26,8 @@ The answer is cached for the life of the process.
 
 Errors: ParseError when the parser refused the output, as in process; parsers.FieldError when the records break
 their declaration; SandboxViolation, a ParseError, when the profile stopped the parser; SandboxError, which is not
-a ParseError, when the sandbox could not run the parser at all.
+a ParseError, when the self-test failed, the child could not start, crashed, answered past MAX_WIRE, ran past
+DEADLINE or broke the wire.
 """
 
 from __future__ import annotations
@@ -60,7 +61,9 @@ SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 # scan writes its host's address and state into every port's record, so a hostile one can answer past the cap, and
 # that call fails with SandboxError.
 MAX_WIRE = container.MAX_OUTPUT
-# Seconds from a child's start to its answer. A guess, like the caps in parsers.py; see the module docstring.
+# Seconds from a child's start to its answer. Measured on this Mac: a recorded fixture's round trip takes at most
+# 171 ms (a replay; the smallest naabu fixture 134 ms at the median), and the widest ZAP report (the MAX_WIRE note
+# above) about 0.83 s.
 DEADLINE = 30.0
 # The size of daemons.bounded's reads, so a caller that streams output feeds it as it reads it.
 CHUNK = 64 * 1024
@@ -117,7 +120,7 @@ class SandboxViolation(textparse.ParseError):
 
 
 class SandboxError(Exception):
-    """The sandbox could not run the parser: it failed its self-test, could not start, ran out of time or broke the wire."""
+    """No answer to trust: the self-test failed, or the child could not start, crashed, passed the cap or the deadline, or broke the wire."""
 
 
 def backend() -> str:

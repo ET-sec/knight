@@ -26,7 +26,9 @@ from typing import Any
 from knight.parse import CONTROL, MAX_INPUT, ParseError
 from knight.parsers import FieldError
 
-# What one parse may spend: CPU seconds (SIGXCPU past it), open descriptors, and no core file. Neither is measured.
+# What one parse may spend: CPU seconds (SIGXCPU past it), open descriptors, and no core file. The widest ZAP report
+# (sandbox.MAX_WIRE's note) takes under a second of wall time in the child, so the CPU cap leaves room; the
+# descriptor cap is not measured.
 CPU_SECONDS = 60
 OPEN_FILES = 32
 MESSAGE_MAX = 512

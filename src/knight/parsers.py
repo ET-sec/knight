@@ -24,8 +24,9 @@ For the confined parser child: each parser is a top-level
 function, so the child can import it by its module and name. replay_v1 reads
 the verifier's criteria table, which the harness has to hand the child. The
 OSINT parsers need the redaction key, which stays with the harness, outside
-the child. The child calls run_parser, and the parent calls check_records on
-what the child hands back, so a record from outside Knight's process meets
+the child. The child imports the parser function by the module and name
+sandbox.spec gives and calls it, and the parent calls check_records on what
+the child hands back, so a record from outside Knight's process meets
 the same check as one read in it. check_records also holds the record cap and
 the JavaScript Object Notation (JSON) rule: plain lists, dicts with text keys,
 and only the values JSON carries.
