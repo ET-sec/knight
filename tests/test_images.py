@@ -106,6 +106,35 @@ def test_the_guard_passes_a_moved_folder_through_as_itself(monkeypatch):
         guard.ensure_image(daemon=daemons.lanes(), bound="build:guard@" + "0" * 64)
 
 
+def _folder_with(root, files):
+    (root / "box").mkdir(parents=True)
+    (root / "box" / "Dockerfile").write_bytes(b"FROM scratch\n")
+    for rel, body in files.items():
+        (root / "box" / rel).write_bytes(body)
+    return root / "box"
+
+
+def test_two_folders_whose_old_concatenations_match_hash_apart(tmp_path):
+    # The old hash took each file as path, NUL, content, NUL with no lengths, so a file whose content holds NUL bytes
+    # could carry what reads as the next file's path and content. A swapped folder built that way kept the tag, the
+    # label and the build ref of the folder a call was bound to.
+    one = _folder_with(tmp_path / "one", {"a": b"x\0b\0y"})
+    two = _folder_with(tmp_path / "two", {"a": b"x", "b": b"y"})
+
+    def old(path):
+        return b"".join(str(f.relative_to(path)).encode() + b"\0" + f.read_bytes() + b"\0" for f in sorted(path.rglob("*")) if f.is_file())
+
+    assert _tree(one) != _tree(two)
+    assert old(one) == old(two)
+    assert images.source_sha256("box", tmp_path / "one") != images.source_sha256("box", tmp_path / "two")
+
+
+def test_the_folder_hash_of_a_fixed_folder_is_pinned(tmp_path):
+    # A change to how the folder is encoded renames every image Knight builds and moves every bound exec_sha256.
+    _folder_with(tmp_path, {"run.sh": b"#!/bin/sh\necho ok\n"})
+    assert images.source_sha256("box", tmp_path) == "6434151301ae1181d6571cb6314ab4ddc295229b0895ddf8e10e15baaf6e37d2"
+
+
 # --- the local scan record and the waiver ---------------------------------------------------------------
 
 

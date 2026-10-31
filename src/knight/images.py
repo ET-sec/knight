@@ -47,6 +47,9 @@ WAIVER = "image_waiver"
 SCAN_MAX_DAYS = 14
 # The audit chain entry a call on a stale clean record writes; decision.NO_FACT lists it.
 STALE = "image_scan_stale"
+# The first bytes of every folder hash. Its version names the length-prefixed encoding, which keeps these hashes
+# apart from those of the older NUL-separated one.
+TREE = b"knight-tree/2\n"
 
 
 class ImageError(Exception):
@@ -74,14 +77,17 @@ def source_sha256(name: str, root: Path | None = None) -> str:
 
 
 def _tree_sha256(name: str, path: Path) -> str:
-    digest = hashlib.sha256()
+    """Each file's path and content go in with their lengths as 8-byte prefixes, after the TREE tag, so no bytes in a
+    file can stand for another file's path or content, and two different folders never give the same bytes to hash."""
+    digest = hashlib.sha256(TREE)
     for f in sorted(path.rglob("*")):
         if "__pycache__" in f.parts or f.name == ".dockerignore":
             raise ImageError(f"build folder {name} holds {f.relative_to(path)}; Docker would read files the hash leaves out, so delete it")
         if f.is_symlink():
             raise ImageError(f"build folder {name} holds a symbolic link, {f.relative_to(path)}; replace it with a real file so the hash covers what Docker reads")
         if f.is_file():
-            digest.update(str(f.relative_to(path)).encode() + b"\0" + f.read_bytes() + b"\0")
+            rel, content = str(f.relative_to(path)).encode(), f.read_bytes()
+            digest.update(len(rel).to_bytes(8, "big") + rel + len(content).to_bytes(8, "big") + content)
     return digest.hexdigest()
 
 
