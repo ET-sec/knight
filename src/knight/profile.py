@@ -44,7 +44,9 @@ NAME = re.compile(r"[a-z0-9_-]+")
 # A finding input names a finding by its id (findings.finding_id), and nothing else.
 INPUT_TYPES = {"enum", "port", "int", "port_list", "finding"}
 FINDING_ID = re.compile(r"F-[0-9a-f]{24}")  # matched in full, so a trailing newline never passes
-# A sha256 input pins the SHA-256 of a member the call hands the tool; the harness checks the member against it (run.py).
+# A sha256 input pins the SHA-256 of an input member: the harness checks the file at inputs/<pin> under the Knight home
+# against it and passes the pin in argv (run.py). Sending the member to the tool as an input frame on stdin comes with
+# the in-image wrapper in a later change.
 INPUT_TYPES |= {"sha256"}
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")  # matched in full, so upper case or a trailing newline never passes
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
@@ -279,7 +281,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
             # The harness reads at most the cap plus one byte of the member, so the cap is bounded before any read.
             if spec["max_bytes"] > MAX_INPUT_BYTES:
                 raise ProfileError(f"sha256 input {name} needs a max_bytes of at most {MAX_INPUT_BYTES}, got {spec['max_bytes']}")
-            # The call names the hash of the member it hands over, so args_sha256 binds that member and no other.
+            # The call names the member's hash, so args_sha256 binds that member and no other.
             if "default" in spec:
                 raise ProfileError(f"sha256 input {name} takes no default; the call names the hash")
             if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):

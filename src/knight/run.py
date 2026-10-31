@@ -182,6 +182,8 @@ EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "effective_class", "a
 GATED_CLASSES = {"exploit", "capture"}
 # What a failed call's record says failed (its `failure` field). Only the first two are the target's doing: the
 # tool's own exit, and output the parser refused. The graph counts only those against an origin (graph.py).
+# output_manifest, a stream that broke its declared output manifest, is class tool (failure.TOOL) and still never
+# counts: it is left out of graph.COUNTED_FAILURES on purpose.
 FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
@@ -242,7 +244,10 @@ def store_evidence(engagement: str, data: bytes) -> str:
 
 
 def check_input_members(prof: profile.Profile, values: dict[str, Any]) -> str | None:
-    """Why a member the call hands the tool does not match the hash its sha256 input pins, or None when each one does.
+    """Why an input member does not match the hash its sha256 input pins, or None when each one does.
+
+    The tool is passed the pin in argv, and this checks the file the pin names; sending the member to the tool as an
+    input frame on stdin comes with the in-image wrapper in a later change.
 
     A member lives under the Knight home at `inputs/<its pinned hex>`. It is opened without following a symlink, and
     its type and size are read from the open descriptor before any file object is made or any byte is read, so a
@@ -952,7 +957,7 @@ def _execute(
     extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "exec_sha256": call["exec_sha256"], "plan": ref, "call_id": call_id}
     if dry_run:
         return Result("dry_run", call, argv=template)
-    # The members the call hands over, checked against their pinned hashes before anything is looked up, claimed or
+    # The input members the call pins, checked against their pinned hashes before anything is looked up, claimed or
     # started. A mismatch is Knight's own refusal: the call's inputs are the harness's, never the target's.
     member_refusal = check_output_manifest(prof) or check_input_members(prof, values)
     if member_refusal is not None:

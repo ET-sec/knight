@@ -237,7 +237,8 @@ def write(stream: Writable, members: Sequence[tuple[str, bytes]], status: int = 
     """Write the header, one member frame per entry and the final frame.
 
     members is a sequence of (name, body). Each member's cap is its own body length unless
-    caps names one. This is for the harness's input frames and for making vectors.
+    caps names one. This is for making vectors and test streams; the harness sends no input frame until the
+    in-image wrapper lands in a later change.
     """
     caps = caps or {}
     stream.write(MAGIC)

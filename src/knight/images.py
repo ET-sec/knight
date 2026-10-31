@@ -132,10 +132,13 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
     a standing entry over one folder never builds or runs another. A build reads a private copy of the folder whose
     own hash is the one checked and the one in the image's label, so an edit saved after the check is never built
     under the checked hash: one that reached the copy refuses with SourceMoved, and one after it is not read.
+
+    On knight-re every build is refused: `bake` is the path that will make images there, and nothing calls it yet, so
+    `ensure` and `ready` make no image on knight-re until a caller is wired.
     """
     if daemon.on_knight_re:
         # BuildKit fetches whatever token URL a hostile registry names, and VM root controls knight-re's daemon.
-        raise ImageError("plain image builds on knight-re are refused; bake the image with images.bake (a COPY only Dockerfile on a base already on the daemon); docs/runtime.md section 7")
+        raise ImageError("plain image builds on knight-re are refused, and no image is made there until the bake path has a caller; docs/runtime.md section 7")
     full = source_sha256(name, root)
     if bound is not None and build_ref(name, full) != bound:
         raise SourceMoved(f"build folder {name} changed after the call's exec_sha256 was taken: it hashes to {full[:12]} now, and the call is bound to {bound}; nothing was built or run, so run the call again, and sign it again if it needs a signature")
@@ -265,7 +268,10 @@ def bake_refusal(text: str, folder: Path) -> str | None:
 
 
 def bake(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: str | None = None) -> str:
-    """The image tag for this folder, baked first if `daemon` does not have it: how an image is made on knight-re.
+    """The image tag for this folder, baked first if `daemon` does not have it: how an image will be made on knight-re.
+
+    A library function with no caller yet: `ensure` and `ready` never call it, and every image build on knight-re is
+    refused until a caller is wired in a later change, which passes `bound` from the call's exec_sha256.
 
     The Dockerfile must pass `bake_refusal`, its base must already be on the daemon, and the build runs with
     `--pull=false` and no network, so nothing is fetched. The tag and the `knight.src` label are `ready`'s, and

@@ -671,7 +671,7 @@ def test_a_bake_on_a_base_with_onbuild_triggers_is_refused(tmp_path, monkeypatch
 def test_a_plain_build_on_knight_re_still_refuses(tmp_path, monkeypatch):
     _bake_box(tmp_path)
     monkeypatch.setattr(images.subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
-    with pytest.raises(images.ImageError, match=r"^plain image builds on knight-re are refused; .*images\.bake"):
+    with pytest.raises(images.ImageError, match=r"^plain image builds on knight-re are refused, and no image is made there until the bake path has a caller; "):
         images.ready("box", tmp_path, daemon=daemons.Daemon("knight-re", RE_DAEMON))
 
 

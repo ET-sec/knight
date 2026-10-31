@@ -389,10 +389,10 @@ def test_doctor_reads_knight_res_docker_info_only_to_its_cap(monkeypatch, tmp_pa
 
 def test_a_plain_image_build_on_knight_re_is_refused_and_the_bake_is_the_path(monkeypatch):
     # BuildKit fetches whatever token URL a hostile registry names (docs/runtime.md section 7), so a plain
-    # build never runs on knight-re and images.bake is the only way to make an image there; the refusal comes
-    # before any docker command.
+    # build never runs on knight-re. images.bake will be the only way to make an image there, and nothing calls it
+    # yet, so the refusal names no command to run; it comes before any docker command.
     monkeypatch.setattr(subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
-    with pytest.raises(images.ImageError, match=r"^plain image builds on knight-re are refused; bake the image with images\.bake \(a COPY only Dockerfile on a base already on the daemon\); docs/runtime\.md section 7$"):
+    with pytest.raises(images.ImageError, match=r"^plain image builds on knight-re are refused, and no image is made there until the bake path has a caller; docs/runtime\.md section 7$"):
         images.ensure("guard", daemon=daemons.Daemon("knight-re", "unix:///x/knight-re/sock/docker.sock"))
 
 
