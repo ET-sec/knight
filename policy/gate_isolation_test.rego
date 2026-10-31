@@ -113,3 +113,28 @@ test_an_osint_call_needs_no_isolation if {
 	count(isolation_reasons(r)) == 0
 	not gate.run_wide with input as ct with data.scope as osint_scope with time.now_ns as g.noon with data.catalog.tools as osint_tools("kata")
 }
+
+# A class or minimum that is not a string is printed as Rego prints the value.
+test_an_unknown_class_or_minimum_is_printed_as_it_is if {
+	g.reasons(call(1)) == {"isolation 1 or its catalog minimum runc is not one of the classes runc, gvisor and vm"}
+	g.reasons(call(null)) == {"isolation null or its catalog minimum runc is not one of the classes runc, gvisor and vm"}
+	g.reasons(call(["runc"])) == {"isolation [\"runc\"] or its catalog minimum runc is not one of the classes runc, gvisor and vm"}
+	D(call("vm"), 2) == {"isolation vm or its catalog minimum 2 is not one of the classes runc, gvisor and vm"}
+	D(call("vm"), null) == {"isolation vm or its catalog minimum null is not one of the classes runc, gvisor and vm"}
+}
+
+# needs_signature shares every check but the approval with allow, the class among
+# them, so a call below its tool's minimum is never offered for signing.
+exploit_tools(m) := object.union(data.catalog.tools, {"metasploit": object.union(data.catalog.tools.metasploit, {"isolation_min": m})})
+
+S(i, m) if gate.needs_signature with input as i with data.scope as g.scope with time.now_ns as g.noon with data.catalog.tools as exploit_tools(m)
+
+test_a_call_below_the_minimum_is_never_offered_for_signing if {
+	planned := object.union(g.exploit, {"planned": true})
+	S(planned, "runc")
+	not S(planned, "gvisor")
+	not S(object.union(planned, {"isolation": "runc"}), "vm")
+	not S(object.union(planned, {"isolation": "kata"}), "runc")
+	S(object.union(planned, {"isolation": "gvisor"}), "gvisor")
+	S(object.union(planned, {"isolation": "vm"}), "gvisor")
+}

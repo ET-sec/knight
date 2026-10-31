@@ -743,3 +743,24 @@ def test_an_identity_with_no_rootless_key_refuses_gvisor(on_knight_re):
     del found["rootless"]
     why = f"isolation gvisor unavailable: {shown} does not report a rootful daemon, and runsc does not run under a rootless one (gVisor issue 12575)"
     assert daemons.runtime_refusal(found, "gvisor") == why
+
+
+@pytest.mark.parametrize("name", ["io.containerd.runc.v2", "kata-qemu", "my_rt", "rt+x", "9lives", "R"])
+def test_a_runtime_name_a_daemon_json_can_carry_is_kept(name):
+    assert list(daemons.runtimes_from_info({"Runtimes": {name: {"path": "/usr/bin/x"}}})) == [name]
+
+
+@pytest.mark.parametrize("name", ["-x", ".x", "_x", "+x", "a b", "a/b", "", "\u00e9", "runc\n"])
+def test_a_runtime_name_a_daemon_json_cannot_carry_is_dropped(name):
+    assert daemons.runtimes_from_info({"Runtimes": {name: {"path": "/usr/bin/x"}}}) == {}
+
+
+def test_runtimes_dropped_for_their_names_do_not_count_toward_the_cap():
+    junk = {f"bad name {i}!": {"path": "/usr/bin/x"} for i in range(16)}
+    kept = daemons.runtimes_from_info({"Runtimes": {**junk, "runsc": {"path": "/usr/bin/runsc"}}})
+    assert list(kept) == ["runsc"]
+
+
+@pytest.mark.parametrize("args", [["--network=sandbox"], ["--network=none"], ["--network", "none"], ["--network"]], ids=" ".join)
+def test_a_network_flag_that_is_not_host_is_not_refused(args):
+    assert daemons.runtime_refusal(ident({"path": "/usr/bin/runsc", "args": ["--platform=systrap", *args]}), "gvisor") is None

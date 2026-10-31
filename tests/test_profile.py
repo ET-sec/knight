@@ -295,6 +295,14 @@ def test_an_unknown_isolation_class_is_refused_at_load(tmp_path, value):
         profile.load("scout", "nmap", _profile_root(tmp_path, value))
 
 
+@pytest.mark.parametrize("value", ["kata", "", "RUNC", 0, None, ["runc"]])
+def test_the_isolation_refusal_names_the_value_it_refused(tmp_path, value):
+    # The refusal prints the value as the file gave it, so a misspelt class is found from the message alone.
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.load("scout", "nmap", _profile_root(tmp_path, value))
+    assert str(refused.value) == f"isolation {value!r} must be one of runc, gvisor and vm"
+
+
 def test_a_profile_with_no_isolation_reads_runc(tmp_path):
     shipped = profile.load("scout", "nmap")
     assert "isolation" not in shipped.data

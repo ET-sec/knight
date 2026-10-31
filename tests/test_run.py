@@ -2974,6 +2974,9 @@ def test_an_unavailable_class_is_refused_before_the_commit(verified, home, docke
         assert result.status == "failed" and result.failure_class == failure.INFRA_FATAL and result.reasons == [why], result.reasons
         assert json.loads(sealed.text(result.record))["failure"] == "harness"
         assert len(asked) == attempt
+        # The ids were read before the refusal, so its record names the images the daemon held.
+        record = json.loads(sealed.text(result.record))
+        assert record["image_id"] == fakebackend.fake_image_id(record["image"]) and record["guard_image_id"] == fakebackend.fake_image_id("knight-guard:test")
     assert _claims() == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
     assert docker.calls == [] and docker.guard_events == []
     entries = _calls()
@@ -3027,6 +3030,35 @@ def test_a_refused_lookup_is_read_before_the_class(verified, home, docker, monke
         "whose internal networks forward no DNS from the host (CVE-2024-29018); upgrade Docker, or give the target's address"
     ]
     assert _calls()[-1]["lookup_refused"] is True
+    assert _claims() == [] and docker.calls == [] and docker.guard_events == []
+    # The runtime is recorded before the lookup is judged, so this refusal's record says what the daemon offered too.
+    assert json.loads(sealed.text(result.record))["runtime"] == {"class": isolation, "name": "runsc" if isolation == "gvisor" else None, "entry": None, "engine_version": "24.0.7"}
+
+
+
+@needs_opa
+@pytest.mark.parametrize("isolation", [None, "runc"], ids=["unnamed", "runc"])
+def test_a_profile_below_its_tools_catalog_minimum_is_refused_by_the_real_gate(verified, home, docker, tmp_path, monkeypatch, isolation):
+    # End to end through the real gate: naabu's catalog entry asks for gvisor and its profile runs runc, by name or by
+    # leaving the class out. The gate judges the catalog the call was hashed over and refuses for the whole run, a
+    # policy failure, before any image, claim or container. A gvisor profile passes the gate and meets the class check.
+    root = tmp_path / "repo"
+    for name in ("catalog", "profiles", "guard", "nmap", "naabu"):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    set_entry(root, "naabu", "isolation_min", "gvisor")
+    naabu = root / "profiles" / "scout" / "naabu.yaml"
+    shipped = naabu.read_text(encoding="utf-8")
+    if isolation:
+        naabu.write_text(shipped + f"isolation: {isolation}\n", encoding="utf-8")
+    refused = run.execute(dict(SCAN, tool="naabu"), verified[0], verified[2])
+    assert refused.status == "refused" and refused.gate_refused and refused.run_wide, (refused.status, refused.reasons)
+    assert refused.failure_class == failure.POLICY
+    assert refused.reasons == ["isolation runc is below naabu's catalog minimum gvisor"]
+    assert _claims() == [] and docker.calls == [] and docker.guard_events == [] and docker.inspected == []
+    naabu.write_text(shipped + "isolation: gvisor\n", encoding="utf-8")
+    met = run.execute(dict(SCAN, tool="naabu"), verified[0], verified[2])
+    assert met.status == "failed" and met.failure_class == failure.INFRA_FATAL and met.reasons == [GUARDED_GVISOR], met.reasons
     assert _claims() == [] and docker.calls == [] and docker.guard_events == []
 
 
