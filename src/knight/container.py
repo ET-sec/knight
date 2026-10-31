@@ -20,19 +20,25 @@ isolation spec, a guard drop and a kill by label. A guard drop or a kill on
 a daemon that does not answer raises, so a halt can say which daemon it did
 not reach (audit.py). Docker is the only backend. Its
 isolation is a guard container per call (guard.py) whose network namespace
-the tool joins: no capabilities, a read-only root, a non-root user, and
-memory, process and time limits. The seam is where a gVisor or Firecracker
-backend (M6) and a VM backend (M7) are meant to plug in. None of them is
-built.
+the tool joins, or no network at all for a `none` spec: no capabilities, a
+read-only root, a non-root user, and memory, process and time limits. The
+seam is where a gVisor or Firecracker backend (M6) and a VM backend (M7) are
+meant to plug in. None of them is built.
 
-No container runs without a guard. An isolation spec is in one of two
-modes. A `guarded` spec opens the one address the gate approved, for a
-tool. A `resolve` spec opens only Docker's embedded resolver, for the list
-scan that looks a lab name up; it runs on the internal lab network alone,
-where Docker answers lab names itself and forwards nothing from the host.
-A spec with no address, a resolve spec on any other network, and one that
-opens anything but Docker's resolver are refused before anything is asked
-or started (`check_isolation`, which tests/fakebackend.py keeps too). No
+An isolation spec is in one of three modes. A `guarded` spec opens the one
+address the gate approved, for a tool. A `resolve` spec opens only Docker's
+embedded resolver, for the list scan that looks a lab name up; it runs on
+the internal lab network alone, where Docker answers lab names itself and
+forwards nothing from the host. A `none` spec runs its container with no
+network at all, on Docker's `none` network (decision 0023), which makes it
+the one container with no guard: nothing is there for a guard to open, so
+none starts and none is removed, and the call is still asked, committed and
+timed in a guarded call's order. Every other container runs behind a guard.
+A guarded or resolve spec with no address, a resolve spec on any other
+network, one that opens anything but Docker's resolver, and a none spec on
+any network but `none` or with an address, a port, a guard image or a
+guard's `until` are refused before anything is asked or started
+(`check_isolation`, which tests/fakebackend.py keeps too). No
 container looks up the address of a target name off the lab: the harness
 does that over DNS over HTTPS before the commit (run.py, decision 0023).
 
@@ -97,10 +103,12 @@ NO_NETWORK = "No such network|network {} not found"
 KILL_SECONDS = 10
 
 
-# An isolation spec's modes: a tool behind a guard open to one address, or a lab name lookup behind a guard open to Docker's resolver.
+# An isolation spec's modes: a tool behind a guard open to one address, a lab name lookup behind a guard open to Docker's
+# resolver, or a container with no network at all and no guard. A none spec's network is Docker's `none` network.
 GUARDED = "guarded"
 RESOLVE = "resolve"
-MODES = (GUARDED, RESOLVE)
+NONE = "none"
+MODES = (GUARDED, RESOLVE, NONE)
 
 
 class RunError(Exception):
@@ -126,10 +134,12 @@ class UnstoppedError(RunError):
 class Isolation:
     """Where one container runs, what it may reach, and the labels a halt finds it by.
 
-    Every container runs behind a guard of its own. In `guarded` mode `allowed` is the one address the guard
-    opens, and `port` the one TCP port there for a one-port profile or an osint source (443). In `resolve` mode
-    `allowed` is Docker's embedded resolver (guard.EMBEDDED_RESOLVER), `port` stays None and `network` is the lab's.
-    `guard_image` is the guard image the call already made ready. `call_id` and `attempt` name the call the
+    Every container but a `none` one runs behind a guard of its own. In `guarded` mode `allowed` is the one address
+    the guard opens, and `port` the one TCP port there for a one-port profile or an osint source (443). In `resolve`
+    mode `allowed` is Docker's embedded resolver (guard.EMBEDDED_RESOLVER), `port` stays None and `network` is the
+    lab's. In `none` mode the container has no network at all: `network` is Docker's `none` network and `allowed`,
+    `port`, `guard_image` and `until` stay None, since no guard runs. `guard_image` is the guard image the call
+    already made ready. `call_id` and `attempt` name the call the
     container belongs to and `deadline` the time its call must be over by, in the knight.call, knight.attempt and
     knight.deadline labels of the container and its guard (guard.call_labels); a spec with no call id carries none.
     `until` is when the guard drops all traffic and exits (guard.sh --until): 120 seconds after the call's hard
@@ -153,11 +163,13 @@ class Isolation:
 def check_isolation(isolation: Isolation) -> None:
     """Refuse a spec Knight never runs, before anything is asked or started: every backend calls this first.
 
-    A spec with no address would run its container on the open network. A resolve spec runs only on the lab
-    network: Docker's resolver forwards nothing from the host only on an internal network, and the lab's is the one
-    Knight looks names up on. It opens Docker's resolver and nothing else, with no port. A call id is 32 lowercase
-    hexadecimal digits with a whole attempt number from 1, and a deadline and a guard's `until` each a time with its
-    time zone; an attempt, a deadline or an `until` with no call id is refused, since every label of a call names the call.
+    A guarded or resolve spec with no address would run its container on the open network. A resolve spec runs only
+    on the lab network: Docker's resolver forwards nothing from the host only on an internal network, and the lab's is
+    the one Knight looks names up on. It opens Docker's resolver and nothing else, with no port. A none spec runs on
+    Docker's `none` network alone, since on any other one its container would reach what that network reaches with no
+    guard in front, and takes nothing a guard would use: no address, no port, no guard image and no `until`. A call
+    id is 32 lowercase hexadecimal digits with a whole attempt number from 1, and a deadline and a guard's `until` each
+    a time with its time zone; an attempt, a deadline or an `until` with no call id is refused, since every label of a call names the call.
     """
     if isolation.call_id is None:
         if isolation.attempt is not None or isolation.deadline is not None or isolation.until is not None:
@@ -179,6 +191,18 @@ def check_isolation(isolation: Isolation) -> None:
                 raise RunError(f"guard until {drop} is not a time with its time zone")
         elif drop is not None:
             raise RunError(f"guard until {drop!r} is not a time with its time zone")
+    if isolation.mode == NONE:
+        if isolation.network != NONE:
+            raise RunError(f"a none spec runs on Docker's network {NONE!r}, with no network at all; not on {isolation.network!r}")
+        if isolation.allowed is not None:
+            raise RunError(f"a none spec opens nothing and takes no address, not {isolation.allowed!r}")
+        if isolation.port is not None:
+            raise RunError("a none spec opens nothing and takes no port")
+        if isolation.guard_image is not None:
+            raise RunError("a none spec runs no guard and takes no guard image")
+        if isolation.until is not None:
+            raise RunError("a none spec runs no guard and takes no guard's until")
+        return
     if isolation.allowed is None:
         raise RunError("the isolation spec names no address for its guard, and Knight runs no container on an open network")
     if isolation.mode not in MODES:
@@ -230,7 +254,8 @@ Stopped = Callable[[bool], str | None]
 
 
 class Backend(Protocol):
-    """A place to run tool containers. Docker is the only one."""
+    """A place to run tool containers, each behind a guard of its own or, for a `none` spec, with no network and no guard.
+    Docker is the only one."""
 
     def image(self, prof: profile.Profile, engagement: str | None = None, *, bound: str | None = None) -> str:
         """The tool's image, built or found, and refused when its scan flags it and no waiver covers it (images.vet).
@@ -283,7 +308,12 @@ class Backend(Protocol):
         commit: Callable[[], str | None] | None = None,
         step: Callable[[float], float] | None = None,
     ) -> Outcome:
-        """Run one tool container under `isolation`, behind a guard of its own.
+        """Run one tool container under `isolation`, behind a guard of its own, or with no network for a `none` spec.
+
+        A `none` spec starts no guard and removes none: the stop is asked before and after where the guard would
+        start, with nothing between, `step` is never asked, the window, the commit, the last stop and the timeout follow
+        in the guarded order, the tool runs with `--network none` and the call's labels, and the outcome's `guarded`
+        stays False.
 
         Raises RunError for a spec check_isolation refuses, before anything is asked or started, and when the
         container could not run or was killed at its timeout; UnstoppedError, a RunError, when the daemon did not
@@ -580,11 +610,14 @@ class Docker:
             return Outcome(stopped=why)
         name = name or f"knight-{secrets.token_hex(6)}"
         guard_name = f"{name}-guard"
-        guard.start(
-            isolation.allowed, isolation.network, guard_name, isolation.run_id, isolation.engagement, isolation.lane,
-            port=isolation.port, image=isolation.guard_image, daemon=self.daemon, resolve=isolation.mode == RESOLVE,
-            call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline, until=isolation.until, step=step,
-        )
+        # A none spec has no network, so no guard: the tool runs on Docker's none network and nothing is removed after it.
+        guarded = isolation.mode != NONE
+        if guarded:
+            guard.start(
+                isolation.allowed, isolation.network, guard_name, isolation.run_id, isolation.engagement, isolation.lane,
+                port=isolation.port, image=isolation.guard_image, daemon=self.daemon, resolve=isolation.mode == RESOLVE,
+                call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline, until=isolation.until, step=step,
+            )
         why: str | None = None
         closed = window_cut = False
         proc: subprocess.CompletedProcess[bytes] | None = None
@@ -614,7 +647,7 @@ class Docker:
                     window_cut, timeout = cut < timeout, cut
             if not why:
                 cmd = container_argv(
-                    prof, argv, f"container:{guard_name}", name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,
+                    prof, argv, f"container:{guard_name}" if guarded else NONE, name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,
                     call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
                 )
                 started = time.monotonic()
@@ -626,13 +659,13 @@ class Docker:
         except Exception as exc:  # noqa: BLE001 - held until the guard's removal is tried, which may add that the guard still stands
             failed = exc
         finally:
-            left = self._remove(guard_name)
+            left = self._remove(guard_name) if guarded else None
         try:
             outcome = ended(why, proc, failed, left, round(time.monotonic() - started, 3))
         except RunError as exc:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
             raise
-        outcome.closed = closed
+        outcome.closed, outcome.guarded = closed, guarded
         return outcome
 
     def drop_guards(self, engagement: str) -> list[str]:

@@ -7,7 +7,9 @@ call's budget, `step`, as guard.start asks it), the stop check again,
 the window check, the call's `commit`, the stop check once more after a
 commit that went through, the window check again with the tool's timeout cut
 to what is left, the tool, `ran`, and the guard's removal in a
-`finally`, whatever came of the tool. A lab name lookup runs behind its own guard in that same order,
+`finally`, whatever came of the tool. A `none` spec takes the same order with
+no guard: no start, no budget asked for one and no removal, as Docker runs
+it. A lab name lookup runs behind its own guard in that same order,
 and a list scan on any other network fails the test, since a name off the
 lab is looked up by the harness over DNS over HTTPS and never in a
 container. It answers a lookup from a table and a tool run from a function
@@ -237,17 +239,20 @@ class FakeBackend:
         why = ask(False)
         if why:
             return container.Outcome(stopped=why)
-        port = isolation.port
-        if port is not None and (type(port) is not int or not 1 <= port <= 65535):
-            # guard.start's own check, so a port the real guard refuses is refused here too.
-            raise guard.GuardError(f"egress port {port!r} is not a whole number from 1 to 65535")
-        if step is not None:
-            # As guard.start asks the call's budget for its docker run's limit; a budget spent raises before any guard.
-            run.guard_limits.append(step(guard.START_SECONDS))
-        run.guard_box = self._start(f"{run.name}-guard", "guard", isolation)
-        if self.on_guard_start is not None:
-            # Starting the real guard takes time; a test moves its clock here to show it.
-            self.on_guard_start(run)
+        # As Docker.run: a none spec has no network and no guard, so none starts and none is removed.
+        guarded = isolation.mode != container.NONE
+        if guarded:
+            port = isolation.port
+            if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+                # guard.start's own check, so a port the real guard refuses is refused here too.
+                raise guard.GuardError(f"egress port {port!r} is not a whole number from 1 to 65535")
+            if step is not None:
+                # As guard.start asks the call's budget for its docker run's limit; a budget spent raises before any guard.
+                run.guard_limits.append(step(guard.START_SECONDS))
+            run.guard_box = self._start(f"{run.name}-guard", "guard", isolation)
+            if self.on_guard_start is not None:
+                # Starting the real guard takes time; a test moves its clock here to show it.
+                self.on_guard_start(run)
         why, proc, failed, started, closed, window_cut = None, None, None, time.monotonic(), False, False
         try:
             why = ask(True)
@@ -276,13 +281,13 @@ class FakeBackend:
         except Exception as exc:  # noqa: BLE001 - held until the guard's removal is tried, as Docker.run holds it
             failed = exc
         finally:
-            left = self._remove(run.guard_box)
+            left = self._remove(run.guard_box) if run.guard_box is not None else None
         try:
             outcome = container.ended(why, proc, failed, left, round(time.monotonic() - started, 3))
         except container.RunError as exc:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
             raise
-        outcome.closed = closed
+        outcome.closed, outcome.guarded = closed, guarded
         return outcome
 
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:

@@ -372,7 +372,7 @@ def test_both_backends_refuse_a_resolve_spec_off_the_lab(backend, network):
 @pytest.mark.parametrize(("change", "why"), [
     ({"allowed": "172.18.0.2"}, "a resolve spec opens only Docker's resolver '127.0.0.11', not '172.18.0.2'"),
     ({"port": 53}, "a resolve spec opens Docker's resolver alone and takes no port"),
-    ({"mode": "open"}, "isolation mode 'open' is not one of 'guarded', 'resolve'"),
+    ({"mode": "open"}, "isolation mode 'open' is not one of 'guarded', 'resolve', 'none'"),
 ])
 def test_both_backends_refuse_a_resolve_spec_that_opens_anything_but_dockers_resolver(backend, change, why):
     # The lookup's guard opens Docker's resolver on the lab and nothing else, so a spec asking for an address, a
@@ -433,6 +433,133 @@ def test_both_backends_put_a_lab_lookup_behind_its_guard_in_the_same_order(backe
     outcome = box.run(PROF, LOOKUP, "knight-nmap:test", spec, name=NAME, timeout=60, stopped=lambda guard_up: log.append(("asked", guard_up)), ran=lambda: log.append(("ran",)))
     assert log == [("asked", False), ("start", f"{NAME}-guard"), ("asked", True), ("start", NAME), ("ran",), ("remove", f"{NAME}-guard")]
     assert outcome.guarded and outcome.stopped is None
+
+
+# --- The none network mode ------------------------------------------------------------
+# Each test below failed before its fix; test_an_isolation_with_no_address_runs_nothing above is its pin, since a
+# default spec with no address is still refused.
+
+NONE_SPEC = {"network": "none", "run_id": "r1", "engagement": "lab-001", "lane": "scout", "mode": "none"}
+
+
+def none_spec(**change):
+    return container.Isolation(**{**NONE_SPEC, **change})
+
+
+def recorded(box, monkeypatch):
+    """The docker run command lines Docker hands its bounded reader, kept as they pass; the fake keeps none."""
+    cmds = []
+    if not isinstance(box, fakebackend.FakeBackend):
+        real = container._capture
+
+        def capture(cmd, name, timeout, **kw):
+            cmds.append(list(cmd))
+            return real(cmd, name, timeout, **kw)
+
+        monkeypatch.setattr(container, "_capture", capture)
+    return cmds
+
+
+@pytest.mark.parametrize("case", ["commits", "refuses", "stopped", "closed"])
+def test_both_backends_run_a_none_spec_with_no_guard(backend, monkeypatch, case):
+    # ADR 0023 item 1: a `none` container runs with no network at all, so nothing is there for a guard to open and it
+    # runs with none. Both backends still ask the stop before and after where the guard would start, check the window,
+    # commit and ask once more in a guarded call's order, start and remove no guard, never ask the call's budget for
+    # one, and Docker runs the tool on Docker's `none` network. The outcome says no guard came up, so no record names
+    # an egress.
+    box, log, _ = backend
+    cmds = recorded(box, monkeypatch)
+    steps = []
+
+    def stopped(guard_up):
+        log.append(("asked", guard_up))
+        return "drill stop" if case == "stopped" and guard_up else None
+
+    def commit():
+        log.append(("commit",))
+        return "the chain refused the commit" if case == "refuses" else None
+
+    deadline = datetime(2000, 1, 1, tzinfo=UTC) if case == "closed" else None
+    outcome = box.run(
+        PROF, ARGV, "knight-nmap:test", none_spec(), name=NAME, stopped=stopped, ran=lambda: log.append(("ran",)), deadline=deadline,
+        commit=commit, step=lambda s: steps.append(s) or s,
+    )
+    full = [("asked", False), ("asked", True), ("commit",), ("asked", True), ("start", NAME), ("ran",)]
+    assert steps == [] and not outcome.guarded and not outcome.unstopped
+    if case == "commits":
+        assert log == full
+        assert outcome.stopped is None and outcome.proc.returncode == 0
+    elif case == "refuses":
+        assert log == full[:3]
+        assert outcome.stopped == "the chain refused the commit" and outcome.proc is None and not outcome.closed
+    else:
+        assert log == full[:2]
+        assert outcome.proc is None and outcome.closed is (case == "closed")
+    if isinstance(box, fakebackend.FakeBackend):
+        (run,) = box.runs
+        assert run.guard_box is None and [b.role for b in box.boxes] == (["tool"] if case == "commits" else [])
+    else:
+        assert len(cmds) == (1 if case == "commits" else 0)
+        for cmd in cmds:
+            args = dockerargv.args(cmd)
+            assert args.count("--network") == 1 and args[args.index("--network") + 1] == "none"
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    ({"allowed": "172.18.0.2"}, "a none spec opens nothing and takes no address, not '172.18.0.2'"),
+    ({"port": 443}, "a none spec opens nothing and takes no port"),
+    ({"guard_image": "knight-guard:test"}, "a none spec runs no guard and takes no guard image"),
+    ({"call_id": CALL_ID, "attempt": 1, "until": datetime(2026, 10, 29, 12, 0, tzinfo=UTC)}, "a none spec runs no guard and takes no guard's until"),
+], ids=["address", "port", "guard-image", "until"])
+def test_a_none_spec_takes_no_address_port_guard_image_or_until(backend, change, why):
+    # A none spec has no guard, so an address, a port, a guard image or a time for the guard to drop its traffic would
+    # each say a guard opens something; both backends refuse each in its own words before anything is asked or started.
+    box, log, _ = backend
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        box.run(PROF, ARGV, "knight-nmap:test", none_spec(**change), name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+@pytest.mark.parametrize("network", ["knight-lab", "knight-egress", "bridge", "host", "container:knight-other-guard"])
+def test_a_none_spec_on_a_named_network_is_refused(backend, network):
+    # A none container is one with no network at all, which is Docker's `none` network; on any other one it would reach
+    # whatever that network reaches with no guard in front, so both backends refuse it before anything is asked or started.
+    box, log, _ = backend
+    with pytest.raises(container.RunError, match=rf"^a none spec runs on Docker's network 'none', with no network at all; not on {re.escape(repr(network))}$"):
+        box.run(PROF, ARGV, "knight-nmap:test", none_spec(network=network), name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+def test_a_none_container_is_found_by_its_labels(backend, monkeypatch):
+    # With no guard, a halt's guard drop has nothing to tell, so the tool container itself must carry every label a
+    # halt kills by (the engagement and lane) and reconcile removes by (the call): the fake's halt mid tool finds and
+    # kills it, and Docker's command line sets each label those filters name.
+    box, log, _ = backend
+    cmds = recorded(box, monkeypatch)
+    spec = none_spec(call_id=CALL_ID, attempt=1, deadline=datetime(2026, 10, 29, 12, 0, tzinfo=UTC))
+    want = {"knight.run": "r1", "knight.engagement": "lab-001", "knight.lane": "scout", "knight.call": CALL_ID, "knight.attempt": "1", "knight.deadline": "2026-10-29T12:00:00Z"}
+    filters = [*container._labelled("lab-001", "scout"), "--filter", f"label=knight.call={CALL_ID}"]
+    if isinstance(box, fakebackend.FakeBackend):
+        found = {}
+
+        def halt(run):
+            found.update(labelled=box.labelled("lab-001").calls, dropped=box.drop_guards("lab-001"), killed=box.kill("lab-001", "scout"))
+
+        box.on_tool = halt
+        outcome = box.run(PROF, ARGV, "knight-nmap:test", spec, name=f"knight-{CALL_ID}-1")
+        (run,) = box.runs
+        assert {k: run.tool_box.labels[k] for k in want} == want and "knight.role" not in run.tool_box.labels
+        assert found == {"labelled": {run.tool_box.id: CALL_ID}, "dropped": [], "killed": [run.tool_box.id]}
+        assert outcome.proc.returncode == 137
+    else:
+        box.run(PROF, ARGV, "knight-nmap:test", spec, name=f"knight-{CALL_ID}-1")
+        (cmd,) = cmds
+        args = dockerargv.args(cmd)
+        labels = dict(args[i + 1].split("=", 1) for i, word in enumerate(args) if word == "--label")
+        assert {k: labels[k] for k in want} == want and "knight.role" not in labels
+        for value in filters[1::2]:
+            key, _, wanted = value.removeprefix("label=").partition("=")
+            assert labels[key] == wanted
 
 
 # --- A kill or a guard drop on a daemon that does not answer -------------------------
