@@ -43,6 +43,11 @@
 # capabilities_allowed: optional list of Linux capabilities the tool's
 #         profile files may add, empty when absent. Never NET_ADMIN, NET_RAW,
 #         SYS_ADMIN or ALL.
+# isolation_min: optional weakest isolation class the tool may run under,
+#         one of runc, gvisor or vm (weakest first); runc when absent. A
+#         profile names its class under `isolation` (runc when absent), and
+#         the gate refuses a call whose class is below this minimum, or names
+#         a class it does not know, for the whole run.
 # code:   optional folder in this repository holding an in-house tool's code
 #         and the image Knight builds from it (for example osint/).
 # osint:  for a source in the osint lane (docs/osint.md, decision 0018):

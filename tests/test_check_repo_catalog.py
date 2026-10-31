@@ -241,6 +241,18 @@ def test_a_capability_the_catalog_allows_passes_under_any_spelling(check):
     assert "catalog: nmap capabilities_allowed names chown; write each name as Docker reads it, upper case without CAP_ (CHOWN)" in errors
 
 
+@pytest.mark.parametrize("minimum", ["kata", "", "RUNC", 1, None, ["gvisor"]], ids=["kata", "empty", "upper", "number", "null", "list"])
+def test_isolation_min_must_be_a_known_class(check, minimum):
+    # Slice 3.3: the gate ranks runc, gvisor and vm, and refuses every call to a tool whose minimum is none of them.
+    from knight import profile
+
+    assert check.mod.ISOLATION_CLASSES == profile.ISOLATION_CLASSES
+    for known in ("runc", "gvisor", "vm"):
+        assert check(lambda t, m=known: t["nmap"].update(isolation_min=m)) == []
+    errors = check(lambda t: t["nmap"].update(isolation_min=minimum))
+    assert errors == [f"catalog: nmap isolation_min {minimum!r} must be one of runc, gvisor and vm"]
+
+
 def test_a_profile_must_name_a_catalog_tool_in_one_of_its_lanes(check):
     path = check.root / "profiles" / "scout" / "nmap.yaml"
     (check.root / "profiles" / "web" / "nmap.yaml").write_text(path.read_text())

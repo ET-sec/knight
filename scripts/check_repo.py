@@ -165,6 +165,8 @@ GRANDFATHER_CEILING = frozenset({"playwright", "garak", "pyrit", "mcp-scan", "jw
 # NET_ADMIN and NET_RAW (src/knight/guard.py) are outside this rule.
 NEVER_CAPS = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN"})
 CAP_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+# The isolation classes a catalog entry's isolation_min may name, weakest first (src/knight/profile.py ISOLATION_CLASSES).
+ISOLATION_CLASSES = ("runc", "gvisor", "vm")
 
 
 def _cap(name: str) -> str:
@@ -245,6 +247,9 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 errors.append(f"catalog: {name} capabilities_allowed names {_cap(cap)}, which no tool may be allowed (decision 0007)")
             elif cap != _cap(cap) or not CAP_NAME.fullmatch(cap):
                 errors.append(f"catalog: {name} capabilities_allowed names {cap}; write each name as Docker reads it, upper case without CAP_ ({_cap(cap)})")
+        # The gate ranks these three classes and refuses every call to a tool whose minimum is none of them.
+        if "isolation_min" in t and not (isinstance(t["isolation_min"], str) and t["isolation_min"] in ISOLATION_CLASSES):
+            errors.append(f"catalog: {name} isolation_min {t['isolation_min']!r} must be one of runc, gvisor and vm")
         # A profile file's class and build folder must agree with the catalog: the gate classes from the catalog,
         # the harness reads the file (the rootless rule, the image), and the two must never drift.
         for lane in t["lanes"]:

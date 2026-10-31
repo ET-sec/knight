@@ -975,6 +975,9 @@ def _execute(
         unbuilt = Result("refused", call, reasons=[str(exc)], argv=template)
         unbuilt.record = write_record(unbuilt, extra)
         return unbuilt
+    # The class the profile names is a gate input, judged against the tool's catalog minimum. A profile
+    # that names none adds no key and the gate reads runc; the call, its record and its claim carry no class.
+    gate_class = {"isolation": prof.isolation} if "isolation" in prof.data else {}
     # The gate has no network, so the harness checks the owner's proof and hands the gate the result.
     prover = prover or authorize.Prover()
     verified_scope = prover.attach(verified_scope, call["target"])
@@ -1108,7 +1111,7 @@ def _execute(
                 if waiting:
                     extra["claim_refused"] = True
                     return refuse([waiting], failure.POLICY)
-        verdict = gate.ask(call, verified_scope, catalog=catalog_raw)
+        verdict = gate.ask({**call, **gate_class}, verified_scope, catalog=catalog_raw)
         if not verdict.allow:
             return refuse_gate(verdict)
         try:
@@ -1305,7 +1308,7 @@ def _execute(
         call["resolved_address"] = address
         # A name's owner can point it anywhere, so in letter mode, and in internal mode outside the free ranges, the address needs its owner's proof too.
         verified_scope = prover.attach_address(verified_scope, address, call.get("target"))
-        verdict = gate.ask(call, verified_scope, catalog=catalog_raw)
+        verdict = gate.ask({**call, **gate_class}, verified_scope, catalog=catalog_raw)
         if not verdict.allow:
             return refuse_gate(verdict)
         # What let the call through, so the attempt log lists work that ran without a signature for it.

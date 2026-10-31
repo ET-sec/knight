@@ -184,6 +184,17 @@ def test_each_input_gives_one_hash_of_its_own(root, tmp_path):
     assert len(set(hashes.values())) == len(hashes), hashes
 
 
+def test_the_isolation_member_is_the_profiles_class(root):
+    # Slice 3.3: the class the profile names is the class the call runs under, so the hash holds it; a profile that
+    # names none hashes the default, and no shipped profile names one, so no plan or approval goes stale.
+    before = binding.members("web", "zap", "baseline", {}, root=root)
+    profile_key(root, "isolation", "gvisor")
+    after = binding.members("web", "zap", "baseline", {}, root=root)
+    assert after["isolation"] == "gvisor"
+    assert {k for k in before if before[k] != after[k]} == {"profile", "isolation"}
+    assert before["isolation"] == binding.ISOLATION == profile.DEFAULT_ISOLATION
+
+
 def test_the_one_port_moves_the_hash(root):
     assert zap(root, port=80) == zap(root) != zap(root, port=8080)
 

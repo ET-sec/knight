@@ -274,3 +274,32 @@ def test_a_parsed_profile_declares_one_output_member():
     data["output"] = {"a": {"max_bytes": 1}, "b": {"max_bytes": 1}}
     with pytest.raises(profile.ProfileError, match="a profile with a parser declares exactly one output member"):
         profile.validate(data, "scout", "nmap")
+
+
+# --- The isolation class ---------------------------------------------
+# The two tests below failed before the profile read the class.
+
+
+def _profile_root(tmp_path: Path, isolation) -> Path:
+    """A root holding nmap's profile file with `isolation` set to this value."""
+    data = _nmap()
+    data["isolation"] = isolation
+    (tmp_path / "profiles" / "scout").mkdir(parents=True)
+    (tmp_path / "profiles" / "scout" / "nmap.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.parametrize("value", ["kata", "", "RUNC", "gvisor ", 0, True, None, ["runc"], {"class": "runc"}])
+def test_an_unknown_isolation_class_is_refused_at_load(tmp_path, value):
+    with pytest.raises(profile.ProfileError, match=r"^isolation .* must be one of runc, gvisor and vm"):
+        profile.load("scout", "nmap", _profile_root(tmp_path, value))
+
+
+def test_a_profile_with_no_isolation_reads_runc(tmp_path):
+    shipped = profile.load("scout", "nmap")
+    assert "isolation" not in shipped.data
+    assert shipped.isolation == profile.DEFAULT_ISOLATION == "runc"
+    assert profile.ISOLATION_CLASSES == ("runc", "gvisor", "vm")
+    # vm parses; the run loop's runtime check, a later step of slice 3.3, refuses it as unavailable.
+    for name in profile.ISOLATION_CLASSES:
+        assert profile.load("scout", "nmap", _profile_root(tmp_path / name, name)).isolation == name

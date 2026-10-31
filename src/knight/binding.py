@@ -55,8 +55,8 @@ import yaml
 from knight import container, images, profile, tools
 
 FORMAT = "knight-exec/1"
-# Every call runs under Docker's default runtime until slice 3.3 adds isolation classes; the class the harness sets
-# then replaces this constant.
+# The class a profile with no `isolation` key runs under (profile.DEFAULT_ISOLATION); a profile that names one hashes
+# its own class.
 ISOLATION = "runc"
 # The class a catalog entry with no `isolation_min` reads as.
 ISOLATION_MIN = "runc"
@@ -143,7 +143,7 @@ def members(
         "image": image,
         "guard_image": guard_image,
         "resolver": lookup,
-        "isolation": ISOLATION,
+        "isolation": str(prof.data.get("isolation", ISOLATION)),
         "network_mode": {"kind": NETWORK_MODE, "port": port},
         "limits": {
             "memory": str(prof.data.get("memory", DEFAULT_MEMORY)),

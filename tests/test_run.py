@@ -607,6 +607,25 @@ def test_a_caller_value_for_exec_sha256_isolation_or_artifact_proofs_is_replaced
     assert scan.call["exec_sha256"] == binding.exec_sha256("scout", "nmap", None, SCAN["inputs"]) != want
 
 
+def test_the_profiles_isolation_class_reaches_the_gate(verified, home, docker, tmp_path, monkeypatch):
+    # Slice 3.3: the gate judges the class the profile names against the catalog minimum, so both asks, before and
+    # after the name lookup, carry it; the caller's value is still replaced, and the call, the record and the claim
+    # keep no class of their own.
+    root = tmp_path / "repo"
+    for name in ("catalog", "profiles", "guard", "nmap"):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    path = root / "profiles" / "scout" / "nmap.yaml"
+    path.write_text(path.read_text(encoding="utf-8") + "isolation: gvisor\n", encoding="utf-8")
+    asked = []
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(dict(call)) or run.gate.Decision(True, []))
+    result = run.execute(dict(SCAN, isolation="vm"), verified[0], verified[2])
+    assert len(asked) == 2 and "resolved_address" in asked[1], asked
+    assert [seen["isolation"] for seen in asked] == ["gvisor", "gvisor"]
+    assert "isolation" not in result.call
+    assert "isolation" not in sealed.body(result.record)["call"]
+
+
 def test_a_call_the_hash_cannot_read_is_refused_before_the_gate(verified, home, docker, monkeypatch):
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: pytest.fail("a call with no exec_sha256 never reaches the gate"))
 

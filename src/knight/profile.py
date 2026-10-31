@@ -58,6 +58,11 @@ DEFAULT_TIMEOUT_SECONDS = 1800
 MAX_INPUT_BYTES = 64 * 1024 * 1024
 DEFAULT_TMP_MB = 16
 MAX_TMP_MB = 1024
+# The isolation class a profile may name, weakest first, the order the gate ranks them in against the
+# catalog's isolation_min. A profile that names none runs under runc, Docker's default runtime. vm parses; the run
+# loop's runtime check, a later step of slice 3.3, refuses it as unavailable.
+DEFAULT_ISOLATION = "runc"
+ISOLATION_CLASSES = ("runc", "gvisor", "vm")
 # What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).
 ESTIMATE_KEYS = {"requests_at_least", "requests_at_most", "more_when", "bytes_out_per_request_max"}
 
@@ -99,6 +104,11 @@ class Profile:
     def tmp_mb(self) -> int:
         """Megabytes of the in-memory /tmp, the tool's only writable place; it counts against the memory limit."""
         return int(self.data.get("tmp_mb", DEFAULT_TMP_MB))
+
+    @property
+    def isolation(self) -> str:
+        """The isolation class the call runs under, which the gate judges against the catalog's minimum for the tool."""
+        return str(self.data.get("isolation", DEFAULT_ISOLATION))
 
     @property
     def timeout_seconds(self) -> int:
@@ -338,6 +348,9 @@ def validate(data: Any, lane: str, tool: str) -> None:
     tmp = data.get("tmp_mb", DEFAULT_TMP_MB)
     if type(tmp) is not int or not 1 <= tmp <= MAX_TMP_MB:
         raise ProfileError(f"tmp_mb {tmp!r} must be a whole number of megabytes from 1 to {MAX_TMP_MB}")
+    isolation = data.get("isolation", DEFAULT_ISOLATION)
+    if not (isinstance(isolation, str) and isolation in ISOLATION_CLASSES):
+        raise ProfileError(f"isolation {isolation!r} must be one of {', '.join(ISOLATION_CLASSES[:-1])} and {ISOLATION_CLASSES[-1]}")
     timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")

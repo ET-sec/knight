@@ -50,6 +50,7 @@ checks_but_approval if {
 	port_ok
 	in_window
 	autonomy_sound
+	isolation_ok
 	replay_ok
 	not target_never_connect
 	not address_never_connect
@@ -138,6 +139,30 @@ port_ok if {
 	one_port_profile
 	valid_port(input.egress_port)
 }
+
+# The isolation class the call runs under: the harness reads it
+# from the profile and hands it over as `isolation`, and a call with none runs
+# under runc, Docker's default runtime. A tool's catalog entry may name the
+# weakest class it may run under in `isolation_min`, and an entry with none,
+# or a tool the catalog does not list, reads runc. A class or minimum the
+# gate does not know is never ok. The profile and the catalog are Knight's own
+# files, so a refusal here is run-wide.
+isolation_rank := {"runc": 0, "gvisor": 1, "vm": 2}
+
+call_isolation := object.get(input, "isolation", "runc")
+
+default isolation_entry := {}
+
+isolation_entry := tools[input.tool]
+
+isolation_floor := object.get(isolation_entry, "isolation_min", "runc")
+
+isolation_names_known if {
+	call_isolation in object.keys(isolation_rank)
+	isolation_floor in object.keys(isolation_rank)
+}
+
+isolation_ok if isolation_rank[call_isolation] >= isolation_rank[isolation_floor]
 
 free_classes := {"recon", "scan", "analyze", "verify"}
 
@@ -1245,6 +1270,18 @@ deny contains msg if {
 }
 
 deny contains msg if {
+	not osint_call
+	isolation_rank[call_isolation] < isolation_rank[isolation_floor]
+	msg := sprintf("isolation %s is below %s's catalog minimum %s", [call_isolation, input.tool, isolation_floor])
+}
+
+deny contains msg if {
+	not osint_call
+	not isolation_names_known
+	msg := sprintf("isolation %v or its catalog minimum %v is not one of the classes runc, gvisor and vm", [call_isolation, isolation_floor])
+}
+
+deny contains msg if {
 	tool_runnable
 	not tools[input.tool].profiles
 	object.get(input, "profile", "") != ""
@@ -1392,6 +1429,13 @@ run_wide if not engagement_matches
 run_wide if not in_window
 
 run_wide if not autonomy_sound
+
+# The isolation class comes from the profile and its minimum from the catalog,
+# both Knight's own files, so no target caused a refusal of either.
+run_wide if {
+	not osint_call
+	not isolation_ok
+}
 
 deny contains msg if {
 	present("target")
