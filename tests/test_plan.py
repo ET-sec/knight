@@ -2436,3 +2436,16 @@ def test_plan_check_says_when_the_chain_went_away_while_the_plan_was_checked(hom
 def test_a_missing_plan_file_is_refused_with_the_reason_in_one_line(home, tmp_path, capsys):
     path = tmp_path / "gone.plan"
     assert refused_line(capsys, path) == f"refuse: cannot read plan {path}: [Errno 2] No such file or directory: '{path}'"
+
+
+def test_plan_key_for_a_closed_chain_without_a_key_gives_the_keystore_refusal_not_the_planning_line(home):
+    # A closed engagement stays halted, so plan.make refuses it before plan_key ever sees it. Called directly, plan_key
+    # leaves a chain with an engagement_closed entry and no key to keystore.ensure, whose refusal names a run.
+    passphrase_custody(home)
+    audit.append("lab-001", audit.CLOSED, {"closed_by": "tester"})
+    with pytest.raises(records.RecordError) as refused:
+        records.plan_key("lab-001", {"engagement": "lab-001"})
+    assert str(refused.value) == ("nothing can be sealed for engagement 'lab-001': engagement lab-001 has no evidence "
+                                  "key, and passphrase custody makes one only with the operator there, never inside a "
+                                  f"run; run: {records.migrate_command('lab-001')}")
+    assert [entry["kind"] for entry in audit.read("lab-001")] == [audit.CLOSED]

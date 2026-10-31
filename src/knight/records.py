@@ -400,9 +400,11 @@ def plan_key(engagement: str, scope: dict[str, Any]) -> list[dict[str, Any]]:
 
     `scope` is the plan's verified scope, after the halt was read; keystore.ensure reads it for the engagement it
     names and its authorization mode, and makes a key only under file custody, so a letter mode scope is refused
-    there. Under passphrase custody an engagement with no key is refused here with a line that names planning, so the
-    plan spends no advisor call and writes nothing to the chain; `write_plan` then only seals with the card. A chain
-    that does not verify is refused as the graph would refuse it. It returns the verified chain it read, before any
+    there. Under passphrase custody an engagement with no key and no engagement_closed entry is refused here with a
+    line that names planning, so the plan spends no advisor call and writes nothing to the chain; `write_plan` then only
+    seals with the card. A closed engagement stays halted, so its plan is refused before it gets here; a chain with an
+    engagement_closed entry and no key that reaches here anyway gets keystore.ensure's own refusal. A chain that does
+    not verify is refused as the graph would refuse it. It returns the verified chain it read, before any
     key entry it made, so the plan refuses claimed work from that same read.
     """
     try:
