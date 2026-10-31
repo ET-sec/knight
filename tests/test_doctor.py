@@ -613,7 +613,10 @@ def test_doctor_warns_without_disk_encryption(home, monkeypatch, platform, verdi
         assert "plaintext at rest" in row.detail and "encrypted disk" in row.detail, row
         for named in ("audit chains", "rendered reports", "approval ledger", "passkey pins", "halt files", "writer cards",
                       "configuration", "any plan an older Knight wrote", "key encryption key of file custody",
-                      "signed scope", "catalog", "plans written since are sealed"):
+                      "signed scope", "catalog", "plans written since are sealed",
+                      "writer cards and configuration", "the catalog and the planner configuration",
+                      "evidence, run records, loot and plans written since are sealed to the engagement's key",
+                      "which is wrapped on the same disk"):
             assert named in row.detail, (named, row)
         assert "chains, plans and reports" not in row.detail, row
         assert "slice 2.1" not in row.detail and "evidence under" not in row.detail, row

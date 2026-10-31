@@ -572,6 +572,8 @@ def read_plan(path: str | Path) -> Any:
     except evidence.EvidenceError as exc:
         raise RecordError(f"{path} is not a sealed plan: {exc}") from exc
     engagement = header.engagement
+    # _read_header refuses such a header first, since evidence.Header checks the id; this stays as defence in depth,
+    # so a name that cannot be a folder never reaches the chain or the key if that check ever loosens.
     if not paths.safe_id(engagement):
         raise RecordError(f"{path} is not a sealed plan: its header names engagement {engagement!r}, which cannot name a folder")
     closed = f"engagement {engagement} is closed; its plans cannot be read"

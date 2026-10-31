@@ -1,9 +1,11 @@
+import contextlib
 import copy
 import errno
 import hashlib
 import os
 import json
 import shutil
+import signal
 from decimal import Decimal
 from pathlib import Path
 
@@ -38,6 +40,22 @@ def keys(tmp_path):
     private, public = tmp_path / "op.key", tmp_path / "op.pub"
     scope.generate_key(private, public)
     return private, public
+
+
+@contextlib.contextmanager
+def no_hang(seconds: int = 20):
+    # A test that puts a pipe where a file belongs: code that opens it and waits for a writer fails the test in
+    # seconds instead of hanging the run.
+    def give_up(*args):
+        raise TimeoutError("waited on a pipe")
+
+    old = signal.signal(signal.SIGALRM, give_up)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def signed(tmp_path, keys, **changes) -> Path:
@@ -966,7 +984,8 @@ def test_a_file_that_is_not_a_sealed_plan_is_refused_in_one_line(home, tmp_path,
         path.mkdir()
     else:
         os.mkfifo(path, 0o600)
-    line = refused_line(capsys, path)
+    with no_hang():
+        line = refused_line(capsys, path)
     if what == "garbage":
         assert line.startswith(f"refuse: {path} is not a sealed plan: "), line
     else:
@@ -1836,7 +1855,7 @@ def test_a_fifo_at_the_plan_path_is_refused_without_hanging(home, tmp_path, keys
     path, _ = plan.write(doc)
     path.unlink()
     os.mkfifo(path, 0o600)
-    with pytest.raises(plan.PlanError, match="not a regular file"):
+    with no_hang(), pytest.raises(plan.PlanError, match="not a regular file"):
         plan.write(doc)
 
 
@@ -2142,3 +2161,278 @@ def test_the_plan_printout_names_the_ports_a_service_scan_will_scan(home, tmp_pa
     path = signed(tmp_path, keys)
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
     assert f"scout/nmap/listed/{TARGET}  ports 3000,8080" in capsys.readouterr().out
+
+
+# --- What the plan writer, the key check and the reader each refuse -----------------
+# Each test below kills a change to the sealed plan code that every earlier test let through.
+
+
+def passphrase_custody(home) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "knight.toml").write_text('[evidence]\ncustody = "passphrase"\n')
+
+
+@needs_opa
+@pytest.mark.parametrize("left", ["another hash", "header relabeled", "grown by a byte", "same length, not a seal"])
+def test_a_file_that_is_not_this_plans_seal_is_refused_even_when_it_is_as_long(home, tmp_path, keys, monkeypatch, left):
+    # The writer judges a file at the plan's name by the chain's hash first, then by its clear header and its length.
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    if left == "another hash":
+        # A genuine seal of this plan, but the chain's entry for the file holds another plaintext's hash.
+        path, _ = plan.write(doc)
+        audit.append("lab-001", decision.PLAN, {"sha256": "0" * 64, "file": path.name, "file_sha256": "f" * 64})
+    else:
+        path = written(doc)
+        blob = path.read_bytes()
+        path.write_bytes({"header relabeled": _relabel_engagement(blob), "grown by a byte": blob + b"x",
+                          "same length, not a seal": b"\0" * len(blob)}[left])
+    no_unwrap(monkeypatch)
+    with pytest.raises(plan.PlanError) as refused:
+        plan.write(doc)
+    assert str(refused.value) == f"{path} exists and holds something other than this plan"
+
+
+@needs_opa
+@pytest.mark.parametrize("swap", ["symlink", "fifo"])
+def test_a_plan_file_swapped_after_the_check_is_not_followed_or_waited_for(home, tmp_path, keys, monkeypatch, swap):
+    # The name is checked, then opened: a link or a pipe swapped in between is refused, never read through or waited on.
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    path = written(doc)
+    blob = path.read_bytes()
+    real = records._plan_hashes
+
+    def swapped(entries, name):
+        found = real(entries, name)
+        path.unlink()
+        if swap == "symlink":
+            copy = tmp_path / "copy.plan"
+            copy.write_bytes(blob)
+            path.symlink_to(copy)
+        else:
+            os.mkfifo(path, 0o600)
+        return found
+
+    monkeypatch.setattr(records, "_plan_hashes", swapped)
+    with no_hang(), pytest.raises(plan.PlanError) as refused:
+        plan.write(doc)
+    assert str(refused.value) == (f"{path} is a symbolic link or cannot be read; refused" if swap == "symlink"
+                                  else f"{path} is not a regular file; refused")
+
+
+@needs_opa
+def test_a_write_cut_short_whose_temporary_file_cannot_be_removed_blocks_nothing(home, tmp_path, keys, monkeypatch):
+    # A temporary file left behind takes a name no plan file takes, and a retry writes under a fresh one; a removal
+    # that fails never hides why the write stopped.
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    folder = records.plans_dir("lab-001")
+    name = records._plan_name(doc)
+
+    def cut(fd):
+        raise KeyboardInterrupt()
+
+    def stuck(*args, **kwargs):
+        raise OSError(errno.EIO, "cannot remove")
+
+    with monkeypatch.context() as m:
+        m.setattr(paths, "flush", cut)
+        m.setattr(os, "unlink", stuck)
+        with pytest.raises(KeyboardInterrupt):
+            plan.write(doc)
+    (left,) = folder.iterdir()
+    assert left.name.startswith(".") and not left.name.endswith(".plan") and left.name != name
+    assert written(doc) == folder / name
+    assert records.read_plan(folder / name) == doc
+
+
+@needs_opa
+def test_a_file_already_at_the_temporary_name_is_not_written_over(home, tmp_path, keys, monkeypatch):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    folder = records.plans_dir("lab-001")
+    name = records._plan_name(doc)
+    monkeypatch.setattr(records.secrets, "token_hex", lambda n: "ab" * n)
+    folder.mkdir(mode=0o700)
+    theirs = folder / f".{name.removesuffix('.plan')}.{'ab' * 8}.part"
+    theirs.write_bytes(b"THEIRS")
+    with pytest.raises(plan.PlanError):
+        plan.write(doc)
+    assert theirs.read_bytes() == b"THEIRS" and not (folder / name).exists()
+
+
+def test_plan_key_names_a_chain_lock_that_runs_out(home, monkeypatch):
+    def busy(engagement):
+        raise audit.LockTimeout("the chain was still locked")
+
+    monkeypatch.setattr(audit, "entries", busy)
+    with pytest.raises(records.RecordError) as refused:
+        records.plan_key("lab-001", {"engagement": "lab-001"})
+    assert str(refused.value) == "audit chain for 'lab-001' cannot be read: the chain was still locked"
+
+
+@pytest.mark.parametrize("failure", [audit.AuditError("the chain is busy"), keystore.KeystoreError("no card")])
+def test_plan_key_turns_what_ensure_raises_into_one_refusal(home, monkeypatch, failure):
+    def ensure(engagement, *, scope):
+        raise failure
+
+    monkeypatch.setattr(keystore, "ensure", ensure)
+    with pytest.raises(records.RecordError) as refused:
+        records.plan_key("lab-001", {"engagement": "lab-001"})
+    assert str(refused.value) == f"nothing can be sealed for engagement 'lab-001': {failure}"
+
+
+def test_plan_key_for_a_scope_of_another_engagement_names_that_scope_not_the_missing_key(home):
+    passphrase_custody(home)
+    with pytest.raises(records.RecordError, match="its verified scope is for 'lab-002'"):
+        records.plan_key("lab-001", {"engagement": "lab-002"})
+
+
+def test_plan_key_for_an_unmigrated_engagement_gives_the_migrate_command_under_passphrase_custody(home):
+    passphrase_custody(home)
+    folder = records.home() / "runs" / "r1"
+    folder.mkdir(parents=True)
+    (folder / "old.json").write_bytes(b"{}")
+    audit.append("lab-009", "call", {"status": "done", "run_id": "r1", "target": "h", "evidence_sha256": None,
+                                     "record": "old.json", "record_sha256": "0" * 64})
+    with pytest.raises(records.RecordError) as refused:
+        records.plan_key("lab-009", {"engagement": "lab-009"})
+    assert records.migrate_refusal("lab-009") in str(refused.value)
+    assert "never while planning" not in str(refused.value)
+
+
+def test_a_plan_outside_its_window_makes_no_key(home, tmp_path, keys):
+    path = signed(tmp_path, keys, window={"start": "2020-01-01T00:00:00Z", "end": "2020-12-31T23:59:59Z"})
+    with pytest.raises(plan.PlanError, match="outside the signed window"):
+        plan.make("lab-001", path, keys[1])
+    assert audit.read("lab-001") == []
+    assert not records.engagement_dir("lab-001").exists()
+
+
+@pytest.mark.parametrize("bad", ["not a hash", "UPPER"])
+def test_a_plan_entry_with_a_malformed_hash_names_nothing(home, tmp_path, capsys, bad):
+    card = sealed.key("lab-001")
+    path = tmp_path / "x.plan"
+    path.write_bytes(records._seal(card, records.PLAN, b"{}"))
+    sha = hashlib.sha256(b"{}").hexdigest()
+    audit.append("lab-001", decision.PLAN, {"sha256": "0" * 64, "file": path.name,
+                                            "file_sha256": sha.upper() if bad == "UPPER" else bad})
+    assert refused_line(capsys, path) == (f"refuse: {path} does not open: no plan entry in lab-001's chain names this "
+                                          "file; it was never recorded, or was renamed")
+
+
+@needs_opa
+def test_an_entry_of_another_kind_that_names_the_file_does_not_name_a_plan(home, tmp_path, keys, capsys):
+    # Only a `plan` entry vouches for a plan file: another kind of entry with the same fields opens nothing and keeps
+    # nothing, whatever hash it holds.
+    scan("top100")
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    path, _ = plan.write(doc)
+    audit.append("lab-001", "note", {"file": path.name, "file_sha256": hashlib.sha256(records.plan_bytes(doc)).hexdigest()})
+    assert refused_line(capsys, path) == (f"refuse: {path} does not open: no plan entry in lab-001's chain names this "
+                                          "file; it was never recorded, or was renamed")
+    with pytest.raises(plan.PlanError, match="no plan entry in lab-001's chain names it"):
+        plan.write(doc)
+
+
+@pytest.mark.parametrize("gone", ["chain", "marker"])
+@needs_opa
+def test_a_closed_engagement_is_closed_with_only_one_of_its_two_marks(home, tmp_path, keys, capsys, gone):
+    # Close leaves a closed marker and an engagement_closed entry; either one alone still refuses the plan as closed.
+    scan("top100")
+    record = planned_record(tmp_path, keys, capsys)
+    kept = tmp_path / "kept" / record.name
+    kept.parent.mkdir()
+    shutil.copy(record, kept)
+    audit.halt("lab-001", "closing", "tester")
+    assert cli.main(["engagement", "close", "lab-001", "--scope", str(tmp_path / "scope.yaml"), "--key", str(keys[0]),
+                     "--pub", str(keys[1])]) == 0
+    capsys.readouterr()
+    (audit.chain_path("lab-001") if gone == "chain" else audit.closed_path("lab-001")).unlink()
+    records.forget()
+    assert refused_line(capsys, kept) == "refuse: engagement lab-001 is closed; its plans cannot be read"
+
+
+def test_a_plan_whose_custody_cannot_be_read_says_unknown_custody(home, tmp_path, capsys, monkeypatch):
+    path = named(tmp_path / "x.plan", records.PLAN, b"{}")
+    records.forget()
+
+    def unwrapped(engagement, custody):
+        raise keystore.KeystoreError("no way")
+
+    def gone(*args):
+        raise keystore.KeystoreError("custody unknown")
+
+    monkeypatch.setattr(keystore, "unwrapped", unwrapped)
+    monkeypatch.setattr(keystore, "custody_of", gone)
+    assert refused_line(capsys, path).startswith("refuse: the plan for lab-001 is sealed and its key is not available "
+                                                 "here (unknown custody): ")
+
+
+def test_a_sealed_plan_nested_past_the_parser_is_refused_in_one_line(home, tmp_path, capsys):
+    path = named(tmp_path / "x.plan", records.PLAN, b"[" * 100000)
+    assert refused_line(capsys, path).startswith(f"refuse: cannot read plan {path}: ")
+
+
+@pytest.mark.parametrize("what", ["directory", "fifo"])
+def test_a_refused_plan_path_leaves_no_descriptor_open(home, tmp_path, capsys, monkeypatch, what):
+    path = tmp_path / "x.plan"
+    path.mkdir() if what == "directory" else os.mkfifo(path, 0o600)
+    opened = []
+    real = os.open
+
+    def spy(p, *args, **kwargs):
+        fd = real(p, *args, **kwargs)
+        if str(p) == str(path):
+            opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(os, "open", spy)
+    with no_hang():
+        refused_line(capsys, path)
+    monkeypatch.undo()
+    assert opened
+    for fd in opened:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+@needs_opa
+def test_the_plan_file_is_whole_on_disk_when_it_is_flushed_whatever_the_buffer_size(home, tmp_path, keys, monkeypatch):
+    # A buffer larger than the plan holds the whole write; the writer empties it itself before it asks the disk to
+    # flush the file.
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    seen = []
+    real_fdopen, real_flush = os.fdopen, paths.flush
+    monkeypatch.setattr(os, "fdopen", lambda fd, mode="r", *a, **k: real_fdopen(fd, mode, 1 << 20))
+
+    def flush(fd):
+        seen.append(os.fstat(fd).st_size)
+        real_flush(fd)
+
+    monkeypatch.setattr(paths, "flush", flush)
+    path, _ = plan.write(doc)
+    assert seen[0] == path.stat().st_size > 0
+
+
+def test_a_plan_made_while_its_chain_is_still_absent_is_headless_and_empty(home, tmp_path, keys, monkeypatch):
+    # plan_key makes the chain's first entry before the plan reads it, so only a race leaves no chain here.
+    monkeypatch.setattr(records, "plan_key", lambda engagement, verified: [])
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    recorded = doc["recorded"]
+    assert recorded["chain_head"] is None
+    assert recorded["graph"] == {"nodes": [], "edges": []} and recorded["done"] == [] and recorded["failed"] == []
+    assert audit.read("lab-001") == []
+
+
+@needs_opa
+def test_plan_check_says_when_the_chain_went_away_while_the_plan_was_checked(home, tmp_path, keys, capsys, monkeypatch):
+    scan("top100")
+    record = planned_record(tmp_path, keys, capsys)
+    monkeypatch.setattr(plan, "against_chain", lambda doc: None)
+    assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
+    out = capsys.readouterr().out
+    assert "note: the audit chain for this engagement went away while the plan was checked" in out
+    assert "only against the plan's own hashes" in out and "match the audit chain" not in out
+
+
+def test_a_missing_plan_file_is_refused_with_the_reason_in_one_line(home, tmp_path, capsys):
+    path = tmp_path / "gone.plan"
+    assert refused_line(capsys, path) == f"refuse: cannot read plan {path}: [Errno 2] No such file or directory: '{path}'"

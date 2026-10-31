@@ -25,6 +25,10 @@ def test_the_data_handling_template_says_what_sealing_covers_and_what_it_leaves(
     assert "Notice (2026-10-31)" in notice and "plan file" in notice and "slice 2.2" in notice
     later = notice.split("**Notice (2026-10-31):**", 1)[1]
     assert "sealed to the engagement's key" in later and "written before slice 2.2" in later and "audit chain" in later
+    for item in ("not readable on disk", "`knight engagement close` removes it with the engagement's sealed store", "decision 0022",
+                 "SHA-256 of the sealed plan", "`knight plan --json`", "`--calls-out`", "the rendered reports",
+                 "`knight engagement close` names as kept", "Keep the Knight home on an encrypted disk"):
+        assert item in later, item
     # Retention and destruction name close, and the copies close cannot reach are still deleted by hand.
     retention = data.split("## 6. Retention", 1)[1].split("## 7.", 1)[0]
     for item in ("Raw evidence", "Traffic captures"):
