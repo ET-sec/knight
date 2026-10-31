@@ -148,7 +148,7 @@ def test_an_advisor_candidate_carries_the_exec_sha256_the_harness_computes(tmp_p
 def test_an_advisor_proposed_rank_runs_through_the_harness_without_plan_again(home, tmp_path, keys, docker):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job(why="a full service scan of the top 1000 ports")))
-    decision.record_plan(doc, plan.write(doc).name, notes.for_plan(doc))
+    decision.record_plan(doc, plan.write(doc)[0].name, notes.for_plan(doc))
     (adv,) = advisor_candidates(doc)
     (call,) = [c for c in plan.calls(doc, "r9") if c["rank"] == adv["rank"]]
     result = run.execute(call, scope.verify(tmp_path / "scope.yaml", keys[1]), keys[1])
@@ -395,7 +395,7 @@ def test_a_first_plan_under_passphrase_custody_is_refused_before_the_advisor_is_
 def test_check_reproduces_an_advised_plan_byte_for_byte_with_no_model_call(tmp_path, keys, monkeypatch, capsys):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job(), job(inputs={"port_profile": "listed", "ports": []})))
-    path = plan.write(doc)
+    path, _ = plan.write(doc)
     decision.record_plan(doc, path.name, notes.for_plan(doc))
     monkeypatch.setattr(providers, "send", no_model)
     stored = records.read_plan(path)
@@ -452,7 +452,7 @@ def test_the_advisor_reply_is_sealed_in_the_plan_file(tmp_path, keys):
     why = "a reason the model gave that only the plan file keeps"
     doc = make(tmp_path, keys, gemma_says(job(why=why)))
     assert why in json.dumps(doc)
-    path = plan.write(doc)
+    path, _ = plan.write(doc)
     decision.record_plan(doc, path.name, notes.for_plan(doc))
     assert why.encode() not in path.read_bytes()
     assert records.read_plan(path) == doc
@@ -466,7 +466,7 @@ def test_the_advisor_reply_is_sealed_in_the_plan_file(tmp_path, keys):
 def test_a_planted_proposal_with_no_advisor_record_does_not_reproduce(tmp_path, keys):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job()))
-    path = plan.write(doc)
+    path, _ = plan.write(doc)
     decision.record_plan(doc, path.name, notes.for_plan(doc))
     forged = copy.deepcopy(doc)
     del forged["recorded"]["advisor"]
@@ -521,7 +521,7 @@ def test_a_catalog_change_after_an_advised_plan_says_plan_again_and_not_forgery(
 def test_advisor_entries_in_the_chain_never_make_a_plan_stale(tmp_path, keys):
     sweep()
     first = make(tmp_path, keys, gemma_says(job()))
-    path = plan.write(first)
+    path, _ = plan.write(first)
     decision.record_plan(first, path.name, {})
     # A second plan spends a second advisor call; the first plan is still current.
     second = make(tmp_path, keys, gemma_says(job()))
@@ -815,7 +815,7 @@ def model_clients_after(code):
 def test_knight_run_and_checking_an_unadvised_plan_never_load_a_model_client(tmp_path, keys):
     sweep()
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    path = plan.write(doc)
+    path, _ = plan.write(doc)
     decision.record_plan(doc, path.name, notes.for_plan(doc))
     # knight run's import path: the command line and the harness, as far as its parser.
     run_path = "from knight import cli, run, dispatch\ntry:\n    cli.main(['run', '--help'])\nexcept SystemExit:\n    pass"
@@ -833,7 +833,7 @@ def test_knight_run_and_checking_an_unadvised_plan_never_load_a_model_client(tmp
 def test_checking_an_advised_plan_reads_its_reply_again_without_a_model_client(tmp_path, keys):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job()))
-    path = plan.write(doc)
+    path, _ = plan.write(doc)
     decision.record_plan(doc, path.name, notes.for_plan(doc))
     check = f"from knight import cli\nassert cli.main(['plan', '--check', {str(path)!r}, '--pub', {str(keys[1])!r}]) == 0"
     # advisor.py parses the recorded reply again; nothing that could reach a model is loaded.

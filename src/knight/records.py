@@ -395,14 +395,15 @@ def _plan_kept(folder_fd: int, name: str, path: Path, engagement: str, data: byt
     return path
 
 
-def plan_key(engagement: str, scope: dict[str, Any]) -> None:
+def plan_key(engagement: str, scope: dict[str, Any]) -> list[dict[str, Any]]:
     """Make sure `engagement` has an evidence key, or make it, before a plan reads the chain or asks the advisor.
 
     `scope` is the plan's verified scope, after the halt was read; keystore.ensure reads it for the engagement it
     names and its authorization mode, and makes a key only under file custody, so a letter mode scope is refused
     there. Under passphrase custody an engagement with no key is refused here with a line that names planning, so the
     plan spends no advisor call and writes nothing to the chain; `write_plan` then only seals with the card. A chain
-    that does not verify is refused as the graph would refuse it.
+    that does not verify is refused as the graph would refuse it. It returns the verified chain it read, before any
+    key entry it made, so the plan refuses claimed work from that same read.
     """
     try:
         entries = audit.entries(engagement)
@@ -422,11 +423,13 @@ def plan_key(engagement: str, scope: dict[str, Any]) -> None:
         keystore.ensure(engagement, scope=scope)
     except (keystore.KeystoreError, audit.AuditError) as exc:
         raise RecordError(f"nothing can be sealed for engagement {engagement!r}: {exc}") from exc
+    return entries
 
 
-def write_plan(doc: dict[str, Any]) -> Path:
+def write_plan(doc: dict[str, Any]) -> tuple[Path, tuple[int, int] | None]:
     """Keep the plan sealed to its engagement's key under its hashes. The same plan is stored once; a different file at
-    that path is refused.
+    that path is refused. It returns the path, and the device and inode of the file this call linked there, or None
+    when the plan was there already, so `remove_plan` can take back only this call's file when its record is refused.
 
     It seals with the writer card and never unwraps a key; the key was made, or found, before the plan was
     (`plan_key`), and an engagement with none here is refused. The plan is sealed in memory first, then
@@ -458,7 +461,7 @@ def write_plan(doc: dict[str, Any]) -> Path:
         except FileNotFoundError:
             pass
         else:
-            return _plan_kept(at, name, path, engagement, data, blob)
+            return _plan_kept(at, name, path, engagement, data, blob), None
         # A name no plan file takes: a dot first, and no .plan suffix.
         temp = f".{name.removesuffix('.plan')}.{secrets.token_hex(8)}.part"
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=at)
@@ -468,6 +471,7 @@ def write_plan(doc: dict[str, Any]) -> Path:
                     fh.write(blob)
                     fh.flush()
                     paths.flush(fh.fileno())
+                    made = os.fstat(fh.fileno())
                 os.link(temp, name, src_dir_fd=at, dst_dir_fd=at, follow_symlinks=False)
             finally:
                 try:
@@ -476,14 +480,46 @@ def write_plan(doc: dict[str, Any]) -> Path:
                     pass
         except FileExistsError:
             # Another plan run linked the same name between the check above and this link.
-            return _plan_kept(at, name, path, engagement, data, blob)
+            return _plan_kept(at, name, path, engagement, data, blob), None
         paths.flush(at)
     except OSError as exc:
         raise RecordError(f"cannot write {path}: {exc}") from exc
     finally:
         for fd in fds:
             os.close(fd)
-    return path
+    return path, (made.st_dev, made.st_ino)
+
+
+def remove_plan(engagement: str, name: str, made: tuple[int, int]) -> bool:
+    """Remove the plan file `write_plan` linked at `name` in this process, once its record was refused, so the next plan
+    is judged afresh and not by a file no entry names. True when it was removed.
+
+    Only that file goes: the name must still hold the device and inode `write_plan` returned, and no verified `plan`
+    entry may name it, since the same plan recorded by another run keeps its file. The folders are opened as
+    `write_plan` opens them, never through a symbolic link, and none is made. Anything else, a chain that cannot be
+    read included, leaves the file where it is.
+    """
+    folder = plans_dir(engagement)
+    fds: list[int] = []
+    try:
+        fds.append(os.open(home(), os.O_RDONLY | os.O_DIRECTORY))
+        for level in (folder.parent.parent, folder.parent, folder):
+            fds.append(os.open(level.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+        at = fds[-1]
+        there = os.stat(name, dir_fd=at, follow_symlinks=False)
+        if (there.st_dev, there.st_ino) != made or _plan_hashes(chain(engagement), name):
+            return False
+        os.unlink(name, dir_fd=at)
+        try:
+            paths.flush(at)
+        except OSError:
+            pass
+    except (OSError, RecordError):
+        return False
+    finally:
+        for fd in fds:
+            os.close(fd)
+    return True
 
 
 def _plan_closed(engagement: str, entries: list[dict[str, Any]] | None = None) -> bool:

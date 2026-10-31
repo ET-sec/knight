@@ -750,7 +750,7 @@ def planned_record(tmp_path, keys, capsys, **changes) -> Path:
 
 def written(doc) -> Path:
     """Write a plan the way `knight plan` does, sealed and then named by its record in the chain, so it can be read."""
-    path = plan.write(doc)
+    path, _ = plan.write(doc)
     decision.record_plan(doc, path.name)
     return path
 
@@ -1038,7 +1038,7 @@ def test_the_same_plan_again_unwraps_no_key_and_writes_nothing(home, tmp_path, k
     path = written(doc)
     before = path.read_bytes(), sorted(p.name for p in path.parent.iterdir()), path.stat().st_mtime_ns
     no_unwrap(monkeypatch)
-    assert plan.write(doc) == path
+    assert plan.write(doc) == (path, None)
     assert (path.read_bytes(), sorted(p.name for p in path.parent.iterdir()), path.stat().st_mtime_ns) == before
 
 
@@ -1062,7 +1062,7 @@ def test_a_plan_file_no_chain_entry_names_is_refused_without_unwrapping(home, tm
     # Written and never recorded (record_plan refused, or the process stopped between the two), or another plan run is
     # recording it now: the writer cannot tell which without the key, so it refuses and names the file to remove.
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    path = plan.write(doc)
+    path, _ = plan.write(doc)
     blob = path.read_bytes()
     no_unwrap(monkeypatch)
     with pytest.raises(plan.PlanError) as refused:
@@ -1112,7 +1112,7 @@ def test_a_plan_file_another_run_links_first_is_judged_by_the_chain(home, tmp_pa
         m.setattr(os, "link", racing(os.link))
         m.setattr(os, "rename", racing(os.rename))
         if theirs == "this plan":
-            assert plan.write(doc) == path
+            assert plan.write(doc) == (path, None)
         else:
             with pytest.raises(plan.PlanError) as refused:
                 plan.write(doc)
@@ -1186,8 +1186,10 @@ def test_a_plan_file_and_its_folder_are_flushed(home, tmp_path, keys, monkeypatc
 
     monkeypatch.setattr(paths, "flush", flush)
     monkeypatch.setattr(paths, "fsync_dir", fsync_dir)
-    assert plan.write(doc) == path
+    there, made = plan.write(doc)
     st = path.stat()
+    # This call made the file at the plan's name, and says which file that is.
+    assert there == path and made == (st.st_dev, st.st_ino)
     # The file is flushed whole, after the write and before it takes the plan's name.
     assert (st.st_ino, st.st_size, False) in flushed
     # The folder is flushed through the descriptor the writer holds, once the name is in place, and never reopened by path.
@@ -1232,7 +1234,7 @@ def test_the_first_plan_key_is_made_from_the_scope_that_verified(home, tmp_path,
     def handed(engagement, verified):
         # Checked before the key is made, so a scope read from the file fails here and makes nothing.
         assert verified.get("authorization") == letter, verified.get("authorization")
-        plan_key(engagement, verified)
+        return plan_key(engagement, verified)
 
     monkeypatch.setattr(records, "plan_key", handed)
     with pytest.raises(plan.PlanError, match="file custody is refused for a letter mode scope"):
@@ -1461,10 +1463,10 @@ def test_a_score_too_large_to_hold_is_refused():
 @needs_opa
 def test_the_same_scope_signed_with_a_new_key_is_stored_beside_the_first(home, tmp_path, keys):
     path = signed(tmp_path, keys)
-    first = plan.write(plan.make("lab-001", path, keys[1]))
+    first, _ = plan.write(plan.make("lab-001", path, keys[1]))
     scope.generate_key(tmp_path / "k2", tmp_path / "p2")
     scope.sign(path, tmp_path / "k2")
-    second = plan.write(plan.make("lab-001", path, tmp_path / "p2"))
+    second, _ = plan.write(plan.make("lab-001", path, tmp_path / "p2"))
     assert first != second and first.name[:64] == second.name[:64]
 
 
@@ -1488,7 +1490,7 @@ def test_symlinks_and_shared_folders_are_refused_for_plans(home, tmp_path, keys)
     with pytest.raises(plan.PlanError, match="symbolic link"):
         plan.write(doc)
     folder.unlink()
-    path = plan.write(doc)
+    path, _ = plan.write(doc)
     path.unlink()
     path.symlink_to(tmp_path / "dangling")
     with pytest.raises(plan.PlanError, match="symbolic link"):
@@ -1781,7 +1783,7 @@ def test_targets_the_gate_never_accepts_as_one_host_are_skipped():
 @needs_opa
 def test_a_fifo_at_the_plan_path_is_refused_without_hanging(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    path = plan.write(doc)
+    path, _ = plan.write(doc)
     path.unlink()
     os.mkfifo(path, 0o600)
     with pytest.raises(plan.PlanError, match="not a regular file"):

@@ -2964,8 +2964,12 @@ def test_a_call_refused_at_the_commit_leaves_the_claim_of_the_call_that_won_its_
     entry = _calls()[-1]
     assert entry["claim_refused"] is True and entry["start_entry"] is None and entry["plan"] == {"sha256": doc["sha256"], "rank": 1}
     assert fake.tools == [] and [c["seq"] for c in decision.open_claims(audit.read("lab-001"))] == [won[0]["seq"]]
-    with pytest.raises(decision.DecisionError, match=f"claimed work is still running \\(entry {won[0]['seq']}\\)"):
-        decision.record_plan(plan.make("lab-001", verified[3], verified[2]), "p2.json")
+    # The winner's claim is still open, so a new plan is refused before it is made, and a record of one made earlier too.
+    running = f"claimed work is still running \\(entry {won[0]['seq']}\\)"
+    with pytest.raises(plan.PlanError, match=running):
+        plan.make("lab-001", verified[3], verified[2])
+    with pytest.raises(decision.DecisionError, match=running):
+        decision.record_plan(doc, "p2.json")
 
 
 # --- Every call carries a call id in its names and labels, and one commit takes one outcome ---------

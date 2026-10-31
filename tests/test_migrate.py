@@ -108,7 +108,7 @@ def test_migration_keeps_graph_findings_and_plan_check_identical(home, tmp_path,
         # A plan refuses an engagement that has not migrated before it reads anything, because its file
         # could not be sealed; the plan made here is the one the plaintext records gave, so that check is skipped.
         with monkeypatch.context() as patched:
-            patched.setattr(records, "plan_key", lambda engagement, verified: None)
+            patched.setattr(records, "plan_key", lambda engagement, verified: [])
             doc = plan.make(ENGAGEMENT, signed(tmp_path, keys), keys[1])
     head = before["chain_head"]["seq"]
     assert before["nodes"] and found and facts

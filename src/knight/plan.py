@@ -737,9 +737,14 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     # The key the plan file is sealed to, made or refused before the chain is read and before the advisor is asked,
     # from the verified scope alone, so a refusal here spends no model call and appends nothing.
     try:
-        records.plan_key(engagement, verified)
+        entries = records.plan_key(engagement, verified)
     except records.RecordError as exc:
         raise PlanError(str(exc)) from exc
+    # A job still running is not yet a fact, so a plan made now would propose it again: refused from the chain the key
+    # check verified, before the advisor is asked and before a plan file is written. record_plan checks again.
+    running = decision.claimed_work(entries)
+    if running:
+        raise PlanError(running)
     prover = authorize.Prover()
     if prover.internal(verified):
         # The administrator's list goes into the chain when it changed, before the plan reads the chain's head, so
@@ -865,8 +870,11 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
     return {"policy_sha256": policy_sha256(), "candidates_allowed": len(doc["candidates"]) - len(needs), "needs_signature": needs, "opa": binary}
 
 
-def write(doc: dict[str, Any]) -> Path:
-    """Keep the plan sealed under its engagement's key and its hashes, through records.write_plan, the one plan writer."""
+def write(doc: dict[str, Any]) -> tuple[Path, tuple[int, int] | None]:
+    """Keep the plan sealed under its engagement's key and its hashes, through records.write_plan, the one plan writer.
+
+    It returns what write_plan returns: the path, and the device and inode of the file this call made there, or None.
+    """
     try:
         return records.write_plan(doc)
     except records.RecordError as exc:

@@ -1259,13 +1259,18 @@ def _plan(args: argparse.Namespace) -> int:
     from knight import advisor, consult
 
     doc = consult.make_plan(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None)
-    path = plan.write(doc)
-    # The decision review as rules: written into the record, never a reason to stop.
-    review = notes.for_plan(doc)
+    path, made = plan.write(doc)
     try:
+        # The decision review as rules: written into the record, never a reason to stop.
+        review = notes.for_plan(doc)
         entry = decision.record_plan(doc, path.name, review)
-    except decision.DecisionError as exc:
-        raise plan.PlanError(str(exc)) from exc
+    except BaseException as exc:
+        if made is not None:
+            # No entry names the file this run made, so it goes, and the next plan is judged afresh, not by a file left here.
+            records.remove_plan(doc["engagement"], path.name, made)
+        if isinstance(exc, decision.DecisionError):
+            raise plan.PlanError(str(exc)) from exc
+        raise
     if args.calls_out:
         try:
             with Path(args.calls_out).open("x", encoding="utf-8") as fh:

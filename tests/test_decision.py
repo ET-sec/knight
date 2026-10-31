@@ -12,7 +12,7 @@ from opabin import needs_opa
 import dockerargv
 import planfile
 import sealed
-from knight import audit, binding, cli, decision, gate, plan, run, scope, records
+from knight import audit, binding, cli, decision, gate, notes, plan, run, scope, records
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -671,6 +671,96 @@ def test_planning_refused_by_an_open_claim_says_its_halt_must_reach_the_claims_d
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
     err = capsys.readouterr().err
     assert f"claimed work is still running (entry 2); wait for it to finish, or halt once the Docker daemon it runs on (test at {DAEMON['host']}) answers, then plan again" in err
+
+
+def test_planning_while_claimed_work_runs_names_the_claim_every_time_and_leaves_no_plan_file(home, tmp_path, keys, capsys, monkeypatch):
+    # Failed before its fix: the plan file was written before record_plan refused the claimed work,
+    # so the next identical plan found that file at its name and refused it as a write cut short, hiding the claim.
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    claimed = committed(doc["sha256"], 1, 1)
+    folder = records.plans_dir("lab-001")
+    before = sorted(p.name for p in folder.iterdir())
+    for _ in range(2):
+        assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
+        said = capsys.readouterr()
+        assert said.out == ""
+        assert said.err.splitlines() == [f"refuse: claimed work is still running (entry {claimed['seq']}); wait for it to "
+                                         f"finish, or halt once the Docker daemon it runs on (test at {DAEMON['host']}) "
+                                         "answers, then plan again"]
+        assert sorted(p.name for p in folder.iterdir()) == before
+    # Refused from the chain the key check read, before the gate or the advisor is asked about any candidate.
+
+    def asked(*args, **kwargs):
+        raise AssertionError("the gate was asked about a plan that claimed work refuses")
+
+    monkeypatch.setattr(plan, "preflight", asked)
+    with pytest.raises(plan.PlanError, match=r"claimed work is still running \(entry "):
+        plan.make("lab-001", path, keys[1])
+
+
+def test_a_plan_whose_record_is_refused_leaves_no_plan_file_and_the_next_plan_writes_its_own(home, tmp_path, keys, capsys, monkeypatch):
+    # Failed before its fix: a plan file the chain refused to record stayed at its name, which no
+    # entry names, so only a person removing it by hand could tell it from another run's file.
+    path = signed(tmp_path, keys)
+    folder = records.plans_dir("lab-001")
+    real = notes.for_plan
+
+    def moved(doc, *args, **kwargs):
+        # Another writer's entry lands after the plan's head, between the plan file and its record.
+        audit.append("lab-001", "note", {"by": "another writer"})
+        return real(doc, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(notes, "for_plan", moved)
+        assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
+    said = capsys.readouterr()
+    (line,) = said.err.splitlines()
+    assert line.startswith("refuse: the plan was not recorded: the audit chain moved while planning (entry ") and line.endswith(": note); plan again"), line
+    assert list(folder.iterdir()) == []
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
+    record = Path(capsys.readouterr().out.split("\nrecord: ")[1].split()[0])
+    assert [p.name for p in folder.iterdir()] == [record.name]
+    assert records.read_plan(record)["engagement"] == "lab-001"
+
+
+def test_a_plan_file_another_run_made_stays_when_this_runs_record_is_refused(home, tmp_path, keys, capsys, monkeypatch):
+    # The same plan, already sealed and recorded by another run: this run writes nothing, so its refused record removes
+    # nothing either, and the other run's plan still opens.
+    path = signed(tmp_path, keys)
+    doc = plan.make("lab-001", path, keys[1])
+    kept, made = plan.write(doc)
+    assert made is not None
+    decision.record_plan(doc, kept.name)
+    # Another writer's entry after both, so this run's record of the same plan is refused as the chain having moved.
+    audit.append("lab-001", "note", {"by": "another writer"})
+    blob = kept.read_bytes()
+    from knight import consult
+
+    monkeypatch.setattr(consult, "make_plan", lambda *args, **kwargs: doc)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
+    assert "the audit chain moved while planning" in capsys.readouterr().err
+    assert [p.name for p in kept.parent.iterdir()] == [kept.name] and kept.read_bytes() == blob
+    assert records.read_plan(kept) == doc
+
+
+@pytest.mark.parametrize("there", ["another file", "a recorded plan"])
+def test_removing_a_plan_file_leaves_anything_but_the_unrecorded_file_this_run_made(home, tmp_path, keys, there):
+    # records.remove_plan takes only the file write_plan reported making: another file now at the name, or a file a
+    # verified plan entry names, is left as it is.
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    path, made = plan.write(doc)
+    if there == "another file":
+        # Made before the plan file goes, so it cannot be given the same inode.
+        theirs = path.with_name("theirs.part")
+        theirs.write_bytes(b"THEIRS")
+        os.replace(theirs, path)
+    else:
+        decision.record_plan(doc, path.name)
+    blob = path.read_bytes()
+    assert records.remove_plan("lab-001", path.name, made) is False
+    assert path.read_bytes() == blob
+    if there == "a recorded plan":
+        assert records.read_plan(path) == doc
 
 
 def test_a_claim_whose_call_was_not_stopped_stays_open_until_a_halt(home, tmp_path, keys, capsys):
