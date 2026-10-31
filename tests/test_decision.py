@@ -763,6 +763,53 @@ def test_removing_a_plan_file_leaves_anything_but_the_unrecorded_file_this_run_m
         assert records.read_plan(path) == doc
 
 
+def test_removing_a_plan_file_never_follows_a_symlinked_plans_folder(home, tmp_path, keys):
+    # A remove_plan that opened the folders without O_NOFOLLOW passed every test before this one.
+    # The plans folder moved to a sibling and a symbolic link at its old path: the unrecorded file this run made is
+    # reached only through the link, so it stays.
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    path, made = plan.write(doc)
+    assert made is not None
+    blob = path.read_bytes()
+    folder = path.parent
+    elsewhere = folder.with_name("elsewhere")
+    folder.rename(elsewhere)
+    folder.symlink_to(elsewhere)
+    assert records.remove_plan("lab-001", path.name, made) is False
+    assert (elsewhere / path.name).read_bytes() == blob
+    # The same file at the real folder, still unrecorded, is removed: only the link kept it.
+    folder.unlink()
+    elsewhere.rename(folder)
+    assert records.remove_plan("lab-001", path.name, made) is True
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("stop", [audit.AuditError("the chain cannot be read"), KeyboardInterrupt()], ids=["AuditError", "KeyboardInterrupt"])
+def test_a_plan_cut_short_by_any_exception_before_its_record_leaves_no_plan_file(home, tmp_path, keys, capsys, monkeypatch, stop):
+    # A knight plan that removed the file it made only when the record was refused with a
+    # DecisionError passed every test before this one. Any other exception between the file and its record leaves no
+    # file either, and still reaches the caller as it did: an AuditError as the one refusal line, an interrupt raised
+    # again.
+    path = signed(tmp_path, keys)
+    folder = records.plans_dir("lab-001")
+
+    def stopped(*args, **kwargs):
+        raise stop
+
+    monkeypatch.setattr(notes, "for_plan", stopped)
+    argv = ["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]
+    if isinstance(stop, KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            cli.main(argv)
+        assert capsys.readouterr().err == ""
+    else:
+        assert cli.main(argv) == 2
+        assert capsys.readouterr().err.splitlines() == ["refuse: the chain cannot be read"]
+    assert folder.is_dir()
+    assert [p.name for p in folder.iterdir() if p.suffix == ".plan"] == []
+    assert "plan" not in kinds()
+
+
 def test_a_claim_whose_call_was_not_stopped_stays_open_until_a_halt(home, tmp_path, keys, capsys):
     # Failed before its fix: a call entry closed its claim even when it said a container of the call may
     # still run, so a new plan could fire the same job again while the first container ran.
