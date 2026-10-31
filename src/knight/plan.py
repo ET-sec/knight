@@ -33,10 +33,11 @@ order is total.
 A plan file is sealed to its engagement's key and written and read only by
 records.py (`write_plan`, `read_plan`), so the recorded scope and its
 signature, the graph facts, the jobs done and failed, the weights and the
-advisor's reply are not readable on disk. The plan hash is over the plaintext
-document, so sealing changes no plan hash, and `check` works on the document
-`read_plan` returns. The chain's `plan` entry, which names every candidate, and
-the output of `knight plan --json` and `--calls-out` stay plaintext.
+advisor's reply are not readable on disk. The plan hash is over the document
+without its `sha256` and `recorded` fields, so sealing changes no plan hash, and
+`check` works on the document `read_plan` returns. The chain's `plan` entry keeps
+the SHA-256 of the whole document as `file_sha256`; it names every candidate and,
+with the output of `knight plan --json` and `--calls-out`, stays plaintext.
 
 A plan stores the inputs it was computed from next to their hashes, and the
 audit chain entry it was built up to. The scope signature and the chain head
@@ -734,7 +735,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         raise PlanError(f"the scope window cannot be read: {exc}") from exc
     if not start <= datetime.now(UTC) <= end:
         raise PlanError(f"now is outside the signed window {window['start']} to {window['end']}; no call could run")
-    # The key the plan file is sealed to, made or refused before the chain is read and before the advisor is asked,
+    # The key the plan file is sealed to, made or refused before the graph is built from the chain and before the advisor is asked,
     # from the verified scope alone, so a refusal here spends no model call and appends nothing.
     try:
         entries = records.plan_key(engagement, verified)

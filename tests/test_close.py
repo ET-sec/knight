@@ -378,7 +378,8 @@ def test_close_names_the_plans_it_keeps_and_claims_no_complete_shred(two, keys, 
     printed = capsys.readouterr().out
     assert f"kept: the plans in {plans}, written by an older Knight and plaintext;" in printed
     assert "until slice 2.2 seals them" not in printed
-    assert "Plans sealed since lie in the engagement's folder, which is part of the sealed store purged above" in printed
+    assert "Plans sealed since lie in the engagement's folder, which is part of the sealed store row: they are gone once that row is purged" in printed
+    assert "sealed store purged above" not in printed
     assert "shred complete for what Knight kept on this disk" not in printed
 
 

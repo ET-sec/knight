@@ -1825,7 +1825,7 @@ def _engagement_close(args: argparse.Namespace) -> int:
     if out.plans is not None:
         print(f"kept: the plans in {t(str(out.plans))}, written by an older Knight and plaintext; they hold the graph each plan "
               "read (hosts, services, pages, headers), so delete them by hand when they are no longer needed. Plans sealed "
-              "since lie in the engagement's folder, which is part of the sealed store purged above")
+              "since lie in the engagement's folder, which is part of the sealed store row: they are gone once that row is purged")
     print("close cannot reach:")
     for row in close.UNREACHED:
         print(f"  {row}")

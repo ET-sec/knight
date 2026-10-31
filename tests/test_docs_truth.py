@@ -26,7 +26,7 @@ def test_the_data_handling_template_says_what_sealing_covers_and_what_it_leaves(
     later = notice.split("**Notice (2026-10-31):**", 1)[1]
     assert "sealed to the engagement's key" in later and "written before slice 2.2" in later and "audit chain" in later
     for item in ("not readable on disk", "`knight engagement close` removes it with the engagement's sealed store", "decision 0022",
-                 "SHA-256 of the sealed plan", "`knight plan --json`", "`--calls-out`", "the rendered reports",
+                 "SHA-256 of the plaintext the plan file seals", "`knight plan --json`", "`--calls-out`", "the rendered reports",
                  "`knight engagement close` names as kept", "Keep the Knight home on an encrypted disk"):
         assert item in later, item
     # Retention and destruction name close, and the copies close cannot reach are still deleted by hand.
@@ -64,3 +64,35 @@ def test_decisions_0022_and_0033_record_what_slice_2_1_built():
     assert len(notes) == 2 and "0022" in notes[1]
     row = next(line for line in index.splitlines() if line.startswith("| [0012]"))
     assert "0022" in row
+
+
+def test_the_plan_docs_say_what_the_plan_code_does():
+    """Slice 2.2: the plan hash excludes `sha256` and `recorded`, the reader refuses in the order records.py keeps, a
+    borrowed name unwraps a key and is refused, and planning refuses claimed work before it writes anything."""
+    decides = (ROOT / "docs" / "how-knight-decides.md").read_text()
+    limits = (ROOT / "LIMITATIONS.md").read_text()
+    adr22 = (ROOT / "docs" / "decisions" / "0022-evidence-sealed-per-engagement.md").read_text()
+    adr10 = (ROOT / "docs" / "decisions" / "0010-deterministic-selector.md").read_text()
+    threat = (ROOT / "docs" / "threat-model.md").read_text()
+    for text in (decides, limits, adr10):
+        assert "the plaintext document" not in text
+    for text in (decides, adr10):
+        assert "`sha256` and `recorded`" in text
+    borrow = "a file that borrows a recorded name unwraps that engagement's key and is then refused"
+    assert borrow in decides and borrow in limits
+    for text in (decides, limits, adr22):
+        assert "before it builds the graph from the chain" in text
+        assert "before it reads the chain or asks" not in text
+        assert "refuses while claimed work is still running, before it asks the advisor or writes anything" in text
+        assert "a plan for an engagement with no key yet is refused at once" in text
+        assert "the first plan is refused" not in text
+        assert "a done call or a failed web call" in text and "has finished calls" not in text
+        assert "administrator range entry lands after it" in text
+    for text in (decides, limits):
+        for step in ("cannot be read or is not a regular file", "a chain that is missing or broken" if text is decides
+                     else "its chain is missing or broken", "knight evidence migrate`, ", "not valid JSON"):
+            assert step in text, step
+    assert "Without the chain, the graph and jobs done are checked only" not in threat
+    assert "refuses a plan whose chain is missing or broken" in threat
+    # The long row split: the plan clause no longer runs into the --log-driver clause.
+    assert "for the graph, and every container Knight starts" not in limits

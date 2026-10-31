@@ -34,18 +34,26 @@ unwraps a key: it seals in memory, writes a temporary name and links it into
 place, so a write cut short leaves nothing at the plan's name, and a plan
 already there is judged by the verified chain's `plan` entries that name it,
 never by opening it. `plan_key` makes sure the engagement has a key, or can
-make one, before the plan reads the chain and before the advisor is asked: an
-engagement with no key gets one from `keystore.ensure` under file custody, as a
-first run does, so the `evidence_key` entry comes before the first `plan`
-entry and is its head, and under passphrase custody it is refused with nothing
-spent. The chain's `plan` entry names the file and holds `file_sha256`, the
-SHA-256 of the plaintext sealed, and `read_plan` opens a file only through a
-verified `plan` entry that names it, against that hash; it takes the
-engagement from the file's header, a path anywhere on disk, and refuses in one
-RecordError line, in this order: unreadable or not a regular file, a plaintext plan, not a sealed
-plan, a closed engagement, a file no verified `plan` entry names (before any
-key is unwrapped), the key not available here, a file that does not open to
-the hash. A plan an older Knight wrote is plaintext and is refused;
+make one, before the plan builds the graph from the chain and before the
+advisor is asked: an engagement with no key gets one from `keystore.ensure`
+under file custody, as a first run does, so the `evidence_key` entry comes
+before the first `plan` entry and is its head, unless an internal mode scope's
+administrator range entry lands after it; under passphrase custody an
+engagement with no key yet is refused with nothing spent. `plan.make` then
+refuses claimed work from the chain `plan_key` read, before the advisor is
+asked and before a file is written, and when a plan file is written and its
+record is refused, `remove_plan` takes the file back. The chain's `plan` entry
+names the file and holds `file_sha256`, the SHA-256 of the plaintext sealed, and
+`read_plan` opens a file only through a verified `plan` entry that names it,
+against that hash; it takes the engagement from the file's header, a path anywhere on disk, and refuses in one
+RecordError line, in this order: unreadable or not a regular file, a plaintext
+plan, not a sealed plan (a header that cannot be read, or that names an
+engagement that cannot name a folder), a closed engagement, a chain that is
+missing or broken, a file no verified `plan` entry of the header's engagement
+names (before that engagement's key is unwrapped), an engagement that still
+waits for `knight evidence migrate` (refused with that command), the key not
+available here, a file that does not open to the hash, a document that is not
+valid JSON. A plan an older Knight wrote is plaintext and is refused;
 `plaintext_plans` names that old folder for `knight engagement close` alone
 and nothing reads it. The chain's `plan` entry, `knight plan --json` and
 the `--calls-out` file stay plaintext.
@@ -396,7 +404,7 @@ def _plan_kept(folder_fd: int, name: str, path: Path, engagement: str, data: byt
 
 
 def plan_key(engagement: str, scope: dict[str, Any]) -> list[dict[str, Any]]:
-    """Make sure `engagement` has an evidence key, or make it, before a plan reads the chain or asks the advisor.
+    """Make sure `engagement` has an evidence key, or make it, before a plan builds its graph from the chain or asks the advisor.
 
     `scope` is the plan's verified scope, after the halt was read; keystore.ensure reads it for the engagement it
     names and its authorization mode, and makes a key only under file custody, so a letter mode scope is refused
@@ -548,8 +556,15 @@ def read_plan(path: str | Path) -> Any:
 
     The header names the engagement, so a copy opens anywhere under its own name; an edited header, a changed byte, a
     renamed file, or another plan of the engagement under this one's name opens nothing. No key is unwrapped for a file
-    no verified entry names, so a header relabeled for another engagement never unwraps that engagement's key. A
-    plaintext plan is refused: plans are read only sealed. Each refusal is one RecordError line.
+    whose name no verified plan entry of the header's engagement names; a file that borrows a recorded name unwraps
+    that engagement's key and is then refused. A plaintext plan is refused: plans are read only sealed.
+
+    Each refusal is one RecordError line, in this order: the file cannot be read or is not a regular file; a plaintext
+    plan; not a sealed plan (the header cannot be read, or its engagement cannot name a folder; the header parser
+    refuses an unsafe id first); a closed engagement (its closed marker, judged before the chain is read, or an
+    `engagement_closed` entry in it); a chain that is missing or broken; no verified `plan` entry names the file; an
+    engagement whose records still wait for `knight evidence migrate`, which the reader refuses with that command; the
+    key is not available here; the file does not open to the hash the entry holds; the plaintext is not valid JSON.
     """
     path = Path(path)
     try:
@@ -584,8 +599,9 @@ def read_plan(path: str | Path) -> Any:
     entries = chain(engagement)
     if _plan_closed(engagement, entries):
         raise RecordError(closed)
-    # Before any key: the header is clear text, so a file no verified entry names never gets the key of the engagement
-    # it claims unwrapped.
+    # Before any key: the header is clear text, so a file whose name no verified entry of the claimed engagement names
+    # never gets that engagement's key unwrapped. A file that borrows a recorded name does, and is refused when its
+    # bytes do not open to the hash the entry holds.
     hashes = _plan_hashes(entries, path.name)
     if not hashes:
         raise RecordError(f"{path} does not open: no plan entry in {engagement}'s chain names this file; it was never "
