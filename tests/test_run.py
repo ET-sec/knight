@@ -1859,7 +1859,7 @@ def test_a_sandbox_that_cannot_start_fails_the_call_as_harness_and_keeps_the_evi
     assert result.failure_class not in (None, failure.TARGET_CAUSED) and result.failure_class not in failure.COUNTED
 
 
-def test_the_record_names_the_sandbox_that_ran(verified, home, monkeypatch):
+def test_the_record_names_the_sandbox_that_ran(verified, home, monkeypatch, request):
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
@@ -1872,7 +1872,8 @@ def test_the_record_names_the_sandbox_that_ran(verified, home, monkeypatch):
     assert refused.status == "failed" and _failure(refused) == "parser"
     assert json.loads(sealed.text(refused.record))["parser_sandbox"] == "none"
     # With the real backend the record names it: seatbelt on macOS, where the parse ran in a confined child.
-    monkeypatch.setattr(sandbox, "backend", conftest.REAL_SANDBOX_BACKEND)
+    # Through the fixture, which clears the self-test's cached answer from the stand-in parses above.
+    request.getfixturevalue("real_sandbox")
     fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
     confined = run.execute(dict(SCAN, run_id="r3"), verified[0], verified[2])
     record = json.loads(sealed.text(confined.record))

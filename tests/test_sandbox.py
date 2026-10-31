@@ -2,7 +2,8 @@
 
 The wire and spec tests run everywhere. The rest need macOS, where the child runs under a seatbelt profile; each
 denial has its control, the same probe called unconfined, where it succeeds, so a probe that failed for another
-reason would not pass. On a Mac the self-test's own failure fails a test here, never skips one.
+reason would not pass. On a Mac a self-test problem fails every test that needs the profile (the `confined`
+fixture), never skips it; off macOS those tests skip.
 """
 import ast
 import json
@@ -41,9 +42,11 @@ def sandbox(real_sandbox):
 
 @pytest.fixture
 def confined(sandbox):
-    """The sandbox module, for a test that needs the profile to hold; test_the_selftest_fails_closed... fails when it does not."""
+    """The sandbox module, for a test that needs the profile to hold: on macOS a self-test problem fails the test."""
+    if sys.platform != "darwin":
+        pytest.skip("the seatbelt backend runs only on macOS")
     if not sandbox.available():
-        pytest.skip(f"the parser sandbox did not pass its self-test here: {sandbox.selftest()}")
+        pytest.fail(f"the parser sandbox did not pass its self-test on this Mac: {sandbox.selftest()}")
     return sandbox
 
 
@@ -362,6 +365,18 @@ def test_the_five_parsers_confined_return_what_they_return_in_process(confined):
                 assert type(refused.value) is parse.ParseError and str(refused.value) == str(exc)
             else:
                 assert confined.parse(entry, data) == expected, name
+
+
+@darwin
+def test_a_selftest_answered_under_the_stand_in_does_not_skip_the_enforcement_tests(request):
+    from knight import sandbox
+
+    # Under the in-process stand-in the self-test finds no backend, and the answer is cached for the process.
+    assert sandbox.selftest() == ["no parser sandbox is written for darwin"]
+    # A test of the sandbox that comes after it on the same worker still meets the real self-test, and passes it.
+    request.getfixturevalue("real_sandbox")
+    confined = request.getfixturevalue("confined")
+    assert confined.selftest() == [] and confined.available()
 
 
 @darwin

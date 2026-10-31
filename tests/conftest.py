@@ -408,8 +408,15 @@ def _inprocess_sandbox(monkeypatch):
 
 @pytest.fixture
 def real_sandbox(monkeypatch):
-    """The real sandbox.backend, for a test of the parser sandbox or of a call parsed in it: on macOS a confined child."""
+    """The real sandbox.backend, for a test of the parser sandbox or of a call parsed in it: on macOS a confined child.
+
+    The self-test's answer is cached for the process, and one taken under the stand-in says no backend exists, so the
+    cache is cleared on the way in and on the way out: the test meets the real self-test, and no later test meets its answer.
+    """
+    sandbox._selftest.cache_clear()
     monkeypatch.setattr(sandbox, "backend", REAL_SANDBOX_BACKEND)
+    yield
+    sandbox._selftest.cache_clear()
 
 
 @pytest.fixture
