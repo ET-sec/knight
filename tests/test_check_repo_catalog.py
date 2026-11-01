@@ -279,6 +279,17 @@ def test_the_max_output_mb_ceiling_is_read_from_the_container_module(check, tmp_
     assert check(lambda t: t["zap"].update(max_output_mb=33)) == ["catalog: zap max_output_mb 33 must be a whole number of MiB from 1 to 32"]
     fake.write_text("MAX_OUTPUT = 2 ** 26\n", encoding="utf-8")
     assert check.mod.max_output_mb() == 64
+    # A type annotation is a way to write the same constant, so it reads the same.
+    fake.write_text("MAX_OUTPUT: int = 64 * 1024 * 1024\n", encoding="utf-8")
+    assert check.mod.max_output_mb() == 64
+    # Anything else stops the checker with the constant's name, rather than a ceiling it guessed.
+    fake.write_text("MAX_OUTPUT = 64 << 20\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"container.py: MAX_OUTPUT must be a product of whole numbers"):
+        check.mod.max_output_mb()
+    for source in ("MAX_STDERR = 64 * 1024 * 1024\n", "MAX_OUTPUT: int\n"):
+        fake.write_text(source, encoding="utf-8")
+        with pytest.raises(ValueError, match=r"container.py: no MAX_OUTPUT assignment"):
+            check.mod.max_output_mb()
 
 
 # The tests below failed before check_catalog held the osint sources and the lab-name resolver to runc.

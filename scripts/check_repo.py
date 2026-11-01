@@ -186,10 +186,12 @@ def _whole(node: ast.AST) -> int:
 
 
 def max_output_mb() -> int:
-    """container.MAX_OUTPUT in MiB, read from the module's source."""
+    """container.MAX_OUTPUT in MiB, read from the module's source, with or without a type annotation."""
     tree = ast.parse(CONTAINER_MODULE.read_text(encoding="utf-8"), filename=str(CONTAINER_MODULE))
     for node in tree.body:
         if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["MAX_OUTPUT"]:
+            return _whole(node.value) // MIB
+        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) == "MAX_OUTPUT" and node.value is not None:
             return _whole(node.value) // MIB
     raise ValueError(f"{CONTAINER_MODULE.name}: no MAX_OUTPUT assignment")
 
