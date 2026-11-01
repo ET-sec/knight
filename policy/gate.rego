@@ -511,8 +511,8 @@ private_ranges := ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
 # discarded first. An entry counts only when it is an IPv4 range written as
 # address/prefix, a /22 or smaller, and clear of the never-connect list and
 # loopback; anything else counts for nothing, so a bad entry can only take
-# calls away. IPv6 waits for slice 3.7a. src/knight/ranges.py reads the file
-# by the same rules and refuses it whole instead.
+# calls away. IPv6 waits for slice 3.7a pull request 2. src/knight/ranges.py
+# reads the file by the same rules and refuses it whole instead.
 admin_ranges := [r |
 	listed := object.get(auth, "admin_ranges", [])
 	is_array(listed)
@@ -1773,12 +1773,12 @@ deny contains msg if {
 
 deny contains msg if {
 	some n in v6_loopback
-	msg := sprintf("%s is the IPv6 loopback address, which only a self_owned scope reaches", [n.who])
+	msg := sprintf("%s is the IPv6 loopback address, which the gate allows only in a self_owned scope", [n.who])
 }
 
 deny contains msg if {
 	some n in v6_outside
-	msg := sprintf("%s is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7), the only IPv6 space internal and letter mode reach", [n.who])
+	msg := sprintf("%s is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7), the only IPv6 space internal and letter mode allow", [n.who])
 }
 
 deny contains msg if {

@@ -5387,7 +5387,7 @@ def test_the_real_gate_refuses_the_unspecified_address_as_never_connect_and_coun
     sc, _, public, path = signed_off_lab(tmp_path, targets=("::",), address_families=[4, 6])
     why = 'target "::" is in ::/128 on the never-connect list, which no target can be; Knight does not connect to it'
     # Slice 3.7a: `::` is outside global unicast and unique local space too, so the gate names that rule as well.
-    space = 'target "::" is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7), the only IPv6 space internal and letter mode reach'
+    space = 'target "::" is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7), the only IPv6 space internal and letter mode allow'
     with pytest.raises(plan.PlanError, match=re.escape(f"the gate refuses candidate scout/naabu/top100/::, so the planner and the gate disagree and no plan is made: {why}")):
         plan.make("lab-001", path, public)
     cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)

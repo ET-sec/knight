@@ -87,7 +87,10 @@ Order matters, and every step fails closed:
    connects over IPv6 yet, so an IPv6 address, or a family 4 call's name
    with only IPv6 addresses, is refused here as untested in that family,
    which a run credential does not count either, once the IPv4 addresses the address
-   carries, or the name's answers, have met the decoys and exclusions. A loopback address off the
+   carries, or the name's answers, have met the decoys and exclusions. A family 6
+   call on a name with no IPv6 address is refused at the lookup, naming the
+   IPv6 family's status, and that refusal is counted (class `target_caused`).
+   A loopback address off the
    lab is refused here too, since its loopback is the guard's empty
    namespace. The stops are asked again once the lookup and its screen
    pass. A refusal here, and any refusal before the commit in step 6, spends

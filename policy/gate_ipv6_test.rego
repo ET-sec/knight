@@ -46,9 +46,9 @@ target_who(t) := sprintf("target %q", [t])
 
 answer_who(a) := sprintf("resolved address %q of \"juice-shop\"", [a])
 
-loopback_msg(who) := sprintf("%s is the IPv6 loopback address, which only a self_owned scope reaches", [who])
+loopback_msg(who) := sprintf("%s is the IPv6 loopback address, which the gate allows only in a self_owned scope", [who])
 
-space_msg(who) := sprintf("%s is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7), the only IPv6 space internal and letter mode reach", [who])
+space_msg(who) := sprintf("%s is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7), the only IPv6 space internal and letter mode allow", [who])
 
 missing_msg(who, field) := sprintf("%s is an IPv6 address, and the call has no %s field of two lists of the IPv4 addresses it carries, so the gate cannot check them", [who, field])
 
