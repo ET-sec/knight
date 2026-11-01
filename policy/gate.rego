@@ -590,6 +590,18 @@ never_connect_ranges := [
 	"2001:4:112::/48",
 ]
 
+# The rows of never_connect_ranges of kind link-local and cloud metadata, the
+# only ones an IPv4 address that an IPv6 address may carry meets as well
+# (carried_never). The low 32 bits of every IPv6 address are a possible
+# member, so 0.0.0.0/8 would refuse every low interface identifier and
+# 224.0.0.0/3 one random identifier in eight, while a metadata service reached
+# through a client's NAT64 prefix is worth a rare false refusal.
+possible_never_rows := {
+	"169.254.0.0/16",
+	"100.100.100.200/32",
+	"168.63.129.16/32", # gitleaks:allow
+}
+
 never_connect_row(a) := r if {
 	is_ip(a)
 	some r in never_connect_ranges
@@ -1253,9 +1265,18 @@ carried_decoy contains [n, how, m] if {
 	carried_meets(e, how, m)
 }
 
-carried_never contains [n, m, r] if {
+carried_never contains [n, "carries", m, r] if {
 	some [n, "carries", m] in carried
 	r := never_connect_row(m)
+}
+
+# A possible member meets the never-connect list only in its link-local and
+# cloud metadata rows (possible_never_rows), as a whole range, since a NAT64
+# prefix of the network's own may hand that address to a metadata service.
+carried_never contains [n, "may carry", m, r] if {
+	some [n, "may carry", m] in carried
+	r := never_connect_row(m)
+	r in possible_never_rows
 }
 
 carried_ok if {
@@ -1820,8 +1841,8 @@ deny contains msg if {
 }
 
 deny contains msg if {
-	some [n, m, r] in carried_never
-	msg := sprintf("%s carries the IPv4 address %q, which is in %s on the never-connect list, which no target can be; Knight does not connect to it", [n.who, m, r])
+	some [n, how, m, r] in carried_never
+	msg := sprintf("%s %s the IPv4 address %q, which is in %s on the never-connect list, which no target can be; Knight does not connect to it", [n.who, how, m, r])
 }
 
 deny contains msg if {

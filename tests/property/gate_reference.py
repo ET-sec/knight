@@ -567,6 +567,9 @@ NEVER_CONNECT_RANGES = [
     "::/128", "fe80::/10", "fec0::/10", "ff00::/8", "fd00:ec2::/32", "fd20:ce::254/128", "fd00:c1::a9fe:a9fe/128",
     "fd00:a9fe:a9fe::1/128", "fd00:42::42/128", "2620:4f:8000::/48", "2001:4:112::/48",
 ]
+# The link-local and cloud metadata rows, the only never-connect rows a possible carried member meets (gate.rego
+# possible_never_rows).
+POSSIBLE_NEVER_ROWS = ("169.254.0.0/16", "100.100.100.200/32", "168.63.129.16/32")  # gitleaks:allow
 ATTEST_ONLY_RANGES = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7"]
 STRONG_PROOFS = ["validated", "address_bound", "attested_private"]
 WEAK_PROOFS = ["validated_legacy", "unsigned", "well_known"]
@@ -793,7 +796,7 @@ def carried_meets(scope: dict[str, Any], entry: Any, exact: bool, m: str) -> boo
 
 def carried_ok(scope: dict[str, Any], call: dict[str, Any]) -> bool:
     """Every IPv6 address the call names that is not translated has its field, and nothing it carries is excluded, a
-    decoy or, for an exact member, on the never-connect list."""
+    decoy or on the never-connect list, a possible member only in its link-local and cloud metadata rows."""
     for a, field in v6_named(call):
         if translated(a):
             continue
@@ -805,7 +808,8 @@ def carried_ok(scope: dict[str, Any], call: dict[str, Any]) -> bool:
             listed = _items(scope.get("excluded")) + _items(scope.get("flagged_decoys"))
             if any(carried_meets(scope, x, exact, m) for x in listed):
                 return False
-            if exact and never_connect(m) is not None:
+            row = never_connect(m)
+            if row is not None and (exact or row in POSSIBLE_NEVER_ROWS):
                 return False
     return True
 

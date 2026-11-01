@@ -252,8 +252,80 @@ test_an_ipv6_address_carrying_a_never_connect_address_is_refused if {
 	gi.reasons(scan6(isatap_metadata, isatap_metadata_carried), s) == {carried_msg(target_who(isatap_metadata), "carries", "169.254.169.254", why)}
 	gi.reasons(at6("juice-shop", isatap_metadata, isatap_metadata_carried), s) == {carried_msg(answer_who(isatap_metadata), "carries", "169.254.169.254", why)}
 
-	# A possible member is never read against a range, the never-connect list's included.
-	gi.allowed(scan6("2001:db8:a00::a9fe:a9fe", {"exact": [], "possible": ["0.0.0.169", "10.0.0.0", "169.254.169.254"]}), s)
+	# A possible member in the link-local row is refused too, with the words of a member the address may carry.
+	nat64 := "2001:db8:a00::a9fe:a9fe"
+	possible := {"exact": [], "possible": ["0.0.0.169", "10.0.0.0", "169.254.169.254"]}
+	gi.reasons(scan6(nat64, possible), s) == {carried_msg(target_who(nat64), "may carry", "169.254.169.254", why)}
+}
+
+never_why(row) := sprintf("is in %s on the never-connect list, which no target can be; Knight does not connect to it", [row])
+
+# What addresses.embedded_ipv4 finds in 2001:db8:64::a9fe:a9fe, an address under a network-specific NAT64 prefix.
+nat64_metadata := "2001:db8:64::a9fe:a9fe"
+
+nat64_metadata_carried := {"exact": [], "possible": ["0.0.0.169", "0.100.0.0", "100.0.0.0", "169.254.169.254"]} # gitleaks:allow
+
+test_a_network_specific_nat64_address_carrying_the_metadata_address_is_refused if {
+	s := letter(["juice-shop", "2001:db8:64::/48"], {nat64_metadata: gi.bound})
+	s.address_families == [4, 6]
+	why := never_why("169.254.0.0/16")
+	not gi.allowed(scan6(nat64_metadata, nat64_metadata_carried), s)
+	gi.reasons(scan6(nat64_metadata, nat64_metadata_carried), s) == {carried_msg(target_who(nat64_metadata), "may carry", "169.254.169.254", why)}
+	answer := at6("juice-shop", nat64_metadata, nat64_metadata_carried)
+	not gi.allowed(answer, s)
+	gi.reasons(answer, s) == {carried_msg(answer_who(nat64_metadata), "may carry", "169.254.169.254", why)}
+
+	# Refused once, by its never-connect row, and never as excluded by a range the member sits in.
+	ranged := object.union(s, {"excluded": ["169.254.0.0/17"]})
+	gi.reasons(scan6(nat64_metadata, nat64_metadata_carried), ranged) == {carried_msg(target_who(nat64_metadata), "may carry", "169.254.169.254", why)}
+}
+
+test_a_possible_member_in_azure_or_alibaba_metadata_is_refused if {
+	every c in [
+		["2001:db8:64::6464:64c8", "100.100.100.200", "100.100.100.200/32"],
+		["2001:db8:64::a83f:8110", "168.63.129.16", "168.63.129.16/32"], # gitleaks:allow
+	] {
+		[t, m, row] := c
+		carried := {"exact": [], "possible": ["0.100.0.0", "100.0.0.0", m]} # gitleaks:allow
+		s := letter(["juice-shop", "2001:db8:64::/48"], {t: gi.bound})
+		not gi.allowed(scan6(t, carried), s)
+		gi.reasons(scan6(t, carried), s) == {carried_msg(target_who(t), "may carry", m, never_why(row))}
+	}
+}
+
+# An exact member still meets every row of the never-connect list, this network and multicast space included.
+test_an_exact_member_in_any_never_connect_row_is_refused if {
+	every c in [
+		["2001:db8:a00:a00::5efe:e000:5", "224.0.0.5", "224.0.0.0/3", "0.94.254.224"],
+		["2001:db8:a00:a00::5efe:0:5", "0.0.0.5", "0.0.0.0/8", "0.94.254.0"],
+	] {
+		[t, m, row, low] := c
+		carried := {"exact": [m], "possible": ["0.0.94.254", "0.10.0.0", low, "10.0.0.94", "10.0.10.0"]}
+		s := letter(["juice-shop", "2001:db8:a00::/48"], {t: gi.bound})
+		not gi.allowed(scan6(t, carried), s)
+		gi.reasons(scan6(t, carried), s) == {carried_msg(target_who(t), "carries", m, never_why(row))}
+	}
+}
+
+# Pin: the low 32 bits of every IPv6 address are a possible member, so the rows of this network (0.0.0.0/8) and
+# multicast and reserved space (224.0.0.0/3) never refuse one.
+test_a_low_interface_identifier_is_not_refused_as_this_network if {
+	every c in [
+		["2001:db8::10", {"exact": [], "possible": ["0.0.0.10", "0.0.0.16"]}],
+		["2001:db8::e000:5", {"exact": [], "possible": ["0.0.0.224", "224.0.0.5"]}],
+	] {
+		[t, carried] := c
+		s := letter(["juice-shop", "2001:db8::/48"], {t: gi.bound})
+		gi.allowed(scan6(t, carried), s)
+		gi.allowed(at6("juice-shop", t, carried), s)
+	}
+}
+
+# Pin: an excluded range still meets a possible member only where it names one address, the metadata rows aside.
+test_a_possible_member_inside_an_excluded_range_still_meets_single_addresses_only if {
+	s := object.union(letter(["2001:db8:a00::/48"], {}), {"excluded": ["10.20.0.16/28", "169.254.0.0/17"]})
+	gi.allowed(scan6(nat64_17, nat64_carried("10.20.0.17")), s)
+	not gi.allowed(scan6(nat64_17, nat64_carried("10.20.0.17")), object.union(s, {"excluded": ["10.20.0.17"]}))
 }
 
 test_a_possible_carried_address_meets_single_addresses_only if {
