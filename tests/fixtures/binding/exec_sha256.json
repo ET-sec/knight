@@ -2,9 +2,9 @@
   "osint/crtsh": "82889d129f3610fcad02da9892b69f855c38a6db21223cd9bed6ead2efd2acbe",
   "osint/mail_posture": "4fa6b3ee45facc20224701337f34a9481156748f9047a57f20e2859860a75d23",
   "osint/rdap": "e711fedb51f540c4b3b2c362248f6d78cf803f8dbfbdd2b9b7ca8f95d11ca64d",
-  "scout/naabu": "3f55eb2f1bac2b242e9ccab6758e6815ba9078bf7a21334a0ec38c3518e7dcd4",
+  "scout/naabu": "4169868562a34ccec65340b6171d8aa4f4905848e240950e91a6ac9772f6a644",
   "scout/nmap": "896a3d3e0175dcbe95cf3db08b91d75bb3438d84764c3362fb47e08e60cb0a22",
   "web/replay/request": "057a2059e613e3fb08f5892ae9b7eeaa9fd3d74e9088d42a57e46c15c8dbe66e",
-  "web/scrapling/fetch": "e7a9849bff92aced6be662c971e5089007b96e18cbec20e57d526edfe6b00bb6",
+  "web/scrapling/fetch": "f1edc498936515fc9a410d624da0daae3a1be8654ff8fddd8f99636b1d6b254d",
   "web/zap/baseline": "1a25d21c4349ab756c83db8e76879d823acfb06e72cb54035f13eb581964a669"
 }
