@@ -266,6 +266,99 @@ def test_a_labelled_ipv4_only_fallback_is_kept_across_calls(fake, monkeypatch):
     assert net.exists and not net.dual and net.labels == FALLBACK and net.made == 0
 
 
+# --- The fallback label only on the daemon's refusal of IPv6 -------------------------
+# Each test below failed before its fix, unless it says it is a pin.
+
+# The daemon's own words for a network it will not give IPv6, as tests/test_lab.py brings the lab up IPv4 only on them:
+# no IPv6 pool (a runner whose default-address-pools are IPv4 only), IPv6 not supported, IPv6 disabled.
+IPV6_REFUSALS = [
+    EgressNet.REFUSED_V6,
+    "Error response from daemon: Cannot enable IPv6, it is not supported by this daemon: knight-egress\n",
+    "Error response from daemon: failed to create network knight-egress: IPv6 is disabled on this host\n",
+]
+OTHER_FAILURES = [
+    "Error response from daemon: all predefined address pools have been fully subnetted\n",
+    "Cannot connect to the Docker daemon at unix:///knight-test/docker.sock. Is the docker daemon running?\n",
+    "",
+]
+
+
+def refusing(net: EgressNet, monkeypatch, said: str) -> None:
+    """Make `net`'s next create with --ipv6 exit 1 with `said`, whatever the daemon gives."""
+    left = [1]
+
+    def daemon(cmd, **kwargs):
+        args = dockerargv.args(cmd)
+        if args == CREATE_V6 and left[0]:
+            left[0] = 0
+            net.asked.append(args)
+            return subprocess.CompletedProcess(cmd, 1, "", said)
+        return net(cmd, **kwargs)
+
+    monkeypatch.setattr(guard.subprocess, "run", daemon)
+
+
+@pytest.mark.parametrize("said", IPV6_REFUSALS, ids=["no-ipv6-pool", "not-supported", "disabled"])
+def test_each_daemon_refusal_of_ipv6_makes_the_labelled_ipv4_only_egress_network(fake, monkeypatch, said):
+    # A pin: the daemon's refusal of IPv6, the runner's IPv4 only address pools included, still makes knight-egress
+    # IPv4 only under the fallback label, so IPv4 calls run there.
+    net = egress_net(fake, monkeypatch)
+    refusing(net, monkeypatch, said)
+    guard.ensure_egress_network(daemon=daemons.lanes())
+    assert net.asked == [INSPECT, CREATE_V6, CREATE_V4]
+    assert net.exists and not net.dual and net.labels == FALLBACK
+
+
+@pytest.mark.parametrize("said", OTHER_FAILURES, ids=["pools-spent", "daemon-down", "no-words"])
+def test_a_create_that_fails_for_another_reason_leaves_the_egress_network_missing(fake, monkeypatch, said):
+    # Any failed --ipv6 create made the network IPv4 only under the fallback label, which Knight never removes, so a
+    # daemon's passing hiccup pinned knight-egress IPv4 only for good. Only the daemon's refusal of IPv6 labels it now;
+    # any other failure raises in the daemon's words and leaves the network missing, and the next call tries --ipv6
+    # again.
+    net = egress_net(fake, monkeypatch)
+    refusing(net, monkeypatch, said)
+    words = said.strip() or "docker network create exited with 1"
+    with pytest.raises(guard.GuardError, match=rf"^cannot create 'knight-egress': {re.escape(words)}$"):
+        guard.ensure_egress_network(daemon=daemons.lanes())
+    assert net.asked == [INSPECT, CREATE_V6, INSPECT]
+    assert not net.exists and net.made == 0
+    net.asked.clear()
+    guard.ensure_egress_network(daemon=daemons.lanes())
+    assert net.asked == [INSPECT, CREATE_V6]
+    assert net.exists and net.dual and net.labels == {}
+
+
+def test_a_create_another_run_won_keeps_the_network_that_run_made(fake, monkeypatch):
+    # Two runs may both find the network missing. The one whose create the daemon refuses because the other's made the
+    # network reads it once more and keeps it, with no label and no second create.
+    net = egress_net(fake, monkeypatch)
+
+    def other_first(cmd, **kwargs):
+        if dockerargv.args(cmd) == CREATE_V6 and not net.exists:
+            net.exists, net.dual, net.made = True, True, net.made + 1
+        return net(cmd, **kwargs)
+
+    monkeypatch.setattr(guard.subprocess, "run", other_first)
+    guard.ensure_egress_network(daemon=daemons.lanes())
+    assert net.asked == [INSPECT, CREATE_V6, INSPECT]
+    assert net.exists and net.dual and net.labels == {} and net.made == 1
+
+
+@pytest.mark.parametrize(("labels", "carries"), [(FALLBACK, True), ({"knight.egress": ""}, True), ({"com.example.owner": "ops"}, False), ({}, False)])
+def test_the_fallback_label_is_read_from_the_egress_network(fake, monkeypatch, labels, carries):
+    # The family 6 refusal on an IPv4 only knight-egress names the label and how to clear it only when the network
+    # carries it, whatever its value, as ensure_egress_network keeps it.
+    net = egress_net(fake, monkeypatch, exists=True, labels=labels)
+    assert guard.egress_fallback(daemon=daemons.lanes()) is carries
+    assert net.asked == [INSPECT]
+
+
+def test_an_egress_network_whose_labels_cannot_be_read_raises(fake, monkeypatch):
+    egress_net(fake, monkeypatch)
+    with pytest.raises(guard.GuardError, match=r"^cannot read the labels of 'knight-egress': Error response from daemon: network knight-egress not found$"):
+        guard.egress_fallback(daemon=daemons.lanes())
+
+
 def test_on_a_daemon_without_ipv6_the_screen_and_the_guard_of_one_call_meet_one_network(fake, monkeypatch):
     # Failed before its fix: the screen's read of knight-egress (container.Docker.egress_subnets) and
     # the guard's start each ran ensure_egress_network, and on a daemon without IPv6 the second removed the network the

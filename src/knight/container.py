@@ -356,6 +356,11 @@ class Backend(Protocol):
         answer or the network still does not exist, and the screen refuses on it."""
         ...
 
+    def egress_fallback(self) -> bool:
+        """Whether the egress network carries guard.FALLBACK_LABEL, the label it gets when made IPv4 only because the
+        daemon refused IPv6. Raises daemons.DaemonError when the daemon does not show the network."""
+        ...
+
     def identity(self) -> dict[str, Any]:
         """Who this backend's daemon is, asked now: `name` and `host` as Knight reaches it, the `id` it reports, `rootless`,
         the Docker Engine `version` it reports, or None, and the `runtimes` it registers, each with its path and
@@ -613,6 +618,12 @@ class Docker:
         # ensure_egress_network leaves a network the daemon would not create missing, so a network still missing here
         # is one the daemon did not create: read as no subnets, it would pass the very answer the read is for.
         return self._subnets(guard.EGRESS_NETWORK, f"the {guard.EGRESS_NETWORK} network", created=True)
+
+    def egress_fallback(self) -> bool:
+        try:
+            return guard.egress_fallback(daemon=self.daemon)
+        except guard.GuardError as exc:
+            raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {exc}") from exc
 
     def _subnets(self, network: str, shown: str, created: bool = False) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         """The subnets Docker gives `network`; none when the daemon has no such network, unless the network was just

@@ -26,7 +26,6 @@ lab carries from the network's subnets (container.Backend.lab_subnets).
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 from pathlib import Path
 
@@ -40,16 +39,6 @@ INJECTION = "injection"
 VERIFY = "verify"
 # Every profile, so a stop or a status reaches the services of each.
 PROFILES = (INJECTION, VERIFY)
-# A line of a failed `up` in which the daemon refuses the lab network's IPv6 half, so the lab comes up IPv4 only: no IPv6
-# address pool to give it, or IPv6 that cannot be turned on, is not supported or is off. Any other failure that names
-# IPv6, such as a pinned ipv6_address compose or the daemon will not take, fails the up, so a broken override never
-# reads as a daemon without IPv6.
-IPV6 = re.compile(
-    r"non-overlapping IPv6 address pool"
-    r"|\b(?:cannot|could not|unable to|failed to) enable IPv6\b"
-    r"|\bIPv6 is (?:not supported|not enabled|not available|disabled)\b",
-    re.IGNORECASE,
-)
 
 
 class LabError(Exception):
@@ -85,7 +74,7 @@ def up(injection: bool = False, verify: bool = False) -> str | None:
 
     Returns None when the lab network carries IPv6 beside IPv4, and why it carries IPv4 only when the daemon refused
     the IPv6 half (ipv6_file), the lab then being up from compose_file alone. A failure with no line in which the
-    daemon refuses IPv6 (IPV6) is raised as before, never retried.
+    daemon refuses IPv6 (daemons.IPV6_REFUSED) is raised as before, never retried.
     """
     profiles = tuple(name for name, on in ((INJECTION, injection), (VERIFY, verify)) if on)
     command = ("up", "--detach", "--wait", "--wait-timeout", str(WAIT_SECONDS))
@@ -93,7 +82,7 @@ def up(injection: bool = False, verify: bool = False) -> str | None:
     if proc.returncode == 0:
         return None
     said = proc.stderr.strip() or proc.stdout.strip()
-    refused = [line for line in said.splitlines() if IPV6.search(line)]
+    refused = [line for line in said.splitlines() if daemons.IPV6_REFUSED.search(line)]
     if not refused:
         raise LabError(f"lab did not become healthy: {said}")
     why = f"the daemon refused the lab network's IPv6: {parse.clean(refused[-1]) or 'IPv6'}"

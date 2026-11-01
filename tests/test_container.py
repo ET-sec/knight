@@ -1390,13 +1390,16 @@ def test_both_backends_name_the_egress_networks_subnets(backend, monkeypatch, an
 class EgressDaemon:
     """A daemon with no knight-egress until `docker network create` makes one, with the subnet Docker would pick from its
     free pools then. `run` answers the guard's inspect and create (guard._docker), `popen` the bounded subnet read.
-    With `create_fails` every create, with --ipv6 or without, exits 1 and the network never exists."""
+    With `create_fails` every create exits 1 and the network never exists: the one with --ipv6 in the daemon's words
+    for a network it will not give IPv6, the IPv4 only one for spent pools. With `other_failure` the one with --ipv6
+    fails for spent pools too."""
 
     MISSING = "Error response from daemon: network knight-egress not found\n"
     NO_POOL = "Error response from daemon: all predefined address pools have been fully subnetted\n"
+    NO_V6_POOL = "Error response from daemon: could not find an available, non-overlapping IPv6 address pool among the defaults to assign to the network\n"
 
-    def __init__(self, hang: bool = False, create_fails: bool = False) -> None:
-        self.created, self.hang, self.create_fails = False, hang, create_fails
+    def __init__(self, hang: bool = False, create_fails: bool = False, other_failure: bool = False) -> None:
+        self.created, self.hang, self.create_fails, self.other_failure = False, hang, create_fails, other_failure
         self.asked: list[str] = []
 
     def run(self, cmd, **kwargs):
@@ -1409,8 +1412,9 @@ class EgressDaemon:
         if args[:2] == ["network", "create"] and args[-1] == "knight-egress":
             # 3.7a PR2: the guard asks for both families first and, refused, for IPv4 alone under the fallback label.
             self.asked.append(" ".join(args[2:-1]) or "create")
-            if self.create_fails:
-                return subprocess.CompletedProcess(cmd, 1, "", self.NO_POOL)
+            if self.create_fails or self.other_failure:
+                v6_said = self.NO_POOL if self.other_failure else self.NO_V6_POOL
+                return subprocess.CompletedProcess(cmd, 1, "", v6_said if "--ipv6" in args else self.NO_POOL)
             self.created = True
             return subprocess.CompletedProcess(cmd, 0, "0123abcd\n", "")
         pytest.fail(f"the egress daemon fake answers the network's inspect and create, not {list(cmd)!r}")
@@ -1438,6 +1442,48 @@ def test_the_egress_network_exists_before_its_subnets_are_read(monkeypatch):
     monkeypatch.setattr(subprocess, "run", EgressDaemon(hang=True).run)
     with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} did not answer: cannot tell whether 'knight-egress' exists: docker network inspect did not finish in 60 seconds$"):
         container.Docker(daemons.lanes()).egress_subnets()
+
+
+def test_an_egress_create_that_fails_for_another_reason_refuses_the_screen_in_the_daemons_words(monkeypatch):
+    # Failed before its fix: an --ipv6 create that failed for any reason was followed by an
+    # IPv4 only create under the fallback label. Only the daemon's refusal of IPv6 is now; spent pools leave the network
+    # missing and the screen refuses in the daemon's words, before any subnet read.
+    daemon = EgressDaemon(other_failure=True)
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    monkeypatch.setattr(subprocess, "run", daemon.run)
+    monkeypatch.setattr(subprocess, "Popen", daemon.popen)
+    said = f"{WHERE} did not answer: cannot create 'knight-egress': {EgressDaemon.NO_POOL.strip()}"
+    with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(said)}$"):
+        container.Docker(daemons.lanes()).egress_subnets()
+    assert daemon.asked == ["inspect", "--ipv6", "inspect"]
+
+
+def test_both_backends_say_whether_the_egress_network_carries_the_fallback_label(backend, monkeypatch):
+    # Failed before its fix: nothing read the label, so a family 6 refusal on a labelled IPv4
+    # only knight-egress could not say why it stays IPv4 only or how to clear it. Docker reads it on its own daemon, and
+    # a read that fails is the daemon not answering.
+    box, _, _ = backend
+    seen = []
+
+    def labelled(*, daemon):
+        seen.append(daemon)
+        return True
+
+    monkeypatch.setattr(guard, "egress_fallback", labelled)
+    if isinstance(box, fakebackend.FakeBackend):
+        assert box.egress_fallback() is False
+        box.egress_labelled = True
+    assert box.egress_fallback() is True
+    if isinstance(box, fakebackend.FakeBackend):
+        return
+    assert seen == [box.daemon]
+
+    def unread(*, daemon):
+        raise guard.GuardError("cannot read the labels of 'knight-egress': docker network inspect did not finish in 60 seconds")
+
+    monkeypatch.setattr(guard, "egress_fallback", unread)
+    with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} did not answer: cannot read the labels of 'knight-egress'"):
+        box.egress_fallback()
 
 
 # --- An egress network the daemon did not create ---------------------------------

@@ -140,7 +140,7 @@ class FakeBackend:
     `kill_call_fails` is the same for `kill_call`, reconcile's removal of one call's containers.
     `subnets` are the lab network's and `egress` the egress network's, as the daemon would report them, and `gateways`
     maps a lab subnet, written as `subnets` writes it, to the gateway the daemon reports for it; a subnet it does not
-    name reports none. `daemon`,
+    name reports none. `egress_labelled` says whether knight-egress carries guard.FALLBACK_LABEL. `daemon`,
     `daemon_id`, `rootless`, `version` and `runtimes` are what the fake daemon says about itself, `runtimes` in docker
     info's own shape (read through daemons.runtimes_from_info, as Docker's are), and `down`, when set, is why it does
     not answer. `image_ids` maps an image to the id the daemon gives it, None for one it lacks, and an id that is not
@@ -167,6 +167,7 @@ class FakeBackend:
         self.default_address = default_address
         self.subnets = [ipaddress.ip_network(s) for s in subnets or []]
         self.gateways = dict(gateways or {})
+        self.egress_labelled = False
         self.egress = [ipaddress.ip_network(s) for s in egress or []]
         self.daemon = daemon or daemons.Daemon("test", "unix:///knight-test/docker.sock")
         self.daemon_id, self.rootless, self.down, self.version = daemon_id, rootless, down, version
@@ -234,6 +235,10 @@ class FakeBackend:
     def egress_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         self._answering()
         return list(self.egress)
+
+    def egress_fallback(self) -> bool:
+        self._answering()
+        return self.egress_labelled
 
     def identity(self) -> dict[str, Any]:
         if self.down is not None:

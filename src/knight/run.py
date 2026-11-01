@@ -764,6 +764,13 @@ def ipv6_path_refusal(network: str, ident: dict[str, Any], box: container.Backen
                 return f"{NO_IPV6_PATH}: {lab.NETWORK} on the Docker daemon {ident['name']} carries IPv4 only"
             return None
         if not any(n.version == 6 for n in box.egress_subnets()):
+            if box.egress_fallback():
+                # The daemon refused IPv6 when the network was made, and a labelled network is never made again, so only
+                # the operator can give it IPv6 once the daemon does.
+                return (f"{NO_IPV6_PATH}: {guard.EGRESS_NETWORK} on the Docker daemon {ident['name']} carries IPv4 only, with the "
+                        f"label {guard.FALLBACK_LABEL[0]} Knight gives it when the daemon refuses IPv6, and Knight never makes a "
+                        f"labelled network again; once the daemon gives IPv6, run `docker network rm {guard.EGRESS_NETWORK}` while no "
+                        "run uses it, and the next call makes it with both families")
             return f"{NO_IPV6_PATH}: {guard.EGRESS_NETWORK} on the Docker daemon {ident['name']} carries IPv4 only"
         if authorize.host_ipv6_route() is None:
             return f"{NO_IPV6_PATH}: this machine has no IPv6 default route"

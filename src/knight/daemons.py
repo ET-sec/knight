@@ -109,6 +109,17 @@ RUNTIME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}")
 # runsc flags that undo what the gvisor class promises: cgroup limits ignored, the host's sockets reachable, a call's
 # own flags let through. --network=host and every TESTONLY flag are refused too (_unsafe_runsc_flag).
 RUNSC_UNSAFE = ("ignore-cgroups", "host-uds", "allow-flag-override")
+# A line in which a daemon refuses to give a network IPv6, so the network is made IPv4 only: no IPv6 address pool to give
+# it (a daemon or runner whose default address pools are IPv4 only), or IPv6 that cannot be turned on, is not supported
+# or is off. `knight lab up` (lab.up) and knight-egress (guard.ensure_egress_network) fall back on these words alone; any
+# other failure, one that names IPv6 included, fails as itself. Only these captured wordings fall back: Docker Desktop's
+# words in its IPv4 only mode were never captured (LIMITATIONS.md).
+IPV6_REFUSED = re.compile(
+    r"non-overlapping IPv6 address pool"
+    r"|\b(?:cannot|could not|unable to|failed to) enable IPv6\b"
+    r"|\bIPv6 is (?:not supported|not enabled|not available|disabled)\b",
+    re.IGNORECASE,
+)
 VM_UNAVAILABLE = "isolation vm unavailable: Knight runs no virtual machine backend yet, so a call that needs one is refused and never run under a weaker class"
 GVISOR_UNAVAILABLE = "isolation gvisor unavailable"
 

@@ -178,6 +178,7 @@ def docker(monkeypatch):
     # the gateway check takes the subnet's first address (run.lab_gateway_refusal); and knight-egress with no label.
     monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: [run.ipaddress.ip_network("172.18.0.0/16")])
     monkeypatch.setattr(run.container.Docker, "lab_gateways", lambda self: [(n, None) for n in self.lab_subnets()], raising=False)
+    monkeypatch.setattr(run.container.Docker, "egress_fallback", lambda self: False, raising=False)
     return fake
 
 
@@ -5165,6 +5166,24 @@ def test_an_ipv4_only_egress_network_in_use_refuses_ipv6_calls_and_keeps_ipv4_ca
     assert "-6" not in four.argv and four.argv[-1] == "203.0.113.7"
     assert docker.guards[0][:2] == ("203.0.113.7", "knight-egress")
     assert "address_family" not in json.loads(sealed.text(four.record))["call"]
+
+
+@needs_opa
+def test_a_family_6_call_on_a_labelled_ipv4_only_egress_network_names_the_label_and_its_remedy(home, docker, quiet_host, listed_v6_range, monkeypatch):
+    # Failed before its fix: knight-egress made IPv4 only because the daemon refused IPv6 carries the
+    # fallback label and is never made again, even once the daemon gives IPv6, and the refusal said only that it carries
+    # IPv4 only. It now names the label and how to clear it; an unlabelled network keeps the plain reason (above).
+    ipv6_path(monkeypatch, egress=("172.19.0.0/16",))
+    monkeypatch.setattr(run.container.Docker, "egress_fallback", lambda self: True, raising=False)
+    sc = dict(off_lab_scope("2001:db8::/48"), address_families=[4, 6])
+    six = run.execute(dict(OFF_LAB, address_family=6), sc, Path("unused.pub"), prover=world_of("203.0.113.7", "2001:db8::7").prover())
+    assert six.status == "refused" and six.failure_class == "policy" and _calls()[-1]["family_untested"] is True
+    assert six.reasons == [
+        f"{NO_PATH}: knight-egress on the Docker daemon test carries IPv4 only, with the label knight.egress Knight gives it when "
+        "the daemon refuses IPv6, and Knight never makes a labelled network again; once the daemon gives IPv6, run "
+        "`docker network rm knight-egress` while no run uses it, and the next call makes it with both families"
+    ], six.reasons
+    assert docker.calls == [] and _claims() == []
 
 
 @needs_opa
