@@ -320,14 +320,15 @@ def check_input_members(prof: profile.Profile, values: dict[str, Any]) -> str | 
     return None
 
 
-def check_output_manifest(prof: profile.Profile) -> str | None:
-    """Why an output member's cap is over container.MAX_OUTPUT, the most Knight reads of a tool's output, or None.
+def check_output_manifest(prof: profile.Profile, keep: int) -> str | None:
+    """Why an output member's cap is over `keep`, the most Knight keeps of this call's output (binding.output_cap), or None.
 
     profile.validate checks the rest of the manifest; container.py imports profile.py, so the ceiling is checked here.
+    A member over the call's cap could never arrive whole, so the call is refused before its tool starts.
     """
     for name, cap in (prof.output_manifest or {}).items():
-        if cap > container.MAX_OUTPUT:
-            return f"output member {name}: its {cap} byte cap is over the {container.MAX_OUTPUT} bytes Knight reads of a tool's output"
+        if cap > keep:
+            return f"output member {name}: its {cap} byte cap is over the {keep} bytes Knight keeps of this call's output"
     return None
 
 
@@ -1031,6 +1032,8 @@ def _execute(
         lookup_read = binding.resolver_read(prof)
         bound = binding.members(call["lane"], call["tool"], call.get("profile"), inputs, read=(prof, raw), catalog_raw=catalog_raw, resolver=lookup_read)
         call["exec_sha256"] = binding.digest(bound)
+        # The most stdout this call keeps, from the members the hash covers, so the cap it runs under is the one it records.
+        output_cap = binding.output_cap(bound)
     except binding.BindingError as exc:
         result = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.POLICY)
         if not dry_run:
@@ -1044,7 +1047,7 @@ def _execute(
         return Result("dry_run", call, argv=template)
     # The input members the call pins, checked against their pinned hashes before anything is looked up, claimed or
     # started. A mismatch is Knight's own refusal: the call's inputs are the harness's, never the target's.
-    member_refusal = check_output_manifest(prof) or check_input_members(prof, values)
+    member_refusal = check_output_manifest(prof, output_cap) or check_input_members(prof, values)
     if member_refusal is not None:
         refused = Result("failed", call, reasons=[member_refusal], argv=template, failure_class=failure.INFRA_FATAL)
         extra["failure"] = "harness"
@@ -1508,7 +1511,7 @@ def _execute(
         egress = {"network": network, "allowed": address, "port": egress_port}
         isolation = container.Isolation(
             network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image, call_id=call_id, attempt=attempt,
-            deadline=hard, until=commit.guard_until(hard, window_end), isolation=isolation_class,
+            deadline=hard, until=commit.guard_until(hard, window_end), isolation=isolation_class, max_output=output_cap,
         )
         tool_name = f"knight-{call_id}-{attempt}"
         may_run[:] = [tool_name, f"{tool_name}-guard"]
@@ -1522,7 +1525,7 @@ def _execute(
             if proc is not None and prof.output_manifest is not None:
                 extra["output"] = "framed"
             elif proc is not None and proc.stdout:
-                result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout[: container.MAX_OUTPUT])
+                result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout[:output_cap])
             result.record = write_record(result, extra)
             return result
 
@@ -1588,8 +1591,8 @@ def _execute(
             extra["cause"] = killed[0]
             why = f"{killed[1]}; this call's container was killed"
         return halt(why, failure.DECOY if stopped_why else failure.POLICY, proc)
-    if len(proc.stdout) > container.MAX_OUTPUT:
-        result = Result("failed", call, reasons=[f"output larger than {container.MAX_OUTPUT} bytes was discarded"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
+    if len(proc.stdout) > output_cap:
+        result = Result("failed", call, reasons=[f"output larger than {output_cap} bytes was discarded"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
         extra["failure"] = "output_cap"
         result.record = write_record(result, extra)
         return result

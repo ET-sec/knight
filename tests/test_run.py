@@ -2522,6 +2522,90 @@ def test_a_halted_unwrapped_call_still_keeps_what_its_tool_wrote(verified, home,
     assert "output" not in sealed.body(result.record)
 
 
+# --- The stdout a call keeps is its catalog entry's max_output_mb ---
+
+
+def _catalog_max_output_mb(monkeypatch, mb=1):
+    """binding.read_catalog gives the checkout's catalog with `max_output_mb: mb` on nmap, so the hash and the cap come
+    from one read; returns those bytes."""
+    doc = yaml.safe_load(binding.read_catalog())
+    doc["catalog"]["tools"]["nmap"]["max_output_mb"] = mb
+    raw = yaml.safe_dump(doc, sort_keys=False).encode()
+    monkeypatch.setattr(binding, "read_catalog", lambda root=None: raw)
+    return raw
+
+
+def _unwrapped_nmap(monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    return fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+
+
+def test_a_tool_whose_catalog_sets_max_output_mb_runs_under_that_cap(verified, home, monkeypatch):
+    # The key was hashed into exec_sha256 while the container kept up to the harness cap. Now the tool's spec carries
+    # the cap its exec_sha256 records, and the name lookup keeps the harness cap.
+    fake = _unwrapped_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    raw = _catalog_max_output_mb(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    bound = binding.members("scout", "nmap", None, dict(SCAN["inputs"]), catalog_raw=raw)
+    assert bound["limits"]["max_output_mb"] == 1 and result.call["exec_sha256"] == binding.digest(bound)
+    (tool,) = fake.tools
+    assert tool.isolation.max_output == binding.MIB
+    assert [r.isolation.max_output for r in fake.resolves] == [None]
+
+
+@pytest.mark.parametrize("over", [0, 1, 4096], ids=["at-the-cap", "one-byte-over", "far-over"])
+def test_output_past_the_catalogs_max_output_mb_fails_as_output_cap(verified, home, monkeypatch, over):
+    # One byte past the key fails the call as Knight's output cap, class tool, with nothing stored; output of exactly
+    # the key's size is kept. As Docker's bounded reader, the fake keeps the cap and one byte, and kills the tool by
+    # name only once more than that arrives.
+    fake = _unwrapped_nmap(monkeypatch)
+    _catalog_max_output_mb(monkeypatch)
+    written = NMAP_XML + b"\n" * (binding.MIB - len(NMAP_XML) + over)
+    fake.answers["nmap.service_scan"] = lambda r: written
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    (tool,) = fake.tools
+    if not over:
+        assert result.status == "done", result.reasons
+        assert result.evidence_sha256 == hashlib.sha256(written).hexdigest()
+        assert ("kill_name", tool.name) not in fake.events
+        return
+    assert (("kill_name", tool.name) in fake.events) is (over > 1)
+    assert result.status == "failed" and _failure(result) == "output_cap" and result.failure_class == failure.TOOL
+    assert result.reasons == ["output larger than 1048576 bytes was discarded"]
+    assert result.evidence_sha256 is None
+    evidence = records.engagement_dir("lab-001") / "evidence"
+    assert not evidence.exists() or _files(evidence) == set()
+
+
+@pytest.mark.parametrize("over", [0, 1], ids=["at-the-calls-cap", "one-byte-over"])
+def test_an_output_member_cap_over_the_calls_own_cap_never_starts_the_tool(verified, home, monkeypatch, over):
+    # A member cap over the call's own cap could never be met, so the call is Knight's own refusal before anything
+    # starts; a member cap of exactly the call's cap runs.
+    fake = _framed_nmap(monkeypatch, cap=binding.MIB + over)
+    fake.answers["nmap.service_scan"] = lambda r: GOOD
+    _catalog_max_output_mb(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    if not over:
+        assert result.status == "done", result.reasons
+        return
+    assert result.status == "failed"
+    assert result.reasons == ["output member scan.xml: its 1048577 byte cap is over the 1048576 bytes Knight keeps of this call's output"]
+    assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
+    assert fake.runs == [] and fake.events == []
+
+
+def test_a_halted_unwrapped_call_keeps_at_most_the_calls_own_cap(verified, home, monkeypatch):
+    fake = _unwrapped_nmap(monkeypatch)
+    _catalog_max_output_mb(monkeypatch)
+    written = NMAP_XML + b"\n" * binding.MIB
+    result = run.execute(dict(SCAN), verified[0], verified[2], **_halt_while_the_tool_runs(monkeypatch, fake, "lane-stopped", written))
+    assert result.status == "halted", result.reasons
+    assert result.evidence_sha256 == hashlib.sha256(written[: binding.MIB]).hexdigest()
+    assert sealed.evidence_bytes("lab-001", result.evidence_sha256) == written[: binding.MIB]
+
+
 @pytest.mark.parametrize(("output", "status"), [(NMAP_XML, "done"), (b"<not-nmap/>", "failed")], ids=["parsed", "refused"])
 def test_the_run_record_names_the_parser(verified, home, monkeypatch, output, status):
     # The record names the parser that read the output, a call whose parse failed included; the chain entry covers it
@@ -2682,9 +2766,10 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
             deadline=hard, until=_lookup_until(hard),
         ), 60),
         # The tool's timeout is passed as run.execute sets it: the profile's, far from the window end.
+        # Its spec carries the call's output cap, the harness cap for a catalog entry that names none.
         ("nmap", "img-nmap", container.Isolation(
             "knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img", call_id=call_id, attempt=1,
-            deadline=hard, until=hard + timedelta(seconds=120),
+            deadline=hard, until=hard + timedelta(seconds=120), max_output=container.MAX_OUTPUT,
         ), profile.load("scout", "nmap").timeout_seconds),
     ]
     assert json.loads(sealed.text(result.record))["egress"] == {"network": "knight-lab", "allowed": "172.18.0.2", "port": None}
@@ -4769,6 +4854,7 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
     hard = _hard()
     isolation = container.Isolation(
         "knight-egress", "r1", "lab-001", "scout", allowed="203.0.113.7", guard_image="guard-img", call_id=call_id, attempt=1, deadline=hard, until=hard + timedelta(seconds=120),
+        max_output=container.MAX_OUTPUT,
     )
     assert box.runs == [("nmap", "img-nmap", isolation, profile.load("scout", "nmap").timeout_seconds)]
 

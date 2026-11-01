@@ -40,8 +40,9 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   mebibytes (MiB) from 1 to the harness's cap, container.MAX_OUTPUT, and
   that cap when the entry names none; a malformed value is a BindingError,
   so the call is refused before the gate. The key lives in `limits` only,
-  never in `catalog` too. The container still keeps up to the harness's cap
-  until slice 3.6 reads the key;
+  never in `catalog` too. The container keeps no more stdout than the key
+  (`output_cap` below gives it in bytes), so the cap a call runs under is
+  the cap its hash records;
 - `capabilities`: the ones the profile adds.
 
 The mapping carries `format: knight-exec/1`, so a later shape never hashes
@@ -173,6 +174,18 @@ def max_output_mb(tool: str, entry: dict[str, Any]) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= cap:
         raise BindingError(f"{tool} max_output_mb {value!r} must be a whole number of MiB from 1 to {cap}")
     return value
+
+
+def output_cap(bound: dict[str, Any]) -> int:
+    """The most stdout, in bytes, Knight keeps of the call whose members (`members`) are `bound`: the hashed
+    `max_output_mb` times MIB, or exactly container.MAX_OUTPUT when that value is the harness cap in whole MiB.
+
+    An entry that names no key hashes container.MAX_OUTPUT // MIB, so it keeps the harness cap itself, even one a test
+    lowers below a whole MiB, where the hashed value reads 0. A key equal to the harness cap gives the same bytes,
+    since container.MAX_OUTPUT is a whole number of MiB.
+    """
+    mb = bound["limits"]["max_output_mb"]
+    return container.MAX_OUTPUT if mb == container.MAX_OUTPUT // MIB else mb * MIB
 
 
 def projection(tool: str, entry: dict[str, Any], catalog_profile: str | None) -> dict[str, Any]:

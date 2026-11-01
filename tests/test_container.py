@@ -26,7 +26,7 @@ import dockerargv
 import dockercli
 import dockerinfo
 import fakebackend
-from knight import authorize, container, daemons, guard, images, profile
+from knight import authorize, binding, container, daemons, guard, images, profile
 
 REAL_RUN = subprocess.run
 REAL_WHICH = shutil.which
@@ -357,6 +357,29 @@ def test_an_isolation_with_no_address_runs_nothing(backend):
     with pytest.raises(container.RunError, match=r"^the isolation spec names no address for its guard, and Knight runs no container on an open network$"):
         box.run(PROF, LOOKUP, "knight-nmap:test", open_spec, name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
     assert log == []
+
+
+@pytest.mark.parametrize("value", [0, -1, container.MAX_OUTPUT + 1, True, "1"], ids=["zero", "negative", "over-the-harness-cap", "bool", "string"])
+def test_an_isolation_whose_output_cap_is_out_of_range_runs_nothing(backend, value):
+    # A spec carries its call's output cap, from 1 byte to the harness cap; anything else is refused before
+    # the stop question, a guard or a container, on both backends.
+    box, log, _ = backend
+    spec = replace(GUARDED, max_output=value)
+    with pytest.raises(container.RunError, match=rf"^output cap {re.escape(repr(value))} is not a whole number of bytes from 1 to {container.MAX_OUTPUT}$"):
+        box.run(PROF, ARGV, "knight-nmap:test", spec, name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+@pytest.mark.parametrize(("cap", "kept"), [(1, 2), (binding.MIB, binding.MIB + 1), (container.MAX_OUTPUT, container.MAX_OUTPUT + 1), (None, container.MAX_OUTPUT + 1)], ids=["one-byte", "one-mib", "harness-cap", "none"])
+def test_docker_captures_at_most_the_calls_own_output_cap(monkeypatch, cap, kept):
+    # The bounded reader keeps the spec's cap plus one byte of stdout, so the harness sees a tool that went over, and
+    # the harness cap when the spec names none, as the resolve lookup and the osint lane do.
+    box, _ = other_daemon(monkeypatch)
+    handed = []
+    real = daemons.bounded
+    monkeypatch.setattr(daemons, "bounded", lambda cmd, timeout, limits, over, env: handed.append(limits) or real(cmd, timeout, limits, over, env))
+    box.run(PROF, ARGV, "knight-nmap:test", replace(GUARDED, max_output=cap), name=NAME, timeout=7)
+    assert handed == [(kept, container.MAX_STDERR)]
 
 
 @pytest.mark.parametrize("network", ["knight-egress", "bridge", "host"])

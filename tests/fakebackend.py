@@ -457,6 +457,13 @@ class FakeBackend:
             pytest.fail(f"the fake backend has no answer for a {run.profile_id} run: {run.argv!r}")
         reply = answer(run)
         code, out, err = (0, reply, b"") if isinstance(reply, bytes) else reply
+        # As Docker.run's bounded reader: at most the spec's output cap and one byte are kept, and a tool that writes
+        # more is killed by name.
+        keep = (run.isolation.max_output or container.MAX_OUTPUT) + 1
+        if len(out) > keep:
+            with self._lock:
+                self.events.append(("kill_name", run.name))
+            out = out[:keep]
         return subprocess.CompletedProcess(run.argv, code, out, err)
 
 

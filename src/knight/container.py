@@ -174,6 +174,9 @@ class Isolation:
     # The profile's isolation class (profile.ISOLATION_CLASSES): runc, gvisor or vm. Last, so every spec built by
     # position reads as it did before the field.
     isolation: str = "runc"
+    # The most stdout, in bytes, Knight keeps of the container: the call's own cap (binding.output_cap), from 1 to
+    # MAX_OUTPUT. None is MAX_OUTPUT, as for a name lookup and the osint lane. Last, for the reason `isolation` gives.
+    max_output: int | None = None
 
 
 def class_refusal(isolation: object, mode: object) -> str | None:
@@ -216,8 +219,12 @@ def check_isolation(isolation: Isolation) -> None:
     guard in front, and takes nothing a guard would use: no address, no port, no guard image and no `until`. A call
     id is 32 lowercase hexadecimal digits with a whole attempt number from 1, and a deadline and a guard's `until` each
     a time with its time zone; an attempt, a deadline or an `until` with no call id is refused, since every label of a call names the call.
-    The spec's class meets class_refusal once its call reads right and before its mode's own checks.
+    The spec's class meets class_refusal once its call reads right and before its mode's own checks. An output cap is
+    None or a whole number of bytes from 1 to MAX_OUTPUT; a bool is not a whole number here.
     """
+    cap = isolation.max_output
+    if cap is not None and (type(cap) is not int or not 1 <= cap <= MAX_OUTPUT):
+        raise RunError(f"output cap {cap!r} is not a whole number of bytes from 1 to {MAX_OUTPUT}")
     if isolation.call_id is None:
         if isolation.attempt is not None or isolation.deadline is not None or isolation.until is not None:
             raise RunError("an attempt, a deadline or a guard's until belongs to a call, and this spec names no call id")
@@ -480,8 +487,10 @@ def container_argv(
     return cmd + ["--entrypoint", prof.binary, image, *argv[1:]]
 
 
-def _capture(cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], str | None], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
-    """Run a container and read at most MAX_OUTPUT + 1 bytes of stdout and MAX_STDERR of stderr.
+def _capture(
+    cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], str | None], env: dict[str, str] | None = None, cap: int | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a container and read at most `cap` + 1 bytes of stdout and MAX_STDERR of stderr; `cap` is MAX_OUTPUT when None.
 
     A tool that writes more is killed as soon as it passes the limit, so a
     compromised or hostile tool cannot make Knight hold more than the caps in
@@ -491,12 +500,14 @@ def _capture(cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], s
     kill for output over the cap that does not take leaves the container to
     finish or to reach its timeout, whose kill is checked.
     """
-    return daemons.bounded(cmd, timeout, (MAX_OUTPUT + 1, MAX_STDERR), lambda proc: kill(name), env)
+    return daemons.bounded(cmd, timeout, ((MAX_OUTPUT if cap is None else cap) + 1, MAX_STDERR), lambda proc: kill(name), env)
 
 
-def _container(cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], str | None], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
+def _container(
+    cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], str | None], env: dict[str, str] | None = None, cap: int | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     try:
-        return _capture(cmd, name, timeout, kill=kill, env=env)
+        return _capture(cmd, name, timeout, kill=kill, env=env, cap=cap)
     except subprocess.TimeoutExpired as exc:
         left = kill(name)
         if left is None:
@@ -723,7 +734,7 @@ class Docker:
                 )
                 started = time.monotonic()
                 try:
-                    proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env())
+                    proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env(), cap=isolation.max_output or MAX_OUTPUT)
                 finally:
                     if ran:
                         ran()

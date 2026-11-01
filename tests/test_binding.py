@@ -217,6 +217,25 @@ def test_the_max_output_mb_ceiling_is_the_harness_cap(root, monkeypatch):
         zap(root)
 
 
+def test_the_output_cap_is_the_key_in_bytes_or_the_harness_cap(root, monkeypatch):
+    # Slice 3.6: the most stdout a call keeps comes from the members its exec_sha256 hashed, so the cap it runs under
+    # is the cap the hash records.
+    def cap():
+        return binding.output_cap(binding.members("web", "zap", "baseline", {}, root=root))
+
+    assert cap() == container.MAX_OUTPUT
+    # An entry that names no key keeps exactly the harness cap, even one a test lowers below a whole MiB, where the
+    # hashed value reads 0, or one that is not a whole number of MiB.
+    for lowered in (10, binding.MIB + binding.MIB // 2):
+        with monkeypatch.context() as patched:
+            patched.setattr(container, "MAX_OUTPUT", lowered)
+            assert cap() == lowered
+    set_entry(root, "zap", "max_output_mb", 1)
+    assert cap() == binding.MIB
+    set_entry(root, "zap", "max_output_mb", 64)
+    assert cap() == container.MAX_OUTPUT == 64 * binding.MIB
+
+
 def test_the_isolation_member_is_the_profiles_class(root):
     # Slice 3.3: the class the profile names is the class the call runs under, so the hash holds it; a profile that
     # names none hashes the default, and no shipped profile names one, so no plan or approval goes stale.
@@ -329,8 +348,8 @@ def same_as_the_container(members, loaded, monkeypatch):
     limits = members["limits"]
     assert (limits["memory"], limits["pids"], limits["cpus"]) == (flag("--memory"), flag("--pids-limit"), flag("--cpus"))
     assert f"size={limits['tmp_mb']}m" in flag("--tmpfs")
-    # The catalog entry's own cap when it names one, the harness's otherwise; the container keeps up to the harness's
-    # until slice 3.6 reads the key.
+    # The catalog entry's own cap when it names one, the harness's otherwise; the container keeps no more than that
+    # (binding.output_cap).
     assert limits["max_output_mb"] == tools.catalog().get(tool, {}).get("max_output_mb", container.MAX_OUTPUT // binding.MIB)
     assert members["capabilities"] == [cmd[i + 1] for i, a in enumerate(cmd) if a == "--cap-add"]
 
