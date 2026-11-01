@@ -38,3 +38,7 @@ Two things shape where the capture can run. Docker on macOS keeps its bridge ins
 - Five runner facts were not verifiable before the first lab run and are settled by it: whether `tcpdump` is on the image, whether a root process started in one step survives into the next, whether `-i any` shows container-to-container frames on the bridge, which link type is written, and whether the job's 30 minute limit still holds.
 - IPv6, calls off the lab and parallel calls are not witnessed; `LIMITATIONS.md` carries the row. The witness anchors nothing: the chain's missing outside anchor stays open.
 - The docs call it an independent measurement and the code a capture witness. It is neither the `capture` lane nor the audit witness of the editions research.
+
+## Notes
+
+- Note, 2026-11-01: item 6 says calls off the lab are not witnessed "until slice 3.7". Slice 3.7a pull request 2 brought IPv6 reach ([decision 0042](0042-ipv6-reach.md)) and did not change the witness: its filter is still the IPv4 lab range, so the IPv6 lab traffic the lab job now sends is not witnessed, and calls off the lab are not witnessed either. Neither is scheduled for the witness yet; `LIMITATIONS.md` carries the row.

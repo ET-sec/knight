@@ -142,8 +142,9 @@ def test_the_lab_network_carries_its_fixed_ula_and_pins_three_addresses():
 
 
 def test_lab_up_falls_back_to_ipv4_only_when_the_daemon_refuses_ipv6(monkeypatch, capsys):
-    # Docker Desktop's IPv4 only mode, a rootless daemon or a runner with no IPv6 refuses the override's network. The
-    # lab then comes up from lab/compose.yaml alone and says it carries IPv4 only, so every IPv4 live test still runs.
+    # A daemon or runner with no IPv6 refuses the override's network in one of the wordings Knight has captured. The lab
+    # then comes up from lab/compose.yaml alone and says it carries IPv4 only, so every IPv4 live test still runs. Docker
+    # Desktop's wording in its IPv4 only mode was never captured, so no case here stands for it.
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
     calls = []
 

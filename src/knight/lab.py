@@ -17,9 +17,11 @@ Since 3.7a PR2 the network carries IPv6 too: `up` names a second file,
 `lab/compose.ipv6.yaml`, which gives the network a fixed unique local
 address (ULA) /64 and Juice Shop, the decoy and the sink fixed addresses in
 it, and changes nothing else. When the daemon refuses that network's IPv6
-(Docker Desktop in its IPv4 only mode, a daemon or runner with no IPv6),
-`up` brings the lab up from `lab/compose.yaml` alone and says it carries
-IPv4 only, so every IPv4 test still runs. Knight reads the families the
+in a wording Knight has captured (daemons.IPV6_REFUSED: a daemon or runner
+with no IPv6 address pool, or IPv6 not supported or off), `up` brings the
+lab up from `lab/compose.yaml` alone and says it carries IPv4 only, so
+every IPv4 test still runs. Docker Desktop's wording in its IPv4 only mode
+was never captured, so there the up may fail instead (LIMITATIONS.md). Knight reads the families the
 lab carries from the network's subnets (container.Backend.lab_subnets).
 """
 

@@ -2854,7 +2854,8 @@ def test_a_possible_embedded_address_never_matches_an_excluded_range():
     ("fd00:a9fe:a9fe::1", "a cloud metadata address"), ("2620:4f:8000::1", "AS112 anycast"),
 ])
 def test_an_ipv6_answer_no_target_can_have_is_recorded_for_its_family_without_refusing_an_ipv4_call(aaaa, kind):
-    # The call never connects over IPv6 in this version, so the answer is a fact about the name, recorded for slice 3.7.
+    # A family 4 call connects over IPv4 alone, so the answer is a fact about the name, recorded with its status, which
+    # also keeps any family 6 call from picking it.
     found = lookup(named("203.0.113.7", aaaa))
     assert found.address == "203.0.113.7" and screened(found) == (None, False)
     assert found.record["families"]["6"]["status"] == "never"
@@ -2937,7 +2938,8 @@ def test_an_answer_inside_the_hosts_own_prefix_is_refused_unless_the_scope_names
 
 
 def test_an_ipv6_answer_inside_a_knight_docker_network_is_recorded_not_reached():
-    # The call does not connect over IPv6 here, so the answer is kept as a fact about the name for slice 3.7.
+    # A family 4 call connects over IPv4 alone, so the answer is kept as a fact about the name, and its status keeps any
+    # family 6 call from picking it.
     found = lookup(named("203.0.113.7", "fd00:18::5"))
     assert screened(found, own=lambda: [own("fd00:18::/64", "docker", "knight-lab")], targets=(*SCOPED, "fd00:18::/64")) == (None, False)
     assert found.families[6].status == "own_network" and found.families[6].why == "fd00:18::5 is inside Knight's own knight-lab network"
@@ -3256,7 +3258,7 @@ def test_an_alias_at_the_second_hop_through_an_excluded_or_decoy_name_refuses():
 def test_an_ipv6_family_is_carried_when_a_higher_agreed_address_carries_an_ipv4_one():
     # Every carrying case published one AAAA, so the carrying address was always the lowest agreed one, and a rule
     # that read only that one passed. 2002:c000:242::1 (6to4, carrying 192.0.2.66) sorts after 2001:db8::7 here, and
-    # the family is still carried, with no pick, so slice 3.7 never treats it as one to connect over.
+    # the family is still carried, with no pick, so no family 6 call treats it as one to connect over.
     found = lookup(named("203.0.113.7", "2001:db8::7", "2002:c000:242::1"))
     six = found.families[6]
     assert six.agreed == ["2001:db8::7", "2002:c000:242::1"] and six.status == "carried" and six.pick is None
