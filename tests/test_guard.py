@@ -413,9 +413,10 @@ def test_an_ipv4_only_egress_network_that_gains_a_container_before_its_removal_s
     '{"EnableIPv6": true, "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]}, "Containers": {}}\n',
     '{"EnableIPv6": false, "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}, {"Subnet": "2001:db8:19::/64"}]}, "Containers": null}\n',
     # Labels Knight cannot read, or the fallback label whatever its value, keep the network too.
-    '{"EnableIPv6": false, "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]}, "Containers": {}, "Labels": ["knight.egress"]}\n',
+    '{"EnableIPv6": false, "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]}, "Containers": {}, "Labels": ["com.example.other"]}\n',
+    '{"EnableIPv6": false, "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]}, "Containers": {}, "Labels": 7}\n',
     '{"EnableIPv6": false, "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]}, "Containers": {}, "Labels": {"knight.egress": ""}}\n',
-], ids=["empty", "not-json", "list", "enable-not-bool", "enable-missing", "config-not-list", "containers-not-dict", "ipv6-on-no-subnet", "ipv6-subnet-ipv6-off", "labels-not-dict", "fallback-label-any-value"])
+], ids=["empty", "not-json", "list", "enable-not-bool", "enable-missing", "config-not-list", "containers-not-dict", "ipv6-on-no-subnet", "ipv6-subnet-ipv6-off", "labels-list", "labels-number", "fallback-label-any-value"])
 def test_an_egress_network_unread_or_showing_ipv6_is_never_removed(fake, monkeypatch, shown):
     # What Knight cannot read it does not remove: the network stays as it is, and the subnet read that follows decides.
     f = fake()

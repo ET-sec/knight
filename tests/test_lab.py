@@ -225,9 +225,17 @@ def test_the_live_reach_tests_fail_when_ci_expects_lab_ipv6_and_the_lab_has_none
         monkeypatch.delenv(live6.EXPECT_LAB_IPV6, raising=False)
     else:
         monkeypatch.setenv(live6.EXPECT_LAB_IPV6, expect)
+    # Skip and fail are both outcome exceptions, and pytest.raises(fail) would let a skip escape as a skipped test, so
+    # each is caught and the one raised must be the outcome expected.
     ipv4_only = {"daemon": "test", "knight-egress": ["172.19.0.0/16"], "knight-lab": ["172.18.0.0/16"], "lab_ipv4_only_because": "the daemon refused the lab network's IPv6: IPv6 is disabled"}
-    with pytest.raises(outcome, match="the lab network carries IPv4 only here"):
+    try:
         live6.lab_ipv6_or_skip(ipv4_only)
+    except (pytest.skip.Exception, pytest.fail.Exception) as e:
+        raised = e
+    else:
+        pytest.fail("an IPv4 only lab network neither skipped nor failed the live reach tests")
+    assert type(raised) is outcome
+    assert "the lab network carries IPv4 only here" in str(raised)
     dual = dict(ipv4_only, **{"knight-lab": ["172.18.0.0/16", "fd7c:25d:384a:1::/64"], "lab_ipv4_only_because": None})
     assert live6.lab_ipv6_or_skip(dual) is dual
 

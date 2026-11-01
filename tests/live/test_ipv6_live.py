@@ -231,11 +231,15 @@ def test_real_guard_reaches_one_lab_ipv6_address_and_nothing_else(lab6):
 
 def test_a_guard_open_to_another_lab_ipv6_address_does_not_reach_juice_shop(lab6):
     # The other side of the one address rule: a second guard, open to the decoy's IPv6 address in the same /64, cannot
-    # reach Juice Shop's IPv6 address, so the allowance is that address and not the subnet it sits in.
+    # reach Juice Shop's IPv6 address, so the allowance is that address and not the subnet it sits in. The guard's DROP
+    # policy leaves nmap no reply, which reads filtered; asking for filtered also shows the scan ran and aimed at the
+    # port, so a scan that never ran cannot pass as one the guard stopped.
     eng = livelab.engagement("ipv6-other")
     name = guard.start(LAB_DECOY_V6, lab.NETWORK, f"knight-test-other6-{eng}", "g", eng, daemon=daemons.lanes())
     try:
-        assert opened(scan(name, JUICE_V6, "3000")) == []
+        out = scan(name, JUICE_V6, "3000")
+        assert opened(out) == []
+        assert re.search(r"^3000/tcp\s+filtered\b", out, re.M), f"nmap behind the guard did not report Juice Shop's port filtered: {out[-300:]}"
     finally:
         guard.stop(name, daemon=daemons.lanes())
 
