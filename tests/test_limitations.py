@@ -117,13 +117,18 @@ def test_decision_0021_records_approval_2_and_0013_notes_it():
     decisions = ROOT / "docs" / "decisions"
     adr = (decisions / "0021-approval-2.md").read_text()
     assert adr.startswith("# 0021: ")
-    assert re.search(r"(?m)^Status: proposed, 2026-10-30\.", adr)
+    # Accepted once the tails the proposed record promised were built.
+    assert re.search(r"(?m)^Status: accepted, 2026-11-01\. Built in slice 3.4, pull requests 1 and 2\.", adr)
     for heading in ("## Context", "## Decision", "## Alternatives considered", "## Consequences"):
         assert heading in adr, heading
     for named in ("knight-exec/1", "knight-batch-approval/2", "`standing_ok`", "COMPARED", "`last_reviewed`", "per machine"):
         assert named in adr, named
+    for named in ("`standing_unexpiring`", "`max_output_mb`", "`artifact_proofs`", "tests/fixtures/binding/exec_sha256.json", "`profiles/`", "slice 2.3"):
+        assert named in adr, named
+    assert "Note, 2026-10-31: slice 3.3 pull request 1 settled" in adr
     index = (decisions / "README.md").read_text()
-    assert "| [0021](0021-approval-2.md) |" in index
+    row = next(line for line in index.splitlines() if line.startswith("| [0021](0021-approval-2.md) |"))
+    assert row.endswith("| Accepted, built |")
     assert index.index("[0020]") < index.index("[0021]") < index.index("[0023]")
     notes = (decisions / "0013-passkey-approvals.md").read_text().split("## Notes", 1)[1].split("## Built", 1)[0]
     # The same day's note for decision 0033 (the hold and close signer policy) sits beside it, so the one that points
