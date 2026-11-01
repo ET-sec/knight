@@ -43,8 +43,8 @@ jobs:
       - name: Install Grype (version and checksum pinned)
         timeout-minutes: 3
         env:
-          VERSION: 0.120.1
-          SHA256: 0a9ee97ef5ae2ee953b0a80098105052e846cdbe319a57d808b519c33cd1343d
+          VERSION: 0.121.0
+          SHA256: 64e07133d3486115de647a66581461dccf5c732748a0a3119077395565f15519
         run: |
           curl -sSLo grype.tgz "https://github.com/anchore/grype/releases/download/v${VERSION}/grype_${VERSION}_linux_amd64.tar.gz"
           echo "${SHA256}  grype.tgz" | sha256sum -c -
