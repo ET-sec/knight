@@ -154,7 +154,7 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
         f"require attestation {'yes' if scope.get('require_attestation') else 'no'}",
         f"autonomy {autonomy.get('level', 'ask')}, never-auto lifted: {', '.join(autonomy.get('allow_never_auto') or []) or 'none'}",
         f"standing approvals {len(standing)}"
-        + (": " + ", ".join(f"{a.get('lane')}/{a.get('tool')}{'/' + a['profile'] if a.get('profile') else ''} on {a.get('target')} exec {str(a.get('exec_sha256') or 'none')[:12]}" for a in standing if isinstance(a, dict)) if standing else ""),
+        + (": " + ", ".join(f"{a.get('lane')}/{a.get('tool')}{'/' + a['profile'] if a.get('profile') else ''} on {a.get('target')} exec {str(a.get('exec_sha256') or 'none')[:12]} until {a.get('expires') or 'none'}" for a in standing if isinstance(a, dict)) if standing else ""),
         f"capture {', '.join(str(x) for x in scope.get('capture') or []) or 'none'}",
     ]
     # The address families, only when the scope names one, so the signer sees that IPv6 is on. Absent reads [4].

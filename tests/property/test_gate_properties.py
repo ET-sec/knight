@@ -863,6 +863,10 @@ def on_the_real_clock(c: dict[str, Any], now: float) -> dict[str, Any]:
     approval = c["input"].get("approval")
     if isinstance(approval, dict) and approval.get("expires") in shift:
         approval["expires"] = shift[approval["expires"]]
+    # A standing entry expires at the window's end, so it moves with it and stays sound.
+    for entry in c["scope"].get("standing_approvals") or []:
+        if isinstance(entry, dict) and entry.get("expires") in shift:
+            entry["expires"] = shift[entry["expires"]]
     return c
 
 

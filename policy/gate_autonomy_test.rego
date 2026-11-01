@@ -25,7 +25,7 @@ planned_exploit := object.union(exploit, {"planned": true})
 
 garak_harmful := object.union(recon, {"lane": "ai", "tool": "garak", "profile": "harmful-content", "planned": true, "exec_sha256": "eee"})
 
-garak_standing := object.union(level("standing"), {"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee"}]})
+garak_standing := object.union(level("standing"), {"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}]})
 
 jwt_live := object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live", "args_sha256": "aaa", "exec_sha256": "eee", "planned": true})
 
@@ -45,7 +45,7 @@ test_recon_basis_is_none if basis_with(recon, scope) == "none"
 
 # Standing approvals at the ask level would say more than the gate does, so the scope refuses every call.
 test_standing_approvals_at_ask_refuse_every_call if {
-	s := object.union(scope, {"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee"}]})
+	s := object.union(scope, {"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}]})
 	not allowed_with(recon, s)
 	"the scope lists standing approvals but its autonomy level is ask, which ignores them; set autonomy.level to standing to use them, or remove them; then re-sign the scope" in reasons_with(recon, s)
 }
@@ -160,14 +160,14 @@ test_a_numeric_level_is_named_plainly if {
 
 test_free_class_work_has_no_approval_basis_at_any_level if {
 	basis_with(recon, level("autonomous")) == "none"
-	s := object.union(level("standing"), {"standing_approvals": [{"lane": "scout", "tool": "nmap", "target": "juice-shop", "exec_sha256": "eee"}]})
+	s := object.union(level("standing"), {"standing_approvals": [{"lane": "scout", "tool": "nmap", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}]})
 	basis_with(recon, s) == "none"
 	allowed_with(recon, s)
 }
 
 # --- found by mutation testing -------------------------------------------------
 
-standing_metasploit := object.union(level("standing"), {"standing_approvals": [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop", "exec_sha256": "eee"}]})
+standing_metasploit := object.union(level("standing"), {"standing_approvals": [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}]})
 
 test_every_never_auto_name_can_be_allowed if allowed_with(planned_exploit, lifted("autonomous", ["privilege_escalation", "credential_use", "persistence", "data_change", "off_plan"]))
 
@@ -177,7 +177,7 @@ test_unknown_names_are_never_allowed if {
 }
 
 test_ask_never_counts_standing if {
-	s := object.union(scope, {"standing_approvals": [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop", "exec_sha256": "eee"}]})
+	s := object.union(scope, {"standing_approvals": [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}]})
 	not gate.standing_ok with input as planned_exploit with data.scope as s with time.now_ns as noon
 }
 

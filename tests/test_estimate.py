@@ -1,6 +1,7 @@
 import copy
 import json
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,7 @@ import yaml
 from opabin import needs_opa
 
 import planfile
-from knight import audit, binding, cli, decision, estimate, gate, plan, profile, records, scope
+from knight import audit, binding, cli, decision, estimate, gate, opa, plan, profile, records, scope
 from test_decision import EXAMPLE, docker, home, keys, planned, signed  # noqa: F401 - fixtures
 from test_plan import crawled, scan
 
@@ -303,6 +304,8 @@ NMAP = candidate(1, "scout", "nmap", {"port_profile": "top100"})
 CRAWL = candidate(2, "web", "scrapling", {"scheme": "http", "port": 80, "max_pages": 50}, "fetch")
 # The exec_sha256 a plan records for the candidate; a standing entry covers it only by naming the same hash.
 EXEC = "e" * 64
+# The lab scope's window end, which every standing entry here expires at.
+END = "2027-12-31T23:59:59Z"
 JWT_LIVE = candidate(3, "identity", "jwt_tool", prof="live") | {"exec_sha256": EXEC}
 JWT_OFFLINE = candidate(3, "identity", "jwt_tool", prof="offline")
 ZAP_ACTIVE = candidate(4, "web", "zap", prof="active")
@@ -328,19 +331,19 @@ def approval_of(c, **scope_fields):
         (JWT_LIVE, {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}, "signature", "exploit class under autonomy level standing"),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}]},
+            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]},
             "standing",
             "a standing approval in the signed scope",
         ),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "offline", "target": TARGET, "exec_sha256": EXEC}]},
+            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "offline", "target": TARGET, "exec_sha256": EXEC, "expires": END}]},
             "signature",
             "exploit class under autonomy level standing",
         ),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "other.lab.test", "exec_sha256": EXEC}]},
+            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "other.lab.test", "exec_sha256": EXEC, "expires": END}]},
             "signature",
             "exploit class under autonomy level standing",
         ),
@@ -348,7 +351,7 @@ def approval_of(c, **scope_fields):
         # The gate names a standing approval before the autonomous level.
         (
             JWT_LIVE,
-            {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}]},
+            {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]},
             "standing",
             "a standing approval in the signed scope",
         ),
@@ -356,7 +359,7 @@ def approval_of(c, **scope_fields):
         (TSHARK, {"capture": ["fe80::1%eth0"]}, "refused", "capture needs a segment"),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "fe80::1%eth0", "exec_sha256": EXEC}]},
+            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "fe80::1%eth0", "exec_sha256": EXEC, "expires": END}]},
             "signature",
             "exploit class under autonomy level standing",
         ),
@@ -374,7 +377,7 @@ def approval_of(c, **scope_fields):
         (TSHARK, {"capture": ["bücher.example"]}, "refused", "capture needs a segment"),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "bücher.example", "exec_sha256": EXEC}]},
+            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "bücher.example", "exec_sha256": EXEC, "expires": END}]},
             "signature",
             "exploit class under autonomy level standing",
         ),
@@ -392,7 +395,7 @@ def test_standing_approvals_that_are_not_mappings_are_ignored():
 # Slice 3.4/6: as in the gate, a standing entry covers a candidate only for the exec_sha256 it names and its subject kind.
 def test_a_standing_entry_counts_only_for_its_exec_sha256_and_subject_kind():
     level = {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}
-    entry = {"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}
+    entry = {"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}
 
     def basis(c, e):
         return approval_of(c, **level, standing_approvals=[e])["basis"]
@@ -407,14 +410,72 @@ def test_a_standing_entry_counts_only_for_its_exec_sha256_and_subject_kind():
     assert basis(JWT_LIVE, entry | {"subject_kind": "artifact"}) == "signature"
 
 
+# Slice 3.4/7: as in the gate, an entry covers nothing without an expires it can read that is no later than the window's end.
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"expires": None},
+        {"expires": "2028-01-01T00:00:00Z"},
+        {"expires": "2027-12-31T23:59:59.5Z"},
+        {"expires": "2028-01-01T01:00:00+01:00"},
+        {"expires": "2027-12-31"},
+        {"expires": "2027-12-31 23:59:59Z"},
+        {"expires": "soon"},
+        {"expires": 1830297599},
+        {"window": {"start": "2026-10-13T00:00:00Z", "end": "soon"}},
+        {"window": {"start": "2026-10-13T00:00:00Z"}},
+        {"window": "always"},
+    ],
+)
+def test_a_standing_entry_without_expires_or_past_the_window_names_nothing(fields):
+    level = {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}
+    entry = {"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}
+    assert approval_of(JWT_LIVE, **level, standing_approvals=[entry])["basis"] == "standing"
+    changed = entry | {k: v for k, v in fields.items() if k == "expires"}
+    window = {k: v for k, v in fields.items() if k == "window"}
+    assert approval_of(JWT_LIVE, **level, **window, standing_approvals=[changed])["basis"] == "signature"
+    assert approval_of(JWT_LIVE, **level, standing_approvals=[{k: v for k, v in entry.items() if k != "expires"}])["basis"] == "signature"
+
+
+def test_a_standing_entry_up_to_the_window_end_names_itself_and_the_estimate_reads_no_clock():
+    level = {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}
+    entry = {"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}
+    # The window's end in another offset, and a time before it, both count.
+    for expires in ("2028-01-01T00:59:59+01:00", "2027-06-30T00:00:00Z", "2027-12-31T23:59:58.999Z"):
+        assert approval_of(JWT_LIVE, **level, standing_approvals=[entry | {"expires": expires}])["basis"] == "standing"
+    # An entry whose own expires has passed still reads as standing: the estimate runs no clock, and the gate refuses it when it runs.
+    assert approval_of(JWT_LIVE, **level, standing_approvals=[entry | {"expires": "2026-10-20T00:00:00Z"}])["basis"] == "standing"
+
+
+@needs_opa
+def test_the_estimate_reads_a_time_as_the_gate_does():
+    # The gate's time.parse_rfc3339_ns is Go's time.Parse: an offset up to 24 hours and 60 minutes, nanoseconds in a
+    # signed 64-bit number, no leap second, and an error that leaves the rule undefined for anything else.
+    stamps = [
+        "2027-12-31T23:59:59Z", "2028-01-01T00:59:59+01:00", "2027-12-31T18:59:59-05:00", "2027-12-31T23:59:59-00:00",
+        "2027-12-31T23:59:59.5Z", "2027-12-31T23:59:59.1234567891Z", "2024-02-29T12:00:00Z", "2023-02-29T12:00:00Z",
+        "2027-12-31T24:00:00Z", "2027-12-31T23:59:60Z", "2027-12-31T23:59:59+24:00", "2027-12-31T23:59:59+24:01",
+        "2027-12-31T23:59:59+23:60", "2027-12-31T23:59:59+25:00", "2027-12-31T23:59:59+23:61", "2027-12-31T23:59:59.Z",
+        "2262-04-11T23:47:16Z", "2262-04-11T23:47:17Z", "1677-09-21T00:12:44Z", "1677-09-21T00:12:43Z",
+        "0001-01-01T00:00:00Z", "2027-12-31t23:59:59z", "2027-12-31", "2027-12-31 23:59:59Z",
+    ]
+    ran = subprocess.run(
+        [*opa.argv(), "eval", "--format", "json", "--stdin-input", "{s: time.parse_rfc3339_ns(s) | some s in input}"],
+        input=json.dumps(stamps), capture_output=True, text=True, check=True, env={},
+    )
+    read = json.loads(ran.stdout)["result"][0]["expressions"][0]["value"]
+    assert {s: estimate._instant(s) for s in stamps} == {s: read.get(s) for s in stamps}
+    assert 6 <= len(read) < len(stamps)
+
+
 @pytest.mark.parametrize(
     "c, fields",
     [
         (JWT_LIVE, {}),
         (JWT_LIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}}),
         (JWT_LIVE, {"autonomy": {"level": "autonomous"}}),
-        (JWT_LIVE, {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}]}),
-        (JWT_LIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}]}),
+        (JWT_LIVE, {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]}),
+        (JWT_LIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC, "expires": END}]}),
         (JWT_OFFLINE, {}),
         (ZAP_BASELINE, {}),
         (ZAP_ACTIVE, {"autonomy": {"level": "autonomous"}}),

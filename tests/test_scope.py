@@ -332,7 +332,8 @@ def test_a_signed_scope_that_breaks_the_schema_is_refused(lab, keys):
 
 
 # Slice 3.4/6: a standing entry binds the exec_sha256 of what it covers; one without it is refused until it is re-signed.
-ENTRY = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": "e" * 64}
+# Slice 3.4/7: it covers calls until its own expires, which the gate holds to the window's end; this one ends with the lab's window.
+ENTRY = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": "e" * 64, "expires": "2027-12-31T23:59:59Z"}
 
 
 def with_standing(lab, *entries):
@@ -370,7 +371,34 @@ def test_the_scope_summary_shows_each_standing_entrys_exec_sha256():
     one = {"engagement": "e", "window": {}, "standing_approvals": [ENTRY | {"exec_sha256": "3f2a9c1b0d4e" + "a" * 52}]}
     other = {"engagement": "e", "window": {}, "standing_approvals": [ENTRY | {"exec_sha256": "3f2a9c1b0d4f" + "a" * 52}]}
     assert scope.summary(one) != scope.summary(other)
-    assert f"{ENTRY['lane']}/{ENTRY['tool']}/{ENTRY['profile']} on {ENTRY['target']} exec 3f2a9c1b0d4e;" in scope.summary(one)
+    assert f"{ENTRY['lane']}/{ENTRY['tool']}/{ENTRY['profile']} on {ENTRY['target']} exec 3f2a9c1b0d4e until {ENTRY['expires']};" in scope.summary(one)
+
+
+def test_a_standing_entry_without_expires_is_refused(lab, keys):
+    with_standing(lab, ENTRY, {k: v for k, v in ENTRY.items() if k != "expires"})
+    scope.sign(lab, keys[0])
+    with pytest.raises(scope.ScopeError, match="does not match the scope schema") as refused:
+        scope.verify(lab, keys[1])
+    assert "standing_approvals[1]: missing required field 'expires'" in str(refused.value)
+
+
+@pytest.mark.parametrize("value", ["2027-12-31", "2027-12-31 23:59:59Z", "2027-12-31T23:59Z", "until the window ends", "", 1830297599, None, ["2027-12-31T23:59:59Z"]])
+def test_a_standing_entry_expires_must_be_a_timestamp(lab, keys, value):
+    with_standing(lab, ENTRY | {"expires": value})
+    scope.sign(lab, keys[0])
+    with pytest.raises(scope.ScopeError, match="does not match the scope schema") as refused:
+        scope.verify(lab, keys[1])
+    assert "standing_approvals[0].expires: " in str(refused.value)
+
+
+def test_the_scope_summary_shows_each_standing_entrys_expires():
+    # The signer sees when each entry stops covering, so an entry that outlives what was agreed shows before signing.
+    one = {"engagement": "e", "window": {}, "standing_approvals": [ENTRY | {"expires": "2027-06-30T00:00:00Z"}]}
+    other = {"engagement": "e", "window": {}, "standing_approvals": [ENTRY]}
+    bare = {"engagement": "e", "window": {}, "standing_approvals": [{k: v for k, v in ENTRY.items() if k != "expires"}]}
+    assert scope.summary(one) != scope.summary(other)
+    assert f"on {ENTRY['target']} exec eeeeeeeeeeee until 2027-06-30T00:00:00Z;" in scope.summary(one)
+    assert f"on {ENTRY['target']} exec eeeeeeeeeeee until none;" in scope.summary(bare)
 
 
 # Slice 3.7a: the address families a scope opens. Absent reads [4], so nothing opens IPv6 by itself.

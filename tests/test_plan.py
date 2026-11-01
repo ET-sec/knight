@@ -458,7 +458,7 @@ def test_a_candidate_whose_call_cannot_be_hashed_stops_the_plan(home, tmp_path, 
 
 @needs_opa
 def test_preflight_lists_a_standing_matching_candidate_as_allowed(home, tmp_path, keys, monkeypatch):
-    standing = [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "exec_sha256": "e" * 64}]
+    standing = [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "exec_sha256": "e" * 64, "expires": "2027-12-31T23:59:59Z"}]
     path = signed(tmp_path, keys, autonomy={"level": "standing"}, standing_approvals=standing)
     doc = plan.make("lab-001", path, keys[1])
     # Exploit work no rule plans yet, added the way a rule set that plans it would, with the hash its plan records.

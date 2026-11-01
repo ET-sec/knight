@@ -35,10 +35,12 @@ to expect, and the gate still decides every call when it runs.
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import heapq
 import json
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +58,8 @@ SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 SIZE = re.compile(r"([0-9]+)(B|KB|MB|GB|KiB|MiB|GiB)")
 BYTES = {"B": 1, "KB": 1000, "MB": 1000**2, "GB": 1000**3, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
 MODEL_BUDGETS = ("model_usd_max", "tokens_max", "model_requests_per_window", "model_calls_max")
+# A Request for Comments (RFC) 3339 time as the gate's time.parse_rfc3339_ns reads it: date, an upper case T, time, an optional fraction and a zone.
+STAMP = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})")
 # The fixed ratio the input token estimate uses (decision 0017, point 9); printed beside the figure.
 BYTES_PER_TOKEN = 4
 
@@ -318,6 +322,7 @@ def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) ->
     effects = sorted({*_names(tool.get("never_auto")), *_names(_mapping(tool.get("profile_never_auto")).get(name or ""))})
     autonomy = sc.get("autonomy") if isinstance(sc.get("autonomy"), dict) else {}
     level = autonomy.get("level", "ask")
+    window = sc.get("window") if isinstance(sc.get("window"), dict) else {}
     uncovered = [e for e in effects if e not in (autonomy.get("allow_never_auto") or [])]
     out = {"class": cls, "never_auto": effects, "uncovered": uncovered, "level": level}
     # The gate's tool_runnable and lane_may_use_tool come first: a proposed or retired tool, or a lane it does not serve, is refused.
@@ -332,7 +337,7 @@ def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) ->
     if cls in FREE_CLASSES:
         return out | {"basis": "none", "why": f"{cls} class runs without asking"}
     # The gate names a standing approval first, at either level that reads them.
-    if level in ("standing", "autonomous") and any(_standing(s, c) for s in sc.get("standing_approvals") or []):
+    if level in ("standing", "autonomous") and any(_standing(s, c, _instant(window.get("end"))) for s in sc.get("standing_approvals") or []):
         return out | {"basis": "standing", "why": "a standing approval in the signed scope names this lane, tool, profile and target"}
     if level == "autonomous":
         return out | {"basis": "autonomous", "why": f"{cls} class, planned, and the scope's autonomy level is autonomous"}
@@ -349,10 +354,40 @@ def _matches(target: str, entry: Any) -> bool:
         return False
 
 
-def _standing(s: Any, c: dict[str, Any]) -> bool:
-    """The gate's `standing_ok` match: an entry covers a candidate only for the exec_sha256 it names and its subject kind, host when missing."""
+def _instant(value: Any) -> int | None:
+    """An RFC 3339 time in nanoseconds since the epoch, as the gate's time.parse_rfc3339_ns gives it; None for anything it cannot read."""
+    m = STAMP.fullmatch(value) if isinstance(value, str) else None
+    if m is None:
+        return None
+    zone = m[8]
+    hours, minutes = (0, 0) if zone == "Z" else (int(zone[1:3]), int(zone[4:6]))
+    # Go's time.Parse takes an offset up to 24 hours and 60 minutes.
+    if hours > 24 or minutes > 60:
+        return None
+    try:
+        when = datetime(*(int(g) for g in m.groups()[:6]), tzinfo=UTC)
+    except ValueError:
+        return None
+    offset = (hours * 3600 + minutes * 60) * (-1 if zone.startswith("-") else 1)
+    ns = (calendar.timegm(when.timetuple()) - offset) * 1_000_000_000 + int((m[7] or ".")[1:10].ljust(9, "0"))
+    # The gate's nanoseconds are a signed 64-bit number; a time outside it is an error there, so it is unreadable here.
+    return ns if -(2**63) <= ns < 2**63 else None
+
+
+def _standing(s: Any, c: dict[str, Any], end: int | None) -> bool:
+    """The gate's `standing_ok` match: an entry covers a candidate only for the exec_sha256 it names and its subject kind, host when missing.
+
+    As in the gate, an entry also needs an expires it can read that is no later
+    than the window's `end`; with no end it can read, no entry counts. The
+    estimate runs no clock, so it does not judge an entry past its own
+    expires: the gate refuses that call when it runs, and asks for a signature.
+    """
+    expires = _instant(s.get("expires")) if isinstance(s, dict) else None
     return (
         isinstance(s, dict)
+        and expires is not None
+        and end is not None
+        and expires <= end
         and s.get("lane") == c["lane"]
         and s.get("tool") == c["tool"]
         and s.get("profile", "") == (c.get("profile") or "")

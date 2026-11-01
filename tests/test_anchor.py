@@ -1221,7 +1221,7 @@ def _scope_doc(tmp_path, name="lab.yaml", **changes):
 
 GATED = {
     "capture": {"capture": ["juice-shop.lab.test"]},
-    "standing approvals": {"standing_approvals": [{"lane": "web", "tool": "sqlmap", "target": "juice-shop.lab.test", "exec_sha256": "e" * 64}],
+    "standing approvals": {"standing_approvals": [{"lane": "web", "tool": "sqlmap", "target": "juice-shop.lab.test", "exec_sha256": "e" * 64, "expires": "2027-12-31T23:59:59Z"}],
                            "autonomy": {"level": "standing"}},
     "autonomous": {"autonomy": {"level": "autonomous"}},
     "allow_never_auto": {"autonomy": {"level": "ask", "allow_never_auto": ["data_change"]}},

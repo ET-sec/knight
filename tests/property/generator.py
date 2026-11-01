@@ -234,8 +234,9 @@ def _autonomy(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> N
     if rng.random() < 0.8:
         call["planned"] = rng.choice([True, True, True, False, "true"])
     if rng.random() < 0.6:
-        # A standing entry binds the exec_sha256 of what the call runs; the call carries it as the harness sets it.
-        s = {"lane": call["lane"], "tool": call["tool"], "target": rng.choice([call.get("target"), "10.20.30.0/24", "other.lab.test"]), "exec_sha256": EXEC}
+        # A standing entry binds the exec_sha256 of what the call runs; the call carries it as the harness sets it. It
+        # expires at the base window's end, after NOW, with no draw of its own, so the seeded cases keep their draws.
+        s = {"lane": call["lane"], "tool": call["tool"], "target": rng.choice([call.get("target"), "10.20.30.0/24", "other.lab.test"]), "exec_sha256": EXEC, "expires": "2027-12-31T23:59:59Z"}
         if "profile" in call:
             s["profile"] = call["profile"]
         sc["standing_approvals"] = [s]

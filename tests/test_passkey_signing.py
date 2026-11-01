@@ -173,11 +173,11 @@ def test_scope_summary_shows_every_field_that_grants_authority():
         "approval_signers": ["webauthn", "ed25519"],
         "require_attestation": True,
         "autonomy": {"level": "standing", "allow_never_auto": ["data_change"]},
-        "standing_approvals": [{"lane": "web", "tool": "zap", "profile": "active", "target": "t", "exec_sha256": "ab" * 32}, {"lane": "infra", "tool": "x", "target": "u"}],
+        "standing_approvals": [{"lane": "web", "tool": "zap", "profile": "active", "target": "t", "exec_sha256": "ab" * 32, "expires": "2027-12-31T23:59:59Z"}, {"lane": "infra", "tool": "x", "target": "u"}],
         "capture": ["10.0.0.0/24"],
     }
     text = scope.summary(doc)
-    for part in ("approval signers ed25519, webauthn", "require attestation yes", "autonomy standing, never-auto lifted: data_change", "standing approvals 2: web/zap/active on t exec abababababab, infra/x on u exec none", "capture 10.0.0.0/24"):
+    for part in ("approval signers ed25519, webauthn", "require attestation yes", "autonomy standing, never-auto lifted: data_change", "standing approvals 2: web/zap/active on t exec abababababab until 2027-12-31T23:59:59Z, infra/x on u exec none until none", "capture 10.0.0.0/24"):
         assert part in text
 
 

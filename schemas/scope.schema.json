@@ -61,11 +61,11 @@
         "flagged_decoys": { "$ref": "#/$defs/entries" },
         "capture": { "$ref": "#/$defs/entries", "description": "Segments where capture class tools may run." },
         "standing_approvals": {
-          "description": "Lane, tool, profile and target that may run exploit or capture work without a per-call signature, bound to the exec_sha256 of what the call runs (knight tools list prints it). An entry covers a call only while the call's exec_sha256 matches, so editing the profile, catalog entry, images, isolation or limits ends it until the scope is re-signed. They count only when autonomy.level is standing or autonomous, only for planned calls, and never for a never-auto effect the scope does not lift.",
+          "description": "Lane, tool, profile and target that may run exploit or capture work without a per-call signature, bound to the exec_sha256 of what the call runs (knight tools list prints it), until the entry's expires, which may be no later than the window's end. An entry covers a call only while the call's exec_sha256 matches and only until it expires, so editing the profile, catalog entry, images, isolation or limits ends it until the scope is re-signed, and past its expires the call needs a signature. They count only when autonomy.level is standing or autonomous, only for planned calls, and never for a never-auto effect the scope does not lift.",
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["lane", "tool", "target", "exec_sha256"],
+            "required": ["lane", "tool", "target", "exec_sha256", "expires"],
             "additionalProperties": false,
             "properties": {
               "lane": { "$ref": "#/$defs/nonempty" },
@@ -73,6 +73,7 @@
               "profile": { "$ref": "#/$defs/nonempty" },
               "target": { "$ref": "#/$defs/entry" },
               "exec_sha256": { "$ref": "#/$defs/sha256" },
+              "expires": { "$ref": "#/$defs/timestamp", "description": "When the entry stops covering calls, as a Request for Comments (RFC) 3339 time. The gate refuses the whole scope when it is missing, unreadable or later than window.end." },
               "subject_kind": { "enum": ["host"], "description": "What the entry's target names. Missing means host, the only kind a standing approval covers so far." }
             }
           }

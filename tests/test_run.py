@@ -675,6 +675,8 @@ def test_a_call_the_hash_cannot_read_is_refused_before_the_gate(verified, home, 
 # Slice 3.4/6: a standing approval binds the exec_sha256 of what it covers, so an edit to the profile, the catalog
 # entry, the images or the limits after the scope was signed leaves the entry covering nothing.
 CHECK = {"engagement": "lab-001", "run_id": "s1", "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "inputs": {}}
+# The lab scope's window end, where a standing entry here expires unless the test says otherwise.
+LAB_END = "2027-12-31T23:59:59Z"
 
 
 @pytest.fixture
@@ -700,7 +702,7 @@ def test_a_standing_approval_stops_covering_its_call_once_a_memory_edit_lands_af
     from knight import decision
 
     signed_hash = binding.exec_sha256("infra", "metasploit", "check", {})
-    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": signed_hash}
+    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": signed_hash, "expires": LAB_END}
     path = tmp_path / "standing.yaml"
     doc = yaml.safe_load(EXAMPLE.read_text())
     doc["scope"] |= {"autonomy": {"level": "standing"}, "standing_approvals": [entry]}
@@ -729,6 +731,33 @@ def test_a_standing_approval_stops_covering_its_call_once_a_memory_edit_lands_af
     off_plan = run.execute(dict(CHECK, run_id="s3"), verified, public)
     assert off_plan.status == "refused" and off_plan.gate_refused
     assert "\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in off_plan.reasons
+    assert len(docker.calls) == started
+
+
+# Slice 3.4/7: past its own expires a standing entry stops covering, and the planned call needs a signature like any
+# other. The entry expired on 2026-10-20, before this test can run, inside a lab window that is still open.
+@needs_opa
+def test_a_standing_approval_past_its_expires_needs_a_signature(tmp_path, home, docker, check_profile, rootless_daemon):
+    from knight import decision
+
+    signed_hash = binding.exec_sha256("infra", "metasploit", "check", {})
+    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": signed_hash, "expires": "2026-10-20T00:00:00Z"}
+    path = tmp_path / "standing.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    assert doc["scope"]["window"] == {"start": "2026-10-13T00:00:00Z", "end": LAB_END}
+    doc["scope"] |= {"autonomy": {"level": "standing"}, "standing_approvals": [entry]}
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "standing.key", tmp_path / "standing.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    verified = scope.verify(path, public)
+    candidate = {"rank": 1, "key": f"infra/metasploit/check/{CHECK['target']}", **{k: CHECK[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": signed_hash}
+    sha = "5" * 64
+    audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified), "chain_head": None, "candidates": [candidate]})
+    started = len(docker.calls)
+    refused = run.execute(dict(CHECK, plan_sha256=sha, rank=1), verified, public)
+    assert refused.status == "refused" and refused.gate_refused, refused.reasons
+    assert refused.reasons == ["\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"]
     assert len(docker.calls) == started
 
 

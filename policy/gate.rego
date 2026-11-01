@@ -1009,12 +1009,14 @@ uncovered contains e if {
 }
 
 # A standing approval is written into the signed scope: this lane may run
-# this tool profile against this target for the whole engagement, as long as
+# this tool profile against this target until the entry's expires, as long as
 # what the call runs still hashes to the entry's exec_sha256 (the profile
 # file, catalog entry, images, isolation, network mode and limits, which
 # the harness hashes). An entry with no subject_kind covers a host. It
 # counts at the standing and autonomous levels, and never for a never-auto
-# effect.
+# effect. Time comes from the gate's own clock, as for the window; past its
+# expires an entry covers nothing, and the call needs a signature like any
+# other.
 standing_ok if {
 	call_class in gated_classes
 	autonomy_level in {"standing", "autonomous"}
@@ -1026,6 +1028,7 @@ standing_ok if {
 	matches(s.target)
 	s.exec_sha256 == input.exec_sha256
 	object.get(s, "subject_kind", "host") == object.get(input, "subject_kind", "host")
+	time.now_ns() <= time.parse_rfc3339_ns(s.expires)
 }
 
 autonomous_ok if {
@@ -1058,8 +1061,10 @@ approval_basis := "autonomous" if {
 }
 
 # An autonomy block the gate cannot read refuses every call, and so do
-# standing approvals the level would ignore and standing approvals that bind
-# no exec_sha256, so the scope never says more than the gate does.
+# standing approvals the level would ignore, standing approvals that bind
+# no exec_sha256 and standing approvals whose expires is missing, unreadable
+# or later than the window's end, so the scope never says more than the gate
+# does.
 autonomy_sound if {
 	is_object(autonomy)
 	every k in object.keys(autonomy) {
@@ -1072,6 +1077,7 @@ autonomy_sound if {
 	}
 	not standing_ignored
 	not standing_unbound
+	not standing_unexpiring
 }
 
 standing_ignored if {
@@ -1091,6 +1097,23 @@ standing_unbound if {
 standing_bound(s) if {
 	is_object(s)
 	nonempty(s.exec_sha256)
+}
+
+# An entry ends at its own expires, which may not pass the engagement
+# window's end. An entry with no expires, one the gate cannot read, or one
+# later than the window's end refuses the scope until it is fixed and signed
+# again, as an unbound entry does, so no entry outlives what the window
+# allows. A window end the gate cannot read gives no ceiling, so it refuses
+# the scope too. An entry that is not an object is refused as unbound.
+standing_unexpiring if {
+	some s in object.get(data.scope, "standing_approvals", [])
+	is_object(s)
+	not standing_expiry_ok(s)
+}
+
+standing_expiry_ok(s) if {
+	is_string(s.expires)
+	time.parse_rfc3339_ns(s.expires) <= time.parse_rfc3339_ns(data.scope.window.end)
 }
 
 # --- IPv6 -------------------------------------------------------
@@ -1881,12 +1904,15 @@ deny contains "scope autonomy is malformed: only level and allow_never_auto are 
 	autonomy_level in autonomy_levels
 	not standing_ignored
 	not standing_unbound
+	not standing_unexpiring
 	not autonomy_sound
 }
 
 deny contains "the scope lists standing approvals but its autonomy level is ask, which ignores them; set autonomy.level to standing to use them, or remove them; then re-sign the scope" if standing_ignored
 
 deny contains "every standing approval needs the exec_sha256 of what it covers, which knight tools list prints; add it to each entry and re-sign the scope" if standing_unbound
+
+deny contains "every standing approval needs an expires no later than the engagement window's end; add it to each entry and re-sign the scope" if standing_unexpiring
 
 deny contains msg if {
 	call_class == "capture"

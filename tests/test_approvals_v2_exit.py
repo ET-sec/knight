@@ -65,7 +65,7 @@ def set_memory(path: Path, value: str) -> None:
 
 def standing_scope(tmp_path: Path, exec_sha256: str):
     """The lab scope at autonomy `standing`, with one entry for metasploit's check bound to `exec_sha256`, signed with a throwaway key."""
-    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": CHECK["target"], "exec_sha256": exec_sha256}
+    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": CHECK["target"], "exec_sha256": exec_sha256, "expires": "2027-12-31T23:59:59Z"}
     doc = yaml.safe_load(EXAMPLE.read_text())
     doc["scope"] |= {"autonomy": {"level": "standing"}, "standing_approvals": [entry]}
     path = tmp_path / "standing.yaml"

@@ -444,8 +444,8 @@ test_caller_cannot_set_class if not allowed(object.union(zap, {"profile": "activ
 # Standing approvals count at the standing level, for planned calls. ZAP's
 # active profile changes data, so the scope must also lift data_change. Each
 # entry names the exec_sha256 of what it covers, as the harness sets it on
-# the call.
-zap_entry := {"lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop", "exec_sha256": "eee"}
+# the call, and an expires at the window's end.
+zap_entry := {"lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}
 
 standing := object.union(scope, {
 	"standing_approvals": [zap_entry],
@@ -525,12 +525,107 @@ test_legacy_standing_entry_is_refused_beside_a_bound_one if {
 	not allowed_with(recon, object.union(s, {"standing_approvals": ["web/zap/active"]}))
 }
 
+# Slice 3.4/7: a standing entry covers a call only until its own expires, which may not pass the window's end. An
+# entry with no expires, one the gate cannot read, or one past the window's end refuses the scope, run-wide, until it
+# is fixed and signed again; an entry past its expires only stops covering.
+unexpiring_standing := "every standing approval needs an expires no later than the engagement window's end; add it to each entry and re-sign the scope"
+
+standing_until(e) := object.union(standing, {"standing_approvals": [object.union(zap_entry, {"expires": e})]})
+
+reasons_at(i, s, t) := r if r := gate.deny with input as i with data.scope as s with time.now_ns as t
+
+# 2026-10-16T00:00:00Z, inside the window and before after_expiry, as text and in nanoseconds.
+early_end := "2026-10-16T00:00:00Z"
+
+early_end_ns := 1792108800000000000
+
+test_standing_entry_covers_until_its_expires if {
+	s := standing_until(early_end)
+	time.parse_rfc3339_ns(early_end) == early_end_ns
+	allowed_with(zap_active, s)
+	gate.approval_basis == "standing" with input as zap_active with data.scope as s with time.now_ns as noon
+	gate.allow with input as zap_active with data.scope as s with time.now_ns as early_end_ns
+	not gate.allow with input as zap_active with data.scope as s with time.now_ns as early_end_ns + 1
+	not gate.allow with input as zap_active with data.scope as s with time.now_ns as after_expiry
+	gate.in_window with input as zap_active with data.scope as s with time.now_ns as after_expiry
+	gate.allow with input as zap_active with data.scope as standing with time.now_ns as after_expiry
+}
+
+test_standing_entry_past_its_expires_needs_a_signature if {
+	s := standing_until(early_end)
+	gate.needs_signature with input as zap_active with data.scope as s with time.now_ns as after_expiry
+	gate.approval_basis == "none" with input as zap_active with data.scope as s with time.now_ns as after_expiry
+	not gate.run_wide with input as zap_active with data.scope as s with time.now_ns as after_expiry
+	gate.autonomy_sound with input as zap_active with data.scope as s with time.now_ns as after_expiry
+	r := reasons_at(zap_active, s, after_expiry)
+	zap_needs_approval in r
+	not unexpiring_standing in r
+	gate.allow with input as recon with data.scope as s with time.now_ns as after_expiry
+}
+
+test_standing_entry_without_expires_refuses_the_scope if {
+	bare := object.union(standing, {"standing_approvals": [object.remove(zap_entry, ["expires"])]})
+	not allowed_with(zap_active, bare)
+	not allowed_with(recon, bare)
+	unexpiring_standing in reasons_with(recon, bare)
+	not legacy_standing in reasons_with(recon, bare)
+	count([r | some r in reasons_with(recon, bare); contains(r, "malformed")]) == 0
+	gate.run_wide with input as recon with data.scope as bare with time.now_ns as noon
+	beside := object.union(standing, {"standing_approvals": [zap_entry, object.remove(zap_entry, ["expires"])]})
+	not allowed_with(zap_active, beside)
+	unexpiring_standing in reasons_with(zap_active, beside)
+	autonomous := object.union(bare, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}})
+	not allowed_with(zap_active, autonomous)
+	unexpiring_standing in reasons_with(zap_active, autonomous)
+
+	# An entry that is not a mapping is refused as unbound, the one reason it gets.
+	text := object.union(standing, {"standing_approvals": ["web/zap/active"]})
+	not unexpiring_standing in reasons_with(recon, text)
+	legacy_standing in reasons_with(recon, text)
+}
+
+test_standing_expiry_past_the_window_end_refuses_the_scope if {
+	late := standing_until("2026-10-20T00:00:01Z")
+	not allowed_with(zap_active, late)
+	not allowed_with(recon, late)
+	unexpiring_standing in reasons_with(recon, late)
+	count([r | some r in reasons_with(recon, late); contains(r, "malformed")]) == 0
+	gate.run_wide with input as recon with data.scope as late with time.now_ns as noon
+	not allowed_with(zap_active, standing_until("2027-10-20T00:00:00Z"))
+	not allowed_with(zap_active, standing_until("2026-10-20T00:00:00-00:01"))
+}
+
+test_standing_unreadable_expires_refuses_the_scope if {
+	every e in ["2026-10-19", "soon", "", 1792065600, null, true, [early_end], {"at": early_end}, "2026-10-16 00:00:00Z"] {
+		not allowed_with(recon, standing_until(e))
+		unexpiring_standing in reasons_with(recon, standing_until(e))
+		gate.run_wide with input as recon with data.scope as standing_until(e) with time.now_ns as noon
+	}
+
+	# A window end the gate cannot read leaves no ceiling, so the entry is refused as well as the window.
+	unreadable_end := object.union(standing, {"window": {"start": "2026-10-13T00:00:00Z", "end": "next week"}})
+	unexpiring_standing in reasons_with(recon, unreadable_end)
+	no_end := object.union(object.remove(standing, ["window"]), {"window": {"start": "2026-10-13T00:00:00Z"}})
+	unexpiring_standing in reasons_with(recon, no_end)
+}
+
+test_standing_expiry_at_the_window_end_is_sound if {
+	allowed_with(zap_active, standing)
+	gate.autonomy_sound with input as zap_active with data.scope as standing with time.now_ns as noon
+	not unexpiring_standing in reasons_with(recon, standing)
+	not gate.run_wide with input as zap_active with data.scope as standing with time.now_ns as noon
+
+	# The same instant in another offset is the window's end too, and a moment before it is inside.
+	allowed_with(zap_active, standing_until("2026-10-20T02:00:00+02:00"))
+	allowed_with(zap_active, standing_until("2026-10-19T23:59:59.999999999Z"))
+}
+
 # --- capture ---------------------------------------------------------------
 
 capture := {"engagement": "lab-001", "run_id": "r1", "lane": "capture", "tool": "tshark", "target": "10.20.0.5", "exec_sha256": "eee"}
 
 capture_scope := object.union(scope, {
-	"standing_approvals": [{"lane": "capture", "tool": "tshark", "target": "10.20.0.0/24", "exec_sha256": "eee"}],
+	"standing_approvals": [{"lane": "capture", "tool": "tshark", "target": "10.20.0.0/24", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}],
 	"autonomy": {"level": "standing"},
 })
 
@@ -644,7 +739,7 @@ test_garak_without_profile_denied if not allowed(garak)
 
 test_garak_harmful_content_with_standing_approval_allowed if {
 	s := object.union(scope, {
-		"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee"}],
+		"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}],
 		"autonomy": {"level": "standing"},
 	})
 	allowed_with(object.union(garak, {"profile": "harmful-content", "planned": true, "exec_sha256": "eee"}), s)
