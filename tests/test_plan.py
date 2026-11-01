@@ -1978,6 +1978,7 @@ def test_the_policy_hash_changes_with_the_policy(tmp_path, monkeypatch):
     root = tmp_path / "root"
     (root / "policy").mkdir(parents=True)
     (root / "catalog").mkdir()
+    (root / "profiles").mkdir()
     (root / "policy" / "gate.rego").write_text("package a")
     (root / "catalog" / "tools.yaml").write_text("a: 1")
     monkeypatch.setattr(plan, "repo_root", lambda: root)
@@ -2035,6 +2036,7 @@ def test_the_policy_hash_covers_only_the_rule_files_the_gate_loads(tmp_path, mon
     root = tmp_path / "root"
     (root / "policy").mkdir(parents=True)
     (root / "catalog" / "more").mkdir(parents=True)
+    (root / "profiles").mkdir()
     (root / "policy" / "gate.rego").write_text("package a")
     (root / "catalog" / "tools.yaml").write_text("a: 1")
     monkeypatch.setattr(plan, "repo_root", lambda: root)
@@ -2095,16 +2097,82 @@ def test_the_preflight_counts_every_candidate(home, tmp_path, keys):
 
 
 def test_the_policy_hash_names_each_rule_file_with_its_bytes(tmp_path, monkeypatch):
-    # Each file goes in as its path, a zero byte, its bytes and a zero byte, sorted by path, so a moved or renamed
-    # rule file changes the hash and the value for an unchanged tree stays the one older plans recorded.
+    # Each file goes in as its path, a zero byte, its bytes and a zero byte, the rule files and the profile files
+    # merged and sorted by path, so a moved or renamed file changes the hash. The oldest plans hashed
+    # the rule files alone and keep that value; nothing compares it.
     root = tmp_path / "root"
     (root / "policy").mkdir(parents=True)
     (root / "catalog").mkdir()
+    (root / "profiles" / "scout").mkdir(parents=True)
     (root / "policy" / "gate.rego").write_text("package a")
     (root / "catalog" / "tools.yaml").write_text("x: 1")
+    (root / "profiles" / "scout" / "nmap.yaml").write_text("lane: scout")
     monkeypatch.setattr(plan, "repo_root", lambda: root)
-    expected = hashlib.sha256(b"catalog/tools.yaml\0x: 1\0policy/gate.rego\0package a\0").hexdigest()
+    expected = hashlib.sha256(b"catalog/tools.yaml\0x: 1\0policy/gate.rego\0package a\0profiles/scout/nmap.yaml\0lane: scout\0").hexdigest()
     assert plan.policy_sha256() == expected
+
+
+# Slice 3.4: the plan names the profile files it was checked against too, since a profile decides what a call runs.
+
+
+def policy_root(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    for rel, text in (("policy/gate.rego", "package a"), ("catalog/tools.yaml", "x: 1"), ("profiles/scout/nmap.yaml", "lane: scout")):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    monkeypatch.setattr(plan, "repo_root", lambda: root)
+    return root
+
+
+def test_the_policy_hash_changes_with_a_profile_file(tmp_path, monkeypatch):
+    root = policy_root(tmp_path, monkeypatch)
+    first = plan.policy_sha256()
+    (root / "profiles" / "scout" / "nmap.yaml").write_text("lane: scout\n# edited")
+    edited = plan.policy_sha256()
+    (root / "profiles" / "web").mkdir()
+    (root / "profiles" / "web" / "zap.baseline.yaml").write_text("lane: web")
+    added = plan.policy_sha256()
+    assert len({first, edited, added}) == 3
+    (root / "profiles" / "web" / "zap.baseline.yaml").unlink()
+    assert plan.policy_sha256() == edited
+    # Only the yaml files are profiles; another file under the folder is no part of what a call runs.
+    (root / "profiles" / "README.md").write_text("notes")
+    (root / "profiles" / "scout" / "nmap.yaml.orig").write_text("old")
+    assert plan.policy_sha256() == edited
+
+
+def test_the_rule_and_profile_files_are_merged_by_path(tmp_path, monkeypatch):
+    # One sort over both sets, so a rule file whose path sorts after profiles/ goes in after the profile files.
+    root = policy_root(tmp_path, monkeypatch)
+    (root / "rules").mkdir()
+    (root / "rules" / "extra.rego").write_text("package b")
+    monkeypatch.setattr(plan.gate, "RULE_FILES", (*plan.gate.RULE_FILES, "rules/extra.rego"))
+    body = b"catalog/tools.yaml\0x: 1\0policy/gate.rego\0package a\0profiles/scout/nmap.yaml\0lane: scout\0rules/extra.rego\0package b\0"
+    assert plan.policy_sha256() == hashlib.sha256(body).hexdigest()
+
+
+def test_a_missing_profiles_folder_is_a_plan_error(tmp_path, monkeypatch):
+    root = policy_root(tmp_path, monkeypatch)
+    shutil.rmtree(root / "profiles")
+    with pytest.raises(plan.PlanError, match=r"profiles"):
+        plan.policy_sha256()
+    (root / "profiles").write_text("not a folder")
+    with pytest.raises(plan.PlanError, match=r"profiles"):
+        plan.policy_sha256()
+
+
+@pytest.mark.parametrize("link", ["profiles/scout/nmap.yaml", "profiles/scout", "profiles", "profiles/scout/notes.txt"])
+def test_a_symbolic_link_under_profiles_is_a_plan_error(tmp_path, monkeypatch, link):
+    # A link could hash bytes from outside the profiles folder, or hide a profile the folder never held.
+    root = policy_root(tmp_path, monkeypatch)
+    real = tmp_path / "elsewhere"
+    if (root / link).exists():
+        shutil.move(root / link, real)
+    else:
+        real.write_text("x")
+    (root / link).symlink_to(real)
+    with pytest.raises(plan.PlanError, match=rf"symbolic link.*{link}"):
+        plan.policy_sha256()
 
 
 def test_a_missing_rule_file_is_a_plan_error_that_names_it(tmp_path, monkeypatch):

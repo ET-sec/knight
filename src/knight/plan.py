@@ -794,18 +794,57 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     return doc
 
 
+# The folder whose profile files decide what each call runs (profile.read); the plan's policy hash covers them too.
+PROFILES = "profiles"
+
+
 def policy_sha256() -> str:
-    """The gate's policy and catalog as this machine has them, so a plan names the rules it was checked against."""
+    """The gate's policy, the catalog and the profile files as this machine has them, so a plan names the rules and
+    the profiles it was checked against.
+
+    The files are the rule files the gate loads (gate.RULE_FILES) and every `*.yaml` under profiles/, at any depth,
+    merged and sorted by POSIX relative path, each as its path, a zero byte, its bytes and a zero byte. A missing
+    profiles folder, or a symbolic link at or under it, is a PlanError naming it.
+    """
     root = repo_root()
-    digest = hashlib.sha256()
-    # Exactly the rule files the gate loads (gate.RULE_FILES), each as its path and its bytes, sorted by path.
-    for rel in sorted(gate.RULE_FILES):
+    files: dict[str, bytes] = {}
+    for rel in gate.RULE_FILES:
         try:
-            data = (root / rel).read_bytes()
+            files[rel] = (root / rel).read_bytes()
         except OSError as exc:
             raise PlanError(f"cannot read the gate's rule file {rel} in {root}: {exc.strerror or exc}") from exc
-        digest.update(rel.encode() + b"\0" + data + b"\0")
+    files.update(_profile_files(root))
+    digest = hashlib.sha256()
+    for rel in sorted(files):
+        digest.update(rel.encode() + b"\0" + files[rel] + b"\0")
     return digest.hexdigest()
+
+
+def _profile_files(root: Path) -> dict[str, bytes]:
+    """Every `*.yaml` under root/profiles by its POSIX path relative to root, read once; nothing reached by a link."""
+    folders = [root / PROFILES]
+    if folders[0].is_symlink():
+        raise PlanError(f"a symbolic link at {PROFILES} in {root}; the policy hash reads only profile files inside the tree")
+    if not folders[0].is_dir():
+        raise PlanError(f"cannot read the profiles folder {PROFILES} in {root}: it is missing or not a folder")
+    files: dict[str, bytes] = {}
+    while folders:
+        try:
+            entries = sorted(folders.pop().iterdir())
+        except OSError as exc:
+            raise PlanError(f"cannot read a profiles folder in {root}: {exc.strerror or exc}") from exc
+        for path in entries:
+            rel = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                raise PlanError(f"a symbolic link at {rel} in {root}; the policy hash reads only profile files inside the tree")
+            if path.is_dir():
+                folders.append(path)
+            elif path.suffix == ".yaml" and path.is_file():
+                try:
+                    files[rel] = path.read_bytes()
+                except OSError as exc:
+                    raise PlanError(f"cannot read the profile file {rel} in {root}: {exc.strerror or exc}") from exc
+    return files
 
 
 def _profile(candidate: dict[str, Any]) -> dict[str, Any]:
