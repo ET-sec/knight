@@ -331,6 +331,21 @@ def test_a_signed_scope_that_breaks_the_schema_is_refused(lab, keys):
         scope.verify(lab, keys[1])
 
 
+def test_artifact_proofs_in_a_signed_scope_is_dropped(lab, keys):
+    # Slice 3.4: artifact proofs are the harness's to write, as address proofs are, so a copy in the file is
+    # discarded before the signature check, the schema check and the bytes a signature covers.
+    scope.sign(lab, keys[0])
+    signed = scope.load(lab)
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["authorization"]["artifact_proofs"] = [{"sha256": "0" * 64}]
+    lab.write_text(yaml.safe_dump(doc))
+    verified = scope.verify(lab, keys[1])
+    assert "artifact_proofs" not in verified["authorization"]
+    assert verified["authorization"]["signature_verified"] is True
+    assert scope.canonical_bytes(doc["scope"]) == scope.canonical_bytes(signed)
+    assert "artifact_proofs" in scope.HARNESS_FIELDS
+
+
 # Slice 3.4/6: a standing entry binds the exec_sha256 of what it covers; one without it is refused until it is re-signed.
 # Slice 3.4/7: it covers calls until its own expires, which the gate holds to the window's end; this one ends with the lab's window.
 ENTRY = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": "e" * 64, "expires": "2027-12-31T23:59:59Z"}
