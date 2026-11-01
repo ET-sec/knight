@@ -58,6 +58,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import stat
 import tomllib
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation, localcontext
@@ -803,9 +804,12 @@ def policy_sha256() -> str:
     the profiles it was checked against.
 
     The files are the rule files the gate loads (gate.RULE_FILES) and every `*.yaml` under profiles/, at any depth,
-    merged and sorted by POSIX relative path, each as its path, a zero byte, its bytes and a zero byte. A missing
-    profiles folder, a symbolic link at or under it, or a file under it whose suffix is `.yaml` in another case, is a
-    PlanError naming it.
+    merged and sorted by POSIX relative path. Each goes in as the length of its UTF-8 path, the path, the length of its
+    bytes and the bytes, each length eight bytes big-endian, so the records read back one way only and no two sets of
+    files give the same input; without the lengths a file nothing parses could hold a record boundary. A missing
+    profiles folder, a symbolic link at or under it, an entry under it that is neither a folder nor a regular file
+    (a named pipe, a socket, a device), whatever its name, or a file under it whose suffix is `.yaml` in another case,
+    is a PlanError naming it.
     """
     root = repo_root()
     files: dict[str, bytes] = {}
@@ -817,7 +821,8 @@ def policy_sha256() -> str:
     files.update(_profile_files(root))
     digest = hashlib.sha256()
     for rel in sorted(files):
-        digest.update(rel.encode() + b"\0" + files[rel] + b"\0")
+        path = rel.encode()
+        digest.update(len(path).to_bytes(8, "big") + path + len(files[rel]).to_bytes(8, "big") + files[rel])
     return digest.hexdigest()
 
 
@@ -836,15 +841,22 @@ def _profile_files(root: Path) -> dict[str, bytes]:
             raise PlanError(f"cannot read a profiles folder in {root}: {exc.strerror or exc}") from exc
         for path in entries:
             rel = path.relative_to(root).as_posix()
-            if path.is_symlink():
+            try:
+                mode = path.lstat().st_mode
+            except OSError as exc:
+                raise PlanError(f"cannot read the profiles entry {rel} in {root}: {exc.strerror or exc}") from exc
+            if stat.S_ISLNK(mode):
                 raise PlanError(f"a symbolic link at {rel} in {root}; the policy hash reads only profile files inside the tree")
-            if path.is_dir():
+            if stat.S_ISDIR(mode):
                 folders.append(path)
+            elif not stat.S_ISREG(mode):
+                # profile.read would open a named pipe and read whatever is written into it, bytes the hash never saw.
+                raise PlanError(f"an entry at {rel} in {root} that is neither a folder nor a regular file; the policy hash reads only those under {PROFILES}")
             elif path.suffix.casefold() == ".yaml" and path.suffix != ".yaml":
                 # A case-insensitive disk opens nmap.YAML for nmap.yaml, so a file the hash would skip could still
                 # be the profile a call runs.
                 raise PlanError(f"a profile file at {rel} in {root} whose suffix is not .yaml in lower case; rename it")
-            elif path.suffix == ".yaml" and path.is_file():
+            elif path.suffix == ".yaml":
                 try:
                     files[rel] = path.read_bytes()
                 except OSError as exc:

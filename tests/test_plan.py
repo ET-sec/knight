@@ -2098,9 +2098,10 @@ def test_the_preflight_counts_every_candidate(home, tmp_path, keys):
 
 
 def test_the_policy_hash_names_each_rule_file_with_its_bytes(tmp_path, monkeypatch):
-    # Each file goes in as its path, a zero byte, its bytes and a zero byte, the rule files and the profile files
-    # merged and sorted by path, so a moved or renamed file changes the hash. The oldest plans hashed
-    # the rule files alone and keep that value; nothing compares it.
+    # Each file goes in as the length of its path, its path, the length of its bytes and its bytes, each length eight
+    # bytes big-endian, the rule files and the profile files merged and sorted by path, so a moved or renamed file
+    # changes the hash. The oldest plans hashed the rule files alone, and plans recorded before the
+    # lengths, each path and its bytes between zero bytes; they keep that value, and nothing compares it.
     root = tmp_path / "root"
     (root / "policy").mkdir(parents=True)
     (root / "catalog").mkdir()
@@ -2109,7 +2110,10 @@ def test_the_policy_hash_names_each_rule_file_with_its_bytes(tmp_path, monkeypat
     (root / "catalog" / "tools.yaml").write_text("x: 1")
     (root / "profiles" / "scout" / "nmap.yaml").write_text("lane: scout")
     monkeypatch.setattr(plan, "repo_root", lambda: root)
-    expected = hashlib.sha256(b"catalog/tools.yaml\0x: 1\0policy/gate.rego\0package a\0profiles/scout/nmap.yaml\0lane: scout\0").hexdigest()
+    body = (b"\0\0\0\0\0\0\0\x12catalog/tools.yaml\0\0\0\0\0\0\0\x04x: 1"
+            b"\0\0\0\0\0\0\0\x10policy/gate.rego\0\0\0\0\0\0\0\x09package a"
+            b"\0\0\0\0\0\0\0\x18profiles/scout/nmap.yaml\0\0\0\0\0\0\0\x0blane: scout")
+    expected = hashlib.sha256(body).hexdigest()
     assert plan.policy_sha256() == expected
 
 
@@ -2148,8 +2152,37 @@ def test_the_rule_and_profile_files_are_merged_by_path(tmp_path, monkeypatch):
     (root / "rules").mkdir()
     (root / "rules" / "extra.rego").write_text("package b")
     monkeypatch.setattr(plan.gate, "RULE_FILES", (*plan.gate.RULE_FILES, "rules/extra.rego"))
-    body = b"catalog/tools.yaml\0x: 1\0policy/gate.rego\0package a\0profiles/scout/nmap.yaml\0lane: scout\0rules/extra.rego\0package b\0"
+    pairs = (("catalog/tools.yaml", b"x: 1"), ("policy/gate.rego", b"package a"), ("profiles/scout/nmap.yaml", b"lane: scout"), ("rules/extra.rego", b"package b"))
+    body = b"".join(len(path).to_bytes(8, "big") + path.encode() + len(data).to_bytes(8, "big") + data for path, data in pairs)
     assert plan.policy_sha256() == hashlib.sha256(body).hexdigest()
+
+
+def test_no_two_sets_of_profile_files_give_the_same_policy_hash(tmp_path, monkeypatch):
+    # Each path and its bytes went in between zero bytes, with no lengths, so a profile file nothing parses could carry
+    # a record boundary: these two states hashed the same while their nmap.yaml, the profile a call runs, differ.
+    root = policy_root(tmp_path, monkeypatch)
+    scout = root / "profiles" / "scout"
+    name, later = b"profiles/scout/nmap.yaml", b"profiles/scout/nmap.z.yaml"
+    first, second = b"lane: scout", b"lane: scout\n# another profile"
+    (scout / "nmap.a.yaml").write_bytes(b"J\0" + name + b"\0" + second + b"\0" + later + b"\0X")
+    (scout / "nmap.yaml").write_bytes(first)
+    one = plan.policy_sha256()
+    (scout / "nmap.a.yaml").write_bytes(b"J")
+    (scout / "nmap.yaml").write_bytes(second)
+    (scout / "nmap.z.yaml").write_bytes(b"X\0" + name + b"\0" + first)
+    assert plan.policy_sha256() != one
+
+
+@pytest.mark.parametrize("name", ["nmap.yaml", "notes.txt"])
+def test_an_entry_under_profiles_that_is_no_folder_or_file_is_a_plan_error(tmp_path, monkeypatch, name):
+    # A named pipe was left out of the hash, whatever its name, while profile.read opened it and read whatever was
+    # written into it, so the hash could name a set of profiles other than the one a call ran.
+    root = policy_root(tmp_path, monkeypatch)
+    (root / "profiles" / "scout" / name).unlink(missing_ok=True)
+    os.mkfifo(root / "profiles" / "scout" / name, 0o600)
+    message = f"an entry at profiles/scout/{name} in {root} that is neither a folder nor a regular file; the policy hash reads only those under profiles"
+    with pytest.raises(plan.PlanError, match=f"^{re.escape(message)}$"):
+        plan.policy_sha256()
 
 
 def test_a_missing_profiles_folder_is_a_plan_error(tmp_path, monkeypatch):
