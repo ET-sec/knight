@@ -7,8 +7,9 @@ network by hand. A runner's Docker may give no IPv6; `lab.up` then brings the
 lab up IPv4 only. The module reads the families both networks carry first and
 writes them to the log. With IPv6 on the lab network the reach tests run and the
 last test skips; without it the reach tests skip, naming why, and the last test
-shows a family 6 call refused as untested while an IPv4 call still runs, so the
-step is green and says which branch ran. The fallback itself is unit tested in
+shows a family 6 call refused as untested while an IPv4 call still runs. CI's lab
+job sets KNIGHT_EXPECT_LAB_IPV6=1, and there a lab without IPv6 fails the reach
+tests instead of skipping them. The fallback itself is unit tested in
 tests/test_run.py (the no path parametrized test) and tests/test_lab.py.
 
 The capture witness filters on the run's IPv4 range, so the IPv6 packets these
@@ -41,6 +42,9 @@ pytestmark = pytest.mark.skipif(
 JUICE_V6 = "fd7c:25d:384a:1::10"
 LAB_OWNED = "fd7c:25d:384a:1::10/128"
 LAB_GATEWAY_V6 = "fd7c:25d:384a:1::1"
+LAB_DECOY_V6 = "fd7c:25d:384a:1::66"
+# Set in CI's lab job, where the lab network must carry IPv6.
+EXPECT_LAB_IPV6 = "KNIGHT_EXPECT_LAB_IPV6"
 NMAP = {"run_id": "ipv6", "lane": "scout", "tool": "nmap", "inputs": {"port_profile": "top100"}}
 OPEN = re.compile(r"^(\d+)/tcp\s+open\b", re.M)
 # The guard's neighbour discovery lines (guard/guard.sh), deleted in the guard's own namespace by a root container with
@@ -77,13 +81,23 @@ def carries_v6(found: dict[str, Any], network: str) -> bool:
     return any(":" in n for n in found[network])
 
 
+def lab_ipv6_or_skip(found: dict[str, Any]) -> dict[str, Any]:
+    """`found` when the lab network carries IPv6. Without it a reach test skips, naming why, or fails where the lab job
+    sets KNIGHT_EXPECT_LAB_IPV6=1: the lab's IPv6 half is a fixed unique local /64 on an internal bridge, so CI's Docker
+    gives it without any host IPv6, and a lab job that lost it must not pass green."""
+    if carries_v6(found, lab.NETWORK):
+        return found
+    why = (f"the lab network carries IPv4 only here ({found['lab_ipv4_only_because'] or 'no IPv6 subnet'}), "
+           "so the reach tests cannot run")
+    if os.environ.get(EXPECT_LAB_IPV6) == "1":
+        pytest.fail(f"{why}, and {EXPECT_LAB_IPV6}=1 says this lab must carry IPv6")
+    pytest.skip(f"{why}; test_on_a_daemon_without_ipv6_a_family_6_call_is_refused_as_untested_and_ipv4_still_runs ran instead")
+
+
 @pytest.fixture
 def lab6(families) -> dict[str, Any]:
-    """Skip a reach test when the lab network carries IPv4 only on this runner, naming why."""
-    if not carries_v6(families, lab.NETWORK):
-        pytest.skip(f"the lab network carries IPv4 only here ({families['lab_ipv4_only_because'] or 'no IPv6 subnet'}), "
-                    "so the reach tests cannot run; test_on_a_daemon_without_ipv6_a_family_6_call_is_refused_as_untested_and_ipv4_still_runs ran instead")
-    return families
+    """The families, for a reach test that needs IPv6 on the lab network (see lab_ipv6_or_skip)."""
+    return lab_ipv6_or_skip(families)
 
 
 def signed6(tmp_path: Path, eng: str) -> tuple[Path, dict[str, Any]]:
@@ -180,6 +194,17 @@ def test_real_guard_reaches_one_lab_ipv6_address_and_nothing_else(lab6):
         )
         assert tamper.returncode != 0
         assert "3000" in opened(scan(name, JUICE_V6, "3000"))
+    finally:
+        guard.stop(name, daemon=daemons.lanes())
+
+
+def test_a_guard_open_to_another_lab_ipv6_address_does_not_reach_juice_shop(lab6):
+    # The other side of the one address rule: a second guard, open to the decoy's IPv6 address in the same /64, cannot
+    # reach Juice Shop's IPv6 address, so the allowance is that address and not the subnet it sits in.
+    eng = livelab.engagement("ipv6-other")
+    name = guard.start(LAB_DECOY_V6, lab.NETWORK, f"knight-test-other6-{eng}", "g", eng, daemon=daemons.lanes())
+    try:
+        assert opened(scan(name, JUICE_V6, "3000")) == []
     finally:
         guard.stop(name, daemon=daemons.lanes())
 

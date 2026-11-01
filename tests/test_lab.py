@@ -201,6 +201,31 @@ def test_a_lab_whose_ipv6_override_is_wrong_is_not_brought_up_ipv4_only(monkeypa
     assert len(calls) == 1
 
 
+def _ipv6_live():
+    spec = importlib.util.spec_from_file_location("ipv6_live_expect", Path(__file__).resolve().parent / "live" / "test_ipv6_live.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(("expect", "outcome"), [(None, pytest.skip.Exception), ("1", pytest.fail.Exception)])
+def test_the_live_reach_tests_fail_when_ci_expects_lab_ipv6_and_the_lab_has_none(monkeypatch, expect, outcome):
+    # Failed before its fix: a lab network with no IPv6 subnet skipped every live reach test, so the
+    # lab job stayed green without proving the exit. The lab's IPv6 half is a fixed unique local /64 on an internal
+    # bridge, so CI needs no host IPv6 to give it, and the lab job sets KNIGHT_EXPECT_LAB_IPV6=1: there a lab without
+    # IPv6 fails the reach tests, while elsewhere they skip as before, and a lab with IPv6 runs them either way.
+    live6 = _ipv6_live()
+    if expect is None:
+        monkeypatch.delenv(live6.EXPECT_LAB_IPV6, raising=False)
+    else:
+        monkeypatch.setenv(live6.EXPECT_LAB_IPV6, expect)
+    ipv4_only = {"daemon": "test", "knight-egress": ["172.19.0.0/16"], "knight-lab": ["172.18.0.0/16"], "lab_ipv4_only_because": "the daemon refused the lab network's IPv6: IPv6 is disabled"}
+    with pytest.raises(outcome, match="the lab network carries IPv4 only here"):
+        live6.lab_ipv6_or_skip(ipv4_only)
+    dual = dict(ipv4_only, **{"knight-lab": ["172.18.0.0/16", "fd7c:25d:384a:1::/64"], "lab_ipv4_only_because": None})
+    assert live6.lab_ipv6_or_skip(dual) is dual
+
+
 def test_a_lab_that_fails_for_another_reason_is_not_brought_up_again(fake):
     # Only a refusal of IPv6 brings the lab up a second time; an unhealthy service fails the up as before.
     run = fake(returncode=1, stderr="container knight-lab-juice-shop-1 is unhealthy")

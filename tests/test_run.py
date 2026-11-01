@@ -5166,17 +5166,25 @@ def test_an_ipv4_only_egress_network_in_use_refuses_ipv6_calls_and_keeps_ipv4_ca
 
 
 @needs_opa
-def test_a_family_6_call_to_a_profile_without_family_6_arguments_is_refused_as_untested(home, docker, quiet_host, monkeypatch):
+@pytest.mark.parametrize("where", ["off-lab", "lab"])
+def test_a_family_6_call_to_a_profile_without_family_6_arguments_is_refused_as_untested(home, docker, quiet_host, tmp_path, monkeypatch, where):
     # ZAP's profile names no family_args, so nothing says how it reads an IPv6 address. A family 6 call to it is refused
-    # where the path is judged, untested and naming the profile, and never starts a container.
+    # where the path is judged, untested and naming the profile, and never starts a container. On the
+    # lab, where the lab network carries IPv6 and the path alone would let it through, it was not pinned; it is refused
+    # there too, before any lookup.
     ipv6_path(monkeypatch)
     allow_every_call(monkeypatch)
-    sc = dict(off_lab_scope("fd00::/64"), address_families=[4, 6])
-    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
-    result = run.execute(dict(ZAP_SCAN, target="fd00::5"), sc, Path("unused.pub"), prover=World().prover())
-    assert result.status == "refused" and result.reasons == ["the web/zap/baseline profile names no family 6 arguments (family_args), so a family 6 call to it is recorded untested"]
+    if where == "lab":
+        sc, public = signed_lab(tmp_path)
+        call = dict(ZAP_SCAN, address_family=6)
+    else:
+        sc, public = dict(off_lab_scope("fd00::/64"), address_families=[4, 6]), Path("unused.pub")
+        call = dict(ZAP_SCAN, target="fd00::5")
+    cred = credential.RunCredential("lab-001", {"r1", "z1"}, lambda: sc, sc)
+    result = run.execute(call, sc, public, prover=World().prover())
+    assert result.status == "refused" and result.reasons == ["the web/zap/baseline profile names no family 6 arguments (family_args), so a family 6 call to it is recorded untested"], result.reasons
     assert result.failure_class == "policy" and _calls()[-1]["family_untested"] is True
-    assert docker.calls == [] and docker.guard_events == [] and _claims() == []
+    assert docker.calls == [] and docker.guard_events == [] and docker.resolve_guards == [] and _claims() == []
     assert cred._refused_since_renewal() == 0
 
 
@@ -5259,6 +5267,20 @@ def test_an_ipv6_path_that_cannot_be_read_is_no_path(monkeypatch, network, broke
     name, raiser = broken
     monkeypatch.setattr(*((authorize, name, raiser) if name == "host_ipv6_route" else (container.Docker, name, raiser)))
     assert run.ipv6_path_refusal(network, ident, box) == f"{NO_PATH}: {why}"
+
+
+@pytest.mark.parametrize("route", ["none", "unread"])
+def test_a_family_6_call_on_the_lab_needs_no_host_route(monkeypatch, route):
+    # Nothing held that the lab's path reads only the lab network's subnets. The lab is an internal
+    # bridge on the Docker host, so this machine's default route, missing or unreadable, never refuses a lab call, while
+    # the same host refuses a call off the lab.
+    ident = {"name": "test", "host": "unix:///knight-test/docker.sock"}
+    box = container.Docker(daemons.Daemon(ident["name"], ident["host"]))
+    ipv6_path(monkeypatch, route=None)
+    if route == "unread":
+        monkeypatch.setattr(authorize, "host_ipv6_route", route_unread)
+    assert run.ipv6_path_refusal("knight-lab", ident, box) is None
+    assert run.ipv6_path_refusal("knight-egress", ident, box).startswith(f"{NO_PATH}: ")
 
 
 def test_own_networks_that_cannot_be_read_refuse_a_literal_as_infrastructure(home, docker, monkeypatch):

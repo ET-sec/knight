@@ -50,7 +50,7 @@ import pytest
 from opabin import needs_opa
 
 import livelab
-from knight import audit, cli, container, decision, guard, lab, run
+from knight import audit, cli, container, daemons, decision, guard, lab, run
 
 ROOT = Path(__file__).resolve().parents[2]
 live = pytest.mark.skipif(
@@ -196,7 +196,11 @@ class Crash:
 
 
 def _compose(*args: str) -> None:
-    out = livelab.docker("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", CRASH, *args, timeout=lab.WAIT_SECONDS + 60)
+    # The same files lab.up named: with the IPv6 override when the lab network carries IPv6, so compose finds the
+    # network as it was made and does not try to change it.
+    six = any(net.version == 6 for net in container.backend(daemons.lanes()).lab_subnets())
+    files = ["-f", str(lab.compose_file()), *(["-f", str(lab.ipv6_file())] if six else [])]
+    out = livelab.docker("compose", "-p", lab.PROJECT, *files, "--profile", CRASH, *args, timeout=lab.WAIT_SECONDS + 60)
     assert out.returncode == 0, f"docker compose {' '.join(args[:1])} failed: {out.stderr.strip()[-500:]}"
 
 

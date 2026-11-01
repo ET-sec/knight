@@ -578,6 +578,8 @@ IPV6_ADDRESSES = [
     "::1", "4000::1", "100::1", "2001:2::1", "2001:db8:a00:a00::5efe:a14:11", "2001:db8:a00:a00::5efe:a14:28", "2001:db8:a00::a14:28",
     "2001:db8:a00:a00::5efe:a9fe:a9fe", "2001:db8:a00::a9fe:a9fe", "fd00:20:30::7", "::ffff:10.20.30.7", "64:ff9b::a14:1e07", "2606:2800:220:1::1",
     "3000::1", "fe00::1", "8000::1", "1::1",
+    # A NAT64 possible member at Alibaba's and at Azure's metadata address (100.100.100.200, 168.63.129.16). # gitleaks:allow
+    "2001:db8:a00::6464:64c8", "2001:db8:a00::a83f:8110",
 ]
 IPV6_SCOPES: list[dict[str, Any]] = [
     {},

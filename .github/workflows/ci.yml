@@ -176,11 +176,13 @@ jobs:
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
       # tests/live/test_ipv6_live.py first writes the families knight-egress and knight-lab carry, as Knight's own code
-      # made them, then runs its IPv6 reach tests, or, on a runner whose Docker gives no IPv6, its IPv4 only fallback.
+      # made them, then runs its IPv6 reach tests. The lab's IPv6 half is a unique local /64 on an internal bridge,
+      # which the runner's Docker gives without host IPv6, so KNIGHT_EXPECT_LAB_IPV6 makes a lab without it fail.
       - name: Live tests against the bundled lab, including the M1, M2 and M3 exit tests
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
+          KNIGHT_EXPECT_LAB_IPV6: "1"
         run: python -m pytest -q -rs tests/test_lab.py tests/test_guard.py tests/test_run.py tests/test_audit.py tests/test_dispatch.py tests/test_graph.py tests/test_plan.py tests/test_tools.py tests/test_zap.py tests/test_m1_exit.py tests/injection/test_m2_exit.py tests/test_m3_exit.py tests/live/test_witness_live.py tests/live/test_crash_points_live.py tests/live/test_ipv6_live.py
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
       # capture that left no count, whatever the live tests did.
