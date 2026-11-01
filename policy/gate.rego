@@ -55,6 +55,7 @@ checks_but_approval if {
 	ipv6_space_ok
 	carried_ok
 	ipv6_targets_narrow
+	family_ok
 	replay_ok
 	not target_never_connect
 	not address_never_connect
@@ -1256,6 +1257,81 @@ v6_wide_targets contains e if {
 
 ipv6_targets_narrow if count(v6_wide_targets) == 0
 
+# --- the call's address family ----------------------------------
+
+# The family a target-lane call connects over: the `address_family` the
+# harness hands on when the call names one, else 6 for an IPv6 address target
+# and 4 for anything else. An IPv4-mapped spelling is family 4, since the
+# network functions read it as its IPv4 address.
+call_family := input.address_family if "address_family" in object.keys(input)
+
+call_family := 6 if {
+	not "address_family" in object.keys(input)
+	target_v6
+}
+
+call_family := 4 if {
+	not "address_family" in object.keys(input)
+	not target_v6
+}
+
+# Its own rule, so a call with no target reads family 4 instead of none.
+target_v6 if v6_address(target)
+
+family_known if call_family == 4
+
+family_known if call_family == 6
+
+# The address's own family, read as the IPv6 rules read it.
+family_of(a) := 6 if v6_address(a)
+
+family_of(a) := 4 if {
+	is_ip(a)
+	not v6_address(a)
+}
+
+# The scope opens family 6 only when it says exactly [4, 6]. Any other value,
+# or none, reads as IPv4 alone, so a malformed list only takes calls away.
+default scope_families := [4]
+
+scope_families := [4, 6] if data.scope.address_families == [4, 6]
+
+family_outside_scope if {
+	family_known
+	not call_family in scope_families
+}
+
+family_literal_other if {
+	family_known
+	family_of(target) != call_family
+}
+
+family_answer_other if {
+	family_known
+	family_of(resolved_address) != call_family
+}
+
+# An excluded or decoy name meets a family 6 answer only through the IPv6
+# addresses it resolved to before signing, so a family 6 call needs the scope
+# to say it looked both families up. Only a scope that opens family 6 has
+# this gap; one that does not refuses the call as outside its families.
+family_needs_resolved if {
+	call_family == 6
+	6 in scope_families
+	some key in ["excluded", "flagged_decoys"]
+	some e in object.get(data.scope, key, [])
+	not net_of(canonical(e))
+	not data.scope.resolved_families == [4, 6]
+}
+
+family_ok if {
+	family_known
+	not family_outside_scope
+	not family_literal_other
+	not family_answer_other
+	not family_needs_resolved
+}
+
 # --- reasons, for the decision record --------------------------------------
 
 deny contains msg if {
@@ -1638,6 +1714,12 @@ run_wide if {
 	count(v6_wide_targets) > 0
 }
 
+# The scope left resolved_families out, so every family 6 call under it fails alike.
+run_wide if {
+	not osint_call
+	family_needs_resolved
+}
+
 deny contains msg if {
 	present("target")
 	target_is_decoy
@@ -1715,6 +1797,35 @@ deny contains msg if {
 deny contains msg if {
 	some [n, m, r] in carried_never
 	msg := sprintf("%s carries the IPv4 address %q, which is in %s on the never-connect list, which no target can be; Knight does not connect to it", [n.who, m, r])
+}
+
+deny contains msg if {
+	not osint_call
+	not family_known
+	msg := sprintf("address_family %s is not 4 or 6", [json.marshal(call_family)])
+}
+
+deny contains msg if {
+	not osint_call
+	family_outside_scope
+	msg := sprintf("address family %v is outside the scope's address_families, which read %v; a scope opens family 6 only with address_families [4, 6]", [call_family, scope_families])
+}
+
+deny contains msg if {
+	not osint_call
+	family_literal_other
+	msg := sprintf("target %q is an IPv%v address, and the call names address family %v", [input.target, family_of(target), call_family])
+}
+
+deny contains msg if {
+	not osint_call
+	family_answer_other
+	msg := sprintf("resolved address %q of %q is an IPv%v address, and the call names address family %v", [resolved_address, input.target, family_of(resolved_address), call_family])
+}
+
+deny contains "address family 6 needs the scope's resolved_families to be [4, 6] when excluded or flagged_decoys lists a name, so the IPv6 addresses each name resolves to were looked up and signed" if {
+	not osint_call
+	family_needs_resolved
 }
 
 deny contains msg if {

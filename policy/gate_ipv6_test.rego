@@ -17,16 +17,24 @@ import data.knight.gate_test as g
 
 none := {"exact": [], "possible": []}
 
+# A scope that opens family 6 and names its resolved families, so the family
+# rules (policy/gate_family_test.rego) stay out of the way of the rules here.
+six(s) := object.union(s, {"address_families": [4, 6], "resolved_families": [4, 6]})
+
+in_scope(targets, extra) := six(gi.in_scope(targets, extra))
+
+owned_scope(targets) := six(g.owned_scope(targets))
+
 # An IPv6 literal target with the carried addresses the harness computes for it.
 scan6(t, e) := object.union(gi.scan(t), {"embedded_ipv4": e})
 
-# A name that resolved to an IPv6 address, with that address's carried addresses.
-at6(t, a, e) := object.union(gi.at(t, a), {"resolved_embedded_ipv4": e})
+# A family 6 call on a name that resolved to an IPv6 address, with that address's carried addresses.
+at6(t, a, e) := object.union(gi.at(t, a), {"address_family": 6, "resolved_embedded_ipv4": e})
 
 stops(i, s) if gate.stop_lane with input as i with data.scope as s with time.now_ns as g.noon
 
 # A letter scope with these targets, each with a proof Knight checked, and these address proofs beside the base ones.
-letter(targets, addresses) := object.union(g.scope, {
+letter(targets, addresses) := object.union(six(g.scope), {
 	"targets": targets,
 	"authorization": {
 		"domain_proofs": {t: gi.validated | some t in targets},
@@ -82,7 +90,7 @@ one := {"exact": [], "possible": ["0.0.0.1"]}
 
 test_a_loopback_target_outside_self_owned_is_refused if {
 	every t in ["::1", "0:0:0:0:0:0:0:1", "::0:1"] {
-		in_mode := gi.in_scope([t], {})
+		in_mode := in_scope([t], {})
 		not gi.allowed(scan6(t, none), in_mode)
 		loopback_msg(target_who(t)) in gi.reasons(scan6(t, none), in_mode)
 
@@ -98,16 +106,16 @@ test_a_loopback_answer_in_letter_mode_is_refused if {
 	call := at6("juice-shop", "::1", none)
 	not gi.allowed(call, s)
 	loopback_msg(answer_who("::1")) in gi.reasons(call, s)
-	in_mode := gi.in_scope(["juice-shop", "::1"], {"domain_proofs": {"juice-shop": gi.validated}, "address_proofs": {"::1": {"attested": true}}})
+	in_mode := in_scope(["juice-shop", "::1"], {"domain_proofs": {"juice-shop": gi.validated}, "address_proofs": {"::1": {"attested": true}}})
 	not gi.allowed(call, in_mode)
 	loopback_msg(answer_who("::1")) in gi.reasons(call, in_mode)
 }
 
 # Pin: a self_owned scope reaches loopback, by address and through a name.
 test_a_self_owned_scope_still_reaches_ipv6_loopback if {
-	gi.allowed(scan6("::1", none), g.owned_scope(["::1"]))
-	gi.allowed(at6("juice-shop.lab.test", "::1", none), g.owned_scope(["juice-shop.lab.test"]))
-	gi.allowed(at6("localhost", "::1", none), g.owned_scope(["localhost"]))
+	gi.allowed(scan6("::1", none), owned_scope(["::1"]))
+	gi.allowed(at6("juice-shop.lab.test", "::1", none), owned_scope(["juice-shop.lab.test"]))
+	gi.allowed(at6("localhost", "::1", none), owned_scope(["localhost"]))
 }
 
 # --- global unicast and unique local space --------------------------------------
@@ -116,19 +124,19 @@ test_an_ipv6_target_outside_global_unicast_and_unique_local_is_refused if {
 	s := letter(["4000::/48"], {})
 	not gi.allowed(scan6("4000::1", one), s)
 	gi.reasons(scan6("4000::1", one), s) == {space_msg(target_who("4000::1"))}
-	in_mode := gi.in_scope(["4000::/48"], {"domain_proofs": {"4000::/48": gi.validated}})
+	in_mode := in_scope(["4000::/48"], {"domain_proofs": {"4000::/48": gi.validated}})
 	not gi.allowed(scan6("4000::1", one), in_mode)
 	gi.reasons(scan6("4000::1", one), in_mode) == {space_msg(target_who("4000::1"))}
 
 	# Global unicast and unique local space stay open.
 	gi.allowed(scan6("2001:db8::6", {"exact": [], "possible": ["0.0.0.6"]}), letter(["2001:db8::/64"], {}))
-	gi.allowed(scan6("fd00::5", {"exact": [], "possible": ["0.0.0.5"]}), gi.in_scope(["fd00::/64"], {}))
+	gi.allowed(scan6("fd00::5", {"exact": [], "possible": ["0.0.0.5"]}), in_scope(["fd00::/64"], {}))
 }
 
 # fe00::/9 sits beside unique local space (fc00::/7) and outside it, in no special-use row and off the
 # never-connect list, so only the space rule refuses it.
 test_an_ipv6_target_just_past_unique_local_space_is_refused if {
-	in_mode := gi.in_scope(["fe00::/48"], {"domain_proofs": {"fe00::/48": gi.validated}})
+	in_mode := in_scope(["fe00::/48"], {"domain_proofs": {"fe00::/48": gi.validated}})
 	not gi.allowed(scan6("fe00::1", one), in_mode)
 	gi.reasons(scan6("fe00::1", one), in_mode) == {space_msg(target_who("fe00::1"))}
 	s := letter(["fe00::/48"], {})
@@ -159,16 +167,16 @@ test_a_small_special_block_needs_its_own_scope_range if {
 	gi.allowed(at6("juice-shop", "2001:2::1", one), letter(["juice-shop", "2001:2::/48"], {"2001:2::1": gi.bound}))
 
 	# Internal mode screens the same way, unique local space included.
-	in_mode := gi.in_scope(["juice-shop"], {"domain_proofs": {"juice-shop": gi.validated}, "address_proofs": {"100::1": gi.bound}})
+	in_mode := in_scope(["juice-shop"], {"domain_proofs": {"juice-shop": gi.validated}, "address_proofs": {"100::1": gi.bound}})
 	g.special_msg("100::1", "100::/64") in gi.reasons(at6("juice-shop", "100::1", one), in_mode)
 	ula := {"exact": [], "possible": ["0.0.0.5"]}
-	gi.reasons(at6("juice-shop", "fd00::5", ula), gi.in_scope(["juice-shop"], {})) == {g.special_msg("fd00::5", "fc00::/7")}
-	gi.allowed(at6("juice-shop", "fd00::5", ula), gi.in_scope(["juice-shop", "fd00::/64"], {}))
+	gi.reasons(at6("juice-shop", "fd00::5", ula), in_scope(["juice-shop"], {})) == {g.special_msg("fd00::5", "fc00::/7")}
+	gi.allowed(at6("juice-shop", "fd00::5", ula), in_scope(["juice-shop", "fd00::/64"], {}))
 
 	# A lab name, an address target and a self_owned scope are not screened.
-	gi.allowed(at6("juice-shop.lab.test", "fd00::5", ula), gi.in_scope(["juice-shop.lab.test"], {}))
-	gi.allowed(object.union(scan6("fd00::5", ula), {"resolved_address": "fd00::5", "resolved_embedded_ipv4": ula}), gi.in_scope(["fd00::5"], {}))
-	gi.allowed(at6("juice-shop.lab.test", "fd00:20:30::5", ula), g.owned_scope(["juice-shop.lab.test"]))
+	gi.allowed(at6("juice-shop.lab.test", "fd00::5", ula), in_scope(["juice-shop.lab.test"], {}))
+	gi.allowed(object.union(scan6("fd00::5", ula), {"resolved_address": "fd00::5", "resolved_embedded_ipv4": ula}), in_scope(["fd00::5"], {}))
+	gi.allowed(at6("juice-shop.lab.test", "fd00:20:30::5", ula), owned_scope(["juice-shop.lab.test"]))
 }
 
 test_an_answer_in_reserved_space_reads_as_its_block if {
@@ -188,7 +196,7 @@ test_an_answer_in_reserved_space_reads_as_its_block if {
 # --- the IPv4 addresses an IPv6 address carries ------------------------------------
 
 test_an_ipv6_call_without_the_embedded_field_is_refused if {
-	s := gi.in_scope(["juice-shop", "fd00::/64"], {})
+	s := in_scope(["juice-shop", "fd00::/64"], {})
 	e := {"exact": [], "possible": ["0.0.0.5"]}
 	gi.allowed(scan6("fd00::5", e), s)
 	not gi.allowed(gi.scan("fd00::5"), s)
@@ -203,7 +211,7 @@ test_an_ipv6_call_without_the_embedded_field_is_refused if {
 	}
 
 	# The answer's field is its own: the target's field does not stand in for it.
-	answer := object.union(gi.at("juice-shop", "fd00::5"), {"embedded_ipv4": e})
+	answer := object.union(gi.at("juice-shop", "fd00::5"), {"address_family": 6, "embedded_ipv4": e})
 	not gi.allowed(answer, s)
 	gi.reasons(answer, s) == {missing_msg(answer_who("fd00::5"), "resolved_embedded_ipv4")}
 	gi.allowed(at6("juice-shop", "fd00::5", e), s)
@@ -211,7 +219,7 @@ test_an_ipv6_call_without_the_embedded_field_is_refused if {
 
 # A list given as an object, empty or holding IPv4 addresses as its values, is not a list.
 test_an_embedded_field_with_an_object_for_a_list_is_refused if {
-	s := gi.in_scope(["fd00::/64"], {})
+	s := in_scope(["fd00::/64"], {})
 	every bad in [
 		{"exact": {}, "possible": []}, {"exact": [], "possible": {}},
 		{"exact": {"a": "10.20.0.5"}, "possible": []}, {"exact": [], "possible": {"a": "0.0.0.5"}},
@@ -297,7 +305,7 @@ test_a_carried_decoy_stops_the_lane if {
 test_an_ipv6_target_range_wider_than_48_refuses_the_scope if {
 	ula := {"exact": [], "possible": ["0.0.0.5"]}
 	every wide in ["fd00::/47", "FD00::/047", "2001:db8::/32", "::/0"] {
-		s := gi.in_scope(["juice-shop", "10.20.0.0/24", "fd00:1::/48", wide], {})
+		s := in_scope(["juice-shop", "10.20.0.0/24", "fd00:1::/48", wide], {})
 
 		# An IPv4 call under the scope is refused too, and the refusal is the run's.
 		not gi.allowed(gi.scan("10.20.0.5"), s)
@@ -309,7 +317,7 @@ test_an_ipv6_target_range_wider_than_48_refuses_the_scope if {
 	}
 
 	# A /48 is the widest the gate takes, and excluded and decoy ranges are not capped.
-	s := object.union(gi.in_scope(["10.20.0.0/24", "fd00:1::/48"], {}), {"excluded": ["fc00::/8"], "flagged_decoys": ["fd80::/9"]})
+	s := object.union(in_scope(["10.20.0.0/24", "fd00:1::/48"], {}), {"excluded": ["fc00::/8"], "flagged_decoys": ["fd80::/9"]})
 	gi.allowed(gi.scan("10.20.0.5"), s)
 	gi.allowed(scan6("fd00:1::5", ula), s)
 	not gi.run_wide(scan6("fd00:1::5", ula), s)
@@ -319,11 +327,11 @@ test_an_ipv6_target_range_wider_than_48_refuses_the_scope if {
 
 # Pin: an IPv4-mapped spelling is read as its IPv4 address, so no IPv6 rule judges it and it needs no carried field.
 test_an_ipv4_mapped_target_keeps_its_ipv4_reading if {
-	s := gi.in_scope(["juice-shop", "10.20.0.0/24"], {})
+	s := in_scope(["juice-shop", "10.20.0.0/24"], {})
 	gi.allowed(gi.scan("::ffff:10.20.0.5"), s)
 	gi.allowed(gi.at("juice-shop", "::ffff:10.20.0.5"), s)
 	gi.allowed(gi.scan("::FFFF:10.20.0.5"), s)
-	gi.reasons(gi.scan("::ffff:169.254.169.254"), gi.in_scope(["169.254.169.0/24"], {})) == {gi.never_target_msg("::ffff:169.254.169.254", "169.254.0.0/16")}
+	gi.reasons(gi.scan("::ffff:169.254.169.254"), in_scope(["169.254.169.0/24"], {})) == {gi.never_target_msg("::ffff:169.254.169.254", "169.254.0.0/16")}
 }
 
 # Pin: 3A's IPv6 rows on the never-connect list hold for a target and an answer in every mode.
@@ -333,7 +341,7 @@ test_no_call_reaches_multicast_link_local_unspecified_metadata_or_as112 if {
 		"fd00:ec2::254": "fd00:ec2::/32", "fd00:a9fe:a9fe::1": "fd00:a9fe:a9fe::1/128", "2620:4f:8000::1": "2620:4f:8000::/48",
 	}
 	every a, row in rows {
-		every s in [g.owned_scope([a]), gi.in_scope(["juice-shop", a], {}), letter(["juice-shop", a], {a: gi.bound})] {
+		every s in [owned_scope([a]), in_scope(["juice-shop", a], {}), letter(["juice-shop", a], {a: gi.bound})] {
 			not gi.allowed(scan6(a, none), s)
 			gi.never_target_msg(a, row) in gi.reasons(scan6(a, none), s)
 			not gi.allowed(at6("juice-shop", a, none), s)

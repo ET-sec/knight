@@ -52,6 +52,7 @@ verdict := {
 		"ipv6_space_ok": ipv6_space_ok,
 		"carried_ok": carried_ok,
 		"ipv6_targets_narrow": ipv6_targets_narrow,
+		"family_ok": family_ok,
 	},
 }
 
@@ -123,6 +124,8 @@ ipv6_space_ok := true if g.ipv6_space_ok else := false
 carried_ok := true if g.carried_ok else := false
 
 ipv6_targets_narrow := true if g.ipv6_targets_narrow else := false
+
+family_ok := true if g.family_ok else := false
 
 target_is_ip := true if g.is_ip(g.target) else := false
 

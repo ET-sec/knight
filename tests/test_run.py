@@ -2469,6 +2469,18 @@ def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, real
     # tool Knight kills at its timeout, and one halted while its tool's guard starts, held against a file written before
     # run.py and osint.py moved onto one container pipeline (tests/parity.py). The halt's two ps sweeps run the
     # real stop_containers against the fake, so the fixture pins them too.
+    _run_parity(verified, docker, monkeypatch, SCAN)
+
+
+@needs_opa
+def test_a_family_4_call_keeps_its_record_bytes(verified, home, docker, real_stop_containers, monkeypatch):
+    # Slice 3.7a: a call that names address family 4 leaves behind what one that names none does, byte for byte, so
+    # the field is dropped before the record, the chain's call entry and the claim; the parity file is unchanged.
+    _run_parity(verified, docker, monkeypatch, dict(SCAN, address_family=4))
+
+
+def _run_parity(verified, docker, monkeypatch, call: dict) -> None:
+    """Three runs of `call` (done, killed at its timeout, halted at its guard), checked against tests/fixtures/runner/run.json."""
     import parity
 
     # The credential's clock too, which the window and the call's hard deadline are read by.
@@ -2495,7 +2507,7 @@ def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, real
     guards = parity.GuardLog(on_start=lambda got: got["run_id"] == "p3" and not got.get("resolve") and audit.halt("lab-001", "drill", "tester"))
     monkeypatch.setattr(run.guard, "start", guards.start)
     monkeypatch.setattr(run.guard, "stop", guards.stop)
-    results = [run.execute(dict(SCAN, run_id=r), verified[0], verified[2]) for r in ("p1", "p2", "p3")]
+    results = [run.execute(dict(call, run_id=r), verified[0], verified[2]) for r in ("p1", "p2", "p3")]
     assert [r.status for r in results] == ["done", "failed", "refused"]
     parity.check("run", {
         "results": [{"status": r.status, "reasons": r.reasons, "argv": r.argv, "evidence_sha256": r.evidence_sha256, "exit_code": r.exit_code, "record": r.record.name} for r in results],
@@ -4676,8 +4688,9 @@ def test_an_ipv6_literal_off_the_lab_is_refused_before_the_claim_as_untested(hom
     # knight-egress carries IPv4 only until slice 3.7, so an IPv6 address was claimed, started and sent to a guard
     # that could never reach it. It is refused at the lookup's place instead, marked untested, and not counted. The
     # call is its plan's rank 1, so a refusal after the claim would spend the rank the retry after slice 3.7 needs.
-    # A unique local address, which internal mode reaches with no owner's proof (decision 0030), so the gate passes it.
-    sc, public, call = first_look(tmp_path, "fd00::5", targets=("fd00::5",))
+    # A unique local address, which internal mode reaches with no owner's proof (decision 0030), so the gate passes it
+    # in a scope that opens family 6.
+    sc, public, call = first_look(tmp_path, "fd00::5", targets=("fd00::5",), address_families=[4, 6])
     cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
     result = run.execute(call, sc, public, prover=World().prover())
     assert result.status == "refused" and result.reasons == [f"'fd00::5' is an IPv6 address; {UNTESTED}, so it is recorded untested"]
@@ -4706,7 +4719,8 @@ def test_a_loopback_literal_off_the_lab_gets_the_localhost_reason(home, docker, 
     # address scanned an empty namespace and reported it as the target. The call is its plan's rank 1, so the refusal
     # is shown to come before the claim. A self_owned scope, which the real gate lets reach loopback, shows the run
     # loop's own reason end to end (internal mode refused it at the gate first).
-    sc, public, call = first_look(tmp_path, target, targets=(target,), authorization={"mode": "self_owned", "owner_statement": "I own this machine."})
+    # The scope opens family 6, so the gate judges ::1 on its loopback rule.
+    sc, public, call = first_look(tmp_path, target, targets=(target,), authorization={"mode": "self_owned", "owner_statement": "I own this machine."}, address_families=[4, 6])
     result = run.execute(call, sc, public, prover=World().prover())
     assert result.status == "refused" and result.reasons == [f"{target!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test"]
     assert docker.calls == [] and docker.guard_events == []
@@ -4762,6 +4776,98 @@ def test_the_untested_mark_reaches_the_audit_entry(home, docker, quiet_host):
     record = json.loads(sealed.text(result.record))
     assert record["family_untested"] is True and record["resolve"]["families"]["6"]["agreed"] == ["2001:db8::7"]
     assert cred._refused_since_renewal() == 0 and docker.calls == []
+
+
+# --- Every call names its address family, and a family 6 call is refused as untested before the claim ---
+# Each test below failed before its fix.
+
+NO_IPV6_PATH = "no IPv6 path from this machine: knight-egress and the lab network carry IPv4 only, and the egress guard opens no IPv6 path"
+
+
+@needs_opa
+def test_a_family_6_call_on_a_dual_stack_name_is_looked_up_screened_gated_and_refused_as_untested_before_the_claim(home, docker, quiet_host, tmp_path, monkeypatch):
+    # A family 6 call was looked up for IPv4 alone and sent on over IPv4. It is looked up and screened in its own
+    # family, both gate asks judge it as family 6, the second against its IPv6 answer, and with no IPv6 path from this
+    # machine it is refused after the gate allows and before the claim, marked untested and not counted. The call is
+    # its plan's rank 1, so a refusal after the claim would spend the rank. A unique local answer, which internal mode
+    # reaches with no owner's proof (decision 0030), under a scope range the screen and the gate want for it.
+    world = world_of("203.0.113.7", "fd00::7")
+    sc, public, call = first_look(tmp_path, NAME, targets=(NAME, "203.0.113.0/24", "fd00::/64"), address_families=[4, 6])
+    real, asked = run.gate.ask, []
+
+    def ask(c, s, **k):
+        verdict = real(c, s, **k)
+        asked.append((dict(c), verdict.allow))
+        return verdict
+
+    monkeypatch.setattr(run.gate, "ask", ask)
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
+    result = run.execute(dict(call, address_family=6), sc, public, prover=world.prover())
+    assert result.status == "refused" and result.reasons == [NO_IPV6_PATH], result.reasons
+    assert result.failure_class == "policy" and result.gate_refused is False
+    assert [(c.get("address_family"), c.get("resolved_address"), allowed) for c, allowed in asked] == [(6, None, True), (6, "fd00::7", True)]
+    assert docker.calls == [] and docker.guard_events == []
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert _claims() == [] and "call_started" not in kinds
+    assert _calls()[-1]["family_untested"] is True and _calls()[-1]["failure_class"] == "policy"
+    record = json.loads(sealed.text(result.record))
+    assert record["family_untested"] is True and record["call"]["address_family"] == 6 and record["call"]["resolved_address"] == "fd00::7"
+    families = record["resolve"]["families"]
+    assert (record["resolve"]["family"], record["resolve"]["address"]) == (6, "fd00::7")
+    assert (families["6"]["pick"], families["6"]["connected"]) == ("fd00::7", True)
+    assert (families["4"]["pick"], families["4"]["connected"]) == ("203.0.113.7", False)
+    assert cred._refused_since_renewal() == 0
+
+
+@needs_opa
+def test_an_ipv6_literal_in_a_scope_without_address_families_is_refused_by_the_gate(home, docker, quiet_host, tmp_path):
+    # The scope opens family 6 only with address_families [4, 6]; without it the gate refuses an IPv6 address, which
+    # it let through before for the run loop to refuse as untested. The refusal is the gate's, before the claim; the
+    # planner asks the same gate, so no plan holds the call.
+    result = run.execute(dict(SCAN, target="fd00::5"), off_lab_scope("fd00::5"), Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.gate_refused is True
+    assert result.reasons == ["address family 6 is outside the scope's address_families, which read [4]; a scope opens family 6 only with address_families [4, 6]"]
+    assert docker.calls == [] and docker.guard_events == []
+    assert _claims() == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+
+
+@needs_opa
+@pytest.mark.parametrize(("change", "why"), [
+    ({"address_family": 5}, "address_family must be 4 or 6, not 5"),
+    ({"address_family": 0}, "address_family must be 4 or 6, not 0"),
+    ({"address_family": True}, "address_family must be 4 or 6, not True"),
+    ({"address_family": "6"}, "address_family must be 4 or 6, not '6'"),
+    ({"address_family": 6.0}, "address_family must be 4 or 6, not 6.0"),
+    ({"address_family": None}, "address_family must be 4 or 6, not None"),
+    ({"target": "203.0.113.9", "address_family": 6}, "target '203.0.113.9' is an IPv4 address, and the call names address family 6"),
+    ({"target": "::ffff:203.0.113.9", "address_family": 6}, "target '::ffff:203.0.113.9' is an IPv4 address, and the call names address family 6"),
+    ({"target": "fd00::5", "address_family": 4}, "target 'fd00::5' is an IPv6 address, and the call names address family 4"),
+])
+def test_an_address_family_other_than_4_or_6_is_refused_before_the_gate(home, docker, quiet_host, monkeypatch, change, why):
+    # A family the harness does not know, a bool among them, or one an address target is not of reached the gate,
+    # which ignored the field, and the run loop, which connected over IPv4 whatever it said. It is refused first.
+    asked = []
+    monkeypatch.setattr(run.gate, "ask", lambda c, s, **k: asked.append(c) or run.gate.Decision(True, []))
+    world = world_of("203.0.113.7")
+    result = run.execute(dict(OFF_LAB, **change), off_lab_scope("fd00::/64"), Path("unused.pub"), prover=world.prover())
+    assert result.status == "refused" and result.reasons == [why]
+    assert result.failure_class == "policy" and result.gate_refused is False
+    assert asked == [] and world.queries() == 0 and docker.calls == [] and docker.guard_events == []
+    assert _calls()[-1]["status"] == "refused" and "family_untested" not in _calls()[-1]
+
+
+@needs_opa
+def test_a_family_6_call_on_a_lab_name_is_refused_as_untested(verified, home, docker, monkeypatch):
+    # The lab network carries IPv4 only, so a family 6 call on a lab name ran its list scan and its tool over IPv4. It
+    # is refused before any lookup, marked untested; the gate is stubbed to allow, so the refusal shown is the run loop's.
+    allow_every_call(monkeypatch)
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: verified[0], verified[0])
+    result = run.execute(dict(SCAN, address_family=6), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == ["'juice-shop.lab.test' is a lab target, and the lab network carries IPv4 only, so a family 6 call on it is recorded untested"]
+    assert result.failure_class == "policy"
+    assert docker.calls == [] and docker.guard_events == []
+    assert _claims() == [] and _calls()[-1]["family_untested"] is True
+    assert cred._refused_since_renewal() == 0
 
 
 def _strip_a_signatures(query, resp):
@@ -5108,7 +5214,8 @@ def test_an_ipv6_literal_carrying_a_decoy_address_stops_the_lane(home, docker, q
     # 2001:db8::/32 the gate refused it first for want of an owner's proof). The gate reads the carried
     # address itself and stops the lane on its own reason, ahead of the run loop's.
     target = "fd00::5efe:c000:242"
-    result = run.execute(dict(SCAN, target=target), off_lab_scope("fd00::/64", decoys=["192.0.2.66"]), Path("unused.pub"), prover=World().prover())
+    sc = dict(off_lab_scope("fd00::/64", decoys=["192.0.2.66"]), address_families=[4, 6])
+    result = run.execute(dict(SCAN, target=target), sc, Path("unused.pub"), prover=World().prover())
     assert result.status == "refused" and result.reasons == [f'target "{target}" carries the IPv4 address "192.0.2.66", which is flagged as a decoy, lane stops']
     assert result.stop_lane is True and _calls()[-1]["decoy"] is True and "family_untested" not in _calls()[-1]
     assert docker.calls == [] and docker.guard_events == []
@@ -5130,15 +5237,17 @@ def test_a_screen_that_raises_refuses_the_call_with_its_lookup_record(home, dock
     assert _calls()[-1]["status"] == "refused" and docker.calls == [] and docker.guard_events == []
 
 
-def signed_off_lab(tmp_path, targets=(NAME, "203.0.113.0/24"), excluded=(), decoys=(), authorization=None):
+def signed_off_lab(tmp_path, targets=(NAME, "203.0.113.0/24"), excluded=(), decoys=(), authorization=None, address_families=None):
     """off_lab_scope's mode, or the `authorization` given, in a signed scope file, with its targets or the ones given and
-    the exclusions and decoys given, for a test that plans against it: (verified scope, private key, public key, path),
-    as `verified` gives them."""
+    the exclusions and decoys given, and `address_families` when given, for a test that plans against it: (verified
+    scope, private key, public key, path), as `verified` gives them."""
     path = tmp_path / "off-lab.yaml"
     doc = yaml.safe_load(EXAMPLE.read_text())
     doc["scope"]["targets"] = list(targets)
     doc["scope"]["excluded"], doc["scope"]["flagged_decoys"] = list(excluded), list(decoys)
     doc["scope"]["authorization"] = authorization or {"mode": "internal", "approver": "lab owner", "ticket": "LAB-1"}
+    if address_families is not None:
+        doc["scope"]["address_families"] = list(address_families)
     path.write_text(yaml.safe_dump(doc))
     private, public = tmp_path / "off.key", tmp_path / "off.pub"
     scope.generate_key(private, public)
@@ -5240,7 +5349,7 @@ def test_the_real_gate_refuses_the_unspecified_address_as_never_connect_and_coun
     # a call to it is refused naming that row, before any claim, and counts toward the injection pause.
     from knight import plan
 
-    sc, _, public, path = signed_off_lab(tmp_path, targets=("::",))
+    sc, _, public, path = signed_off_lab(tmp_path, targets=("::",), address_families=[4, 6])
     why = 'target "::" is in ::/128 on the never-connect list, which no target can be; Knight does not connect to it'
     # Slice 3.7a: `::` is outside global unicast and unique local space too, so the gate names that rule as well.
     space = 'target "::" is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7), the only IPv6 space internal and letter mode reach'

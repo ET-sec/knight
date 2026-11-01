@@ -822,6 +822,53 @@ def ipv6_targets_narrow(scope: dict[str, Any]) -> bool:
     return True
 
 
+DUAL_STACK = [4, 6]
+
+
+def call_family(call: dict[str, Any]) -> Any:
+    """The call's `address_family` when it names one, else 6 for an IPv6 address target and 4 for anything else."""
+    if "address_family" in call:
+        return call["address_family"]
+    return 6 if v6_address(target_of(call)) else 4
+
+
+def family_known(f: Any) -> bool:
+    """The number 4 or 6, as the policy language compares numbers: a bool is not one."""
+    return not isinstance(f, bool) and isinstance(f, (int, float)) and f in (4, 6)
+
+
+def family_of(a: Any) -> int | None:
+    if v6_address(a):
+        return 6
+    return 4 if is_ip(a) else None
+
+
+def scope_families(scope: dict[str, Any]) -> list[int]:
+    """[4, 6] only when the scope says exactly that; any other value, or none, reads IPv4 alone."""
+    return DUAL_STACK if scope.get("address_families") == DUAL_STACK else [4]
+
+
+def family_needs_resolved(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    """A family 6 call under a scope that opens family 6, excludes or flags a name, and does not say resolved_families [4, 6]."""
+    if not (family_known(call_family(call)) and call_family(call) == 6 and 6 in scope_families(scope)):
+        return False
+    names = any(net_of(canonical(e)) is None for key in ("excluded", "flagged_decoys") for e in _items(scope.get(key)))
+    return names and scope.get("resolved_families") != DUAL_STACK
+
+
+def family_ok(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    """The family is 4 or 6, the scope opens it, the address target and the resolved address are of it, and a family 6
+    call has the resolved families an excluded or decoy name needs."""
+    f = call_family(call)
+    if not family_known(f) or f not in scope_families(scope):
+        return False
+    for a in (target_of(call), resolved_address(call)):
+        af = family_of(a)
+        if af is not None and af != f:
+            return False
+    return not family_needs_resolved(scope, call)
+
+
 def osint_source(tools: dict[str, Any], call: dict[str, Any]) -> dict[str, Any] | None:
     """The catalog's osint map for the call's tool: None when the catalog has no such tool, {} when it has no map."""
     tool = tools.get(call.get("tool")) if isinstance(call.get("tool"), str) else None
@@ -973,4 +1020,5 @@ def rules(scope: dict[str, Any], call: dict[str, Any], now_ns: int, tools: dict[
         "ipv6_space_ok": ipv6_space_ok(scope, call),
         "carried_ok": carried_ok(scope, call),
         "ipv6_targets_narrow": ipv6_targets_narrow(scope),
+        "family_ok": family_ok(scope, call),
     }

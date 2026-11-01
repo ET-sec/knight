@@ -2539,7 +2539,9 @@ def test_both_families_are_looked_up_and_recorded_per_resolver():
         "6": {"agreed": ["2001:db8::7"], "pick": "2001:db8::7", "dnssec": "validated", "status": "picked", "connected": False, "why": UNTESTED},
     }
     assert found.record["embedded"] == {"exact": [], "possible": ["0.0.0.7"]}
-    assert named("203.0.113.7").prover().target_address(NAME, family=6).reason == f"{UNTESTED}, so no call connects over IPv6"
+    # Slice 3.7a: family 6 is looked up (the tests below); a family that is neither is refused before any query.
+    world = named("203.0.113.7")
+    assert world.prover().target_address(NAME, family=5).reason == "address family 5 is not 4 or 6, so nothing was looked up" and world.queries() == 0
 
 
 def test_the_address_is_the_lowest_one_every_resolver_returns():
@@ -2601,6 +2603,36 @@ def test_an_ipv6_only_name_is_refused_as_untested_with_its_ipv6_addresses_record
     assert found.reason == f"{NAME!r} has only IPv6 addresses (AAAA) in public DNS (2001:db8::7); {UNTESTED}, so its IPv6 family is recorded untested"
     assert found.record["refused"] == found.reason and found.record["answers"][R1]["AAAA"]["addresses"] == ["2001:db8::7"]
     assert found.record["families"]["6"]["pick"] == "2001:db8::7" and found.record["families"]["4"]["status"] == "not_found"
+
+
+def test_a_family_6_lookup_picks_the_lowest_agreed_ipv6_address_and_records_ipv4():
+    # A family 6 call was refused before any query; it is looked up, its IPv6 family picks and connects, and the IPv4
+    # family is still agreed and recorded, though nothing connects over it. Compared as text, 2001:db8::10 sorts first.
+    world = World(second={})
+    world.address(NAME, "203.0.113.7", "2001:db8::10", "2001:db8::9", resolver=R1)
+    world.address(NAME, "203.0.113.7", "2001:db8::9", "2001:db8::10", "2001:db8::a", resolver=R2)
+    found = world.prover().target_address(NAME, family=6)
+    assert (found.address, found.reason, found.family, found.family_untested) == ("2001:db8::9", None, 6, False)
+    rec = found.record
+    assert (rec["family"], rec["address"], rec["dnssec"]) == (6, "2001:db8::9", "validated") and "refused" not in rec
+    assert rec["families"] == {
+        "4": {"agreed": ["203.0.113.7"], "pick": "203.0.113.7", "dnssec": "validated", "status": "picked", "connected": False},
+        "6": {"agreed": ["2001:db8::9", "2001:db8::10"], "pick": "2001:db8::9", "dnssec": "validated", "status": "picked", "connected": True},
+    }
+
+
+def test_a_family_6_lookup_with_no_ipv6_pick_is_refused_with_the_family_status():
+    # With no IPv6 pick the reason names what the IPv6 family read, as the IPv4 branch names the other family's.
+    found = named("203.0.113.7").prover().target_address(NAME, family=6)
+    assert found.address is None and found.family_untested is False
+    assert found.reason == f"{NAME!r} has no IPv6 address to connect to; its IPv6 family reads not_found: {NAME!r} has no IPv6 address (AAAA record) in public DNS"
+    assert found.record["refused"] == found.reason and found.record["address"] is None and found.record["dnssec"] is None
+    assert found.record["families"]["4"]["pick"] == "203.0.113.7" and found.record["families"]["4"]["connected"] is False
+    world = World(second={})
+    world.address(NAME, "203.0.113.7", "2001:db8::7", resolver=R1)
+    world.address(NAME, "203.0.113.7", "2001:db8::8", resolver=R2)
+    found = world.prover().target_address(NAME, family=6)
+    assert found.reason.startswith(f"{NAME!r} has no IPv6 address to connect to; its IPv6 family reads no_agreement: resolvers share no IPv6 address for {NAME!r}: ")
 
 
 def test_a_name_with_neither_family_is_refused_naming_both():

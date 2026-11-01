@@ -581,8 +581,10 @@ IPV6_SCOPES: list[dict[str, Any]] = [
     {"excluded": ["10.20.0.16/28", "10.20.0.40"], "flagged_decoys": ["10.20.0.40/30"]},
     {"excluded": ["tunnel"], "resolved": {"tunnel": ["10.20.0.40"]}, "flagged_decoys": ["::ffff:10.20.0.17/128"]},
     {"targets": ["fd00::/47"]},
-    {"excluded": ["tunnel"], "resolved": {"tunnel": ["10.20.0.40/30"]}},
+    {"excluded": ["tunnel"], "resolved": {"tunnel": ["10.20.0.40/30"]}, "resolved_families": [4, 6]},
     {"drop": ["100::/64"]},
+    {"address_families": [4], "excluded": ["tunnel"], "resolved": {"tunnel": ["10.20.0.40"]}},
+    {"address_families": [4, 6, 6]},
 ]
 FORGED_FIELDS: list[Any] = [None, {"exact": [], "possible": []}, {"exact": ["10.20.0.17"]}, {"exact": {}, "possible": []}]
 SPECIAL_REASON_RE = re.compile(r'resolved address ".*" of ".*" is a private or special-use address in (\S+), and no IP address')
@@ -600,13 +602,16 @@ def ipv6_cases() -> list[dict[str, Any]]:
             sc = generator.base_scope()
             sc["targets"] = [*sc["targets"], "shop.example", "2001:db8:a00::/48", "4000::/48", "100::/64", *change.get("targets", [])]
             sc["targets"] = [t for t in sc["targets"] if t not in change.get("drop", [])]
+            sc["address_families"] = [4, 6]
             sc.update({k: copy.deepcopy(v) for k, v in change.items() if k not in ("targets", "drop")})
             if mode == "internal":
                 sc["authorization"].update({"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
             elif mode == "letter":
                 sc["authorization"].update({"mode": "letter", "letter_sha256": "ef" * 32})
             for a in IPV6_ADDRESSES:
-                for call in ({"target": a}, {"target": "shop.example", "resolved_address": a}):
+                # A name's answer is of the family the call names, so an IPv6 answer comes with address_family 6.
+                named = {"address_family": 6} if ref.family_of(a) == 6 else {}
+                for call in ({"target": a}, {"target": "shop.example", "resolved_address": a, **named}):
                     base = gate.with_carried({"engagement": "lab-001", "run_id": "run-1", "lane": "scout", "tool": "nmap", **call})
                     out.append({"input": base, "scope": sc, "now_ns": generator.NOW_NS})
                     for forged in FORGED_FIELDS:
@@ -625,7 +630,7 @@ def test_the_ipv6_rules_match_the_reference() -> None:
     found = broken(cases, got)
     assert not found, describe(cases, got, found)
     # Each rule is reached both ways, and the special-use screen refuses IPv6 answers too.
-    for rule in ("ipv6_loopback_ok", "ipv6_space_ok", "carried_ok", "ipv6_targets_narrow"):
+    for rule in ("ipv6_loopback_ok", "ipv6_space_ok", "carried_ok", "ipv6_targets_narrow", "family_ok"):
         assert {v["rules"][rule] for v in got} == {True, False}, rule
     assert sum(ref.uncovered_special_row(c["scope"], c["input"], ref.resolved_address(c["input"])) is not None for c in cases) >= 20
     # The gate names the row the reference finds for each answer, the reserved blocks around no row included.

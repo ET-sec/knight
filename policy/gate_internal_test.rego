@@ -153,7 +153,7 @@ test_an_administrators_range_never_opens_the_never_connect_list if {
 # --- what stays allowed -------------------------------------------------------
 
 test_internal_mode_still_reaches_a_private_range_with_no_proof if {
-	s := in_scope(["juice-shop", "10.20.0.0/24", "fd00::/64"], {})
+	s := object.union(in_scope(["juice-shop", "10.20.0.0/24", "fd00::/64"], {}), {"address_families": [4, 6]})
 	allowed(scan("10.20.0.5"), s)
 	allowed(at("10.20.0.5", "10.20.0.5"), s)
 	allowed(object.union(scan("fd00::5"), {"embedded_ipv4": {"exact": [], "possible": ["0.0.0.5"]}}), s)
@@ -271,18 +271,21 @@ carrying_nothing := {"exact": [], "possible": []}
 
 scan6(a) := object.union(scan(a), {"embedded_ipv4": carrying_nothing})
 
-at6(t, a) := object.union(at(t, a), {"resolved_embedded_ipv4": carrying_nothing})
+at6(t, a) := object.union(at(t, a), {"address_family": 6, "resolved_embedded_ipv4": carrying_nothing})
+
+# A scope that opens family 6, so the never-connect rows are what refuses.
+six(s) := object.union(s, {"address_families": [4, 6], "resolved_families": [4, 6]})
 
 test_an_ipv6_metadata_address_is_refused_in_every_mode if {
-	s := in_scope(array.concat(["juice-shop"], never_v6_targets), {})
+	s := six(in_scope(array.concat(["juice-shop"], never_v6_targets), {}))
 	every a, row in never_rows_v6 {
 		not gate.free_address(a) with data.scope as s
 		not allowed(scan6(a), s)
 		reasons(scan6(a), s) == {never_target_msg(a, row)}
 		not allowed(at6("juice-shop", a), s)
 		reasons(at6("juice-shop", a), s) == {never_address_msg(a, "juice-shop", row)}
-		not allowed(scan6(a), g.owned_scope(never_v6_targets))
-		never_target_msg(a, row) in reasons(scan6(a), g.owned_scope(never_v6_targets))
+		not allowed(scan6(a), six(g.owned_scope(never_v6_targets)))
+		never_target_msg(a, row) in reasons(scan6(a), six(g.owned_scope(never_v6_targets)))
 	}
 	not run_wide(scan6("fd00:ec2::254"), s)
 	allowed(scan6("fd00:ec3::254"), s)
@@ -292,7 +295,7 @@ test_the_other_ipv6_never_connect_rows_are_refused_in_a_self_owned_scope if {
 	every a, row in {"::": "::/128", "fe80::1": "fe80::/10", "fec0::1": "fec0::/10", "ff02::1": "ff00::/8", "2620:4f:8000::1": "2620:4f:8000::/48", "2001:4:112::1": "2001:4:112::/48"} {
 		never_target_msg(a, row) in reasons(scan(a), g.owned_scope([a]))
 	}
-	allowed(scan6("::1"), g.owned_scope(["::1"]))
+	allowed(scan6("::1"), six(g.owned_scope(["::1"])))
 }
 
 test_the_resolved_never_connect_refusal_names_the_address if {

@@ -24,7 +24,7 @@ test_the_plain_excluded_address_is_refused_as_before if {
 }
 
 test_a_carried_target_is_refused_even_when_the_scope_lists_its_range if {
-	s := object.union(object.remove(internal_scope, ["targets"]), {"targets": ["64:ff9b::/96"]})
+	s := object.union(object.remove(six(internal_scope), ["targets"]), {"targets": ["64:ff9b::/96"]})
 	call := object.union(recon, {"target": "64:ff9b::a14:5"})
 	not allowed_with(call, s)
 	# The range is outside the private ranges, so internal mode asks for its owner's proof too (decision 0030), and

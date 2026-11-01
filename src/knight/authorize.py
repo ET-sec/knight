@@ -113,9 +113,11 @@ container: `Prover.target_address` asks each resolver for the name's A and
 AAAA records over DNS over HTTPS, DNSSEC validated where the zone is signed
 and each CNAME hop validated in its own zone. Every resolver must answer,
 and in each address family the pick is the lowest address in every
-resolver's answer. The call connects over IPv4 alone until slice 3.7, so a
-name with only IPv6 addresses is refused as untested in that family, with
-its addresses recorded. `screen` then matches every address any resolver
+resolver's answer. The call connects over the family it names, 4 unless it
+names 6: a family 4 call on a name with only IPv6 addresses is refused as
+untested in that family, with its addresses recorded, and a family 6 call
+takes its IPv6 pick, which knight run refuses as untested before the claim
+while no daemon has an IPv6 path. `screen` then matches every address any resolver
 returned, every IPv4 address an AAAA answer carries and every alias against
 the scope's exclusions and decoys, whether or not the call's family has a
 pick, and refuses agreed addresses no target off the lab can be, inside
@@ -1022,7 +1024,7 @@ class Prover:
     def target_address(self, target: str, family: int = 4, stopped: Callable[[], str | None] | None = None) -> TargetAddress:
         """Look one target name off the lab up, for its A and AAAA records, through every configured resolver. Never raises.
 
-        `family` is the one the call connects over: IPv4 alone until slice 3.7. A name public DNS never answers is
+        `family` is the one the call connects over, 4 or 6; any other is refused before any query. A name public DNS never answers is
         refused before any query (name_problem), and so is every CNAME target it leads to; a suffix list that cannot be
         read refuses there too, with no record. A pinned file that differs from its pin (trust.PINNED) refuses before any
         query, classed infra_fatal. Resolvers are asked one after another in config order, each for A and
@@ -1030,13 +1032,13 @@ class Prover:
         `stopped()` is asked and the budget checked: a reason, or a lookup RESOLVE_SECONDS old, ends it, and since the
         AAAA answers carry decoy tripwires the call is refused (decision 0023 item 13, owner decision 3). Each family is
         agreed on its own (agree). The lookup is refused when a resolver fails on either type, or when the call's own
-        family has no pick; a name whose only pick is IPv6 is marked `family_untested`. Every return after the first
-        request carries the record, with what was gathered so far.
+        family has no pick; for a family 4 call, a name whose only pick is IPv6 is marked `family_untested`. Every return
+        after the first request carries the record, with what was gathered so far.
         """
         name = target.lower().rstrip(".")
-        found = TargetAddress(None, None, None, name=name)
-        if family != 4:
-            found.reason = f"{UNTESTED_V6}, so no call connects over IPv{family}"
+        found = TargetAddress(None, None, None, family=family, name=name)
+        if family not in FAMILY_TYPES:
+            found.reason = f"address family {family!r} is not 4 or 6, so nothing was looked up"
             return found
         try:
             found.reason = name_problem(target)
@@ -1552,7 +1554,8 @@ class Family:
 
     `status` is picked, not_found, no_agreement, dnssec_disagree or carried from the agreement; never, own_network or
     needs_scope from the screen; or not_asked when a stop or the budget came before every resolver answered that
-    type. `connected` is true only for the family the call connects over, once it has a pick.
+    type. `connected` is true only for the family the call connects over, once it has a pick; the other family is
+    agreed, screened and recorded all the same.
     """
 
     agreed: list[str] = field(default_factory=list)  # in every resolver's answer, by value
@@ -1577,9 +1580,9 @@ class TargetAddress:
 
     `address` is the one the call connects to, or None when the lookup refused and `reason` says why. `record` is
     the run record's `resolve` field less `network`; it is None exactly when no request left the harness. `family` is
-    the family the call connects over, always 4 until slice 3.7. `embedded` holds the IPv4 addresses every AAAA answer
-    carries, exactly or possibly, and `aliases` every CNAME target any resolver led to. `family_untested` marks a name
-    with only an IPv6 pick, which the run credential does not count. `failure_class` is `infra_transient` when only
+    the family the call connects over, 4 or 6, and `address` is of that family. `embedded` holds the IPv4 addresses
+    every AAAA answer carries, exactly or possibly, and `aliases` every CNAME target any resolver led to.
+    `family_untested` marks a family 4 call on a name with only an IPv6 pick, which the run credential does not count. `failure_class` is `infra_transient` when only
     Knight's side failed: every resolver failure was transport, the lookup ran past its budget, or the screen could
     not read Knight's own networks; otherwise None, and the run decides the class. `answered` says every resolver answered both
     types, with no stop, budget or error ending the lookup: a refusal then is the agreement's, and the screen still
@@ -1700,8 +1703,18 @@ def _answer_shown(answer: dict[str, doh.Addresses] | str) -> dict[str, Any]:
 
 
 def _pick(target: str, found: TargetAddress) -> str | None:
-    """Set the address the call connects to from the agreed families, or say why there is none."""
+    """Set the address the call connects to from the agreed families, or say why there is none.
+
+    A family 6 call connects to its IPv6 pick, and with none the reason names what the IPv6 family read; the IPv4
+    family is recorded either way. A family 4 call connects to its IPv4 pick.
+    """
     four, six = found.families[4], found.families[6]
+    if found.family == 6:
+        if six.pick is None:
+            return f"{target!r} has no IPv6 address to connect to; its IPv6 family reads {six.status}: {six.why}"
+        six.connected = True
+        found.address = six.pick
+        return None
     if six.status == "picked":
         six.why = UNTESTED_V6
     if four.pick is not None:
