@@ -161,6 +161,46 @@ def test_lab_up_falls_back_to_ipv4_only_when_the_daemon_refuses_ipv6(monkeypatch
     assert f"the lab carries IPv4 only: the daemon refused the lab network's IPv6: {V6_REFUSED}" in out
 
 
+POOL_REFUSED = "Error response from daemon: could not find an available, non-overlapping IPv6 address pool among the defaults to assign to the network"
+
+
+@pytest.mark.parametrize("refused", [V6_REFUSED, POOL_REFUSED, "Error response from daemon: failed to create network knight-lab: IPv6 is disabled on this host"])
+def test_each_daemon_refusal_of_ipv6_brings_the_lab_up_ipv4_only(monkeypatch, refused):
+    # The daemon's own words for a network it will not give IPv6 are what bring the lab up a second time.
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
+    calls = []
+
+    def compose(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1 if str(lab.ipv6_file()) in argv else 0, "", f"{refused}\n")
+
+    monkeypatch.setattr(lab.subprocess, "run", compose)
+    assert lab.up() == f"the daemon refused the lab network's IPv6: {refused}"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("said", [
+    "validating lab/compose.ipv6.yaml: services.juice-shop.networks.lab.ipv6_address must be a string",
+    "Error response from daemon: invalid config for network knight-lab: invalid endpoint settings:\nuser specified ipv6_address fd7c:25d:384a:2::10 is not in a subnet of the network",
+    "Error response from daemon: Address already in use: fd7c:25d:384a:1::10 (IPv6)",
+])
+def test_a_lab_whose_ipv6_override_is_wrong_is_not_brought_up_ipv4_only(monkeypatch, said):
+    # Failed before its fix: any failure line that named IPv6 brought the lab up again from
+    # lab/compose.yaml alone, so a broken pinned ipv6_address or a clash on one read as a daemon without IPv6 and the
+    # live IPv6 tests skipped green. Only the daemon's refusal of IPv6 falls back; this fails the up in its own words.
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
+    calls = []
+
+    def compose(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, "", f"{said}\n")
+
+    monkeypatch.setattr(lab.subprocess, "run", compose)
+    with pytest.raises(lab.LabError, match=rf"^lab did not become healthy: {re.escape(said)}$"):
+        lab.up()
+    assert len(calls) == 1
+
+
 def test_a_lab_that_fails_for_another_reason_is_not_brought_up_again(fake):
     # Only a refusal of IPv6 brings the lab up a second time; an unhealthy service fails the up as before.
     run = fake(returncode=1, stderr="container knight-lab-juice-shop-1 is unhealthy")
