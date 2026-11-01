@@ -2175,6 +2175,16 @@ def test_a_symbolic_link_under_profiles_is_a_plan_error(tmp_path, monkeypatch, l
         plan.policy_sha256()
 
 
+@pytest.mark.parametrize("name", ["naabu.YAML", "naabu.Yaml"])
+def test_a_profile_file_with_a_case_variant_yaml_suffix_is_a_plan_error(tmp_path, monkeypatch, name):
+    # On a case-insensitive disk profile.read opens profiles/scout/naabu.YAML for naabu.yaml, so a file the hash
+    # skipped by its suffix could still decide what a call runs.
+    root = policy_root(tmp_path, monkeypatch)
+    (root / "profiles" / "scout" / name).write_text("lane: scout")
+    with pytest.raises(plan.PlanError, match=rf"profiles/scout/{name} in .*suffix"):
+        plan.policy_sha256()
+
+
 def test_a_missing_rule_file_is_a_plan_error_that_names_it(tmp_path, monkeypatch):
     root = tmp_path / "root"
     (root / "policy").mkdir(parents=True)

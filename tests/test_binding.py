@@ -313,7 +313,8 @@ def test_every_profile_file_has_a_golden_row():
     for key in json.loads(GOLDEN.read_text(encoding="utf-8")):
         lane, tool, *prof = key.split("/")
         covered.add(profile.read(lane, tool, None, prof[0] if prof else None)[1])
-    files = {p.relative_to(ROOT).as_posix() for p in (ROOT / "profiles").rglob("*.yaml")}
+    # Any case of the suffix, as plan._profile_files reads it: a case-insensitive disk opens nmap.YAML for nmap.yaml.
+    files = {p.relative_to(ROOT).as_posix() for p in (ROOT / "profiles").rglob("*") if p.suffix.casefold() == ".yaml"}
     assert files and files <= covered, f"no golden row for {sorted(files - covered)}"
 
 

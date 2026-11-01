@@ -804,7 +804,8 @@ def policy_sha256() -> str:
 
     The files are the rule files the gate loads (gate.RULE_FILES) and every `*.yaml` under profiles/, at any depth,
     merged and sorted by POSIX relative path, each as its path, a zero byte, its bytes and a zero byte. A missing
-    profiles folder, or a symbolic link at or under it, is a PlanError naming it.
+    profiles folder, a symbolic link at or under it, or a file under it whose suffix is `.yaml` in another case, is a
+    PlanError naming it.
     """
     root = repo_root()
     files: dict[str, bytes] = {}
@@ -839,6 +840,10 @@ def _profile_files(root: Path) -> dict[str, bytes]:
                 raise PlanError(f"a symbolic link at {rel} in {root}; the policy hash reads only profile files inside the tree")
             if path.is_dir():
                 folders.append(path)
+            elif path.suffix.casefold() == ".yaml" and path.suffix != ".yaml":
+                # A case-insensitive disk opens nmap.YAML for nmap.yaml, so a file the hash would skip could still
+                # be the profile a call runs.
+                raise PlanError(f"a profile file at {rel} in {root} whose suffix is not .yaml in lower case; rename it")
             elif path.suffix == ".yaml" and path.is_file():
                 try:
                     files[rel] = path.read_bytes()
