@@ -111,7 +111,7 @@ test_a_loopback_answer_in_letter_mode_is_refused if {
 	loopback_msg(answer_who("::1")) in gi.reasons(call, in_mode)
 }
 
-# Pin: a self_owned scope reaches loopback, by address and through a name.
+# Pin: the gate allows loopback in a self_owned scope, by address and through a name.
 test_a_self_owned_scope_still_reaches_ipv6_loopback if {
 	gi.allowed(scan6("::1", none), owned_scope(["::1"]))
 	gi.allowed(at6("juice-shop.lab.test", "::1", none), owned_scope(["juice-shop.lab.test"]))

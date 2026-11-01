@@ -1118,7 +1118,7 @@ v6_named contains {"address": a, "field": "resolved_embedded_ipv4", "who": sprin
 }
 
 # ::1 is the host Knight runs on. A self_owned scope may name it; internal and
-# letter mode reach only another host's address.
+# letter mode allow only another host's address.
 v6_loopback contains n if {
 	some n in v6_named
 	auth.mode in {"internal", "letter"}
@@ -1127,7 +1127,7 @@ v6_loopback contains n if {
 
 ipv6_loopback_ok if count(v6_loopback) == 0
 
-# Internal and letter mode reach global unicast space (2000::/3, RFC 4291) and
+# Internal and letter mode allow global unicast space (2000::/3, RFC 4291) and
 # unique local space (fc00::/7) only. Every other block is reserved, link
 # local, multicast or the loopback address, which has its own reason.
 v6_outside contains n if {
