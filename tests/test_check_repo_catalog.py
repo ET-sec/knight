@@ -282,6 +282,16 @@ def test_the_max_output_mb_ceiling_is_read_from_the_container_module(check, tmp_
     # A type annotation is a way to write the same constant, so it reads the same.
     fake.write_text("MAX_OUTPUT: int = 64 * 1024 * 1024\n", encoding="utf-8")
     assert check.mod.max_output_mb() == 64
+    # Only the target named MAX_OUTPUT counts, annotated like its neighbours or not.
+    fake.write_text("MAX_STDERR: int = 128 * 1024 * 1024\nMAX_OUTPUT: int = 32 * 1024 * 1024\n", encoding="utf-8")
+    assert check.mod.max_output_mb() == 32
+    # Python keeps the last binding, and the checker read the first, so a second one stops it rather than leave the
+    # ceiling above the cap the harness enforces.
+    for source in ("MAX_OUTPUT = 64 * 1024 * 1024\nMAX_OUTPUT = 32 * 1024 * 1024\n", "MAX_OUTPUT = 64 * 1024 * 1024\nMAX_OUTPUT //= 2\n",
+                   "MAX_OUTPUT: int = 64 * 1024 * 1024\nMAX_OUTPUT: int = 32 * 1024 * 1024\n", "MAX_OUTPUT //= 2\n"):
+        fake.write_text(source, encoding="utf-8")
+        with pytest.raises(ValueError, match=r"container.py: MAX_OUTPUT must be bound once, by an assignment"):
+            check.mod.max_output_mb()
     # Anything else stops the checker with the constant's name, rather than a ceiling it guessed.
     fake.write_text("MAX_OUTPUT = 64 << 20\n", encoding="utf-8")
     with pytest.raises(ValueError, match=r"container.py: MAX_OUTPUT must be a product of whole numbers"):

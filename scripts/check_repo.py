@@ -185,15 +185,34 @@ def _whole(node: ast.AST) -> int:
     raise ValueError(f"{CONTAINER_MODULE.name}: MAX_OUTPUT must be a product of whole numbers")
 
 
+def _binds_max_output(node: ast.stmt) -> bool:
+    """Whether a top-level statement binds a name that is exactly MAX_OUTPUT: an assignment, an annotated one with a
+    value, or an augmented one."""
+    if isinstance(node, ast.Assign):
+        targets = node.targets
+    elif isinstance(node, ast.AugAssign) or (isinstance(node, ast.AnnAssign) and node.value is not None):
+        targets = [node.target]
+    else:
+        return False
+    return any(isinstance(t, ast.Name) and t.id == "MAX_OUTPUT" for t in targets)
+
+
 def max_output_mb() -> int:
-    """container.MAX_OUTPUT in MiB, read from the module's source, with or without a type annotation."""
+    """container.MAX_OUTPUT in MiB, read from the module's source, with or without a type annotation.
+
+    Python keeps a module constant's last binding, so the value is read only when exactly one top-level statement binds
+    it, by an assignment; a second binding of any kind, or an augmented one alone, stops the checker with its name.
+    """
     tree = ast.parse(CONTAINER_MODULE.read_text(encoding="utf-8"), filename=str(CONTAINER_MODULE))
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["MAX_OUTPUT"]:
-            return _whole(node.value) // MIB
-        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) == "MAX_OUTPUT" and node.value is not None:
-            return _whole(node.value) // MIB
-    raise ValueError(f"{CONTAINER_MODULE.name}: no MAX_OUTPUT assignment")
+    bound = [node for node in tree.body if _binds_max_output(node)]
+    if not bound:
+        raise ValueError(f"{CONTAINER_MODULE.name}: no MAX_OUTPUT assignment")
+    node = bound[0]
+    if len(bound) > 1 or not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
+        lines = ", ".join(str(b.lineno) for b in bound)
+        where = f"lines {lines}" if len(bound) > 1 else f"line {lines}"
+        raise ValueError(f"{CONTAINER_MODULE.name}: MAX_OUTPUT must be bound once, by an assignment; it is bound on {where}")
+    return _whole(node.value) // MIB
 
 
 # The lane and tool whose list scan looks a lab name up for every profile with no resolve step of its own
