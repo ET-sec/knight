@@ -32,6 +32,11 @@ argv_by_profile:
 # names resolve, scans ports beyond the list, sends probes or payloads beyond a
 # connect, runs nmap itself, or updates naabu is refused, in -flag and --flag
 # spelling alike.
+# naabu 2.6.1 reads both address families by default (-ip-version 4,6), so a
+# family 6 call runs the commands above as written. -iv stays forbidden, so no
+# call narrows or widens it; an upgrade that changes the default must name
+# its family 6 arguments here.
+family_args: {"6": []}
 forbidden_flags: [-l, -list, -ef, -exclude-file, -pf, -ports-file, -o, -output, -config, -nmap, -nmap-cli, -passive, -proxy, -proxy-auth, -r, -sr, -system-resolver, -resume, -up, -update, -cp, -connect-payload, -sa, -scan-all-ips, -source-ip, -i, -interface, -il, -interface-list, -sn, -host-discovery, -wn, -with-host-discovery, -ps, -probe-tcp-syn, -pa, -probe-tcp-ack, -pe, -probe-icmp-echo, -pp, -probe-icmp-timestamp, -pm, -probe-icmp-address-mask, -arp, -arp-ping, -nd, -nd-ping, -rev-ptr, -sD, -service-discovery, -sV, -service-version, -pd, -dashboard, -pdu, -dashboard-upload, -auth, -ac, -auth-config, -tid, -team-id, -aid, -asset-id, -aname, -asset-name, -mp, -metrics-port, -hc, -health-check, -iv, -ip-version, -dns-order, -ss, -smart-scan, -pt, -verify, -ping, -stream, -p, -port, -tp, -ep, -exclude-ports]
 capabilities: []
 timeout_seconds: 900

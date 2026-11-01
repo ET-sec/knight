@@ -1014,7 +1014,8 @@ def _execute(
         if replay is not None:
             slots |= replay[0]
             call["replay_of"] = replay[1]
-        template = prof.argv(inputs, slots)
+        # The call's family's own command line: nmap's carries -6 for family 6 (profile.family_args).
+        template = prof.argv(inputs, slots, family=family)
     except (profile.ProfileError, findings.FindingError) as exc:
         return recorded(Result("refused", call, reasons=[str(exc)], failure_class=failure.POLICY))
     # No anchor, no knight run: the call's class is known now, and nothing has been looked up, claimed or spent. A dry
@@ -1032,7 +1033,9 @@ def _execute(
         refused = card_refusal()
         if refused is not None:
             return refused
-    digest = profile.args_sha256(template)
+    # Bound to the call's family too, so an approval, a batch item or a standing entry for one family never covers the
+    # other, though approval.BOUND holds no family; a family 4 call hashes the bytes an older Knight hashed.
+    digest = profile.args_sha256(template, family=family)
     if call.get("args_sha256") not in (None, digest):
         raise RunError("call args_sha256 does not match the profile's arguments for these inputs")
     call["args_sha256"] = digest

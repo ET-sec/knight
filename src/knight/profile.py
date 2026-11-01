@@ -64,6 +64,15 @@ MAX_TMP_MB = 1024
 # call, since the loop's tool specs are guarded and gvisor runs only with no network.
 DEFAULT_ISOLATION = "runc"
 ISOLATION_CLASSES = ("runc", "gvisor", "vm")
+# The address families a call may connect over. A profile serves family 6 only when it names its family 6
+# arguments under `family_args`, which go right after the binary in every template and in the list scan; family 4 is
+# every profile's and takes none, so a family 4 command line is the one it was before.
+FAMILIES = (4, 6)
+FAMILY_ARGS_KEYS = ("6",)
+# What args_sha256 hashes first for a family 6 call. Every template starts with its tool's name (validate), which NAME
+# matches and this does not, so no family 4 template hashes to these bytes, and an approval, a batch item or a standing
+# entry hashed for one family never covers a call of the other, though approval.BOUND and batch.BOUND hold no family.
+FAMILY_MARKER = "knight:address_family=6"
 # What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).
 ESTIMATE_KEYS = {"requests_at_least", "requests_at_most", "more_when", "bytes_out_per_request_max"}
 
@@ -167,11 +176,23 @@ class Profile:
     def mode(self, inputs: dict[str, Any]) -> str:
         return self.values(inputs)[self.data.get("mode_input", "port_profile")]
 
-    def template(self, inputs: dict[str, Any]) -> list[str]:
-        return list(self.data["argv_by_profile"][self.mode(inputs)])
+    def serves(self, family: int) -> bool:
+        """Whether a call of this address family may run this profile: family 4 always, family 6 only when it names its arguments."""
+        return family == 4 or (family == 6 and "6" in (self.data.get("family_args") or {}))
 
-    def argv(self, inputs: dict[str, Any], slots: dict[str, str]) -> list[str]:
-        values, template = self.values(inputs), self.template(inputs)
+    def with_family(self, argv: list[str], family: int) -> list[str]:
+        """`argv` with the family's own arguments right after the binary; a family 4 command line, or one for a profile
+        that names no family 6 arguments (which the run loop refuses as untested), is returned as it is."""
+        if family not in FAMILIES:
+            raise ProfileError(f"address family {family!r} is not 4 or 6")
+        extra = (self.data.get("family_args") or {}).get("6") if family == 6 else None
+        return list(argv) if not extra else [argv[0], *extra, *argv[1:]]
+
+    def template(self, inputs: dict[str, Any], family: int = 4) -> list[str]:
+        return self.with_family(list(self.data["argv_by_profile"][self.mode(inputs)]), family)
+
+    def argv(self, inputs: dict[str, Any], slots: dict[str, str], family: int = 4) -> list[str]:
+        values, template = self.values(inputs), self.template(inputs, family)
         filled = {}
         for k, v in values.items():
             if self.data["inputs"][k]["type"] == "port_list":
@@ -179,8 +200,8 @@ class Profile:
             filled[f"inputs.{k}"] = str(v)
         return fill(template, {**filled, "timeout_seconds": str(self.timeout_seconds), **slots})
 
-    def resolve_argv(self, target: str) -> list[str]:
-        return fill(self.data["resolve_argv"], {"target": target})
+    def resolve_argv(self, target: str, family: int = 4) -> list[str]:
+        return fill(self.with_family(self.data["resolve_argv"], family), {"target": target})
 
 
 def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root: Path | None = None) -> dict[str, Any]:
@@ -232,9 +253,16 @@ def fill(template: list[str], slots: dict[str, str]) -> list[str]:
     return out
 
 
-def args_sha256(template_argv: list[str]) -> str:
-    """The argument hash an approval binds: the argv with every slot but the resolved address filled."""
-    return hashlib.sha256(json.dumps(template_argv, separators=(",", ":")).encode()).hexdigest()
+def args_sha256(template_argv: list[str], family: int = 4) -> str:
+    """The argument hash an approval binds: the argv with every slot but the resolved address filled.
+
+    A family 4 call hashes the argv alone, the bytes an older Knight hashed; a family 6 call hashes it after
+    FAMILY_MARKER, so the two families never share a hash, even for a profile whose command line is the same in both.
+    """
+    if family not in FAMILIES:
+        raise ProfileError(f"address family {family!r} is not 4 or 6")
+    hashed = list(template_argv) if family == 4 else [FAMILY_MARKER, *template_argv]
+    return hashlib.sha256(json.dumps(hashed, separators=(",", ":")).encode()).hexdigest()
 
 
 def load(lane: str, tool: str, root: Path | None = None, catalog_profile: str | None = None) -> Profile:
@@ -317,6 +345,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
                 raise ProfileError(f"unknown slot {arg}")
             if "{" in arg and not m:
                 raise ProfileError(f"slot {arg} must be a whole argument")
+    if "family_args" in data:
+        _validate_family_args(data["family_args"], forbidden)
     mode_input = data.get("mode_input", "port_profile")
     if specs.get(mode_input, {}).get("type") != "enum" or set(specs[mode_input]["values"]) != set(data["argv_by_profile"]):
         raise ProfileError(f"mode input {mode_input} must be an enum whose values match argv_by_profile")
@@ -359,6 +389,26 @@ def validate(data: Any, lane: str, tool: str) -> None:
     timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
+
+
+def _validate_family_args(family_args: Any, forbidden: set[str]) -> None:
+    """`family_args`: family "6" to the fixed arguments a family 6 call adds right after the binary.
+
+    No slot, so nothing the call says reaches them, and no flag the profile forbids, in either spelling. naabu's list is
+    empty: it reads both families by default.
+    """
+    if not isinstance(family_args, dict):
+        raise ProfileError("family_args must map family '6' to a list of fixed arguments")
+    if set(family_args) - set(FAMILY_ARGS_KEYS):
+        raise ProfileError("family_args may name only family '6'")
+    for family, extra in family_args.items():
+        if not isinstance(extra, list):
+            raise ProfileError(f"family_args {family} must be a list of fixed arguments")
+        for arg in extra:
+            if not isinstance(arg, str) or not arg or "{" in arg or "}" in arg:
+                raise ProfileError(f"family_args {family} argument {arg!r} must be a fixed string, never a slot or empty")
+            if arg.startswith("-") and arg.split("=", 1)[0].lstrip("-") in forbidden:
+                raise ProfileError(f"family_args {family} argument {arg} is a forbidden flag")
 
 
 def _validate_output(output: Any, parsed: bool) -> None:

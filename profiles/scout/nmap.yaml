@@ -31,6 +31,11 @@ argv_by_profile:
 # look a lab name up on the lab network, behind a guard open only to Docker's
 # resolver. -n keeps it from asking the address owner's reverse zone too.
 resolve_argv: [nmap, -sL, -n, -oX, "-", "{target}"]
+# A family 6 call (an IPv6 address, or a name's AAAA record) runs every
+# command above, the list scan included, with -6 right after the binary:
+# nmap reads an IPv6 address only under -6, and its list scan of a name then
+# asks for the AAAA record. A family 4 call runs them as written.
+family_args: {"6": ["-6"]}
 forbidden_flags: [--script, -sC, -A, --script-args, -iL, -iR, -oN, -oG, -oA, --resume, --datadir, --proxies, --data, --data-string, --stylesheet]
 capabilities: []
 timeout_seconds: 1800

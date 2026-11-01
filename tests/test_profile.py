@@ -1,6 +1,8 @@
 """Typed profile inputs: the port list and the naabu profile."""
 
 import dataclasses
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -354,3 +356,101 @@ def test_a_class_above_runc_is_refused_in_the_osint_lane_alone(lane, name):
     osint = yaml.safe_load((ROOT / "profiles" / "osint" / "rdap.yaml").read_text())
     with pytest.raises(profile.ProfileError, match="refused in the osint lane"):
         profile.validate(dict(osint, isolation=name), "osint", "rdap")
+
+
+# --- A profile serves family 6 only when it names its family 6 arguments ---------------------------------
+# Each test below failed before its fix.
+
+SLOTS = {"target": "juice-shop.lab.test", "limits.requests_per_second_per_target": "50"}
+
+
+def _plain_sha256(argv: list[str]) -> str:
+    return hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode()).hexdigest()
+
+
+def test_a_family_4_call_keeps_its_argv_and_args_sha256():
+    # A family 4 call hashes the bytes an older Knight hashed, so no approval, batch item or standing entry of an
+    # IPv4 call moves; the digests below were taken from the code before the change.
+    nmap, naabu = profile.load("scout", "nmap"), profile.load("scout", "naabu")
+    for prof, digest in ((nmap, "5bc8262866e399acffdb4f5db99e26ac39ad2fa1f4e6f13308000f9735ea2d31"), (naabu, "4e5a0dac8348707442bbe9f4d03a09cddda030c3be730bed467a3ddfbc45e0c1")):
+        plain = profile.fill(list(prof.data["argv_by_profile"]["top100"]), {**SLOTS, "timeout_seconds": str(prof.timeout_seconds)})
+        argv = prof.argv({"port_profile": "top100"}, SLOTS, family=4)
+        assert argv == prof.argv({"port_profile": "top100"}, SLOTS) == plain
+        assert prof.template({"port_profile": "top100"}, family=4) == list(prof.data["argv_by_profile"]["top100"])
+        assert profile.args_sha256(argv) == profile.args_sha256(argv, family=4) == _plain_sha256(argv) == digest
+    assert nmap.resolve_argv("juice-shop.lab.test", family=4) == nmap.resolve_argv("juice-shop.lab.test") == ["nmap", "-sL", "-n", "-oX", "-", "juice-shop.lab.test"]
+
+
+def test_an_ipv6_call_runs_nmap_with_dash_6_in_every_mode():
+    # nmap reads an IPv6 address only under -6; without it a family 6 scan of the approved address fails. naabu reads
+    # both families by default (-iv 4,6), so its family 6 arguments are none.
+    nmap = profile.load("scout", "nmap")
+    for mode in nmap.data["argv_by_profile"]:
+        inputs = {"port_profile": mode} | ({"ports": [80]} if mode == "listed" else {})
+        four = nmap.argv(inputs, SLOTS)
+        assert nmap.argv(inputs, SLOTS, family=6) == ["nmap", "-6", *four[1:]]
+        assert nmap.template(inputs, family=6) == ["nmap", "-6", *nmap.template(inputs)[1:]]
+    naabu = profile.load("scout", "naabu")
+    assert naabu.argv({"port_profile": "top100"}, SLOTS, family=6) == naabu.argv({"port_profile": "top100"}, SLOTS)
+    assert nmap.serves(6) and naabu.serves(6) and nmap.serves(4)
+
+
+def test_the_list_scan_of_a_family_6_lookup_carries_dash_6():
+    # A lab name looked up for a family 6 call is listed under -6, so nmap asks Docker's resolver for its AAAA record.
+    nmap = profile.load("scout", "nmap")
+    assert nmap.resolve_argv("juice-shop.lab.test", family=6) == ["nmap", "-6", "-sL", "-n", "-oX", "-", "juice-shop.lab.test"]
+
+
+def test_a_profile_without_family_6_arguments_does_not_serve_family_6():
+    # The web and OSINT profiles have no IPv6 proof yet, so they name no family 6 arguments, and a family 6 call to one
+    # is refused by the run loop as untested. Their command lines read as for family 4.
+    for lane, tool, catalog_profile in (("web", "zap", "baseline"), ("web", "scrapling", "fetch"), ("web", "replay", "request"), ("osint", "rdap", None)):
+        prof = profile.load(lane, tool, catalog_profile=catalog_profile)
+        assert prof.serves(4) and not prof.serves(6)
+    with pytest.raises(profile.ProfileError, match="address family 5 is not 4 or 6"):
+        profile.load("scout", "nmap").template({"port_profile": "top100"}, family=5)
+    with pytest.raises(profile.ProfileError, match="address family 5 is not 4 or 6"):
+        profile.args_sha256(["nmap"], family=5)
+
+
+def test_an_approval_hash_for_one_family_never_matches_the_other():
+    # approval.BOUND and batch.BOUND hold no family, and naabu's command line is the same in both, so a family 4
+    # approval covered a family 6 call. A family 6 hash starts with a marker no template can start with, since every
+    # template starts with its tool's name, for every profile and every mode.
+    fours, sixes = set(), set()
+    for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        data = yaml.safe_load(path.read_text())
+        prof = profile.Profile(data)
+        for argv in data["argv_by_profile"].values():
+            fours.add(profile.args_sha256(list(argv)))
+            sixes.add(profile.args_sha256(prof.with_family(list(argv), 6), family=6))
+            assert profile.args_sha256(list(argv), family=6) != profile.args_sha256(list(argv), family=4)
+    assert fours and sixes and not fours & sixes
+    # The marker leads, where only a tool's name can stand in a family 4 template.
+    argv = ["naabu", "-host", "{resolved_ip}"]
+    assert profile.args_sha256(argv, family=6) == _plain_sha256([profile.FAMILY_MARKER, *argv])
+    assert not profile.NAME.fullmatch(profile.FAMILY_MARKER)
+
+
+@pytest.mark.parametrize(
+    ("family_args", "message"),
+    [
+        ({"6": ["{resolved_ip}"]}, r"family_args 6 argument '\{resolved_ip\}' must be a fixed string, never a slot or empty"),
+        ({"6": ["-x{target}"]}, r"family_args 6 argument '-x\{target\}' must be a fixed string, never a slot or empty"),
+        ({"6": ["-x{"]}, r"family_args 6 argument '-x\{' must be a fixed string, never a slot or empty"),
+        ({"6": ["-x}"]}, r"family_args 6 argument '-x\}' must be a fixed string, never a slot or empty"),
+        ({"6": ["--script"]}, "family_args 6 argument --script is a forbidden flag"),
+        ({"6": ["-script=default"]}, "family_args 6 argument -script=default is a forbidden flag"),
+        ({"6": ["-6", ""]}, "family_args 6 argument '' must be a fixed string, never a slot or empty"),
+        ({"6": [6]}, "family_args 6 argument 6 must be a fixed string, never a slot or empty"),
+        ({"6": "-6"}, "family_args 6 must be a list of fixed arguments"),
+        ({"4": ["-4"]}, "family_args may name only family '6'"),
+        ({6: ["-6"]}, "family_args may name only family '6'"),
+        (["-6"], "family_args must map family '6' to a list of fixed arguments"),
+    ],
+)
+def test_family_args_with_a_slot_or_a_forbidden_flag_is_refused(family_args, message):
+    data = _nmap()
+    data["family_args"] = family_args
+    with pytest.raises(profile.ProfileError, match=f"^{message}$"):
+        profile.validate(data, "scout", "nmap")

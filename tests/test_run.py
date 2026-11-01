@@ -5152,6 +5152,32 @@ def test_an_ipv6_lab_address_with_no_family_named_is_refused_as_untested(verifie
     assert docker.calls == [] and docker.guard_events == [] and _claims() == []
 
 
+def test_an_ipv6_call_runs_nmap_with_dash_6(verified, home, docker):
+    # A family 6 call was hashed and planned with nmap's family 4 command, which never reads an IPv6 address. Its
+    # command now carries -6 right after the binary, and its argument hash carries the family; a family 4 call keeps
+    # the command and the hash it had.
+    four = run.execute(dict(SCAN), verified[0], verified[2], dry_run=True)
+    six = run.execute(dict(SCAN, address_family=6), verified[0], verified[2], dry_run=True)
+    assert six.status == four.status == "dry_run" and docker.calls == []
+    assert six.argv == ["nmap", "-6", *four.argv[1:]] and six.argv[-1] == "{resolved_ip}"
+    assert six.call["args_sha256"] == profile.args_sha256(six.argv, family=6) != profile.args_sha256(six.argv)
+    assert four.call["args_sha256"] == profile.args_sha256(four.argv) == profile.args_sha256(four.argv, family=4)
+
+
+def test_an_approval_for_the_ipv4_family_does_not_cover_the_ipv6_call(verified, home, docker):
+    # approval.BOUND holds no family and naabu's command line is the same in both families, so an approval signed for
+    # the family 4 sweep covered the family 6 sweep of the same name. The family marker in args_sha256 parts them,
+    # either way round, before the gate is asked or anything is looked up.
+    sweep = dict(SCAN, tool="naabu")
+    for signed_for, called in ((sweep, dict(sweep, address_family=6)), (dict(sweep, address_family=6), sweep)):
+        signed = _approve(verified, signed_for)
+        wanted = run.execute(dict(called), verified[0], verified[2], dry_run=True).call["args_sha256"]
+        assert wanted != signed["args_sha256"]
+        result = run.execute(dict(called), verified[0], verified[2], approval_doc=signed)
+        assert result.status == "refused" and result.reasons == [f"approval args_sha256 {signed['args_sha256']!r} does not match the call's {wanted!r}"]
+    assert docker.calls == [] and docker.guard_events == [] and _claims() == []
+
+
 def _strip_a_signatures(query, resp):
     if query.question[0].rdtype == dns.rdatatype.A:
         resp.answer = [r for r in resp.answer if r.rdtype != dns.rdatatype.RRSIG]
