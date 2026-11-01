@@ -344,6 +344,12 @@ class Backend(Protocol):
         """
         ...
 
+    def lab_gateways(self) -> list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ipaddress.IPv4Address | ipaddress.IPv6Address | None]]:
+        """Each of the lab network's subnets with the gateway the daemon reports for it, None where it reports none;
+        empty only when the daemon says it has no lab network. Raises daemons.DaemonError as lab_subnets does, and when
+        the daemon names a gateway Knight cannot read."""
+        ...
+
     def egress_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         """The egress network's subnets on this backend, the network made to exist first, as a guard there would make it;
         the screen of a name off the lab refuses answers inside them. Raises daemons.DaemonError when the daemon does not
@@ -564,6 +570,38 @@ class Docker:
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         return self._subnets(lab.NETWORK, "the lab network")
 
+    def lab_gateways(self) -> list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ipaddress.IPv4Address | ipaddress.IPv6Address | None]]:
+        # Docker gives an IPv6 network with an ip_range and no gateway named the first free address of that range, so
+        # only the daemon's own report places the gateway; IPAM.Config holds each subnet beside its gateway.
+        shown = "the lab network"
+        where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
+        out = self._inspect(lab.NETWORK, "{{json .IPAM.Config}}")
+        if out is None or out.strip() in ("", "null"):
+            return []
+        try:
+            config = json.loads(out)
+        except ValueError:
+            config = None
+        if not isinstance(config, list) or not all(isinstance(e, dict) and isinstance(e.get("Subnet"), str) for e in config):
+            raise daemons.DaemonError(f"{where} gave {shown} an address configuration Knight cannot read")
+        found: list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ipaddress.IPv4Address | ipaddress.IPv6Address | None]] = []
+        for entry in config:
+            try:
+                net = ipaddress.ip_network(entry["Subnet"])
+            except ValueError as exc:
+                raise daemons.DaemonError(f"{where} gave {shown} a subnet Knight cannot read: {parse.clean(entry['Subnet'])[:80]!r}") from exc
+            said = entry.get("Gateway")
+            if said is None or said == "":
+                found.append((net, None))
+                continue
+            try:
+                if not isinstance(said, str):
+                    raise ValueError(said)
+                found.append((net, ipaddress.ip_address(said)))
+            except ValueError as exc:
+                raise daemons.DaemonError(f"{where} gave {shown} a gateway Knight cannot read: {parse.clean(str(said))[:80]!r}") from exc
+        return found
+
     def egress_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         # A guard creates the network only after the claim, and Docker picks a new network's subnet from its free pools
         # then. Read before that, the network has no subnet, and the screen would pass an answer inside the one about to
@@ -580,9 +618,23 @@ class Docker:
         """The subnets Docker gives `network`; none when the daemon has no such network, unless the network was just
         made to exist (`created`), when a missing one raises daemons.DaemonError."""
         where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
+        out = self._inspect(network, "{{range .IPAM.Config}}{{.Subnet}} {{end}}", created)
+        found = []
+        for word in (out or "").split():
+            try:
+                found.append(ipaddress.ip_network(word))
+            except ValueError as exc:
+                raise daemons.DaemonError(f"{where} gave {shown} a subnet Knight cannot read: {parse.clean(word)[:80]!r}") from exc
+        return found
+
+    def _inspect(self, network: str, template: str, created: bool = False) -> str | None:
+        """What `docker network inspect` prints for `network` with the format `template`, or None when the daemon has
+        no such network, unless the network was just made to exist (`created`), when a missing one raises
+        daemons.DaemonError. Any other failure, a hang or an answer past MAX_INFO raises daemons.DaemonError."""
+        where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
         try:
             proc = daemons.bounded(
-                self.daemon.argv("network", "inspect", network, "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"),
+                self.daemon.argv("network", "inspect", network, "--format", template),
                 NETWORK_SECONDS, (MAX_INFO + 1, MAX_INFO), lambda p: p.kill(), self.daemon.env(),
             )
         except subprocess.TimeoutExpired as exc:
@@ -596,18 +648,12 @@ class Docker:
         if proc.returncode != 0 and re.search(NO_NETWORK.format(re.escape(network)), said):
             if created:
                 raise daemons.DaemonError(f"{where} has no {network!r} network after Knight asked it to create one, so the subnet Docker will give it cannot be read")
-            return []
+            return None
         if proc.returncode != 0:
             raise daemons.DaemonError(f"{where} did not answer: {said}")
         if len(proc.stdout) > MAX_INFO:
             raise daemons.DaemonError(f"{where} answered docker network inspect with more than {MAX_INFO} bytes")
-        found = []
-        for word in proc.stdout.decode("utf-8", "replace").split():
-            try:
-                found.append(ipaddress.ip_network(word))
-            except ValueError as exc:
-                raise daemons.DaemonError(f"{where} gave {shown} a subnet Knight cannot read: {parse.clean(word)[:80]!r}") from exc
-        return found
+        return proc.stdout.decode("utf-8", "replace")
 
     def identity(self) -> dict[str, Any]:
         where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"

@@ -931,6 +931,63 @@ def test_both_backends_refuse_a_lab_network_they_cannot_read_in_the_same_words(b
         box.lab_subnets()
 
 
+# --- The gateway the lab network reports, in both families -----------------
+# Each test below failed before its fix.
+
+LAB_CONFIG = (b'[{"Subnet":"172.18.0.0/16","Gateway":"172.18.0.254"},'
+              b'{"Subnet":"fd7c:25d:384a:1::/64","IPRange":"fd7c:25d:384a:1::100/120","Gateway":"fd7c:25d:384a:1::100"}]\n')
+
+
+@pytest.mark.parametrize(("answer", "gateways"), [
+    (Inspect(LAB_CONFIG), [("172.18.0.0/16", "172.18.0.254"), ("fd7c:25d:384a:1::/64", "fd7c:25d:384a:1::100")]),
+    (Inspect(b'[{"Subnet":"172.18.0.0/16","Gateway":""},{"Subnet":"fd7c:25d:384a:1::/64"}]\n'), [("172.18.0.0/16", None), ("fd7c:25d:384a:1::/64", None)]),
+    (Inspect(b"null\n"), []),
+    (Inspect(err=b"Error response from daemon: network knight-lab not found\n", code=1), []),
+], ids=["reported", "none-reported", "no-config", "not-found"])
+def test_docker_reads_the_gateway_the_lab_network_reports_for_each_subnet(monkeypatch, answer, gateways):
+    # The lab gateway check took each lab subnet's first address for its gateway, while Docker gives an IPv6 network
+    # with an ip_range and no named gateway the first free address of that range (::100 for the lab's). The gateway
+    # is now read as the daemon reports it, beside its subnet, and None where it reports none.
+    monkeypatch.setattr(subprocess, "Popen", answer)
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    found = container.Docker(daemons.lanes()).lab_gateways()
+    assert [(str(n), None if g is None else str(g)) for n, g in found] == gateways
+    assert dockerargv.args(answer.calls[0]) == ["network", "inspect", "knight-lab", "--format", "{{json .IPAM.Config}}"]
+
+
+@pytest.mark.parametrize(("answer", "why"), [
+    (Inspect(err=f"{CANNOT}\n".encode(), code=1), f"did not answer: {CANNOT}"),
+    (Inspect(hang=True), "did not answer: docker network inspect did not finish in 10 seconds"),
+    (Inspect(b"not json\n"), "gave the lab network an address configuration Knight cannot read"),
+    (Inspect(b'{"Subnet":"172.18.0.0/16"}\n'), "gave the lab network an address configuration Knight cannot read"),
+    (Inspect(b'[{"Gateway":"172.18.0.1"}]\n'), "gave the lab network an address configuration Knight cannot read"),
+    (Inspect(b'[{"Subnet":"172.18.0.1/16","Gateway":"172.18.0.1"}]\n'), "gave the lab network a subnet Knight cannot read: '172.18.0.1/16'"),
+    (Inspect(b'[{"Subnet":"172.18.0.0/16","Gateway":"172.18.0.1/16"}]\n'), "gave the lab network a gateway Knight cannot read: '172.18.0.1/16'"),
+    (Inspect(b'[{"Subnet":"172.18.0.0/16","Gateway":7}]\n'), "gave the lab network a gateway Knight cannot read: '7'"),
+], ids=["down", "hang", "not-json", "not-list", "no-subnet", "host-bits", "gateway-prefix", "gateway-not-text"])
+def test_a_daemon_that_cannot_name_the_labs_gateways_is_refused(monkeypatch, answer, why):
+    # What Knight cannot read places no gateway, so it raises, and the run loop refuses the call on it.
+    monkeypatch.setattr(subprocess, "Popen", answer)
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} {re.escape(why)}$"):
+        container.Docker(daemons.lanes()).lab_gateways()
+
+
+def test_both_backends_name_each_lab_subnets_gateway(backend, monkeypatch):
+    # The run loop's tests run on the fake, so it reports the lab's gateways as Docker does, and fails as Docker does.
+    box, _, _ = backend
+    monkeypatch.setattr(subprocess, "Popen", Inspect(LAB_CONFIG))
+    if isinstance(box, fakebackend.FakeBackend):
+        box.subnets = [ipaddress.ip_network("172.18.0.0/16"), ipaddress.ip_network("fd7c:25d:384a:1::/64")]
+        box.gateways = {"172.18.0.0/16": "172.18.0.254", "fd7c:25d:384a:1::/64": "fd7c:25d:384a:1::100"}
+    assert [(str(n), str(g)) for n, g in box.lab_gateways()] == [("172.18.0.0/16", "172.18.0.254"), ("fd7c:25d:384a:1::/64", "fd7c:25d:384a:1::100")]
+    monkeypatch.setattr(subprocess, "Popen", Inspect(err=f"{CANNOT}\n".encode(), code=1))
+    if isinstance(box, fakebackend.FakeBackend):
+        box.lab_down = CANNOT
+    with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} did not answer: {re.escape(CANNOT)}$"):
+        box.lab_gateways()
+
+
 def other_daemon(monkeypatch, out: bytes = b"<nmaprun/>", hang: bool = False, kill: str = "ok", listed: bytes | None = b""):
     """container.Docker on a daemon that is not the lanes daemon, with guard.start and guard.stop logging the daemon each was given.
 

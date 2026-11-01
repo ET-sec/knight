@@ -174,8 +174,10 @@ def docker(monkeypatch):
 
     monkeypatch.setattr(run.images, "image_id", image_id)
 
-    # The lab's subnets, as the call's daemon would report them for a lab address.
+    # The lab's subnets, as the call's daemon would report them for a lab address, each with no gateway reported, so
+    # the gateway check takes the subnet's first address (run.lab_gateway_refusal); and knight-egress with no label.
     monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: [run.ipaddress.ip_network("172.18.0.0/16")])
+    monkeypatch.setattr(run.container.Docker, "lab_gateways", lambda self: [(n, None) for n in self.lab_subnets()], raising=False)
     return fake
 
 
@@ -5461,24 +5463,22 @@ def test_a_lab_address_at_a_lab_subnets_gateway_is_refused_before_the_claim(home
 
 @needs_opa
 def test_a_lab_gateway_check_the_daemon_does_not_answer_refuses_uncounted(home, docker, tmp_path, monkeypatch):
-    # The read that places the address on the lab answers, and the gateway check's own read of the lab's subnets does
+    # The read that places the address on the lab answers, and the gateway check's own read of the lab's gateways does
     # not: the call is refused before the claim as Knight's own failure, never let through for want of an answer.
     ipv6_path(monkeypatch)
     reads = []
 
-    def lab_subnets(self):
+    def lab_gateways(self):
         reads.append(1)
-        if len(reads) > 1:
-            daemon_down(self)
-        return [run.ipaddress.ip_network("172.18.0.0/16"), run.ipaddress.ip_network(LAB_ULA)]
+        daemon_down(self)
 
-    monkeypatch.setattr(run.container.Docker, "lab_subnets", lab_subnets)
+    monkeypatch.setattr(run.container.Docker, "lab_gateways", lab_gateways, raising=False)
     allow_every_call(monkeypatch)
     sc, public = signed_lab(tmp_path)
     cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
     result = run.execute(dict(SCAN, target="172.18.0.2"), sc, public)
     assert result.status == "refused" and result.reasons == ["cannot check '172.18.0.2' against the lab network's gateways: the Docker daemon test at unix:///knight-test/docker.sock did not answer"], result.reasons
-    assert result.failure_class == "infra_transient" and docker.calls == [] and _claims() == []
+    assert result.failure_class == "infra_transient" and docker.calls == [] and _claims() == [] and reads == [1]
     assert cred._refused_since_renewal() == 0
 
 
@@ -5503,13 +5503,42 @@ def test_the_live_ipv6_scope_reaches_juice_shop_and_no_other_lab_ipv6_address(ho
     assert docker.guards[0][:2] == (JUICE_V6, "knight-lab")
 
 
-def test_only_a_lab_subnets_first_address_is_its_gateway():
-    # Docker gives a bridge network's gateway the first address after the network's own unless the network names
-    # another, and the lab's compose files name none, so the subnet read is enough to place it.
-    subnets = [run.ipaddress.ip_network("172.18.0.0/16"), run.ipaddress.ip_network(LAB_ULA)]
-    assert run.lab_gateway_refusal("FD7C:25D:384A:1::1", "fd7c:25d:384a:1::1", subnets).startswith("'FD7C:25D:384A:1::1' is the gateway of fd7c:25d:384a:1::/64")
-    for other in ("172.18.0.2", "172.18.0.0", JUICE_V6, "fd7c:25d:384a:1::", "fd7c:25d:384a:2::1", "172.19.0.1"):
-        assert run.lab_gateway_refusal(other, other, subnets) is None, other
+@needs_opa
+@pytest.mark.parametrize(("target", "owned", "gateways"), [
+    ("fd7c:25d:384a:1::100", "fd7c:25d:384a:1::100/120", {"fd7c:25d:384a:1::/64": "fd7c:25d:384a:1::100"}),
+    ("172.18.0.254", LAB_OWNED, {"172.18.0.0/16": "172.18.0.254"}),
+], ids=["ipv6-from-ip-range", "ipv4-named"])
+def test_a_lab_address_at_the_gateway_the_lab_network_reports_is_refused_before_the_claim(home, docker, tmp_path, monkeypatch, target, owned, gateways):
+    # Failed before its fix: the gateway check took each lab subnet's first address for its gateway,
+    # while Docker gives an IPv6 network with an ip_range and no named gateway the first free address of that range, so
+    # a scope range covering ::100 reached the Docker host's side of the lab bridge. The gateway is now the one the
+    # daemon reports for each subnet, in either family.
+    ipv6_path(monkeypatch)
+    monkeypatch.setattr(run.container.Docker, "lab_gateways", lambda self: [(n, run.ipaddress.ip_address(gateways[str(n)]) if str(n) in gateways else None) for n in self.lab_subnets()])
+    if ":" not in target:
+        allow_every_call(monkeypatch)
+    sc, public = signed_lab(tmp_path, owned)
+    result = run.execute(dict(SCAN, target=target), sc, public)
+    (subnet,) = gateways
+    assert result.status == "refused" and result.reasons == [f"{target!r} is the gateway of {subnet}, a subnet of the lab network, which is the Docker host's side of the bridge; Knight does not connect to it"], result.reasons
+    assert result.failure_class == "target_caused"
+    assert docker.calls == [] and docker.guard_events == [] and docker.resolve_guards == [] and _claims() == []
+
+
+def test_a_lab_subnets_gateway_is_the_one_its_daemon_reports_and_else_its_first_address():
+    # A gateway the daemon reports is refused in its family, and the subnet's first address only where
+    # the daemon reports none, as Docker then gives the bridge that address.
+    v4, v6 = run.ipaddress.ip_network("172.18.0.0/16"), run.ipaddress.ip_network(LAB_ULA)
+    reported = [(v4, run.ipaddress.ip_address("172.18.0.254")), (v6, run.ipaddress.ip_address("fd7c:25d:384a:1::100"))]
+    assert run.lab_gateway_refusal("FD7C:25D:384A:1::100", "fd7c:25d:384a:1::100", reported).startswith("'FD7C:25D:384A:1::100' is the gateway of fd7c:25d:384a:1::/64")
+    assert run.lab_gateway_refusal("172.18.0.254", "172.18.0.254", reported).startswith("'172.18.0.254' is the gateway of 172.18.0.0/16")
+    for other in ("172.18.0.1", "fd7c:25d:384a:1::1", JUICE_V6, "172.18.0.2"):
+        assert run.lab_gateway_refusal(other, other, reported) is None, other
+    unreported = [(v4, None), (v6, None)]
+    assert run.lab_gateway_refusal("FD7C:25D:384A:1::1", "fd7c:25d:384a:1::1", unreported).startswith("'FD7C:25D:384A:1::1' is the gateway of fd7c:25d:384a:1::/64")
+    assert run.lab_gateway_refusal("172.18.0.1", "172.18.0.1", unreported).startswith("'172.18.0.1' is the gateway of 172.18.0.0/16")
+    for other in ("172.18.0.2", "172.18.0.0", JUICE_V6, "fd7c:25d:384a:1::", "fd7c:25d:384a:1::100", "fd7c:25d:384a:2::1", "172.19.0.1"):
+        assert run.lab_gateway_refusal(other, other, unreported) is None, other
 
 
 def test_an_ipv6_call_runs_nmap_with_dash_6(verified, home, docker):

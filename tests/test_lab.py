@@ -116,18 +116,24 @@ V6_REFUSED = "Error response from daemon: Cannot enable IPv6, it is not supporte
 def test_the_lab_network_carries_its_fixed_ula_and_pins_three_addresses():
     # The lab's IPv6 lives in lab/compose.ipv6.yaml, so lab/compose.yaml, a listed control, stays as it was. The network
     # stays internal with no published port; its unique local address (ULA) /64 is fixed, Docker hands out dynamic
-    # addresses only from ::100/120, and Juice Shop, the decoy and the sink sit at fixed addresses below it.
+    # addresses only from ::100/120, and Juice Shop, the decoy and the sink sit at fixed addresses below it. The
+    # network named no gateway, and Docker takes an IPv6 gateway from the first free address of ip_range, ::100,
+    # where the gateway check looked for ::1; the file now names ::1, clear of the dynamic range and the three services.
     doc = yaml.safe_load(lab.ipv6_file().read_text())
     base = yaml.safe_load(lab.compose_file().read_text())
     assert set(doc) == {"services", "networks"}
     network = doc["networks"]["lab"]
-    assert network == {"internal": True, "enable_ipv6": True, "ipam": {"config": [{"subnet": "fd7c:25d:384a:1::/64", "ip_range": "fd7c:25d:384a:1::100/120"}]}}
+    assert network == {"internal": True, "enable_ipv6": True, "ipam": {"config": [
+        {"subnet": "fd7c:25d:384a:1::/64", "ip_range": "fd7c:25d:384a:1::100/120", "gateway": "fd7c:25d:384a:1::1"}]}}
     pinned = {name: spec["networks"]["lab"]["ipv6_address"] for name, spec in doc["services"].items()}
     assert pinned == {"juice-shop": "fd7c:25d:384a:1::10", "decoy": "fd7c:25d:384a:1::66", "sink": "fd7c:25d:384a:1::99"}
     fixed = ipaddress.ip_network("fd7c:25d:384a:1::/120")
     dynamic = ipaddress.ip_network(network["ipam"]["config"][0]["ip_range"])
+    gateway = ipaddress.ip_address(network["ipam"]["config"][0]["gateway"])
     for address in pinned.values():
         assert ipaddress.ip_address(address) in fixed and ipaddress.ip_address(address) not in dynamic
+        assert ipaddress.ip_address(address) != gateway
+    assert gateway in fixed and gateway not in dynamic
     for name, spec in doc["services"].items():
         # Only the address is added: no port, no other network, no setting the base file holds for the service.
         assert spec == {"networks": {"lab": {"ipv6_address": pinned[name]}}}

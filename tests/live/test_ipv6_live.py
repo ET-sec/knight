@@ -37,8 +37,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 # lab/compose.ipv6.yaml: Juice Shop's fixed address in the lab's ULA /64, the one address the scope lists (the /120 it
-# sits in also held the gateway, the decoy at ::66 and the sink at ::99), and the network's gateway, which Docker gives
-# the bridge.
+# sits in also held the gateway, the decoy at ::66 and the sink at ::99), and the network's gateway, which the file
+# names and Docker gives the bridge; the families fixture checks the daemon reports it there.
 JUICE_V6 = "fd7c:25d:384a:1::10"
 LAB_OWNED = "fd7c:25d:384a:1::10/128"
 LAB_GATEWAY_V6 = "fd7c:25d:384a:1::1"
@@ -65,10 +65,14 @@ def families(request) -> dict[str, Any]:
     """The families knight-egress and knight-lab carry on the lanes daemon, as Knight's code made them, written to the log."""
     why = lab.up()
     box = container.backend(daemons.lanes())
+    config = livelab.docker("network", "inspect", lab.NETWORK, "--format", "{{json .IPAM.Config}}")
+    assert config.returncode == 0, config.stderr
     found = {
         "daemon": daemons.lanes().name,
         guard.EGRESS_NETWORK: sorted(str(n) for n in box.egress_subnets()),
         lab.NETWORK: sorted(str(n) for n in box.lab_subnets()),
+        "lab_ipam_config": json.loads(config.stdout),
+        "lab_gateways": {str(n): None if g is None else str(g) for n, g in box.lab_gateways()},
         "lab_ipv4_only_because": why,
     }
     reporter = request.config.pluginmanager.get_plugin("terminalreporter")
@@ -100,14 +104,15 @@ def lab6(families) -> dict[str, Any]:
     return lab_ipv6_or_skip(families)
 
 
-def signed6(tmp_path: Path, eng: str) -> tuple[Path, dict[str, Any]]:
-    """The lab scope for `eng` with Juice Shop's name and its IPv6 address alone, as a /128 with its owner's statement,
-    and address_families [4, 6], signed by a throwaway key: (public key, verified scope)."""
+def signed6(tmp_path: Path, eng: str, owned: str = LAB_OWNED) -> tuple[Path, dict[str, Any]]:
+    """The lab scope for `eng` with Juice Shop's name and one IPv6 range, by default Juice Shop's address alone as a
+    /128, with its owner's statement, and address_families [4, 6], signed by a throwaway key: (public key, verified
+    scope)."""
     _, public, verified = livelab.signed(
         tmp_path, eng,
-        targets=["juice-shop.lab.test", LAB_OWNED],
+        targets=["juice-shop.lab.test", owned],
         authorization={"mode": "self_owned", "owner_statement": "I own and operate every target in this lab.",
-                       "owned": [{"range": LAB_OWNED, "statement": "Juice Shop's IPv6 address, fixed in lab/compose.ipv6.yaml"}]},
+                       "owned": [{"range": owned, "statement": "an IPv6 address fixed in lab/compose.ipv6.yaml"}]},
         address_families=[4, 6],
         limits={"requests_per_second_per_target": 20},
     )
@@ -130,6 +135,32 @@ def opened(text: str) -> list[str]:
 
 def started(eng: str) -> list[dict[str, Any]]:
     return [e["data"] for e in audit.read(eng) if e["kind"] == "call_started"]
+
+
+def reported_v6_gateway(found: dict[str, Any]) -> str:
+    """The IPv6 gateway the daemon reports for the lab network, from its address configuration as inspect prints it."""
+    (gateway,) = [entry.get("Gateway") for entry in found["lab_ipam_config"] if ":" in entry.get("Subnet", "")]
+    return gateway
+
+
+def test_the_lab_ipv6_gateway_is_the_one_its_compose_file_names(lab6):
+    # With no gateway named, Docker gave the lab's IPv6 bridge the first free address of the network's
+    # ip_range, ::100, while this module probed ::1. lab/compose.ipv6.yaml names ::1 now, and the daemon must report it,
+    # as Knight's own read of the lab's gateways must.
+    assert reported_v6_gateway(lab6) == LAB_GATEWAY_V6, lab6["lab_ipam_config"]
+    assert lab6["lab_gateways"]["fd7c:25d:384a:1::/64"] == LAB_GATEWAY_V6
+
+
+def test_a_family_6_call_to_the_lab_ipv6_gateway_is_refused_before_the_claim(lab6, tmp_path):
+    # The gateway is the Docker host's side of the lab bridge. A scope that lists it opens nothing there: the call is
+    # refused before the claim, as the target's doing, and no container starts.
+    gateway = reported_v6_gateway(lab6)
+    eng = livelab.engagement("ipv6-gateway")
+    public, verified = signed6(tmp_path, eng, f"{gateway}/128")
+    result = run.execute({**NMAP, "engagement": eng, "target": gateway, "address_family": 6}, verified, public)
+    assert result.status == "refused" and result.failure_class == "target_caused", result.reasons
+    assert result.reasons == [f"{gateway!r} is the gateway of fd7c:25d:384a:1::/64, a subnet of the lab network, which is the Docker host's side of the bridge; Knight does not connect to it"]
+    assert started(eng) == []
 
 
 def test_a_family_6_nmap_call_reaches_the_lab_ipv6_address_and_records_it(lab6, tmp_path):

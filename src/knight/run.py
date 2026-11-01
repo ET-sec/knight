@@ -810,18 +810,26 @@ def literal_refusal(call_target: str, target: str, own: Callable[[], list[author
     return f"{call_target!r} is {authorize._where(net)}; {tail}"
 
 
-def lab_gateway_refusal(call_target: str, target: str, subnets: list[ipaddress.IPv4Network | ipaddress.IPv6Network]) -> str | None:
+def lab_gateway_refusal(
+    call_target: str, target: str,
+    gateways: list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ipaddress.IPv4Address | ipaddress.IPv6Address | None]],
+) -> str | None:
     """Why an address given as a target on the lab network is refused before the claim, or None.
 
     `target` is the address in its one spelling and `call_target` as the call gave it. The gateway of each of the lab
     network's subnets, in either family, is the Docker host's side of the lab bridge, never a lab service, so a scope
-    range that covers it opens nothing there. Docker gives a bridge network's gateway the first address after the
-    network's own unless the network names another, and lab/compose.yaml and lab/compose.ipv6.yaml name none, so
-    `subnets` (container.Backend.lab_subnets) place it.
+    range that covers it opens nothing there. `gateways` (container.Backend.lab_gateways) pairs each subnet with the
+    gateway the daemon reports for it. Docker gives an IPv6 network with an ip_range and no named gateway the first
+    free address of that range, so only the daemon's report places it; lab/compose.ipv6.yaml names ::1. Where the
+    daemon reports none, the subnet's first address after the network's own is taken, as Docker then gives the bridge.
     """
     ip = ipaddress.ip_address(target)
-    for net in subnets:
-        if net.version == ip.version and net.num_addresses > 1 and ip == net.network_address + 1:
+    for net, gateway in gateways:
+        if net.version != ip.version:
+            continue
+        if gateway is None and net.num_addresses > 1:
+            gateway = net.network_address + 1
+        if ip == gateway:
             return f"{call_target!r} is the gateway of {net}, a subnet of the lab network, which is the Docker host's side of the bridge; Knight does not connect to it"
     return None
 
@@ -1400,7 +1408,7 @@ def _execute(
                 return refuse([untested], failure.POLICY)
         if network == lab.NETWORK and gate.is_ip_literal(target):
             try:
-                refused_gateway = lab_gateway_refusal(call["target"], target, box.lab_subnets())
+                refused_gateway = lab_gateway_refusal(call["target"], target, box.lab_gateways())
             except daemons.DaemonError as exc:
                 # The daemon that placed the address on the lab moments ago failed to answer; no target steers that.
                 return refuse([f"cannot check {call['target']!r} against the lab network's gateways: {exc}"], failure.INFRA_TRANSIENT)

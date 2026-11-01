@@ -138,7 +138,9 @@ class FakeBackend:
     guard's removal was not confirmed: the guard stands, and the run ends as Docker.run ends it (container.ended).
     `rm_fails`, when set, is why `remove_created` could not remove a created container: it stays, and the daemon says so;
     `kill_call_fails` is the same for `kill_call`, reconcile's removal of one call's containers.
-    `subnets` are the lab network's and `egress` the egress network's, as the daemon would report them. `daemon`,
+    `subnets` are the lab network's and `egress` the egress network's, as the daemon would report them, and `gateways`
+    maps a lab subnet, written as `subnets` writes it, to the gateway the daemon reports for it; a subnet it does not
+    name reports none. `daemon`,
     `daemon_id`, `rootless`, `version` and `runtimes` are what the fake daemon says about itself, `runtimes` in docker
     info's own shape (read through daemons.runtimes_from_info, as Docker's are), and `down`, when set, is why it does
     not answer. `image_ids` maps an image to the id the daemon gives it, None for one it lacks, and an id that is not
@@ -159,10 +161,12 @@ class FakeBackend:
         version: str | None = "28.5.1",
         egress: list[str] | None = None,
         runtimes: dict[str, Any] | None = None,
+        gateways: dict[str, str] | None = None,
     ) -> None:
         self.names = dict(names or {})
         self.default_address = default_address
         self.subnets = [ipaddress.ip_network(s) for s in subnets or []]
+        self.gateways = dict(gateways or {})
         self.egress = [ipaddress.ip_network(s) for s in egress or []]
         self.daemon = daemon or daemons.Daemon("test", "unix:///knight-test/docker.sock")
         self.daemon_id, self.rootless, self.down, self.version = daemon_id, rootless, down, version
@@ -222,6 +226,10 @@ class FakeBackend:
         if self.lab_down is not None:
             raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {self.lab_down}")
         return list(self.subnets)
+
+    def lab_gateways(self) -> list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ipaddress.IPv4Address | ipaddress.IPv6Address | None]]:
+        # Read as lab_subnets is, so it fails where that fails.
+        return [(n, ipaddress.ip_address(self.gateways[str(n)]) if str(n) in self.gateways else None) for n in self.lab_subnets()]
 
     def egress_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         self._answering()

@@ -2,7 +2,10 @@
 #
 # compose.yaml stays as it was: this file only gives the internal `knight-lab` network a fixed unique local
 # address (ULA) /64 beside the IPv4 subnet Docker picks, and Juice Shop, the decoy and the sink fixed addresses
-# in it. Docker hands out dynamic addresses only from ::100/120, so the three fixed ones below it never clash.
+# in it. Docker hands out dynamic addresses only from ::100/120, so the three fixed ones below it never clash. The
+# gateway, the Docker host's side of the bridge, is named at ::1: left unnamed, Docker would give it the first free
+# address of ip_range, ::100, and Knight refuses a call to whatever gateway the daemon reports (src/knight/run.py
+# `lab_gateway_refusal`).
 # No port is published and the network stays internal. When the daemon gives no IPv6, `knight lab up` leaves
 # this file out and the lab carries IPv4 only (src/knight/lab.py `up`).
 services:
@@ -27,3 +30,4 @@ networks:
       config:
         - subnet: fd7c:25d:384a:1::/64
           ip_range: fd7c:25d:384a:1::100/120
+          gateway: fd7c:25d:384a:1::1
