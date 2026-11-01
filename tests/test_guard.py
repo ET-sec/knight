@@ -155,19 +155,22 @@ class EgressNet:
 
     `ipv6` says whether the daemon gives a network IPv6 (False: Desktop's IPv4 only mode or a rootless daemon, where a
     create with --ipv6 exits 1). `attached` names the containers on the network. `meanwhile` runs after a `network rm`
-    the daemon accepted, standing in for another run that acts before this one asks again. Every other docker command
-    goes to the guard Fake `rest`.
+    the daemon accepted, standing in for another run that acts before this one asks again. `labels` are the network's
+    labels, set by a create's --label. `made` counts the networks the daemon has created, so a test can tell one
+    network from the next. Every other docker command goes to the guard Fake `rest`.
     """
 
     REFUSED_V6 = "Error response from daemon: could not find an available, non-overlapping IPv6 address pool among the defaults to assign to the network\n"
 
-    def __init__(self, rest, exists=False, dual=False, attached=(), ipv6=True, meanwhile=None):
+    def __init__(self, rest, exists=False, dual=False, attached=(), ipv6=True, meanwhile=None, labels=None):
         self.rest, self.exists, self.dual, self.attached, self.ipv6, self.meanwhile = rest, exists, dual, dict.fromkeys(attached, {}), ipv6, meanwhile
+        self.labels = dict(labels or {})
+        self.made = 0
         self.asked: list[list[str]] = []
 
     def shown(self) -> str:
         config = [V4_SUBNET, V6_SUBNET] if self.dual else [V4_SUBNET]
-        return json.dumps({"Name": "knight-egress", "EnableIPv6": self.dual, "IPAM": {"Driver": "default", "Config": config}, "Containers": self.attached}) + "\n"
+        return json.dumps({"Name": "knight-egress", "EnableIPv6": self.dual, "IPAM": {"Driver": "default", "Config": config}, "Containers": self.attached, "Labels": self.labels}) + "\n"
 
     def __call__(self, cmd, **kwargs):
         args = dockerargv.args(cmd)
@@ -184,6 +187,8 @@ class EgressNet:
             if "--ipv6" in args and not self.ipv6:
                 return subprocess.CompletedProcess(cmd, 1, "", self.REFUSED_V6)
             self.exists, self.dual, self.attached = True, "--ipv6" in args, {}
+            self.labels = dict(args[i + 1].split("=", 1) for i, a in enumerate(args[:-1]) if a == "--label")
+            self.made += 1
             return subprocess.CompletedProcess(cmd, 0, "0123abcd\n", "")
         if not self.exists or self.attached:
             why = "has active endpoints" if self.exists else "not found"
@@ -203,13 +208,15 @@ def egress_net(fake, monkeypatch, **kw) -> EgressNet:
 INSPECT = ["network", "inspect", "knight-egress", "--format", "{{json .}}"]
 RM = ["network", "rm", "knight-egress"]
 CREATE_V6 = ["network", "create", "--ipv6", "knight-egress"]
-CREATE_V4 = ["network", "create", "knight-egress"]
+CREATE_V4 = ["network", "create", "--label", "knight.egress=ipv4-only", "knight-egress"]
+FALLBACK = {"knight.egress": "ipv4-only"}
 
 
 def test_an_ipv4_only_egress_network_nothing_uses_is_recreated_dual_stack(fake, monkeypatch):
-    # A knight-egress made before 3.7a PR2 carries IPv4 only for as long as it stands. With no container on it, it is
-    # removed and created again with --ipv6, read once more first, since another run may have made it meanwhile.
-    net = egress_net(fake, monkeypatch, exists=True)
+    # A knight-egress made before 3.7a PR2 carries IPv4 only for as long as it stands, and no fallback label. With no
+    # container on it, it is removed and created again with --ipv6, read once more first, since another run may have
+    # made it meanwhile. An unrelated label does not keep it.
+    net = egress_net(fake, monkeypatch, exists=True, labels={"com.example.owner": "ops"})
     guard.ensure_egress_network(daemon=daemons.lanes())
     assert net.asked == [INSPECT, RM, INSPECT, CREATE_V6]
     assert net.exists and net.dual
@@ -232,19 +239,44 @@ def test_a_dual_stack_egress_network_is_left_as_it_is(fake, monkeypatch):
 
 def test_when_dual_stack_creation_fails_an_ipv4_network_still_serves_ipv4_calls(fake, monkeypatch):
     # Docker Desktop's IPv4 only mode, or a rootless daemon with no IPv6, refuses --ipv6 (probe 4 was not run, so this
-    # path is coded, never assumed). The create's exit is read and the network is made IPv4 only, so IPv4 calls run on
-    # it as before; IPv6 calls find no IPv6 subnet there and are refused as untested.
+    # path is coded, never assumed). The create's exit is read and the network is made IPv4 only, labelled as the
+    # fallback, so IPv4 calls run on it as before; IPv6 calls find no IPv6 subnet there and are refused as untested.
     net = egress_net(fake, monkeypatch, ipv6=False)
     assert guard.start("192.0.2.10", guard.EGRESS_NETWORK, "g", "r1", "lab-001", "scout", daemon=daemons.lanes()) == "g"
     assert net.asked == [INSPECT, CREATE_V6, CREATE_V4]
-    assert net.exists and not net.dual
+    assert net.exists and not net.dual and net.labels == FALLBACK
     started = next(dockerargv.args(c) for c in net.rest.calls if dockerargv.sub(c) == "run")
     assert started[started.index("--network") + 1] == "knight-egress" and started[-1] == "192.0.2.10"
-    # The next run reads it IPv4 only and unused, tries --ipv6 again, and when the daemon still refuses keeps IPv4.
+    # The next run read it IPv4 only and unused and removed it to try --ipv6 again, on every call. The
+    # label now keeps it: the next run reads it once and creates nothing.
     net.asked.clear()
     guard.ensure_egress_network(daemon=daemons.lanes())
-    assert net.asked == [INSPECT, RM, INSPECT, CREATE_V6, CREATE_V4]
-    assert net.exists and not net.dual
+    assert net.asked == [INSPECT]
+    assert net.exists and not net.dual and net.made == 1
+
+
+def test_a_labelled_ipv4_only_fallback_is_kept_across_calls(fake, monkeypatch):
+    # Failed before its fix: an unused IPv4 only knight-egress was removed and made again by every
+    # call, whatever made it. One that carries the fallback label is the one a daemon without IPv6 gave, and it is
+    # never removed or replaced, however many calls read it.
+    net = egress_net(fake, monkeypatch, exists=True, labels=FALLBACK)
+    for _ in range(3):
+        guard.ensure_egress_network(daemon=daemons.lanes())
+    assert net.asked == [INSPECT, INSPECT, INSPECT]
+    assert net.exists and not net.dual and net.labels == FALLBACK and net.made == 0
+
+
+def test_on_a_daemon_without_ipv6_the_screen_and_the_guard_of_one_call_meet_one_network(fake, monkeypatch):
+    # Failed before its fix: the screen's read of knight-egress (container.Docker.egress_subnets) and
+    # the guard's start each ran ensure_egress_network, and on a daemon without IPv6 the second removed the network the
+    # first had made and created another, whose subnet Docker could pick anew, so the screen read one subnet and the
+    # guard joined another. The fallback network is now made once and both meet it.
+    net = egress_net(fake, monkeypatch, ipv6=False)
+    guard.ensure_egress_network(daemon=daemons.lanes())
+    screened = net.made
+    assert guard.start("192.0.2.10", guard.EGRESS_NETWORK, "g", "r1", "lab-001", "scout", daemon=daemons.lanes()) == "g"
+    assert net.made == screened == 1
+    assert RM not in net.asked
 
 
 @pytest.mark.parametrize(("other", "dual"), [("dual", True), ("ipv4", False)])
@@ -287,7 +319,10 @@ def test_an_ipv4_only_egress_network_that_gains_a_container_before_its_removal_s
     # Kept as they are, though readable: a network that says IPv6 is on, or lists an IPv6 subnet, is never made again.
     '{"EnableIPv6": true, "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]}, "Containers": {}}\n',
     '{"EnableIPv6": false, "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}, {"Subnet": "2001:db8:19::/64"}]}, "Containers": null}\n',
-], ids=["empty", "not-json", "list", "enable-not-bool", "enable-missing", "config-not-list", "containers-not-dict", "ipv6-on-no-subnet", "ipv6-subnet-ipv6-off"])
+    # Labels Knight cannot read, or the fallback label whatever its value, keep the network too.
+    '{"EnableIPv6": false, "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]}, "Containers": {}, "Labels": ["knight.egress"]}\n',
+    '{"EnableIPv6": false, "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]}, "Containers": {}, "Labels": {"knight.egress": ""}}\n',
+], ids=["empty", "not-json", "list", "enable-not-bool", "enable-missing", "config-not-list", "containers-not-dict", "ipv6-on-no-subnet", "ipv6-subnet-ipv6-off", "labels-not-dict", "fallback-label-any-value"])
 def test_an_egress_network_unread_or_showing_ipv6_is_never_removed(fake, monkeypatch, shown):
     # What Knight cannot read it does not remove: the network stays as it is, and the subnet read that follows decides.
     f = fake()

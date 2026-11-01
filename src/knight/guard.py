@@ -66,12 +66,16 @@ so a guard starts, stops and drops on the daemon its tool runs on.
 Since 3.7a PR2 knight-egress carries IPv6 beside IPv4 where the daemon gives
 it: ensure_egress_network creates it with --ipv6 and no IPv6 subnet, so
 Docker picks a unique local address (ULA) /64, and makes again with --ipv6
-one left IPv4 only that no container uses. A daemon that refuses --ipv6,
-Docker Desktop in its IPv4 only mode or a daemon with no IPv6, gets the
-network IPv4 only, and the IPv4 calls run on it as before. Knight reads the
-families a call may use from the network's subnets
-(container.Backend.egress_subnets), never from how it asked for them, so a
-network left IPv4 only gives no IPv6 call a path.
+one made IPv4 only before 3.7a PR2 that no container uses. A daemon that
+refuses --ipv6, Docker Desktop in its IPv4 only mode or a daemon with no
+IPv6, gets the network IPv4 only with the label FALLBACK_LABEL, and the IPv4
+calls run on it as before. A network with that label is never removed or
+replaced, so the screen of a call and its guard meet the same network and
+subnet, and no call removes and creates it again. An operator whose daemon
+later gives IPv6 removes the network while no run uses it, and the next call
+creates it with both families. Knight reads the families a call may use from
+the network's subnets (container.Backend.egress_subnets), never from how it
+asked for them, so a network left IPv4 only gives no IPv6 call a path.
 """
 
 from __future__ import annotations
@@ -90,6 +94,9 @@ from knight import daemons, images, parse
 
 LAB_NETWORK = "knight-lab"
 EGRESS_NETWORK = "knight-egress"
+# The label on a knight-egress made IPv4 only because the daemon refused --ipv6; ensure_egress_network keeps any network
+# that carries the key, whatever its value.
+FALLBACK_LABEL = ("knight.egress", "ipv4-only")
 READY_SECONDS = 15
 # How long one `guard.sh ready` probe may take inside a starting guard; the docker inspect beside it takes READY_SECONDS.
 READY_PROBE_SECONDS = 5
@@ -128,11 +135,11 @@ def ensure_egress_network(*, daemon: daemons.Daemon) -> None:
     """Make knight-egress exist on `daemon`, carrying IPv6 beside IPv4 when the daemon gives it.
 
     A missing network is created with --ipv6 and no IPv6 subnet, so Docker picks a unique local address (ULA) /64; when
-    the daemon refuses that, it is created IPv4 only (see the module docstring). A network that carries IPv4 only and
-    has no container on it is removed and read once more before it is created again, since another run may have made
-    it meanwhile; one in use, or one whose inspect Knight cannot read, is left as it is. A create that fails both ways
-    leaves the network missing for the caller to meet: a guard's docker run fails there, and
-    container.Docker.egress_subnets refuses.
+    the daemon refuses that, it is created IPv4 only with FALLBACK_LABEL (see the module docstring). A network that
+    carries IPv4 only, has no container on it and no FALLBACK_LABEL is removed and read once more before it is created
+    again, since another run may have made it meanwhile; one in use, one with the label, or one whose inspect Knight
+    cannot read, is left as it is. A create that fails both ways leaves the network missing for the caller to meet: a
+    guard's docker run fails there, and container.Docker.egress_subnets refuses.
     """
     env = daemon.env()
     found = _egress_found(daemon, env)
@@ -144,12 +151,12 @@ def ensure_egress_network(*, daemon: daemons.Daemon) -> None:
     if found == "missing":
         what = f"cannot create {EGRESS_NETWORK!r}"
         if _docker(daemon.argv("network", "create", "--ipv6", EGRESS_NETWORK), env, what, "docker network create").returncode != 0:
-            _docker(daemon.argv("network", "create", EGRESS_NETWORK), env, what, "docker network create")
+            _docker(daemon.argv("network", "create", "--label", "=".join(FALLBACK_LABEL), EGRESS_NETWORK), env, what, "docker network create")
 
 
 def _egress_found(daemon: daemons.Daemon, env: dict[str, str]) -> str:
-    """What the daemon shows of knight-egress: `missing`, `replace` for a network that says it carries no IPv6 and has
-    no container on it, or `keep` for any other, one Knight cannot read included."""
+    """What the daemon shows of knight-egress: `missing`, `replace` for a network that says it carries no IPv6, has no
+    container on it and no FALLBACK_LABEL, or `keep` for any other, one Knight cannot read included."""
     proc = _docker(daemon.argv("network", "inspect", EGRESS_NETWORK, "--format", "{{json .}}"), env, f"cannot tell whether {EGRESS_NETWORK!r} exists", "docker network inspect")
     if proc.returncode != 0:
         return "missing"
@@ -159,11 +166,11 @@ def _egress_found(daemon: daemons.Daemon, env: dict[str, str]) -> str:
         return "keep"
     if not isinstance(shown, dict):
         return "keep"
-    ipam, enabled, attached = shown.get("IPAM"), shown.get("EnableIPv6"), shown.get("Containers")
+    ipam, enabled, attached, labels = shown.get("IPAM"), shown.get("EnableIPv6"), shown.get("Containers"), shown.get("Labels")
     config = ipam.get("Config") if isinstance(ipam, dict) else None
-    if type(enabled) is not bool or not isinstance(config, list | None) or not isinstance(attached, dict | None):
+    if type(enabled) is not bool or not isinstance(config, list | None) or not isinstance(attached, dict | None) or not isinstance(labels, dict | None):
         return "keep"
-    if enabled or attached or any(_ipv6_subnet(entry) for entry in config or []):
+    if enabled or attached or FALLBACK_LABEL[0] in (labels or {}) or any(_ipv6_subnet(entry) for entry in config or []):
         return "keep"
     return "replace"
 

@@ -1350,7 +1350,7 @@ class EgressDaemon:
             self.asked.append("inspect")
             return subprocess.CompletedProcess(cmd, 0 if self.created else 1, "[]" if self.created else "", "" if self.created else self.MISSING)
         if args[:2] == ["network", "create"] and args[-1] == "knight-egress":
-            # 3.7a PR2: the guard asks for both families first and, refused, for IPv4 alone.
+            # 3.7a PR2: the guard asks for both families first and, refused, for IPv4 alone under the fallback label.
             self.asked.append(" ".join(args[2:-1]) or "create")
             if self.create_fails:
                 return subprocess.CompletedProcess(cmd, 1, "", self.NO_POOL)
@@ -1398,7 +1398,7 @@ def test_an_egress_network_the_daemon_did_not_create_refuses_the_screen(monkeypa
     missing = f"{WHERE} has no 'knight-egress' network after Knight asked it to create one, so the subnet Docker will give it cannot be read"
     with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(missing)}$"):
         container.Docker(daemons.lanes()).egress_subnets()
-    assert daemon.asked == ["inspect", "--ipv6", "create", "subnets"]
+    assert daemon.asked == ["inspect", "--ipv6", "--label knight.egress=ipv4-only", "subnets"]
     # The screen refuses an answer in 172.16.0.0/12, which the scope lists, since it cannot read Knight's own networks.
     four = authorize.Family(["172.18.0.1"], ["172.18.0.1"], "172.18.0.1", "validated", "picked", connected=True)
     found = authorize.TargetAddress("172.18.0.1", None, None, families={4: four}, name="app.example.test", answered=True)
