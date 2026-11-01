@@ -20,6 +20,7 @@ False, which is what the rule built on them gives.
 from __future__ import annotations
 
 import calendar
+import ipaddress
 import re
 import time
 from typing import Any
@@ -576,6 +577,9 @@ WEAK_PROOFS = ["validated_legacy", "unsigned", "well_known"]
 WEAK_CLASSES = ["recon", "scan"]
 ADMIN_MIN_PREFIX = 22
 ADMIN_PREFIX_RE = re.compile(r"[1-9][0-9]?")
+ADMIN_MIN_PREFIX_V6 = 48
+ADMIN_PREFIX_V6_RE = re.compile(r"[1-9][0-9]{1,2}")
+ADMIN_SPACE_V6 = ("2000::/3", "fc00::/7")
 
 
 def never_connect(a: Any) -> str | None:
@@ -590,8 +594,21 @@ def _auth(scope: dict[str, Any]) -> dict[str, Any]:
     return auth if isinstance(auth, dict) else {}
 
 
+def _admin_range_v6(r: str) -> bool:
+    """An IPv6 range in its one RFC 5952 spelling with no host bits, a /48 or smaller, in global unicast or unique local space."""
+    parts = r.split("/")
+    if len(parts) != 2 or not is_ipv6(parts[0]) or ADMIN_PREFIX_V6_RE.fullmatch(parts[1]) is None or int(parts[1]) < ADMIN_MIN_PREFIX_V6:
+        return False
+    try:
+        written = str(ipaddress.IPv6Network(r, strict=False))
+    except ValueError:
+        return False
+    return written == r and any(cidr_contains_net(space, r) for space in ADMIN_SPACE_V6)
+
+
 def admin_ranges(scope: dict[str, Any]) -> list[str]:
-    """The administrator's ranges the gate counts: IPv4, address/prefix, a /22 or smaller, clear of the list and loopback."""
+    """The administrator's ranges the gate counts: address/prefix, an IPv4 /22 or smaller or an IPv6 /48 or smaller in
+    unicast space, clear of the list and loopback."""
     listed = _auth(scope).get("admin_ranges", [])
     if not isinstance(listed, list):
         return []
@@ -600,7 +617,8 @@ def admin_ranges(scope: dict[str, Any]) -> list[str]:
         if not isinstance(r, str):
             continue
         parts = r.split("/")
-        if len(parts) != 2 or not is_ipv4(parts[0]) or ADMIN_PREFIX_RE.fullmatch(parts[1]) is None or not ADMIN_MIN_PREFIX <= int(parts[1]) <= 32 or not cidr_is_valid(r):
+        v4 = len(parts) == 2 and is_ipv4(parts[0]) and ADMIN_PREFIX_RE.fullmatch(parts[1]) is not None and ADMIN_MIN_PREFIX <= int(parts[1]) <= 32 and cidr_is_valid(r)
+        if not v4 and not _admin_range_v6(r):
             continue
         if any(cidr_intersects(n, r) for n in [*NEVER_CONNECT_RANGES, "127.0.0.0/8"]):
             continue
@@ -1025,4 +1043,5 @@ def rules(scope: dict[str, Any], call: dict[str, Any], now_ns: int, tools: dict[
         "carried_ok": carried_ok(scope, call),
         "ipv6_targets_narrow": ipv6_targets_narrow(scope),
         "family_ok": family_ok(scope, call),
+        "admin_ranges": admin_ranges(scope),
     }

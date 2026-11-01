@@ -5,13 +5,15 @@ It now reaches two kinds of range with no proof from the owner:
 
 - the private ranges, RFC 1918 and fc00::/7 (`FREE`), the gate's
   `private_ranges`;
-- the IPv4 ranges the administrator lists under `[internal] ranges` in the
+- the ranges the administrator lists under `[internal] ranges` in the
   administrator's file (passkey.admin_path, /etc/knight/knight.toml), which
   must be owned by root and writable by no one else, as the passkey settings
-  there are. Each is written address/prefix, a /22 or smaller, with no host
-  bits, and clear of every never-connect row, loopback included. IPv6 ranges
-  wait for slice 3.7a. A bad entry refuses the whole file, so a typo never
-  widens what internal mode reaches.
+  there are. Each is written address/prefix in its one spelling (RFC 5952 for
+  IPv6), with no host bits, and clear of every never-connect row, loopback
+  included: an IPv4 range a /22 or smaller, an IPv6 range a /48 or smaller
+  inside global unicast space (2000::/3) or unique local space (fc00::/7). A
+  bad entry refuses the whole file, so a typo never widens what internal mode
+  reaches.
 
 Any other address needs the proof letter mode needs. The harness writes the
 list under `authorization.admin_ranges` (scope.HARNESS_FIELDS, so a value in
@@ -44,8 +46,11 @@ from knight import addresses, audit, passkey
 FREE: tuple[addresses.Network, ...] = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
 # The never-connect rows the gate refuses in every mode: the harness's rows of both families without loopback.
 NEVER: tuple[addresses.Network, ...] = tuple(n for n, kind in (*addresses.NEVER_V4, *addresses.NEVER_V6) if kind != "loopback")
-# The widest range the administrator may list.
+# The widest range the administrator may list, IPv4 and IPv6.
 ADMIN_MIN_PREFIX = 22
+ADMIN_MIN_PREFIX_V6 = 48
+# The IPv6 space an administrator's range must sit in: global unicast and unique local space.
+ADMIN_SPACE_V6 = (ipaddress.IPv6Network("2000::/3"), ipaddress.IPv6Network("fc00::/7"))
 # The audit entry that records the list in force.
 KIND = "internal_ranges"
 
@@ -57,13 +62,13 @@ class RangesError(Exception):
 def parse(value: Any, where: str) -> str:
     """One administrator's range in its one spelling, or RangesError saying what is wrong with it."""
     if not isinstance(value, str) or "/" not in value:
-        raise RangesError(f"{where}: {value!r} is not an IPv4 range written as address/prefix")
+        raise RangesError(f"{where}: {value!r} is not an IPv4 or IPv6 range written as address/prefix")
     try:
         net = ipaddress.ip_network(value, strict=False)
     except ValueError as exc:
-        raise RangesError(f"{where}: {value!r} is not an IPv4 range written as address/prefix") from exc
+        raise RangesError(f"{where}: {value!r} is not an IPv4 or IPv6 range written as address/prefix") from exc
     if net.version == 6:
-        raise RangesError(f"{where}: {value!r} is an IPv6 range; IPv6 ranges wait for slice 3.7a")
+        return _parse_v6(value, net, where)
     address, _, prefix = value.partition("/")
     if str(ipaddress.ip_address(address)) != address or str(net.prefixlen) != prefix:
         raise RangesError(f"{where}: {value!r} is not an IPv4 range written as address/prefix")
@@ -72,6 +77,23 @@ def parse(value: Any, where: str) -> str:
     if net.network_address != ipaddress.ip_address(address):
         raise RangesError(f"{where}: {value} has host bits set; write {net}")
     for row, kind in addresses.NEVER_V4:
+        if net.overlaps(row):
+            raise RangesError(f"{where}: {value} overlaps {row} on the never-connect list ({kind}), which no target can be")
+    return str(net)
+
+
+def _parse_v6(value: str, net: addresses.Network, where: str) -> str:
+    """One administrator's IPv6 range: RFC 5952 spelling, /48 or smaller, no host bits, in unicast space, off the never list."""
+    address, _, prefix = value.partition("/")
+    if str(ipaddress.ip_address(address)) != address or str(net.prefixlen) != prefix:
+        raise RangesError(f"{where}: {value!r} is not an IPv6 range written as address/prefix in its one spelling; write {net}")
+    if net.prefixlen < ADMIN_MIN_PREFIX_V6:
+        raise RangesError(f"{where}: {value} is wider than a /{ADMIN_MIN_PREFIX_V6}; list a /{ADMIN_MIN_PREFIX_V6} or smaller")
+    if net.network_address != ipaddress.ip_address(address):
+        raise RangesError(f"{where}: {value} has host bits set; write {net}")
+    if not any(net.subnet_of(space) for space in ADMIN_SPACE_V6):  # type: ignore[arg-type]
+        raise RangesError(f"{where}: {value} is outside IPv6 global unicast space (2000::/3) and unique local space (fc00::/7)")
+    for row, kind in addresses.NEVER_V6:
         if net.overlaps(row):
             raise RangesError(f"{where}: {value} overlaps {row} on the never-connect list ({kind}), which no target can be")
     return str(net)
@@ -99,7 +121,7 @@ def admin_ranges() -> list[str]:
         raise RangesError(f"{path}: [internal] takes only a ranges list")
     listed = table.get("ranges", [])
     if not isinstance(listed, list):
-        raise RangesError(f"{path}: [internal] ranges is a list of IPv4 ranges")
+        raise RangesError(f"{path}: [internal] ranges is a list of IPv4 and IPv6 ranges")
     return [parse(value, f"{path}: [internal] ranges") for value in listed]
 
 

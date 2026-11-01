@@ -53,6 +53,7 @@ verdict := {
 		"carried_ok": carried_ok,
 		"ipv6_targets_narrow": ipv6_targets_narrow,
 		"family_ok": family_ok,
+		"admin_ranges": g.admin_ranges,
 	},
 }
 

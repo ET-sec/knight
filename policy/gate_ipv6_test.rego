@@ -443,3 +443,51 @@ test_the_ipv6_rules_skip_an_osint_call if {
 	# A target-lane call under the same scope is refused, run-wide.
 	gi.run_wide(gi.scan("10.20.0.5"), wide)
 }
+
+# --- the administrator's IPv6 ranges -----------------------------------------
+
+# An address under 2001:db8:a00::/48 that carries no IPv4 address the scopes below list.
+admin_target := "2001:db8:a00::7"
+
+admin_carried := {"exact": [], "possible": ["0.0.0.7", "10.0.0.0"]}
+
+admin_ranges_of(s) := r if r := gate.admin_ranges with data.scope as s
+
+test_an_ipv6_admin_range_frees_an_internal_target_with_no_proof if {
+	targets := ["juice-shop", "2001:db8:a00::/48"]
+	bare := in_scope(targets, {})
+	not gi.allowed(scan6(admin_target, admin_carried), bare)
+	not gi.allowed(at6("juice-shop", admin_target, admin_carried), bare)
+
+	every listed in [["2001:db8:a00::/48"], ["192.0.2.0/24", "2001:db8:a00::/48"], ["2001:db8:a00::/64"], ["2001:db8:a00::7/128"], ["fd00:20::/48", "2001:db8:a00::/48"]] {
+		s := in_scope(targets, {"admin_ranges": listed})
+		admin_ranges_of(s) == listed
+		gi.allowed(at6("juice-shop", admin_target, admin_carried), s)
+	}
+	gi.allowed(scan6(admin_target, admin_carried), in_scope(targets, {"admin_ranges": ["2001:db8:a00::/48"]}))
+
+	# An address outside every listed range still needs its owner's proof.
+	s := in_scope(targets, {"admin_ranges": ["2001:db8:a00:1::/64"]})
+	not gi.allowed(at6("juice-shop", admin_target, admin_carried), s)
+}
+
+test_a_malformed_ipv6_admin_range_counts_for_nothing if {
+	targets := ["juice-shop", "2001:db8:a00::/48"]
+	every r in [
+		"2001:db8:a00::/47", "2001:db8::/32", "2001:DB8:a00::/48", "2001:db8:a00:0::/48", "2001:0db8:a00::/48",
+		"2001:db8:a00::0/48", "2001:db8:a00::/048", "2001:db8:a00::1/48", "2001:db8:a00::/129", "2001:db8:a00::/",
+		"2001:db8:a00::", "2001:db8:a00::/48/1", "2001:db8:a00::/ 48", "2001:db8:a00::/4a", "2001:db8:a00::/1e2",
+	] {
+		s := in_scope(targets, {"admin_ranges": [r]})
+		admin_ranges_of(s) == []
+		not gi.allowed(at6("juice-shop", admin_target, admin_carried), s)
+	}
+
+	# So do ranges outside global unicast and unique local space and ranges that meet the never-connect list.
+	every r in [
+		"fe80::/64", "4000::/48", "::1/128", "::/128", "::ffff:192.0.2.0/120", "64:ff9b::/96", "ff02::/64",
+		"fd00:ec2::/48", "fd00:42::/64", "fd20:ce::254/128", "2620:4f:8000::/48", "2001:4:112::/64",
+	] {
+		admin_ranges_of(in_scope(targets, {"admin_ranges": ["2001:db8:a00::/48", r]})) == ["2001:db8:a00::/48"]
+	}
+}

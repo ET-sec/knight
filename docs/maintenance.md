@@ -52,6 +52,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `reverse_zone_prefix_v4` | 24 | `src/knight/authorize.py` `REVERSE_PARENT_V4` |
 | `reverse_zone_prefix_v6` | 48 | `src/knight/authorize.py` `REVERSE_PARENT_V6` |
 | `admin_min_prefix` | 22 | `src/knight/ranges.py` `ADMIN_MIN_PREFIX` |
+| `admin_min_prefix_v6` | 48 | `src/knight/ranges.py` `ADMIN_MIN_PREFIX_V6` |
 | `target_lookup_seconds` | 60 | `src/knight/authorize.py` `RESOLVE_SECONDS` |
 | `cname_hop_limit` | 8 | `src/knight/doh.py` `MAX_ALIASES` |
 | `doh_request_deadline_seconds` | 20 | `src/knight/doh.py` `DEADLINE_SECONDS` |
@@ -109,7 +110,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `scan_max_days` | 14 | `src/knight/images.py` `SCAN_MAX_DAYS` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 488 | count of policy_tests |
+| `policy_tests` | 490 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
 | `catalog_tools` | 36 | count of catalog_tools |
 | `catalog_current` | 17 | count of catalog_status:current |

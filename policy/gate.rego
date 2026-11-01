@@ -504,15 +504,17 @@ private_ranges := ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
 
 # --- the ranges internal mode reaches with no proof (decision 0030, OQ4) -----
 
-# The private ranges, and the IPv4 ranges the administrator lists under
+# The private ranges, and the ranges the administrator lists under
 # `[internal] ranges` in the root owned administrator's file. The harness
 # reads that file, records the list in the audit chain whenever it changes and
 # writes it under `authorization.admin_ranges`; a value the scope file held is
-# discarded first. An entry counts only when it is an IPv4 range written as
-# address/prefix, a /22 or smaller, and clear of the never-connect list and
-# loopback; anything else counts for nothing, so a bad entry can only take
-# calls away. IPv6 waits for slice 3.7a pull request 2. src/knight/ranges.py
-# reads the file by the same rules and refuses it whole instead.
+# discarded first. An entry counts only when it is written as address/prefix
+# and clear of the never-connect list and loopback: an IPv4 range a /22 or
+# smaller, or an IPv6 range a /48 or smaller in its one RFC 5952 spelling, with
+# no host bits, inside global unicast space (2000::/3) or unique local space
+# (fc00::/7). Anything else counts for nothing, so a bad entry can only take
+# calls away. src/knight/ranges.py reads the file by the same rules and
+# refuses it whole instead.
 admin_ranges := [r |
 	listed := object.get(auth, "admin_ranges", [])
 	is_array(listed)
@@ -520,9 +522,11 @@ admin_ranges := [r |
 	admin_range_ok(r)
 ]
 
-# The widest range the administrator may list, ranges.ADMIN_MIN_PREFIX in the
-# harness; facts.yaml checks that the two agree.
+# The widest range the administrator may list, ranges.ADMIN_MIN_PREFIX and
+# ADMIN_MIN_PREFIX_V6 in the harness; facts.yaml checks that they agree.
 admin_min_prefix := 22
+
+admin_min_prefix_v6 := 48
 
 admin_range_ok(r) if {
 	is_string(r)
@@ -533,6 +537,22 @@ admin_range_ok(r) if {
 	to_number(parts[1]) >= admin_min_prefix
 	to_number(parts[1]) <= 32
 	net.cidr_is_valid(r)
+	not near_never_connect(r)
+}
+
+# cidr_merge writes a range in its RFC 5952 spelling with its host bits
+# cleared, so a range it leaves unchanged has neither another spelling nor
+# host bits.
+admin_range_ok(r) if {
+	is_string(r)
+	parts := split(r, "/")
+	count(parts) == 2
+	is_ipv6(parts[0])
+	regex.match(`^[1-9][0-9]{1,2}$`, parts[1])
+	to_number(parts[1]) >= admin_min_prefix_v6
+	net.cidr_merge([r]) == {r}
+	some space in ["2000::/3", "fc00::/7"]
+	net.cidr_contains(space, r)
 	not near_never_connect(r)
 }
 

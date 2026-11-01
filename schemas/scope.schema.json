@@ -333,7 +333,7 @@
         "admin_ranges": {
           "type": "array",
           "items": { "type": "string" },
-          "description": "Set by the harness in internal mode: the IPv4 ranges the administrator lists under [internal] ranges in the root owned administrator's file, which internal mode reaches with no owner's proof (decision 0030). Leave it out of scope files; a value written here is discarded."
+          "description": "Set by the harness in internal mode: the IPv4 and IPv6 ranges the administrator lists under [internal] ranges in the root owned administrator's file, which internal mode reaches with no owner's proof (decision 0030). Leave it out of scope files; a value written here is discarded."
         },
         "mode": { "type": "string", "enum": ["letter", "internal", "self_owned"] },
         "token": {

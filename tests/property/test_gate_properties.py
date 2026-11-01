@@ -571,7 +571,9 @@ def test_the_suite_catches_an_authority_stand_in(stand_in: str) -> None:
 # and NAT64 addresses whose carried IPv4 addresses are excluded or decoys, a missing or forged field, and an IPv6
 # scope target wider than /48. 3000::1 and fe00::1 sit just inside and just outside the space the space rule opens,
 # 8000::1 and 1::1 in reserved blocks outside every row, and a scope with no 100::/64 target leaves 100::1 uncovered.
-# 2001:db8:a00::a9fe:a9fe may carry the link-local metadata address, a never-connect row a possible member meets.
+# 2001:db8:a00::a9fe:a9fe may carry the link-local metadata address, a never-connect row a possible member meets. The
+# administrator's IPv6 ranges free internal mode's IPv6 cases where they count, and the second list, of ranges that
+# are wide, outside global unicast and unique local space, or written another way, frees none.
 IPV6_ADDRESSES = [
     "::1", "4000::1", "100::1", "2001:2::1", "2001:db8:a00:a00::5efe:a14:11", "2001:db8:a00:a00::5efe:a14:28", "2001:db8:a00::a14:28",
     "2001:db8:a00:a00::5efe:a9fe:a9fe", "2001:db8:a00::a9fe:a9fe", "fd00:20:30::7", "::ffff:10.20.30.7", "64:ff9b::a14:1e07", "2606:2800:220:1::1",
@@ -587,6 +589,8 @@ IPV6_SCOPES: list[dict[str, Any]] = [
     {"drop": ["100::/64"]},
     {"address_families": [4], "excluded": ["tunnel"], "resolved": {"tunnel": ["10.20.0.40"]}},
     {"address_families": [4, 6, 6]},
+    {"admin_ranges": ["2001:db8:a00::/48", "fd00:20:30::/64", "fd00:ec2::/48"]},
+    {"admin_ranges": ["2001:DB8:a00::/48", "2001:db8:a00::/47", "2001:db8:a00:a00::1/64", "4000::/48", "100::/64"]},
 ]
 FORGED_FIELDS: list[Any] = [None, {"exact": [], "possible": []}, {"exact": ["10.20.0.17"]}, {"exact": {}, "possible": []}]
 SPECIAL_REASON_RE = re.compile(r'resolved address ".*" of ".*" is a private or special-use address in (\S+), and no IP address')
@@ -605,9 +609,9 @@ def ipv6_cases() -> list[dict[str, Any]]:
             sc["targets"] = [*sc["targets"], "shop.example", "2001:db8:a00::/48", "4000::/48", "100::/64", *change.get("targets", [])]
             sc["targets"] = [t for t in sc["targets"] if t not in change.get("drop", [])]
             sc["address_families"] = [4, 6]
-            sc.update({k: copy.deepcopy(v) for k, v in change.items() if k not in ("targets", "drop")})
+            sc.update({k: copy.deepcopy(v) for k, v in change.items() if k not in ("targets", "drop", "admin_ranges")})
             if mode == "internal":
-                sc["authorization"].update({"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
+                sc["authorization"].update({"mode": "internal", "approver": "ciso", "ticket": "SEC-1", "admin_ranges": change.get("admin_ranges", [])})
             elif mode == "letter":
                 sc["authorization"].update({"mode": "letter", "letter_sha256": "ef" * 32})
             for a in IPV6_ADDRESSES:

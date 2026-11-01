@@ -120,14 +120,11 @@ test_an_administrators_range_wider_than_a_slash_22_counts_for_nothing if {
 	allowed(scan("198.18.0.9"), in_scope(["198.18.0.0/22"], {"admin_ranges": ["198.18.0.0/22"]}))
 }
 
-test_an_administrators_ipv6_or_malformed_entry_counts_for_nothing if {
+# An IPv6 entry is judged by its own rules (policy/gate_ipv6_test.rego).
+test_an_administrators_malformed_entry_counts_for_nothing if {
 	every r in ["2001:db8::/48", "198.51.100.0", "198.51.100.0/33", "198.51.100.0/24/1", "198.51.100.0/ 24", "not-a-range", "198.51.100.0/024", 42, null] {
 		not allowed(scan("198.51.100.7"), in_scope(["198.51.100.0/24"], {"admin_ranges": [r]}))
 	}
-	not allowed(scan("2001:db8::7"), in_scope(["2001:db8::/48"], {"admin_ranges": ["2001:db8::/48"]}))
-
-	# A /32 passes the prefix rule, so only the IPv4 rule keeps an IPv6 range out until slice 3.7a.
-	not allowed(scan("2001:db8::7"), in_scope(["2001:db8::/32"], {"admin_ranges": ["2001:db8::/32"]}))
 }
 
 test_the_administrators_list_is_a_list if {

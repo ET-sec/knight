@@ -95,6 +95,14 @@ facts:
       - 'a /(\d+) to a /32'
       - 'ranges, /(\d+) to /32'
       - 'a /(\d+) keeps the list'
+  # The widest IPv6 range the administrator may list for internal mode
+  admin_min_prefix_v6:
+    source: {python: src/knight/ranges.py, name: ADMIN_MIN_PREFIX_V6}
+    copies:
+      - {file: policy/gate.rego, regex: '^admin_min_prefix_v6 := (\d+)$'}
+      - {python: tests/property/gate_reference.py, name: ADMIN_MIN_PREFIX_V6}
+    untagged:
+      - '/(\d+) to /128'
 
   # Target names off the lab, looked up by the harness over DNS over HTTPS (decision 0023)
   target_lookup_seconds:

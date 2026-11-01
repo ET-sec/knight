@@ -80,10 +80,9 @@ def test_only_a_root_owned_file_counts(admin, monkeypatch):
 @pytest.mark.parametrize(("entry", "why"), [
     ("10.20.0.0/21", "a /22 or smaller"),
     ("0.0.0.0/0", "a /22 or smaller"),
-    ("2001:db8::/48", "IPv6 ranges wait for slice 3.7a"),
-    ("198.51.100.0", "an IPv4 range written as address/prefix"),
+    ("198.51.100.0", "an IPv4 or IPv6 range written as address/prefix"),
     ("198.51.100.1/24", "has host bits set"),
-    ("not-a-range", "an IPv4 range written as address/prefix"),
+    ("not-a-range", "an IPv4 or IPv6 range written as address/prefix"),
     ("169.254.169.0/24", "overlaps 169.254.0.0/16 on the never-connect list"),
     ("168.63.128.0/22", "overlaps 168.63.129.16/32 on the never-connect list"),  # gitleaks:allow
     ("127.0.0.0/24", "overlaps 127.0.0.0/8 on the never-connect list"),
@@ -92,6 +91,71 @@ def test_a_wide_ipv6_malformed_or_never_connect_entry_refuses_the_file(admin, en
     admin.write_text(listing("192.0.2.0/24", entry))
     with pytest.raises(ranges.RangesError, match=why):
         ranges.admin_ranges()
+
+
+def test_an_ipv6_internal_range_of_48_or_smaller_is_accepted(admin):
+    listed = ["2001:db8:a00::/48", "2001:db8:a00:1::/64", "2001:db8:a00:2::5/128", "fd00:20::/48", "192.0.2.0/24"]
+    admin.write_text(listing(*listed))
+    assert ranges.admin_ranges() == listed
+    assert ranges.free_entry("2001:db8:a00:7::/64", listed)
+    assert ranges.free_address("2001:db8:a00:7::5", listed)
+    assert not ranges.free_address("2001:db8:a01::5", listed)
+    # An IPv6 range is read in its one RFC 5952 spelling only, as an IPv4 range is in its one dotted spelling.
+    for spelling in ("2001:DB8:a00::/48", "2001:db8:a00:0::/48", "2001:0db8:a00::/48", "2001:db8:a00::/048", "2001:db8:a00::0/48"):
+        admin.write_text(listing(spelling))
+        with pytest.raises(ranges.RangesError, match=r"is not an IPv6 range written as address/prefix in its one spelling"):
+            ranges.admin_ranges()
+
+
+@pytest.mark.parametrize("entry", ["2001:db8:a00::/47", "2001:db8::/32", "2000::/3", "::/0", "fd00::/8"])
+def test_an_ipv6_range_wider_than_48_is_refused(admin, entry):
+    admin.write_text(listing("2001:db8:a00::/48", entry))
+    with pytest.raises(ranges.RangesError, match=rf"{re.escape(entry)} is wider than a /48; list a /48 or smaller"):
+        ranges.admin_ranges()
+
+
+def test_an_ipv6_range_with_host_bits_is_refused(admin):
+    admin.write_text(listing("2001:db8:a00::1/48"))
+    with pytest.raises(ranges.RangesError, match=r"2001:db8:a00::1/48 has host bits set; write 2001:db8:a00::/48$"):
+        ranges.admin_ranges()
+    admin.write_text(listing("2001:db8:a00:1::/63"))
+    with pytest.raises(ranges.RangesError, match=r"has host bits set; write 2001:db8:a00::/63$"):
+        ranges.admin_ranges()
+
+
+@pytest.mark.parametrize(("entry", "why"), [
+    ("fe80::/64", r"is outside IPv6 global unicast space \(2000::/3\) and unique local space \(fc00::/7\)$"),
+    ("4000::/48", r"is outside IPv6 global unicast space \(2000::/3\) and unique local space \(fc00::/7\)$"),
+    ("::1/128", "is outside IPv6 global unicast space"),
+    ("::ffff:192.0.2.0/120", "is outside IPv6 global unicast space"),
+    ("64:ff9b::/96", "is outside IPv6 global unicast space"),
+    ("fd00:ec2::/48", r"overlaps fd00:ec2::/32 on the never-connect list \(a cloud metadata address\)"),
+    ("fd00:42::/64", r"overlaps fd00:42::42/128 on the never-connect list \(a cloud metadata address\)"),
+    ("fd20:ce::254/128", "overlaps fd20:ce::254/128 on the never-connect list"),
+    ("2620:4f:8000::/48", r"overlaps 2620:4f:8000::/48 on the never-connect list \(AS112 anycast\)"),
+    ("2001:4:112::/64", "overlaps 2001:4:112::/48 on the never-connect list"),
+])
+def test_an_ipv6_range_on_the_never_connect_list_or_outside_unicast_is_refused(admin, entry, why):
+    admin.write_text(listing("2001:db8:a00::/48", entry))
+    with pytest.raises(ranges.RangesError, match=why):
+        ranges.admin_ranges()
+
+
+def test_an_ipv4_admin_range_reads_as_before(admin):
+    # Pin: the IPv4 rules, the /22 limit and their words do not move with the IPv6 ones.
+    assert ranges.ADMIN_MIN_PREFIX == 22
+    listed = ["198.51.100.0/22", "203.0.113.128/25", "192.0.2.7/32"]
+    admin.write_text(listing(*listed))
+    assert ranges.admin_ranges() == listed
+    for entry, why in [
+        ("198.51.100.0/21", r"198.51.100.0/21 is wider than a /22; list a /22 or smaller$"),
+        ("198.51.100.1/24", r"198.51.100.1/24 has host bits set; write 198.51.100.0/24$"),
+        ("198.51.100.0/024", r"'198.51.100.0/024' is not an IPv4 range written as address/prefix$"),
+        ("192.88.99.0/24", r"192.88.99.0/24 overlaps 192.88.99.0/24 on the never-connect list"),
+    ]:
+        admin.write_text(listing(entry))
+        with pytest.raises(ranges.RangesError, match=why):
+            ranges.admin_ranges()
 
 
 @pytest.mark.parametrize("text", ['[internal]\nranges = "198.51.100.0/24"\n', "[internal]\nranges = [24]\n", 'internal = "198.51.100.0/24"\n', '[internal]\nranges = []\nwiden = true\n'])
