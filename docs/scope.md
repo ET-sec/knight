@@ -122,6 +122,7 @@ A signed scope shows who wrote it. It does not show that the target's owner agre
 | `well_known` | list of hostnames | `letter`, `internal` | Hosts whose owner serves a file instead of publishing a DNS record. |
 | `attested` | list of `{range, owner, statement, cloud_account}` | `letter`, `internal` | For a private, loopback, link local or carrier shared range in `targets` or behind a hostname target, the operator's statement that the letter names the range's owner, which proves the range. A public range's entry is checked against the registry over RDAP and kept as supporting evidence only (`cloud_account` names the client's account at a cloud provider the registry lists); it never proves an address. `internal` mode reads it for a loopback, link local or carrier shared address, which the free ranges do not hold. |
 | `domain_proofs`, `address_proofs` | map | `letter`, `internal` | Set by the harness after it checks the owner's proof for each target and the range of each address a call will reach. Never write them in a scope file: a value there is discarded, and the signature does not cover them. |
+| `artifact_proofs` | map | none yet | Kept for the proofs of the artifacts a call reads, which only the harness will set; no code sets it yet. A value in a scope file is discarded before the signature check and the schema check, and the signature does not cover it. |
 | `admin_ranges` | list | `internal` | Set by the harness from the administrator's `[internal] ranges`. A value in a scope file is discarded. |
 
 ```yaml
@@ -163,13 +164,14 @@ Exploit and capture class calls need an approval. A per-call approval travels wi
 | `profile` | string | no | Catalog profile. Leave it out only for a tool without profiles. |
 | `target` | string | yes | Hostname, address or range the approval covers. |
 | `exec_sha256` | 64 lowercase hex characters | yes | The hash of what the call runs: its profile file, catalog entry, images, isolation, network mode and limits. `knight tools list` prints it for each profile that can hash without inputs (below). |
+| `expires` | RFC 3339 timestamp string | yes | When the entry stops covering calls. It may be no later than `window.end`. The signing summary prints it after the hash, as `until <expires>`. |
 | `subject_kind` | `host` | no | What `target` names. Missing means `host`, the only kind so far. |
 
-It covers that lane, tool, profile and target for the whole engagement window, while what the call runs still hashes to `exec_sha256`. Editing the profile, its catalog entry, an image, the limits or anything else the hash covers ends the approval: the call then needs a signature until the entry names the new hash and the scope is signed again. A profile with one egress port hashes its port, so `knight tools list` names the default port its hash was taken with, and a call on another port has another hash. The call must still pass every other check, including exclusions, decoys and the kill switch.
+It covers that lane, tool, profile and target until its `expires`, at most the window's end, while what the call runs still hashes to `exec_sha256`. The gate reads the time from its own clock, as it does for the window; once an entry's `expires` has passed, the entry covers nothing, and a call it covered needs a signature like any other. Editing the profile, its catalog entry, an image, the limits or anything else the hash covers ends the approval: the call then needs a signature until the entry names the new hash and the scope is signed again. A profile with one egress port hashes its port, so `knight tools list` names the default port its hash was taken with, and a call on another port has another hash. The call must still pass every other check, including exclusions, decoys and the kill switch.
 
 `knight tools list` prints an `exec_sha256` line for each runnable profile of a tool that is off the catalog's grandfather list and outside the osint lane, and `knight tools list --json` gives the same hashes under each tool's `exec_sha256` key. A profile that cannot hash without inputs, such as `web/replay/request`, which needs a finding, gets no hash and a line saying why. No exploit class or capture class profile has a file yet, so no hash it prints can stand in a standing approval today, and the hash in the example below is a placeholder.
 
-A scope with a standing approval that names no `exec_sha256`, written before entries carried one, fails the schema check, and the gate refuses every call under it: add the hash to each entry and sign the scope again.
+A scope with a standing approval that names no `exec_sha256`, written before entries carried one, fails the schema check, and the gate refuses every call under it: add the hash to each entry and sign the scope again. A standing approval with no `expires`, written before entries carried one, fails the schema check too. The gate refuses every call under a scope with an entry whose `expires` is missing, cannot be read or is later than `window.end`, with the reason "every standing approval needs an expires no later than the engagement window's end": fix each entry and sign the scope again.
 
 A standing approval counts only when `autonomy.level` is `standing` or `autonomous`, only for a planned call (one that names a recorded plan and rank), and never for a never-auto effect the scope does not allow by name. A scope that lists standing approvals at level `ask` is refused, so a scope cannot list approvals the gate would quietly ignore. Set `autonomy.level: standing` or remove them, then re-sign. `autonomy` is explained below.
 
@@ -178,7 +180,7 @@ autonomy:
   level: standing
   allow_never_auto: [data_change]   # ZAP active changes data on the target
 standing_approvals:
-  - {lane: web, tool: zap, profile: active, target: juice-shop.lab.test, exec_sha256: <placeholder: ZAP active has no profile file yet, so knight tools list prints no hash for it>}
+  - {lane: web, tool: zap, profile: active, target: juice-shop.lab.test, exec_sha256: <placeholder: ZAP active has no profile file yet, so knight tools list prints no hash for it>, expires: "2027-12-31T23:59:59Z"}
 ```
 
 ### Autonomy and never-auto effects

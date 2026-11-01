@@ -96,7 +96,10 @@ def test_limitations_names_what_exec_sha256_leaves_open():
     gap, effect, closed = _row_with(rows, "before a build")
     assert "`exec_sha256`" in effect and "decision 0021" in effect
     assert "image id" in effect and "slice 3.3" in closed.lower()
-    assert "`max_output_mb`" in effect and "pull request 2" in closed
+    # The catalog's max_output_mb key is what the hash records; the container keeps up to
+    # the harness cap until slice 3.6 reads the key, and the row says so rather than that the key is missing.
+    assert "`max_output_mb` key" in effect and "no `max_output_mb` key" not in effect
+    assert "container still keeps" in effect and "slice 3.6" in closed and "slice 3.4" not in closed
     # Values the docs repeat carry their fact marker, so scripts/facts.py --check catches a change to the constant.
     assert "64<!--fact:harness_output_cap_mb--> MiB" in effect
     gap, effect, closed = _row_with(rows, "comment")
