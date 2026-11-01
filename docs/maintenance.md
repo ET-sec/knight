@@ -98,7 +98,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `replay_body_cap_mib` | 1 | `replay/replay.py` `MAX_BODY` |
 | `replay_send_seconds` | 20 | `replay/replay.py` `DEADLINE_SECONDS` |
 | `scrapling_version` | 0.4.15 | `crawler/requirements.in` |
-| `nmap_version` | 7.992 | `profiles/scout/nmap.yaml` `version` |
+| `nmap_version` | 7.993 | `profiles/scout/nmap.yaml` `version` |
 | `naabu_version` | 2.7.0 | `profiles/scout/naabu.yaml` `version` |
 | `zap_addons` | eleven | `zap/harden.py` `ADDONS` |
 | `juice_shop_version` | 20.3.0 | `lab/compose.yaml` |

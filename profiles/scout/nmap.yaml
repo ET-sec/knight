@@ -4,7 +4,7 @@
 # value can add a flag. {resolved_ip} is the address the harness resolved and
 # the gate approved; nmap never resolves names itself (-n).
 #
-# Built by Knight from nmap/: nmap 7.992 compiled from nmap.org's signed
+# Built by Knight from nmap/: nmap 7.993 compiled from nmap.org's signed
 # source tarball, pinned by SHA-256, on patched Alpine, running as nobody.
 # Only nmap itself is built. The instrumentisto image Knight ran before
 # stopped at 7.98 and carried fixable Critical and High bugs in its Alpine
@@ -15,7 +15,7 @@ lane: scout
 class: recon
 build: nmap
 binary: /usr/bin/nmap
-version: "7.992"
+version: "7.993"
 upstream: https://nmap.org
 license: NPSL-0.95
 attack: [T1046, T1595.001]

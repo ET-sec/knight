@@ -12,7 +12,7 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 
 ### nmap
 
-**What it does.** Port scanning and service and version detection. Knight runs nmap 7.992<!--fact:nmap_version-->, which it builds itself from nmap.org's signed source in [nmap/](../../nmap/Dockerfile) (`build: nmap` in [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml); see [Built images and their pins](#built-images-and-their-pins)). Version 7.992 came out on 2026-10-15; the owner approved pinning it inside the 7<!--fact:dependabot_cooldown_days-->-day cooldown on 2026-10-16 [1]. Its Extensible Markup Language (XML) output (`-oX`) gives each `host` an `address` and `ports`; each `port` has `protocol` and `portid`, a `state`, and a `service` element with `name`, `product`, `version`, `method` and `conf`. `method` is `table` when the name was only looked up from the port number and `probed` when version detection confirmed it; `conf` runs from 1 to 10 [2].
+**What it does.** Port scanning and service and version detection. Knight runs nmap 7.993<!--fact:nmap_version-->, which it builds itself from nmap.org's signed source in [nmap/](../../nmap/Dockerfile) (`build: nmap` in [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml); see [Built images and their pins](#built-images-and-their-pins)). Version 7.993 came out on 2026-10-23 [1]. Its Extensible Markup Language (XML) output (`-oX`) gives each `host` an `address` and `ports`; each `port` has `protocol` and `portid`, a `state`, and a `service` element with `name`, `product`, `version`, `method` and `conf`. `method` is `table` when the name was only looked up from the port number and `probed` when version detection confirmed it; `conf` runs from 1 to 10 [2].
 
 **Why this one.** It is the reference scanner, its XML output is stable and documented, and it tells Knight how sure it is about each service through `method` and `conf`, which maps straight onto Knight's basis labels. masscan and RustScan are faster but report open ports with no service detail, so they would still need nmap afterward.
 
@@ -67,7 +67,7 @@ To raise a pin:
 
 - **naabu or its Go modules.** Inside the builder image named on the first `FROM` line of `naabu/Dockerfile`, in the `naabu/` folder, run `go get -tool github.com/projectdiscovery/naabu/v2/cmd/naabu@<tag>` and then `go mod tidy`, and commit `go.mod` and `go.sum`. The build uses `-mod=readonly`, so a module that `go.sum` does not list fails the build instead of being fetched. A dependency raised past naabu's own pin for a fix, such as `golang.org/x/net`, is raised the same way with `go get <module>@<version>`. Change `version` in the profile with the tag. Check that the new release still reads both IP versions when `-iv` is not given (`naabu -h`, the `-ip-version` line): the profile gives a family 6 call no arguments of its own.
 - **nmap.** Download the new tarball and its `.asc` signature from nmap.org, check it with `gpg --verify nmap-<version>.tar.bz2.asc nmap-<version>.tar.bz2` against the Nmap Project Signing Key, then put the tarball's SHA-256 in the `ADD --checksum` line of `nmap/Dockerfile`, the version in the tarball name and the `cd` line, and the profile's `version`. `python scripts/facts.py --check` fails until all of them agree. Wait 7 days after a release before pinning it, unless the owner approves an earlier pin.
-- **The nmap patch.** 7.992 reads `errno` after `strtol` and `strtod` in its `--top-ports` and `--port-ratio` checks without clearing it first, so on Alpine's musl every value fails with "--top-ports should be an integer between 1 and 65535". `nmap/Dockerfile` clears `errno` before both calls with `sed`, and the build fails if the source stops matching, so the patch is removed once a release fixes it.
+- **The nmap patch.** 7.992 and 7.993 read `errno` after `strtol` and `strtod` in their `--top-ports` and `--port-ratio` checks without clearing it first, so on Alpine's musl every value fails with "--top-ports should be an integer between 1 and 65535". `nmap/Dockerfile` clears `errno` before both calls with `sed`, and the build fails if the source stops matching, so the patch is removed once a release fixes it.
 - **Alpine packages.** Alpine keeps only the newest build of each package in a release branch, so when a fixed package lands the pinned version disappears and the build fails with an `apk` error naming it. Raise the pin to the version the error or `apk policy <package>` shows, in the builder and runtime stages alike. A new Alpine release means a new digest on every `FROM` line.
 
 After any change, `knight tools build` builds the new image, and the live lab tests (`KNIGHT_LAB_TESTS=1`) run it against Juice Shop under Knight's real flags.
@@ -135,7 +135,7 @@ tool: nmap
 lane: scout
 class: recon
 image: <registry>/knight-nmap@sha256:<digest>
-version: "7.992"
+version: "7.993"
 license: NPSL-0.95
 attack: [T1046, T1595.001]
 inputs:

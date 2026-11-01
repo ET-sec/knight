@@ -7,9 +7,9 @@
 # the tarball's signature against the Nmap Project Signing Key
 # (https://nmap.org/book/install.html#inst-integrity):
 #   gpg --verify nmap-<v>.tar.bz2.asc nmap-<v>.tar.bz2
-# 7.992 was verified this way on 2026-10-16. It came out on 2026-10-15, inside
-# the 7-day cooldown every other pin follows; the owner approved taking it early
-# on 2026-10-16.
+# 7.993 was verified this way on 2026-11-01. It came out on 2026-10-23, so it
+# was pinned after the 7-day cooldown every other pin follows, with no early
+# approval needed.
 #
 # Only nmap itself is built (no Zenmap, Ndiff, Nping or Ncat). The bundled Lua
 # is compiled in; the NSE library and the version probes ship because -sV
@@ -18,20 +18,20 @@
 # build of each package in a release branch, so when a fix lands the old
 # version disappears, this build fails loudly, and the pin is raised by hand
 # (docs/tools/scout.md, "Built images and their pins").
-FROM alpine:3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6 AS build
+FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS build
 RUN apk add --no-cache build-base=0.5-r4 linux-headers=7.0.0-r1 libpcap-dev=1.10.7-r0 \
       openssl-dev=3.5.9-r0 libssh2-dev=1.11.1-r4 zlib-dev=1.3.2-r1
-ADD --checksum=sha256:0c12660eddbf7eabeff6996cb0c044a4eadf2bb0c6fbcb340d6cf72b1caee402 \
-    https://nmap.org/dist/nmap-7.992.tar.bz2 /src/nmap.tar.bz2
+ADD --checksum=sha256:270e55f04915bfcecb5db8feb959d4c5ba86a48c094520a4f1c07571e1c79c59 \
+    https://nmap.org/dist/nmap-7.993.tar.bz2 /src/nmap.tar.bz2
 WORKDIR /src
-# 7.992's --top-ports and --port-ratio checks read errno after strtol and
-# strtod without clearing it first, so a value left over from an earlier libc
-# call fails every valid number ("--top-ports should be an integer between 1
-# and 65535"). It happens on Alpine's musl; 7.991 did not check errno. The two
-# lines below clear errno before each call. The build fails if the source
-# already clears errno anywhere (upstream fixed it) or if either line stops
-# matching, so the patch is dropped once a release fixes it.
-RUN tar -xjf nmap.tar.bz2 && cd nmap-7.992 \
+# The --top-ports and --port-ratio checks in 7.992 and 7.993 read errno after
+# strtol and strtod without clearing it first, so a value left over from an
+# earlier libc call fails every valid number ("--top-ports should be an
+# integer between 1 and 65535"). It happens on Alpine's musl; 7.991 did not
+# check errno. The two lines below clear errno before each call. The build
+# fails if the source already clears errno anywhere (upstream fixed it) or if
+# either line stops matching, so the patch is dropped once a release fixes it.
+RUN tar -xjf nmap.tar.bz2 && cd nmap-7.993 \
  && ! grep -q 'errno = 0' nmap.cc \
  && sed -i -e 's/l = strtol(optarg, &ptr, 10);/errno = 0; l = strtol(optarg, \&ptr, 10);/' \
            -e 's/d = strtod(optarg, &ptr);/errno = 0; d = strtod(optarg, \&ptr);/' nmap.cc \
@@ -42,7 +42,7 @@ RUN tar -xjf nmap.tar.bz2 && cd nmap-7.992 \
  && make install DESTDIR=/out \
  && strip /out/usr/bin/nmap
 
-FROM alpine:3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libssh2=1.11.1-r4", \
      "libcrypto3=3.5.9-r0", "libssl3=3.5.9-r0", "zlib=1.3.2-r1", "libstdc++=15.2.0-r5", "libgcc=15.2.0-r5"]
 COPY --from=build /out/usr/bin/nmap /usr/bin/nmap
