@@ -193,7 +193,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools, keystore, frames, sandbox
+from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, evidence, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools, keystore, frames, sandbox
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -268,8 +268,12 @@ def knight_home() -> Path:
 
 
 def store_evidence(engagement: str, data: bytes) -> str:
-    """Keep tool output sealed to the engagement's key; returns its SHA-256. Identical output is kept once (records.store_evidence)."""
-    return records.store_evidence(engagement, data)
+    """Keep tool output sealed to the engagement's key; returns its SHA-256. Identical output is kept once.
+
+    It is handed to the sealed store in slices of one sealed chunk (records.store_stream), so no second copy of the
+    output is made while it is sealed. The capture still holds the whole output until it streams.
+    """
+    return records.store_stream(engagement, (data[at:at + evidence.CHUNK] for at in range(0, len(data), evidence.CHUNK)))
 
 
 def check_input_members(prof: profile.Profile, values: dict[str, Any]) -> str | None:
@@ -350,8 +354,9 @@ def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]
 
 
 def store_members(engagement: str, members: list[frames.Member]) -> list[dict[str, Any]]:
-    """Seal each verified member to the engagement's key as evidence, as a whole output is (store_evidence); returns the
-    record's `members` list, in stream order. The caller has verified every member before this stores the first."""
+    """Seal each verified member to the engagement's key as evidence, streamed into the store as a whole output is
+    (store_evidence); returns the record's `members` list, in stream order. The caller has verified every member
+    before this stores the first."""
     listed: list[dict[str, Any]] = []
     for member in members:
         stored = store_evidence(engagement, member.data)

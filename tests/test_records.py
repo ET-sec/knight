@@ -11,6 +11,8 @@ import hashlib
 import json
 import os
 import re
+import stat
+import tracemalloc
 from pathlib import Path
 
 import conftest
@@ -19,7 +21,7 @@ import pytest
 import sealed
 from opabin import needs_opa
 
-from knight import audit, cli, evidence, findings, graph, keystore, osint, parse, records, run, scope
+from knight import audit, cli, doctor, evidence, findings, graph, keystore, migrate, osint, parse, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGAGEMENT = "agent-0123456789ab"
@@ -416,3 +418,151 @@ def test_a_passphrase_from_a_descriptor_is_zeroed_once_the_reader_unwrapped_its_
         assert [n["kind"] for n in graph.build(ENGAGEMENT)["nodes"]].count("service") == 1
     finally:
         records.passphrase_from(None)
+
+
+# --- Tool output is sealed into the store as a stream ----------------------------------
+# Each test below failed before its change: records.py had no store_stream, so a member was sealed in memory, whole.
+
+
+def test_a_streamed_member_is_stored_by_its_plaintext_hash():
+    card = sealed.key(ENGAGEMENT)
+    parts = [CANARY, bytes(range(256)) * 300, b"", b"the tail " + CANARY]
+    data = b"".join(parts)
+    digest = records.store_stream(ENGAGEMENT, iter(parts))
+    assert digest == hashlib.sha256(data).hexdigest()
+    path = records.evidence_path(ENGAGEMENT, card.name_key, digest)
+    # One keyed object, owner-only, and no temporary name left beside it.
+    assert sorted(path.parent.iterdir()) == [path]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    blob = path.read_bytes()
+    assert CANARY not in blob
+    reader = records.open(ENGAGEMENT)
+    assert reader.evidence_digest({"evidence_sha256": digest}, "streamed") == digest
+    assert reader._open(blob, records.EVIDENCE, digest) == data
+
+
+def test_a_stream_whose_source_fails_leaves_no_file():
+    sealed.key(ENGAGEMENT)
+    folder = records.engagement_dir(ENGAGEMENT) / "evidence"
+
+    def source():
+        yield CANARY * 4000
+        raise OSError(5, "the tool's pipe broke")
+
+    with pytest.raises(OSError, match="pipe broke"):
+        records.store_stream(ENGAGEMENT, source())
+    # The evidence folder holds nothing, the temporary file the seal was going to included.
+    assert folder.is_dir() and list(folder.iterdir()) == []
+
+
+@pytest.mark.parametrize("where", ["flush", "link"])
+def test_a_stream_whose_store_fails_leaves_no_file(monkeypatch, where):
+    # A disk that refuses the flush, or a folder that refuses the link, after the whole stream was sealed.
+    sealed.key(ENGAGEMENT)
+    folder = records.engagement_dir(ENGAGEMENT) / "evidence"
+
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(*((records.paths, "flush") if where == "flush" else (os, "link")), full)
+    with pytest.raises(OSError, match="No space"):
+        records.store_stream(ENGAGEMENT, [CANARY])
+    assert list(folder.iterdir()) == []
+
+
+def test_a_stream_for_a_closed_engagement_is_refused_before_anything_is_written():
+    # The card this process holds from before the close seals nothing once the engagement is closed.
+    sealed.key(ENGAGEMENT)
+    marker = audit.closed_path(ENGAGEMENT)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("closed\n")
+    with pytest.raises(records.RecordError, match="closed"):
+        records.store_stream(ENGAGEMENT, [CANARY])
+    assert not (records.engagement_dir(ENGAGEMENT) / "evidence").exists()
+
+
+def test_a_streamed_object_already_kept_is_not_replaced():
+    sealed.key(ENGAGEMENT)
+    first = records.store_stream(ENGAGEMENT, [NMAP])
+    (path,) = (records.engagement_dir(ENGAGEMENT) / "evidence").iterdir()
+    before, inode = path.read_bytes(), path.stat().st_ino
+    # The same output again is sealed afresh, so its bytes differ, and the object already kept stays as it is.
+    assert records.store_stream(ENGAGEMENT, [NMAP[:10], NMAP[10:]]) == first
+    assert list(path.parent.iterdir()) == [path]
+    assert path.stat().st_ino == inode and path.read_bytes() == before
+    assert sealed.evidence_bytes(ENGAGEMENT, first) == NMAP
+    # The name run.store_evidence gives the same bytes is the same object too.
+    assert run.store_evidence(ENGAGEMENT, NMAP) == first
+    assert list(path.parent.iterdir()) == [path] and path.read_bytes() == before
+
+
+def test_a_streamed_object_is_flushed_whole_before_it_takes_its_name_and_the_folder_after(monkeypatch):
+    card = sealed.key(ENGAGEMENT)
+    data = CANARY * 10000
+    path = records.evidence_path(ENGAGEMENT, card.name_key, hashlib.sha256(data).hexdigest())
+    real_flush, flushed = records.paths.flush, []
+
+    def spy(fd):
+        held = os.fstat(fd)
+        flushed.append(("folder" if stat.S_ISDIR(held.st_mode) else "file", held.st_size, path.exists()))
+        real_flush(fd)
+
+    monkeypatch.setattr(records.paths, "flush", spy)
+    records.store_stream(ENGAGEMENT, [data[:5000], data[5000:]])
+    size = path.stat().st_size
+    # The file is flushed holding every sealed byte while only its temporary name exists; the folder once it is linked.
+    assert flushed[0] == ("file", size, False)
+    assert flushed[-1][0] == "folder" and flushed[-1][2]
+
+
+def test_the_stream_never_holds_more_than_one_chunk_of_plaintext():
+    sealed.key(ENGAGEMENT)
+    piece = bytes(range(256)) * 400  # 102,400 bytes, so pieces and chunks never line up
+    total = 16 * 1024 * 1024
+    expected = hashlib.sha256()
+
+    def source():
+        sent = 0
+        while sent < total:
+            part = piece[:total - sent]
+            expected.update(part)
+            sent += len(part)
+            yield part
+
+    tracemalloc.start()
+    try:
+        digest = records.store_stream(ENGAGEMENT, source())
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # 16 MiB went through; the store held one chunk, the chunk being sealed and the source's piece.
+    assert peak < 8 * evidence.CHUNK, peak
+    assert digest == expected.hexdigest()
+    path = sealed.evidence_file(ENGAGEMENT, digest)
+    assert path.stat().st_size > total
+
+
+def test_a_temporary_file_a_crash_leaves_is_never_read_as_plaintext(monkeypatch):
+    # A crash between the temporary file's open and its removal leaves a dot-named file of sealed bytes in the
+    # evidence folder. The plaintext layout's checks read only the folders from before sealing, so none of them names
+    # it, deletes it or warns of it; closing the engagement removes the store whole.
+    sealed.key(ENGAGEMENT)
+    folder = records.engagement_dir(ENGAGEMENT) / "evidence"
+
+    def source():
+        yield CANARY * 40000
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as crash, pytest.raises(KeyboardInterrupt):
+        crash.setattr(os, "unlink", lambda *args, **kwargs: None)
+        records.store_stream(ENGAGEMENT, source())
+    (left,) = folder.iterdir()
+    assert left.name.startswith(".") and CANARY not in left.read_bytes()
+    assert records.plaintext_files() == []
+    assert not records.unmigrated(audit.entries(ENGAGEMENT), ENGAGEMENT)
+    out = migrate.Outcome(ENGAGEMENT, "file")
+    migrate._sweep(out)
+    assert (out.deleted, out.kept, out.orphans, out.unchecked) == ([], [], [], [])
+    check = doctor.evidence_sealed()
+    assert check.status == doctor.OK, check.detail
+    assert list(folder.iterdir()) == [left]

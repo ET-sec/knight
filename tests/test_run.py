@@ -2461,6 +2461,43 @@ def test_a_member_the_store_files_under_another_hash_is_knights_own_fault(monkey
         run.store_members("lab-001", [member])
 
 
+def test_run_store_evidence_hands_the_store_one_sealed_chunk_at_a_time(monkeypatch):
+    from knight import evidence
+
+    real, handed = records.store_stream, []
+
+    def spy(engagement, chunks):
+        return real(engagement, (handed.append(len(chunk)) or chunk for chunk in chunks))
+
+    monkeypatch.setattr(records, "store_stream", spy)
+    data = bytes(range(256)) * 600
+    sealed.key("lab-001")
+    assert run.store_evidence("lab-001", data) == hashlib.sha256(data).hexdigest()
+    assert handed == [evidence.CHUNK, evidence.CHUNK, len(data) - 2 * evidence.CHUNK]
+    assert sealed.evidence_bytes("lab-001", hashlib.sha256(data).hexdigest()) == data
+
+
+STREAM_CANARY = b"knightcanary36stream"
+
+
+def test_a_verified_member_leaves_no_plaintext_under_knight_home(verified, home, monkeypatch):
+    # The exit clause's pin: it passes at the parent too, since slice 2.1 sealed every whole output; the member here
+    # spans three sealed chunks, and now it is sealed as a stream, through a temporary name, into its keyed name.
+    from knight import evidence, paths
+
+    member = NMAP_XML + b"<!-- " + STREAM_CANARY + b" -->" + b"\n" * (2 * evidence.CHUNK)
+    fake = _framed_nmap(monkeypatch, cap=3 * evidence.CHUNK)
+    fake.answers["nmap.service_scan"] = lambda r: fakebackend.framed([("scan.xml", member)])
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    digest = hashlib.sha256(member).hexdigest()
+    assert result.evidence_sha256 == digest and sealed.body(result.record)["members"][0]["sha256"] == digest
+    held = [p for p in _files(paths.home()) if STREAM_CANARY in p.read_bytes()]
+    assert held == []
+    assert sealed.evidence_bytes("lab-001", digest) == member
+    assert [p.name for p in sealed.evidence_file("lab-001", digest).parent.iterdir() if p.name.startswith(".")] == []
+
+
 HALT_CANARY = b"knightcanary36halted"
 HALT_CAUSES = ["halt-file", "lane-stopped", "run-killed"]
 

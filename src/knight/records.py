@@ -18,7 +18,7 @@ has no key; a run and a lookup ask keystore.ensure for one before their first
 entry. Every writer returns the SHA-256 of the plaintext, so `evidence_sha256`,
 `record` and `record_sha256` in the chain keep their meaning.
 
-The writers (`store_evidence`, `write_run_record`, `write_osint_record`,
+The writers (`store_evidence`, `store_stream`, `write_run_record`, `write_osint_record`,
 `keep_sealed`, `write_loot`, `write_plan` and `write_report`) are the only code
 that puts files there, and the reader `open` gives is the only code that reads
 them, with two exceptions: `report.lint` and `report.sign` read a report file by
@@ -96,7 +96,8 @@ import os
 import re
 import secrets
 import stat
-from collections.abc import Iterator
+import tempfile
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -237,6 +238,40 @@ def store_evidence(engagement: str, data: bytes) -> str:
             paths.write_private(path, _seal(card, EVIDENCE, data))
         except FileExistsError:
             pass
+    return digest
+
+
+def store_stream(engagement: str, chunks: Iterable[bytes]) -> str:
+    """Keep tool output that arrives in `chunks` sealed to the engagement's key, owner-only, holding at most one chunk
+    of plaintext; returns its plaintext SHA-256. Identical output is kept once per engagement, as store_evidence keeps it.
+
+    The plaintext hash, and so the keyed name, is known only once the last chunk is in, so the object is sealed
+    (evidence.Writer) into a temporary file in the evidence folder first: new, mode 0600, under a dot name nobody can
+    predict (tempfile.mkstemp opens it with O_CREAT and O_EXCL) and that no keyed name, which is hexadecimal, can
+    take. Once flushed it is linked to its keyed name, and a link never replaces a name that exists, so an object
+    already kept stays as it is. The temporary name is removed on every path, a source or a disk that fails included,
+    so a stream cut short leaves nothing at a keyed name and only a crash leaves the temporary file, which holds sealed
+    bytes; nothing reads the evidence folder by listing it, and closing the engagement removes it whole.
+    """
+    card = _card(engagement)
+    folder = paths.private_dir(engagement_dir(engagement) / "evidence")
+    fd, name = tempfile.mkstemp(dir=folder, prefix=".stream.", suffix=".part")
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            writer = evidence.Writer(card.public_key, evidence.Header(card.engagement, EVIDENCE), fh.write, suite=card.suite)
+            for chunk in chunks:
+                writer.write(chunk)
+            digest = writer.close()
+            fh.flush()
+            paths.flush(fh.fileno())
+        try:
+            os.link(temp, evidence_path(engagement, card.name_key, digest), follow_symlinks=False)
+        except FileExistsError:
+            pass
+    finally:
+        temp.unlink(missing_ok=True)
+    paths.fsync_dir(folder)
     return digest
 
 
