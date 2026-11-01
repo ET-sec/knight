@@ -387,7 +387,7 @@ def test_the_schema_accepts_ipv4_only_and_dual_stack_families(field, families):
 
 
 @pytest.mark.parametrize("field", FAMILY_FIELDS)
-@pytest.mark.parametrize("families", [[6], [4, 4], ["4"], [], [6, 4], [4, True], 4, None])
+@pytest.mark.parametrize("families", [[6], [4, 4], ["4"], [], [6, 4], [4, True], 4, None, [4.0], [4, 6.0], [4.0, 6]])
 def test_the_schema_refuses_other_family_lists(field, families):
     doc = yaml.safe_load(EXAMPLE.read_text())
     doc["scope"][field] = families
