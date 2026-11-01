@@ -369,8 +369,8 @@ def _plain_sha256(argv: list[str]) -> str:
 
 
 def test_a_family_4_call_keeps_its_argv_and_args_sha256():
-    # A family 4 call hashes the bytes an older Knight hashed, so no approval, batch item or standing entry of an
-    # IPv4 call moves; the digests below were taken from the code before the change.
+    # A family 4 call hashes the bytes an older Knight hashed, so no signed approval or batch item of an IPv4 call
+    # moves (a standing entry holds no args_sha256); the digests below were taken from the code before the change.
     nmap, naabu = profile.load("scout", "nmap"), profile.load("scout", "naabu")
     for prof, digest in ((nmap, "5bc8262866e399acffdb4f5db99e26ac39ad2fa1f4e6f13308000f9735ea2d31"), (naabu, "4e5a0dac8348707442bbe9f4d03a09cddda030c3be730bed467a3ddfbc45e0c1")):
         plain = profile.fill(list(prof.data["argv_by_profile"]["top100"]), {**SLOTS, "timeout_seconds": str(prof.timeout_seconds)})

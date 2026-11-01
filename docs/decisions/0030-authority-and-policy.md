@@ -61,3 +61,5 @@ Under decision 0014 an `internal` scope carried an approver name and a ticket id
 - The administrator's list is only as strong as the file's ownership check: it stops a process running as the operator, and anyone with root can change it ([LIMITATIONS.md](../../LIMITATIONS.md)).
 
 ## Notes
+
+- Note, 2026-11-01: slice 3.7a pull request 2 lets the administrator list IPv6 ranges under `[internal] ranges` ([decision 0042](0042-ipv6-reach.md), item 5), so item 6's "IPv6 ranges wait for slice 3.7a" no longer holds. An IPv6 entry must be a /48 (`ranges.ADMIN_MIN_PREFIX_V6`) or narrower, written in its one spelling (RFC 5952) with no host bits, inside 2000::/3 or fc00::/7, and clear of every never-connect row and of ::1. One bad entry still refuses the whole list, and the gate counts the IPv6 entries as free ranges as it counts the IPv4 ones.

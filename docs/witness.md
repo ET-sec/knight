@@ -38,8 +38,8 @@ The witness has to be able to fail, and the guard has to be seen dropping from o
 
 ## The limits
 
-- **IPv6.** The filter is the IPv4 lab range. IPv6 is off on the lab bridge today, so this is unobserved rather than known leaky.
-- **Calls off the lab** are not witnessed. In CI, `knight-egress` draws its subnet from the same address pool as the lab network, so the container side of its packets falls inside the filter, but no witness test makes a call off the lab and the judge has no rule for one. Outside CI that subnet is whatever Docker picks. The witness watches the lab only until slice 3.7.
+- **IPv6.** The filter is the IPv4 lab range. The lab network carries a unique local IPv6 /64 and the lab job sends IPv6 to it (`tests/live/test_ipv6_live.py`), so IPv6 lab traffic is unobserved rather than known leaky. Widening the filter to the lab's IPv6 /64 is not yet scheduled.
+- **Calls off the lab** are not witnessed. In CI, `knight-egress` draws its subnet from the same address pool as the lab network, so the container side of its packets falls inside the filter, but no witness test makes a call off the lab and the judge has no rule for one. Outside CI that subnet is whatever Docker picks. Watching calls off the lab is not yet scheduled.
 - **Parallel calls.** Overlapping call windows share their approved addresses, and the judge cannot say which call's container sent a packet. The live tests run calls one at a time, and `test_overlapping_calls_share_their_approvals_the_pinned_limit` in `tests/test_witness.py` pins the limit.
 - **The runner user's `sudo`.** On a hosted runner the CI user can stop the capture or read the file. The witness is outside every container and outside Knight's code; it is not out of reach of the CI user.
 - **Multicast noise.** Multicast or IGMP from a container would be judged as Knight-side traffic. It is expected to be absent, and the judge gets no skip for it until a CI run shows it.

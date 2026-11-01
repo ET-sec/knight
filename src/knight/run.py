@@ -1105,8 +1105,9 @@ def _execute(
         refused = card_refusal()
         if refused is not None:
             return refused
-    # Bound to the call's family too, so an approval, a batch item or a standing entry for one family never covers the
-    # other, though approval.BOUND holds no family; a family 4 call hashes the bytes an older Knight hashed.
+    # Bound to the call's family too, so a signed approval or a batch item for one family never covers the other, though
+    # approval.BOUND holds no family; a standing entry holds no args_sha256 and covers whichever family its target
+    # matches, limited by the scope's address_families. A family 4 call hashes the bytes an older Knight hashed.
     digest = profile.args_sha256(template, family=family)
     if call.get("args_sha256") not in (None, digest):
         raise RunError("call args_sha256 does not match the profile's arguments for these inputs")

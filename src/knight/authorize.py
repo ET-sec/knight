@@ -1831,8 +1831,7 @@ def carried_tripwire(address: str, scope: dict[str, Any]) -> tuple[str | None, b
     scope flags as a decoy or excludes; (None, False) otherwise.
 
     The gate folds only the IPv6 forms it lists, so an IPv4 address carried another way (ISATAP, a NAT64 prefix of a
-    network's own) meets the scope here, matched as the screen matches an AAAA answer, before the address is refused
-    as untested.
+    network's own) meets the scope here, matched as the screen matches an AAAA answer, before the claim.
     """
     resolved = scope.get("resolved") if isinstance(scope.get("resolved"), dict) else {}
     for key, stop, tail in TRIPWIRES:

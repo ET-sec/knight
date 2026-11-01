@@ -382,3 +382,11 @@ def test_limitations_says_what_ipv6_reach_leaves_open() -> None:
     # A default IPv6 route through a tunnel counts as a path on macOS; nothing schedules a change.
     gap, effect, closed = _row_with(rows, "utun")
     assert "VPN" in effect and closed.startswith("Not yet scheduled")
+    # Docker Desktop's IPv6 host side is not refused, a standing entry is bound to no family, and the
+    # capture witness does not watch the IPv6 lab traffic, which nothing schedules.
+    gap, effect, closed = _row_with(rows, "Docker Desktop's IPv6 host address is not refused")
+    assert "192.168.65.0/24" in effect and "`ipv6` row in `knight doctor`" in closed and "Planned: " in closed
+    gap, effect, closed = _row_with(rows, "A standing entry is not bound to an address family")
+    assert "`args_sha256`" in effect and "`address_families`" in effect and "Planned: " in closed
+    gap, effect, closed = _row_with(rows, "The capture witness watches the lab only")
+    assert "IPv6 lab traffic" in effect and "Slice 3.7 " not in closed and closed.startswith("Not yet scheduled for IPv6")

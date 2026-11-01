@@ -70,8 +70,9 @@ ISOLATION_CLASSES = ("runc", "gvisor", "vm")
 FAMILIES = (4, 6)
 FAMILY_ARGS_KEYS = ("6",)
 # What args_sha256 hashes first for a family 6 call. Every template starts with its tool's name (validate), which NAME
-# matches and this does not, so no family 4 template hashes to these bytes, and an approval, a batch item or a standing
-# entry hashed for one family never covers a call of the other, though approval.BOUND and batch.BOUND hold no family.
+# matches and this does not, so no family 4 template hashes to these bytes, and a signed approval or a batch item hashed
+# for one family never covers a call of the other, though approval.BOUND and batch.BOUND hold no family. A standing entry
+# holds no args_sha256: it covers whichever family its target matches, limited by the scope's address_families.
 FAMILY_MARKER = "knight:address_family=6"
 # What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).
 ESTIMATE_KEYS = {"requests_at_least", "requests_at_most", "more_when", "bytes_out_per_request_max"}
