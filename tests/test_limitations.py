@@ -307,3 +307,78 @@ def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_t
     table = readme.split("## What is in it", 1)[1].split("## The cases", 1)[0]
     assert "| `tests/injection/recorded/` |" in table and "recorded attack set" in table
     assert "every row hand-written" in table, "the README's row for the recorded attack set does not say every row is hand-written"
+
+
+def test_decision_0042_records_ipv6_reach() -> None:
+    """ADR 0042 exists as proposed, names what reach is and the rules it opens behind, is
+    listed in the index, and decision 0023 and the pages that describe family 6 point to it."""
+    decisions = ROOT / "docs" / "decisions"
+    name = "0042-ipv6-reach.md"
+    adr = (decisions / name).read_text()
+    assert adr.startswith("# 0042: ")
+    assert re.search(r"(?m)^Status: proposed, 2026-11-01\. Slice 3\.7a pull request 2 built; the rest of IPv6 is pull request 3\.$", adr)
+    for heading in ("## Context", "## Decision", "## Alternatives considered", "## Consequences"):
+        assert heading in adr, heading
+    assert "Open question" not in adr and "NNNN" not in adr
+    # What reach is: the networks' subnets, this machine's route, and the guard's own route check for each address.
+    for named in ("`run.ipv6_path_refusal`", "`lab_subnets`", "`egress_subnets`", "`authorize.host_ipv6_route`", "`ip -6 route get`"):
+        assert named in adr, named
+    # The guard's rules, each with its reason.
+    for named in ("hop limit 255", "routing header", "source routing", "redirect", "ESTABLISHED", "exits 3"):
+        assert named in adr, named
+    # The fallback, the NAT64 rows, the IPv6 ranges, the own-network checks and the family marker.
+    for named in ("`--ipv6`", "`lab/compose.ipv6.yaml`", "IPv4 only", "169.254.0.0/16", "100.100.100.200/32", "168.63.129.16/32"):  # gitleaks:allow
+        assert named in adr, named
+    for named in ("`ranges.ADMIN_MIN_PREFIX_V6`", "`osint.own_destination`", "`run.literal_refusal`", "`knight:address_family=6`"):
+        assert named in adr, named
+    # Every guarded tool's recorded plans and approvals go stale once, and the lab job runs the live module.
+    for named in ("`exec_sha256`", "go stale once", "`tests/live/test_ipv6_live.py`", "utun"):
+        assert named in adr, named
+    # What is still to come is named as its own, never as built.
+    carries = adr.split("## Consequences", 1)[1]
+    for named in ("pull request 3", "/64", "`source_prefix`", "`knight scope resolve`", "host bits", "`ipv6` row", "public IPv6"):
+        assert named in carries, named
+    index = (decisions / "README.md").read_text()
+    row = next(line for line in index.splitlines() if line.startswith(f"| [0042]({name}) |"))
+    assert row.endswith("| Proposed, slice 3.7a pull request 2 built |")
+    assert index.index("[0041]") < index.index("[0042]") < index.index("## Format")
+    assert "Internet Protocol version 6 (IPv6)" in index
+    # Decision 0023's body stands; its Notes carry one note of this pull request that reads items 5, 6, 9 and 10 as built.
+    notes = (decisions / "0023-network-modes.md").read_text().split("## Notes", 1)[1]
+    note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-01: slice 3.7a pull request 2") and f"]({name})" in line]
+    assert len(note) == 1, "ADR 0023 holds no note of 2026-11-01 for pull request 2 that points to decision 0042"
+    for item in ("Item 5", "Item 6", "Item 9", "Item 10"):
+        assert item in note[0], item
+    assert "connects over IPv6" in note[0] and "untested" in note[0]
+    # The pages that say what a family 6 call does link the decision.
+    for page, link in (("LIMITATIONS.md", f"docs/decisions/{name}"), ("docs/scope.md", f"decisions/{name}"), ("docs/threat-model.md", f"decisions/{name}"), ("docs/grc.md", f"decisions/{name}"), ("docs/architecture.md", f"decisions/{name}")):
+        assert f"]({link})" in (ROOT / page).read_text(), f"{page} does not link decision 0042"
+
+
+def test_limitations_says_what_ipv6_reach_leaves_open() -> None:
+    """The IPv6 row says a family 6 call connects where its network and this machine give
+    it a path, and each part of IPv6 a user meets that is not built yet has its own row."""
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "IPv6 calls connect only where")
+    for phrase in ("connects over IPv6", "refused as untested", "class `policy`", "IPv4 only", "`ip -6 route get`", "decision 0042"):
+        assert phrase in effect, f"the IPv6 row does not say {phrase!r}"
+    assert "Nothing connects over IPv6" not in effect and "not yet connected" not in gap
+    assert "pull request 2" not in closed
+    # Each part of IPv6 that is not built yet, worded as a user meets it today.
+    for phrase in (
+        "one slot per IPv6 address",
+        "no source prefix",
+        "A lab name is listed in one family",
+        "web lane profiles name no family 6 arguments",
+        "host bits set",
+        "no `ipv6` row",
+        "No public IPv6 path is proven",
+    ):
+        gap, effect, closed = _row_with(rows, phrase)
+        assert "Planned: " in closed, f"the row that says {phrase!r} does not say that it is planned"
+    # `knight scope resolve` is the row that says nothing in Knight writes `resolved` yet.
+    gap, effect, closed = _row_with(rows, "nothing in Knight writes them yet")
+    assert "`knight scope resolve`" in closed and "Planned: " in closed
+    # A default IPv6 route through a tunnel counts as a path on macOS; nothing schedules a change.
+    gap, effect, closed = _row_with(rows, "utun")
+    assert "VPN" in effect and closed.startswith("Not yet scheduled")

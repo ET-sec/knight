@@ -2,7 +2,7 @@
 
 Each file records one decision: the context, what was decided, the alternatives considered and why they lost, and the consequences. A decision is changed by adding a new record that supersedes the old one, never by editing history. A factual correction that leaves the decision unchanged is added as a dated note in the record's Notes section.
 
-Acronyms: architecture decision record (ADR), open source intelligence (OSINT), Open Policy Agent (OPA), software development kit (SDK), Transport Layer Security (TLS), Domain Name System (DNS), Hypertext Transfer Protocol Secure (HTTPS), DNS over HTTPS (DoH), Internet Protocol version 4 (IPv4), Secure Hash Algorithm 1 (SHA-1), continuous integration (CI), Module-Lattice Key Encapsulation Mechanism (ML-KEM).
+Acronyms: architecture decision record (ADR), open source intelligence (OSINT), Open Policy Agent (OPA), software development kit (SDK), Transport Layer Security (TLS), Domain Name System (DNS), Hypertext Transfer Protocol Secure (HTTPS), DNS over HTTPS (DoH), Internet Protocol version 4 (IPv4), Internet Protocol version 6 (IPv6), Secure Hash Algorithm 1 (SHA-1), continuous integration (CI), Module-Lattice Key Encapsulation Mechanism (ML-KEM).
 
 | # | Decision | Status |
 |---|----------|--------|
@@ -34,6 +34,7 @@ Acronyms: architecture decision record (ADR), open source intelligence (OSINT), 
 | [0037](0037-capture-witness.md) | An independent packet capture witnesses the lab tests: a root tcpdump on the CI runner's own network namespace, outside every container and outside Knight's code, judged against the verified chain per call, with the halt timed from the capture, two controls and stated limits | Accepted, slice 1.8 built |
 | [0039](0039-failure-classes.md) | Every refusal names its failure class, one of nine from the system design with two reserved and one not yet written; the run credential and the injection pause count only by it, and a gate error is infrastructure only when a pinned health question fails too | Proposed, slice 1.6 built |
 | [0041](0041-framed-output-sha256-inputs-and-bake.md) | Tool output crosses into the harness in checked frames bounded per call, `sha256` inputs are pinned by hash, and images on knight-re are baked from COPY only Dockerfiles | Proposed, slice 3.6 pull requests 1 and 2 built |
+| [0042](0042-ipv6-reach.md) | A family 6 call connects over IPv6 where its network and this machine give it a path, and is recorded untested where they do not; the egress guard checks its route to the one address, admits Neighbor Discovery only at hop limit 255 and drops routing headers, IPv4 source routes and redirects, and a daemon without IPv6 keeps every IPv4 call running | Proposed, slice 3.7a pull request 2 built |
 
 ## Format
 
