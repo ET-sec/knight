@@ -4,7 +4,7 @@
 # requirements.txt by version and hash. Base pinned by digest. Knight builds
 # this locally and tags it by the hash of this folder. pip and every shell are
 # removed after install, so nothing in the image can install or run a shell.
-FROM python:3.12-slim-trixie@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
+FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 COPY requirements.txt /opt/knight/requirements.txt
 RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt \

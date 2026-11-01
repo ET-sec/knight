@@ -1,6 +1,6 @@
 # The lab's counting service (lab/counter/counter.py), for the live crash point tests.
 # Same base as lab/lure, pinned by digest; Dependabot proposes base updates (.github/dependabot.yml).
-FROM python:3.12-slim-trixie@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
+FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 
