@@ -325,14 +325,21 @@ def check_input_members(prof: profile.Profile, values: dict[str, Any]) -> str | 
 
 
 def check_output_manifest(prof: profile.Profile, keep: int) -> str | None:
-    """Why an output member's cap is over `keep`, the most Knight keeps of this call's output (binding.output_cap), or None.
+    """Why the output manifest's largest stream is over `keep`, the most Knight keeps of this call's output
+    (binding.output_cap), or None.
 
     profile.validate checks the rest of the manifest; container.py imports profile.py, so the ceiling is checked here.
-    A member over the call's cap could never arrive whole, so the call is refused before its tool starts.
+    The largest stream is the sum of every declared member's cap plus the framing frames.py writes around them
+    (frames.largest_stream). The container keeps no more than `keep`, so a tool that keeps to a manifest whose largest
+    stream is over it could still end as output_cap with nothing kept; the call is refused before its tool starts.
+    A single member cap over `keep` is named on its own.
     """
-    for name, cap in (prof.output_manifest or {}).items():
+    manifest = prof.output_manifest or {}
+    for name, cap in manifest.items():
         if cap > keep:
             return f"output member {name}: its {cap} byte cap is over the {keep} bytes Knight keeps of this call's output"
+    if manifest and (total := frames.largest_stream(manifest)) > keep:
+        return f"output members: their caps and their framing come to {total} bytes, over the {keep} bytes Knight keeps of this call's output"
     return None
 
 

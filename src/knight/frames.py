@@ -39,6 +39,9 @@ a body length over its cap is refused before the body is read or allocated. A Fr
 at any point means the whole stream failed, so a caller collects every member before it
 acts on any.
 
+largest_stream(manifest) is the size of the longest stream a manifest allows: every member declared
+and sent at its cap, with its framing. run.py refuses a call whose largest stream is over its output cap.
+
 Every refusal carries a FrameError whose reason is one short lower case code from REASONS:
   - header      bad magic, a member count outside 1 to 64 or over the manifest's size, a header
                 cut short anywhere, or an unknown frame type byte.
@@ -247,6 +250,20 @@ def read(stream: Readable, manifest: Mapping[str, int]) -> Iterator[Member | End
             raise FrameError("hash", f"body of {name!r} does not match its SHA-256")
         seen.add(name)
         yield Member(name, bytes(body), digest.hexdigest())
+
+
+def largest_stream(manifest: Mapping[str, int]) -> int:
+    """The most bytes a stream that keeps to `manifest` can be: every member declared and sent with a body at its cap.
+
+    The header is the magic, the count and one entry per member (its name length, its name and its cap); each member
+    frame is the type, the name length, the name, the body length, the body and its SHA-256; the final frame is the type,
+    the exit status and the count. These are the sizes write() packs.
+    """
+    total = len(MAGIC) + _U16.size + 1 + _I32.size + _U16.size
+    for name, cap in manifest.items():
+        size = len(name.encode("ascii"))
+        total += (1 + size + _U64.size) + (1 + 1 + size + _U64.size + cap + hashlib.sha256().digest_size)
+    return total
 
 
 def write(stream: Writable, members: Sequence[tuple[str, bytes]], status: int = 0,

@@ -2616,21 +2616,55 @@ def test_output_past_the_catalogs_max_output_mb_fails_as_output_cap(verified, ho
     assert not evidence.exists() or _files(evidence) == set()
 
 
-@pytest.mark.parametrize("over", [0, 1], ids=["at-the-calls-cap", "one-byte-over"])
-def test_an_output_member_cap_over_the_calls_own_cap_never_starts_the_tool(verified, home, monkeypatch, over):
-    # A member cap over the call's own cap could never be met, so the call is Knight's own refusal before anything
-    # starts; a member cap of exactly the call's cap runs.
-    fake = _framed_nmap(monkeypatch, cap=binding.MIB + over)
+# The framing frames.write puts around one member named "scan.xml": the header, the member frame less its body, and
+# the final frame.
+SCAN_XML_FRAMING = HEADER + (1 + 1 + 8 + 8 + 32) + FINAL
+ONE_OVER = "output member scan.xml: its 1048577 byte cap is over the 1048576 bytes Knight keeps of this call's output"
+
+
+def _largest_over(total):
+    return f"output members: their caps and their framing come to {total} bytes, over the 1048576 bytes Knight keeps of this call's output"
+
+
+@pytest.mark.parametrize(
+    ("cap", "output", "reason"),
+    [
+        (binding.MIB + 1, None, ONE_OVER),
+        (binding.MIB, None, _largest_over(binding.MIB + SCAN_XML_FRAMING)),
+        (binding.MIB - SCAN_XML_FRAMING + 1, None, _largest_over(binding.MIB + 1)),
+        # Each cap is under the call's cap; the two together are over it.
+        (None, {"a": {"max_bytes": 600_000}, "b-2.txt": {"max_bytes": 600_000}}, _largest_over(13 + (51 + 2 + 600_000) + (51 + 14 + 600_000))),
+    ],
+    ids=["one-byte-over", "at-the-calls-cap", "framing-one-byte-over", "two-members-summing-over"],
+)
+def test_an_output_manifest_whose_largest_stream_is_over_the_calls_own_cap_never_starts_the_tool(verified, home, monkeypatch, cap, output, reason):
+    # The container keeps no more than the call's cap, so a stream that may run past it, members and framing together,
+    # could end as output_cap with nothing kept. The call is Knight's own refusal before anything starts.
+    fake = _framed_nmap(monkeypatch, cap=cap, output=output)
     fake.answers["nmap.service_scan"] = lambda r: GOOD
     _catalog_max_output_mb(monkeypatch)
     result = run.execute(dict(SCAN), verified[0], verified[2])
-    if not over:
-        assert result.status == "done", result.reasons
-        return
     assert result.status == "failed"
-    assert result.reasons == ["output member scan.xml: its 1048577 byte cap is over the 1048576 bytes Knight keeps of this call's output"]
+    assert result.reasons == [reason]
     assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
     assert fake.runs == [] and fake.events == []
+
+
+def test_an_output_manifest_whose_largest_stream_is_exactly_the_calls_own_cap_runs_and_keeps_it_whole(verified, home, monkeypatch):
+    # The member's cap leaves room for the framing and no more: a stream with the member at its cap is exactly the
+    # call's cap, which the container keeps whole, so the member is verified and stored.
+    cap = binding.MIB - SCAN_XML_FRAMING
+    fake = _framed_nmap(monkeypatch, cap=cap)
+    body = NMAP_XML + b"\n" * (cap - len(NMAP_XML))
+    written = fakebackend.framed([("scan.xml", body)])
+    assert len(written) == binding.MIB
+    fake.answers["nmap.service_scan"] = lambda r: written
+    _catalog_max_output_mb(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    (tool,) = fake.tools
+    assert ("kill_name", tool.name) not in fake.events
+    assert result.evidence_sha256 == hashlib.sha256(body).hexdigest()
 
 
 def test_a_halted_unwrapped_call_keeps_at_most_the_calls_own_cap(verified, home, monkeypatch):

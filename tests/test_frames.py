@@ -290,3 +290,18 @@ def test_a_header_name_length_out_of_range_is_refused_as_name() -> None:
     manifest = {"out": 64}
     assert _reason(frames.MAGIC + (1).to_bytes(2, "big") + b"\x00", manifest) == "name"
     assert _reason(frames.MAGIC + (1).to_bytes(2, "big") + bytes([frames.MAX_NAME + 1]), manifest) == "name"
+
+
+@pytest.mark.parametrize("manifest", [{"a": 1}, {"scan.xml": 1024}, {"a": 1024, "b-2.txt": 1024}, {"m" * frames.MAX_NAME: 7, "z": 65537}])
+def test_the_largest_stream_is_what_write_sends_with_every_member_at_its_cap(manifest: dict[str, int]) -> None:
+    # The run loop refuses a call whose largest possible stream is over its output cap (run.check_output_manifest), so
+    # the count must equal the bytes write sends when every declared member arrives with a body at its cap.
+    out = io.BytesIO()
+    frames.write(out, [(name, b"x" * cap) for name, cap in manifest.items()], status=-1)
+    assert frames.largest_stream(manifest) == len(out.getvalue())
+
+
+def test_the_largest_stream_counts_the_framing_byte_by_byte() -> None:
+    # One member named "scan.xml" (8 bytes): the header is 4 + 2 + (1 + 8 + 8), the member frame 1 + 1 + 8 + 8 + body
+    # + 32, the final frame 1 + 4 + 2.
+    assert frames.largest_stream({"scan.xml": 100}) == 23 + 50 + 100 + 7
