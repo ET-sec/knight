@@ -354,6 +354,18 @@ def resolve_host(host: str) -> str:
     raise OsintError(f"{host} has no address")
 
 
+def own_destination(address: str) -> str | None:
+    """Where `address` sits among this machine's own addresses and the prefixes it is on (authorize.host_networks), in
+    either family, or None when it sits in none of them. A destination is a third-party source and never a target, so
+    no scope entry opens a prefix here.
+
+    Raises authorize.AuthorizationError when this machine's addresses cannot be read, and ValueError when `address` is
+    no IP address; osint.execute refuses the lookup on either.
+    """
+    found = authorize._inside_own(ipaddress.ip_address(address), authorize.host_networks(), [])
+    return None if found is None else authorize._where(found)
+
+
 def dkim_selectors(scope: dict[str, Any], subject: str) -> list[str]:
     listed = ((scope.get("osint") or {}).get("dkim_selectors") or {}) if isinstance(scope.get("osint"), dict) else {}
     for domain, sels in listed.items() if isinstance(listed, dict) else []:
@@ -753,6 +765,8 @@ def _execute(
     The daemon that runs the fetcher is asked who it is once the images are ready and before the rate wait; its
     name, socket and id go into every query recorded after that and into the facts record, and its runtime is
     judged by run.rootless_refusal with no override. An RDAP redirect is a call of its own and asks again.
+    A destination address the gate passes is refused before any guard when it is this machine's own address or sits
+    on a prefix this machine is on (own_destination), in either family.
     """
     call = _check_call(call)
     kind = call["subject_kind"]
@@ -840,6 +854,15 @@ def _execute(
     if not verdict.allow:
         # A destination address the gate refuses is the kind of refusal a poisoned answer causes, so the dispatcher counts it.
         return refuse_gate(verdict)
+    # The gate refuses only special ranges, so an address on this machine's own network or prefix passes it, in either
+    # family. Asked once the gate has passed the address, so a refusal the gate counts keeps its class, and before any
+    # guard, classed as a resolve failure is: no target caused it. A machine whose addresses cannot be read refuses too.
+    try:
+        where = own_destination(call["destination_address"])
+    except (authorize.AuthorizationError, ValueError) as exc:
+        return refuse([str(exc)], cls=failure.INFRA_TRANSIENT)
+    if where is not None:
+        return refuse([f"{call['destination']} resolves to {call['destination_address']}, {where}; a lookup never goes to this machine's own network"], cls=failure.INFRA_TRANSIENT)
     interval = interval_seconds(src)
     selectors = dkim_selectors(verified_scope, call["subject"]) if call["tool"] == "mail_posture" else []
     try:

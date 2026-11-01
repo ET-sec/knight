@@ -12,6 +12,7 @@ import base64
 import fcntl
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -425,6 +426,8 @@ def box(monkeypatch):
     monkeypatch.setattr(osint.guard, "stop", lambda name, **_: fake.guards.append(("stopped", name)))
     monkeypatch.setattr(osint.guard, "ensure_image", lambda **_: "knight-guard:test")
     monkeypatch.setattr("knight.images.ensure", lambda name, root=None, **_: f"knight-{name}:test")
+    # A destination the gate passes is screened against this machine's own networks; no unit test reads the interfaces.
+    monkeypatch.setattr(osint.authorize, "host_networks", lambda: [])
     fake.sleeps = []
     return fake
 
@@ -559,6 +562,80 @@ def test_a_lookup_with_no_writer_card_is_refused_infra_fatal_before_its_start(si
     assert [e["kind"] for e in audit.read("lab-001")] == [osint.QUERY]
     (q,) = entries(osint.QUERY)
     assert (q["status"], q["failure_class"], q["reasons"]) == ("refused", "infra_fatal", result.reasons)
+
+
+def own(text: str, kind: str):
+    return osint.authorize.OwnNetwork(ipaddress.ip_network(text), kind)
+
+
+def _refused_as_own_network(result, box) -> None:
+    # Refused before any guard, classed as a resolve failure is, never as the gate's, so no target is counted for it.
+    assert result.status == "refused" and result.failure_class == "infra_transient" and not result.gate_refused
+    assert box.cmds == [] and box.guards == [] and box.sleeps == []
+    (q,) = entries(osint.QUERY)
+    assert (q["status"], q["failure_class"], q["sent"], q["reasons"]) == ("refused", "infra_transient", False, result.reasons)
+
+
+@needs_opa
+def test_an_osint_destination_on_this_machines_own_ipv6_prefix_is_refused_before_its_guard(signed, box, monkeypatch):
+    # Failed before its fix: osint_bad_address refuses only special ranges, so a source's name answering with an address
+    # on the host's own global prefix passed the gate and the fetcher's guard opened to it once knight-egress carried IPv6.
+    monkeypatch.setattr(osint.authorize, "host_networks", lambda: [own("2606:2800:220::/56", "prefix")])
+    result = go(box, call(), verified(signed))
+    _refused_as_own_network(result, box)
+    assert result.reasons == [f"crt.sh resolves to {PUBLIC}, inside 2606:2800:220::/56, a network this machine is on; a lookup never goes to this machine's own network"]
+
+
+@needs_opa
+def test_an_osint_destination_at_this_machines_own_address_is_refused(signed, box, monkeypatch):
+    monkeypatch.setattr(osint.authorize, "host_networks", lambda: [own(f"{PUBLIC}/128", "address")])
+    result = go(box, call(), verified(signed))
+    _refused_as_own_network(result, box)
+    assert result.reasons == [f"crt.sh resolves to {PUBLIC}, an address of this machine; a lookup never goes to this machine's own network"]
+    # Both families: the screen reads an IPv4 address the same way, and the host's own address comes before its prefix.
+    monkeypatch.setattr(osint.authorize, "host_networks", lambda: [own("192.0.2.0/24", "prefix"), own("192.0.2.10/32", "address")])
+    assert osint.own_destination("192.0.2.10") == "an address of this machine"
+    assert osint.own_destination("192.0.2.77") == "inside 192.0.2.0/24, a network this machine is on"
+    assert osint.own_destination("198.51.100.7") is None
+    with pytest.raises(ValueError):
+        osint.own_destination("crt.sh")
+
+
+def test_a_destination_address_the_screen_cannot_read_is_refused(signed, box, monkeypatch):
+    # The gate refuses such an answer first; with the gate passing it, the screen still fails closed.
+    monkeypatch.setattr(gate, "ask", lambda call, scope, root=None: gate.Decision(True, []))
+    result = go(box, call(), verified(signed), address="not-an-address")
+    _refused_as_own_network(result, box)
+    assert "not-an-address" in result.reasons[0]
+
+
+@needs_opa
+def test_an_osint_destination_whose_own_networks_cannot_be_read_is_refused(signed, box, monkeypatch):
+    def unreadable():
+        raise osint.authorize.AuthorizationError("cannot read this machine's own addresses: ifconfig exited with 1: ")
+
+    monkeypatch.setattr(osint.authorize, "host_networks", unreadable)
+    result = go(box, call(), verified(signed))
+    _refused_as_own_network(result, box)
+    assert result.reasons == ["cannot read this machine's own addresses: ifconfig exited with 1: "]
+
+
+@needs_opa
+def test_an_osint_destination_outside_this_machines_networks_still_runs(signed, box, monkeypatch):
+    monkeypatch.setattr(osint.authorize, "host_networks", lambda: [own("192.0.2.10/32", "address"), own("2001:db8:1::/56", "prefix")])
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done", result.reasons
+    assert box.guards[0] == (PUBLIC, "knight-egress", "osint")
+
+
+@needs_opa
+def test_a_destination_the_gate_refuses_on_this_machines_prefix_stays_the_gates_refusal(signed, box, monkeypatch):
+    # The screen runs once the gate has passed the address, so a poisoned answer the gate refuses keeps the class the
+    # injection pause and the run credential count, whatever prefix this machine is on.
+    monkeypatch.setattr(osint.authorize, "host_networks", lambda: [own("192.0.2.0/24", "prefix")])
+    result = go(box, call(), verified(signed), address="192.0.2.5")
+    assert result.status == "refused" and result.failure_class == "target_caused" and result.gate_refused
 
 
 @needs_opa

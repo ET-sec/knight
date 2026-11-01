@@ -152,6 +152,8 @@ def drive(monkeypatch, verified) -> FakeDaemon:
     monkeypatch.setattr(subprocess, "Popen", fake.popen)
     monkeypatch.setattr(container, "MAX_OUTPUT", 64 * 1024)
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    # The lookup screens its destination against this machine's own networks; no unit test reads the interfaces.
+    monkeypatch.setattr(osint.authorize, "host_networks", lambda: [])
     doc, public = verified
     results = [run.execute(dict(SCAN, run_id=r), doc, public) for r in ("r1", "hang", "flood")]
     assert [r.status for r in results] == ["done", "failed", "failed"], [r.reasons for r in results]

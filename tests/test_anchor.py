@@ -1749,6 +1749,7 @@ def test_a_lookup_under_admin_mode_says_so_in_its_start(tmp_path, monkeypatch, o
     fake.answers = {"crtsh.names": lambda r: (json.dumps(reply) + "\n").encode()}
     # Only the anchor is under test: the gate says yes, and the name resolves to a public address with no lookup.
     monkeypatch.setattr(osint.gate, "ask", lambda c, s: osint.gate.Decision(True, []))
+    monkeypatch.setattr(osint.authorize, "host_networks", lambda: [])
     real = osint.execute
     monkeypatch.setattr(osint, "execute", lambda c, s, **kw: real(c, s, resolver=lambda host: "2606:2800:220:1::1", sleep=lambda seconds: None, **kw))
     (result,) = dispatch.execute_many([dict(LOOKUP)], verified, owner[1], workers=1)
