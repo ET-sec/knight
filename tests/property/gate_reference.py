@@ -811,13 +811,13 @@ def carried_ok(scope: dict[str, Any], call: dict[str, Any]) -> bool:
 
 
 def ipv6_targets_narrow(scope: dict[str, Any]) -> bool:
-    """No scope target is an IPv6 range wider than /48."""
+    """No scope target is an IPv6 range wider than /48, an IPv4-mapped spelling of one included."""
     for e in _items(scope.get("targets")):
         c = canonical(e)
         if c is None:
             continue
         p = c.split("/")
-        if len(p) == 2 and v6_address(p[0]) and DIGITS_RE.fullmatch(p[1]) is not None and int(p[1]) < WIDEST_V6_TARGET:
+        if len(p) == 2 and is_ipv6(p[0]) and DIGITS_RE.fullmatch(p[1]) is not None and int(p[1]) < WIDEST_V6_TARGET:
             return False
     return True
 

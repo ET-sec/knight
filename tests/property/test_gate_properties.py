@@ -581,6 +581,7 @@ IPV6_SCOPES: list[dict[str, Any]] = [
     {"excluded": ["10.20.0.16/28", "10.20.0.40"], "flagged_decoys": ["10.20.0.40/30"]},
     {"excluded": ["tunnel"], "resolved": {"tunnel": ["10.20.0.40"]}, "flagged_decoys": ["::ffff:10.20.0.17/128"]},
     {"targets": ["fd00::/47"]},
+    {"targets": ["::ffff:0:0/2"]},
     {"excluded": ["tunnel"], "resolved": {"tunnel": ["10.20.0.40/30"]}, "resolved_families": [4, 6]},
     {"drop": ["100::/64"]},
     {"address_families": [4], "excluded": ["tunnel"], "resolved": {"tunnel": ["10.20.0.40"]}},
@@ -632,6 +633,9 @@ def test_the_ipv6_rules_match_the_reference() -> None:
     # Each rule is reached both ways, and the special-use screen refuses IPv6 answers too.
     for rule in ("ipv6_loopback_ok", "ipv6_space_ok", "carried_ok", "ipv6_targets_narrow", "family_ok"):
         assert {v["rules"][rule] for v in got} == {True, False}, rule
+    # An IPv4-mapped spelling of a range wider than /96 is an IPv6 range, so the /48 cap reads it as wide.
+    mapped = [v for c, v in zip(cases, got, strict=True) if "::ffff:0:0/2" in c["scope"]["targets"]]
+    assert mapped and not any(v["rules"]["ipv6_targets_narrow"] for v in mapped)
     assert sum(ref.uncovered_special_row(c["scope"], c["input"], ref.resolved_address(c["input"])) is not None for c in cases) >= 20
     # The gate names the row the reference finds for each answer, the reserved blocks around no row included.
     rows = [ref.uncovered_special_row(c["scope"], c["input"], ref.resolved_address(c["input"])) for c in cases]
@@ -640,6 +644,13 @@ def test_the_ipv6_rules_match_the_reference() -> None:
     assert {"::/3", "8000::/1", "100::/64"} <= set(rows)
     assert sum(v["stop_lane"] and not ref.decoy(c["scope"], c["input"]) for c, v in zip(cases, got, strict=True)) >= 5
     assert sum(v["allow"] for v in got) >= 20
+
+
+def test_an_ipv4_mapped_spelling_of_a_range_wider_than_48_is_wide_in_the_reference() -> None:
+    for wide in ("::ffff:0:0/0", "::ffff:0:0/2", "::ffff:a00:0/8", "::ffff:10.0.0.0/8"):
+        assert not ref.ipv6_targets_narrow({"targets": ["10.20.0.0/24", wide]}), wide
+    # A mapped range of /96 or narrower is an IPv4 range, which the cap leaves alone.
+    assert ref.ipv6_targets_narrow({"targets": ["10.20.0.0/24", "::ffff:a14:0/120", "::ffff:0:0/96"]})
 
 
 # --- each new reason, word for word -------------------------------------------------------------

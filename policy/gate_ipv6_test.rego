@@ -304,7 +304,7 @@ test_a_carried_decoy_stops_the_lane if {
 
 test_an_ipv6_target_range_wider_than_48_refuses_the_scope if {
 	ula := {"exact": [], "possible": ["0.0.0.5"]}
-	every wide in ["fd00::/47", "FD00::/047", "2001:db8::/32", "::/0"] {
+	every wide in ["fd00::/47", "FD00::/047", "2001:db8::/32", "::/0", "::ffff:0:0/0", "::ffff:0:0/2", "::ffff:a00:0/8"] {
 		s := in_scope(["juice-shop", "10.20.0.0/24", "fd00:1::/48", wide], {})
 
 		# An IPv4 call under the scope is refused too, and the refusal is the run's.
@@ -321,6 +321,11 @@ test_an_ipv6_target_range_wider_than_48_refuses_the_scope if {
 	gi.allowed(gi.scan("10.20.0.5"), s)
 	gi.allowed(scan6("fd00:1::5", ula), s)
 	not gi.run_wide(scan6("fd00:1::5", ula), s)
+
+	# An IPv4-mapped range of /96 or narrower is an IPv4 range of /0 or narrower, and the cap leaves it alone.
+	mapped := in_scope(["10.20.0.0/24", "::ffff:a14:0/120", "::ffff:0:0/96"], {})
+	gi.allowed(gi.scan("10.20.0.5"), mapped)
+	not gi.run_wide(gi.scan("10.20.0.5"), mapped)
 }
 
 # --- what must not move ------------------------------------------------------------

@@ -1245,12 +1245,14 @@ carried_ok if {
 # A scope target wider than /48 is a whole site's space or more, past what a
 # letter or an owner's word can be read to cover. Until it is narrowed the
 # gate refuses every call under the scope; excluded and decoy ranges may be
-# as wide as they like.
+# as wide as they like. The range's family is read from its spelling: an
+# IPv4-mapped base under a prefix shorter than /96 masks to an IPv6 network,
+# while one of /96 or narrower is an IPv4 range and never this short.
 v6_wide_targets contains e if {
 	some e in data.scope.targets
 	p := split(canonical(e), "/")
 	count(p) == 2
-	v6_address(p[0])
+	is_ipv6(p[0])
 	regex.match(`^[0-9]+$`, p[1])
 	to_number(p[1]) < 48
 }
