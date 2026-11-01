@@ -382,6 +382,17 @@ def test_docker_captures_at_most_the_calls_own_output_cap(monkeypatch, cap, kept
     assert handed == [(kept, container.MAX_STDERR)]
 
 
+@pytest.mark.parametrize(("written", "back", "killed"), [(binding.MIB + 4096, binding.MIB + 1, True), (binding.MIB + 1, binding.MIB + 1, False)], ids=["past-the-cap", "the-cap-and-one-byte"])
+def test_the_fake_keeps_at_most_the_calls_own_output_cap_and_one_byte_as_docker_does(written, back, killed):
+    # The pipeline suite's output cap tests run on the fake, so it cuts stdout where Docker's bounded reader does: the
+    # spec's cap and one byte, with the tool killed by name only when more than that arrived.
+    fake = fakebackend.FakeBackend()
+    fake.answers = {"nmap.service_scan": lambda r: b"x" * written}
+    outcome = fake.run(PROF, ARGV, "knight-nmap:test", replace(GUARDED, max_output=binding.MIB), name=NAME)
+    assert outcome.proc is not None and outcome.proc.stdout == b"x" * back
+    assert (("kill_name", NAME) in fake.events) is killed
+
+
 @pytest.mark.parametrize("network", ["knight-egress", "bridge", "host"])
 def test_both_backends_refuse_a_resolve_spec_off_the_lab(backend, network):
     # Docker's resolver forwards nothing from the host only on an internal network; on any other one it forwards a
