@@ -2,6 +2,7 @@ import copy
 import dataclasses
 import functools
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -5065,13 +5066,14 @@ def listed_v6_range(tmp_path, monkeypatch):
     monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
 
 
-def signed_lab(tmp_path) -> tuple[dict, Path]:
-    """The lab scope with Juice Shop's name, the low /120 of the lab's IPv6 half with its owner's statement, the widest
-    IPv6 range self_owned mode takes, and address_families [4, 6], signed: (verified scope, public key)."""
+def signed_lab(tmp_path, owned: str = LAB_OWNED) -> tuple[dict, Path]:
+    """The lab scope with Juice Shop's name, `owned` with its owner's statement (by default the low /120 of the lab's
+    IPv6 half, the widest IPv6 range self_owned mode takes), and address_families [4, 6], signed: (verified scope,
+    public key)."""
     path = tmp_path / "lab6.yaml"
     doc = yaml.safe_load(EXAMPLE.read_text())
-    doc["scope"]["targets"] = ["juice-shop.lab.test", LAB_OWNED]
-    doc["scope"]["authorization"]["owned"] = [{"range": LAB_OWNED, "statement": "the lab's IPv6 half"}]
+    doc["scope"]["targets"] = ["juice-shop.lab.test", owned]
+    doc["scope"]["authorization"]["owned"] = [{"range": owned, "statement": "the lab's IPv6 half"}]
     doc["scope"]["address_families"] = [4, 6]
     path.write_text(yaml.safe_dump(doc))
     private, public = tmp_path / "lab6.key", tmp_path / "lab6.pub"
@@ -5413,6 +5415,79 @@ def test_a_family_6_lab_address_connects_on_the_lab_network(home, docker, tmp_pa
     (tool,) = docker.calls
     assert "-sL" not in tool and result.argv[:2] == ["nmap", "-6"] and tool[-1] == JUICE_V6
     assert docker.guards[0][:2] == (JUICE_V6, "knight-lab") and docker.resolve_guards == []
+
+
+@needs_opa
+@pytest.mark.parametrize(("target", "subnet"), [("172.18.0.1", "172.18.0.0/16"), ("fd7c:25d:384a:1::1", LAB_ULA)])
+def test_a_lab_address_at_a_lab_subnets_gateway_is_refused_before_the_claim(home, docker, tmp_path, monkeypatch, target, subnet):
+    # Failed before its fix: an address given as the target on the lab network skipped the own-network
+    # check, so a scope range covering a lab subnet's gateway, as the lab's IPv6 /120 covers ::1, reached the Docker
+    # host's side of the lab bridge in either family. It is refused before the claim as the target's doing; the real
+    # gate allows the IPv6 gateway, since the /120 lists it.
+    ipv6_path(monkeypatch)
+    if ":" not in target:
+        allow_every_call(monkeypatch)
+    sc, public = signed_lab(tmp_path)
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
+    result = run.execute(dict(SCAN, target=target), sc, public)
+    assert result.status == "refused" and result.reasons == [f"{target!r} is the gateway of {subnet}, a subnet of the lab network, which is the Docker host's side of the bridge; Knight does not connect to it"], result.reasons
+    assert result.failure_class == "target_caused" and "family_untested" not in _calls()[-1]
+    assert docker.calls == [] and docker.guard_events == [] and docker.resolve_guards == [] and _claims() == []
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+    assert cred._refused_since_renewal() == 1
+
+
+@needs_opa
+def test_a_lab_gateway_check_the_daemon_does_not_answer_refuses_uncounted(home, docker, tmp_path, monkeypatch):
+    # The read that places the address on the lab answers, and the gateway check's own read of the lab's subnets does
+    # not: the call is refused before the claim as Knight's own failure, never let through for want of an answer.
+    ipv6_path(monkeypatch)
+    reads = []
+
+    def lab_subnets(self):
+        reads.append(1)
+        if len(reads) > 1:
+            daemon_down(self)
+        return [run.ipaddress.ip_network("172.18.0.0/16"), run.ipaddress.ip_network(LAB_ULA)]
+
+    monkeypatch.setattr(run.container.Docker, "lab_subnets", lab_subnets)
+    allow_every_call(monkeypatch)
+    sc, public = signed_lab(tmp_path)
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
+    result = run.execute(dict(SCAN, target="172.18.0.2"), sc, public)
+    assert result.status == "refused" and result.reasons == ["cannot check '172.18.0.2' against the lab network's gateways: the Docker daemon test at unix:///knight-test/docker.sock did not answer"], result.reasons
+    assert result.failure_class == "infra_transient" and docker.calls == [] and _claims() == []
+    assert cred._refused_since_renewal() == 0
+
+
+@needs_opa
+def test_the_live_ipv6_scope_reaches_juice_shop_and_no_other_lab_ipv6_address(home, docker, tmp_path, monkeypatch):
+    # tests/live/test_ipv6_live.py signed the lab's IPv6 /120, which holds the gateway (::1), the decoy
+    # (::66) and the sink (::99) beside Juice Shop. It now signs Juice Shop's address alone; the live job does not run
+    # here, so this pins that the gate takes that scope, allows Juice Shop and refuses the other three.
+    spec = importlib.util.spec_from_file_location("ipv6_live_scope", ROOT / "tests" / "live" / "test_ipv6_live.py")
+    live6 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(live6)
+    assert live6.LAB_OWNED == f"{JUICE_V6}/128" and live6.JUICE_V6 == JUICE_V6
+    ipv6_path(monkeypatch)
+    sc, public = signed_lab(tmp_path, live6.LAB_OWNED)
+    for other in ("fd7c:25d:384a:1::1", "fd7c:25d:384a:1::66", "fd7c:25d:384a:1::99"):
+        refused = run.execute(dict(SCAN, target=other), sc, public)
+        assert refused.status == "refused" and refused.gate_refused is True, (other, refused.reasons)
+    assert docker.calls == [] and _claims() == []
+    scanned_at_v6(docker, JUICE_V6)
+    done = run.execute(dict(SCAN, target=JUICE_V6), sc, public)
+    assert done.status == "done", done.reasons
+    assert docker.guards[0][:2] == (JUICE_V6, "knight-lab")
+
+
+def test_only_a_lab_subnets_first_address_is_its_gateway():
+    # Docker gives a bridge network's gateway the first address after the network's own unless the network names
+    # another, and the lab's compose files name none, so the subnet read is enough to place it.
+    subnets = [run.ipaddress.ip_network("172.18.0.0/16"), run.ipaddress.ip_network(LAB_ULA)]
+    assert run.lab_gateway_refusal("FD7C:25D:384A:1::1", "fd7c:25d:384a:1::1", subnets).startswith("'FD7C:25D:384A:1::1' is the gateway of fd7c:25d:384a:1::/64")
+    for other in ("172.18.0.2", "172.18.0.0", JUICE_V6, "fd7c:25d:384a:1::", "fd7c:25d:384a:2::1", "172.19.0.1"):
+        assert run.lab_gateway_refusal(other, other, subnets) is None, other
 
 
 def test_an_ipv6_call_runs_nmap_with_dash_6(verified, home, docker):

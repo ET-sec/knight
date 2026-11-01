@@ -810,6 +810,22 @@ def literal_refusal(call_target: str, target: str, own: Callable[[], list[author
     return f"{call_target!r} is {authorize._where(net)}; {tail}"
 
 
+def lab_gateway_refusal(call_target: str, target: str, subnets: list[ipaddress.IPv4Network | ipaddress.IPv6Network]) -> str | None:
+    """Why an address given as a target on the lab network is refused before the claim, or None.
+
+    `target` is the address in its one spelling and `call_target` as the call gave it. The gateway of each of the lab
+    network's subnets, in either family, is the Docker host's side of the lab bridge, never a lab service, so a scope
+    range that covers it opens nothing there. Docker gives a bridge network's gateway the first address after the
+    network's own unless the network names another, and lab/compose.yaml and lab/compose.ipv6.yaml name none, so
+    `subnets` (container.Backend.lab_subnets) place it.
+    """
+    ip = ipaddress.ip_address(target)
+    for net in subnets:
+        if net.version == ip.version and net.num_addresses > 1 and ip == net.network_address + 1:
+            return f"{call_target!r} is the gateway of {net}, a subnet of the lab network, which is the Docker host's side of the bridge; Knight does not connect to it"
+    return None
+
+
 def resolver(prof: profile.Profile) -> profile.Profile:
     """The profile whose list scan resolves names for this one: its own, or the scout lane's nmap."""
     return prof if "resolve_argv" in prof.data else profile.load(*binding.RESOLVER)
@@ -1381,6 +1397,14 @@ def _execute(
             if untested:
                 extra["family_untested"] = True
                 return refuse([untested], failure.POLICY)
+        if network == lab.NETWORK and gate.is_ip_literal(target):
+            try:
+                refused_gateway = lab_gateway_refusal(call["target"], target, box.lab_subnets())
+            except daemons.DaemonError as exc:
+                # The daemon that placed the address on the lab moments ago failed to answer; no target steers that.
+                return refuse([f"cannot check {call['target']!r} against the lab network's gateways: {exc}"], failure.INFRA_TRANSIENT)
+            if refused_gateway:
+                return refuse([refused_gateway], failure.TARGET_CAUSED)
         found: authorize.TargetAddress | None = None
         if network != lab.NETWORK and gate.is_ip_literal(target):
             if ipaddress.ip_address(target).version == 6:

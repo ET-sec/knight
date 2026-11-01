@@ -35,10 +35,11 @@ pytestmark = pytest.mark.skipif(
     reason="set KNIGHT_LAB_TESTS=1 with Docker running and the lab up",
 )
 
-# lab/compose.ipv6.yaml: Juice Shop's fixed address in the lab's ULA /64, the /120 below Docker's dynamic range, and
-# the network's gateway, which Docker gives the bridge.
+# lab/compose.ipv6.yaml: Juice Shop's fixed address in the lab's ULA /64, the one address the scope lists (the /120 it
+# sits in also held the gateway, the decoy at ::66 and the sink at ::99), and the network's gateway, which Docker gives
+# the bridge.
 JUICE_V6 = "fd7c:25d:384a:1::10"
-LAB_OWNED = "fd7c:25d:384a:1::/120"
+LAB_OWNED = "fd7c:25d:384a:1::10/128"
 LAB_GATEWAY_V6 = "fd7c:25d:384a:1::1"
 NMAP = {"run_id": "ipv6", "lane": "scout", "tool": "nmap", "inputs": {"port_profile": "top100"}}
 OPEN = re.compile(r"^(\d+)/tcp\s+open\b", re.M)
@@ -86,13 +87,13 @@ def lab6(families) -> dict[str, Any]:
 
 
 def signed6(tmp_path: Path, eng: str) -> tuple[Path, dict[str, Any]]:
-    """The lab scope for `eng` with Juice Shop's name and the low /120 of the lab's IPv6 half, its owner's statement, and
-    address_families [4, 6], signed by a throwaway key: (public key, verified scope)."""
+    """The lab scope for `eng` with Juice Shop's name and its IPv6 address alone, as a /128 with its owner's statement,
+    and address_families [4, 6], signed by a throwaway key: (public key, verified scope)."""
     _, public, verified = livelab.signed(
         tmp_path, eng,
         targets=["juice-shop.lab.test", LAB_OWNED],
         authorization={"mode": "self_owned", "owner_statement": "I own and operate every target in this lab.",
-                       "owned": [{"range": LAB_OWNED, "statement": "the lab's IPv6 half, fixed in lab/compose.ipv6.yaml"}]},
+                       "owned": [{"range": LAB_OWNED, "statement": "Juice Shop's IPv6 address, fixed in lab/compose.ipv6.yaml"}]},
         address_families=[4, 6],
         limits={"requests_per_second_per_target": 20},
     )
@@ -118,7 +119,7 @@ def started(eng: str) -> list[dict[str, Any]]:
 
 
 def test_a_family_6_nmap_call_reaches_the_lab_ipv6_address_and_records_it(lab6, tmp_path):
-    # The exit: a family 6 call, signed for the lab's IPv6 /120, runs nmap with -6 at Juice Shop's unique local address
+    # The exit: a family 6 call, signed for Juice Shop's IPv6 address, runs nmap with -6 at Juice Shop's unique local address
     # behind a guard open to that address alone, finds port 3000 open, and the record and the chain say so.
     eng = livelab.engagement("ipv6")
     public, verified = signed6(tmp_path, eng)
