@@ -199,6 +199,14 @@
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/entries" }
         },
+        "address_families": {
+          "description": "The address families the owner agrees calls may use: [4] for IPv4 only, or [4, 6] for IPv4 and IPv6. Absent reads [4]. Part of what the owner agrees to when present.",
+          "enum": [[4], [4, 6]]
+        },
+        "resolved_families": {
+          "description": "The address families resolved holds for the excluded and decoy names: [4] for their A addresses only, or [4, 6] for their A and AAAA addresses. Absent reads [4]. Part of what the owner agrees to when present.",
+          "enum": [[4], [4, 6]]
+        },
         "source_ips": {
           "description": "Planned. Source addresses announced to the white cell for deconfliction.",
           "$ref": "#/$defs/entries"

@@ -157,6 +157,16 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
         + (": " + ", ".join(f"{a.get('lane')}/{a.get('tool')}{'/' + a['profile'] if a.get('profile') else ''} on {a.get('target')} exec {str(a.get('exec_sha256') or 'none')[:12]}" for a in standing if isinstance(a, dict)) if standing else ""),
         f"capture {', '.join(str(x) for x in scope.get('capture') or []) or 'none'}",
     ]
+    # The address families, only when the scope names one, so the signer sees that IPv6 is on. Absent reads [4].
+    if "address_families" in scope or "resolved_families" in scope:
+
+        def families(field: str) -> str:
+            if field not in scope:
+                return "4 by default"
+            value = scope[field]
+            return ", ".join(str(x) for x in value) if isinstance(value, list) else str(value)
+
+        parts.append(f"address families {families('address_families')}, resolved families {families('resolved_families')}")
     # The authority the scope claims, and how the target's owner is to prove it (decision 0014).
     auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
     proof = f"authorization {auth.get('mode') or 'none'}"

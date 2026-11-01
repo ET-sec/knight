@@ -121,6 +121,37 @@ def test_the_summary_covers_what_the_owner_agrees_to_and_nothing_else():
     assert authorize.summary_sha256({**sc, "authorization": {**sc["authorization"], "domain_proofs": {"x": 1}, "signature_verified": True}}) == base
 
 
+def test_address_families_and_resolved_families_join_the_summary_only_when_present():
+    # Slice 3.7a: a scope without the family fields keeps the summary it had, so no signed owner record moves.
+    assert authorize.SUMMARY_FIELDS == ("engagement", "targets", "excluded", "flagged_decoys", "resolved", "window")
+    sc = letter()
+    body = authorize.summary(sc)
+    assert "address_families" not in body and "resolved_families" not in body
+    base = authorize.summary_sha256(sc)
+    for field in ("address_families", "resolved_families"):
+        for families in ([4], [4, 6]):
+            assert authorize.summary({**sc, field: families}) == {**body, field: families}
+            assert authorize.summary_sha256({**sc, field: families}) != base
+    both = authorize.summary({**sc, "address_families": [4, 6], "resolved_families": [4, 6]})
+    assert both == {**body, "address_families": [4, 6], "resolved_families": [4, 6]}
+
+
+def test_a_scope_signed_before_the_family_fields_keeps_its_summary_hash():
+    # The value was computed at 6adde7e4, before the family fields existed; an owner's record for this scope still holds.
+    sc = {
+        "engagement": "eng-1",
+        "operator": "op",
+        "halted": False,
+        "window": {"start": "2026-10-13T00:00:00Z", "end": "2026-10-20T00:00:00Z"},
+        "authorization": {"mode": "letter", "letter_sha256": "a" * 64, "token": LABEL},
+        "targets": ["app.example.test", "203.0.113.0/24"],
+        "excluded": ["203.0.113.9"],
+        "flagged_decoys": ["decoy.example.test"],
+        "resolved": {"decoy.example.test": ["203.0.113.7"]},
+    }
+    assert authorize.summary_sha256(sc) == "0827e917a5bac516c42a43875edd1ceccd4c5e2642e9a8f635431fd0493e291c"
+
+
 def test_a_new_token_is_a_random_dns_label():
     a, b = authorize.new_token(), authorize.new_token()
     assert a != b and len(a) == 26 and authorize.TOKEN.fullmatch(a)

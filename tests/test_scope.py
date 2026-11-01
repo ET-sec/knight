@@ -9,7 +9,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import cli, gate, opa, scope
+from knight import cli, gate, opa, schema, scope
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
 
@@ -371,6 +371,37 @@ def test_the_scope_summary_shows_each_standing_entrys_exec_sha256():
     other = {"engagement": "e", "window": {}, "standing_approvals": [ENTRY | {"exec_sha256": "3f2a9c1b0d4f" + "a" * 52}]}
     assert scope.summary(one) != scope.summary(other)
     assert f"{ENTRY['lane']}/{ENTRY['tool']}/{ENTRY['profile']} on {ENTRY['target']} exec 3f2a9c1b0d4e;" in scope.summary(one)
+
+
+# Slice 3.7a: the address families a scope opens. Absent reads [4], so nothing opens IPv6 by itself.
+FAMILY_FIELDS = ("address_families", "resolved_families")
+
+
+@pytest.mark.parametrize("field", FAMILY_FIELDS)
+@pytest.mark.parametrize("families", [[4], [4, 6]])
+def test_the_schema_accepts_ipv4_only_and_dual_stack_families(field, families):
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    assert schema.check_scope(doc) == []
+    doc["scope"][field] = families
+    assert schema.check_scope(doc) == []
+
+
+@pytest.mark.parametrize("field", FAMILY_FIELDS)
+@pytest.mark.parametrize("families", [[6], [4, 4], ["4"], [], [6, 4], [4, True], 4, None])
+def test_the_schema_refuses_other_family_lists(field, families):
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"][field] = families
+    problems = schema.check_scope(doc)
+    assert problems and all(f"scope.{field}" in p for p in problems)
+
+
+def test_the_signing_summary_names_the_families_when_present():
+    base = {"engagement": "e", "window": {}}
+    assert "families" not in scope.summary(base)
+    assert "address families 4, 6, resolved families 4, 6" in scope.summary(base | {"address_families": [4, 6], "resolved_families": [4, 6]})
+    assert "address families 4, 6, resolved families 4 by default" in scope.summary(base | {"address_families": [4, 6]})
+    assert "address families 4 by default, resolved families 4, 6" in scope.summary(base | {"resolved_families": [4, 6]})
+    assert "address families 4, resolved families 4 by default" in scope.summary(base | {"address_families": [4]})
 
 
 def test_an_unquoted_window_time_is_refused(lab, keys):

@@ -299,6 +299,9 @@ def summary(scope: dict[str, Any]) -> dict[str, Any]:
     """The part of the scope the owner agrees to. Operator settings such as autonomy and rate limits are left out."""
     auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
     body = {f: scope.get(f) for f in SUMMARY_FIELDS}
+    # The family fields join only when the scope has them, so a scope without them keeps the summary, and the owner's
+    # record, it had before they existed. Never move them into SUMMARY_FIELDS, which writes a null for an absent key.
+    body.update({f: scope[f] for f in ("address_families", "resolved_families") if f in scope})
     body.update(token=auth.get("token"), mode=auth.get("mode"), letter_sha256=auth.get("letter_sha256"))
     return body
 
