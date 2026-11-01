@@ -538,8 +538,13 @@ def _ready_file(tmp_path: Path) -> Path:
     return tmp_path / "knight-ready"
 
 
-def _guard_sh(tmp_path: Path, *args: str, clock: list[int] | None = None) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-    """Run guard/guard.sh with iptables, ip6tables and sleep standing in as scripts that log what they were told.
+# What busybox `ip -6 route get` prints for an address on a network with a unique local address, the guard's source
+# (docker-probes-2026-11-01.md, probes 2 and 8), with documentation addresses in place of the probe's.
+ROUTE = "{addr} from :: via 2001:db8:19::1 dev eth0  src 2001:db8:19::2  metric 1024"
+
+
+def _guard_sh(tmp_path: Path, *args: str, clock: list[int] | None = None, route: tuple[int, str] = (0, ROUTE)) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run guard/guard.sh with iptables, ip6tables, ip and sleep standing in as scripts that log what they were told.
 
     No container, daemon or firewall is touched: the script's own choices of rules are what is read. Its ready file
     is _ready_file(tmp_path), and the iptables and ip6tables stand-ins exit 9 once that file exists, so a rule set
@@ -547,6 +552,9 @@ def _guard_sh(tmp_path: Path, *args: str, clock: list[int] | None = None) -> tup
 
     With `clock`, a `date` stands in too and prints those values in turn, the last one from then on, for a guard
     given --until; a rule set after the ready file is then logged with " after ready", as the drop at its deadline is.
+
+    The `ip` stand-in logs its words to the same log, prints `route`'s text with `{addr}` filled by its last word, and
+    exits with `route`'s code (3.7a PR2: the route check of an IPv6 guard).
     """
     log = tmp_path / "rules.log"
     ready = _ready_file(tmp_path)
@@ -555,6 +563,12 @@ def _guard_sh(tmp_path: Path, *args: str, clock: list[int] | None = None) -> tup
     after = f'echo "$0 $* after ready" >> "{log}"; exit 0' if clock is not None else 'echo "$0 $* after the ready file" >&2; exit 9'
     for name in ("iptables", "ip6tables"):
         _script(bin_dir / name, f'if [ -e "{ready}" ]; then {after.replace("$0", name)}; fi\necho "{name} $*" >> "{log}"\n')
+    code, text = route
+    printed = text.replace("{addr}", "$last")
+    _script(bin_dir / "ip", (
+        f'if [ -e "{ready}" ]; then echo "ip $* after the ready file" >&2; exit 9; fi\necho "ip $*" >> "{log}"\n'
+        f'for last in "$@"; do :; done\nprintf \'%s\\n\' "{printed}"\nexit {code}\n'
+    ))
     _script(bin_dir / "sleep", f'echo "$*" >> "{_sleeps(tmp_path)}"\nexit 0\n')
     if clock is not None:
         # Builtins only, as PATH holds nothing else: the count of earlier reads picks the value this one prints.
@@ -579,8 +593,10 @@ def test_a_resolve_guard_leaves_dockers_resolver_reachable_and_opens_no_address(
     assert not any("127.0.0.11" in r for r in rules)
     for t in ("iptables", "ip6tables"):
         assert {f"{t} -P OUTPUT DROP", f"{t} -P INPUT DROP", f"{t} -P FORWARD DROP", f"{t} -F"} <= set(rules)
-    accepts = [r for r in rules if " -A " in r]
+    accepts = [r for r in rules if " -A " in r and not r.endswith(" -j DROP")]
     assert accepts == ["iptables -A OUTPUT -o lo -j ACCEPT", "iptables -A INPUT -i lo -j ACCEPT", "ip6tables -A OUTPUT -o lo -j ACCEPT", "ip6tables -A INPUT -i lo -j ACCEPT"]
+    # 3.7a PR2: its only other rules drop routed and source routed packets, as every guard's do.
+    assert [r for r in rules if r.endswith(" -j DROP") and " -A " in r] == [V6_RT_DROP, V4_OPTIONS_DROP]
 
 
 @pytest.mark.parametrize(("args", "why"), [
@@ -1012,3 +1028,193 @@ def test_real_resolve_guard_on_the_lab_answers_lab_names_and_nothing_else():
         assert "open" not in _scan(name, address, "3000")
     finally:
         guard.stop(name, daemon=daemons.lanes())
+
+
+# --- An IPv6 guard admits Neighbor Discovery only at hop limit 255, checks its route, and every guard drops
+# routing headers, IPv4 source routing and redirects ---------------------------------------------------------------
+# Each test below failed before its change, except the pin marked as one.
+
+V6 = "2001:db8::7"
+# The two drops every guard sets right after its flush, as the stand-ins log them (the shell has taken the quotes).
+V6_RT_DROP = "ip6tables -A OUTPUT -m rt -j DROP"
+V4_OPTIONS_DROP = "iptables -A OUTPUT -m u32 --u32 0>>24&0x0F=6:15 -j DROP"
+NDP = [
+    f"ip6tables -A {chain} -p ipv6-icmp --icmpv6-type {kind} -m hl --hl-eq 255 -j ACCEPT"
+    for kind in ("neighbour-solicitation", "neighbour-advertisement") for chain in ("OUTPUT", "INPUT")
+]
+V4_ERRORS = ("destination-unreachable", "time-exceeded", "parameter-problem")
+V6_ERRORS = ("destination-unreachable", "packet-too-big", "time-exceeded", "parameter-problem")
+MODES = [("192.0.2.7",), ("192.0.2.7", "3000"), (V6,), (V6, "3000"), ("resolve", "127.0.0.11")]
+MODE_IDS = ["ipv4", "ipv4-port", "ipv6", "ipv6-port", "resolve"]
+
+
+def _accepts(rules: list[str]) -> list[str]:
+    return [r for r in rules if " -A " in r and r.endswith(" -j ACCEPT")]
+
+
+@pytest.mark.parametrize("address", ["::ffff:192.0.2.7", "64:ff9b::192.0.2.7", "2001:db8::192.0.2.7", "::192.0.2.7"])
+@pytest.mark.parametrize("port", [None, "3000"])
+def test_the_guard_refuses_a_dotted_ipv6_spelling(tmp_path, address, port):
+    # An IPv4 address written inside an IPv6 one would open, in ip6tables, a spelling the gate judged as another
+    # family's address. The harness hands the guard every IPv6 address in hexadecimal groups, so the script refuses
+    # a dotted one before any rule and never comes up.
+    proc, rules = _guard_sh(tmp_path, address, *([port] if port else []))
+    assert proc.returncode == 2 and "ready" not in proc.stdout
+    assert proc.stderr == f"a guard opens an IPv6 address only in hexadecimal groups, not the IPv4 spelling inside {address}\n"
+    assert rules == []
+    assert not _ready_file(tmp_path).exists()
+
+
+@pytest.mark.parametrize("port", [None, "3000"])
+def test_the_guard_opens_neighbor_discovery_only_for_an_ipv6_address_and_only_at_hop_limit_255(tmp_path, port):
+    # Without Neighbor Discovery Protocol (NDP) an IPv6 guard's tool cannot find the next hop, so nothing connects. The
+    # guard admits neighbour solicitation and advertisement in both directions with no address match, since they go to
+    # and come from the neighbour and solicited-node multicast, and only at hop limit 255, which a packet from beyond
+    # the link cannot carry. An IPv4 guard, which has ARP, gets none of them.
+    proc, rules = _guard_sh(tmp_path, V6, *([port] if port else []))
+    assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
+    icmp6 = [r for r in rules if "ipv6-icmp" in r and V6 not in r]
+    assert icmp6 == NDP
+    # After the route check and the loopback rules, before the address opens.
+    first = rules.index(NDP[0])
+    assert rules.index(f"ip -6 route get {V6}") < first and rules.index("ip6tables -A INPUT -i lo -j ACCEPT") < first
+    assert first < min(i for i, r in enumerate(rules) if V6 in r and r.startswith("ip6tables -A"))
+    for args in (("192.0.2.7",), ("192.0.2.7", "3000"), ("resolve", "127.0.0.11")):
+        shutil.rmtree(tmp_path / "bin")
+        (tmp_path / "rules.log").unlink()
+        _ready_file(tmp_path).unlink()
+        proc, rules = _guard_sh(tmp_path, *args)
+        assert proc.returncode == 0, proc.stderr
+        assert not [r for r in rules if "icmpv6" in r or "--hl-eq" in r or r.startswith("ip ")], args
+
+
+@pytest.mark.parametrize("args", MODES, ids=MODE_IDS)
+def test_router_advertisements_and_redirects_stay_dropped(tmp_path, args):
+    # No rule names router solicitation, router advertisement or a redirect in either family, so each meets the DROP
+    # policy. Every accept that names no address is loopback or NDP at hop limit 255, and every ICMP accept names one
+    # of the error types an answer may bring.
+    proc, rules = _guard_sh(tmp_path, *args)
+    assert proc.returncode == 0, proc.stderr
+    for r in rules:
+        for word in ("router-solicitation", "router-advertisement", "redirect", "133", "134", "137"):
+            assert word not in r.split(), r
+    for t in ("iptables", "ip6tables"):
+        assert {f"{t} -P OUTPUT DROP", f"{t} -P INPUT DROP", f"{t} -P FORWARD DROP"} <= set(rules)
+    address = args[0]
+    for r in _accepts(rules):
+        if address not in r.split():
+            assert r.endswith((" -o lo -j ACCEPT", " -i lo -j ACCEPT")) or r in NDP, r
+        elif " icmp " in f"{r} " or "ipv6-icmp" in r:
+            kind = r.split("--icmp-type " if " icmp " in r else "--icmpv6-type ")[1].split()[0]
+            assert kind in (V4_ERRORS if " icmp " in r else V6_ERRORS), r
+
+
+@pytest.mark.parametrize("args", MODES, ids=MODE_IDS)
+def test_source_routed_packets_are_dropped_in_both_families(tmp_path, args):
+    # A routing header (IPv6) or IP options (IPv4, where loose and strict source routing live) could steer a packet
+    # the guard opens for one address through another. Every guard, resolve guards included, drops both right after
+    # its flush, before any accept, so a kernel without the rt or u32 match fails the guard there, before it is ready.
+    proc, rules = _guard_sh(tmp_path, *args)
+    assert proc.returncode == 0, proc.stderr
+    flushed = max(rules.index("iptables -F"), rules.index("ip6tables -F"))
+    assert rules[flushed + 1:flushed + 3] == [V6_RT_DROP, V4_OPTIONS_DROP]
+    assert rules.count(V6_RT_DROP) == 1 and rules.count(V4_OPTIONS_DROP) == 1
+
+
+@pytest.mark.parametrize(("family", "address", "match"), [("ip6tables", V6, "-m rt"), ("iptables", "192.0.2.7", "-m u32"), ("ip6tables", V6, "-m hl")])
+def test_a_guard_whose_kernel_lacks_a_match_fails_closed_before_it_is_ready(tmp_path, family, address, match):
+    # set -eu: a stand-in that cannot load the match exits non-zero, the guard stops with every policy at DROP and
+    # writes no ready file, so its tool never starts. Nothing falls back to a rule without the match.
+    _guard_sh(tmp_path, "resolve", "127.0.0.11")
+    _ready_file(tmp_path).unlink()
+    log = tmp_path / "rules.log"
+    log.unlink()
+    _script(tmp_path / "bin" / family, f'echo "{family} $*" >> "{log}"\ncase "$*" in *"{match}"*) echo "cannot load {match}" >&2; exit 2 ;; esac\n')
+    env = {"PATH": str(tmp_path / "bin"), "KNIGHT_GUARD_READY": str(_ready_file(tmp_path))}
+    proc = subprocess.run(["/bin/sh", str(GUARD_SH), address], env=env, capture_output=True, text=True, timeout=30, check=False)
+    rules = log.read_text().splitlines()
+    assert proc.returncode != 0 and "ready" not in proc.stdout
+    assert not _ready_file(tmp_path).exists()
+    assert rules[-1].startswith(f"{family} -A ") and f" {match} " in rules[-1]
+    assert not [r for r in _accepts(rules[:-1]) if address in r.split() or r in NDP]
+    assert {"iptables -P OUTPUT DROP", "ip6tables -P OUTPUT DROP", "iptables -P INPUT DROP", "ip6tables -P INPUT DROP"} <= set(rules)
+
+
+@pytest.mark.parametrize("port", [None, "3000"])
+def test_an_ipv6_guard_with_no_route_to_the_address_exits_3(tmp_path, port):
+    # The harness judges a path from the network's subnets and the host's route; the guard checks the one address with
+    # `ip -6 route get`, which sends no packet. With no route it exits 3 before it opens the address, policies at DROP.
+    proc, rules = _guard_sh(tmp_path, V6, *([port] if port else []), route=(2, "RTNETLINK answers: Network unreachable"))
+    assert proc.returncode == 3 and "ready" not in proc.stdout
+    assert proc.stderr == f"no IPv6 route to {V6} on this network\n"
+    assert rules[-1] == f"ip -6 route get {V6}"
+    assert not [r for r in _accepts(rules) if V6 in r or r in NDP]
+    assert not _ready_file(tmp_path).exists()
+
+
+@pytest.mark.parametrize(("printed", "why"), [
+    ("{addr} from :: via fe80::1 dev eth0  src fe80::70a1:58ff:fe9c:5fa3  metric 1024", "its source fe80::70a1:58ff:fe9c:5fa3 is link-local"),
+    ("{addr} from :: via fe80::1 dev eth0  src febf::1  metric 1024", "its source febf::1 is link-local"),
+    ("{addr} from :: via fe80::1 dev eth0  src FE80::1  metric 1024", "its source FE80::1 is link-local"),
+    ("{addr} from :: via fe80::1 dev eth0  metric 1024", "it names no source address"),
+    ("{addr} from :: via fe80::1 dev eth0  src", "it names no source address"),
+], ids=["link-local", "top-of-link-local", "upper-case", "no-src", "src-at-end"])
+def test_an_ipv6_guard_whose_route_names_only_a_link_local_source_exits_3(tmp_path, printed, why):
+    # Right after the container joins the network its link-local address may still be tentative (probe 2), and a
+    # route that would leave from it reaches nothing past the link. The guard relies only on a route whose source is
+    # outside fe80::/10, Docker's ULA, which carries no duplicate address detection wait, and never waits itself.
+    proc, rules = _guard_sh(tmp_path, V6, route=(0, printed))
+    assert proc.returncode == 3 and "ready" not in proc.stdout
+    assert proc.stderr == f"no IPv6 route to {V6} on this network: {why}\n"
+    assert not [r for r in _accepts(rules) if V6 in r or r in NDP]
+    assert not _ready_file(tmp_path).exists()
+
+
+def test_a_route_from_a_unique_local_or_site_local_source_opens_the_guard(tmp_path):
+    # A pin beside the test above: only fe80::/10 is link-local, so fec0::/10 and a ULA source pass the check.
+    for src in ("fd87:c0e6:d47a::2", "fec0::2"):
+        for leftover in ("bin", "rules.log", "knight-ready"):
+            path = tmp_path / leftover
+            if path.is_dir():
+                shutil.rmtree(path)
+            elif path.exists():
+                path.unlink()
+        proc, _ = _guard_sh(tmp_path, V6, route=(0, f"{{addr}} from :: via fe80::1 dev eth0  src {src}  metric 1024"))
+        assert proc.returncode == 0 and proc.stdout == "ready\n", (src, proc.stderr)
+
+
+@pytest.mark.parametrize("args", MODES[:4], ids=MODE_IDS[:4])
+def test_established_is_the_only_state_the_target_answers_in(tmp_path, args):
+    # The target answered in ESTABLISHED or RELATED, and RELATED took any packet conntrack tied to the connection. Now
+    # the address answers in ESTABLISHED alone, and RELATED is accepted from it only for the ICMP errors an answer may
+    # bring: destination unreachable, time exceeded and parameter problem, and in IPv6 packet too big.
+    proc, rules = _guard_sh(tmp_path, *args)
+    assert proc.returncode == 0, proc.stderr
+    address, port = args[0], args[1] if len(args) > 1 else None
+    t, proto, flag, errors = ("ip6tables", "ipv6-icmp", "--icmpv6-type", V6_ERRORS) if ":" in address else ("iptables", "icmp", "--icmp-type", V4_ERRORS)
+    assert not [r for r in rules if "ESTABLISHED,RELATED" in r or "RELATED,ESTABLISHED" in r]
+    tcp = f" -p tcp --sport {port}" if port else ""
+    assert [r for r in rules if "ESTABLISHED" in r] == [f"{t} -A INPUT -s {address}{tcp} -m conntrack --ctstate ESTABLISHED -j ACCEPT"]
+    related = [r for r in rules if "RELATED" in r]
+    assert related == [f"{t} -A INPUT -s {address} -p {proto} {flag} {kind} -m conntrack --ctstate RELATED -j ACCEPT" for kind in errors]
+    out = f"{t} -A OUTPUT -d {address} -p tcp --dport {port} -j ACCEPT" if port else f"{t} -A OUTPUT -d {address} -j ACCEPT"
+    assert [r for r in _accepts(rules) if " OUTPUT " in r and address in r] == [out]
+
+
+def test_an_ipv4_guard_opens_no_ipv6_rule(tmp_path):
+    # A pin: an IPv4 guard's ip6tables keeps its DROP policies and sets only the routing header drop and loopback; it
+    # runs no route check, and the IPv4 rules for its address are the ESTABLISHED and ICMP error ones above.
+    for args in (("192.0.2.7",), ("192.0.2.7", "3000")):
+        for leftover in ("bin", "rules.log", "knight-ready"):
+            path = tmp_path / leftover
+            if path.is_dir():
+                shutil.rmtree(path)
+            elif path.exists():
+                path.unlink()
+        proc, rules = _guard_sh(tmp_path, *args)
+        assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
+        assert [r for r in rules if r.startswith("ip6tables")] == [
+            "ip6tables -P OUTPUT DROP", "ip6tables -P INPUT DROP", "ip6tables -P FORWARD DROP", "ip6tables -F",
+            V6_RT_DROP, "ip6tables -A OUTPUT -o lo -j ACCEPT", "ip6tables -A INPUT -i lo -j ACCEPT",
+        ]
+        assert not [r for r in rules if r.startswith("ip ")]

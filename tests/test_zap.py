@@ -811,7 +811,7 @@ def test_the_guard_takes_only_a_port_in_range():
 def test_guard_script_pins_tcp_to_the_port_when_given():
     text = (ROOT / "guard" / "guard.sh").read_text()
     assert '$t -A OUTPUT -d "$addr" -p tcp --dport "$port" -j ACCEPT' in text
-    assert '$t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT' in text
+    assert '$t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED -j ACCEPT' in text
     assert "*[!0-9]*)" in text
 
 

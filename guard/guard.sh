@@ -13,6 +13,16 @@
 # the deadline holds across a sleep of the host; a date that fails ends the
 # wait early, never late. `guard.sh` is run once per call; `drop` is exec'd
 # on halt.
+# Every guard first drops packets carrying an IPv6 routing
+# header or IPv4 options (where loose and strict source routing live), so no
+# packet it lets out can be steered through another address. A guard for an
+# IPv6 address checks with `ip -6 route get` that the address has a route
+# from a source outside fe80::/10 and exits 3 otherwise, then admits Neighbor
+# Discovery only at hop limit 255, which no packet from beyond the link can
+# carry. The address answers in ESTABLISHED alone, and RELATED is accepted
+# from it only for the ICMP errors an answer may bring. Router solicitation,
+# router advertisement and redirects meet the DROP policy. A kernel without
+# the rt, u32 or hl match fails a rule under set -eu, before the ready file.
 # guard.sh ready: exec'd by the harness while the guard starts; exits 0 once
 # the ready file exists, so every rule is in place, and 1 before. Knight reads
 # only that exit code, never the guard's output or its container log. The
@@ -73,12 +83,47 @@ case "$port" in
   *[!0-9]*) echo "port must be a number" >&2; exit 2 ;;
   *) if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then echo "port out of range" >&2; exit 2; fi ;;
 esac
+# The harness hands over every IPv6 address in hexadecimal groups. An IPv4
+# address written inside an IPv6 one is refused before any rule, so ip6tables
+# never opens a spelling the gate judged as the other family's address.
+case "$addr" in
+  *:*.*) echo "a guard opens an IPv6 address only in hexadecimal groups, not the IPv4 spelling inside $addr" >&2; exit 2 ;;
+esac
 for t in iptables ip6tables; do
   $t -P OUTPUT DROP
   $t -P INPUT DROP
   $t -P FORWARD DROP
   $t -F
 done
+# Every guard, resolve guards included: a routing header, or IPv4 options
+# (header length above 5 words), could send a packet through an address the
+# guard does not open.
+ip6tables -A OUTPUT -m rt -j DROP
+iptables -A OUTPUT -m u32 --u32 "0>>24&0x0F=6:15" -j DROP
+if [ "$mode" = address ]; then
+  case "$addr" in
+    *:*)
+      # The route must leave from an address outside fe80::/10: right after
+      # the container joins, its link-local address may still be tentative,
+      # while Docker's unique local address carries no wait. Nothing waits.
+      if ! route=$(ip -6 route get "$addr"); then
+        echo "no IPv6 route to $addr on this network" >&2; exit 3
+      fi
+      src=""
+      prev=""
+      set -f
+      for word in $route; do
+        if [ "$prev" = src ]; then src="$word"; break; fi
+        prev="$word"
+      done
+      set +f
+      case "$src" in
+        "") echo "no IPv6 route to $addr on this network: it names no source address" >&2; exit 3 ;;
+        [fF][eE][89aAbB][0-9a-fA-F]:*) echo "no IPv6 route to $addr on this network: its source $src is link-local" >&2; exit 3 ;;
+      esac
+      ;;
+  esac
+fi
 # Docker answers DNS on 127.0.0.11 inside this namespace and, on a network
 # with outside access, forwards it out from its own namespace, which would
 # give every tool a path past the firewall. The harness looks the target up
@@ -96,16 +141,33 @@ for t in iptables ip6tables; do
 done
 if [ "$mode" = address ]; then
   case "$addr" in
-    *:*) t=ip6tables ;;
-    *) t=iptables ;;
+    *:*)
+      t=ip6tables proto=ipv6-icmp flag=--icmpv6-type
+      errors="destination-unreachable packet-too-big time-exceeded parameter-problem"
+      # Neighbour solicitation and advertisement go to and come from the
+      # neighbour and its solicited-node multicast address, so they name no
+      # address; hop limit 255 keeps them to this link.
+      for kind in neighbour-solicitation neighbour-advertisement; do
+        for chain in OUTPUT INPUT; do
+          ip6tables -A "$chain" -p ipv6-icmp --icmpv6-type "$kind" -m hl --hl-eq 255 -j ACCEPT
+        done
+      done
+      ;;
+    *)
+      t=iptables proto=icmp flag=--icmp-type
+      errors="destination-unreachable time-exceeded parameter-problem"
+      ;;
   esac
   if [ -n "$port" ]; then
     $t -A OUTPUT -d "$addr" -p tcp --dport "$port" -j ACCEPT
-    $t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    $t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED -j ACCEPT
   else
     $t -A OUTPUT -d "$addr" -j ACCEPT
-    $t -A INPUT -s "$addr" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    $t -A INPUT -s "$addr" -m conntrack --ctstate ESTABLISHED -j ACCEPT
   fi
+  for kind in $errors; do
+    $t -A INPUT -s "$addr" -p "$proto" "$flag" "$kind" -m conntrack --ctstate RELATED -j ACCEPT
+  done
 fi
 # After the last rule in every mode, so the probe says ready only once the firewall is whole.
 : > "$READY"
