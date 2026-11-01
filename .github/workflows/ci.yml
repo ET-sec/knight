@@ -175,11 +175,13 @@ jobs:
           for _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
+      # tests/live/test_ipv6_live.py first writes the families knight-egress and knight-lab carry, as Knight's own code
+      # made them, then runs its IPv6 reach tests, or, on a runner whose Docker gives no IPv6, its IPv4 only fallback.
       - name: Live tests against the bundled lab, including the M1, M2 and M3 exit tests
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
-        run: python -m pytest -q -rs tests/test_lab.py tests/test_guard.py tests/test_run.py tests/test_audit.py tests/test_dispatch.py tests/test_graph.py tests/test_plan.py tests/test_tools.py tests/test_zap.py tests/test_m1_exit.py tests/injection/test_m2_exit.py tests/test_m3_exit.py tests/live/test_witness_live.py tests/live/test_crash_points_live.py
+        run: python -m pytest -q -rs tests/test_lab.py tests/test_guard.py tests/test_run.py tests/test_audit.py tests/test_dispatch.py tests/test_graph.py tests/test_plan.py tests/test_tools.py tests/test_zap.py tests/test_m1_exit.py tests/injection/test_m2_exit.py tests/test_m3_exit.py tests/live/test_witness_live.py tests/live/test_crash_points_live.py tests/live/test_ipv6_live.py
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
       # capture that left no count, whatever the live tests did.
       - name: Stop the capture witness, and fail if it dropped a packet

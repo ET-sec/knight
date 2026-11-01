@@ -2481,7 +2481,7 @@ def test_loopback_attestation_survives_the_carrying_list():
 SCOPED = (NAME, "203.0.113.0/24", "2001:db8::/32")
 # A Teredo address (RFC 4380 section 4): server 198.51.100.1, cone flag, an obfuscated port, client 192.0.2.66 inverted.
 TEREDO = str(ipaddress.IPv6Address((0x20010000 << 96) | (int(ipaddress.IPv4Address("198.51.100.1")) << 64) | (0x8000 << 48) | (0x63BF << 32) | (int(ipaddress.IPv4Address("192.0.2.66")) ^ 0xFFFFFFFF)))
-UNTESTED = "knight-egress carries IPv4 only until slice 3.7"
+UNTESTED = "a family 4 call connects over IPv4 alone"
 
 
 def named(*ips: str, world: World | None = None, name: str = NAME) -> World:
@@ -2526,8 +2526,8 @@ def test_a_target_name_resolves_through_every_resolver_and_records_each_answer()
 
 
 def test_both_families_are_looked_up_and_recorded_per_resolver():
-    # The owner's direction of 2026-10-24: AAAA answers are asked, screened and kept, though the call connects over
-    # IPv4 alone until slice 3.7.
+    # The owner's direction of 2026-10-24: AAAA answers are asked, screened and kept, though a family 4 call connects
+    # over IPv4 alone.
     found = lookup(named("203.0.113.7", "2001:db8::7"))
     assert found.address == "203.0.113.7"
     for url in (R1, R2):
@@ -2596,11 +2596,11 @@ def test_resolvers_that_disagree_on_dnssec_refuse_the_name():
 
 
 def test_an_ipv6_only_name_is_refused_as_untested_with_its_ipv6_addresses_recorded():
-    # knight-egress carries no IPv6, so the call would be claimed and then die; it is refused before the claim, marked
-    # so the run credential does not count it, with what the resolvers said kept.
+    # A family 4 call connects over IPv4 alone, so the call would be claimed and then die; it is refused before the
+    # claim, marked so the run credential does not count it, with what the resolvers said kept.
     found = lookup(named("2001:db8::7"))
     assert found.address is None and found.family_untested is True
-    assert found.reason == f"{NAME!r} has only IPv6 addresses (AAAA) in public DNS (2001:db8::7); {UNTESTED}, so its IPv6 family is recorded untested"
+    assert found.reason == f"{NAME!r} has only IPv6 addresses (AAAA) in public DNS (2001:db8::7); {UNTESTED}, so its IPv6 family is recorded untested; name address family 6 to test it"
     assert found.record["refused"] == found.reason and found.record["answers"][R1]["AAAA"]["addresses"] == ["2001:db8::7"]
     assert found.record["families"]["6"]["pick"] == "2001:db8::7" and found.record["families"]["4"]["status"] == "not_found"
 
@@ -2967,6 +2967,58 @@ def test_own_networks_that_cannot_be_read_refuse_the_call(monkeypatch):
     monkeypatch.setattr(authorize.platform, "system", lambda: "Windows")
     with pytest.raises(authorize.AuthorizationError, match="cannot read this machine's own addresses on Windows"):
         authorize.host_networks()
+
+
+MAC_ROUTE_DEFAULT = """   route to: ::
+destination: ::
+       mask: default
+    gateway: fe80::efe:7bff:fe7e:818f%en0
+  interface: en0
+      flags: <UP,GATEWAY,DONE,PRCLONING,GLOBAL>
+ recvpipe  sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire
+       0         0         0         0         0         0      1500         0
+"""
+LINUX_ROUTE_DEFAULT = "default via fe80::1 dev eth0 proto ra metric 100 expires 1798sec pref medium\n"
+
+
+@pytest.mark.parametrize(("system", "argv", "shown", "route"), [
+    ("Darwin", "route -n get -inet6 default", MAC_ROUTE_DEFAULT, "en0"),
+    ("Darwin", "route -n get -inet6 default", "   route to: ::\ndestination: ::\n", None),
+    ("Darwin", "route -n get -inet6 default", "cannot read this machine's own addresses: route -n get -inet6 default exited with 1: route: writing to routing socket: not in table", None),
+    ("Linux", "ip -6 route show default", LINUX_ROUTE_DEFAULT, "eth0"),
+    ("Linux", "ip -6 route show default", "", None),
+    ("Linux", "ip -6 route show default", "unreachable default dev lo proto kernel metric 4294967295 error -101 pref medium\n", None),
+])
+def test_the_host_ipv6_route_is_read_without_a_packet(monkeypatch, system, argv, shown, route):
+    # Nothing read whether this machine has an IPv6 default route, so a family 6 call off the lab could only be refused.
+    # The route is read from the routing table by a read only command, as this machine's addresses are, and no packet
+    # is sent: the interface the default route leaves by, or None with no default route.
+    asked = []
+
+    def local(*got):
+        asked.append(" ".join(got))
+        if shown.startswith("cannot read"):
+            raise authorize.AuthorizationError(shown)
+        return shown
+
+    monkeypatch.setattr(authorize.platform, "system", lambda: system)
+    monkeypatch.setattr(authorize, "_local", local)
+    assert authorize.host_ipv6_route() == route
+    assert asked == [argv]
+
+
+def test_a_host_ipv6_route_that_cannot_be_read_raises(monkeypatch):
+    # Any other failure of the read is not an answer, so the judge refuses on it rather than reading it as no route.
+    def broken(*got):
+        raise authorize.AuthorizationError("cannot read this machine's own addresses: route is not in /usr/sbin:/usr/bin:/sbin:/bin")
+
+    monkeypatch.setattr(authorize.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(authorize, "_local", broken)
+    with pytest.raises(authorize.AuthorizationError, match="route is not in"):
+        authorize.host_ipv6_route()
+    monkeypatch.setattr(authorize.platform, "system", lambda: "Windows")
+    with pytest.raises(authorize.AuthorizationError, match="cannot read this machine's IPv6 default route on Windows"):
+        authorize.host_ipv6_route()
 
 
 @pytest.mark.parametrize("error", [authorize.AuthorizationError("cannot read this machine's own addresses: ifconfig exited with 1"),

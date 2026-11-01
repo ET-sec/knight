@@ -156,7 +156,7 @@ def test_a_literal_metadata_address_is_refused_in_every_mode(tmp_path, monkeypat
                 assert decision.reasons == [never], decision.reasons
             else:
                 assert never in decision.reasons, decision.reasons
-        assert run.literal_refusal(address, address) == (f"'{address}' is {kind}, which no target off the lab can be; Knight does not connect to it", False)
+        assert run.literal_refusal(address, address) == f"'{address}' is {kind}, which no target off the lab can be; Knight does not connect to it"
 
 
 @needs_opa

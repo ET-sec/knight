@@ -9,8 +9,9 @@ only stops its lane, as dispatch.py says, so it is not counted, and neither
 is a refusal that only follows a stopped lane, a stopped run, a lost plan
 claim or a source that answered 403 or 429, nor a lab name Knight would not
 look up on a Docker Engine too old for a guarded lookup, nor a target
-refused as untested in a family Knight does not connect over yet (an IPv6
-address, or a name with only IPv6 addresses, until slice 3.7): the marks in
+refused as untested in a family it cannot connect over (a family 4 call's
+name with only IPv6 addresses, or a family 6 call with no IPv6 path or no
+family 6 arguments in its profile): the marks in
 UNCOUNTED. A name off the lab refused at its lookup or its screen is
 counted, unless a decoy among its answers stopped the lane. A refusal also
 carries its failure class, and one Knight's own

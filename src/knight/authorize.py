@@ -116,8 +116,9 @@ and in each address family the pick is the lowest address in every
 resolver's answer. The call connects over the family it names, 4 unless it
 names 6: a family 4 call on a name with only IPv6 addresses is refused as
 untested in that family, with its addresses recorded, and a family 6 call
-takes its IPv6 pick, which knight run refuses as untested before the claim
-while no daemon has an IPv6 path. `screen` then matches every address any resolver
+takes its IPv6 pick, which knight run connects to where knight-egress and this
+machine give it an IPv6 path and refuses as untested before the claim where
+they do not. `screen` then matches every address any resolver
 returned, every IPv4 address an AAAA answer carries and every alias against
 the scope's exclusions and decoys, whether or not the call's family has a
 pick, and refuses agreed addresses no target off the lab can be, inside
@@ -244,8 +245,8 @@ SPECIAL_USE = ("localhost", "local", "onion", "alt", "internal", "home.arpa", "i
 # Reserved and never delegated (RFC 6761 sections 6.2 and 6.5), so the Public Suffix List leaves them out; allowed,
 # which keeps the fake hierarchy of the tests usable.
 OPEN_TLDS = ("test", "example")
-# Why a target's IPv6 family is looked up, screened and recorded, but never connected to, in this version.
-UNTESTED_V6 = "knight-egress carries IPv4 only until slice 3.7"
+# Why a family 4 call looks a target's IPv6 family up, screens and records it, but never connects to it.
+UNTESTED_V6 = "a family 4 call connects over IPv4 alone"
 FAMILY_TYPES = {4: "A", 6: "AAAA"}
 # The scope lists every answer is matched against, in order, whether a match stops the lane, and how a refusal ends.
 TRIPWIRES = (("flagged_decoys", True, "which the scope flags as a decoy, lane stops"), ("excluded", False, "which the scope excludes"))
@@ -1727,7 +1728,7 @@ def _pick(target: str, found: TargetAddress) -> str | None:
         return f"{target!r} has no address (A or AAAA record) in public DNS; a name only a private resolver knows is tested by its address"
     if six.pick is not None:
         found.family_untested = True
-        return f"{target!r} has only IPv6 addresses (AAAA) in public DNS ({six.pick}); {UNTESTED_V6}, so its IPv6 family is recorded untested"
+        return f"{target!r} has only IPv6 addresses (AAAA) in public DNS ({six.pick}); {UNTESTED_V6}, so its IPv6 family is recorded untested; name address family 6 to test it"
     return f"{target!r} has no IPv4 address (A record) in public DNS, and its IPv6 family reads {six.status}: {six.why}"
 
 
@@ -1990,6 +1991,33 @@ def host_networks() -> list[OwnNetwork]:
         if item not in out:
             out.append(item)
     return out
+
+
+def host_ipv6_route() -> str | None:
+    """The interface this machine's IPv6 default route leaves by, or None when it has none, read with no packet sent.
+
+    On macOS from `route -n get -inet6 default`, which exits 1 with "not in table" when there is no such route, and on
+    Linux from `ip -6 route show default`, where only a line that starts with `default` is a route (an `unreachable
+    default` is none). Raises AuthorizationError when the routing table cannot be read, so the path judge refuses
+    rather than reading a failed read as an answer.
+    """
+    system = platform.system()
+    if system == "Darwin":
+        try:
+            shown = _local("route", "-n", "get", "-inet6", "default")
+        except AuthorizationError as exc:
+            if str(exc).endswith("not in table"):
+                return None
+            raise
+        found = re.search(r"^\s*interface: (\S+)\s*$", shown, re.M)
+        return found.group(1) if found else None
+    if system == "Linux":
+        for line in _local("ip", "-6", "route", "show", "default").splitlines():
+            found = re.match(r"default .*\bdev (\S+)", line)
+            if found:
+                return found.group(1)
+        return None
+    raise AuthorizationError(f"cannot read this machine's IPv6 default route on {system}; Knight reads it on macOS and Linux")
 
 
 def _local(*argv: str) -> str:

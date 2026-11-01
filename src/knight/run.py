@@ -82,17 +82,19 @@ Order matters, and every step fails closed:
    IPv6 address and 4 for anything else); a family other than 4 or 6, or
    one an address target is not of, is refused before the gate asks, and a
    family 4 call keeps no field, so its record keeps its bytes. A family 6
-   call is looked up and screened in its own family, and on the lab network,
-   which carries IPv4 only, it is refused before any lookup. Nothing
-   connects over IPv6 yet, so an IPv6 address, or a family 4 call's name
-   with only IPv6 addresses, is refused here as untested in that family,
-   which a run credential does not count either, once the IPv4 addresses the address
-   carries, or the name's answers, have met the decoys and exclusions. A family 6
-   call on a name with no IPv6 address is refused at the lookup, naming the
-   IPv6 family's status, and that refusal is counted (class `target_caused`).
-   A loopback address off the
-   lab is refused here too, since its loopback is the guard's empty
-   namespace. The stops are asked again once the lookup and its screen
+   call is looked up and screened in its own family; on the lab network one
+   with no IPv6 path, or whose profile names no family 6 arguments, is
+   refused as untested before any lookup (ipv6_path_refusal). A family 4
+   call's name with only IPv6 addresses is refused here as untested in that
+   family, which a run credential does not count either, once the name's
+   answers have met the decoys and exclusions. A family 6 call on a name with
+   no IPv6 address is refused at the lookup, naming the IPv6 family's status,
+   and that refusal is counted (class `target_caused`). An address given as
+   the target off the lab meets the decoys and exclusions through every IPv4
+   address an IPv6 one may carry, and is refused, in both families, when it
+   is a loopback, never-connect or unspecified address or lies inside
+   Knight's own networks (literal_refusal); a loopback address's loopback
+   there is the guard's empty namespace. The stops are asked again once the lookup and its screen
    pass. A refusal here, and any refusal before the commit in step 6, spends
    nothing: no planned job, no approval. A call that names a plan
    (`plan_sha256` and `rank`, from `knight plan --calls-out`) has its claim
@@ -112,10 +114,15 @@ Order matters, and every step fails closed:
    is the call's first container and writes nothing to the chain, since a
    halt sweeps the lanes daemon it runs on whatever the chain says. It asks
    the same stop questions as the tool, and a lookup a halt or a lane stop
-   killed reads as halted, as a killed tool does. Then ask the gate again
-   with the address. A family 6 call the gate allows is refused here as
-   untested (ipv6_path_refusal): no daemon has an IPv6 path yet, so it
-   never reaches the commit, and no plan rank, approval or slot is spent.
+   killed reads as halted, as a killed tool does. A family 6 lab name is
+   listed with the profile's family 6 arguments (nmap's -6), and only an
+   IPv6 address inside a lab subnet answers it. Then ask the gate again
+   with the address. A family 6 call off the lab that the gate allows is
+   refused here as untested when its profile names no family 6 arguments
+   or it has no IPv6 path (ipv6_path_refusal: the call's daemon is
+   knight-re, knight-egress carries no IPv6 subnet, or this machine has no
+   IPv6 default route), so it never reaches the commit, and no plan rank,
+   approval or slot is spent. One with a path connects over IPv6.
 6. Start an egress guard whose firewall lets traffic reach only the
    approved address and ask the stops again. Then the commit (commit.py):
    record the passkey settings and the signature counter, then write the
@@ -199,8 +206,8 @@ from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
-# Why a family 6 call is refused before the claim while no daemon has an IPv6 path (ipv6_path_refusal).
-NO_IPV6_PATH = "no IPv6 path from this machine: knight-egress and the lab network carry IPv4 only, and the egress guard opens no IPv6 path"
+# How a family 6 call with no IPv6 path is refused before the claim; ipv6_path_refusal adds which part failed.
+NO_IPV6_PATH = "no IPv6 path from this machine"
 # What the call runs, as only the harness may say it (binding.py): a caller's value is discarded, here and by knight
 # gate check, and the harness sets exec_sha256. subject_kind stays the caller's for now, since an OSINT call
 # carries it.
@@ -535,7 +542,7 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             **({"unstopped": True} if extra.get("unstopped") else {}),
             # Only a finished tool whose guard removal was not confirmed: why, beside its kept output.
             **({"cleanup": extra["cleanup"]} if extra.get("cleanup") else {}),
-            # Only a call refused as untested in a family Knight does not connect over yet carries it (IPv6 until slice 3.7).
+            # Only a call refused as untested in a family it has no path or profile for carries it (ipv6_path_refusal).
             **({"family_untested": True} if extra.get("family_untested") else {}),
             # Only a call the run's own stop killed carries its cause (proof_stale), so every other entry keeps its shape.
             **({"cause": extra["cause"]} if extra.get("cause") else {}),
@@ -740,36 +747,67 @@ def call_family(call: dict[str, Any]) -> tuple[int, str | None]:
     return value, None
 
 
-def ipv6_path_refusal(network: str, ident: dict[str, Any]) -> str | None:
-    """Why a family 6 call on `network`, through the daemon `ident` describes, has no IPv6 path, or None when it has one.
+def ipv6_path_refusal(network: str, ident: dict[str, Any], box: container.Backend) -> str | None:
+    """Why a family 6 call on `network`, through the daemon `ident` describes on `box`, has no IPv6 path, or None.
 
-    No daemon has one yet: knight-egress and the lab network carry IPv4 only, and the egress guard opens no IPv6
-    path, so every family 6 call is refused here, after the gate allows and before the claim, as untested.
+    A path needs a daemon other than knight-re, which carries no egress, and a network with an IPv6 subnet: the lab
+    network on the lab, knight-egress off it, where this machine must also have an IPv6 default route (read with no
+    packet sent, authorize.host_ipv6_route). The judge reads the networks' subnets and the host's route, never an
+    address inside a container; the guard's own route check is the per-address one. Every refusal names the part that
+    failed, and a read that fails refuses too, so a call never connects for want of an answer.
     """
-    return NO_IPV6_PATH
+    if daemons.Daemon(ident["name"], ident["host"]).on_knight_re:
+        return f"{NO_IPV6_PATH}: the call's daemon is knight-re, which carries no egress"
+    try:
+        if network == lab.NETWORK:
+            if not any(n.version == 6 for n in box.lab_subnets()):
+                return f"{NO_IPV6_PATH}: {lab.NETWORK} on the Docker daemon {ident['name']} carries IPv4 only"
+            return None
+        if not any(n.version == 6 for n in box.egress_subnets()):
+            return f"{NO_IPV6_PATH}: {guard.EGRESS_NETWORK} on the Docker daemon {ident['name']} carries IPv4 only"
+        if authorize.host_ipv6_route() is None:
+            return f"{NO_IPV6_PATH}: this machine has no IPv6 default route"
+    except (daemons.DaemonError, authorize.AuthorizationError) as exc:
+        return f"{NO_IPV6_PATH}: {exc}"
+    return None
 
 
-def literal_refusal(call_target: str, target: str) -> tuple[str | None, bool]:
-    """Why an address given as a target off the lab is refused before the claim, or None, and whether it is untested.
+def family_refusal(call: dict[str, Any], prof: profile.Profile, network: str, ident: dict[str, Any], box: container.Backend) -> str | None:
+    """Why a family 6 call is recorded untested before the claim, or None: its profile names no family 6 arguments, or
+    it has no IPv6 path (ipv6_path_refusal)."""
+    if not prof.serves(6):
+        named = "/".join(p for p in (call["lane"], call["tool"], call.get("profile")) if p)
+        return f"the {named} profile names no family 6 arguments (family_args), so a family 6 call to it is recorded untested"
+    return ipv6_path_refusal(network, ident, box)
+
+
+def literal_refusal(call_target: str, target: str, own: Callable[[], list[authorize.OwnNetwork]] | None = None, scope: dict[str, Any] | None = None) -> str | None:
+    """Why an address given as a target off the lab is refused before the claim, or None.
 
     `target` is the address in its one spelling and `call_target` as the call gave it. Off the lab the tool joins its
-    guard's network namespace, so a loopback address there is the guard's own empty loopback. knight-egress carries
-    IPv4 alone until slice 3.7, so any other IPv6 address is refused as untested in that family, which a run credential
-    does not count (decision 0023 item 5, owner decision 2). An IPv4 address on the never-connect list (a cloud
-    metadata address, link-local, Docker Desktop's host network and the rest of addresses.NEVER_V4) is refused here in
-    every mode, before any claim, and the gate refuses it too (decision 0030).
+    guard's network namespace, so a loopback address there is the guard's own empty loopback. An IPv4 address on the
+    never-connect list (a cloud metadata address, link-local, Docker Desktop's host network and the rest of
+    addresses.NEVER_V4) is refused here in every mode, before any claim, and the gate refuses it too (decision 0030).
+    In both families, an address inside Knight's own networks for the call's daemon, as `own` reads them
+    (authorize.own_networks: knight-egress and the lab network's subnets, this machine's addresses, and the prefixes
+    it is on unless a target of `scope` lies inside one), is refused as the screen refuses such an answer. `own` may
+    raise, and the caller refuses the call on it.
     """
     ip = ipaddress.ip_address(target)
     if ip.is_loopback:
-        return f"{call_target!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test", False
+        return f"{call_target!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test"
     kind = addresses.never_kind(ip) if ip.version == 4 else None
     if kind is not None:
-        return f"{call_target!r} is {kind}, which no target off the lab can be; Knight does not connect to it", False
+        return f"{call_target!r} is {kind}, which no target off the lab can be; Knight does not connect to it"
     if ip.version == 6 and ip.is_unspecified:
-        return f"{call_target!r} is the unspecified address, which no target can be", False
-    if ip.version == 6:
-        return f"{call_target!r} is an IPv6 address; {authorize.UNTESTED_V6}, so it is recorded untested", True
-    return None, False
+        return f"{call_target!r} is the unspecified address, which no target can be"
+    if own is None:
+        return None
+    net = authorize._inside_own(ip, own(), authorize._scope_networks(scope or {}))
+    if net is None:
+        return None
+    tail = "add an IP address or range inside it to the scope's targets to test it" if net.kind == "prefix" else "Knight does not connect to it"
+    return f"{call_target!r} is {authorize._where(net)}; {tail}"
 
 
 def resolver(prof: profile.Profile) -> profile.Profile:
@@ -796,6 +834,7 @@ def resolve(
     deadline: datetime | None = None,
     window_end: datetime | None = None,
     lookup: profile.Profile | None = None,
+    family: int = 4,
 ) -> str:
     """Look a lab hostname up with a list scan, which sends nothing to the target, behind a guard open only to Docker's resolver.
 
@@ -813,7 +852,8 @@ def resolve(
     With a budget its guard drops all traffic and exits GUARD_GRACE_SECONDS after the latest the lookup can end, never
     past `window_end` (commit.guard_until), and `deadline`, the call's hard deadline, labels both containers. A name off the lab raises RunError
     before any container: execute() looks such a name up over DNS over HTTPS before the claim
-    (authorize.Prover.target_address), and no container ever does.
+    (authorize.Prover.target_address), and no container ever does. A family 6 lookup lists the name with the profile's
+    family 6 arguments, and only an IPv6 address inside one of the lab network's IPv6 subnets answers it.
     """
     if gate.is_ip_literal(target):
         return target
@@ -835,7 +875,7 @@ def resolve(
         network, run_id, engagement, lane, allowed=guard.EMBEDDED_RESOLVER, guard_image=guard_image, mode=container.RESOLVE, call_id=call_id, attempt=attempt,
         deadline=deadline, until=until,
     )
-    outcome = box.run(prof, prof.resolve_argv(target), image, isolation, name=name, timeout=timeout, stopped=stopped, step=budget.step if budget is not None else None)
+    outcome = box.run(prof, prof.resolve_argv(target, family=family), image, isolation, name=name, timeout=timeout, stopped=stopped, step=budget.step if budget is not None else None)
     if outcome.stopped and outcome.unstopped:
         raise container.UnstoppedError(outcome.stopped, ran=False)
     if outcome.stopped:
@@ -846,9 +886,25 @@ def resolve(
         raise container.UnstoppedError(outcome.cleanup)
     proc = outcome.proc
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
+    if family == 6 and found:
+        found = lab_ipv6(found, box.lab_subnets())
     if proc.returncode != 0 or not found:
         raise NotResolvedError(f"cannot resolve {target!r} on the {network} network")
     return found[0]
+
+
+def lab_ipv6(found: list[str], subnets: list[ipaddress.IPv4Network | ipaddress.IPv6Network]) -> list[str]:
+    """The addresses of a family 6 lab lookup that are IPv6 addresses inside one of the lab network's IPv6 subnets."""
+    sixes = [n for n in subnets if n.version == 6]
+    out = []
+    for text in found:
+        try:
+            ip = ipaddress.ip_address(text)
+        except ValueError:
+            continue
+        if ip.version == 6 and any(ip in n for n in sixes):
+            out.append(text)
+    return out
 
 
 def execute(
@@ -1319,22 +1375,28 @@ def _execute(
             extra["run_stopped"] = True
             return refuse([halted_why], failure.POLICY)
         if family == 6 and network == lab.NETWORK:
-            # The lab network carries IPv4 only, so a family 6 call there is refused before any lookup, as untested.
-            extra["family_untested"] = True
-            return refuse([f"{call['target']!r} is a lab target, and the lab network carries IPv4 only, so a family 6 call on it is recorded untested"], failure.POLICY)
+            # Judged before the lab lookup, so a lab name on a lab network with no IPv6 subnet is recorded untested,
+            # never a failed lookup a run credential would count.
+            untested = family_refusal(call, prof, network, ident, box)
+            if untested:
+                extra["family_untested"] = True
+                return refuse([untested], failure.POLICY)
         found: authorize.TargetAddress | None = None
         if network != lab.NETWORK and gate.is_ip_literal(target):
-            refused_literal, untested = literal_refusal(call["target"], target)
-            if untested:
+            if ipaddress.ip_address(target).version == 6:
                 # An IPv4 address this IPv6 address carries in a form the gate does not fold still meets the scope's
-                # decoys and exclusions, and a match is the target's refusal, not an untested one.
+                # decoys and exclusions, and a match is the target's refusal.
                 carried, decoy = authorize.carried_tripwire(target, verified_scope)
                 if carried:
                     return refuse([carried], failure.DECOY if decoy else failure.TARGET_CAUSED, stop_lane=decoy)
+            try:
+                # Knight's own networks are read on the daemon this call runs on, as the screen of a name reads them.
+                refused_literal = literal_refusal(call["target"], target, lambda: authorize.own_networks(daemons.Daemon(ident["name"], ident["host"])), verified_scope)
+            except Exception as exc:  # noqa: BLE001 - fail closed: without them an address inside the operator's network reads as public
+                # Docker and this machine failed to answer, which no target steers, so the run credential never counts it.
+                return refuse([f"cannot check {call['target']!r} against Knight's own networks: {exc}"], failure.INFRA_TRANSIENT)
             if refused_literal:
-                if untested:
-                    extra["family_untested"] = True
-                return refuse([refused_literal], failure.POLICY if untested else failure.TARGET_CAUSED)
+                return refuse([refused_literal], failure.TARGET_CAUSED)
         elif network != lab.NETWORK:
             # Looked up here, before the claim, so a resolver outage or a hostile answer spends no planned job and
             # starts nothing (decision 0023). The call's stops are asked before every request, and stopped(False)
@@ -1372,10 +1434,11 @@ def _execute(
                 return refuse([stopped_why], stop_class())
         expect = batch_doc.get("plan_entry") if batch_doc is not None else None
         expect_entry = expect if type(expect) is int else None
-        if ref is not None and family == 4:
+        if ref is not None:
             # Read only, where an older Knight wrote the claim, so a call its plan refuses reaches no lookup and
             # no container. The commit asks again under the chain's write lock, and that answer decides. A family 6
-            # call never reaches a commit check: it is refused as untested before the claim (ipv6_path_refusal).
+            # call meets it as any other; one with no IPv6 path was refused before it, on the lab, or is after the
+            # second gate ask, before the claim (ipv6_path_refusal).
             try:
                 early = commit.check(audit.entries(call["engagement"]), call, nonce=None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry)
             except (audit.AuditError, UnicodeDecodeError) as exc:
@@ -1409,7 +1472,7 @@ def _execute(
                 address = resolve(
                     prof, target, network, call["run_id"], call["engagement"], resolve_image, backend=box, lane=call["lane"], guard_image=guard_image,
                     stopped=stopped, name=lookup, call_id=call_id, attempt=attempt, budget=budget, deadline=hard, window_end=window_end,
-                    lookup=lookup_prof,
+                    lookup=lookup_prof, family=family,
                 )
         except NotResolvedError as exc:
             # The lookup carries the call's lane, so a halt or a lane stop kills it in flight as it kills a tool, and a
@@ -1443,13 +1506,13 @@ def _execute(
         verdict = gate.ask({**call, **gate_class}, verified_scope, catalog=catalog_raw)
         if not verdict.allow:
             return refuse_gate(verdict)
-        if family == 6:
-            # Judged by the gate in its own family, and with no IPv6 path refused here, before the claim: no plan rank,
-            # approval or slot is spent, and the run credential does not count it.
-            no_path = ipv6_path_refusal(network, ident)
-            if no_path:
+        if family == 6 and network != lab.NETWORK:
+            # Judged by the gate in its own family, and with no IPv6 path or no family 6 arguments refused here, before
+            # the claim: no plan rank, approval or slot is spent, and the run credential does not count it.
+            untested = family_refusal(call, prof, network, ident, box)
+            if untested:
                 extra["family_untested"] = True
-                return refuse([no_path], failure.POLICY)
+                return refuse([untested], failure.POLICY)
         # What let the call through, so the attempt log lists work that ran without a signature for it.
         extra["approval_basis"] = verdict.approval_basis
         if verdict.approval_basis == "signed" and from_batch:
@@ -1522,7 +1585,7 @@ def _execute(
                     return str(exc)
             return None
 
-        argv = prof.argv(inputs, {**slots, "resolved_ip": address})
+        argv = prof.argv(inputs, {**slots, "resolved_ip": address}, family=family)
         egress = {"network": network, "allowed": address, "port": egress_port}
         isolation = container.Isolation(
             network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image, call_id=call_id, attempt=attempt,

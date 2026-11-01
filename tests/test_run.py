@@ -1147,7 +1147,7 @@ def test_an_unresolvable_name_is_refused(verified, home, docker):
 
 
 @needs_opa
-def test_targets_outside_the_lab_run_on_the_egress_network_behind_a_guard(tmp_path, home, docker):
+def test_targets_outside_the_lab_run_on_the_egress_network_behind_a_guard(tmp_path, home, docker, quiet_host):
     s = scope.load(EXAMPLE)
     s["targets"] = ["10.20.0.5"]
     s.pop("knowledge", None)
@@ -4663,7 +4663,7 @@ def test_a_broken_tail_after_an_unstopped_call_names_the_container_and_the_halt_
 
 NAME = "app.example.test"
 OFF_LAB = dict(SCAN, target=NAME)
-UNTESTED = "knight-egress carries IPv4 only until slice 3.7"
+UNTESTED = "a family 4 call connects over IPv4 alone"
 
 
 def off_lab_scope(*more: str, excluded=(), decoys=()) -> dict:
@@ -4931,16 +4931,18 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
 
 
 @needs_opa
-def test_an_ipv6_literal_off_the_lab_is_refused_before_the_claim_as_untested(home, docker, quiet_host, tmp_path):
-    # knight-egress carries IPv4 only until slice 3.7, so an IPv6 address was claimed, started and sent to a guard
-    # that could never reach it. It is refused at the lookup's place instead, marked untested, and not counted. The
-    # call is its plan's rank 1, so a refusal after the claim would spend the rank the retry after slice 3.7 needs.
-    # A unique local address, which internal mode reaches with no owner's proof (decision 0030), so the gate passes it
-    # in a scope that opens family 6.
+def test_an_ipv6_literal_off_the_lab_with_no_ipv6_path_is_refused_before_the_claim_as_untested(home, docker, quiet_host, tmp_path, monkeypatch):
+    # The literal check refused every IPv6 address as untested, whatever the networks carried. The path judge decides
+    # now: with knight-egress carrying IPv4 only the call is refused after the gate allows and before the claim, marked
+    # untested and not counted. The call is its plan's rank 1, so a refusal after the claim would spend the rank. A
+    # unique local address, which internal mode reaches with no owner's proof (decision 0030), so the gate passes it in
+    # a scope that opens family 6.
+    ipv6_path(monkeypatch, egress=("172.19.0.0/16",))
     sc, public, call = first_look(tmp_path, "fd00::5", targets=("fd00::5",), address_families=[4, 6])
     cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
     result = run.execute(call, sc, public, prover=World().prover())
-    assert result.status == "refused" and result.reasons == [f"'fd00::5' is an IPv6 address; {UNTESTED}, so it is recorded untested"]
+    assert result.status == "refused" and result.reasons == [f"{NO_PATH}: knight-egress on the Docker daemon test carries IPv4 only"]
+    assert result.failure_class == "policy" and result.gate_refused is False
     assert docker.calls == [] and docker.guard_events == []
     kinds = [e["kind"] for e in audit.read("lab-001")]
     assert _claims() == [] and "call_started" not in kinds
@@ -4990,7 +4992,7 @@ def test_a_literal_link_local_target_is_refused_before_the_claim(home, docker, q
     # A cloud's metadata service answers on a link-local address, and a literal target reached it: the screen of a
     # name's answers refused the list, and nothing refused the address given as a target. It counts toward the
     # pause, since a steered call to a metadata address is the target's doing.
-    assert run.literal_refusal(target, target) == (never_refused(target, "link-local"), False)
+    assert run.literal_refusal(target, target) == never_refused(target, "link-local")
     allow_every_call(monkeypatch)
     result = run.execute(dict(SCAN, target=target), off_lab_scope("169.254.0.0/16"), Path("unused.pub"), prover=World().prover())
     assert result.status == "refused" and result.reasons == [never_refused(target, "link-local")]
@@ -5001,10 +5003,10 @@ def test_a_literal_link_local_target_is_refused_before_the_claim(home, docker, q
 
 def test_a_literal_docker_desktop_host_address_is_refused(home, docker, quiet_host, monkeypatch):
     # Docker Desktop's host network sits inside 192.168.0.0/16, so a scope with that private range reached it.
-    assert run.literal_refusal("192.168.65.5", "192.168.65.5") == (never_refused("192.168.65.5", "Docker Desktop's host network"), False)
-    assert run.literal_refusal("192.168.64.5", "192.168.64.5") == (None, False)
+    assert run.literal_refusal("192.168.65.5", "192.168.65.5") == never_refused("192.168.65.5", "Docker Desktop's host network")
+    assert run.literal_refusal("192.168.64.5", "192.168.64.5") is None
     for target, kind in (("100.100.100.200", "a cloud metadata address"), ("0.1.2.3", "this network"), ("224.0.0.1", "multicast or reserved")):
-        assert run.literal_refusal(target, target) == (never_refused(target, kind), False)
+        assert run.literal_refusal(target, target) == never_refused(target, kind)
     allow_every_call(monkeypatch)
     result = run.execute(dict(SCAN, target="192.168.65.5"), off_lab_scope("192.168.0.0/16"), Path("unused.pub"), prover=World().prover())
     assert result.status == "refused" and result.reasons == [never_refused("192.168.65.5", "Docker Desktop's host network")]
@@ -5018,52 +5020,257 @@ def test_the_untested_mark_reaches_the_audit_entry(home, docker, quiet_host):
     # wider than /48 refuses the scope, so the range is a /48.
     cred = credential.RunCredential("lab-001", {"r1"}, lambda: off_lab_scope("2001:db8::/48"), off_lab_scope("2001:db8::/48"))
     result = run.execute(dict(OFF_LAB), off_lab_scope("2001:db8::/48"), Path("unused.pub"), prover=world_of("2001:db8::7").prover())
-    assert result.status == "refused" and result.reasons == [f"{NAME!r} has only IPv6 addresses (AAAA) in public DNS (2001:db8::7); {UNTESTED}, so its IPv6 family is recorded untested"]
+    assert result.status == "refused" and result.reasons == [f"{NAME!r} has only IPv6 addresses (AAAA) in public DNS (2001:db8::7); {UNTESTED}, so its IPv6 family is recorded untested; name address family 6 to test it"]
     assert _calls()[-1]["family_untested"] is True
     record = json.loads(sealed.text(result.record))
     assert record["family_untested"] is True and record["resolve"]["families"]["6"]["agreed"] == ["2001:db8::7"]
     assert cred._refused_since_renewal() == 0 and docker.calls == []
 
 
-# --- Every call names its address family, and a family 6 call is refused as untested before the claim ---
+# --- Every call names its address family, and a family 6 call connects where it has an IPv6 path ---
 # Each test below failed before its fix.
 
-NO_IPV6_PATH = "no IPv6 path from this machine: knight-egress and the lab network carry IPv4 only, and the egress guard opens no IPv6 path"
+NO_PATH = "no IPv6 path from this machine"
+# knight-egress's IPv6 half as Docker picks it, a unique local /64 clear of every range a test scope names.
+EGRESS_ULA = "fd4e:9a1:2b3c:1::/64"
+# The lab network's IPv6 half (lab/compose.ipv6.yaml), and Juice Shop's address in it.
+LAB_ULA = "fd7c:25d:384a:1::/64"
+JUICE_V6 = "fd7c:25d:384a:1::10"
+LAB_OWNED = "fd7c:25d:384a:1::/120"
+
+
+def ipv6_path(monkeypatch, egress=("172.19.0.0/16", EGRESS_ULA), route="en0", lab=("172.18.0.0/16", LAB_ULA)) -> None:
+    """knight-egress and the lab network as the test daemon gives them, and this machine's IPv6 default route (the
+    interface it leaves by, or None for none). Set without raising, so a test fails on what the harness does."""
+    monkeypatch.setattr(run.container.Docker, "egress_subnets", lambda self: [run.ipaddress.ip_network(n) for n in egress])
+    monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: [run.ipaddress.ip_network(n) for n in lab])
+    monkeypatch.setattr(authorize, "host_ipv6_route", lambda: route, raising=False)
+
+
+def scanned_at_v6(docker, address: str) -> None:
+    """nmap reports the IPv6 address it was pointed at."""
+    docker.stdout = NMAP_XML.replace(b"172.18.0.2", address.encode()).replace(b'addrtype="ipv4"', b'addrtype="ipv6"')
+
+
+@pytest.fixture
+def listed_v6_range(tmp_path, monkeypatch):
+    """An administrator's file listing 203.0.113.0/24 and 2001:db8::/48, so internal mode reaches both with no owner's
+    proof (decision 0030)."""
+    from knight import passkey
+
+    folder = tmp_path / "etc-knight"
+    folder.mkdir(mode=0o755)
+    (folder / "knight.toml").write_text('[internal]\nranges = ["203.0.113.0/24", "2001:db8::/48"]\n')
+    monkeypatch.setattr(passkey, "admin_path", lambda: folder / "knight.toml")
+    monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
+
+
+def signed_lab(tmp_path) -> tuple[dict, Path]:
+    """The lab scope with Juice Shop's name, the low /120 of the lab's IPv6 half with its owner's statement, the widest
+    IPv6 range self_owned mode takes, and address_families [4, 6], signed: (verified scope, public key)."""
+    path = tmp_path / "lab6.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["targets"] = ["juice-shop.lab.test", LAB_OWNED]
+    doc["scope"]["authorization"]["owned"] = [{"range": LAB_OWNED, "statement": "the lab's IPv6 half"}]
+    doc["scope"]["address_families"] = [4, 6]
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "lab6.key", tmp_path / "lab6.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return scope.verify(path, public), public
 
 
 @needs_opa
-def test_a_family_6_call_on_a_dual_stack_name_is_looked_up_screened_gated_and_refused_as_untested_before_the_claim(home, docker, quiet_host, tmp_path, monkeypatch):
-    # A family 6 call was looked up for IPv4 alone and sent on over IPv4. It is looked up and screened in its own
-    # family, both gate asks judge it as family 6, the second against its IPv6 answer, and with no IPv6 path from this
-    # machine it is refused after the gate allows and before the claim, marked untested and not counted. The call is
-    # its plan's rank 1, so a refusal after the claim would spend the rank. A unique local answer, which internal mode
-    # reaches with no owner's proof (decision 0030), under a scope range the screen and the gate want for it.
-    world = world_of("203.0.113.7", "fd00::7")
-    sc, public, call = first_look(tmp_path, NAME, targets=(NAME, "203.0.113.0/24", "fd00::/64"), address_families=[4, 6])
+def test_a_family_6_call_on_a_dual_stack_name_connects_to_its_lowest_agreed_ipv6_address(home, docker, quiet_host, listed_v6_range, monkeypatch):
+    # Every family 6 call was refused as untested after the gate allowed it. With an IPv6 subnet on knight-egress and a
+    # default route on this machine, the call is looked up and screened in its own family, both gate asks judge it as
+    # family 6, and it connects to its lowest agreed IPv6 address with nmap's -6, behind a guard open to that address
+    # alone, after its start is written.
+    ipv6_path(monkeypatch)
+    world = world_of("203.0.113.7", "2001:db8::9", "2001:db8::7")
+    scanned_at_v6(docker, "2001:db8::7")
+    sc = dict(off_lab_scope("2001:db8::/48"), address_families=[4, 6])
     real, asked = run.gate.ask, []
 
     def ask(c, s, **k):
         verdict = real(c, s, **k)
-        asked.append((dict(c), verdict.allow))
+        asked.append((c.get("address_family"), c.get("resolved_address"), verdict.allow))
         return verdict
 
     monkeypatch.setattr(run.gate, "ask", ask)
-    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
-    result = run.execute(dict(call, address_family=6), sc, public, prover=world.prover())
-    assert result.status == "refused" and result.reasons == [NO_IPV6_PATH], result.reasons
-    assert result.failure_class == "policy" and result.gate_refused is False
-    assert [(c.get("address_family"), c.get("resolved_address"), allowed) for c, allowed in asked] == [(6, None, True), (6, "fd00::7", True)]
-    assert docker.calls == [] and docker.guard_events == []
-    kinds = [e["kind"] for e in audit.read("lab-001")]
-    assert _claims() == [] and "call_started" not in kinds
-    assert _calls()[-1]["family_untested"] is True and _calls()[-1]["failure_class"] == "policy"
+    result = run.execute(dict(OFF_LAB, address_family=6), sc, Path("unused.pub"), prover=world.prover())
+    assert result.status == "done", result.reasons
+    assert asked == [(6, None, True), (6, "2001:db8::7", True)]
+    assert result.argv[:2] == ["nmap", "-6"] and result.argv[-1] == "2001:db8::7"
+    (tool,) = docker.calls
+    assert tool[-1] == "2001:db8::7" and "-6" in tool
+    assert docker.guards[0][:2] == ("2001:db8::7", "knight-egress") and docker.resolve_guards == []
+    started = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call_started"]
+    assert len(started) == 1 and started[0]["address"] == "2001:db8::7"
     record = json.loads(sealed.text(result.record))
-    assert record["family_untested"] is True and record["call"]["address_family"] == 6 and record["call"]["resolved_address"] == "fd00::7"
+    assert record["call"]["address_family"] == 6 and record["call"]["resolved_address"] == "2001:db8::7"
+    assert "family_untested" not in record and "family_untested" not in _calls()[-1]
     families = record["resolve"]["families"]
-    assert (record["resolve"]["family"], record["resolve"]["address"]) == (6, "fd00::7")
-    assert (families["6"]["pick"], families["6"]["connected"]) == ("fd00::7", True)
+    assert (families["6"]["pick"], families["6"]["connected"]) == ("2001:db8::7", True)
     assert (families["4"]["pick"], families["4"]["connected"]) == ("203.0.113.7", False)
+
+
+@needs_opa
+@pytest.mark.parametrize(("case", "why"), [
+    ("knight-re", "the call's daemon is knight-re, which carries no egress"),
+    ("egress-v4", "knight-egress on the Docker daemon test carries IPv4 only"),
+    ("no-route", "this machine has no IPv6 default route"),
+    ("lab-v4", "knight-lab on the Docker daemon test carries IPv4 only"),
+])
+def test_with_no_ipv6_path_on_the_calls_daemon_an_ipv6_call_is_refused_before_the_claim_as_untested(home, docker, quiet_host, tmp_path, monkeypatch, case, why):
+    # The judge reads the call's daemon, the subnets of the network the call runs on and this machine's default route,
+    # never an address inside a container. Each part that fails refuses the call as untested, before the claim and
+    # before any container, so no plan rank, approval or slot is spent and the run credential does not count it.
+    ipv6_path(monkeypatch, egress=("172.19.0.0/16",) if case == "egress-v4" else ("172.19.0.0/16", EGRESS_ULA),
+              route=None if case == "no-route" else "en0", lab=("172.18.0.0/16",) if case == "lab-v4" else ("172.18.0.0/16", LAB_ULA))
+    if case == "knight-re":
+        monkeypatch.setattr(run.container.Docker, "identity", lambda self: {**conftest.TEST_IDENTITY, "name": daemons.KNIGHT_RE, "host": "unix:///nowhere/docker.sock"})
+    if case == "lab-v4":
+        allow_every_call(monkeypatch)
+        sc, public = signed_lab(tmp_path)
+        call = dict(SCAN, address_family=6)
+    else:
+        sc, public, call = first_look(tmp_path, "fd00::5", targets=("fd00::5",), address_families=[4, 6])
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
+    result = run.execute(call, sc, public, prover=World().prover())
+    assert result.status == "refused" and result.reasons == [f"{NO_PATH}: {why}"], result.reasons
+    assert result.failure_class == "policy" and result.gate_refused is False
+    assert docker.calls == [] and docker.guard_events == [] and docker.resolve_guards == []
+    assert _claims() == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+    assert _calls()[-1]["family_untested"] is True
     assert cred._refused_since_renewal() == 0
+
+
+@needs_opa
+def test_an_ipv4_only_egress_network_in_use_refuses_ipv6_calls_and_keeps_ipv4_calls(home, docker, quiet_host, listed_v6_range, monkeypatch):
+    # A knight-egress an older Knight made and still in use is left IPv4 only (guard.ensure_egress_network). A family 6
+    # call on it is refused as untested, while a family 4 call to the same name runs as it did.
+    ipv6_path(monkeypatch, egress=("172.19.0.0/16",))
+    sc = dict(off_lab_scope("2001:db8::/48"), address_families=[4, 6])
+    six = run.execute(dict(OFF_LAB, address_family=6), sc, Path("unused.pub"), prover=world_of("203.0.113.7", "2001:db8::7").prover())
+    assert six.status == "refused" and six.reasons == [f"{NO_PATH}: knight-egress on the Docker daemon test carries IPv4 only"]
+    assert six.failure_class == "policy" and _calls()[-1]["family_untested"] is True and docker.calls == []
+    scanned_at(docker, "203.0.113.7")
+    four = run.execute(dict(OFF_LAB), sc, Path("unused.pub"), prover=world_of("203.0.113.7", "2001:db8::7").prover())
+    assert four.status == "done", four.reasons
+    assert "-6" not in four.argv and four.argv[-1] == "203.0.113.7"
+    assert docker.guards[0][:2] == ("203.0.113.7", "knight-egress")
+    assert "address_family" not in json.loads(sealed.text(four.record))["call"]
+
+
+@needs_opa
+def test_a_family_6_call_to_a_profile_without_family_6_arguments_is_refused_as_untested(home, docker, quiet_host, monkeypatch):
+    # ZAP's profile names no family_args, so nothing says how it reads an IPv6 address. A family 6 call to it is refused
+    # where the path is judged, untested and naming the profile, and never starts a container.
+    ipv6_path(monkeypatch)
+    allow_every_call(monkeypatch)
+    sc = dict(off_lab_scope("fd00::/64"), address_families=[4, 6])
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
+    result = run.execute(dict(ZAP_SCAN, target="fd00::5"), sc, Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.reasons == ["the web/zap/baseline profile names no family 6 arguments (family_args), so a family 6 call to it is recorded untested"]
+    assert result.failure_class == "policy" and _calls()[-1]["family_untested"] is True
+    assert docker.calls == [] and docker.guard_events == [] and _claims() == []
+    assert cred._refused_since_renewal() == 0
+
+
+HOST_OWN = [authorize.OwnNetwork(run.ipaddress.ip_network("10.77.100.20/32"), "address"), authorize.OwnNetwork(run.ipaddress.ip_network("10.77.100.0/24"), "prefix"),
+            authorize.OwnNetwork(run.ipaddress.ip_network("2001:db8:1:100::20/128"), "address"), authorize.OwnNetwork(run.ipaddress.ip_network("2001:db8:1:100::/56"), "prefix")]
+
+
+@pytest.mark.parametrize(("target", "where", "tail"), [
+    ("172.18.0.1", "inside Knight's own knight-egress network", "Knight does not connect to it"),
+    ("fd4e:9a1:2b3c:1::1", "inside Knight's own knight-egress network", "Knight does not connect to it"),
+    ("10.77.100.20", "an address of this machine", "Knight does not connect to it"),
+    ("2001:db8:1:100::20", "an address of this machine", "Knight does not connect to it"),
+    ("10.77.100.30", "inside 10.77.100.0/24, a network this machine is on", "add an IP address or range inside it to the scope's targets to test it"),
+    ("2001:db8:1:1ff::5", "inside 2001:db8:1:100::/56, a network this machine is on", "add an IP address or range inside it to the scope's targets to test it"),
+])
+def test_an_ip_literal_inside_knights_own_egress_subnet_or_the_host_is_refused_before_the_claim(home, docker, monkeypatch, target, where, tail):
+    # An address given as the target was never checked against Knight's own networks, so a scope range that covered the
+    # egress bridge, its gateway or this machine's own network reached them, over IPv4 as over IPv6 once knight-egress
+    # carries it. It is refused before the claim, in both families, as the screen refuses a name's answer there. The
+    # scope's ranges are wider than the host's prefixes, so they open none of them.
+    ipv6_path(monkeypatch, egress=("172.18.0.0/16", EGRESS_ULA), lab=("172.21.0.0/16",))
+    monkeypatch.setattr(authorize, "host_networks", lambda: list(HOST_OWN))
+    allow_every_call(monkeypatch)
+    family = 6 if ":" in target else 4
+    sc = dict(off_lab_scope("172.16.0.0/12", "10.0.0.0/8", "fd4e:9a1:2b3c::/48", "2001:db8:1::/48"), address_families=[4, 6])
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
+    result = run.execute(dict(SCAN, target=target), sc, Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.reasons == [f"{target!r} is {where}; {tail}"], result.reasons
+    assert result.failure_class == "target_caused" and "family_untested" not in _calls()[-1]
+    assert docker.calls == [] and docker.guard_events == []
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+    assert cred._refused_since_renewal() == 1
+    assert run.call_family(result.call)[0] == family
+
+
+def test_a_scope_target_inside_the_hosts_prefix_opens_a_literal_there(monkeypatch):
+    # As for a name's answers, an entry inside the prefix that covers the address names the operator's network on
+    # purpose; one wider than the prefix does not, and this machine's own address is refused whatever the scope says.
+    own = lambda: list(HOST_OWN)  # noqa: E731
+    inside, wider = off_lab_scope("10.77.100.0/25"), off_lab_scope("10.0.0.0/8")
+    assert run.literal_refusal("10.77.100.30", "10.77.100.30", own, inside) is None
+    assert run.literal_refusal("10.77.100.30", "10.77.100.30", own, wider) == "'10.77.100.30' is inside 10.77.100.0/24, a network this machine is on; add an IP address or range inside it to the scope's targets to test it"
+    assert run.literal_refusal("10.77.100.20", "10.77.100.20", own, off_lab_scope("10.77.100.20")) == "'10.77.100.20' is an address of this machine; Knight does not connect to it"
+    assert run.literal_refusal("203.0.113.9", "203.0.113.9", own, inside) is None
+
+
+@needs_opa
+def test_a_scope_target_inside_the_hosts_prefix_lets_a_literal_there_run(home, docker, monkeypatch):
+    # The scope reaches the run loop's own-network check: an address inside a prefix this machine is on runs when a
+    # target inside that prefix covers it, as a name's answer there does.
+    ipv6_path(monkeypatch, egress=("172.18.0.0/16",), lab=("172.21.0.0/16",))
+    monkeypatch.setattr(authorize, "host_networks", lambda: list(HOST_OWN))
+    allow_every_call(monkeypatch)
+    scanned_at(docker, "10.77.100.30")
+    result = run.execute(dict(SCAN, target="10.77.100.30"), off_lab_scope("10.77.100.0/25"), Path("unused.pub"), prover=World().prover())
+    assert result.status == "done", result.reasons
+    assert docker.guards[0][:2] == ("10.77.100.30", "knight-egress")
+
+
+def daemon_down(self):
+    raise daemons.DaemonError("the Docker daemon test at unix:///knight-test/docker.sock did not answer")
+
+
+def route_unread():
+    raise authorize.AuthorizationError("cannot read this machine's IPv6 default route: ip exited with 1")
+
+
+@pytest.mark.parametrize(("network", "broken", "why"), [
+    ("knight-lab", ("lab_subnets", daemon_down), "the Docker daemon test at unix:///knight-test/docker.sock did not answer"),
+    ("knight-egress", ("egress_subnets", daemon_down), "the Docker daemon test at unix:///knight-test/docker.sock did not answer"),
+    ("knight-egress", ("host_ipv6_route", route_unread), "cannot read this machine's IPv6 default route: ip exited with 1"),
+])
+def test_an_ipv6_path_that_cannot_be_read_is_no_path(monkeypatch, network, broken, why):
+    # A network's subnets or this machine's route that cannot be read give no path, so the call is refused as untested
+    # and never connects for want of an answer; with every part read the same call has its path.
+    ident = {"name": "test", "host": "unix:///knight-test/docker.sock"}
+    box = container.Docker(daemons.Daemon(ident["name"], ident["host"]))
+    ipv6_path(monkeypatch)
+    assert run.ipv6_path_refusal(network, ident, box) is None
+    name, raiser = broken
+    monkeypatch.setattr(*((authorize, name, raiser) if name == "host_ipv6_route" else (container.Docker, name, raiser)))
+    assert run.ipv6_path_refusal(network, ident, box) == f"{NO_PATH}: {why}"
+
+
+def test_own_networks_that_cannot_be_read_refuse_a_literal_as_infrastructure(home, docker, monkeypatch):
+    # Knight's own networks are read on the call's daemon and this machine, which no target steers; a read that fails
+    # refuses the literal before the claim, and no run credential counts it.
+    def unreadable():
+        raise authorize.AuthorizationError("cannot read this machine's own addresses: ifconfig exited with 1")
+
+    monkeypatch.setattr(run.container.Docker, "egress_subnets", lambda self: [])
+    monkeypatch.setattr(authorize, "host_networks", unreadable)
+    allow_every_call(monkeypatch)
+    result = run.execute(dict(SCAN, target="203.0.113.9"), off_lab_scope(), Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.reasons == ["cannot check '203.0.113.9' against Knight's own networks: cannot read this machine's own addresses: ifconfig exited with 1"]
+    assert result.failure_class == "infra_transient" and docker.calls == [] and docker.guard_events == []
 
 
 @needs_opa
@@ -5104,34 +5311,69 @@ def test_an_address_family_other_than_4_or_6_is_refused_before_the_gate(home, do
 
 
 @needs_opa
-def test_a_family_6_call_on_a_lab_name_is_refused_as_untested(verified, home, docker, monkeypatch):
-    # The lab network carries IPv4 only, so a family 6 call on a lab name ran its list scan and its tool over IPv4. It
-    # is refused before any lookup, marked untested; the gate is stubbed to allow, so the refusal shown is the run loop's.
-    allow_every_call(monkeypatch)
-    cred = credential.RunCredential("lab-001", {"r1"}, lambda: verified[0], verified[0])
-    result = run.execute(dict(SCAN, address_family=6), verified[0], verified[2])
-    assert result.status == "refused" and result.reasons == ["'juice-shop.lab.test' is a lab target, and the lab network carries IPv4 only, so a family 6 call on it is recorded untested"]
-    assert result.failure_class == "policy"
-    assert docker.calls == [] and docker.guard_events == []
-    assert _claims() == [] and _calls()[-1]["family_untested"] is True
-    assert cred._refused_since_renewal() == 0
+def test_a_family_6_lab_name_is_listed_with_dash_6_and_connects(home, docker, tmp_path, monkeypatch):
+    # A family 6 call on a lab name was refused before any lookup, since the lab network carried IPv4 only. With the
+    # lab's IPv6 half up, the name is listed with nmap's -6, which asks for its AAAA record, the answer must lie inside
+    # a lab subnet, and the tool connects to it with -6 behind a guard open to that address alone.
+    ipv6_path(monkeypatch)
+    docker.address = f'<address addr="{JUICE_V6}" addrtype="ipv6"/>'.encode()
+    scanned_at_v6(docker, JUICE_V6)
+    sc, public = signed_lab(tmp_path)
+    result = run.execute(dict(SCAN, address_family=6), sc, public)
+    assert result.status == "done", result.reasons
+    lookup, tool = docker.calls
+    assert "-sL" in lookup and lookup[lookup.index("-sL") - 1] == "-6" and lookup[-1] == "juice-shop.lab.test"
+    assert result.argv[:2] == ["nmap", "-6"] and result.argv[-1] == JUICE_V6 and tool[-1] == JUICE_V6
+    assert docker.resolve_guards[0][1] == "knight-lab" and docker.guards[0][:2] == (JUICE_V6, "knight-lab")
+    assert result.call["resolved_address"] == JUICE_V6 and json.loads(sealed.text(result.record))["call"]["address_family"] == 6
 
 
 @needs_opa
-def test_a_family_6_call_never_reaches_the_early_plan_check(home, docker, quiet_host, tmp_path, monkeypatch):
-    # The read only commit check before the lookup's address is used runs for family 4 alone: a family 6 call is
-    # refused as untested before the claim, so no check of the plan, the chain or the window is asked for it.
+@pytest.mark.parametrize("answer", [b'<address addr="172.18.0.2" addrtype="ipv4"/>', b'<address addr="fd00:99::10" addrtype="ipv6"/>'])
+def test_a_family_6_lab_lookup_with_no_ipv6_answer_inside_the_lab_fails_as_a_lookup(home, docker, tmp_path, monkeypatch, answer):
+    # A list scan that names only an IPv4 address, or an IPv6 one outside every lab subnet, gives the family 6 call
+    # nothing to connect to on the lab network: the lookup fails as one that found no address does, and no tool runs.
+    ipv6_path(monkeypatch)
+    docker.address = answer
+    sc, public = signed_lab(tmp_path)
+    result = run.execute(dict(SCAN, address_family=6), sc, public)
+    assert result.status == "refused" and result.reasons == ["cannot resolve 'juice-shop.lab.test' on the knight-lab network"]
+    assert len(docker.calls) == 1 and "-sL" in docker.calls[0] and docker.guards == []
+
+
+@needs_opa
+def test_a_family_6_planned_call_meets_the_early_plan_check(home, docker, quiet_host, tmp_path, monkeypatch):
+    # The read only commit check before the address is used ran for family 4 alone, since a family 6 call never reached
+    # the claim. A planned family 6 call now meets it like any other, its plan's claim is written at the commit, and its
+    # sweep runs over IPv6. A unique local answer, which internal mode reaches with no owner's proof (decision 0030).
+    ipv6_path(monkeypatch)
     world = world_of("203.0.113.7", "fd00::7")
     sc, public, call = first_look(tmp_path, NAME, targets=(NAME, "203.0.113.0/24", "fd00::/64"), address_families=[4, 6])
+    real, checked = run.commit.check, []
 
     def check(*args, **kwargs):
-        raise AssertionError("a family 6 call reached commit.check")
+        checked.append(args[1].get("address_family"))
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(run.commit, "check", check)
+    # The fake answers every naabu sweep with NAABU_JSON, so the sweep's port is reported at the IPv6 address here.
+    monkeypatch.setitem(globals(), "NAABU_JSON", NAABU_JSON.replace(b"172.18.0.2", b"fd00::7"))
     result = run.execute(dict(call, address_family=6), sc, public, prover=world.prover())
-    assert result.status == "refused" and result.reasons == [NO_IPV6_PATH], result.reasons
-    assert result.failure_class == "policy" and _calls()[-1]["family_untested"] is True
-    assert docker.calls == [] and _claims() == []
+    assert result.status == "done", result.reasons
+    assert checked[:2] == [6, 6] and len(checked) == 2
+    assert len(_claims()) == 1 and docker.guards[0][:2] == ("fd00::7", "knight-egress") and "fd00::7" in docker.calls[-1]
+
+
+@needs_opa
+def test_an_early_plan_check_refusal_stops_a_family_6_call_before_any_container(home, docker, quiet_host, tmp_path, monkeypatch):
+    # The early check's refusal is the plan's, so a family 6 call it refuses reaches no container and writes no claim.
+    ipv6_path(monkeypatch)
+    world = world_of("203.0.113.7", "fd00::7")
+    sc, public, call = first_look(tmp_path, NAME, targets=(NAME, "203.0.113.0/24", "fd00::/64"), address_families=[4, 6])
+    monkeypatch.setattr(run.commit, "check", lambda *a, **k: run.commit.Verdict("the plan says no"))
+    result = run.execute(dict(call, address_family=6), sc, public, prover=world.prover())
+    assert result.status == "refused" and result.reasons == ["the plan says no"] and result.failure_class == "policy"
+    assert _calls()[-1]["claim_refused"] is True and docker.calls == [] and _claims() == []
 
 
 def test_an_ipv6_address_target_with_no_family_named_is_family_6():
@@ -5140,16 +5382,37 @@ def test_an_ipv6_address_target_with_no_family_named_is_family_6():
     assert run.call_family({"target": "::ffff:10.20.0.5"}) == (4, None)
 
 
-def test_an_ipv6_lab_address_with_no_family_named_is_refused_as_untested(verified, home, docker, monkeypatch):
-    # A lab network can hold an IPv6 subnet (container.Docker._subnets reads it), and an address in it given as the
-    # target with no family named is family 6, so it is refused before any lookup as the lab carries IPv4 only.
+@needs_opa
+def test_an_ipv6_literal_carrying_an_excluded_address_in_an_unfolded_form_is_still_refused(home, docker, quiet_host, monkeypatch):
+    # The tripwire ran only for an IPv6 literal refused as untested. Now that one connects, an IPv4 address its low 32
+    # bits may carry, a form the gate does not fold, still meets the scope's exclusions before the claim, and a literal
+    # that carries none connects. The gate is stubbed to allow, so the run loop's own refusal is shown to stand.
+    ipv6_path(monkeypatch)
     allow_every_call(monkeypatch)
-    nets = [run.ipaddress.ip_network("172.18.0.0/16"), run.ipaddress.ip_network("fd00:20:30::/64")]
-    monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: nets)
-    result = run.execute(dict(SCAN, target="fd00:20:30::5"), verified[0], verified[2])
-    assert result.status == "refused" and result.reasons == ["'fd00:20:30::5' is a lab target, and the lab network carries IPv4 only, so a family 6 call on it is recorded untested"]
-    assert result.failure_class == "policy" and _calls()[-1]["family_untested"] is True
-    assert docker.calls == [] and docker.guard_events == [] and _claims() == []
+    sc = dict(off_lab_scope("fd00::/64", excluded=["192.0.2.9"]), address_families=[4, 6])
+    result = run.execute(dict(SCAN, target="fd00::c000:209"), sc, Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.reasons == ["'fd00::c000:209' reaches 192.0.2.9 (which fd00::c000:209 may carry), which the scope excludes"]
+    assert result.failure_class == "target_caused" and result.stop_lane is False and "family_untested" not in _calls()[-1]
+    assert docker.calls == [] and docker.guard_events == []
+    scanned_at_v6(docker, "fd00::5")
+    done = run.execute(dict(SCAN, target="fd00::5"), sc, Path("unused.pub"), prover=World().prover())
+    assert done.status == "done", done.reasons
+    assert done.argv[:2] == ["nmap", "-6"] and docker.guards[0][:2] == ("fd00::5", "knight-egress") and docker.calls[-1][-1] == "fd00::5"
+
+
+@needs_opa
+def test_a_family_6_lab_address_connects_on_the_lab_network(home, docker, tmp_path, monkeypatch):
+    # An IPv6 address inside the lab's subnets, given as the target with no family named, is family 6 on the lab
+    # network. It was refused before any lookup while the lab carried IPv4 only; with the lab's IPv6 half up it connects
+    # with nmap's -6, behind a guard open to it alone, and no list scan runs.
+    ipv6_path(monkeypatch)
+    scanned_at_v6(docker, JUICE_V6)
+    sc, public = signed_lab(tmp_path)
+    result = run.execute(dict(SCAN, target=JUICE_V6), sc, public)
+    assert result.status == "done", result.reasons
+    (tool,) = docker.calls
+    assert "-sL" not in tool and result.argv[:2] == ["nmap", "-6"] and tool[-1] == JUICE_V6
+    assert docker.guards[0][:2] == (JUICE_V6, "knight-lab") and docker.resolve_guards == []
 
 
 def test_an_ipv6_call_runs_nmap_with_dash_6(verified, home, docker):
