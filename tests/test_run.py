@@ -4870,6 +4870,41 @@ def test_a_family_6_call_on_a_lab_name_is_refused_as_untested(verified, home, do
     assert cred._refused_since_renewal() == 0
 
 
+@needs_opa
+def test_a_family_6_call_never_reaches_the_early_plan_check(home, docker, quiet_host, tmp_path, monkeypatch):
+    # The read only commit check before the lookup's address is used runs for family 4 alone: a family 6 call is
+    # refused as untested before the claim, so no check of the plan, the chain or the window is asked for it.
+    world = world_of("203.0.113.7", "fd00::7")
+    sc, public, call = first_look(tmp_path, NAME, targets=(NAME, "203.0.113.0/24", "fd00::/64"), address_families=[4, 6])
+
+    def check(*args, **kwargs):
+        raise AssertionError("a family 6 call reached commit.check")
+
+    monkeypatch.setattr(run.commit, "check", check)
+    result = run.execute(dict(call, address_family=6), sc, public, prover=world.prover())
+    assert result.status == "refused" and result.reasons == [NO_IPV6_PATH], result.reasons
+    assert result.failure_class == "policy" and _calls()[-1]["family_untested"] is True
+    assert docker.calls == [] and _claims() == []
+
+
+def test_an_ipv6_address_target_with_no_family_named_is_family_6():
+    assert run.call_family({"target": "FD00::5."}) == (6, None)
+    assert run.call_family({"target": "fd00:20:30::5"}) == (6, None)
+    assert run.call_family({"target": "::ffff:10.20.0.5"}) == (4, None)
+
+
+def test_an_ipv6_lab_address_with_no_family_named_is_refused_as_untested(verified, home, docker, monkeypatch):
+    # A lab network can hold an IPv6 subnet (container.Docker._subnets reads it), and an address in it given as the
+    # target with no family named is family 6, so it is refused before any lookup as the lab carries IPv4 only.
+    allow_every_call(monkeypatch)
+    nets = [run.ipaddress.ip_network("172.18.0.0/16"), run.ipaddress.ip_network("fd00:20:30::/64")]
+    monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: nets)
+    result = run.execute(dict(SCAN, target="fd00:20:30::5"), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == ["'fd00:20:30::5' is a lab target, and the lab network carries IPv4 only, so a family 6 call on it is recorded untested"]
+    assert result.failure_class == "policy" and _calls()[-1]["family_untested"] is True
+    assert docker.calls == [] and docker.guard_events == [] and _claims() == []
+
+
 def _strip_a_signatures(query, resp):
     if query.question[0].rdtype == dns.rdatatype.A:
         resp.answer = [r for r in resp.answer if r.rdtype != dns.rdatatype.RRSIG]

@@ -683,9 +683,12 @@ test_self_owned_ipv6_ula_range_allowed if {
 	allowed_with(object.union(recon, {"target": "fd00::5", "embedded_ipv4": {"exact": [], "possible": ["0.0.0.5"]}}), s)
 }
 
+# The scope opens family 6 and the call carries its field, so the /120 limit is the one reason left.
 test_self_owned_ipv6_range_larger_than_120_denied if {
-	s := object.union(owned_scope(["fd00::/64"]), {"authorization": object.union(self_owned, {"owned": [{"range": "fd00::/64", "statement": "all of it"}]})})
-	not allowed_with(object.union(recon, {"target": "fd00::5"}), s)
+	s := object.union(six(owned_scope(["fd00::/64"])), {"authorization": object.union(self_owned, {"owned": [{"range": "fd00::/64", "statement": "all of it"}]})})
+	i := object.union(recon, {"target": "fd00::5", "embedded_ipv4": {"exact": [], "possible": ["0.0.0.5"]}})
+	not allowed_with(i, s)
+	reasons_with(i, s) == {"scope target \"fd00::/64\" is outside the self_owned limits (loopback, .lab.test, or an owned private range of /24 or smaller with its own statement)"}
 }
 
 # --- the example scope -------------------------------------------------------

@@ -138,6 +138,16 @@ test_a_malformed_address_families_reads_ipv4_only if {
 	}
 }
 
+# An unknown family on an IPv6 address target is that reason alone: the target is not read as the other family.
+test_an_unknown_family_on_an_ipv6_literal_gives_one_reason if {
+	s := both(["fd00::/64"])
+	every bad in [5, "6"] {
+		call := object.union(scan6("fd00::5"), {"address_family": bad})
+		not gi.allowed(call, s)
+		gi.reasons(call, s) == {unknown_msg(bad)}
+	}
+}
+
 test_an_address_family_other_than_4_or_6_is_refused if {
 	s := both(["juice-shop", "fd00::/64", "10.20.0.0/24"])
 	every bad in [5, 0, "4", "6", true, null, [6], {"family": 6}, 6.5] {
@@ -155,5 +165,20 @@ test_an_osint_call_gives_no_family_reason if {
 	every r in gi.reasons(call, s) {
 		not contains(r, "address family")
 		not contains(r, "address_family")
+	}
+}
+
+# Neither a known family of the other kind nor a family 6 call under a scope that leaves resolved_families out gives
+# an OSINT call a reason or makes its refusal the run's.
+test_an_osint_call_gives_no_family_reason_for_a_known_family if {
+	osint := {"engagement": "lab-001", "run_id": "r1", "lane": "osint", "tool": "crtsh"}
+	other := object.union(osint, {"target": "fd00::5", "address_family": 4})
+	unresolved := object.union(osint, {"target": "juice-shop", "address_family": 6})
+	every pair in [[other, both(["juice-shop"])], [unresolved, object.union(both(["juice-shop"]), {"excluded": ["tunnel"]})]] {
+		every r in gi.reasons(pair[0], pair[1]) {
+			not contains(r, "address family")
+			not contains(r, "address_family")
+		}
+		not gi.run_wide(pair[0], pair[1])
 	}
 }
