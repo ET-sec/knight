@@ -182,7 +182,7 @@ def test_a_family_6_nmap_call_reaches_the_lab_ipv6_address_and_records_it(lab6, 
 
 
 def test_naabu_finds_the_lab_ula_port(lab6, tmp_path):
-    # naabu 2.6.1 reads both families by default, so its family 6 arguments are none; this is the pin that it reaches an
+    # naabu 2.7.0 reads both families by default, so its family 6 arguments are none; this is the pin that it reaches an
     # IPv6 address as written and reports Juice Shop's port there.
     eng = livelab.engagement("ipv6-naabu")
     public, verified = signed6(tmp_path, eng)

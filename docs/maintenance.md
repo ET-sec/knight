@@ -99,7 +99,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `replay_send_seconds` | 20 | `replay/replay.py` `DEADLINE_SECONDS` |
 | `scrapling_version` | 0.4.15 | `crawler/requirements.in` |
 | `nmap_version` | 7.992 | `profiles/scout/nmap.yaml` `version` |
-| `naabu_version` | 2.6.1 | `profiles/scout/naabu.yaml` `version` |
+| `naabu_version` | 2.7.0 | `profiles/scout/naabu.yaml` `version` |
 | `zap_addons` | eleven | `zap/harden.py` `ADDONS` |
 | `juice_shop_version` | 20.3.0 | `lab/compose.yaml` |
 | `opa_version` | 1.21.2 | `src/knight/opa.py` `VERSION` |

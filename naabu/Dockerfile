@@ -17,7 +17,7 @@
 # keeps only the newest build of each package in a release branch, so when a
 # fix lands the old version disappears, this build fails loudly, and the pin
 # is raised by hand (docs/tools/scout.md, "Built images and their pins").
-FROM golang:1.26.9-alpine3.24@sha256:3082400e369fa24d5fc60bca20edab3f6d604e0c5a690ec66b295eff4dd87ade AS build
+FROM golang:1.26.10-alpine3.24@sha256:a2012b4a1d1f9f7e9f44e0d39b805a901e856b1dd80b4e6ee4338db547050308 AS build
 RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0"]
 WORKDIR /src
 COPY go.mod go.sum ./

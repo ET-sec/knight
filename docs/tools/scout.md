@@ -47,7 +47,7 @@ When nmap matches no product, it names the port from its port table (`method="ta
 
 ### naabu
 
-**What it does.** Fast open port discovery, from ProjectDiscovery. Version 2.6.1<!--fact:naabu_version--> (2026-05-05), MIT License [24][25]. It finds which ports answer and leaves service and version detection to another tool; its documentation describes it as designed to be used with other tools.
+**What it does.** Fast open port discovery, from ProjectDiscovery. Version 2.7.0<!--fact:naabu_version--> (2026-10-28), MIT License [24][25]. It finds which ports answer and leaves service and version detection to another tool; its documentation describes it as designed to be used with other tools.
 
 **Why this one.** nmap's Nmap Public Source License is unusual and has not had legal review for Knight (see the nmap license note above), so the lane should not depend on nmap alone. naabu finds open ports and hands them to nmap for service detection, which also shortens nmap runs on wide port lists. It comes from the same maintainer as subfinder and dnsx, so output formats line up. If the NPSL question ever went against Knight, naabu would keep port discovery working while a service detection replacement was chosen.
 
@@ -213,6 +213,6 @@ test_dnsx_class_is_recon if data.catalog.tools.dnsx.class == "recon"
 22. SSL Labs API v4 documentation: https://github.com/ssllabs/ssllabs-scan/blob/master/ssllabs-api-docs-v4.md
 23. Nmap Scripting Engine usage and categories: https://nmap.org/book/nse-usage.html
 24. naabu repository and license: https://github.com/projectdiscovery/naabu and https://github.com/projectdiscovery/naabu/blob/main/LICENSE.md
-25. naabu releases (v2.6.1, 2026-05-05): https://github.com/projectdiscovery/naabu/releases
+25. naabu releases (v2.7.0, 2026-10-28): https://github.com/projectdiscovery/naabu/releases
 26. RustScan repository and license: https://github.com/bee-san/RustScan
 27. masscan repository and license: https://github.com/robertdavidgraham/masscan
