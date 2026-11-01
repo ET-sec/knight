@@ -1515,9 +1515,13 @@ def _execute(
 
         def halt(why: str, cls: str, proc: subprocess.CompletedProcess[bytes] | None) -> Result:
             # A tool a halt, a lane stop or the run's own stop killed, or one that ran into the window end: what it
-            # wrote is stored, never parsed.
+            # wrote is stored, never parsed. A tool that declares `output` keeps nothing: its stream is trusted only once
+            # every frame verifies, and a killed tool never reaches a verified final frame, so storing what it wrote
+            # would put unverified tool bytes into evidence the chain vouches for. Its frames are never read either.
             result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=cls)
-            if proc is not None and proc.stdout:
+            if proc is not None and prof.output_manifest is not None:
+                extra["output"] = "framed"
+            elif proc is not None and proc.stdout:
                 result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout[: container.MAX_OUTPUT])
             result.record = write_record(result, extra)
             return result

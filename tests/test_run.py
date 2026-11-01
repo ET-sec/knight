@@ -2461,6 +2461,67 @@ def test_a_member_the_store_files_under_another_hash_is_knights_own_fault(monkey
         run.store_members("lab-001", [member])
 
 
+HALT_CANARY = b"knightcanary36halted"
+HALT_CAUSES = ["halt-file", "lane-stopped", "run-killed"]
+
+
+def _halt_while_the_tool_runs(monkeypatch, fake, cause, written):
+    """The tool writes `written` and exits 137, and `cause` stops the call while it runs; the keyword arguments for run.execute.
+
+    The halt's sweep is left out, so the fake's tool is not killed before it answers: Docker hands back what a killed
+    tool wrote before the kill, and this is that stream.
+    """
+    ran: list[bool] = []
+    fake.answers["nmap.service_scan"] = lambda r: ran.append(True) or (137, written, b"")
+    if cause == "halt-file":
+        monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+        fake.on_tool = lambda r: None if r.resolving else audit.halt("lab-001", "drill", "tester")
+        return {}
+    if cause == "lane-stopped":
+        return {"lane_stopped": lambda: LANE_STOP if ran else None}
+    return {"run_killed": lambda: (authorize.PROOF_STALE, "the owner's proof went stale") if ran else None}
+
+
+@pytest.mark.parametrize("cause", HALT_CAUSES)
+def test_a_halted_framed_call_stores_nothing_its_tool_wrote(verified, home, monkeypatch, cause):
+    # A framed stream is trusted only once every frame verifies, and a halted tool never reaches a verified final
+    # frame, so nothing of what it wrote is kept: the record says the output was framed and lists no member.
+    fake = _framed_nmap(monkeypatch)
+    written = fakebackend.framed([("scan.xml", MEMBER + HALT_CANARY)])
+    result = run.execute(dict(SCAN), verified[0], verified[2], **_halt_while_the_tool_runs(monkeypatch, fake, cause, written))
+    assert result.status == "halted", result.reasons
+    assert result.exit_code == 137 and result.evidence_sha256 is None
+    body = sealed.body(result.record)
+    assert body["output"] == "framed" and "members" not in body and "stderr_sha256" not in body
+    evidence = records.engagement_dir("lab-001") / "evidence"
+    assert not evidence.exists() or _files(evidence) == set()
+
+
+def test_a_framed_call_halted_at_the_window_end_records_as_before(verified, home, monkeypatch):
+    # A pin beside the test above: a window end halt hands `halt` no process, so the guard leaves its record as it was,
+    # with no `output` key and nothing stored.
+    fake = _framed_nmap(monkeypatch)
+    fake.hang = lambda r: not r.resolving
+    _seconds_before_the_window_end(monkeypatch, verified[0], 90)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "halted" and _calls()[-1]["cause"] == "window_closed", result.reasons
+    assert result.evidence_sha256 is None and "output" not in sealed.body(result.record)
+
+
+@pytest.mark.parametrize("cause", HALT_CAUSES)
+def test_a_halted_unwrapped_call_still_keeps_what_its_tool_wrote(verified, home, monkeypatch, cause):
+    # A pin beside the test above: a profile with no `output` key keeps what its halted tool wrote, as before, and its
+    # record names no `output`.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    written = NMAP_XML + HALT_CANARY
+    result = run.execute(dict(SCAN), verified[0], verified[2], **_halt_while_the_tool_runs(monkeypatch, fake, cause, written))
+    assert result.status == "halted", result.reasons
+    assert result.evidence_sha256 == hashlib.sha256(written).hexdigest()
+    assert sealed.evidence_bytes("lab-001", result.evidence_sha256) == written
+    assert "output" not in sealed.body(result.record)
+
+
 @pytest.mark.parametrize(("output", "status"), [(NMAP_XML, "done"), (b"<not-nmap/>", "failed")], ids=["parsed", "refused"])
 def test_the_run_record_names_the_parser(verified, home, monkeypatch, output, status):
     # The record names the parser that read the output, a call whose parse failed included; the chain entry covers it
