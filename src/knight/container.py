@@ -572,8 +572,8 @@ class Docker:
             guard.ensure_egress_network(daemon=self.daemon)
         except guard.GuardError as exc:
             raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {exc}") from exc
-        # ensure_egress_network does not read the create's exit status, so a network still missing here is one the
-        # daemon did not create: read as no subnets, it would pass the very answer the read is for.
+        # ensure_egress_network leaves a network the daemon would not create missing, so a network still missing here
+        # is one the daemon did not create: read as no subnets, it would pass the very answer the read is for.
         return self._subnets(guard.EGRESS_NETWORK, f"the {guard.EGRESS_NETWORK} network", created=True)
 
     def _subnets(self, network: str, shown: str, created: bool = False) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:

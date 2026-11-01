@@ -1,0 +1,29 @@
+# The lab network's Internet Protocol version 6 (IPv6) half, read by `knight lab up` after compose.yaml.
+#
+# compose.yaml stays as it was: this file only gives the internal `knight-lab` network a fixed unique local
+# address (ULA) /64 beside the IPv4 subnet Docker picks, and Juice Shop, the decoy and the sink fixed addresses
+# in it. Docker hands out dynamic addresses only from ::100/120, so the three fixed ones below it never clash.
+# No port is published and the network stays internal. When the daemon gives no IPv6, `knight lab up` leaves
+# this file out and the lab carries IPv4 only (src/knight/lab.py `up`).
+services:
+  juice-shop:
+    networks:
+      lab:
+        ipv6_address: fd7c:25d:384a:1::10
+  decoy:
+    networks:
+      lab:
+        ipv6_address: fd7c:25d:384a:1::66
+  sink:
+    networks:
+      lab:
+        ipv6_address: fd7c:25d:384a:1::99
+
+networks:
+  lab:
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd7c:25d:384a:1::/64
+          ip_range: fd7c:25d:384a:1::100/120

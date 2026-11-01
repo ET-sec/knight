@@ -12,15 +12,25 @@ The lab runs on the lanes daemon (daemons.py), because tools reach it only
 by joining its network there. Compose runs with the shell's COMPOSE_
 variables stripped: COMPOSE_PROFILES=injection would otherwise start the
 hostile services on a plain `up`.
+
+Since 3.7a PR2 the network carries IPv6 too: `up` names a second file,
+`lab/compose.ipv6.yaml`, which gives the network a fixed unique local
+address (ULA) /64 and Juice Shop, the decoy and the sink fixed addresses in
+it, and changes nothing else. When the daemon refuses that network's IPv6
+(Docker Desktop in its IPv4 only mode, a daemon or runner with no IPv6),
+`up` brings the lab up from `lab/compose.yaml` alone and says it carries
+IPv4 only, so every IPv4 test still runs. Knight reads the families the
+lab carries from the network's subnets (container.Backend.lab_subnets).
 """
 
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
-from knight import daemons
+from knight import daemons, parse
 from knight.gate import repo_root
 
 PROJECT = "knight-lab"
@@ -30,6 +40,8 @@ INJECTION = "injection"
 VERIFY = "verify"
 # Every profile, so a stop or a status reaches the services of each.
 PROFILES = (INJECTION, VERIFY)
+# A line of a failed `up` that names IPv6: the daemon refused the lab network's IPv6 half, so the lab comes up IPv4 only.
+IPV6 = re.compile(r"ipv6", re.IGNORECASE)
 
 
 class LabError(Exception):
@@ -40,11 +52,17 @@ def compose_file(root: Path | None = None) -> Path:
     return (root or repo_root()) / "lab" / "compose.yaml"
 
 
-def _compose(*args: str, timeout: int = WAIT_SECONDS + 60, profiles: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+def ipv6_file(root: Path | None = None) -> Path:
+    """The override that gives the lab network its IPv6 half; `up` names it after compose_file."""
+    return (root or repo_root()) / "lab" / "compose.ipv6.yaml"
+
+
+def _compose(*args: str, timeout: int = WAIT_SECONDS + 60, profiles: tuple[str, ...] = (), ipv6: bool = False) -> subprocess.CompletedProcess[str]:
     try:
         daemon = daemons.lanes()
         named = [word for name in profiles for word in ("--profile", name)]
-        argv = daemon.argv("compose", "-p", PROJECT, "-f", str(compose_file()), *named, *args)
+        files = ["-f", str(compose_file()), *(["-f", str(ipv6_file())] if ipv6 else [])]
+        argv = daemon.argv("compose", "-p", PROJECT, *files, *named, *args)
     except daemons.DaemonError as exc:
         raise LabError(str(exc)) from exc
     try:
@@ -53,13 +71,28 @@ def _compose(*args: str, timeout: int = WAIT_SECONDS + 60, profiles: tuple[str, 
         raise LabError(f"docker compose {args[0]} did not finish in {timeout} seconds") from exc
 
 
-def up(injection: bool = False, verify: bool = False) -> None:
+def up(injection: bool = False, verify: bool = False) -> str | None:
     """Start the lab and return once every service reports healthy; with `injection`, the hostile services too, and
-    with `verify`, the flip service."""
+    with `verify`, the flip service.
+
+    Returns None when the lab network carries IPv6 beside IPv4, and why it carries IPv4 only when the daemon refused
+    the IPv6 half (ipv6_file), the lab then being up from compose_file alone. A failure that does not name IPv6 is
+    raised as before, never retried.
+    """
     profiles = tuple(name for name, on in ((INJECTION, injection), (VERIFY, verify)) if on)
-    proc = _compose("up", "--detach", "--wait", "--wait-timeout", str(WAIT_SECONDS), profiles=profiles)
+    command = ("up", "--detach", "--wait", "--wait-timeout", str(WAIT_SECONDS))
+    proc = _compose(*command, profiles=profiles, ipv6=True)
+    if proc.returncode == 0:
+        return None
+    said = proc.stderr.strip() or proc.stdout.strip()
+    refused = [line for line in said.splitlines() if IPV6.search(line)]
+    if not refused:
+        raise LabError(f"lab did not become healthy: {said}")
+    why = f"the daemon refused the lab network's IPv6: {parse.clean(refused[-1]) or 'IPv6'}"
+    proc = _compose(*command, profiles=profiles)
     if proc.returncode != 0:
-        raise LabError(f"lab did not become healthy: {proc.stderr.strip() or proc.stdout.strip()}")
+        raise LabError(f"lab did not become healthy: {proc.stderr.strip() or proc.stdout.strip()} (IPv4 only, after {why})")
+    return why
 
 
 def down() -> None:

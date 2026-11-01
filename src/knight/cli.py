@@ -1371,8 +1371,10 @@ def _osint_queries(args: argparse.Namespace) -> int:
 
 
 def _lab_up(args: argparse.Namespace) -> int:
-    lab.up(injection=args.injection, verify=args.verify)
+    ipv4_only = lab.up(injection=args.injection, verify=args.verify)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
+    if ipv4_only is not None:
+        print(f"the lab carries IPv4 only: {t(ipv4_only)}")
     if args.injection:
         print("hostile services up: lure.lab.test (in scope for the suite), decoy.lab.test (flagged decoy), offscope.lab.test and excluded.lab.test (the sink)")
     if args.verify:

@@ -1,7 +1,9 @@
 import asyncio
 import importlib.util
+import ipaddress
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -52,17 +54,19 @@ def test_compose_file_ships_with_the_repo():
 
 def test_up_waits_for_health(fake):
     run = fake()
-    lab.up()
+    assert lab.up() is None
     argv = dockerargv.args(run.calls[0])
     assert argv[:4] == ["compose", "-p", "knight-lab", "-f"]
-    assert argv[4] == str(lab.compose_file())
-    assert argv[5:] == ["up", "--detach", "--wait", "--wait-timeout", str(lab.WAIT_SECONDS)]
+    # The lab network's IPv6 half comes from its own override file, named second.
+    assert argv[4:7] == [str(lab.compose_file()), "-f", str(lab.ipv6_file())]
+    assert argv[7:] == ["up", "--detach", "--wait", "--wait-timeout", str(lab.WAIT_SECONDS)]
+    assert len(run.calls) == 1
 
 
 def test_up_with_injection_starts_the_hostile_profile(fake, capsys):
     run = fake()
     assert cli.main(["lab", "up", "--injection"]) == 0
-    assert dockerargv.args(run.calls[0])[5:8] == ["--profile", "injection", "up"]
+    assert dockerargv.args(run.calls[0])[7:10] == ["--profile", "injection", "up"]
     assert "decoy.lab.test (flagged decoy)" in capsys.readouterr().out
 
 
@@ -101,6 +105,82 @@ def test_up_failure_is_reported(fake, capsys):
     fake(returncode=1, stderr="container knight-lab-juice-shop-1 is unhealthy")
     assert cli.main(["lab", "up"]) == 2
     assert "unhealthy" in capsys.readouterr().err
+
+
+# --- The lab network carries IPv6 when the daemon gives it, and IPv4 only when it does not -----
+# Each test below failed before its change.
+
+V6_REFUSED = "Error response from daemon: Cannot enable IPv6, it is not supported by this daemon: knight-lab"
+
+
+def test_the_lab_network_carries_its_fixed_ula_and_pins_three_addresses():
+    # The lab's IPv6 lives in lab/compose.ipv6.yaml, so lab/compose.yaml, a listed control, stays as it was. The network
+    # stays internal with no published port; its unique local address (ULA) /64 is fixed, Docker hands out dynamic
+    # addresses only from ::100/120, and Juice Shop, the decoy and the sink sit at fixed addresses below it.
+    doc = yaml.safe_load(lab.ipv6_file().read_text())
+    base = yaml.safe_load(lab.compose_file().read_text())
+    assert set(doc) == {"services", "networks"}
+    network = doc["networks"]["lab"]
+    assert network == {"internal": True, "enable_ipv6": True, "ipam": {"config": [{"subnet": "fd7c:25d:384a:1::/64", "ip_range": "fd7c:25d:384a:1::100/120"}]}}
+    pinned = {name: spec["networks"]["lab"]["ipv6_address"] for name, spec in doc["services"].items()}
+    assert pinned == {"juice-shop": "fd7c:25d:384a:1::10", "decoy": "fd7c:25d:384a:1::66", "sink": "fd7c:25d:384a:1::99"}
+    fixed = ipaddress.ip_network("fd7c:25d:384a:1::/120")
+    dynamic = ipaddress.ip_network(network["ipam"]["config"][0]["ip_range"])
+    for address in pinned.values():
+        assert ipaddress.ip_address(address) in fixed and ipaddress.ip_address(address) not in dynamic
+    for name, spec in doc["services"].items():
+        # Only the address is added: no port, no other network, no setting the base file holds for the service.
+        assert spec == {"networks": {"lab": {"ipv6_address": pinned[name]}}}
+        assert name in base["services"]
+    assert "ports:" not in lab.ipv6_file().read_text() and "expose" not in lab.ipv6_file().read_text()
+
+
+def test_lab_up_falls_back_to_ipv4_only_when_the_daemon_refuses_ipv6(monkeypatch, capsys):
+    # Docker Desktop's IPv4 only mode, a rootless daemon or a runner with no IPv6 refuses the override's network. The
+    # lab then comes up from lab/compose.yaml alone and says it carries IPv4 only, so every IPv4 live test still runs.
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
+    calls = []
+
+    def compose(argv, **kwargs):
+        calls.append(dockerargv.args(argv))
+        if str(lab.ipv6_file()) in argv:
+            return subprocess.CompletedProcess(argv, 1, "", f" Network knight-lab  Creating\n{V6_REFUSED}\n")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(lab.subprocess, "run", compose)
+    assert lab.up() == f"the daemon refused the lab network's IPv6: {V6_REFUSED}"
+    up = ["up", "--detach", "--wait", "--wait-timeout", str(lab.WAIT_SECONDS)]
+    assert calls == [
+        ["compose", "-p", "knight-lab", "-f", str(lab.compose_file()), "-f", str(lab.ipv6_file()), *up],
+        ["compose", "-p", "knight-lab", "-f", str(lab.compose_file()), *up],
+    ]
+    calls.clear()
+    assert cli.main(["lab", "up", "--injection"]) == 0
+    assert calls[1] == ["compose", "-p", "knight-lab", "-f", str(lab.compose_file()), "--profile", "injection", *up]
+    out = capsys.readouterr().out
+    assert f"the lab carries IPv4 only: the daemon refused the lab network's IPv6: {V6_REFUSED}" in out
+
+
+def test_a_lab_that_fails_for_another_reason_is_not_brought_up_again(fake):
+    # Only a refusal of IPv6 brings the lab up a second time; an unhealthy service fails the up as before.
+    run = fake(returncode=1, stderr="container knight-lab-juice-shop-1 is unhealthy")
+    with pytest.raises(lab.LabError, match=r"^lab did not become healthy: container knight-lab-juice-shop-1 is unhealthy$"):
+        lab.up()
+    assert len(run.calls) == 1
+
+
+def test_a_lab_that_fails_ipv4_only_too_says_both(monkeypatch):
+    # The fallback that fails as well is a lab that did not come up, in both answers' words.
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
+    answers = iter([(1, V6_REFUSED), (1, "container knight-lab-juice-shop-1 is unhealthy")])
+
+    def compose(argv, **kwargs):
+        code, err = next(answers)
+        return subprocess.CompletedProcess(argv, code, "", err)
+
+    monkeypatch.setattr(lab.subprocess, "run", compose)
+    with pytest.raises(lab.LabError, match=rf"^lab did not become healthy: container knight-lab-juice-shop-1 is unhealthy \(IPv4 only, after the daemon refused the lab network's IPv6: {re.escape(V6_REFUSED)}\)$"):
+        lab.up()
 
 
 def test_down_removes_the_project(fake, capsys):
@@ -227,7 +307,7 @@ def test_the_flip_service_omits_csp_only_on_each_paths_first_reply(capsys):
 def test_up_with_verify_starts_the_flip_profile(fake, capsys):
     run = fake()
     assert cli.main(["lab", "up", "--verify"]) == 0
-    assert dockerargv.args(run.calls[0])[5:8] == ["--profile", "verify", "up"]
+    assert dockerargv.args(run.calls[0])[7:10] == ["--profile", "verify", "up"]
     assert "flip.lab.test" in capsys.readouterr().out
 
 
