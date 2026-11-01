@@ -364,7 +364,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
 def _validate_output(output: Any, parsed: bool) -> None:
     """The output manifest: member name to `{max_bytes: N}`, each name by the frame name rule (frames.py).
 
-    container.MAX_OUTPUT is the ceiling on each cap; run.py checks it, since container.py imports this module.
+    run.py checks each cap, and the caps summed with their framing (frames.largest_stream), against the call's own cap
+    (binding.output_cap), never above container.MAX_OUTPUT, since container.py imports this module.
     """
     if not isinstance(output, dict) or not 1 <= len(output) <= frames.MAX_MEMBERS:
         raise ProfileError(f"output must map from 1 to {frames.MAX_MEMBERS} member names to their caps")
