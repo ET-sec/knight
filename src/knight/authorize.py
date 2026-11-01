@@ -146,6 +146,7 @@ import base64
 import copy
 import hashlib
 import ipaddress
+import itertools
 import json
 import platform
 import re
@@ -1997,9 +1998,12 @@ def host_ipv6_route() -> str | None:
     """The interface this machine's IPv6 default route leaves by, or None when it has none, read with no packet sent.
 
     On macOS from `route -n get -inet6 default`, which exits 1 with "not in table" when there is no such route, and on
-    Linux from `ip -6 route show default`, where only a line that starts with `default` is a route (an `unreachable
-    default` is none). Raises AuthorizationError when the routing table cannot be read, so the path judge refuses
-    rather than reading a failed read as an answer.
+    Linux from `ip -6 route show default`, where every line that starts with `default` is a route, and a line that
+    starts with a type that sends nothing (`unreachable`, `blackhole`, `prohibit` or `throw`) is none. The
+    interface is the route line's `dev`, or the first `nexthop ... dev` on the indented lines under a multipath route;
+    a route held by a nexthop object that names no device reads as `nhid N`, and one that names neither as `default`.
+    Raises AuthorizationError when the routing table cannot be read, so the path judge refuses rather than reading a
+    failed read as an answer.
     """
     system = platform.system()
     if system == "Darwin":
@@ -2012,10 +2016,19 @@ def host_ipv6_route() -> str | None:
         found = re.search(r"^\s*interface: (\S+)\s*$", shown, re.M)
         return found.group(1) if found else None
     if system == "Linux":
-        for line in _local("ip", "-6", "route", "show", "default").splitlines():
-            found = re.match(r"default .*\bdev (\S+)", line)
+        lines = _local("ip", "-6", "route", "show", "default").splitlines()
+        for at, line in enumerate(lines):
+            if not re.match(r"default(\s|$)", line):
+                continue
+            found = re.search(r"\bdev (\S+)", line)
             if found:
                 return found.group(1)
+            for nexthop in itertools.takewhile(lambda follow: follow[:1].isspace(), lines[at + 1:]):
+                found = re.match(r"\s+nexthop\b.*\bdev (\S+)", nexthop)
+                if found:
+                    return found.group(1)
+            held = re.search(r"\bnhid (\d+)", line)
+            return f"nhid {held.group(1)}" if held else "default"
         return None
     raise AuthorizationError(f"cannot read this machine's IPv6 default route on {system}; Knight reads it on macOS and Linux")
 

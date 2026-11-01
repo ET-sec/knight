@@ -2979,6 +2979,10 @@ destination: ::
        0         0         0         0         0         0      1500         0
 """
 LINUX_ROUTE_DEFAULT = "default via fe80::1 dev eth0 proto ra metric 100 expires 1798sec pref medium\n"
+# iproute2's multipath default: the route's own line names no device, and each nexthop under it names one.
+LINUX_MULTIPATH = ("default proto ra metric 1024 expires 1797sec pref medium\n"
+                   "\tnexthop via fe80::1 dev eth0 weight 1\n"
+                   "\tnexthop via fe80::2 dev eth1 weight 1\n")
 
 
 @pytest.mark.parametrize(("system", "argv", "shown", "route"), [
@@ -2988,7 +2992,21 @@ LINUX_ROUTE_DEFAULT = "default via fe80::1 dev eth0 proto ra metric 100 expires 
     ("Linux", "ip -6 route show default", LINUX_ROUTE_DEFAULT, "eth0"),
     ("Linux", "ip -6 route show default", "", None),
     ("Linux", "ip -6 route show default", "unreachable default dev lo proto kernel metric 4294967295 error -101 pref medium\n", None),
-])
+    # A multipath default names its interfaces on the nexthop lines under it, and one held by a nexthop
+    # object (nhid) may name none, so both read as no route and refused a call that had one. Every default line is now a
+    # route but one of a type that sends nothing.
+    ("Linux", "ip -6 route show default", LINUX_MULTIPATH, "eth0"),
+    ("Linux", "ip -6 route show default", "default nhid 30 proto ra metric 1024 pref medium\n", "nhid 30"),
+    ("Linux", "ip -6 route show default", "default nhid 12 via fe80::1 dev eth1 proto ra metric 1024 pref medium\n", "eth1"),
+    ("Linux", "ip -6 route show default", "default proto static metric 1024 pref medium\n", "default"),
+    ("Linux", "ip -6 route show default", "unreachable default dev lo metric 1024 pref medium\n" + LINUX_ROUTE_DEFAULT, "eth0"),
+    ("Linux", "ip -6 route show default", "blackhole default dev lo metric 1024 pref medium\n", None),
+    ("Linux", "ip -6 route show default", "prohibit default dev lo metric 1024 pref medium\n", None),
+    ("Linux", "ip -6 route show default", "throw default metric 1024 pref medium\n", None),
+    ("Linux", "ip -6 route show default", "blackhole default metric 1024 pref medium\n\tnexthop via fe80::1 dev eth0 weight 1\n", None),
+], ids=["mac", "mac-no-interface", "mac-not-in-table", "linux", "linux-none", "linux-unreachable", "linux-multipath", "linux-nhid",
+        "linux-nhid-dev", "linux-no-dev", "linux-unreachable-then-default", "linux-blackhole", "linux-prohibit", "linux-throw",
+        "linux-blackhole-nexthop"])
 def test_the_host_ipv6_route_is_read_without_a_packet(monkeypatch, system, argv, shown, route):
     # Nothing read whether this machine has an IPv6 default route, so a family 6 call off the lab could only be refused.
     # The route is read from the routing table by a read only command, as this machine's addresses are, and no packet
