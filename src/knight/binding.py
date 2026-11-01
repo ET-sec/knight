@@ -28,14 +28,20 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
 - `isolation`: the isolation class the call runs under;
 - `network_mode`: the mode's kind and, for a one-port profile, the port its
   typed input names; never the address, which the gate approves later;
-- `limits`: memory, processes, processors, the in-memory /tmp and the most
-  stdout Knight keeps, as the container runs with them (container.py
-  container_argv). Where a profile names no memory or process limit, the
+- `limits`: memory, processes, processors and the in-memory /tmp as the
+  container runs with them (container.py container_argv), and the most
+  stdout Knight keeps. Where a profile names no memory or process limit, the
   hash reads DEFAULT_MEMORY and DEFAULT_PIDS below, copies of the literals
   container_argv passes, and CPUS is a copy of its processor count.
   container_argv keeps its own literals: a changed default there moves no
   hash until the copy here follows it, and tests/test_binding.py fails
-  while the two differ;
+  while the two differ. The most stdout is the catalog entry's
+  `max_output_mb` key (read by `max_output_mb` below), a whole number of
+  mebibytes (MiB) from 1 to the harness's cap, container.MAX_OUTPUT, and
+  that cap when the entry names none; a malformed value is a BindingError,
+  so the call is refused before the gate. The key lives in `limits` only,
+  never in `catalog` too. The container still keeps up to the harness's cap
+  until slice 3.6 reads the key;
 - `capabilities`: the ones the profile adds.
 
 The mapping carries `format: knight-exec/1`, so a later shape never hashes
@@ -150,12 +156,23 @@ def members(
             "pids": str(prof.data.get("pids", DEFAULT_PIDS)),
             "cpus": CPUS,
             "tmp_mb": prof.tmp_mb,
-            # A stand-in: Knight keeps at most container.MAX_OUTPUT bytes of stdout for every tool. Pull request 2
-            # of slice 3.4 swaps it for the catalog's max_output_mb key.
-            "max_output_mb": container.MAX_OUTPUT // MIB,
+            "max_output_mb": max_output_mb(tool, entry),
         },
         "capabilities": list(prof.data.get("capabilities") or []),
     }
+
+
+def max_output_mb(tool: str, entry: dict[str, Any]) -> int:
+    """The most stdout, in MiB, Knight keeps of a call to the tool: the entry's `max_output_mb`, or the harness's cap
+    (container.MAX_OUTPUT) when it names none. Raises BindingError for a value that is not a whole number from 1 to
+    that cap; a bool is not a whole number here."""
+    cap = container.MAX_OUTPUT // MIB
+    if "max_output_mb" not in entry:
+        return cap
+    value = entry["max_output_mb"]
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= cap:
+        raise BindingError(f"{tool} max_output_mb {value!r} must be a whole number of MiB from 1 to {cap}")
+    return value
 
 
 def projection(tool: str, entry: dict[str, Any], catalog_profile: str | None) -> dict[str, Any]:

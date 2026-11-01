@@ -52,6 +52,11 @@
 #         source and nmap, whose list scan looks lab names up for other tools,
 #         run only under runc, so scripts/check_repo.py refuses any other
 #         minimum on them, and their profile files name no other class.
+# max_output_mb: optional whole number, the most stdout, in mebibytes (MiB),
+#         Knight keeps of a call to the tool; 64 (the harness cap,
+#         container.MAX_OUTPUT) when absent, and never above it. It is part of
+#         exec_sha256, so a change ends approvals of the tool. The container
+#         still keeps up to the harness cap until slice 3.6 reads the key.
 # code:   optional folder in this repository holding an in-house tool's code
 #         and the image Knight builds from it (for example osint/).
 # osint:  for a source in the osint lane (docs/osint.md, decision 0018):

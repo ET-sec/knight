@@ -101,6 +101,8 @@ EDITS = {
     "resolver_profile_byte": lambda root, mp: append(root / "profiles" / "scout" / "nmap.yaml", "# a comment\n"),
     "resolver_image_build_file": lambda root, mp: append(root / "nmap" / "Dockerfile", "# rebuilt\n"),
     "max_output_mb": lambda root, mp: mp.setattr(container, "MAX_OUTPUT", 32 * 1024 * 1024),
+    # The catalog's own cap, read into limits once and never into the projection, so it carries no catalog_ prefix.
+    "max_output_mb_key": lambda root, mp: set_entry(root, "zap", "max_output_mb", 32),
     "isolation_class": lambda root, mp: mp.setattr(binding, "ISOLATION", "gvisor"),
     "network_mode_kind": lambda root, mp: mp.setattr(binding, "NETWORK_MODE", "none"),
     "catalog_class": lambda root, mp: set_entry(root, "zap", "profiles", {"baseline": "exploit", "active": "exploit"}),
@@ -184,6 +186,37 @@ def test_each_input_gives_one_hash_of_its_own(root, tmp_path):
     assert len(set(hashes.values())) == len(hashes), hashes
 
 
+def test_an_absent_max_output_mb_hashes_the_harness_cap(root):
+    # No catalog entry sets the key, so every hash keeps the value it had while limits held the harness cap as a
+    # stand-in, and an entry that names the cap itself hashes as one that names nothing.
+    members = binding.members("web", "zap", "baseline", {}, root=root)
+    assert members["limits"]["max_output_mb"] == container.MAX_OUTPUT // binding.MIB == 64
+    stand_in = {**members, "limits": {**members["limits"], "max_output_mb": container.MAX_OUTPUT // binding.MIB}}
+    assert zap(root) == binding.digest(stand_in)
+    before = zap(root)
+    set_entry(root, "zap", "max_output_mb", 64)
+    assert zap(root) == before
+    set_entry(root, "zap", "max_output_mb", 1)
+    assert binding.members("web", "zap", "baseline", {}, root=root)["limits"]["max_output_mb"] == 1
+    assert set(binding.members("web", "zap", "baseline", {}, root=root)["catalog"]) == CATALOG_KEYS
+
+
+@pytest.mark.parametrize("value", [0, -1, 65, True, "64", 1.5, None], ids=["zero", "negative", "over-the-cap", "bool", "string", "fraction", "null"])
+def test_a_malformed_max_output_mb_is_refused(root, value):
+    set_entry(root, "zap", "max_output_mb", value)
+    with pytest.raises(binding.BindingError, match=r"^zap max_output_mb .* must be a whole number of MiB from 1 to 64$"):
+        zap(root)
+
+
+def test_the_max_output_mb_ceiling_is_the_harness_cap(root, monkeypatch):
+    # The ceiling is container.MAX_OUTPUT read at call time, not a typed 64.
+    set_entry(root, "zap", "max_output_mb", 33)
+    assert binding.members("web", "zap", "baseline", {}, root=root)["limits"]["max_output_mb"] == 33
+    monkeypatch.setattr(container, "MAX_OUTPUT", 32 * binding.MIB)
+    with pytest.raises(binding.BindingError, match="from 1 to 32$"):
+        zap(root)
+
+
 def test_the_isolation_member_is_the_profiles_class(root):
     # Slice 3.3: the class the profile names is the class the call runs under, so the hash holds it; a profile that
     # names none hashes the default, and no shipped profile names one, so no plan or approval goes stale.
@@ -260,7 +293,9 @@ def same_as_the_container(members, loaded, monkeypatch):
     limits = members["limits"]
     assert (limits["memory"], limits["pids"], limits["cpus"]) == (flag("--memory"), flag("--pids-limit"), flag("--cpus"))
     assert f"size={limits['tmp_mb']}m" in flag("--tmpfs")
-    assert limits["max_output_mb"] * 1024 * 1024 == container.MAX_OUTPUT
+    # The catalog entry's own cap when it names one, the harness's otherwise; the container keeps up to the harness's
+    # until slice 3.6 reads the key.
+    assert limits["max_output_mb"] == tools.catalog().get(tool, {}).get("max_output_mb", container.MAX_OUTPUT // binding.MIB)
     assert members["capabilities"] == [cmd[i + 1] for i, a in enumerate(cmd) if a == "--cap-add"]
 
 

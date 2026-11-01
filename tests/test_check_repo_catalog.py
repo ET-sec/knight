@@ -254,6 +254,33 @@ def test_isolation_min_must_be_a_known_class(check, minimum):
     assert errors == [f"catalog: nmap isolation_min {minimum!r} must be one of runc, gvisor and vm"]
 
 
+@pytest.mark.parametrize("value", [0, -1, 65, True, "64", 1.5, None], ids=["zero", "negative", "over-the-cap", "bool", "string", "fraction", "null"])
+def test_max_output_mb_must_be_a_whole_number_of_mib_up_to_the_cap(check, value):
+    # binding.members refuses the same values, so a call to the tool is refused before the gate.
+    errors = check(lambda t: t["zap"].update(max_output_mb=value))
+    assert errors == [f"catalog: zap max_output_mb {value!r} must be a whole number of MiB from 1 to 64"]
+
+
+@pytest.mark.parametrize("value", [1, 64])
+def test_max_output_mb_from_1_to_64_passes(check, value):
+    assert check(lambda t: t["zap"].update(max_output_mb=value)) == []
+
+
+def test_the_max_output_mb_ceiling_is_read_from_the_container_module(check, tmp_path):
+    # The checker cannot import knight.container where the repo-checks job runs, so it reads MAX_OUTPUT from the
+    # module's source, never a typed 64.
+    from knight import binding, container
+
+    assert check.mod.max_output_mb() == container.MAX_OUTPUT // binding.MIB
+    fake = tmp_path / "container.py"
+    fake.write_text("MAX_OUTPUT = 32 * 1024 * 1024\n", encoding="utf-8")
+    check.mod.CONTAINER_MODULE = fake
+    assert check(lambda t: t["zap"].update(max_output_mb=32)) == []
+    assert check(lambda t: t["zap"].update(max_output_mb=33)) == ["catalog: zap max_output_mb 33 must be a whole number of MiB from 1 to 32"]
+    fake.write_text("MAX_OUTPUT = 2 ** 26\n", encoding="utf-8")
+    assert check.mod.max_output_mb() == 64
+
+
 # The tests below failed before check_catalog held the osint sources and the lab-name resolver to runc.
 
 

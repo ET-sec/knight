@@ -167,6 +167,33 @@ NEVER_CAPS = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN"})
 CAP_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 # The isolation classes a catalog entry's isolation_min may name, weakest first (src/knight/profile.py ISOLATION_CLASSES).
 ISOLATION_CLASSES = ("runc", "gvisor", "vm")
+# The harness's cap on a tool's output (src/knight/container.py MAX_OUTPUT), the ceiling on a catalog entry's
+# max_output_mb. The repo-checks job installs no runtime, so the checker cannot import knight.container and reads the
+# value from the module's source instead of typing it.
+CONTAINER_MODULE = Path(__file__).resolve().parent.parent / "src/knight/container.py"
+MIB = 1024 * 1024
+
+
+def _whole(node: ast.AST) -> int:
+    """A whole-number constant, or a product or power of them, as MAX_OUTPUT is written."""
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        return _whole(node.left) * _whole(node.right)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+        return int(_whole(node.left) ** _whole(node.right))
+    raise ValueError(f"{CONTAINER_MODULE.name}: MAX_OUTPUT must be a product of whole numbers")
+
+
+def max_output_mb() -> int:
+    """container.MAX_OUTPUT in MiB, read from the module's source."""
+    tree = ast.parse(CONTAINER_MODULE.read_text(encoding="utf-8"), filename=str(CONTAINER_MODULE))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["MAX_OUTPUT"]:
+            return _whole(node.value) // MIB
+    raise ValueError(f"{CONTAINER_MODULE.name}: no MAX_OUTPUT assignment")
+
+
 # The lane and tool whose list scan looks a lab name up for every profile with no resolve step of its own
 # (src/knight/binding.py RESOLVER). Its resolve container runs only under runc (run.resolve), so the tool and its
 # profile file stay runc.
@@ -262,6 +289,12 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
             errors.append(f"catalog: {name} is an osint source, and the osint lane runs every source under runc, so its isolation_min must be runc, not {minimum}")
         elif minimum != "runc" and name == RESOLVER[1]:
             errors.append(f"catalog: {name} {RESOLVES}, so its isolation_min must be runc, not {minimum}")
+        # The most stdout Knight keeps of a call to the tool; binding.members refuses the same values, so a call is
+        # refused before the gate.
+        if "max_output_mb" in t:
+            most, cap = t["max_output_mb"], max_output_mb()
+            if isinstance(most, bool) or not isinstance(most, int) or not 1 <= most <= cap:
+                errors.append(f"catalog: {name} max_output_mb {most!r} must be a whole number of MiB from 1 to {cap}")
         # A profile file's class and build folder must agree with the catalog: the gate classes from the catalog,
         # the harness reads the file (the rootless rule, the image), and the two must never drift.
         for lane in t["lanes"]:
