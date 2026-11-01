@@ -262,7 +262,7 @@ test_a_possible_carried_address_meets_single_addresses_only if {
 
 	# The excluded 10.20.0.16/28 is a range, so it does not meet a possible member.
 	gi.allowed(scan6(nat64_17, carried), base)
-	every ex in ["10.20.0.17", "10.20.0.17/32", "10.20.0.17/032", "::ffff:10.20.0.17", "::ffff:10.20.0.17/128"] {
+	every ex in ["10.20.0.17", "10.20.0.17/32", "10.20.0.17/032", "::ffff:10.20.0.17", "::ffff:10.20.0.17/128", "::ffff:10.20.0.17/0128"] {
 		s := object.union(base, {"excluded": [ex]})
 		not gi.allowed(scan6(nat64_17, carried), s)
 		gi.reasons(scan6(nat64_17, carried), s) == {carried_msg(target_who(nat64_17), "may carry", "10.20.0.17", "is excluded")}
@@ -304,7 +304,7 @@ test_a_carried_decoy_stops_the_lane if {
 
 test_an_ipv6_target_range_wider_than_48_refuses_the_scope if {
 	ula := {"exact": [], "possible": ["0.0.0.5"]}
-	every wide in ["fd00::/47", "FD00::/047", "2001:db8::/32", "::/0", "::ffff:0:0/0", "::ffff:0:0/2", "::ffff:a00:0/8"] {
+	every wide in ["fd00::/47", "FD00::/047", "2001:db8::/32", "::/0", "::ffff:0:0/0", "::ffff:0:0/2", "::ffff:a00:0/8", "fd00::/47."] {
 		s := in_scope(["juice-shop", "10.20.0.0/24", "fd00:1::/48", wide], {})
 
 		# An IPv4 call under the scope is refused too, and the refusal is the run's.

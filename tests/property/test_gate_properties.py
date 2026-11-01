@@ -647,7 +647,7 @@ def test_the_ipv6_rules_match_the_reference() -> None:
 
 
 def test_an_ipv4_mapped_spelling_of_a_range_wider_than_48_is_wide_in_the_reference() -> None:
-    for wide in ("::ffff:0:0/0", "::ffff:0:0/2", "::ffff:a00:0/8", "::ffff:10.0.0.0/8"):
+    for wide in ("::ffff:0:0/0", "::ffff:0:0/2", "::ffff:a00:0/8", "::ffff:10.0.0.0/8", "fd00::/47."):
         assert not ref.ipv6_targets_narrow({"targets": ["10.20.0.0/24", wide]}), wide
     # A mapped range of /96 or narrower is an IPv4 range, which the cap leaves alone.
     assert ref.ipv6_targets_narrow({"targets": ["10.20.0.0/24", "::ffff:a14:0/120", "::ffff:0:0/96"]})

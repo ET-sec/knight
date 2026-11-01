@@ -125,7 +125,7 @@ test_family_6_needs_resolved_families_when_names_are_excluded if {
 		not gi.allowed(call, object.union(s, {"resolved_families": [4, 6, 6]}))
 
 		# An excluded address needs no lookup, and a family 4 call needs none either.
-		gi.allowed(call, object.union(both(["juice-shop", "fd00::/64"]), {key: ["fd00::99", "fd00:1::/64"]}))
+		gi.allowed(call, object.union(both(["juice-shop", "fd00::/64"]), {key: ["fd00::99", "fd00:1::/64", "FD00::99", "fd00:1::/64."]}))
 		gi.allowed(gi.at("juice-shop", "10.20.0.5"), object.union(both(["juice-shop", "10.20.0.0/24"]), {key: ["tunnel"]}))
 	}
 }
