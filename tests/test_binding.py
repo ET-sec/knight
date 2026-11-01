@@ -282,6 +282,41 @@ def test_every_runnable_profile_hashes_without_docker(monkeypatch, lane, tool, p
     assert HEX.fullmatch(binding.exec_sha256(lane, tool, prof, inputs_for(lane, tool, prof)))
 
 
+# The exec_sha256 of every runnable profile with the inputs `inputs_for` gives it. An edit to a profile, a key of its
+# catalog entry the hash holds, guard/, a build folder or a default in binding.py moves a value here, so the change
+# shows in review; the commit that makes the edit re-records the file and names the keys that moved.
+GOLDEN = ROOT / "tests" / "fixtures" / "binding" / "exec_sha256.json"
+
+
+def golden_key(lane: str, tool: str, prof: str | None) -> str:
+    return "/".join(part for part in (lane, tool, prof) if part)
+
+
+def golden_json(hashes: dict[str, str]) -> str:
+    return json.dumps(hashes, indent=2, sort_keys=True) + "\n"
+
+
+def test_golden_hashes_for_every_profile():
+    now = {golden_key(*call): binding.exec_sha256(*call, inputs_for(*call)) for call in runnable()}
+    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    moved = sorted(k for k in recorded.keys() | now.keys() if recorded.get(k) != now.get(k))
+    assert not moved, (
+        f"exec_sha256 moved for {', '.join(moved)}. If the edit is meant, write this to {GOLDEN.relative_to(ROOT)} "
+        f"and name the moved keys in the commit:\n{golden_json(now)}"
+    )
+    assert GOLDEN.read_text(encoding="utf-8") == golden_json(now), "write the file with sorted keys, a two-space indent and a trailing newline"
+    assert all(HEX.fullmatch(v) and v != "e" * 64 for v in now.values())
+
+
+def test_every_profile_file_has_a_golden_row():
+    covered = set()
+    for key in json.loads(GOLDEN.read_text(encoding="utf-8")):
+        lane, tool, *prof = key.split("/")
+        covered.add(profile.read(lane, tool, None, prof[0] if prof else None)[1])
+    files = {p.relative_to(ROOT).as_posix() for p in (ROOT / "profiles").rglob("*.yaml")}
+    assert files and files <= covered, f"no golden row for {sorted(files - covered)}"
+
+
 def same_as_the_container(members, loaded, monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
     tool = loaded.data["tool"]
