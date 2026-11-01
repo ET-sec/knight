@@ -175,17 +175,24 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
     # Slice 2.1 is merged, so verified members are sealed under its key today; no row says they wait for it.
     gap, effect, closed = _row_with(rows, "slice 2.1's engagement key")
     assert "decision 0022" in effect and "stores nothing" in effect
-    assert "pull request 2" in closed
+    # The guard for a framed halt and the streamed store are built, so the row names neither as
+    # open; the capture that streams, and the wrapper, are pull request 3.
+    assert "halted framed call keeps nothing" in effect and "as a stream" in effect
+    assert "is the exception" not in effect and "as one blob" not in effect and "no member is sealed as it arrives" not in effect
+    assert "pull request 3" in closed and "pull request 2" not in closed
     for _gap, row_effect, row_closed in rows:
         assert "until 2.1" not in row_effect + row_closed and "today's store" not in row_effect, _gap
     # A bake fetches nothing, so its base must already be on the daemon.
     gap, effect, closed = _row_with(rows, "must already be on")
     for phrase in ("`images.bake`", "knight-re", "`RUN`", "`--pull=false`", "fetches nothing"):
         assert phrase in effect, f"the bake row does not say {phrase!r}"
-    assert closed
+    assert "pull request 3" in closed and "pull request 2" not in closed
+    # The wrapper that kills a tool whose harness died is pull request 3 too.
+    gap, effect, closed = _row_with(rows, "keeps running and keeps its one approved address")
+    assert "pull request 3" in closed and "wrapper" in closed
     # No image emits frames until the wrapper lands, which holds while no profile declares an output manifest.
     gap, effect, closed = _row_with(rows, "until the wrapper lands")
-    assert "`output`" in effect and "`unwrapped`" in effect and "pull request 2" in closed
+    assert "`output`" in effect and "`unwrapped`" in effect and "pull request 3" in closed and "pull request 2" not in closed
     declaring = sorted(
         str(path.relative_to(ROOT)) for path in (ROOT / "profiles").rglob("*.yaml") if "output" in (yaml.safe_load(path.read_text()) or {})
     )
@@ -210,6 +217,9 @@ def test_threat_model_names_frames_at_b5_and_the_evidence_store() -> None:
     assert len(b5) == 1 and "frames" in b5[0], "row B5 does not say frames"
     evidence = [line for line in text.splitlines() if line.startswith("| Evidence store and audit chain |")]
     assert len(evidence) == 1 and "frames" in evidence[0], "the evidence store row does not say frames"
+    # A halted framed call keeps nothing, and members are sealed as a stream.
+    assert "as one blob" not in evidence[0] and "halted framed call keeps nothing" in evidence[0]
+    assert "as a stream" in evidence[0]
 
 
 def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_they_leave_open() -> None:
