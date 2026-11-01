@@ -4,6 +4,7 @@ import errno
 import hashlib
 import os
 import json
+import re
 import shutil
 import signal
 from decimal import Decimal
@@ -2153,17 +2154,21 @@ def test_the_rule_and_profile_files_are_merged_by_path(tmp_path, monkeypatch):
 
 def test_a_missing_profiles_folder_is_a_plan_error(tmp_path, monkeypatch):
     root = policy_root(tmp_path, monkeypatch)
+    # The whole message, since the test's own folder name holds the word profiles.
+    message = f"cannot read the profiles folder profiles in {root}: it is missing or not a folder"
     shutil.rmtree(root / "profiles")
-    with pytest.raises(plan.PlanError, match=r"profiles"):
+    with pytest.raises(plan.PlanError, match=f"^{re.escape(message)}$"):
         plan.policy_sha256()
     (root / "profiles").write_text("not a folder")
-    with pytest.raises(plan.PlanError, match=r"profiles"):
+    with pytest.raises(plan.PlanError, match=f"^{re.escape(message)}$"):
         plan.policy_sha256()
 
 
+@pytest.mark.parametrize("dangling", [False, True], ids=["to-a-file", "dangling"])
 @pytest.mark.parametrize("link", ["profiles/scout/nmap.yaml", "profiles/scout", "profiles", "profiles/scout/notes.txt"])
-def test_a_symbolic_link_under_profiles_is_a_plan_error(tmp_path, monkeypatch, link):
-    # A link could hash bytes from outside the profiles folder, or hide a profile the folder never held.
+def test_a_symbolic_link_under_profiles_is_a_plan_error(tmp_path, monkeypatch, link, dangling):
+    # A link could hash bytes from outside the profiles folder, or hide a profile the folder never held; a link to
+    # nothing is refused too, rather than read as no file.
     root = policy_root(tmp_path, monkeypatch)
     real = tmp_path / "elsewhere"
     if (root / link).exists():
@@ -2171,6 +2176,10 @@ def test_a_symbolic_link_under_profiles_is_a_plan_error(tmp_path, monkeypatch, l
     else:
         real.write_text("x")
     (root / link).symlink_to(real)
+    if dangling and real.is_dir():
+        shutil.rmtree(real)
+    elif dangling:
+        real.unlink()
     with pytest.raises(plan.PlanError, match=rf"symbolic link.*{link}"):
         plan.policy_sha256()
 

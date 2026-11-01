@@ -125,6 +125,9 @@ def test_decision_0021_records_approval_2_and_0013_notes_it():
         assert named in adr, named
     for named in ("`standing_unexpiring`", "`max_output_mb`", "`artifact_proofs`", "tests/fixtures/binding/exec_sha256.json", "`profiles/`", "slice 2.3"):
         assert named in adr, named
+    # Words added later, none of them in the proposed record.
+    for named in ("`binding.max_output_mb`", "`scope.HARNESS_FIELDS`", "A standing entry past its `expires` covers nothing", "8. **Golden hashes and the policy hash.**"):
+        assert named in adr, named
     assert "Note, 2026-10-31: slice 3.3 pull request 1 settled" in adr
     index = (decisions / "README.md").read_text()
     row = next(line for line in index.splitlines() if line.startswith("| [0021](0021-approval-2.md) |"))

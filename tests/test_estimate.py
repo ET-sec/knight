@@ -458,6 +458,11 @@ def test_the_estimate_reads_a_time_as_the_gate_does():
         "2027-12-31T23:59:59+23:60", "2027-12-31T23:59:59+25:00", "2027-12-31T23:59:59+23:61", "2027-12-31T23:59:59.Z",
         "2262-04-11T23:47:16Z", "2262-04-11T23:47:17Z", "1677-09-21T00:12:44Z", "1677-09-21T00:12:43Z",
         "0001-01-01T00:00:00Z", "2027-12-31t23:59:59z", "2027-12-31", "2027-12-31 23:59:59Z",
+        # The first and last nanosecond a signed 64-bit number holds, and one past each.
+        "1677-09-21T00:12:43.145224192Z", "2262-04-11T23:47:16.854775807Z", "1677-09-21T00:12:43.145224191Z",
+        "2262-04-11T23:47:16.854775808Z",
+        # The zone letter is upper case alone, and nothing may follow the zone.
+        "2027-12-31T23:59:59z", "2027-12-31T23:59:59Zjunk",
     ]
     ran = subprocess.run(
         [*opa.argv(), "eval", "--format", "json", "--stdin-input", "{s: time.parse_rfc3339_ns(s) | some s in input}"],
