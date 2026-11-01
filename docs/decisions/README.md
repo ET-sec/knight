@@ -33,6 +33,7 @@ Acronyms: architecture decision record (ADR), open source intelligence (OSINT), 
 | [0033](0033-legal-hold-close-and-backups.md) | A legal hold set by the audit chain and lifted only by a signed release, a signed `knight engagement close` that writes a fact and then shreds the engagement's key and stores, a list of what close cannot reach, and the store kept out of Time Machine | Proposed, slice 2.1 built |
 | [0037](0037-capture-witness.md) | An independent packet capture witnesses the lab tests: a root tcpdump on the CI runner's own network namespace, outside every container and outside Knight's code, judged against the verified chain per call, with the halt timed from the capture, two controls and stated limits | Accepted, slice 1.8 built |
 | [0039](0039-failure-classes.md) | Every refusal names its failure class, one of nine from the system design with two reserved and one not yet written; the run credential and the injection pause count only by it, and a gate error is infrastructure only when a pinned health question fails too | Proposed, slice 1.6 built |
+| [0041](0041-framed-output-sha256-inputs-and-bake.md) | Tool output crosses into the harness in checked frames bounded per call, `sha256` inputs are pinned by hash, and images on knight-re are baked from COPY only Dockerfiles | Proposed, slice 3.6 pull requests 1 and 2 built |
 
 ## Format
 

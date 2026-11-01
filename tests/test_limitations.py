@@ -210,6 +210,30 @@ def test_decision_0039_notes_output_manifest_as_a_tool_failure() -> None:
     assert "`parsers.FieldError`" in notes  # slice 3.5's note stays beside it
 
 
+def test_decision_0041_records_frames_inputs_and_the_bake() -> None:
+    """ADR 0041 exists as proposed, names what slice 3.6 built, is listed in the index, and decisions 0021 and 0022
+    carry a dated note that points to it."""
+    decisions = ROOT / "docs" / "decisions"
+    name = "0041-framed-output-sha256-inputs-and-bake.md"
+    adr = (decisions / name).read_text()
+    assert adr.startswith("# 0041: ")
+    assert re.search(r"(?m)^Status: proposed, 2026-11-01\. Slice 3\.6 pull requests 1 and 2 built; the in-image wrapper is pull request 3\.$", adr)
+    for heading in ("## Context", "## Decision", "## Alternatives considered", "## Consequences"):
+        assert heading in adr, heading
+    for named in ("`output_manifest`", "`max_output_mb`", "`images.bake`", "`records.store_stream`", "stores none of what its tool wrote"):
+        assert named in adr, named
+    assert "Open question" not in adr and "NNNN" not in adr
+    index = (decisions / "README.md").read_text()
+    row = next(line for line in index.splitlines() if line.startswith(f"| [0041]({name}) |"))
+    assert row.endswith("| Proposed, slice 3.6 pull requests 1 and 2 built |")
+    assert index.index("[0039]") < index.index("[0041]") < index.index("## Format")
+    for other, says in (("0021-approval-2.md", "`max_output_mb`"), ("0022-evidence-sealed-per-engagement.md", "`evidence.Writer`")):
+        notes = (decisions / other).read_text().split("## Notes", 1)[1]
+        note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-01:") and f"]({name})" in line]
+        assert len(note) == 1, f"{other} holds no note of 2026-11-01 that points to decision 0041"
+        assert says in note[0]
+
+
 def test_threat_model_names_frames_at_b5_and_the_evidence_store() -> None:
     """docs/threat-model.md: trust boundary row B5 and the evidence store asset row each say frames."""
     text = (ROOT / "docs" / "threat-model.md").read_text()
