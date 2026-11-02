@@ -257,7 +257,7 @@ Retention, transfer, model provider use, legal hold, destruction and incident ha
 ### 5.3 How an auditor verifies a claim
 
 1. **Read the status.** A capability is present only when the [roadmap](roadmap.md) milestone table and the [README](../README.md) say it is built and a named test runs in CI.
-2. **Run the tests.** From a clone, with Python 3.11<!--fact:python_min--> or later and the OPA 1.21.2<!--fact:opa_version--> release binary on your path, as CI installs it:
+2. **Run the tests.** From a clone, with Python 3.11<!--fact:python_min--> or later and the OPA 1.22.0<!--fact:opa_version--> release binary on your path, as CI installs it:
 
    ```sh
    opa test policy catalog examples/scope -v

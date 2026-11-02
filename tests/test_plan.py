@@ -1968,11 +1968,11 @@ def test_a_gate_opa_that_cannot_be_named_stops_the_plan(home, tmp_path, keys, mo
     from knight import gate
 
     def unnamed():
-        raise plan.opa.OpaError("no OPA 1.21.2 is installed; run knight opa install")
+        raise plan.opa.OpaError("no OPA 1.22.0 is installed; run knight opa install")
 
     monkeypatch.setattr(plan.gate, "ask", lambda call, verified, **k: gate.Decision(True, []))
     monkeypatch.setattr(plan.opa, "identity", unnamed)
-    with pytest.raises(plan.PlanError, match="the gate's OPA cannot be named: no OPA 1.21.2 is installed"):
+    with pytest.raises(plan.PlanError, match="the gate's OPA cannot be named: no OPA 1.22.0 is installed"):
         plan.make("lab-001", signed(tmp_path, keys), keys[1])
 
 def test_the_policy_hash_changes_with_the_policy(tmp_path, monkeypatch):

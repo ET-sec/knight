@@ -42,24 +42,24 @@ from pathlib import Path
 from knight import approval, paths
 from knight.scope import ScopeError
 
-VERSION = "1.21.2"
-# (sys.platform, machine) to {release asset: SHA-256}, from each asset's .sha256 file in the v1.21.2 release.
+VERSION = "1.22.0"
+# (sys.platform, machine) to {release asset: SHA-256}, from each asset's .sha256 file in the v1.22.0 release.
 # No Windows build is pinned. On darwin_arm64 the static and the plain asset are the same file.
 SHA256 = {
     ("darwin", "amd64"): {
-        "opa_darwin_amd64": "4bd9627845899723add7d2dae1bdf97407b2c56fc8d4d15895c6de9c3aa64fec",
+        "opa_darwin_amd64": "d1a328755979da41a888663a99421ecaf3e94be15b095e9ab1a86be5ddcc90ea",
     },
     ("darwin", "arm64"): {
-        "opa_darwin_arm64": "e358121f0d96a41103499d878184e493cc5ab10956f98e835089b9de0ac2de62",
-        "opa_darwin_arm64_static": "e358121f0d96a41103499d878184e493cc5ab10956f98e835089b9de0ac2de62",
+        "opa_darwin_arm64": "41af6de872b3cb1d17eb604779489c83dd9bf377737873f9866814501df6e2d1",
+        "opa_darwin_arm64_static": "41af6de872b3cb1d17eb604779489c83dd9bf377737873f9866814501df6e2d1",
     },
     ("linux", "amd64"): {
-        "opa_linux_amd64": "6cfd797fba23e1ce91f0fabd57c92a8a15d47502c5ac4d603aa31c21e4df5314",
-        "opa_linux_amd64_static": "830ab11f61ffec760b5e19db0d7ad02bf037e13f5ef4d665faeaf17632177527",
+        "opa_linux_amd64": "ab4d4f59b3f2e64bfc8b4bde7a1eeb2eb08480dffea685b4bd8297c553769a3a",
+        "opa_linux_amd64_static": "791790254c598a942eb140959bcec9a47f844535a632fd01d11d870ba2a47047",
     },
     ("linux", "arm64"): {
-        "opa_linux_arm64": "5a97b4f52196da05d21497e7700074f705f25c1d71aa8d7faa20957b4855ba57",
-        "opa_linux_arm64_static": "ed13bb8647b8a81e1f11741dd18babe02aced7a304314bd6bf8007793b6d4ff1",
+        "opa_linux_arm64": "f7d146c4338e70d9090b5e0b46e25d185f59e85793ae443f0178ee6acaf0764b",
+        "opa_linux_arm64_static": "62f64100c5db155a7499c14668a5a453feb7d94221736e12c7d759c0f46fc585",
     },
 }
 RELEASES = "https://github.com/open-policy-agent/opa/releases/download/"

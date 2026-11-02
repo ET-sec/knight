@@ -61,16 +61,16 @@ def test_opa_named_outside_the_opa_module_is_an_error(tree):
 
 def test_a_workflow_opa_version_that_differs_from_opa_py_is_an_error(tree):
     mod = tree({
-        "src/knight/opa.py": 'VERSION = "1.21.2"\n',
-        ".github/workflows/a.yml": workflow("1.21.2", "1.20.0"),
-        ".github/workflows/b.yml": workflow("1.21.2"),
+        "src/knight/opa.py": 'VERSION = "1.22.0"\n',
+        ".github/workflows/a.yml": workflow("1.22.0", "1.20.0"),
+        ".github/workflows/b.yml": workflow("1.22.0"),
         ".github/workflows/c.yml": f"name: c\non: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: {SETUP_OPA}\n",
     })
     errors: list[str] = []
     mod.check_opa_versions(errors)
     assert errors == [
-        ".github/workflows/a.yml: job a installs OPA 1.20.0 with setup-opa, and src/knight/opa.py VERSION is 1.21.2",
-        ".github/workflows/c.yml: job a installs OPA with setup-opa and no version, and src/knight/opa.py VERSION is 1.21.2",
+        ".github/workflows/a.yml: job a installs OPA 1.20.0 with setup-opa, and src/knight/opa.py VERSION is 1.22.0",
+        ".github/workflows/c.yml: job a installs OPA with setup-opa and no version, and src/knight/opa.py VERSION is 1.22.0",
     ]
 
 

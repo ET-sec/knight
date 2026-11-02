@@ -102,7 +102,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `naabu_version` | 2.7.0 | `profiles/scout/naabu.yaml` `version` |
 | `zap_addons` | eleven | `zap/harden.py` `ADDONS` |
 | `juice_shop_version` | 20.3.0 | `lab/compose.yaml` |
-| `opa_version` | 1.21.2 | `src/knight/opa.py` `VERSION` |
+| `opa_version` | 1.22.0 | `src/knight/opa.py` `VERSION` |
 | `gitleaks_version` | 8.30.1 | `.github/workflows/ci.yml` |
 | `python_min` | 3.11 | `pyproject.toml` |
 | `package_version` | 0.0.1 | `pyproject.toml` `project.version` |

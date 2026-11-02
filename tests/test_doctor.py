@@ -34,7 +34,7 @@ def test_doctor_never_runs_an_opa_on_path_and_installs_nothing(tmp_path, monkeyp
     marker = tmp_path / "ran"
     fake = tmp_path / "path" / "opa"
     fake.parent.mkdir()
-    fake.write_text(f"#!/bin/sh\ntouch '{marker}'\necho 'Version: 1.21.2'\n")
+    fake.write_text(f"#!/bin/sh\ntouch '{marker}'\necho 'Version: 1.22.0'\n")
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
     check = doctor.opa()
@@ -55,7 +55,7 @@ def test_doctor_reports_the_installed_opa_and_the_root_the_gate_reads():
 
 def test_gate_tests_run_the_installed_opa_with_an_empty_environment(monkeypatch):
     runs = []
-    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.22.0", *a])
 
     def run(argv, timeout=30, env=None, cwd=None):
         runs.append((argv, env))
@@ -65,7 +65,7 @@ def test_gate_tests_run_the_installed_opa_with_an_empty_environment(monkeypatch)
     assert doctor.gate_tests() == doctor.Check("gate tests", doctor.OK, "PASS: 121/121")
     root = gate.repo_root()
     tests = sorted(str(p) for p in (root / "policy").glob("*_test.rego"))
-    assert runs == [(["/installed/opa-1.21.2", "test", str(root / "policy" / "gate.rego"), str(root / "catalog" / "tools.yaml"),
+    assert runs == [(["/installed/opa-1.22.0", "test", str(root / "policy" / "gate.rego"), str(root / "catalog" / "tools.yaml"),
                      *tests, str(root / "examples" / "scope" / "lab.yaml")], {})]
     monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc("FAIL: 1/121\n", 1))
     assert doctor.gate_tests().status == doctor.FAIL
@@ -94,7 +94,7 @@ def test_gate_tests_load_the_catalog_by_its_named_file_only(tmp_path, monkeypatc
     root = gate_root(tmp_path / "repo")
     (root / "catalog" / "zz_test.rego").write_text("package planted_test\n\nimport rego.v1\n\ntest_planted if true\n")
     runs = []
-    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.22.0", *a])
     monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, env=None, cwd=None: runs.append(argv) or proc("PASS: 1/1\n"))
     doctor.gate_tests(root)
     assert runs and str(root / "catalog") not in runs[0]
@@ -119,7 +119,7 @@ def test_an_installed_bundle_runs_its_policy_tests_by_name(tmp_path, monkeypatch
     root = gate_root(tmp_path / "_resources", git=False)
     (root / "policy" / "zz.rego").write_text("package knight.gate\n")
     monkeypatch.setattr(gate, "_installed_bundle", lambda r: r == root)
-    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.22.0", *a])
     runs = []
     monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, env=None, cwd=None: runs.append(argv) or proc("PASS: 1/1\n"))
     assert doctor.gate_tests(root).status == doctor.OK
@@ -130,7 +130,7 @@ def test_an_installed_bundle_runs_its_policy_tests_by_name(tmp_path, monkeypatch
 def test_gate_tests_fail_on_a_root_the_gate_refuses_as_untracked(tmp_path, monkeypatch):
     # doctor ran the gate tests on a root git cannot list, and reported ok where every gate.ask call is refused.
     root = gate_root(tmp_path / "plain", git=False)
-    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.22.0", *a])
     monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: pytest.fail(f"OPA ran on a root the gate refuses: {argv!r}"))
     check = doctor.gate_tests(root)
     assert check.status == doctor.FAIL
@@ -140,22 +140,22 @@ def test_gate_tests_fail_on_a_root_the_gate_refuses_as_untracked(tmp_path, monke
 
 def test_gate_tests_refuse_a_root_with_a_colon_and_run_opa_in_a_private_folder(tmp_path, monkeypatch):
     # OPA reads `a:b` as a data prefix and a path, so doctor ran tests from a folder relative to its working directory.
-    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.22.0", *a])
     runs = []
     real_run = subprocess.run
 
     def run(argv, **kw):
         runs.append((argv, kw))
-        return proc("PASS: 1/1\n") if argv[0] == "/installed/opa-1.21.2" else real_run(argv, **kw)
+        return proc("PASS: 1/1\n") if argv[0] == "/installed/opa-1.22.0" else real_run(argv, **kw)
 
     monkeypatch.setattr(doctor.subprocess, "run", run)
     root = tmp_path / "k:evil"
     check = doctor.gate_tests(root)
     assert check.status == doctor.FAIL and str(root) in check.detail and '":"' in check.detail
-    assert not any(argv[0] == "/installed/opa-1.21.2" for argv, _ in runs)
+    assert not any(argv[0] == "/installed/opa-1.22.0" for argv, _ in runs)
     monkeypatch.chdir(tmp_path)
     doctor.gate_tests(gate.repo_root())
-    cwd = next(kw.get("cwd") for argv, kw in runs if argv[0] == "/installed/opa-1.21.2")
+    cwd = next(kw.get("cwd") for argv, kw in runs if argv[0] == "/installed/opa-1.22.0")
     assert cwd is not None and Path(cwd) != tmp_path and not Path(cwd).exists()
 
 
