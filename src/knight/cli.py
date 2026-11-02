@@ -22,6 +22,7 @@ run`, `knight verify` and `knight osint run` start a container.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -35,6 +36,8 @@ from pathlib import Path
 from typing import Any
 
 import getpass
+
+from cryptography.exceptions import InvalidSignature
 
 from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, paths, plan, profile, ranges, reconcile, records, report, run, scope, tools, verifier
 from knight.output import terminal as t
@@ -243,15 +246,19 @@ def _sign(args: argparse.Namespace) -> int:
             shown = None
         else:
             print("\n".join(t(line) for line in lines))
-    # scope.sign reads the file again, so what it signed is held to what was shown: the file is read once more after
-    # sign returns, and on a change what sign wrote is undone, a file it made removed and a file it replaced put back.
+    # scope.sign reads the file again, so what it signed is held to what was shown: the signature it wrote must verify
+    # over the bytes shown, with the public half of the key that signed, and the file read once more after sign returns
+    # must still be them. A file swapped before sign's read and put back after it fails the first. On either, what sign
+    # wrote is undone, a file it made removed and a file it replaced put back.
     written = (scope.signature_path(path), scope.passkey_path(path)) if shown is not None else ()
     before = {p: p.read_bytes() if p.exists() else None for p in written}
     out = scope.sign(path, Path(args.key), _signer(args), change_approvers=args.change_approvers)
     if shown is not None:
         try:
             same = scope.canonical_bytes(scope.load(path)) == shown
-        except scope.ScopeError:
+            signature = base64.b64decode(scope.signature_path(path).read_text(encoding="ascii").strip(), validate=True)
+            scope._private_key(Path(args.key)).public_key().verify(signature, shown)
+        except (scope.ScopeError, OSError, ValueError, InvalidSignature):
             same = False
         if not same:
             for p, old in before.items():

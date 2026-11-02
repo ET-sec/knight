@@ -659,6 +659,48 @@ def test_a_swap_puts_back_a_signature_that_was_there_before(lab, keys, capsys, m
     scope.verify(lab, keys[1])
 
 
+# R1 review: the signature written is held to the bytes shown. Failed before: the check read the file again after
+# scope.sign, so a scope swapped before sign's own read and put back before that check was signed unseen.
+def test_a_scope_swapped_and_put_back_around_its_signing_is_not_signed(lab, keys, capsys, monkeypatch):
+    real = scope.sign
+    shown = lab.read_text()
+
+    def swap_and_back(path, *args, **kwargs):
+        _with_targets(path, ["203.0.113.0/16"])
+        out = real(path, *args, **kwargs)
+        path.write_text(shown)
+        return out
+
+    monkeypatch.setattr(scope, "sign", swap_and_back)
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    assert capsys.readouterr().err.startswith(f"refuse: {lab} changed while it was signed")
+    assert not scope.signature_path(lab).exists() and not scope.passkey_path(lab).exists()
+    # A signature that was there before is put back.
+    monkeypatch.setattr(scope, "sign", real)
+    _sign_out(lab, keys, capsys)
+    before = scope.signature_path(lab).read_bytes()
+    monkeypatch.setattr(scope, "sign", swap_and_back)
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    assert scope.signature_path(lab).read_bytes() == before
+    scope.verify(lab, keys[1])
+
+
+# R1 review: an IPv4-mapped range at /96 or narrower reads as its IPv4 network, as the gate reads it. Failed before:
+# a mapped range read as IPv6 outside global unicast, so private, with no width or never-connect flag.
+def test_an_ipv4_mapped_range_reads_as_its_ipv4_network():
+    assert scope.target_lines({"targets": ["::ffff:192.0.0.0/112", "::ffff:0:0/96", "::ffff:169.254.169.0/120"]}) == [
+        "target ::ffff:192.0.0.0/112: read as 192.0.0.0/16, 65,536 addresses, public",
+        "target ::ffff:0:0/96: read as 0.0.0.0/0, 4,294,967,296 addresses, public, wider than /16, holds addresses on the never-connect list "
+        "(this network, loopback, link-local, multicast or reserved, a cloud metadata address, Docker Desktop's host network, AS112 anycast, "
+        "the 6to4 relay anycast)",
+        "target ::ffff:169.254.169.0/120: read as 169.254.169.0/24, 256 addresses, private, on the never-connect list (link-local)",
+    ]
+    # A bare mapped address was folded to IPv4 already, and a range wider than the mapped /96 stays IPv6.
+    assert scope.target_lines({"targets": ["::ffff:169.254.169.254", "::/80"]})[0] == "target ::ffff:169.254.169.254: 1 address, private, on the never-connect list (link-local)"
+    assert "read as" not in scope.target_lines({"targets": ["::/80"]})[0]
+
+
 # 3A/10 repair: a scope with a malformed field shows no summary and goes to scope.sign as it is. Failed before: the
 # summary iterated `targets: 5` and knight scope sign ended in a TypeError traceback.
 def test_a_scope_whose_targets_is_not_a_list_shows_no_summary(lab, keys, capsys):

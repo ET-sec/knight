@@ -234,8 +234,10 @@ def target_lines(scope: dict[str, Any]) -> list[str]:
     for IPv4 or `wider than /48` for IPv6, and the never-connect rows it sits
     in or holds. Private means wholly inside special-purpose space that is not
     globally routable (`_special`); a range that holds any global address is
-    public. A hostname gets no line, and targets that are not a list get none.
-    Nothing here touches the network or a registry.
+    public. An IPv4-mapped range at /96 or narrower is read as the IPv4 network
+    it maps, as the gate reads it, and its line says so. A hostname gets no
+    line, and targets that are not a list get none. Nothing here touches the
+    network or a registry.
     """
     targets = scope.get("targets")
     lines: list[str] = []
@@ -246,7 +248,11 @@ def target_lines(scope: dict[str, Any]) -> list[str]:
             net = ipaddress.ip_network(addresses.canonical(entry.lower().rstrip(".")), strict=False)
         except (ValueError, addresses.AddressError):
             continue
-        flags = [_count(net.num_addresses), "private" if _special(net) else "public"]
+        flags = []
+        if isinstance(net, ipaddress.IPv6Network) and net.subnet_of(addresses.MAPPED) and net.network_address.ipv4_mapped is not None:
+            net = ipaddress.IPv4Network((net.network_address.ipv4_mapped, net.prefixlen - 96))
+            flags.append(f"read as {net}")
+        flags += [_count(net.num_addresses), "private" if _special(net) else "public"]
         widest = 16 if net.version == 4 else 48
         if net.prefixlen < widest:
             flags.append(f"wider than /{widest}")

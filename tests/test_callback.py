@@ -9,6 +9,7 @@ record withdrew, never counts. All names and numbers here are fictional.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from datetime import UTC, datetime, timedelta
@@ -59,6 +60,7 @@ def test_a_callback_record_is_signed_and_chained(tmp_path):
     assert entry["kind"] == callback.KIND == "authority_check"
     said = json.loads(entry["data"]["statement"])
     assert said == {
+        "kind": "knight.authority_check.v1",
         "engagement": "eng-1",
         "summary_sha256": authorize.summary_sha256(verified),
         "letter_sha256": "a" * 64,
@@ -160,7 +162,7 @@ def test_a_later_not_confirmed_record_withdraws(tmp_path):
 
 def forge(verified, signature) -> dict:
     """The data of an `authority_check` entry that says everything a confirming record says, signed by `signature(statement)`."""
-    said = {"engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64, "authority_check": FIELDS, "operator": "op", "time": audit._now()}
+    said = {"kind": callback.STATEMENT, "engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64, "authority_check": FIELDS, "operator": "op", "time": audit._now()}
     statement = json.dumps(said, sort_keys=True)
     return {"operator": "op", "summary_sha256": said["summary_sha256"], "statement": statement, "signature": signature(statement.encode()),
             "signer": {"kind": passkey.ED25519}, "fields": dict(FIELDS)}
@@ -312,3 +314,54 @@ def test_knight_authorize_callback_end_to_end(tmp_path, capsys):
     assert cli.main([*argv, "--outcome", "not_confirmed"]) == 0
     assert "did not confirm" in capsys.readouterr().out
     assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
+
+
+# Each test below failed before its fix.
+
+
+def test_a_withdrawal_under_another_summary_of_the_letter_withdraws_every_summary(tmp_path):
+    # The callback confirms the authority of the letter's signer, a fact about the letter and the engagement. Failed
+    # before: a not_confirmed counted only for the summary it was recorded against, so a copy of an older scope ran on.
+    path, key, pub = signed(tmp_path, letter())
+    first = scope.verify(path, pub)
+    record(key, pub, first)
+    wider, _, _ = signed(tmp_path, letter(targets=("app.example.test", "www.example.test")), name="wider.yaml")
+    second = scope.verify(wider, pub)
+    assert authorize.summary_sha256(second) != authorize.summary_sha256(first)
+    withdrawn = record(key, pub, second, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+    for verified in (first, second):
+        assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == withdrawn["seq"]
+        assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
+    assert "did not confirm the signer's authority" in callback.standing(audit.entries("eng-1"), first, pub)["reason"]
+    assert World().prover(public_key=pub).attach(first, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
+    # A confirmation counts only for its own summary, and only when its call came after every withdrawal of the letter.
+    record(key, pub, second, when="2026-10-13T09:00:00+00:00")
+    assert callback.standing(audit.entries("eng-1"), first, pub)["confirmed"] is False
+    assert callback.standing(audit.entries("eng-1"), second, pub)["confirmed"] is True
+    record(key, pub, first, when="2026-10-13T08:00:00+00:00")
+    assert callback.standing(audit.entries("eng-1"), first, pub)["confirmed"] is False
+    again = record(key, pub, first, when="2026-10-13T10:00:00+00:00")
+    assert callback.standing(audit.entries("eng-1"), first, pub) == {"confirmed": True, "entry": again["seq"], "at": "2026-10-13T10:00:00+00:00"}
+    # A withdrawal under another letter's scope withdraws nothing of this letter.
+    other, _, _ = signed(tmp_path, letter(letter_sha256="b" * 64), name="other.yaml")
+    record(key, pub, scope.verify(other, pub), outcome="not_confirmed", when="2026-10-14T08:00:00+00:00")
+    assert callback.standing(audit.entries("eng-1"), first, pub)["confirmed"] is True
+
+
+@pytest.mark.parametrize("tagged", [False, True], ids=["as-signed", "with-the-tag"])
+def test_a_scope_signature_never_reads_as_a_callback_record(tmp_path, tagged):
+    # The operator's key also signs scopes, over sorted JSON, and scope.sign checks no schema. Failed before: a scope
+    # that carried the callback's keys, once signed, could be appended as a confirmed callback record.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    crafted = {**letter(), "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64, "authority_check": dict(FIELDS),
+               "time": "2026-10-12T09:31:00+00:00", **({"kind": callback.STATEMENT} if tagged else {})}
+    other, _, _ = signed(tmp_path, crafted, name="crafted.yaml")
+    statement = scope.canonical_bytes(scope.load(other)).decode()
+    signature = base64.b64decode(scope.signature_path(other).read_text())
+    scope._public_key(pub).verify(signature, statement.encode())
+    audit.append("eng-1", callback.KIND, {"operator": "op", "summary_sha256": authorize.summary_sha256(verified), "statement": statement,
+                                          "signature": signature.hex(), "signer": {"kind": passkey.ED25519}, "fields": dict(FIELDS)})
+    assert callback.held(audit.entries("eng-1"), verified, pub) is None
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
+    assert World().prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False

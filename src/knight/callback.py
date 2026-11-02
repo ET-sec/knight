@@ -7,17 +7,21 @@ the answer with `knight authorize callback` (`record`): who confirmed it and the
 where it is published, when, over which channel, and whether the authority was confirmed.
 
 The record is one `authority_check` entry in the engagement's audit chain, signed as `audit.acknowledge` signs a lifted
-pause: the operator's key signs a statement that binds the engagement, the hash of the scope's summary (the part the
-owner's record covers, letter_sha256 among it), the letter's hash, the fields, the operator and the time; when the
+pause: the operator's key signs a statement that names its purpose (STATEMENT) and binds the engagement, the hash of the
+scope's summary (the part the owner's record covers, letter_sha256 among it), the letter's hash, the fields, the
+operator and the time; when the
 scope lists passkey approvers a passkey signs the same statement, held to the scope's `approval_signers`. The entry
 holds the statement, the signature, the signer (never the passkey assertion) and the fields, which are kept as the
 operator entered them.
 
 `held` reads it back from a verified read of the chain: of the `authority_check` entries that the operator's key signed
-for this engagement and this summary, the one whose signed `when` is latest, compared as instants, wherever it sits in
-the chain. A record of a later call that did not confirm withdraws an earlier confirmation, and a copy of an older
-confirmation appended after it never brings that back; when two records give the same time, the one that did not
-confirm decides, so a tie never confirms. A record for another summary (a scope changed since) counts for nothing.
+for this engagement and this letter, the confirmations for this summary and the withdrawals for any summary, the one
+whose signed `when` is latest, compared as instants, wherever it sits in the chain. The callback confirms the authority
+of the letter's signer, so a record of a later call that did not confirm withdraws an earlier confirmation of every
+summary of the letter, and a copy of an older confirmation appended after it never brings that back; when two records
+give the same time, the one that did not confirm decides, so a tie never confirms. A confirmation for another summary
+(a scope changed since) counts for nothing here. A statement without the purpose, or with any key a record does not
+write, counts for nothing, so a scope the same key signed never reads as a callback.
 `standing` turns that into what the harness writes for the gate under `authorization.authority_check`
 (authorize.Prover.attach): letter mode runs only while it says confirmed. Internal and self_owned mode need no
 callback, and admin mode waives nothing.
@@ -37,6 +41,10 @@ from knight import audit
 from knight.anchor import AnchorError
 
 KIND = "authority_check"
+# The purpose a callback statement names, and the keys it holds, exactly: the operator's key signs scopes too, so a scope
+# that carried the callback's keys, or this purpose, still never reads as a callback record (_signed).
+STATEMENT = "knight.authority_check.v1"
+STATEMENT_KEYS = frozenset(("kind", "engagement", "summary_sha256", "letter_sha256", "authority_check", "operator", "time"))
 FIELDS = ("confirmed_by", "title", "called_by", "number", "published_at", "when", "channel", "outcome")
 CHANNELS = ("voice", "video", "in_person", "other")
 OUTCOMES = ("confirmed", "not_confirmed")
@@ -148,7 +156,7 @@ def record(
         raise CallbackError(f"a phone callback is recorded only in letter mode; this scope's authorization mode is {auth.get('mode')!r}")
     checked = validate(fields)
     summary = summary_sha256(verified_scope)
-    said = {"engagement": engagement, "summary_sha256": summary, "letter_sha256": auth.get("letter_sha256"), "authority_check": checked, "operator": operator, "time": audit._now()}
+    said = {"kind": STATEMENT, "engagement": engagement, "summary_sha256": summary, "letter_sha256": auth.get("letter_sha256"), "authority_check": checked, "operator": operator, "time": audit._now()}
     statement = json.dumps(said, sort_keys=True).encode()
     signature = _private_key(private_key).sign(statement)
     try:
@@ -185,7 +193,10 @@ def _instant(value: Any) -> datetime | None:
 
 
 def _signed(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] | None:
-    """The statement of an `authority_check` entry the operator's key signed for `engagement`, whose data says what it says; None otherwise."""
+    """The statement of an `authority_check` entry the operator's key signed for `engagement`, whose data says what it says; None otherwise.
+
+    The statement must name the purpose STATEMENT and hold exactly STATEMENT_KEYS, so nothing else the key signed counts.
+    """
     data = entry.get("data")
     if not isinstance(data, dict):
         return None
@@ -195,7 +206,9 @@ def _signed(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] 
         said = json.loads(statement)
     except Exception:  # noqa: BLE001 - a record that does not verify says nothing
         return None
-    if not isinstance(said, dict) or said.get("engagement") != engagement or entry.get("engagement") != engagement:
+    if not isinstance(said, dict) or said.get("kind") != STATEMENT or set(said) != STATEMENT_KEYS:
+        return None
+    if said.get("engagement") != engagement or entry.get("engagement") != engagement:
         return None
     fields = said.get("authority_check")
     if not isinstance(fields, dict) or fields.get("outcome") not in OUTCOMES or data.get("fields") != fields:
@@ -214,8 +227,10 @@ def _key(public_key: Path | None) -> Any:
 
 
 def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """The record signed for this engagement and summary whose signed `when` is latest, and the last in the chain signed for this engagement at all.
+    """The record that decides for this summary, and the last in the chain signed for this engagement at all.
 
+    The one whose signed `when` is latest of the confirmations for this summary and the withdrawals (not_confirmed) for
+    any summary of this engagement's letter: a withdrawal is about the letter's signer, so it holds for every summary.
     The signed time decides, never the place in the chain, so an older record appended again later decides nothing.
     On the same time a record that did not confirm wins over one that did, and of two alike the later in the chain.
     """
@@ -234,22 +249,24 @@ def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any) -> t
         if said is None:
             continue
         newest_any = entry
-        if said["summary_sha256"] != summary or said.get("letter_sha256") != letter:
-            continue
         fields = said["authority_check"]
+        withdrawal = fields["outcome"] != CONFIRMED
+        if said.get("letter_sha256") != letter or (said["summary_sha256"] != summary and not withdrawal):
+            continue
         at = _instant(fields["when"])
         if at is None:  # _signed returns only a statement whose `when` is a time
             continue
-        rank = (at, fields["outcome"] != CONFIRMED)
+        rank = (at, withdrawal)
         if latest is None or rank >= latest:
             found, latest = entry, rank
     return found, newest_any
 
 
 def held(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path | None) -> dict[str, Any] | None:
-    """The `authority_check` entry the operator's key signed for this engagement and this scope's summary that decides, or None.
+    """The `authority_check` entry the operator's key signed for this engagement that decides for this scope's summary, or None.
 
-    The one whose signed `when` is latest; on the same time, one that did not confirm.
+    The one whose signed `when` is latest of the confirmations for this summary and the withdrawals for any summary of
+    the letter; on the same time, one that did not confirm.
 
     `entries` must come from a verified read of the chain. Without the operator's key (None, a file that cannot be read,
     or one the anchor does not pin) no record counts.
@@ -268,7 +285,8 @@ def standing(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: P
 
     `{"confirmed": True, "entry": seq, "at": when}` while the record that decides for this summary (`held`) confirms the signer's
     authority, else `{"confirmed": False, "reason": ...}` saying why: no key, a key that cannot be used, no record, a
-    record only for another summary, or a record that did not confirm. `entries` must come from a verified read.
+    record only for another summary, or a record that did not confirm, for this summary or another of the letter.
+    `entries` must come from a verified read.
     """
     from knight.authorize import summary_sha256
 
@@ -288,5 +306,6 @@ def standing(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: P
         return {"confirmed": False, "reason": f"the audit chain holds no phone callback record for this scope's summary {summary} signed with the operator's key"}
     fields = found["data"]["fields"]
     if fields["outcome"] != CONFIRMED:
-        return {"confirmed": False, "reason": f"the phone callback recorded at audit chain entry {found['seq']} did not confirm the signer's authority"}
+        elsewhere = "" if found["data"]["summary_sha256"] == summary_sha256(scope) else ", recorded for another summary of the same letter, and a withdrawal holds for every summary of the letter"
+        return {"confirmed": False, "reason": f"the phone callback recorded at audit chain entry {found['seq']} did not confirm the signer's authority{elsewhere}"}
     return {"confirmed": True, "entry": found["seq"], "at": fields["when"]}
