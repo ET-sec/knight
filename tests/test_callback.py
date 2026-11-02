@@ -322,6 +322,37 @@ def _callback_argv(path, key, pub):
             "--channel", "voice", "--outcome", "confirmed"]
 
 
+def test_the_callback_command_says_calls_are_refused_only_when_its_withdrawal_decides(tmp_path, capsys):
+    # R2 review: a not_confirmed record always printed that letter mode calls are refused from now on, though the
+    # record with the latest signed call time decides (callback.held). Failed before: an older call that did not
+    # confirm printed it while a later confirmation still let the calls run.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+
+    def call(outcome: str, when: str) -> str:
+        argv = _callback_argv(path, key, pub)
+        argv[argv.index("--when") + 1] = when
+        argv[argv.index("--outcome") + 1] = outcome
+        assert cli.main(argv) == 0
+        return capsys.readouterr().out
+
+    refused = "letter mode calls for this scope are refused from now on, and a run in progress stops at its next recheck"
+    call("confirmed", "2026-10-12T09:30:00+00:00")
+    confirmed = callback.standing(audit.entries("eng-1"), verified, pub)["entry"]
+    out = call("not_confirmed", "2026-10-12T08:00:00+00:00")
+    assert refused not in out
+    assert (f"this record does not decide: the phone callback recorded at audit chain entry {confirmed} has a later call time "
+            "(2026-10-12T09:30:00+00:00) and confirmed the signer's authority, so letter mode calls for this scope still run") in out
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is True
+    out = call("not_confirmed", "2026-10-12T10:00:00+00:00")
+    assert refused in out and "does not decide" not in out
+    deciding = callback.held(audit.entries("eng-1"), verified, pub)["seq"]
+    out = call("not_confirmed", "2026-10-12T09:45:00+00:00")
+    assert refused not in out
+    assert (f"this record does not decide: the phone callback recorded at audit chain entry {deciding} has a later call time "
+            "(2026-10-12T10:00:00+00:00) and did not confirm the signer's authority, so letter mode calls for this scope stay refused") in out
+
+
 def _no_authenticator(monkeypatch):
     from knight import authenticator
 

@@ -660,6 +660,8 @@ class Prover:
         # summary hash -> the scope this run's calls carried it for, so each recheck reads its callback again whatever
         # the scope file on disk says now, until a stop for a changed summary ends it.
         self._authority_scopes: dict[str, dict[str, Any]] = {}
+        # Summary hashes a stop for a changed summary set aside, so a call that still carries one never keeps it again.
+        self._authority_set_aside: set[str] = set()
         # Summary hashes whose callback this run has seen confirmed on a verified read, until a withdrawal stops it.
         self._authority_held: set[str] = set()
 
@@ -1035,12 +1037,15 @@ class Prover:
         """
         sha = summary_sha256(scope)
         with self._lock:
+            # Kept on every call, before memory answers: a renewal that came before the run's first call may already
+            # have read this summary's state, and the summary is the run's all the same. One a stop set aside stays out.
+            if sha not in self._authority_scopes and sha not in self._authority_set_aside:
+                self._authority_scopes[sha] = copy.deepcopy(scope)
             known = self._authority.get(sha)
         if known is not None:
             return dict(known)
         state, verified = self._read_authority(scope)
         with self._lock:
-            self._authority_scopes.setdefault(sha, copy.deepcopy(scope))
             self._authority.setdefault(sha, state)
             if verified and state.get("confirmed") is True:
                 self._authority_held.add(sha)
@@ -1063,10 +1068,12 @@ class Prover:
         later record that did not confirm, for any summary of the letter) stops the run, and so does a summary the
         run's calls carry that is no longer `scope`'s: the file was signed again with another summary, such as a
         changed rules of engagement choice. The stop revokes the run credential, kills the engagement's containers and
-        writes `authorization_revoked`, which sets the legal hold; what it acted on is set aside only once that entry
-        is written, so a stop whose entry the chain refused is made again at the next recheck. A chain that does not
-        verify refuses every call through the gate and revokes nothing, since nothing in it can be read as a
-        withdrawal. Nothing is revoked or killed for a run that is over (`ended`).
+        writes `authorization_revoked`, which sets the legal hold. The credential is revoked before that entry is
+        written and stays revoked in memory when the chain refuses the entry; its own `credential_revoke` entry, which
+        sets the legal hold too, is written best effort. A revoked credential is never renewed again, so no later
+        recheck retries the entry. A chain that does not verify refuses every call through the gate and revokes
+        nothing, since nothing in it can be read as a withdrawal. Nothing is revoked or killed for a run that is over
+        (`ended`).
         """
         with self._lock:
             run = dict(self._authority_scopes)
@@ -1096,9 +1103,11 @@ class Prover:
                    "owner's record and the phone callback this run holds are for a scope that is no longer the one signed; "
                    "start a new run with the scope as it is signed now")
             self._stop(run[changed[0]], SUMMARY_ENTRY, {"reason": why}, False, why=why)
-        # Written: set aside what the stop acted on, so the run is stopped once.
+        # Set aside what the stop acted on once its entry is written, so this Prover acts on it once. A run asks for no
+        # later recheck after a stop whose entry the chain refused: its credential is already revoked.
         with self._lock:
             self._authority_held.difference_update(withdrawn)
+            self._authority_set_aside.update(changed)
             for s in changed:
                 self._authority_scopes.pop(s, None)
                 if s not in withdrawn:

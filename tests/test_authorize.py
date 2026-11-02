@@ -2348,6 +2348,19 @@ def test_cli_check_reports_what_knight_verified_and_what_a_person_attested(tmp_p
     assert [e for e in audit.read("eng-1") if e["kind"] == "contact_check"][0]["data"]["found"]
 
 
+def test_cli_check_says_a_reply_through_the_owners_contact_is_not_the_phone_callback(tmp_path, capsys, world_cli):
+    # The line above the confirmation message told the operator to record the reply with knight authorize
+    # callback, which records the phone callback, a separate record (docs/trust/owner-contact-check.md). Failed before.
+    sc = letter()
+    path, pub = write_scope(tmp_path, sc)
+    world_cli(World({rec("app.example.test"): [value(sc)]}))
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    out = capsys.readouterr().out
+    assert "record the reply" not in out
+    assert ("\nSend this through the owner's published contact. The reply is yours to keep and is not the phone callback, "
+            "which is a separate record. Knight sends nothing:\n") in out
+
+
 @needs_ssh_keygen
 def test_cli_check_fails_when_a_letter_target_has_no_proof(tmp_path, capsys, world_cli, client_key):
     sc = letter(targets=("app.example.test", "www.example.test"))
@@ -2722,8 +2735,8 @@ def _resign(path: Path, pub: Path, **changes) -> dict:
     return scope.verify(path, pub)
 
 
-def _watched(tmp_path: Path, monkeypatch) -> tuple[Path, Path, dict, authorize.Prover, list[str], list[str]]:
-    """A letter scope with a confirmed callback, and a prover that attached it: (path, pub, verified, prover, revoked, killed)."""
+def _letter_run(tmp_path: Path, monkeypatch) -> tuple[Path, Path, dict, authorize.Prover, list[str], list[str]]:
+    """A letter scope with a confirmed callback, and a prover no call attached yet: (path, pub, verified, prover, revoked, killed)."""
     killed: list[str] = []
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
     path, pub = write_scope(tmp_path, letter())
@@ -2732,6 +2745,16 @@ def _watched(tmp_path: Path, monkeypatch) -> tuple[Path, Path, dict, authorize.P
     prover = World().prover(public_key=pub)
     revoked: list[str] = []
     prover.on_revoke = lambda why, **kw: revoked.append(why)
+    return path, pub, verified, prover, revoked, killed
+
+
+def _watched(tmp_path: Path, monkeypatch, renewed_first: bool = False) -> tuple[Path, Path, dict, authorize.Prover, list[str], list[str]]:
+    """As _letter_run, and a call attached the scope; with `renewed_first`, after a renewal read the callback first."""
+    path, pub, verified, prover, revoked, killed = _letter_run(tmp_path, monkeypatch)
+    if renewed_first:
+        # The run's first minute held only lookups, or calls refused before attach, so a renewal came first.
+        prover.recheck(verified)
+        assert revoked == []
     assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is True
     return path, pub, verified, prover, revoked, killed
 
@@ -2784,11 +2807,17 @@ def test_a_scope_signed_again_with_other_techniques_stops_the_run_at_its_next_re
     assert len(_kinds("authorization_revoked")) == 1 and killed == ["eng-1"]
 
 
-def test_a_withdrawal_whose_revocation_entry_cannot_be_written_is_stopped_again_at_the_next_recheck(tmp_path, monkeypatch):
-    # Failed before: the summary left the held set before the stop, so when the authorization_revoked append timed out
-    # no later recheck saw a withdrawal to stop, and the legal hold was never written.
+def test_a_withdrawal_whose_revocation_entry_cannot_be_written_still_revokes_the_run_and_sets_the_hold(tmp_path, monkeypatch):
+    # R2 review: the pages said a stop whose authorization_revoked entry the chain refused is made again at the next
+    # recheck, and this test drove that recheck by hand. A run never does: the stop revokes the run credential first,
+    # and a revoked credential is never renewed again, so the hold rests on the credential's own entry. Killed the
+    # mutant that revokes the credential after the entry is written.
     path, pub, verified, prover, revoked, killed = _watched(tmp_path, monkeypatch)
-    confirm(pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+    on_the_clock(monkeypatch, lambda: f.NOW)
+    monkeypatch.setattr(credential, "RENEW_RETRY_SECONDS", (0, 0, 0))
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(scope.verify(path, pub)), verified)
+    prover.on_revoke, prover.ended = cred.revoke, cred.ended
+    later = confirm(pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
     real = audit.append
 
     def busy(engagement, kind, *args, **kwargs):
@@ -2797,15 +2826,23 @@ def test_a_withdrawal_whose_revocation_entry_cannot_be_written_is_stopped_again_
         return real(engagement, kind, *args, **kwargs)
 
     monkeypatch.setattr(audit, "append", busy)
-    with pytest.raises(audit.LockTimeout):
-        prover.recheck(verified)
-    assert _kinds("authorization_revoked") == [] and len(revoked) == 1
+    assert cred.renew() is False
+    withdrawn = f"the phone callback recorded at audit chain entry {later['seq']} did not confirm the signer's authority"
+    assert cred.revoked_reason == f"the signer's authority is no longer confirmed: {withdrawn}"
+    assert killed == ["eng-1"] and _kinds("authorization_revoked") == []
+    (revoke,) = _kinds("credential_revoke")
+    assert revoke["reason"] == cred.revoked_reason
+    assert audit.legal_hold(audit.entries("eng-1"), pub)["kind"] == "credential_revoke"
+    with pytest.raises(credential.CredentialError, match="run credential revoked"):
+        cred.check()
+    # No later renewal checks again, so nothing retries the entry.
     monkeypatch.setattr(audit, "append", real)
-    with pytest.raises(authorize.AuthorizationError, match="did not confirm the signer's authority"):
+    assert cred.renew() is False
+    assert killed == ["eng-1"] and _kinds("authorization_revoked") == []
+    # The Prover itself sets aside what a stop acted on only once the entry is written, so a recheck asked of it
+    # directly stops again; a run asks for none.
+    with pytest.raises(authorize.AuthorizationError, match=re.escape(withdrawn)):
         prover.recheck(verified)
-    assert len(_kinds("authorization_revoked")) == 1
-    assert audit.legal_hold(audit.entries("eng-1"), pub)["kind"] == "authorization_revoked"
-    prover.recheck(verified)
     assert len(_kinds("authorization_revoked")) == 1
 
 
@@ -2820,6 +2857,48 @@ def test_a_withdrawal_or_a_change_found_after_the_run_ended_revokes_nothing(tmp_
     assert revoked == [] and killed == [] and _kinds("authorization_revoked") == []
     # The calls still read the withdrawal, so none would pass the gate.
     assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
+
+
+# R2 review: a renewal that comes before the run's first letter mode call. The first two tests failed before their fix:
+# that renewal kept the callback state for the scope's summary, the first call took it from memory and never kept the
+# summary as the run's, so neither a re-signed scope nor a later withdrawal stopped the run.
+
+
+def test_a_scope_signed_again_after_a_renewal_before_the_first_call_stops_the_run(tmp_path, monkeypatch):
+    path, pub, verified, prover, revoked, killed = _watched(tmp_path, monkeypatch, renewed_first=True)
+    narrower = _resign(path, pub, techniques=[t for t in TECHNIQUES if t != "web/exploit"])
+    confirm(pub, narrower, when="2026-10-12T10:00:00+00:00")
+    with pytest.raises(authorize.AuthorizationError, match="the scope was signed again with another summary"):
+        prover.recheck(scope.verify(path, pub))
+    assert len(revoked) == 1 and killed == ["eng-1"]
+    (stop,) = _kinds("authorization_revoked")
+    assert stop["entry"] == "summary_sha256" and stop["reason"] == revoked[0]
+
+
+def test_a_withdrawal_after_a_renewal_before_the_first_call_stops_the_run(tmp_path, monkeypatch):
+    path, pub, verified, prover, revoked, killed = _watched(tmp_path, monkeypatch, renewed_first=True)
+    later = confirm(pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+    _resign(path, pub, techniques=[t for t in TECHNIQUES if t != "web/exploit"])
+    withdrawn = f"the phone callback recorded at audit chain entry {later['seq']} did not confirm the signer's authority"
+    with pytest.raises(authorize.AuthorizationError, match=re.escape(withdrawn)):
+        prover.recheck(scope.verify(path, pub))
+    assert len(revoked) == 1 and withdrawn in revoked[0] and killed == ["eng-1"]
+    (stop,) = _kinds("authorization_revoked")
+    assert stop["entry"] == "authority_check" and stop["reason"] == withdrawn
+
+
+def test_a_withdrawal_found_before_the_first_call_stops_the_run(tmp_path, monkeypatch):
+    # A pin: each renewal reads the callback for the scope as signed on disk now, so a confirmation it saw and a later
+    # withdrawal stop the run before any call carried the summary. Killed the mutant that drops that read.
+    path, pub, verified, prover, revoked, killed = _letter_run(tmp_path, monkeypatch)
+    prover.recheck(verified)
+    later = confirm(pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+    withdrawn = f"the phone callback recorded at audit chain entry {later['seq']} did not confirm the signer's authority"
+    with pytest.raises(authorize.AuthorizationError, match=re.escape(withdrawn)):
+        prover.recheck(verified)
+    assert len(revoked) == 1 and killed == ["eng-1"]
+    (stop,) = _kinds("authorization_revoked")
+    assert stop["entry"] == "authority_check" and stop["reason"] == withdrawn
 
 
 class _Built(Exception):

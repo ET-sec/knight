@@ -766,7 +766,8 @@ def _authorize_check(args: argparse.Namespace) -> int:
             print(f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {t(state.get('entry'))} for the call at {t(state.get('at'))}")
         else:
             print(f"\nphone callback: NOT confirmed, so every letter mode call is refused: {t(state.get('reason'))}")
-    print("\nSend this through the owner's published contact and record the reply with knight authorize callback. Knight sends nothing:")
+    # A reply through this contact is not the phone callback, which is a separate record (docs/trust/owner-contact-check.md).
+    print("\nSend this through the owner's published contact. The reply is yours to keep and is not the phone callback, which is a separate record. Knight sends nothing:")
     print(f"  {t(authorize.confirmation(verified))}")
     return 2 if failed else 0
 
@@ -788,7 +789,15 @@ def _authorize_callback(args: argparse.Namespace) -> int:
     print(f"recorded the phone callback for {t(engagement)} at audit chain entry {entry['seq']}, signed with {by}: {t(args.confirmed_by)} {said} the signer's authority "
           f"for scope summary {entry['data']['summary_sha256'][:16]}")
     if args.outcome != callback.CONFIRMED:
-        print("letter mode calls for this scope are refused from now on, and a run in progress stops at its next recheck")
+        # The record with the latest signed call time decides (callback.held), so an older call is recorded and decides nothing.
+        deciding = callback.held(audit.entries(engagement), verified, Path(args.pub))
+        if deciding is None or deciding["seq"] == entry["seq"]:
+            print("letter mode calls for this scope are refused from now on, and a run in progress stops at its next recheck")
+        else:
+            later = deciding["data"]["fields"]
+            yes = later.get("outcome") == callback.CONFIRMED
+            print(f"this record does not decide: the phone callback recorded at audit chain entry {deciding['seq']} has a later call time ({t(later.get('when'))}) "
+                  f"and {'confirmed' if yes else 'did not confirm'} the signer's authority, so letter mode calls for this scope {'still run' if yes else 'stay refused'}")
     if signer.get("counter_warning"):
         print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
     return 0
