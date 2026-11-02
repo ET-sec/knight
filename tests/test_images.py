@@ -898,11 +898,22 @@ def test_naabus_build_compiles_the_patched_copy_with_every_module_pinned():
     # module go.sum does not list, and GOTOOLCHAIN=local still keeps Go from fetching a toolchain.
     text = (REPO / "naabu" / "Dockerfile").read_text()
     assert "ENV CGO_ENABLED=1 GOFLAGS=-mod=readonly GOTOOLCHAIN=local\n" in text
-    runs = [run for _, run in _dockerfile_runs("naabu")]
+    # The copy lands in /src/naabu, the folder the patch edits, and the build runs in /src, where the replace's
+    # ./naabu is that folder and go.mod and go.sum are this folder's own.
+    pairs = _dockerfile_runs("naabu")
+    runs = [run for _, run in pairs]
     copy = next(run for run in runs if "go mod download" in run)
-    assert copy.index("go mod download github.com/projectdiscovery/naabu/v2") < copy.index("cp -R") < copy.index("chmod -R u+w naabu")
+    assert [step.strip() for step in copy.split(" && ")] == [
+        "go mod download github.com/projectdiscovery/naabu/v2",
+        """cp -R "$(go list -m -f '{{.Dir}}' github.com/projectdiscovery/naabu/v2)" naabu""",
+        "chmod -R u+w naabu",
+    ], copy
     build = next(run for run in runs if "go build" in run)
-    assert build.index("go mod edit -replace=github.com/projectdiscovery/naabu/v2=./naabu") < build.index("go build")
+    assert [step.strip() for step in build.split(" && ")] == [
+        "go mod edit -replace=github.com/projectdiscovery/naabu/v2=./naabu",
+        "go build -trimpath -ldflags='-s -w' -o /out/naabu github.com/projectdiscovery/naabu/v2/cmd/naabu",
+    ], build
+    assert pairs[runs.index(copy)][0] == pairs[runs.index(build)][0] == "/src"
     assert "go work" not in text
     assert runs.index(build) > runs.index(_naabu_rate_patch()) > runs.index(copy)
 
