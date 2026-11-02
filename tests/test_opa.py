@@ -460,3 +460,60 @@ def test_a_session_candidate_that_cannot_run_moves_on_to_the_next(monkeypatch, t
     assert str(tmp_path / "garbage") in why and str(tmp_path / "sleeper") in why and "did not run" in why
     copy, why = conftest._first_release_opa(paths, folder)
     assert copy is not None and copy.read_bytes() == good and why == ""
+
+
+# --- CI: the opa setup-opa puts on the path is the release opa.py pins ----------------------------------
+
+CI = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+OPA_PY = Path(opa.__file__)
+
+
+def _ci_opa_checks():
+    """The step after each setup-opa step in ci.yml, by job; every job that runs setup-opa is listed."""
+    import yaml
+
+    checks = {}
+    for name, job in yaml.safe_load(CI.read_text())["jobs"].items():
+        steps = job.get("steps", [])
+        for i, step in enumerate(steps):
+            if str(step.get("uses", "")).startswith("open-policy-agent/setup-opa@"):
+                checks[name] = steps[i + 1] if i + 1 < len(steps) else {}
+    return checks
+
+
+def _run_ci_check(tmp_path, run, opa_py, binary):
+    (tmp_path / "src" / "knight").mkdir(parents=True)
+    (tmp_path / "src" / "knight" / "opa.py").write_text(opa_py)
+    (tmp_path / "bin").mkdir()
+    if binary is not None:
+        (tmp_path / "bin" / "opa").write_bytes(binary)
+        (tmp_path / "bin" / "opa").chmod(0o755)
+    env = {"PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin:/sbin"}
+    return subprocess.run(["bash", "-e", "-c", run], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+
+
+def test_ci_checks_the_setup_opa_binary_against_the_linux_amd64_hash_in_opa_py(tmp_path):
+    # setup-opa downloads opa_linux_amd64 on the x64 runner and checks no hash, so the step after it in each job
+    # holds the binary on the path to the hash opa.py pins, read from opa.py itself, and fails the job on a mismatch.
+    checks = _ci_opa_checks()
+    assert sorted(checks) == ["lab", "policy"]
+    runs = {name: step.get("run", "") for name, step in checks.items()}
+    assert runs["lab"] == runs["policy"] and runs["policy"], checks
+    run = runs["policy"]
+    real = OPA_PY.read_text()
+    pinned = opa.SHA256[("linux", "amd64")]["opa_linux_amd64"]
+    assert real.count(pinned) == 1
+    binary = b"#!/bin/sh\necho stand-in opa\n"
+    mine = hashlib.sha256(binary).hexdigest()
+
+    ok = _run_ci_check(tmp_path / "ok", run, real.replace(pinned, mine), binary)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    # The real table: the stand-in is not the pinned release.
+    assert _run_ci_check(tmp_path / "off", run, real, binary).returncode != 0
+    # The stand-in's hash under the static asset only: the check reads the plain linux amd64 entry.
+    static = opa.SHA256[("linux", "amd64")]["opa_linux_amd64_static"]
+    assert _run_ci_check(tmp_path / "static", run, real.replace(static, mine), binary).returncode != 0
+    # No opa on the path, and an opa.py with no linux amd64 entry, fail too.
+    assert _run_ci_check(tmp_path / "none", run, real.replace(pinned, mine), None).returncode != 0
+    missing = real.replace(f'"opa_linux_amd64": "{pinned}",\n', "")
+    assert missing != real and _run_ci_check(tmp_path / "missing", run, missing, binary).returncode != 0
