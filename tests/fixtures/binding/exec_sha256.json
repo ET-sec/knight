@@ -2,7 +2,7 @@
   "osint/crtsh": "cb2eef10255a1a7db1a32b3f22886813ba53cfef8555384cb51a371c2fcdb6cf",
   "osint/mail_posture": "6c802a734117bec470276f17d5dcd66f31823e513b5e6a235e92a62d4c3e93a8",
   "osint/rdap": "8e3a3499721d99d538c31016e06e1bec0d5e7aafe75a7138701bb69ccf435540",
-  "scout/naabu": "a24ffcba20afbd3c5625273757d4acb1969a7a4d094577206dff80b69c80b08f",
+  "scout/naabu": "f7f30168449b284c9452b9aa673fb9dad6f4f05ddd9287a0c18d732b4cb83082",
   "scout/nmap": "b5e04160ccd3c8a050f0c6049af1aded8ef60d2bc93e79935f5e8fc9cc5b218d",
   "web/replay/request": "689182ee23de49a9da34d80e6533475db75a281baff13d9cf2ed7d5f98b84544",
   "web/scrapling/fetch": "c0a6ed7ab16da916a43407f197f556a6714d52cb74db6cd551c681b173166323",

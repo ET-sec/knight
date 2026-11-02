@@ -863,7 +863,7 @@ def _dockerfile_runs(folder):
 
 
 def _naabu_rate_patch():
-    patches = [(workdir, run) for workdir, run in _dockerfile_runs("naabu") if "validate.go" in run]
+    patches = [(workdir, run) for workdir, run in _dockerfile_runs("naabu") if "sed " in run and "validate.go" in run]
     assert len(patches) == 1, "naabu/Dockerfile has no single RUN line that edits validate.go"
     assert patches[0][0] == "/src/naabu/pkg/runner", patches[0][0]
     return patches[0][1]
@@ -906,6 +906,57 @@ def test_naabus_build_compiles_the_patched_copy_with_every_module_pinned():
     assert "go work" not in text
     assert runs.index(build) > runs.index(_naabu_rate_patch()) > runs.index(copy)
 
+
+
+def _naabu_rate_sites():
+    checks = [(workdir, run) for workdir, run in _dockerfile_runs("naabu") if "DefaultRateConnectScan" in run]
+    assert len(checks) == 1, "naabu/Dockerfile has no single RUN line that checks where DefaultRateConnectScan is named"
+    assert checks[0][0] == "/src/naabu", checks[0][0]
+    return checks[0][1]
+
+
+def _naabu_tree(path, extra=None):
+    runner = path / "pkg" / "runner"
+    runner.mkdir(parents=True)
+    (runner / "default.go").write_text("const (\n\tDefaultRateSynScan     = 1000\n\tDefaultRateConnectScan = 1500\n)\n")
+    (runner / "validate.go").write_text(_validate_go(1))
+    (runner / "timing_test.go").write_text("\trequire.Equal(t, DefaultRateConnectScan, o.Rate)\n")
+    (runner / "timing.go").write_text("\t3: {rate: DefaultRateSynScan},\n")
+    (path / "README.md").write_text("-rate defaults to DefaultRateConnectScan without root\n")
+    for name, body in (extra or {}).items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_text(body)
+
+
+def test_naabus_build_reads_the_connect_rate_in_default_go_and_validate_go_only(tmp_path):
+    # In naabu 2.7.0 only pkg/runner/default.go, which defines it, and validate.go, the branch the patch drops, name
+    # DefaultRateConnectScan outside its tests, so the patch removes the only place that raises the rate to it.
+    _naabu_tree(tmp_path)
+    done = subprocess.run(["sh", "-c", _naabu_rate_sites()], check=False, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"pkg/scan/connect.go": "\toptions.Rate = runner.DefaultRateConnectScan\n"},
+        {"pkg/runner/options.go": "\tflagSet.IntVar(&options.Rate, \"rate\", DefaultRateConnectScan, \"\"),\n"},
+        {"pkg/runner/default.go": "const DefaultRateSynScan = 1000\n"},
+    ],
+    ids=["a second package names it", "a second runner file names it", "default.go no longer names it"],
+)
+def test_naabus_build_fails_when_the_connect_rate_is_named_anywhere_else(tmp_path, extra):
+    # A release that sets the rate to DefaultRateConnectScan in a second place, or moves the constant, fails the build
+    # until its rate handling is read again.
+    _naabu_tree(tmp_path, extra)
+    done = subprocess.run(["sh", "-c", _naabu_rate_sites()], check=False, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert done.returncode != 0
+
+
+def test_naabus_build_checks_the_connect_rate_on_the_copy_it_patches():
+    runs = [run for _, run in _dockerfile_runs("naabu")]
+    copy = next(run for run in runs if "go mod download" in run)
+    assert runs.index(copy) < runs.index(_naabu_rate_sites()) < runs.index(_naabu_rate_patch())
 
 # --- nmap/Dockerfile: no version script in a riskier category ships --------------------------------------
 

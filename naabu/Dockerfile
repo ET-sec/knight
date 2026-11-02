@@ -23,16 +23,23 @@ WORKDIR /src
 COPY go.mod go.sum ./
 ENV CGO_ENABLED=1 GOFLAGS=-mod=readonly GOTOOLCHAIN=local
 # naabu raises -rate 1000 to 1500 when it runs unprivileged, as Knight runs it
-# (pkg/runner/validate.go, validateOptions: options.Rate == DefaultRateSynScan
+# (pkg/runner/validate.go, ValidateOptions: options.Rate == DefaultRateSynScan
 # becomes DefaultRateConnectScan), so a scope rate of 1000 would send 1500
 # connects a second. The build drops that branch, so naabu sends at the rate
 # Knight gives it. The module cache is read only, so the naabu module, checked
 # against go.sum by go mod download, is copied and the copy is patched. The
 # build fails unless the line matches exactly once, so a release that changes
 # it is read again and the patch is dropped once upstream stops raising it.
+# It fails too if a Go file other than pkg/runner/default.go, which defines
+# DefaultRateConnectScan, and validate.go names it, tests aside, so a second
+# place that raises the rate to it is read before it ships. Neither check
+# finds a raise written another way: on every naabu bump, read the release's
+# rate handling (where options.Rate is set) whether or not the build passes.
 RUN go mod download github.com/projectdiscovery/naabu/v2 \
  && cp -R "$(go list -m -f '{{.Dir}}' github.com/projectdiscovery/naabu/v2)" naabu \
  && chmod -R u+w naabu
+WORKDIR /src/naabu
+RUN test "$(grep -rlF DefaultRateConnectScan . | grep '\.go$' | grep -v '_test\.go$' | sort | tr '\n' ' ')" = './pkg/runner/default.go ./pkg/runner/validate.go '
 WORKDIR /src/naabu/pkg/runner
 RUN test "$(grep -cF '} else if !privileges.IsPrivileged && options.Rate == DefaultRateSynScan {' validate.go)" -eq 1 \
  && sed -e 's/} else if !privileges\.IsPrivileged && options\.Rate == DefaultRateSynScan {/} else if false {/' validate.go > validate.go.new \
