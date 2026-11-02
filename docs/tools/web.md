@@ -180,7 +180,7 @@ Burp Suite Professional is commercial software, and its license bars automated a
 
 **What it records.** The parser `replay_v1` writes one record per send into the run record's `responses`: `send`, `request_sha256` (the SHA-256 of the bytes written; a send whose hash differs from the request the harness built fails the call, and no reply is kept), `status`, `headers` as lowercase name and value pairs with the value kept, cleaned, only for the header names the table reads and only when it is at most 256<!--fact:field_cap--> characters, and null for every other header and for a longer value, which the judge reads as a value it cannot judge, never as a miss, `body_sha256`, `body_bytes`, `body_truncated`, `markers` (which of the table's fixed body strings the body holds), `started`, `error` and `basis` (`observed`). The body itself never enters the record; the raw output stays in the evidence store.
 
-**The criteria table.** One row per ZAP rule, each checked on 2026-10-29 against ZAP's passive scan rules add-on, release 76. A reply meets a row when it meets every criterion of it:
+**The criteria table.** One row per ZAP rule, each checked on 2026-10-29 against ZAP's passive scan rules add-on, release 76, and again on 2026-11-02 against release 77, the release `zap/harden.py` pins now, in which the source, help and messages of the six rules are the same; release 77 adds rule 20020, which the table does not list (`catalog/verification.yaml` says how to check the rows when the add-on moves). A reply meets a row when it meets every criterion of it:
 
 | ZAP rule | Alert judged | A reply meets the row when |
 |----------|--------------|----------------------------|
