@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -850,10 +851,10 @@ def _validate_go(raises):
     return f'\tif options.Rate == 0 {{\n\t\treturn errkit.Wrap(errZeroValue, "rate")\n{raise_lines}\t}}\n'
 
 
-def _naabu_dockerfile_runs():
-    """Each RUN line of naabu/Dockerfile with its continuation lines joined, and the WORKDIR it runs in."""
+def _dockerfile_runs(folder):
+    """Each RUN line of <folder>/Dockerfile with its continuation lines joined, and the WORKDIR it runs in."""
     workdir, runs = "/", []
-    for line in (REPO / "naabu" / "Dockerfile").read_text().replace("\\\n", " ").splitlines():
+    for line in (REPO / folder / "Dockerfile").read_text().replace("\\\n", " ").splitlines():
         if line.startswith("WORKDIR "):
             workdir = line.split(None, 1)[1].strip()
         elif line.startswith("RUN "):
@@ -862,7 +863,7 @@ def _naabu_dockerfile_runs():
 
 
 def _naabu_rate_patch():
-    patches = [(workdir, run) for workdir, run in _naabu_dockerfile_runs() if "validate.go" in run]
+    patches = [(workdir, run) for workdir, run in _dockerfile_runs("naabu") if "validate.go" in run]
     assert len(patches) == 1, "naabu/Dockerfile has no single RUN line that edits validate.go"
     assert patches[0][0] == "/src/naabu/pkg/runner", patches[0][0]
     return patches[0][1]
@@ -897,10 +898,94 @@ def test_naabus_build_compiles_the_patched_copy_with_every_module_pinned():
     # module go.sum does not list, and GOTOOLCHAIN=local still keeps Go from fetching a toolchain.
     text = (REPO / "naabu" / "Dockerfile").read_text()
     assert "ENV CGO_ENABLED=1 GOFLAGS=-mod=readonly GOTOOLCHAIN=local\n" in text
-    runs = [run for _, run in _naabu_dockerfile_runs()]
+    runs = [run for _, run in _dockerfile_runs("naabu")]
     copy = next(run for run in runs if "go mod download" in run)
     assert copy.index("go mod download github.com/projectdiscovery/naabu/v2") < copy.index("cp -R") < copy.index("chmod -R u+w naabu")
     build = next(run for run in runs if "go build" in run)
     assert build.index("go mod edit -replace=github.com/projectdiscovery/naabu/v2=./naabu") < build.index("go build")
     assert "go work" not in text
     assert runs.index(build) > runs.index(_naabu_rate_patch()) > runs.index(copy)
+
+
+# --- nmap/Dockerfile: no version script in a riskier category ships --------------------------------------
+
+# Lines of nmap 7.993's scripts/script.db: two safe version scripts, a brute script outside the version category, and
+# the two version scripts that are in a riskier category as well.
+NMAP_SCRIPT_DB = [
+    'Entry { filename = "afp-brute.nse", categories = { "brute", "intrusive", } }\n',
+    'Entry { filename = "http-server-header.nse", categories = { "version", } }\n',
+    'Entry { filename = "iec61850-mms.nse", categories = { "discovery", "intrusive", "version", } }\n',
+    'Entry { filename = "snmp-info.nse", categories = { "default", "safe", "version", } }\n',
+    'Entry { filename = "wdb-version.nse", categories = { "default", "discovery", "safe", "version", "vuln", } }\n',
+]
+NMAP_RISKY = ("iec61850-mms.nse", "wdb-version.nse")
+
+
+def _nmap_scripts_check():
+    checks = [(workdir, run) for workdir, run in _dockerfile_runs("nmap") if "script.db" in run]
+    assert len(checks) == 1, "nmap/Dockerfile has no single RUN line that edits script.db"
+    assert checks[0][0] == "/out/usr/share/nmap/scripts", checks[0][0]
+    return checks[0][1]
+
+
+def _nmap_scripts(path, db):
+    (path / "script.db").write_text("".join(db))
+    for name in ("afp-brute.nse", "http-server-header.nse", "snmp-info.nse", *NMAP_RISKY):
+        (path / name).write_text("-- a script\n")
+
+
+def test_nmaps_build_ships_no_version_script_that_is_also_intrusive_or_vuln(tmp_path):
+    # -sV runs every script in nmap's version category against the open ports it finds, and no profile can pick
+    # another, so the version category is all the scripting a call reaches. In 7.993 iec61850-mms is also intrusive
+    # and wdb-version also vuln; the build removes both and their script.db lines and leaves the rest as it was.
+    _nmap_scripts(tmp_path, NMAP_SCRIPT_DB)
+    done = subprocess.run(["sh", "-c", _nmap_scripts_check()], check=False, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "script.db").read_text() == "".join(line for line in NMAP_SCRIPT_DB if not any(f'"{n}"' in line for n in NMAP_RISKY))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["afp-brute.nse", "http-server-header.nse", "script.db", "snmp-info.nse"]
+
+
+@pytest.mark.parametrize("category", ["intrusive", "vuln", "dos", "exploit", "brute"])
+def test_nmaps_build_fails_on_a_new_version_script_in_a_riskier_category(tmp_path, category):
+    # A release that adds such a script, or moves one into the version category, fails the build until it is read and
+    # either removed too or put on the allowlist the RUN line names, which is empty.
+    added = f'Entry {{ filename = "new-info.nse", categories = {{ "discovery", "{category}", "version", }} }}\n'
+    _nmap_scripts(tmp_path, [*NMAP_SCRIPT_DB, added])
+    done = subprocess.run(["sh", "-c", _nmap_scripts_check()], check=False, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert done.returncode != 0
+    assert "new-info.nse" in done.stderr
+    run = _nmap_scripts_check()
+    assert re.match(r"allowed='' +&& ", run), run
+    _nmap_scripts(tmp_path, [*NMAP_SCRIPT_DB, added])
+    allowing = run.replace("allowed=''", "allowed='new-info.nse'", 1)
+    done = subprocess.run(["sh", "-c", allowing], check=False, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize(
+    "db, gone",
+    [
+        (NMAP_SCRIPT_DB, "iec61850-mms.nse"),
+        ([line for line in NMAP_SCRIPT_DB if "wdb-version" not in line], None),
+        ([line.replace(", categories", ",\n  categories") for line in NMAP_SCRIPT_DB], None),
+        ([line for line in NMAP_SCRIPT_DB if '"version"' not in line], None),
+    ],
+    ids=["a removed script is missing", "its script.db line is missing", "an entry spans two lines", "no version entry"],
+)
+def test_nmaps_build_fails_when_script_db_is_not_as_read(tmp_path, db, gone):
+    # A release that renames or drops either script, or writes script.db in another shape, fails the build, so the
+    # check is never passed by a file it cannot read.
+    _nmap_scripts(tmp_path, db)
+    if gone:
+        (tmp_path / gone).unlink()
+    done = subprocess.run(["sh", "-c", _nmap_scripts_check()], check=False, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert done.returncode != 0
+
+
+def test_nmaps_scripts_check_runs_on_the_installed_tree_the_image_copies():
+    text = (REPO / "nmap" / "Dockerfile").read_text()
+    _, build, final = text.split("\nFROM ")
+    assert "make install DESTDIR=/out" in build
+    assert build.index("make install DESTDIR=/out") < build.index("script.db")
+    assert "COPY --from=build /out/usr/share/nmap /usr/share/nmap\n" in final
+    assert "script.db" not in final

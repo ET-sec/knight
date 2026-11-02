@@ -41,6 +41,29 @@ RUN tar -xjf nmap.tar.bz2 && cd nmap-7.993 \
  && make -j"$(nproc)" \
  && make install DESTDIR=/out \
  && strip /out/usr/bin/nmap
+# -sV runs every script in nmap's version category against the open ports it
+# finds, and the profiles forbid --script, -sC and -A, so that category is all
+# the scripting a call reaches. Two 7.993 version scripts are in a riskier
+# category as well: iec61850-mms (intrusive; it queries an industrial control
+# server on TCP 102) and wdb-version (vuln; the VxWorks debug service on UDP
+# 17185, which no profile's -sV reaches). Both are removed with their
+# script.db lines. The build then fails if any script.db entry in the version
+# category is also intrusive, vuln, dos, exploit or brute and is not named in
+# `allowed`, which is empty; so a release that adds one, or moves one into the
+# version category, is read before it ships. It fails too if either script is
+# missing (renamed or dropped upstream: read the release again) or if
+# script.db stops holding one entry per line, so the check never passes on a
+# file it cannot read.
+WORKDIR /out/usr/share/nmap/scripts
+RUN allowed='' \
+ && rm iec61850-mms.nse wdb-version.nse \
+ && test "$(grep -cE '^Entry \{ filename = "(iec61850-mms|wdb-version)\.nse", ' script.db)" -eq 2 \
+ && grep -vE '^Entry \{ filename = "(iec61850-mms|wdb-version)\.nse", ' script.db > script.db.new \
+ && mv script.db.new script.db \
+ && ! grep -vE '^Entry \{ filename = "[a-z0-9_.-]+\.nse", categories = \{ ("[a-z]+", )+\} \}$' script.db \
+ && grep -qF '"version"' script.db \
+ && risky="$(grep -F '"version"' script.db | grep -E '"(intrusive|vuln|dos|exploit|brute)"' | sed -E 's/^Entry \{ filename = "([^"]+)".*/\1/')" \
+ && for f in $risky; do case " $allowed " in *" $f "*) ;; *) echo "nmap/Dockerfile: $f is a version script that is also intrusive, vuln, dos, exploit or brute; read it, then remove it or name it in allowed" >&2; exit 1 ;; esac; done
 
 FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libssh2=1.11.1-r4", \
