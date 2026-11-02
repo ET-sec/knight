@@ -873,7 +873,7 @@ def test_naabus_build_drops_the_raise_of_an_unprivileged_rate_of_1000_to_1500(tm
     # it (user 65534, every capability dropped), so a scope rate of 1000 would send 1500 connects a second. The build
     # drops that branch, so naabu sends at the rate Knight gives it.
     (tmp_path / "validate.go").write_text(_validate_go(1))
-    done = subprocess.run(["sh", "-c", _naabu_rate_patch()], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    done = subprocess.run(["sh", "-c", _naabu_rate_patch()], check=False, cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr
     patched = (tmp_path / "validate.go").read_text()
     assert NAABU_RAISE not in patched
@@ -886,7 +886,7 @@ def test_naabus_build_fails_when_the_rate_raise_does_not_match_exactly_once(tmp_
     # A release that moves, rewrites or drops the line fails the build, so the patch never edits the wrong code and is
     # removed once upstream no longer raises the rate.
     (tmp_path / "validate.go").write_text(_validate_go(raises))
-    done = subprocess.run(["sh", "-c", _naabu_rate_patch()], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    done = subprocess.run(["sh", "-c", _naabu_rate_patch()], check=False, cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert done.returncode != 0
     assert (tmp_path / "validate.go").read_text() == _validate_go(raises)
 

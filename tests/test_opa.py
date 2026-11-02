@@ -489,7 +489,7 @@ def _run_ci_check(tmp_path, run, opa_py, binary):
         (tmp_path / "bin" / "opa").write_bytes(binary)
         (tmp_path / "bin" / "opa").chmod(0o755)
     env = {"PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin:/sbin"}
-    return subprocess.run(["bash", "-e", "-c", run], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+    return subprocess.run(["bash", "-e", "-c", run], check=False, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
 
 
 def test_ci_checks_the_setup_opa_binary_against_the_linux_amd64_hash_in_opa_py(tmp_path):
