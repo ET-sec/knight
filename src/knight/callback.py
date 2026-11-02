@@ -13,11 +13,14 @@ scope lists passkey approvers a passkey signs the same statement, held to the sc
 holds the statement, the signature, the signer (never the passkey assertion) and the fields, which are kept as the
 operator entered them.
 
-`held` reads it back from a verified read of the chain: the newest `authority_check` entry that the operator's key
-signed for this engagement and this summary. The newest decides, so a later `not_confirmed` record withdraws an earlier
-confirmation, and a record for another summary (a scope changed since) counts for nothing. `standing` turns that into
-what the harness writes for the gate under `authorization.authority_check` (authorize.Prover.attach): letter mode runs
-only while it says confirmed. Internal and self_owned mode need no callback, and admin mode waives nothing.
+`held` reads it back from a verified read of the chain: of the `authority_check` entries that the operator's key signed
+for this engagement and this summary, the one whose signed `when` is latest, compared as instants, wherever it sits in
+the chain. A record of a later call that did not confirm withdraws an earlier confirmation, and a copy of an older
+confirmation appended after it never brings that back; when two records give the same time, the one that did not
+confirm decides, so a tie never confirms. A record for another summary (a scope changed since) counts for nothing.
+`standing` turns that into what the harness writes for the gate under `authorization.authority_check`
+(authorize.Prover.attach): letter mode runs only while it says confirmed. Internal and self_owned mode need no
+callback, and admin mode waives nothing.
 """
 
 from __future__ import annotations
@@ -171,6 +174,16 @@ def record(
     return audit.append(engagement, KIND, {"operator": operator, "summary_sha256": summary, "statement": statement.decode(), "signature": signature.hex(), "signer": signer, "fields": checked})
 
 
+def _instant(value: Any) -> datetime | None:
+    """A callback's `when` as an aware time, or None when it is not one `validate` accepts."""
+    if not isinstance(value, str) or WHEN.fullmatch(value) is None:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
 def _signed(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] | None:
     """The statement of an `authority_check` entry the operator's key signed for `engagement`, whose data says what it says; None otherwise."""
     data = entry.get("data")
@@ -187,6 +200,8 @@ def _signed(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] 
     fields = said.get("authority_check")
     if not isinstance(fields, dict) or fields.get("outcome") not in OUTCOMES or data.get("fields") != fields:
         return None
+    if _instant(fields.get("when")) is None:
+        return None
     if not isinstance(said.get("summary_sha256"), str) or data.get("summary_sha256") != said["summary_sha256"]:
         return None
     return said
@@ -199,27 +214,42 @@ def _key(public_key: Path | None) -> Any:
 
 
 def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """The newest record signed for this engagement and summary, and the newest signed for this engagement at all."""
+    """The record signed for this engagement and summary whose signed `when` is latest, and the last in the chain signed for this engagement at all.
+
+    The signed time decides, never the place in the chain, so an older record appended again later decides nothing.
+    On the same time a record that did not confirm wins over one that did, and of two alike the later in the chain.
+    """
     from knight.authorize import summary_sha256
 
     engagement = str(scope.get("engagement", ""))
     summary = summary_sha256(scope)
     letter = _auth(scope).get("letter_sha256")
+    found: dict[str, Any] | None = None
+    latest: tuple[datetime, bool] | None = None
     newest_any = None
-    for entry in reversed(entries):
+    for entry in entries:
         if entry.get("kind") != KIND:
             continue
         said = _signed(entry, engagement, key)
         if said is None:
             continue
-        if said["summary_sha256"] == summary and said.get("letter_sha256") == letter:
-            return entry, newest_any or entry
-        newest_any = newest_any or entry
-    return None, newest_any
+        newest_any = entry
+        if said["summary_sha256"] != summary or said.get("letter_sha256") != letter:
+            continue
+        fields = said["authority_check"]
+        at = _instant(fields["when"])
+        if at is None:  # _signed returns only a statement whose `when` is a time
+            continue
+        rank = (at, fields["outcome"] != CONFIRMED)
+        if latest is None or rank >= latest:
+            found, latest = entry, rank
+    return found, newest_any
 
 
 def held(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path | None) -> dict[str, Any] | None:
-    """The newest `authority_check` entry the operator's key signed for this engagement and this scope's summary, or None.
+    """The `authority_check` entry the operator's key signed for this engagement and this scope's summary that decides, or None.
+
+    The one whose signed `when` is latest; on the same time, one that did not confirm.
 
     `entries` must come from a verified read of the chain. Without the operator's key (None, a file that cannot be read,
     or one the anchor does not pin) no record counts.
@@ -236,7 +266,7 @@ def held(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path 
 def standing(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path | None) -> dict[str, Any] | None:
     """What the harness writes for the gate under `authorization.authority_check` in letter mode; None in any other mode.
 
-    `{"confirmed": True, "entry": seq, "at": when}` while the newest record for this summary confirms the signer's
+    `{"confirmed": True, "entry": seq, "at": when}` while the record that decides for this summary (`held`) confirms the signer's
     authority, else `{"confirmed": False, "reason": ...}` saying why: no key, a key that cannot be used, no record, a
     record only for another summary, or a record that did not confirm. `entries` must come from a verified read.
     """

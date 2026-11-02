@@ -2656,7 +2656,19 @@ def test_a_letter_mode_call_without_the_callback_is_refused_by_the_gate(lab):
     assert result.status == "refused" and "did not confirm the signer's authority" in result.reasons[0]
     # A refusal of the run's own is never the target's, so it never counts toward the injection pause.
     assert result.run_wide is True and result.failure_class == "policy"
+    # A later confirmation signed with any key but the operator's counts for nothing.
+    from knight import callback
+
+    other = (pub.parent / "other.key", pub.parent / "other.pub")
+    scope.generate_key(*other)
+    callback.record(verified["engagement"], verified["operator"], *other, verified_scope=verified, fields=CALLBACK | {"when": "2026-10-13T08:00:00+00:00"})
+    result = run.execute(dict(CALL), verified, pub, prover=world.prover(public_key=pub))
+    assert result.status == "refused" and "did not confirm the signer's authority" in result.reasons[0]
+    # A call at the same time as the withdrawal never confirms; a later one the operator's key signs does.
     confirm(pub, verified)
+    result = run.execute(dict(CALL), verified, pub, prover=world.prover(public_key=pub))
+    assert result.status == "refused" and "did not confirm the signer's authority" in result.reasons[0]
+    confirm(pub, verified, when="2026-10-13T09:00:00+00:00")
     result = run.execute(dict(CALL), verified, pub, prover=world.prover(public_key=pub))
     assert result.status == "done", result.reasons
 

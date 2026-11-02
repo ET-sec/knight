@@ -17,6 +17,7 @@ import pytest
 import yaml
 
 import anchorfix
+from fakedns import World
 from knight import anchor, audit, authorize, callback, cli, passkey, paths, scope
 from softauth import SoftAuthenticator
 from test_authorize import letter
@@ -155,6 +156,70 @@ def test_a_later_not_confirmed_record_withdraws(tmp_path):
     assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
     again = record(key, pub, verified, when="2026-10-13T09:00:00+00:00")
     assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": again["seq"], "at": "2026-10-13T09:00:00+00:00"}
+
+
+def forge(verified, signature) -> dict:
+    """The data of an `authority_check` entry that says everything a confirming record says, signed by `signature(statement)`."""
+    said = {"engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64, "authority_check": FIELDS, "operator": "op", "time": audit._now()}
+    statement = json.dumps(said, sort_keys=True)
+    return {"operator": "op", "summary_sha256": said["summary_sha256"], "statement": statement, "signature": signature(statement.encode()),
+            "signer": {"kind": passkey.ED25519}, "fields": dict(FIELDS)}
+
+
+@pytest.mark.parametrize("by", ["another key", "zeros"])
+def test_a_confirmation_the_operator_key_did_not_sign_never_counts(tmp_path, by):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    other = (tmp_path / "other.key", tmp_path / "other.pub")
+    scope.generate_key(*other)
+    # Right engagement, summary, letter and fields, so only the signature tells it from a real record.
+    if by == "another key":
+        data = forge(verified, lambda statement: scope._private_key(other[0]).sign(statement).hex())
+    else:
+        data = forge(verified, lambda statement: "00" * 64)
+    audit.append("eng-1", callback.KIND, data)
+    entries = audit.entries("eng-1")
+    assert callback.held(entries, verified, pub) is None
+    sha = authorize.summary_sha256(verified)[:16]
+    assert callback.standing(entries, verified, pub) == {
+        "confirmed": False, "reason": f"the audit chain holds no phone callback record for this scope's summary {sha} signed with the operator's key"}
+    # What the gate reads: letter mode is refused.
+    assert World().prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
+    # The same statement signed with the operator's key counts, so the signature was all that kept it out.
+    good = audit.append("eng-1", callback.KIND, dict(data, signature=scope._private_key(key).sign(data["statement"].encode()).hex()))
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": good["seq"], "at": FIELDS["when"]}
+
+
+def test_a_replayed_older_confirmation_never_beats_a_later_withdrawal(tmp_path):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    first = record(key, pub, verified, when="2026-10-12T09:30:00+00:00")
+    withdrawn = record(key, pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+    # Someone who can append to the chain copies the first record, validly signed, after the withdrawal.
+    replayed = audit.append("eng-1", callback.KIND, first["data"])
+    assert replayed["seq"] > withdrawn["seq"]
+    entries = audit.entries("eng-1")
+    assert callback.held(entries, verified, pub)["seq"] == withdrawn["seq"]
+    assert callback.standing(entries, verified, pub) == {
+        "confirmed": False, "reason": f"the phone callback recorded at audit chain entry {withdrawn['seq']} did not confirm the signer's authority"}
+    assert World().prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
+    # A call made after the withdrawal that confirms the authority again does count.
+    again = record(key, pub, verified, when="2026-10-14T10:00:00+00:00")
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": again["seq"], "at": "2026-10-14T10:00:00+00:00"}
+    # Times are compared as instants: a withdrawal at the same instant written in another zone ties, and a tie never confirms.
+    audit.append("eng-1", callback.KIND, first["data"])
+    record(key, pub, verified, outcome="not_confirmed", when="2026-10-14T05:00:00-05:00")
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
+
+
+@pytest.mark.parametrize("order", [("confirmed", "not_confirmed"), ("not_confirmed", "confirmed")])
+def test_two_records_of_the_same_call_time_never_confirm(tmp_path, order):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    for outcome in order:
+        record(key, pub, verified, outcome=outcome)
+    state = callback.standing(audit.entries("eng-1"), verified, pub)
+    assert state["confirmed"] is False and "did not confirm" in state["reason"]
 
 
 def test_a_callback_in_the_future_is_refused(tmp_path):
