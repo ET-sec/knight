@@ -41,10 +41,12 @@ capabilities: []
 timeout_seconds: 1800
 # What `knight plan --estimate` counts (decision 0017). -sT opens one connection
 # per port, so the --top-ports count is the least each scan sends; -sV then
-# probes every open port it finds, which no one can know before the scan.
+# probes every open port it finds, which no one can know before the scan, and
+# runs nmap's version category scripts there (most of them run again since
+# 7.993, GH#3557). --script, -sC and -A stay forbidden.
 estimate:
   requests_at_least: {top100: 100, top1000: 1000, listed: ports}
-  more_when: version detection sends more probes to each open port it finds
+  more_when: version detection sends more probes to each open port it finds, and runs nmap's version category scripts against it
 memory: 512m
 pids: 128
 parser: nmap_xml_v1
