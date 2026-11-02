@@ -1092,6 +1092,7 @@ class Prover:
                 elif verified and s in self._authority_held:
                     withdrawn.append(s)
             changed = [s for s in self._authority_scopes if s != sha]
+            changed_scope = self._authority_scopes[changed[0]] if changed else None
         if not (withdrawn or changed) or self.ended():
             return
         if withdrawn:
@@ -1102,7 +1103,7 @@ class Prover:
             why = (f"the scope was signed again with another summary ({sha[:16]}) than this run's ({changed[0][:16]}), so the "
                    "owner's record and the phone callback this run holds are for a scope that is no longer the one signed; "
                    "start a new run with the scope as it is signed now")
-            self._stop(run[changed[0]], SUMMARY_ENTRY, {"reason": why}, False, why=why)
+            self._stop(changed_scope or scope, SUMMARY_ENTRY, {"reason": why}, False, why=why)
         # Set aside what the stop acted on once its entry is written, so this Prover acts on it once. A run asks for no
         # later recheck after a stop whose entry the chain refused: its credential is already revoked.
         with self._lock:
