@@ -49,7 +49,11 @@ RUN test "$(grep -cF '} else if !privileges.IsPrivileged && options.Rate == Defa
 # A replace in the image's copy of go.mod points the build at the patched
 # copy; this folder's go.mod and go.sum stay as committed, and every other
 # module is still checked against go.sum. (A Go workspace would not do: it
-# loads modules that go.sum does not list.)
+# loads modules that go.sum does not list. go build -overlay would not
+# either: Go refuses an overlay for a file under the module cache.) The
+# binary's build information then names naabu as v2.7.0 => ./naabu (devel)
+# with no sum, so an image scan cannot match naabu's own advisories
+# (LIMITATIONS.md).
 WORKDIR /src
 RUN go mod edit -replace=github.com/projectdiscovery/naabu/v2=./naabu \
  && go build -trimpath -ldflags='-s -w' -o /out/naabu github.com/projectdiscovery/naabu/v2/cmd/naabu
