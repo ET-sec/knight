@@ -14,7 +14,8 @@ once the key is gone. The record keeps in clear only what the decision reads (CL
 SHA-256 of that object, `personal_sha256`. Sealing needs only the engagement's writer card, so `record` asks
 `keystore.ensure` for it before anything is signed: an engagement with no key, or one keyed under file custody, is
 refused, never prompted, and the refusal names `knight evidence migrate`, which makes the key with the operator there.
-Nothing that decides opens the sealed object; `records.Reader.callback_detail` opens it with the key.
+Nothing that decides opens the sealed object; `records.Reader.callback_detail` opens it with the key, and
+`personal_state` says for `knight authorize check`, without opening anything, whether it is sealed, missing or erased.
 
 The record is one `authority_check` entry in the engagement's audit chain, signed as `audit.acknowledge` signs a lifted
 pause: the operator's key signs a statement that names its purpose (STATEMENT) and binds the engagement, the hash of the
@@ -386,3 +387,39 @@ def standing(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: P
         elsewhere = "" if found["data"]["summary_sha256"] == summary_sha256(scope) else ", recorded for another summary of the same letter, and a withdrawal holds for every summary of the letter"
         return {"confirmed": False, "reason": f"the phone callback recorded at audit chain entry {found['seq']} did not confirm the signer's authority{elsewhere}"}
     return {"confirmed": True, "entry": found["seq"], "at": fields["when"]}
+
+
+def old(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path | None) -> dict[str, Any] | None:
+    """The record in the format before sealing that `standing` names as its reason: the last one the operator's key signed
+    for the scope's engagement, when the key signed no record in the current format for it. It counts for nothing. None
+    when there is no such record, or no key to check it with. `entries` must come from a verified read."""
+    try:
+        key = _key(public_key)
+    except Exception:  # noqa: BLE001 - without the operator's key no record is read as one
+        return None
+    if key is None or _newest(entries, scope, key) != (None, None):
+        return None
+    return _old(entries, str(scope.get("engagement", "")), key)
+
+
+def personal_state(entries: list[dict[str, Any]], entry: dict[str, Any]) -> str:
+    """Where the personal fields of `entry`, an `authority_check` entry from `entries` (a verified read), stand: "clear"
+    for a record in the format before sealing, which holds them in the chain; "erased" once the engagement is closed or
+    its wrapped root is gone, so nothing opens them; "missing" when the key is kept and the sealed object is not; else
+    "sealed". Never unwraps the key or opens the object: it reads the writer card and looks for the object's file. The
+    record decides the same in every state but "clear", since the decision never reads the sealed object."""
+    from knight import keystore, records
+
+    data = entry.get("data")
+    fields: dict[str, Any] = data["fields"] if isinstance(data, dict) and isinstance(data.get("fields"), dict) else {}
+    if any(name in fields for name in PERSONAL):
+        return "clear"
+    engagement = str(entry.get("engagement", ""))
+    try:
+        if audit.closed_entry(entries) is not None or not (records.keys_dir(engagement) / keystore.WRAPPED).exists():
+            return "erased"
+        card = keystore.writer_card(engagement)
+        found = records.evidence_path(engagement, card.name_key, str(fields.get(SEALED, ""))).exists()
+    except (keystore.KeystoreError, records.RecordError, audit.AuditError, OSError):
+        return "missing"
+    return "sealed" if found else "missing"

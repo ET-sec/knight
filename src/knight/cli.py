@@ -785,10 +785,39 @@ def _authorize_check(args: argparse.Namespace) -> int:
             print(f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {t(state.get('entry'))} for the call at {t(state.get('at'))}")
         else:
             print(f"\nphone callback: NOT confirmed, so every letter mode call is refused: {t(state.get('reason'))}")
+        # Where the deciding record's personal details stand, read without opening them: the record decides the same
+        # once they are erased or missing, and one in the old format, which holds them in clear, decides nothing.
+        line = _callback_details(verified, Path(args.pub))
+        if line:
+            print(line)
     # A reply through this contact is not the phone callback, which is a separate record (docs/trust/owner-contact-check.md).
     print("\nSend this through the owner's published contact. The reply is yours to keep and is not the phone callback, which is a separate record. Knight sends nothing:")
     print(f"  {t(authorize.confirmation(verified))}")
     return 2 if failed else 0
+
+
+_CALLBACK_DETAILS = {
+    "sealed": ("  the personal details of that record (who confirmed, their title, who called, the number and where it is published) "
+               "are sealed under the engagement's evidence key, and Knight decides without opening them"),
+    "erased": ("  the personal details of that record were erased: the engagement's evidence key is destroyed, so nothing can open them, "
+               "and the record still verifies and still decides"),
+    "missing": ("  the sealed personal details of that record are missing from the engagement's evidence, though its evidence key is kept; "
+                "the record still verifies and still decides"),
+    "clear": ("  the personal details of that record sit in clear in the audit chain, which is append-only, so they stay there, "
+              "after knight engagement close too"),
+}
+
+
+def _callback_details(verified: dict, pub: Path) -> str | None:
+    """The line knight authorize check prints about the personal details of the phone callback that decides, or of the
+    record in the old format the reason names when none decides; None when there is no such record or the chain does
+    not verify, which the callback line already says."""
+    try:
+        entries = audit.entries(str(verified.get("engagement", "")))
+    except (audit.AuditError, OSError, UnicodeDecodeError, ValueError):
+        return None
+    entry = callback.held(entries, verified, pub) or callback.old(entries, verified, pub)
+    return None if entry is None else _CALLBACK_DETAILS[callback.personal_state(entries, entry)]
 
 
 def _authorize_callback(args: argparse.Namespace) -> int:
@@ -801,7 +830,16 @@ def _authorize_callback(args: argparse.Namespace) -> int:
     callback.validate(fields)
     engagement = str(verified.get("engagement", ""))
     listed = [] if args.no_passkey else passkey.approvers(verified)
-    entry = callback.record(engagement, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, fields=fields, passkey_signer=_signer(args) if listed else None)
+    try:
+        entry = callback.record(engagement, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, fields=fields, passkey_signer=_signer(args) if listed else None)
+    except callback.CallbackError as exc:
+        # The refusal of an engagement with no key names knight evidence migrate with placeholders; this command was
+        # given the scope and the key, so it names them, and the call is recorded once the key is made.
+        generic = records.migrate_command(engagement)
+        if generic not in str(exc):
+            raise
+        given = f"knight evidence migrate {engagement} --scope {shlex.quote(args.scope)} --pub {shlex.quote(args.pub)}"
+        raise callback.CallbackError(f"{str(exc).replace(generic, given)}, then record the call again with this command") from exc
     signer = entry["data"]["signer"]
     by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
     said = "confirmed" if args.outcome == callback.CONFIRMED else "did not confirm"

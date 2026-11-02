@@ -2079,6 +2079,116 @@ def test_cli_check_says_whether_a_confirmed_callback_stands(tmp_path, capsys, wo
     assert "NOT confirmed" not in out
 
 
+# 3A PR3: knight authorize check says, without opening anything, whether the personal details of the phone callback
+# that decides are sealed, missing or erased, and that the record still decides. Each test below failed before: the
+# command printed the callback line and nothing about the details.
+SEALED_LINE = ("  the personal details of that record (who confirmed, their title, who called, the number and where it is published) "
+               "are sealed under the engagement's evidence key, and Knight decides without opening them")
+ERASED_LINE = ("  the personal details of that record were erased: the engagement's evidence key is destroyed, so nothing can open them, "
+               "and the record still verifies and still decides")
+MISSING_LINE = ("  the sealed personal details of that record are missing from the engagement's evidence, though its evidence key is kept; "
+                "the record still verifies and still decides")
+CLEAR_LINE = ("  the personal details of that record sit in clear in the audit chain, which is append-only, so they stay there, "
+              "after knight engagement close too")
+
+
+def _checked(tmp_path, world_cli) -> tuple[Path, Path, dict, dict]:
+    """A letter mode scope whose owner's record holds, and a confirmed phone callback for it: (path, pub, verified, entry)."""
+    sc = letter()
+    path, pub = write_scope(tmp_path, sc)
+    world_cli(World({rec("app.example.test"): [value(sc)]}))
+    verified = scope.verify(path, pub)
+    return path, pub, verified, confirm(pub, verified)
+
+
+def _check(path: Path, pub: Path, capsys, monkeypatch) -> str:
+    """What knight authorize check prints, asserting it never unwraps the engagement's key or asks for its passphrase."""
+    from knight import keystore
+
+    opened = []
+    real = keystore.unwrapped
+    monkeypatch.setattr(keystore, "unwrapped", lambda *a, **k: opened.append(a) or real(*a, **k))
+    monkeypatch.setattr(keystore, "passphrase_prompt", lambda: lambda new: opened.append("asked") or conftest.TEST_PASSPHRASE)
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    out = capsys.readouterr().out
+    assert opened == []
+    for name in ("confirmed_by", "title", "called_by", "number", "published_at"):
+        assert CALLBACK[name] not in out
+    return out
+
+
+def test_cli_check_says_the_officer_details_are_sealed(tmp_path, capsys, monkeypatch, world_cli):
+    path, pub, _, entry = _checked(tmp_path, world_cli)
+    out = _check(path, pub, capsys, monkeypatch)
+    assert f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n{SEALED_LINE}\n" in out
+    assert ERASED_LINE not in out and MISSING_LINE not in out
+
+
+def test_cli_check_says_the_details_were_erased_once_the_key_is_destroyed_and_the_callback_still_confirms(tmp_path, capsys, monkeypatch, world_cli):
+    from knight import keystore, records
+
+    path, pub, _, entry = _checked(tmp_path, world_cli)
+    keystore.PassphraseCustody().destroy("eng-1")
+    records.forget()
+    out = _check(path, pub, capsys, monkeypatch)
+    assert f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n{ERASED_LINE}\n" in out
+    assert SEALED_LINE not in out and MISSING_LINE not in out
+
+
+def test_cli_check_says_a_missing_sealed_object_changes_nothing(tmp_path, capsys, monkeypatch, world_cli):
+    from knight import keystore, records
+
+    path, pub, _, entry = _checked(tmp_path, world_cli)
+    sealed_object = records.evidence_path("eng-1", keystore.writer_card("eng-1").name_key, entry["data"]["fields"]["personal_sha256"])
+    sealed_object.unlink()
+    out = _check(path, pub, capsys, monkeypatch)
+    assert f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n{MISSING_LINE}\n" in out
+    assert SEALED_LINE not in out and ERASED_LINE not in out
+
+
+def test_cli_check_names_a_v1_record(tmp_path, capsys, monkeypatch, world_cli):
+    # A record of the format before sealing kept the officer's details in clear in its statement; it counts for nothing,
+    # and the check says where those details stay.
+    from knight import callback
+
+    sc = letter()
+    path, pub = write_scope(tmp_path, sc)
+    world_cli(World({rec("app.example.test"): [value(sc)]}))
+    verified = scope.verify(path, pub)
+    said = {"kind": "knight.authority_check.v1", "engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64,
+            "authority_check": dict(CALLBACK), "operator": "op", "time": "2026-10-12T09:31:00+00:00"}
+    text = json.dumps(said, sort_keys=True)
+    old = audit.append("eng-1", callback.KIND, {"operator": "op", "summary_sha256": said["summary_sha256"], "statement": text,
+                                                 "signature": scope._private_key(pub.parent / "op.key").sign(text.encode()).hex(),
+                                                 "signer": {"kind": "ed25519"}, "fields": dict(CALLBACK)})
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    out = capsys.readouterr().out
+    assert (f"\nphone callback: NOT confirmed, so every letter mode call is refused: the phone callback recorded at audit chain entry {old['seq']} "
+            "is in the old format, which kept the officer's details in the audit chain, so it counts for nothing; record the call again with "
+            f"knight authorize callback\n{CLEAR_LINE}\n") in out
+    assert SEALED_LINE not in out and ERASED_LINE not in out and MISSING_LINE not in out
+
+
+def test_cli_callback_without_a_key_names_migrate(tmp_path, capsys, monkeypatch, real_configured):
+    # Knight as it ships: passphrase custody, and no key made for the engagement yet. The refusal names the migrate
+    # command with the scope and key this command was given, to run before the call is recorded, and nothing is
+    # signed, asked or written.
+    from knight import keystore
+
+    path, pub = write_scope(tmp_path, letter())
+    asked = []
+    monkeypatch.setattr(keystore, "passphrase_prompt", lambda: lambda new: asked.append(new) or conftest.TEST_PASSPHRASE)
+    argv = ["authorize", "callback", str(path), "--pub", str(pub), "--key", str(pub.parent / "op.key"), "--confirmed-by", CALLBACK["confirmed_by"],
+            "--title", CALLBACK["title"], "--called-by", CALLBACK["called_by"], "--number", CALLBACK["number"], "--published-at", CALLBACK["published_at"],
+            "--when", CALLBACK["when"], "--channel", "voice", "--outcome", "confirmed"]
+    assert cli.main(argv) == 2
+    err = capsys.readouterr().err
+    assert f"run: knight evidence migrate eng-1 --scope {path} --pub {pub}, then record the call again with this command" in err
+    assert "<its signed scope>" not in err
+    assert asked == []
+    assert [entry for entry in audit.read("eng-1") if entry.get("kind") in ("authority_check", keystore.KEY)] == []
+
+
 # --- client co-signature -----------------------------------------------------------------
 
 
