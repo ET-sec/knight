@@ -59,8 +59,10 @@ test_an_empty_techniques_list_allows_nothing if {
 	"the client's rules of engagement allow no technique; this call is scout/recon" in reasons(g.recon, s)
 }
 
+# `in` over an object tests its values, so {"k": "scout/recon"} names the
+# call's pair and only technique_ok's is_array check refuses it.
 test_a_techniques_field_that_is_not_a_list_refuses if {
-	every bad in ["scout/recon", {"scout/recon": true}, null, 1] {
+	every bad in ["scout/recon", {"scout/recon": true}, {"k": "scout/recon"}, null, 1] {
 		not allowed(g.recon, with_techniques(g.scope, bad))
 		malformed in reasons(g.recon, with_techniques(g.scope, bad))
 		not allowed(internal_call, with_techniques(internal_scope, bad))
