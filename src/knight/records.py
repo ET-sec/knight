@@ -77,7 +77,9 @@ a record the chain does not name is never read, and a record whose plaintext
 no longer matches its hash, whose shape is wrong, or that disagrees with its
 chain entry (engagement, run, target or evidence hash) stops the reader.
 `Reader.evidence_digest` checks a record's stored evidence the same way, and
-`Reader.vouched_osint` does the same for OSINT facts records. Editing or
+`Reader.vouched_osint` does the same for OSINT facts records, and
+`Reader.callback_detail` opens a phone callback's sealed personal fields
+against the hash its `authority_check` entry holds. Editing or
 planting a record alone therefore cannot add, change or hide a fact. Someone
 who can also rewrite or truncate the chain can, until the chain head is
 anchored outside the machine (docs/threat-model.md 4.7, Gap). The chain itself
@@ -1056,6 +1058,31 @@ class Reader:
             raise RecordError(f"the detail {digest} is not a JSON document") from exc
         if not isinstance(body, dict) or body.get("question") != data.get("question"):
             raise RecordError(f"the detail {digest} is not about query {data.get('question')!r}")
+        return body
+
+    def callback_detail(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The personal fields of a phone callback, which an `authority_check` entry names by the salted hash its fields
+        hold (`personal_sha256`, callback.py): opened, checked against that hash, and checked to be a callback's details
+        for this engagement. Only for showing them; nothing that decides reads them."""
+        from knight import callback
+
+        fields = data.get("fields") if isinstance(data, dict) else None
+        digest = fields.get(callback.SEALED) if isinstance(fields, dict) else None
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            raise RecordError(f"the phone callback names no sealed details: {digest!r} is not a SHA-256 in lower-case hexadecimal")
+        _, name_key = self._keys()
+        try:
+            blob = evidence_path(self.engagement, name_key, digest).read_bytes()
+        except OSError as exc:
+            raise RecordError(f"the sealed details {digest} of the phone callback are missing") from exc
+        try:
+            body = json.loads(self._open(blob, EVIDENCE, digest))
+        except evidence.EvidenceError as exc:
+            raise RecordError(f"the sealed details {digest} do not match their hash, or were not sealed for this engagement ({exc})") from exc
+        except (ValueError, RecursionError) as exc:
+            raise RecordError(f"the sealed details {digest} are not a JSON document") from exc
+        if not isinstance(body, dict) or set(body) != {"engagement", "salt", *callback.PERSONAL} or body.get("engagement") != self.engagement:
+            raise RecordError(f"the sealed object {digest} is not the details of a phone callback of engagement {self.engagement}")
         return body
 
     def sealed(self, digest: str) -> bytes:

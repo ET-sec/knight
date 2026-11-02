@@ -6,13 +6,22 @@ a directory; never a number the letter or its sender gave), asks whether the sig
 the answer with `knight authorize callback` (`record`): who confirmed it and their title, who called, the number and
 where it is published, when, over which channel, and whether the authority was confirmed.
 
+The fields that name or reach a person (PERSONAL: who confirmed, their title, who called, the number, and where it is
+published, since a directory address can name someone) are kept only in one object sealed to the engagement's evidence
+key with `records.store_evidence`, so they are erased when close shreds that key. Its plaintext is sorted JSON of the
+engagement, a fresh random salt and those five fields; the salt keeps the hash from confirming a guessed name and number
+once the key is gone. The record keeps in clear only what the decision reads (CLEAR: when, channel, outcome) and the
+SHA-256 of that object, `personal_sha256`. Sealing needs only the engagement's writer card, so `record` asks
+`keystore.ensure` for it before anything is signed: an engagement with no key, or one keyed under file custody, is
+refused, never prompted, and the refusal names `knight evidence migrate`, which makes the key with the operator there.
+Nothing that decides opens the sealed object; `records.Reader.callback_detail` opens it with the key.
+
 The record is one `authority_check` entry in the engagement's audit chain, signed as `audit.acknowledge` signs a lifted
 pause: the operator's key signs a statement that names its purpose (STATEMENT) and binds the engagement, the hash of the
-scope's summary (the part the owner's record covers, letter_sha256 among it), the letter's hash, the fields, the
-operator and the time; when the
+scope's summary (the part the owner's record covers, letter_sha256 among it), the letter's hash, the clear fields and the
+salted hash, the operator and the time; when the
 scope lists passkey approvers a passkey signs the same statement, held to the scope's `approval_signers`. The entry
-holds the statement, the signature, the signer (never the passkey assertion) and the fields, which are kept as the
-operator entered them.
+holds the statement, the signature, the signer (never the passkey assertion) and those same four fields.
 
 `held` reads it back from a verified read of the chain: of the `authority_check` entries that the operator's key signed
 for this engagement and this letter, the confirmations for this summary and the withdrawals for any summary, the one
@@ -21,7 +30,10 @@ of the letter's signer, so a record of a later call that did not confirm withdra
 summary of the letter, and a copy of an older confirmation appended after it never brings that back; when two records
 give the same time, the one that did not confirm decides, so a tie never confirms. A confirmation for another summary
 (a scope changed since) counts for nothing here. A statement without the purpose, or with any key a record does not
-write, counts for nothing, so a scope the same key signed never reads as a callback.
+write, counts for nothing, so a scope the same key signed never reads as a callback; so does one whose fields hold
+anything but the clear fields and a SHA-256, a personal field in clear among them. A record in the format before
+sealing (OLD_STATEMENT), which kept the personal fields in clear, counts for nothing either, and `standing` names it and
+asks for the call to be recorded again; it is refused, never migrated, since the chain is append-only.
 `standing` turns that into what the harness writes for the gate under `authorization.authority_check`
 (authorize.Prover.attach): letter mode runs only while it says confirmed. Internal and self_owned mode need no
 callback, and admin mode waives nothing.
@@ -30,8 +42,10 @@ callback, and admin mode waives nothing.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
+import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,9 +57,18 @@ from knight.anchor import AnchorError
 KIND = "authority_check"
 # The purpose a callback statement names, and the keys it holds, exactly: the operator's key signs scopes too, so a scope
 # that carried the callback's keys, or this purpose, still never reads as a callback record (_signed).
-STATEMENT = "knight.authority_check.v1"
+STATEMENT = "knight.authority_check.v2"
 STATEMENT_KEYS = frozenset(("kind", "engagement", "summary_sha256", "letter_sha256", "authority_check", "operator", "time"))
+# The purpose of a record in the format before the personal fields were sealed; such a record counts for nothing.
+OLD_STATEMENT = "knight.authority_check.v1"
 FIELDS = ("confirmed_by", "title", "called_by", "number", "published_at", "when", "channel", "outcome")
+# The fields kept only in the sealed object, and the ones the statement and the chain keep in clear for the decision.
+PERSONAL = ("confirmed_by", "title", "called_by", "number", "published_at")
+CLEAR = ("when", "channel", "outcome")
+# The key, under `authority_check`, of the SHA-256 of the sealed object, and every key `authority_check` holds.
+SEALED = "personal_sha256"
+SIGNED_FIELDS = frozenset((*CLEAR, SEALED))
+SHA256 = re.compile(r"[0-9a-f]{64}")
 CHANNELS = ("voice", "video", "in_person", "other")
 OUTCOMES = ("confirmed", "not_confirmed")
 CONFIRMED = "confirmed"
@@ -126,6 +149,13 @@ def _auth(scope: dict[str, Any]) -> dict[str, Any]:
     return auth if isinstance(auth, dict) else {}
 
 
+def personal_bytes(engagement: str, checked: dict[str, str]) -> bytes:
+    """The plaintext of the sealed object: sorted JSON of the engagement, a fresh 32-byte salt in hexadecimal and the
+    PERSONAL fields of `checked`. The salt is drawn for each record, so its hash confirms no guess of the fields."""
+    doc = {"engagement": engagement, "salt": secrets.token_hex(32), **{name: checked[name] for name in PERSONAL}}
+    return json.dumps(doc, sort_keys=True).encode()
+
+
 def record(
     engagement: str,
     operator: str,
@@ -144,8 +174,15 @@ def record(
     and `passkey.check_document` holds the pair to the scope's `approval_signers`. The settings in force and the
     passkey's counter are recorded, then the entry with its signer (never the assertion, only its digest). Refused
     outside letter mode, for a scope of another engagement, and for a field that does not validate, before anything is signed.
+
+    The PERSONAL fields are sealed to the engagement's evidence key (`personal_bytes`, `records.store_evidence`) and the
+    statement holds the CLEAR fields and the object's SHA-256. The writer card is asked for (`keystore.ensure`) after the
+    fields validate and before anything is signed or a passkey is asked; it never unwraps the key, so nothing asks for
+    the passphrase. An engagement with no key, or one keyed under file custody, is refused there. The object is kept
+    once the statement is signed, before the entry is appended; when the append is refused it stays, unreadable without
+    the key, until close removes the store.
     """
-    from knight import passkey
+    from knight import keystore, passkey, records
     from knight.authorize import summary_sha256
     from knight.scope import _private_key, _public_key
 
@@ -155,8 +192,14 @@ def record(
     if auth.get("mode") != "letter":
         raise CallbackError(f"a phone callback is recorded only in letter mode; this scope's authorization mode is {auth.get('mode')!r}")
     checked = validate(fields)
+    try:
+        keystore.ensure(engagement, scope=verified_scope)
+    except keystore.KeystoreError as exc:
+        raise CallbackError(f"the phone callback's personal fields are sealed to the engagement's evidence key, and it cannot be used: {exc}") from exc
+    sealed = personal_bytes(engagement, checked)
+    kept = {name: checked[name] for name in CLEAR} | {SEALED: hashlib.sha256(sealed).hexdigest()}
     summary = summary_sha256(verified_scope)
-    said = {"kind": STATEMENT, "engagement": engagement, "summary_sha256": summary, "letter_sha256": auth.get("letter_sha256"), "authority_check": checked, "operator": operator, "time": audit._now()}
+    said = {"kind": STATEMENT, "engagement": engagement, "summary_sha256": summary, "letter_sha256": auth.get("letter_sha256"), "authority_check": kept, "operator": operator, "time": audit._now()}
     statement = json.dumps(said, sort_keys=True).encode()
     signature = _private_key(private_key).sign(statement)
     try:
@@ -179,7 +222,11 @@ def record(
     warning = passkey.note_counter(signer)
     if warning:
         signer["counter_warning"] = warning
-    return audit.append(engagement, KIND, {"operator": operator, "summary_sha256": summary, "statement": statement.decode(), "signature": signature.hex(), "signer": signer, "fields": checked})
+    try:
+        records.store_evidence(engagement, sealed)
+    except records.RecordError as exc:
+        raise CallbackError(f"the phone callback's personal fields could not be sealed, so nothing was recorded: {exc}") from exc
+    return audit.append(engagement, KIND, {"operator": operator, "summary_sha256": summary, "statement": statement.decode(), "signature": signature.hex(), "signer": signer, "fields": kept})
 
 
 def _instant(value: Any) -> datetime | None:
@@ -192,11 +239,9 @@ def _instant(value: Any) -> datetime | None:
         return None
 
 
-def _signed(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] | None:
-    """The statement of an `authority_check` entry the operator's key signed for `engagement`, whose data says what it says; None otherwise.
-
-    The statement must name the purpose STATEMENT and hold exactly STATEMENT_KEYS, so nothing else the key signed counts.
-    """
+def _said(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] | None:
+    """The statement of an `authority_check` entry, once the operator's key verifies its signature and it names
+    `engagement`, as does the entry; None otherwise. Its purpose is not checked here."""
     data = entry.get("data")
     if not isinstance(data, dict):
         return None
@@ -206,12 +251,28 @@ def _signed(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] 
         said = json.loads(statement)
     except Exception:  # noqa: BLE001 - a record that does not verify says nothing
         return None
-    if not isinstance(said, dict) or said.get("kind") != STATEMENT or set(said) != STATEMENT_KEYS:
+    if not isinstance(said, dict) or said.get("engagement") != engagement or entry.get("engagement") != engagement:
         return None
-    if said.get("engagement") != engagement or entry.get("engagement") != engagement:
+    return said
+
+
+def _signed(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] | None:
+    """The statement of an `authority_check` entry the operator's key signed for `engagement`, whose data says what it says; None otherwise.
+
+    The statement must name the purpose STATEMENT and hold exactly STATEMENT_KEYS, so nothing else the key signed counts.
+    Its `authority_check` holds exactly SIGNED_FIELDS, `personal_sha256` a SHA-256 in lower-case hexadecimal, so a
+    statement with a personal field in clear counts for nothing. The sealed object is never opened here.
+    """
+    data = entry.get("data")
+    said = _said(entry, engagement, key)
+    if said is None or not isinstance(data, dict):
+        return None
+    if said.get("kind") != STATEMENT or set(said) != STATEMENT_KEYS:
         return None
     fields = said.get("authority_check")
-    if not isinstance(fields, dict) or fields.get("outcome") not in OUTCOMES or data.get("fields") != fields:
+    if not isinstance(fields, dict) or set(fields) != SIGNED_FIELDS or fields.get("outcome") not in OUTCOMES or data.get("fields") != fields:
+        return None
+    if not isinstance(fields.get(SEALED), str) or SHA256.fullmatch(fields[SEALED]) is None:
         return None
     if _instant(fields.get("when")) is None:
         return None
@@ -224,6 +285,18 @@ def _key(public_key: Path | None) -> Any:
     from knight.scope import _public_key
 
     return _public_key(public_key) if public_key is not None else None
+
+
+def _old(entries: list[dict[str, Any]], engagement: str, key: Any) -> dict[str, Any] | None:
+    """The last `authority_check` entry the operator's key signed for `engagement` in the format before sealing
+    (OLD_STATEMENT), which counts for nothing; None when there is none."""
+    found = None
+    for entry in entries:
+        if entry.get("kind") == KIND:
+            said = _said(entry, engagement, key)
+            if said is not None and said.get("kind") == OLD_STATEMENT:
+                found = entry
+    return found
 
 
 def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -285,7 +358,8 @@ def standing(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: P
 
     `{"confirmed": True, "entry": seq, "at": when}` while the record that decides for this summary (`held`) confirms the signer's
     authority, else `{"confirmed": False, "reason": ...}` saying why: no key, a key that cannot be used, no record, a
-    record only for another summary, or a record that did not confirm, for this summary or another of the letter.
+    record only for another summary, a record in the format before sealing (named, with the call to be recorded again),
+    or a record that did not confirm, for this summary or another of the letter.
     `entries` must come from a verified read.
     """
     from knight.authorize import summary_sha256
@@ -303,6 +377,9 @@ def standing(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: P
     if found is None and newest is not None:
         return {"confirmed": False, "reason": f"the phone callback recorded at audit chain entry {newest['seq']} is for another summary of the scope, so it does not count for this scope's summary {summary}"}
     if found is None:
+        old = _old(entries, str(scope.get("engagement", "")), key)
+        if old is not None:
+            return {"confirmed": False, "reason": f"the phone callback recorded at audit chain entry {old['seq']} is in the old format, which kept the officer's details in the audit chain, so it counts for nothing; record the call again with knight authorize callback"}
         return {"confirmed": False, "reason": f"the audit chain holds no phone callback record for this scope's summary {summary} signed with the operator's key"}
     fields = found["data"]["fields"]
     if fields["outcome"] != CONFIRMED:

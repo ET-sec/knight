@@ -4,12 +4,15 @@ In letter mode the operator calls the client back on a number the client publish
 signed the letter has the authority to authorize the test, and records the answer with `knight authorize callback`.
 The record is signed with the operator's key (and a passkey when the scope lists approvers) over a statement that
 names the engagement and the hash of the scope's summary, so a record for another scope, or an older one a later
-record withdrew, never counts. All names and numbers here are fictional.
+record withdrew, never counts. Who confirmed, their title, who called, the number and where it is published are sealed
+under the engagement's evidence key, and the chain keeps only their salted hash, so each record needs the engagement
+keyed first (test_authorize.keyed). All names and numbers here are fictional.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 from datetime import UTC, datetime, timedelta
@@ -19,9 +22,9 @@ import yaml
 
 import anchorfix
 from fakedns import World
-from knight import anchor, audit, authorize, callback, cli, passkey, paths, scope
+from knight import anchor, audit, authorize, callback, cli, keystore, passkey, paths, records, scope
 from softauth import SoftAuthenticator
-from test_authorize import letter
+from test_authorize import keyed, letter
 
 FIELDS = {
     "confirmed_by": "Example Officer",
@@ -33,6 +36,9 @@ FIELDS = {
     "channel": "voice",
     "outcome": "confirmed",
 }
+# The fields a record keeps sealed, and the ones its signed statement and the chain keep in clear.
+PERSONAL = ("confirmed_by", "title", "called_by", "number", "published_at")
+CLEAR = ("when", "channel", "outcome")
 PINNED = "is not the key the anchor pins"
 
 
@@ -50,7 +56,13 @@ def signed(tmp_path, sc, auth=None, name="scope.yaml"):
 
 
 def record(key, pub, verified, **fields):
+    keyed("eng-1", verified)
     return callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS | fields)
+
+
+def signed_fields(**more) -> dict:
+    """What a record's statement holds under `authority_check`: the fields kept in clear and the salted hash of the sealed ones."""
+    return {name: FIELDS[name] for name in CLEAR} | {"personal_sha256": "c" * 64} | more
 
 
 def test_a_callback_record_is_signed_and_chained(tmp_path):
@@ -59,17 +71,18 @@ def test_a_callback_record_is_signed_and_chained(tmp_path):
     entry = record(key, pub, verified)
     assert entry["kind"] == callback.KIND == "authority_check"
     said = json.loads(entry["data"]["statement"])
+    digest = said["authority_check"]["personal_sha256"]
     assert said == {
-        "kind": "knight.authority_check.v1",
+        "kind": "knight.authority_check.v2",
         "engagement": "eng-1",
         "summary_sha256": authorize.summary_sha256(verified),
         "letter_sha256": "a" * 64,
-        "authority_check": FIELDS,
+        "authority_check": signed_fields(personal_sha256=digest),
         "operator": "op",
         "time": said["time"],
     }
     scope._public_key(pub).verify(bytes.fromhex(entry["data"]["signature"]), entry["data"]["statement"].encode())
-    assert entry["data"]["fields"] == FIELDS
+    assert entry["data"]["fields"] == said["authority_check"]
     assert audit.verify(audit.chain_path("eng-1")) == entry["seq"] + 1
     assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == entry["seq"]
     assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": entry["seq"], "at": FIELDS["when"]}
@@ -85,6 +98,7 @@ def test_the_entry_holds_the_signer_and_never_the_assertion(tmp_path):
         made.append(summary)
         return owner.assertion(document)
 
+    keyed("eng-1", verified)
     entry = callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS, passkey_signer=sign)
     signer = entry["data"]["signer"]
     assert signer["kind"] == passkey.WEBAUTHN and signer["name"] == "laptop"
@@ -114,6 +128,7 @@ def test_an_unpinned_operator_key_is_refused_by_the_anchor(tmp_path, monkeypatch
     scope.sign(path, owner[0])
     verified = scope.verify(path, owner[1])
     # A record the agent signed for itself before the anchor counted then, and counts for nothing once it is pinned.
+    keyed("eng-1", verified)
     callback.record("eng-1", "op", agent[0], agent[1], verified_scope=verified, fields=FIELDS)
     assert callback.standing(audit.entries("eng-1"), verified, agent[1])["confirmed"] is True
     anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home(), keys=(anchor.fingerprint_file(owner[1]),)))
@@ -152,7 +167,7 @@ def test_a_later_not_confirmed_record_withdraws(tmp_path):
     state = callback.standing(audit.entries("eng-1"), verified, pub)
     assert state == {"confirmed": False, "reason": f"the phone callback recorded at audit chain entry {later['seq']} did not confirm the signer's authority"}
     # A record nobody signed with the operator's key, or one whose data says other than its statement, decides nothing.
-    forged = dict(later["data"], fields=FIELDS | {"outcome": "confirmed"})
+    forged = dict(later["data"], fields=later["data"]["fields"] | {"outcome": "confirmed"})
     audit.append("eng-1", callback.KIND, forged)
     audit.append("eng-1", callback.KIND, dict(forged, signature="00" * 64))
     assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
@@ -162,10 +177,10 @@ def test_a_later_not_confirmed_record_withdraws(tmp_path):
 
 def forge(verified, signature) -> dict:
     """The data of an `authority_check` entry that says everything a confirming record says, signed by `signature(statement)`."""
-    said = {"kind": callback.STATEMENT, "engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64, "authority_check": FIELDS, "operator": "op", "time": audit._now()}
+    said = {"kind": callback.STATEMENT, "engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64, "authority_check": signed_fields(), "operator": "op", "time": audit._now()}
     statement = json.dumps(said, sort_keys=True)
     return {"operator": "op", "summary_sha256": said["summary_sha256"], "statement": statement, "signature": signature(statement.encode()),
-            "signer": {"kind": passkey.ED25519}, "fields": dict(FIELDS)}
+            "signer": {"kind": passkey.ED25519}, "fields": signed_fields()}
 
 
 @pytest.mark.parametrize("by", ["another key", "zeros"])
@@ -229,7 +244,7 @@ def test_a_callback_in_the_future_is_refused(tmp_path):
     verified = scope.verify(path, pub)
     soon = (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="seconds")
     with pytest.raises(callback.CallbackError, match="is in the future"):
-        record(key, pub, verified, when=soon)
+        callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS | {"when": soon})
     assert not audit.chain_path("eng-1").exists()
 
 
@@ -262,7 +277,7 @@ def test_each_field_is_validated(tmp_path, field, bad):
     path, key, pub = signed(tmp_path, letter())
     verified = scope.verify(path, pub)
     with pytest.raises(callback.CallbackError):
-        record(key, pub, verified, **{field: bad})
+        callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS | {field: bad})
     assert not audit.chain_path("eng-1").exists()
 
 
@@ -287,7 +302,7 @@ def test_a_callback_outside_letter_mode_is_refused(tmp_path):
     path, key, pub = signed(tmp_path, sc)
     verified = scope.verify(path, pub)
     with pytest.raises(callback.CallbackError, match="only in letter mode"):
-        record(key, pub, verified)
+        callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS)
     path, key, pub = signed(tmp_path, letter(), name="letter.yaml")
     verified = scope.verify(path, pub)
     with pytest.raises(callback.CallbackError, match="'eng-1', not 'eng-2'"):
@@ -298,6 +313,7 @@ def test_a_callback_outside_letter_mode_is_refused(tmp_path):
 
 def test_knight_authorize_callback_end_to_end(tmp_path, capsys):
     path, key, pub = signed(tmp_path, letter())
+    keyed("eng-1", scope.verify(path, pub))
     flags = ["--confirmed-by", FIELDS["confirmed_by"], "--title", FIELDS["title"], "--called-by", FIELDS["called_by"], "--number", FIELDS["number"],
              "--published-at", FIELDS["published_at"], "--when", FIELDS["when"], "--channel", "voice"]
     argv = ["authorize", "callback", str(path), "--pub", str(pub), "--key", str(key), *flags]
@@ -317,6 +333,7 @@ def test_knight_authorize_callback_end_to_end(tmp_path, capsys):
 
 
 def _callback_argv(path, key, pub):
+    keyed("eng-1", scope.verify(path, pub))
     return ["authorize", "callback", str(path), "--pub", str(pub), "--key", str(key), "--confirmed-by", FIELDS["confirmed_by"], "--title", FIELDS["title"],
             "--called-by", FIELDS["called_by"], "--number", FIELDS["number"], "--published-at", FIELDS["published_at"], "--when", FIELDS["when"],
             "--channel", "voice", "--outcome", "confirmed"]
@@ -425,14 +442,14 @@ def test_a_scope_signature_never_reads_as_a_callback_record(tmp_path, tagged):
     # that carried the callback's keys, once signed, could be appended as a confirmed callback record.
     path, key, pub = signed(tmp_path, letter())
     verified = scope.verify(path, pub)
-    crafted = {**letter(), "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64, "authority_check": dict(FIELDS),
+    crafted = {**letter(), "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64, "authority_check": signed_fields(),
                "time": "2026-10-12T09:31:00+00:00", **({"kind": callback.STATEMENT} if tagged else {})}
     other, _, _ = signed(tmp_path, crafted, name="crafted.yaml")
     statement = scope.canonical_bytes(scope.load(other)).decode()
     signature = base64.b64decode(scope.signature_path(other).read_text())
     scope._public_key(pub).verify(signature, statement.encode())
     audit.append("eng-1", callback.KIND, {"operator": "op", "summary_sha256": authorize.summary_sha256(verified), "statement": statement,
-                                          "signature": signature.hex(), "signer": {"kind": passkey.ED25519}, "fields": dict(FIELDS)})
+                                          "signature": signature.hex(), "signer": {"kind": passkey.ED25519}, "fields": signed_fields()})
     assert callback.held(audit.entries("eng-1"), verified, pub) is None
     assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
     assert World().prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
@@ -446,13 +463,13 @@ def test_a_statement_missing_one_of_its_keys_never_reads_as_a_callback_record(tm
     path, key, pub = signed(tmp_path, letter())
     verified = scope.verify(path, pub)
     sha = authorize.summary_sha256(verified)
-    said = {"kind": callback.STATEMENT, "engagement": "eng-1", "summary_sha256": sha, "letter_sha256": "a" * 64, "authority_check": dict(FIELDS), "operator": "op"}
+    said = {"kind": callback.STATEMENT, "engagement": "eng-1", "summary_sha256": sha, "letter_sha256": "a" * 64, "authority_check": signed_fields(), "operator": "op"}
 
     def append(statement: dict) -> dict:
         text = json.dumps(statement, sort_keys=True)
         signature = scope._private_key(key).sign(text.encode())
         return audit.append("eng-1", callback.KIND, {"operator": "op", "summary_sha256": sha, "statement": text, "signature": signature.hex(),
-                                                     "signer": {"kind": passkey.ED25519}, "fields": dict(FIELDS)})
+                                                     "signer": {"kind": passkey.ED25519}, "fields": signed_fields()})
 
     append(said)
     assert callback.held(audit.entries("eng-1"), verified, pub) is None
@@ -469,3 +486,172 @@ def test_of_two_confirmations_of_the_same_call_time_the_later_in_the_chain_decid
     record(key, pub, verified)
     second = record(key, pub, verified)
     assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": second["seq"], "at": FIELDS["when"]}
+
+
+# --- 3A PR3: the officer's details sealed under the engagement key (owner decision B) -----------------------------
+# Who confirmed, their title, who called, the number and where it is published are kept only in an object sealed to the
+# engagement's evidence key; the chain keeps the salted hash of that object. Each test below failed before the change.
+
+
+def _sign_statement(key, said: dict, fields: dict) -> dict:
+    """An `authority_check` entry's data for statement `said`, signed with the operator's key, holding `fields` as its data's fields."""
+    text = json.dumps(said, sort_keys=True)
+    return {"operator": "op", "summary_sha256": said["summary_sha256"], "statement": text, "signature": scope._private_key(key).sign(text.encode()).hex(),
+            "signer": {"kind": passkey.ED25519}, "fields": fields}
+
+
+def test_the_officer_fields_never_reach_the_chain(tmp_path):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    entry = record(key, pub, verified)
+    said = json.loads(entry["data"]["statement"])
+    assert said["kind"] == "knight.authority_check.v2"
+    assert set(said["authority_check"]) == {*CLEAR, "personal_sha256"}
+    assert entry["data"]["fields"] == said["authority_check"]
+    assert {name: said["authority_check"][name] for name in CLEAR} == {name: FIELDS[name] for name in CLEAR}
+    # No file under the Knight home holds a personal field in clear: not the chain, and not anything written beside it.
+    held = [p for p in paths.home().rglob("*") if p.is_file()]
+    assert audit.chain_path("eng-1") in held
+    for p in held:
+        data = p.read_bytes()
+        for name in PERSONAL:
+            assert FIELDS[name].encode() not in data, f"{name} in clear in {p.name}"
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": entry["seq"], "at": FIELDS["when"]}
+
+
+def test_the_sealed_fields_open_with_the_engagement_key_and_match_the_signed_hash(tmp_path):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    entry = record(key, pub, verified)
+    body = records.open("eng-1").callback_detail(entry["data"])
+    assert set(body) == {"engagement", "salt", *PERSONAL}
+    assert body["engagement"] == "eng-1" and re.fullmatch(r"[0-9a-f]{64}", body["salt"])
+    assert {name: body[name] for name in PERSONAL} == {name: FIELDS[name] for name in PERSONAL}
+    assert hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest() == entry["data"]["fields"]["personal_sha256"]
+    # A sealed object of this engagement that is not a callback's details, named in its place, is refused.
+    other = records.store_evidence("eng-1", json.dumps({"engagement": "eng-1", "question": "q"}, sort_keys=True).encode())
+    with pytest.raises(records.RecordError, match="not the details of a phone callback"):
+        records.open("eng-1").callback_detail({"fields": {**entry["data"]["fields"], "personal_sha256": other}})
+    with pytest.raises(records.RecordError, match="are missing"):
+        records.open("eng-1").callback_detail({"fields": {**entry["data"]["fields"], "personal_sha256": "c" * 64}})
+
+
+def test_the_signed_hash_confirms_no_guessed_officer(tmp_path):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    first = record(key, pub, verified)["data"]["fields"]["personal_sha256"]
+    # Someone who guesses every sealed field, and knows the engagement, still cannot confirm the guess from the hash.
+    guess = {name: FIELDS[name] for name in PERSONAL}
+    for doc in (guess, {"engagement": "eng-1", **guess}):
+        for text in (json.dumps(doc, sort_keys=True), json.dumps(doc)):
+            assert hashlib.sha256(text.encode()).hexdigest() != first
+    # The salt is drawn for each record, so two records of the same call never share a hash.
+    second = record(key, pub, verified)["data"]["fields"]["personal_sha256"]
+    assert re.fullmatch(r"[0-9a-f]{64}", first) and second != first
+
+
+def test_a_record_still_decides_once_the_key_is_destroyed(tmp_path):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    entry = record(key, pub, verified)
+    assert records.open("eng-1").callback_detail(entry["data"])["confirmed_by"] == FIELDS["confirmed_by"]
+    keystore.PassphraseCustody().destroy("eng-1")
+    records.forget()
+    assert not (records.keys_dir("eng-1") / keystore.WRAPPED).exists()
+    assert audit.verify(audit.chain_path("eng-1")) == entry["seq"] + 1
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": entry["seq"], "at": FIELDS["when"]}
+    assert World().prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is True
+    with pytest.raises(records.RecordError, match="unavailable"):
+        records.open("eng-1").callback_detail(entry["data"])
+
+
+def test_no_evidence_key_refuses_before_anything_is_signed_or_asked(tmp_path, monkeypatch, real_configured):
+    # Knight as it ships: passphrase custody, and no key made for the engagement yet.
+    owner = SoftAuthenticator()
+    path, key, pub = signed(tmp_path, letter(), owner)
+    verified = scope.verify(path, pub)
+    used, asked = [], []
+    real = scope._private_key
+    monkeypatch.setattr(scope, "_private_key", lambda p: used.append(p) or real(p))
+    monkeypatch.setattr(keystore, "passphrase_prompt", lambda: lambda new: asked.append(new) or b"x" * 20)
+
+    def sign(document, approvers, summary):
+        asked.append(summary)
+        return owner.assertion(document)
+
+    with pytest.raises(callback.CallbackError, match=re.escape("knight evidence migrate eng-1")):
+        callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS, passkey_signer=sign)
+    assert used == [] and asked == []
+    assert not [e for e in audit.read("eng-1") if e["kind"] in (callback.KIND, keystore.KEY)]
+
+
+def test_a_file_custody_key_refuses_the_callback(tmp_path):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    # A key made under file custody for the engagement, as a run under a scope the operator owns would make it.
+    keystore.create("eng-1", keystore.FileCustody(), scope={"engagement": "eng-1"})
+    before = audit.chain_path("eng-1").read_bytes()
+    with pytest.raises(callback.CallbackError, match="made under file custody, which is refused for a letter mode scope"):
+        record(key, pub, verified)
+    assert audit.chain_path("eng-1").read_bytes() == before
+
+
+def test_recording_never_asks_for_the_passphrase(tmp_path, monkeypatch, capsys):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    keyed("eng-1", verified)
+    records.forget()
+
+    def never(*args, **kwargs):
+        raise AssertionError("recording a phone callback asked for the evidence key")
+
+    monkeypatch.setattr(keystore, "passphrase_prompt", lambda: never)
+    monkeypatch.setattr(keystore.PassphraseCustody, "unwrap", never)
+    monkeypatch.setattr(keystore, "unwrapped", never)
+    assert cli.main(_callback_argv(path, key, pub)) == 0
+    assert f"{FIELDS['confirmed_by']} confirmed the signer's authority" in capsys.readouterr().out
+    (entry,) = [e for e in audit.entries("eng-1") if e["kind"] == callback.KIND]
+    digest = entry["data"]["fields"]["personal_sha256"]
+    assert records.evidence_path("eng-1", keystore.writer_card("eng-1").name_key, digest).exists()
+
+
+def test_a_record_in_the_v1_format_counts_for_nothing(tmp_path):
+    # A record of the format before this change keeps the officer's details in clear in the statement; it is refused,
+    # never migrated, so plaintext never decides.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    sha = authorize.summary_sha256(verified)
+    said = {"kind": "knight.authority_check.v1", "engagement": "eng-1", "summary_sha256": sha, "letter_sha256": "a" * 64, "authority_check": dict(FIELDS),
+            "operator": "op", "time": "2026-10-12T09:31:00+00:00"}
+    old = audit.append("eng-1", callback.KIND, _sign_statement(key, said, dict(FIELDS)))
+    entries = audit.entries("eng-1")
+    assert callback.held(entries, verified, pub) is None
+    assert callback.standing(entries, verified, pub) == {
+        "confirmed": False,
+        "reason": f"the phone callback recorded at audit chain entry {old['seq']} is in the old format, which kept the officer's details in the audit chain, "
+                  "so it counts for nothing; record the call again with knight authorize callback"}
+    assert World().prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
+    again = record(key, pub, verified)
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": again["seq"], "at": FIELDS["when"]}
+
+
+@pytest.mark.parametrize("extra", ["confirmed_by", "title", "called_by", "number", "published_at"])
+def test_a_v2_statement_with_a_personal_field_in_clear_counts_for_nothing(tmp_path, extra):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    sha = authorize.summary_sha256(verified)
+    said = {"kind": "knight.authority_check.v2", "engagement": "eng-1", "summary_sha256": sha, "letter_sha256": "a" * 64, "operator": "op",
+            "time": "2026-10-12T09:31:00+00:00"}
+
+    def append(fields: dict) -> dict:
+        return audit.append("eng-1", callback.KIND, _sign_statement(key, {**said, "authority_check": fields}, fields))
+
+    append(signed_fields(**{extra: FIELDS[extra]}))
+    # A hash that is not a SHA-256 in lower-case hexadecimal names no sealed object.
+    for bad in ("", "c" * 63, "C" * 64, None):
+        append(signed_fields(personal_sha256=bad))
+    assert callback.held(audit.entries("eng-1"), verified, pub) is None
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
+    # The same statement without it counts, so the field in clear alone refused it.
+    whole = append(signed_fields())
+    assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == whole["seq"]

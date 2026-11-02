@@ -28,6 +28,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
+import conftest
 import fakebackend
 import fakedns as f
 import sealed
@@ -2257,10 +2258,21 @@ CALLBACK = {
 }
 
 
+def keyed(engagement: str, verified: dict) -> None:
+    """Make the engagement's evidence key under passphrase custody with the test passphrase, as the operator does before
+    the call, since the callback's personal fields are sealed to it and a letter mode scope refuses file custody; nothing
+    when the engagement has a key."""
+    from knight import keystore
+
+    if not any(entry.get("kind") == keystore.KEY for entry in audit.read(engagement)):
+        keystore.create(engagement, keystore.PassphraseCustody(lambda new: conftest.TEST_PASSPHRASE), scope=verified)
+
+
 def confirm(pub: Path, verified: dict, **fields) -> dict:
-    """Record a phone callback for `verified` with the key pair write_scope made beside `pub`; return its entry."""
+    """Record a phone callback for `verified` with the key pair write_scope made beside `pub`, the engagement keyed first; return its entry."""
     from knight import callback
 
+    keyed(verified["engagement"], verified)
     return callback.record(verified["engagement"], verified["operator"], pub.parent / "op.key", pub, verified_scope=verified, fields=CALLBACK | fields)
 
 
