@@ -2,7 +2,7 @@
 
 Status: accepted, 2026-10-13 (records a choice already made at milestone M0)
 
-Acronyms: Open Policy Agent (OPA), Cloud Native Computing Foundation (CNCF), classless inter-domain routing (CIDR), continuous integration (CI), Secure Hash Algorithm 256 (SHA-256).
+Acronyms: Open Policy Agent (OPA), Cloud Native Computing Foundation (CNCF), classless inter-domain routing (CIDR), continuous integration (CI), Secure Hash Algorithm 256 (SHA-256), GitHub Security Advisory (GHSA).
 
 ## Context
 
