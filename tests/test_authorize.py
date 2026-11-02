@@ -2178,15 +2178,64 @@ def test_cli_callback_without_a_key_names_migrate(tmp_path, capsys, monkeypatch,
     path, pub = write_scope(tmp_path, letter())
     asked = []
     monkeypatch.setattr(keystore, "passphrase_prompt", lambda: lambda new: asked.append(new) or conftest.TEST_PASSPHRASE)
-    argv = ["authorize", "callback", str(path), "--pub", str(pub), "--key", str(pub.parent / "op.key"), "--confirmed-by", CALLBACK["confirmed_by"],
-            "--title", CALLBACK["title"], "--called-by", CALLBACK["called_by"], "--number", CALLBACK["number"], "--published-at", CALLBACK["published_at"],
+    argv = ["authorize", "callback", str(path), "--pub", str(pub), "--key", str(pub.parent / "op.key"), "--fields-fd", _personal_fd(),
             "--when", CALLBACK["when"], "--channel", "voice", "--outcome", "confirmed"]
     assert cli.main(argv) == 2
     err = capsys.readouterr().err
     assert f"run: knight evidence migrate eng-1 --scope {path} --pub {pub}, then record the call again with this command" in err
     assert "<its signed scope>" not in err
+    # The refusal once said the key is made "only with the operator there, never inside a
+    # run", which reads oddly here. Failed before: that clause stood and the one below was missing.
+    assert "never inside a run" not in err
+    assert ("engagement eng-1 has no evidence key, and passphrase custody makes one only with the operator there: recording a call never asks "
+            "for the passphrase, so make the key first; run: knight evidence migrate eng-1") in err
     assert asked == []
     assert [entry for entry in audit.read("eng-1") if entry.get("kind") in ("authority_check", keystore.KEY)] == []
+
+
+
+def _personal_fd() -> str:
+    """CALLBACK's personal fields as one JSON object on the read end of a pipe, for `--fields-fd`: the descriptor's number."""
+    read, write = os.pipe()
+    os.write(write, json.dumps({name: CALLBACK[name] for name in ("confirmed_by", "title", "called_by", "number", "published_at")}).encode())
+    os.close(write)
+    return str(read)
+
+
+# "Erased" is said only when the wrapped root is gone and close had nothing
+# it could not reach. Each test below failed before: the command said "erased" for both.
+ERASED_HERE_LINE = ("  the personal details of that record were erased from this disk, where the engagement's evidence key is destroyed, "
+                    "and the record still verifies and still decides; they are not erased from backups close cannot reach: Time Machine was not kept out of ")
+CLOSING_LINE = ("  the engagement is closed, but its wrapped evidence key is still on this disk, so the personal details of that record are "
+                "not erased yet: run knight engagement close eng-1 again to finish; the record still verifies and still decides")
+
+
+def test_cli_check_says_the_details_were_erased_only_here_when_time_machine_was_not_kept_out(tmp_path, capsys, monkeypatch, world_cli):
+    from knight import callback, keystore, records
+
+    refused = f"{tmp_path}/example-store: tmutil exited 1: tmutil said no"
+    monkeypatch.setattr(keystore, "exclude_from_backups", lambda targets: ([], [refused]))
+    path, pub, _, entry = _checked(tmp_path, world_cli)
+    keystore.PassphraseCustody().destroy("eng-1")
+    records.forget()
+    out = _check(path, pub, capsys, monkeypatch)
+    assert (f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n"
+            f"{ERASED_HERE_LINE}{refused}; a backup made since the key was made holds the wrapped root and what unwraps it, and close cannot reach it: "
+            "delete those backups by hand\n") in out
+    assert ERASED_LINE not in out and SEALED_LINE not in out and MISSING_LINE not in out
+    assert callback.personal_state(audit.entries("eng-1"), entry) == "erased_here"
+
+
+def test_cli_check_says_a_close_cut_short_has_not_erased_the_details(tmp_path, capsys, monkeypatch, world_cli):
+    from knight import callback
+
+    path, pub, _, entry = _checked(tmp_path, world_cli)
+    # A close that recorded engagement_closed and was cut short before it destroyed the wrapped root.
+    audit.append("eng-1", audit.CLOSED, {"closed_by": "op"})
+    out = _check(path, pub, capsys, monkeypatch)
+    assert f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n{CLOSING_LINE}\n" in out
+    assert ERASED_LINE not in out and SEALED_LINE not in out and MISSING_LINE not in out
+    assert callback.personal_state(audit.entries("eng-1"), entry) == "closing"
 
 
 # --- client co-signature -----------------------------------------------------------------

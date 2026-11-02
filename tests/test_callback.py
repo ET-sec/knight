@@ -11,10 +11,14 @@ keyed first (test_authorize.keyed). All names and numbers here are fictional.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
+import io
 import json
+import os
 import re
+import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -311,13 +315,23 @@ def test_a_callback_outside_letter_mode_is_refused(tmp_path):
     assert callback.standing([], {**verified, "authorization": {"mode": "internal"}}, pub) is None
 
 
+def fields_fd(**more) -> str:
+    """The callback's personal fields as one JSON object on the read end of a pipe, as a script gives them to
+    `--fields-fd`, with `more` merged in: the descriptor's number. The command reads it and closes it."""
+    read, write = os.pipe()
+    os.write(write, json.dumps({name: FIELDS[name] for name in PERSONAL} | more).encode())
+    os.close(write)
+    return str(read)
+
+
 def test_knight_authorize_callback_end_to_end(tmp_path, capsys):
     path, key, pub = signed(tmp_path, letter())
     keyed("eng-1", scope.verify(path, pub))
-    flags = ["--confirmed-by", FIELDS["confirmed_by"], "--title", FIELDS["title"], "--called-by", FIELDS["called_by"], "--number", FIELDS["number"],
-             "--published-at", FIELDS["published_at"], "--when", FIELDS["when"], "--channel", "voice"]
-    argv = ["authorize", "callback", str(path), "--pub", str(pub), "--key", str(key), *flags]
-    assert cli.main([*argv, "--outcome", "confirmed"]) == 0
+
+    def argv(*more: str) -> list[str]:
+        return ["authorize", "callback", str(path), "--pub", str(pub), "--key", str(key), "--fields-fd", fields_fd(), "--when", FIELDS["when"], *more]
+
+    assert cli.main(argv("--channel", "voice", "--outcome", "confirmed")) == 0
     out = capsys.readouterr().out
     verified = scope.verify(path, pub)
     state = callback.standing(audit.entries("eng-1"), verified, pub)
@@ -325,17 +339,16 @@ def test_knight_authorize_callback_end_to_end(tmp_path, capsys):
     assert f"recorded the phone callback for eng-1 at audit chain entry {state['entry']}" in out and "signed with the key file" in out
     assert authorize.summary_sha256(verified)[:16] in out
     # A bad field is refused before anything is signed.
-    assert cli.main([*argv[:-2], "--channel", "email", "--outcome", "confirmed"]) == 2
+    assert cli.main(argv("--channel", "email", "--outcome", "confirmed")) == 2
     assert "channel" in capsys.readouterr().err
-    assert cli.main([*argv, "--outcome", "not_confirmed"]) == 0
+    assert cli.main(argv("--channel", "voice", "--outcome", "not_confirmed")) == 0
     assert "did not confirm" in capsys.readouterr().out
     assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
 
 
 def _callback_argv(path, key, pub):
     keyed("eng-1", scope.verify(path, pub))
-    return ["authorize", "callback", str(path), "--pub", str(pub), "--key", str(key), "--confirmed-by", FIELDS["confirmed_by"], "--title", FIELDS["title"],
-            "--called-by", FIELDS["called_by"], "--number", FIELDS["number"], "--published-at", FIELDS["published_at"], "--when", FIELDS["when"],
+    return ["authorize", "callback", str(path), "--pub", str(pub), "--key", str(key), "--fields-fd", fields_fd(), "--when", FIELDS["when"],
             "--channel", "voice", "--outcome", "confirmed"]
 
 
@@ -655,3 +668,193 @@ def test_a_v2_statement_with_a_personal_field_in_clear_counts_for_nothing(tmp_pa
     # The same statement without it counts, so the field in clear alone refused it.
     whole = append(signed_fields())
     assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == whole["seq"]
+
+
+# --- --- the officer's personal fields: where they come from and where they never show. Each test below failed before its fix. ------------------------------------------
+
+
+def _callback_parser() -> argparse.ArgumentParser:
+    """The parser of `knight authorize callback`."""
+    def inner(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+        return next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction)).choices
+
+    return inner(inner(cli.build_parser())["authorize"])["callback"]
+
+
+def _recorded() -> list[dict]:
+    return [e for e in audit.read("eng-1") if e["kind"] == callback.KIND] if audit.chain_path("eng-1").exists() else []
+
+
+@pytest.mark.parametrize("flag", ["--confirmed-by", "--title", "--called-by", "--number", "--published-at"])
+def test_the_personal_fields_never_come_from_the_command_line(tmp_path, capsys, flag):
+    # A personal field given as a flag stays in shell history, which backups keep and close never
+    # reaches, and shows in process listings while the passkey is asked. Failed before: the command took each as a flag.
+    options = {option for action in _callback_parser()._actions for option in action.option_strings}
+    assert flag not in options
+    assert {"--fields-fd", "--when", "--channel", "--outcome"} <= options
+    path, key, pub = signed(tmp_path, letter())
+    keyed("eng-1", scope.verify(path, pub))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["authorize", "callback", str(path), "--pub", str(pub), "--key", str(key), "--fields-fd", fields_fd(), flag, "Example Value",
+                  "--when", FIELDS["when"], "--channel", "voice", "--outcome", "confirmed"])
+    assert exc.value.code == 2 and f"unrecognized arguments: {flag} Example Value" in capsys.readouterr().err
+    assert _recorded() == []
+
+
+def test_the_personal_fields_are_read_from_a_file_descriptor(tmp_path, capsys):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    keyed("eng-1", verified)
+    argv = _callback_argv(path, key, pub)
+    for name in PERSONAL:
+        assert not [arg for arg in argv if FIELDS[name] in arg], name
+    assert cli.main(argv) == 0
+    assert f"{FIELDS['confirmed_by']} confirmed the signer's authority" in capsys.readouterr().out
+    (entry,) = _recorded()
+    body = records.open("eng-1").callback_detail(entry["data"])
+    assert {name: body[name] for name in PERSONAL} == {name: FIELDS[name] for name in PERSONAL}
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": entry["seq"], "at": FIELDS["when"]}
+
+
+def _descriptor(data: bytes, tmp_path) -> str:
+    """A descriptor open for reading on a file holding `data`: the number `--fields-fd` takes."""
+    held = tmp_path / f"fields-{len(data)}.json"
+    held.write_bytes(data)
+    return str(os.open(held, os.O_RDONLY))
+
+
+@pytest.mark.parametrize(("data", "said"), [
+    (json.dumps({name: FIELDS[name] for name in PERSONAL} | {"when": FIELDS["when"]}).encode(), "must hold exactly confirmed_by, title, called_by, number, published_at"),
+    (json.dumps({name: FIELDS[name] for name in PERSONAL if name != "title"}).encode(), "must hold exactly confirmed_by, title, called_by, number, published_at"),
+    (b"[]", "must hold exactly"),
+    (b"Example Officer", "are not a JSON object"),
+    (b"\xff\xfe", "are not a JSON object"),
+    (b" " * (65536 + 1), "are longer than 65536 bytes"),
+], ids=["a-key-too-many", "a-key-missing", "a-list", "not-json", "not-utf-8", "too-long"])
+def test_a_fields_descriptor_that_is_not_the_five_fields_is_refused(tmp_path, capsys, data, said):
+    path, key, pub = signed(tmp_path, letter())
+    keyed("eng-1", scope.verify(path, pub))
+    argv = _callback_argv(path, key, pub)
+    os.close(int(argv[argv.index("--fields-fd") + 1]))
+    argv[argv.index("--fields-fd") + 1] = fd = _descriptor(data, tmp_path)
+    assert cli.main(argv) == 2
+    err = capsys.readouterr().err
+    assert f"file descriptor {fd}" in err and said in err
+    assert FIELDS["confirmed_by"] not in err
+    assert _recorded() == []
+
+
+class _Terminal(io.StringIO):
+    """What the operator types on a terminal, one line for each question."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def test_the_personal_fields_are_asked_on_a_terminal(tmp_path, capsys, monkeypatch):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    argv = _callback_argv(path, key, pub)
+    at = argv.index("--fields-fd")
+    os.close(int(argv[at + 1]))
+    del argv[at:at + 2]
+    monkeypatch.setattr(sys, "stdin", _Terminal("".join(f"{FIELDS[name]}\n" for name in PERSONAL)))
+    assert cli.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "Who confirmed it (the name of the person at the client who answered): " in out
+    (entry,) = _recorded()
+    body = records.open("eng-1").callback_detail(entry["data"])
+    assert {name: body[name] for name in PERSONAL} == {name: FIELDS[name] for name in PERSONAL}
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is True
+    # A terminal that ends before every question is answered records nothing.
+    monkeypatch.setattr(sys, "stdin", _Terminal(f"{FIELDS['confirmed_by']}\n"))
+    assert cli.main(argv) == 2
+    assert "the terminal closed before every personal field was given; nothing was recorded" in capsys.readouterr().err
+    assert len(_recorded()) == 1
+
+
+def test_without_a_descriptor_or_a_terminal_the_callback_is_refused(tmp_path, capsys, monkeypatch):
+    path, key, pub = signed(tmp_path, letter())
+    argv = _callback_argv(path, key, pub)
+    at = argv.index("--fields-fd")
+    os.close(int(argv[at + 1]))
+    del argv[at:at + 2]
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(FIELDS)))
+    assert cli.main(argv) == 2
+    assert ("never come from the command line, where shell history and process listings would keep them: give them as one JSON object "
+            "on --fields-fd N, holding exactly confirmed_by, title, called_by, number, published_at, or run this command on a terminal, "
+            "which asks for each") in capsys.readouterr().err
+    assert _recorded() == []
+
+
+def _v1(key, verified, outcome: str, when: str) -> dict:
+    """A record in the format before sealing, signed with the operator's key, as Knight wrote it then: its data's fields are its statement's."""
+    said = {"kind": callback.OLD_STATEMENT, "engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64,
+            "authority_check": FIELDS | {"outcome": outcome, "when": when}, "operator": "op", "time": "2026-10-12T12:01:00+00:00"}
+    return audit.append("eng-1", callback.KIND, _sign_statement(key, said, said["authority_check"]))
+
+
+def test_a_withdrawal_in_the_v1_format_still_withdraws(tmp_path):
+    # Correctness review 1: a v1 record counted for nothing, so a v1 withdrawal stopped binding once the operator
+    # recorded the earlier confirmation again in the current format. Failed before: the run below confirmed.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    _v1(key, verified, "confirmed", "2026-10-12T09:31:00+00:00")
+    withdrawn = _v1(key, verified, "not_confirmed", "2026-10-12T12:00:00+00:00")
+    reason = (f"the phone callback recorded at audit chain entry {withdrawn['seq']} did not confirm the signer's authority; it is in the old format, "
+              "which kept the officer's details in the audit chain, and a withdrawal counts in either format")
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": False, "reason": reason}
+    # The operator records the 09:31 confirmation again in the current format: the later withdrawal still decides.
+    record(key, pub, verified, when="2026-10-12T09:31:00+00:00")
+    entries = audit.entries("eng-1")
+    assert callback.held(entries, verified, pub)["seq"] == withdrawn["seq"]
+    assert callback.standing(entries, verified, pub) == {"confirmed": False, "reason": reason}
+    assert callback.old(entries, verified, pub) is None
+    assert World().prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
+    # A call made after the withdrawal, recorded in the current format, confirms; a v1 confirmation never does.
+    _v1(key, verified, "confirmed", "2026-10-12T14:00:00+00:00")
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
+    again = record(key, pub, verified, when="2026-10-12T13:00:00+00:00")
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": again["seq"], "at": "2026-10-12T13:00:00+00:00"}
+    # A v1 withdrawal of another letter withdraws nothing of this one; one the operator's key did not sign decides nothing.
+    other = (tmp_path / "other.key", tmp_path / "other.pub")
+    scope.generate_key(*other)
+    said = json.loads(withdrawn["data"]["statement"]) | {"time": "2026-10-12T15:00:00+00:00"}
+    for when, letter_sha, by in (("2026-10-12T16:00:00+00:00", "b" * 64, key), ("2026-10-12T16:00:00+00:00", "a" * 64, other[0])):
+        fields = said["authority_check"] | {"when": when}
+        audit.append("eng-1", callback.KIND, _sign_statement(by, said | {"letter_sha256": letter_sha, "authority_check": fields}, fields))
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is True
+
+
+@pytest.mark.parametrize("error", [records.RecordError("the store refused the object"), OSError(28, "No space left on device")], ids=["record-error", "os-error"])
+def test_a_sealed_object_that_cannot_be_kept_records_nothing(tmp_path, monkeypatch, error):
+    # Correctness review 2 and tests review 1: the object is kept before the entry is appended, and a store that cannot
+    # keep it refuses the record. Failed before: an OSError (a full disk) escaped as a traceback.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    keyed("eng-1", verified)
+
+    def refuse(engagement: str, data: bytes) -> str:
+        raise error
+
+    monkeypatch.setattr(records, "store_evidence", refuse)
+    with pytest.raises(callback.CallbackError, match="the phone callback's personal fields could not be sealed, so nothing was recorded"):
+        callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS)
+    assert _recorded() == []
+
+
+def test_nothing_is_sealed_when_the_passkey_refuses(tmp_path):
+    # Tests review 2: the object is kept only once the statement is signed and the passkey has answered.
+    owner = SoftAuthenticator()
+    path, key, pub = signed(tmp_path, letter(), owner)
+    verified = scope.verify(path, pub)
+    keyed("eng-1", verified)
+    before = sorted(p for p in paths.home().rglob("*") if p.is_file())
+
+    def refuse(document, approvers, summary):
+        raise passkey.PasskeyError("no authenticator answered")
+
+    with pytest.raises(callback.CallbackError, match="no authenticator answered"):
+        callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS, passkey_signer=refuse)
+    assert sorted(p for p in paths.home().rglob("*") if p.is_file()) == before
+    assert _recorded() == []

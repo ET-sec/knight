@@ -801,6 +801,10 @@ _CALLBACK_DETAILS = {
                "are sealed under the engagement's evidence key, and Knight decides without opening them"),
     "erased": ("  the personal details of that record were erased: the engagement's evidence key is destroyed, so nothing can open them, "
                "and the record still verifies and still decides"),
+    "erased_here": ("  the personal details of that record were erased from this disk, where the engagement's evidence key is destroyed, "
+                    "and the record still verifies and still decides; they are not erased from backups close cannot reach: {backups}"),
+    "closing": ("  the engagement is closed, but its wrapped evidence key is still on this disk, so the personal details of that record are "
+                "not erased yet: run knight engagement close {engagement} again to finish; the record still verifies and still decides"),
     "missing": ("  the sealed personal details of that record are missing from the engagement's evidence, though its evidence key is kept; "
                 "the record still verifies and still decides"),
     "clear": ("  the personal details of that record sit in clear in the audit chain, which is append-only, so they stay there, "
@@ -812,20 +816,69 @@ def _callback_details(verified: dict, pub: Path) -> str | None:
     """The line knight authorize check prints about the personal details of the phone callback that decides, or of the
     record in the old format the reason names when none decides; None when there is no such record or the chain does
     not verify, which the callback line already says."""
+    from knight import close
+
     try:
         entries = audit.entries(str(verified.get("engagement", "")))
     except (audit.AuditError, OSError, UnicodeDecodeError, ValueError):
         return None
     entry = callback.held(entries, verified, pub) or callback.old(entries, verified, pub)
-    return None if entry is None else _CALLBACK_DETAILS[callback.personal_state(entries, entry)]
+    if entry is None:
+        return None
+    # The backups close names are read from the verified chain, and the engagement id was checked when the scope verified.
+    return _CALLBACK_DETAILS[callback.personal_state(entries, entry)].format(
+        backups=t(close._not_excluded(entries) or ""), engagement=t(str(verified.get("engagement", ""))))
+
+
+# The questions knight authorize callback asks on the terminal, one for each personal field, in callback.PERSONAL's order.
+_PERSONAL_QUESTIONS = (
+    ("confirmed_by", "Who confirmed it (the name of the person at the client who answered): "),
+    ("title", "Their title at the client: "),
+    ("called_by", "Who called (the name of the person who made the call): "),
+    ("number", "The number called: "),
+    ("published_at", "Where the client publishes that number (such as its contact page address; never the letter or its sender): "),
+)
+# The most a --fields-fd descriptor may hold: the five fields at their longest, each character escaped, fit well inside it.
+_FIELDS_FD_BYTES = 65536
+
+
+def _personal_fields(fd: int | None) -> dict[str, Any]:
+    """The phone callback's personal fields (callback.PERSONAL), never from the command line, where shell history and
+    process listings would keep them: one JSON object holding exactly those keys read from file descriptor `fd`, which
+    is then closed, or, with no descriptor and a terminal on standard input, asked for one by one. Refused otherwise.
+    Nothing here says a value back, so no refusal repeats one."""
+    names = ", ".join(callback.PERSONAL)
+    if fd is None:
+        if not sys.stdin.isatty():
+            raise callback.CallbackError("the phone callback's personal fields (who confirmed, their title, who called, the number and where it is "
+                                         "published) never come from the command line, where shell history and process listings would keep them: "
+                                         f"give them as one JSON object on --fields-fd N, holding exactly {names}, or run this command on a terminal, "
+                                         "which asks for each")
+        try:
+            return {name: input(question) for name, question in _PERSONAL_QUESTIONS}
+        except EOFError:
+            raise callback.CallbackError("the terminal closed before every personal field was given; nothing was recorded") from None
+    try:
+        with os.fdopen(fd, "rb", closefd=True) as fh:
+            data = fh.read(_FIELDS_FD_BYTES + 1)
+    except OSError as exc:
+        raise callback.CallbackError(f"cannot read the personal fields from file descriptor {fd}: {exc.strerror or exc}") from None
+    if len(data) > _FIELDS_FD_BYTES:
+        raise callback.CallbackError(f"the personal fields on file descriptor {fd} are longer than {_FIELDS_FD_BYTES} bytes")
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise callback.CallbackError(f"the personal fields on file descriptor {fd} are not a JSON object") from None
+    if not isinstance(doc, dict) or set(doc) != set(callback.PERSONAL):
+        raise callback.CallbackError(f"the JSON object on file descriptor {fd} must hold exactly {names}")
+    return doc
 
 
 def _authorize_callback(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
         raise callback.CallbackError("this scope does not accept the key file alone; drop --no-passkey")
-    fields = {"confirmed_by": args.confirmed_by, "title": args.title, "called_by": args.called_by, "number": args.number,
-              "published_at": args.published_at, "when": args.when, "channel": args.channel, "outcome": args.outcome}
+    fields = _personal_fields(args.fields_fd) | {"when": args.when, "channel": args.channel, "outcome": args.outcome}
     # Every field is checked before a passkey is asked for anything.
     callback.validate(fields)
     engagement = str(verified.get("engagement", ""))
@@ -839,11 +892,15 @@ def _authorize_callback(args: argparse.Namespace) -> int:
         if generic not in str(exc):
             raise
         given = f"knight evidence migrate {engagement} --scope {shlex.quote(args.scope)} --pub {shlex.quote(args.pub)}"
-        raise callback.CallbackError(f"{str(exc).replace(generic, given)}, then record the call again with this command") from exc
+        # keystore's refusal says passphrase custody makes the key "only with the operator there, never inside a run";
+        # here the point is that recording the call never asks, so the key comes first.
+        refusal = str(exc).replace("makes one only with the operator there, never inside a run",
+                                "makes one only with the operator there: recording a call never asks for the passphrase, so make the key first")
+        raise callback.CallbackError(f"{refusal.replace(generic, given)}, then record the call again with this command") from exc
     signer = entry["data"]["signer"]
     by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
     said = "confirmed" if args.outcome == callback.CONFIRMED else "did not confirm"
-    print(f"recorded the phone callback for {t(engagement)} at audit chain entry {entry['seq']}, signed with {by}: {t(args.confirmed_by)} {said} the signer's authority "
+    print(f"recorded the phone callback for {t(engagement)} at audit chain entry {entry['seq']}, signed with {by}: {t(fields['confirmed_by'])} {said} the signer's authority "
           f"for scope summary {entry['data']['summary_sha256'][:16]}")
     if args.outcome != callback.CONFIRMED:
         # The record with the latest signed call time decides (callback.held), so an older call is recorded and decides nothing.
@@ -2436,11 +2493,11 @@ def build_parser() -> argparse.ArgumentParser:
     cb.add_argument("scope")
     cb.add_argument("--pub", required=True, help="the operator's public key")
     cb.add_argument("--key", required=True, help="the operator's private key")
-    cb.add_argument("--confirmed-by", required=True, help="the name of the person at the client who answered")
-    cb.add_argument("--title", required=True, help="their title at the client")
-    cb.add_argument("--called-by", required=True, help="the name of the person who made the call")
-    cb.add_argument("--number", required=True, help="the number called: digits, spaces and + - ( ) ., 6 to 20 characters")
-    cb.add_argument("--published-at", required=True, help="where the client publishes that number, such as its contact page address; never the letter or its sender")
+    # Who confirmed, their title, who called, the number and where it is published never come from the command line,
+    # which shell history and process listings keep: they come from --fields-fd, or the terminal asks for each.
+    cb.add_argument("--fields-fd", type=int, metavar="N", help="read who confirmed, their title, who called, the number called and where the client "
+                    "publishes it from this file descriptor, as one JSON object with exactly the keys confirmed_by, title, called_by, number and "
+                    "published_at (0 reads standard input); without it the command asks for each on the terminal")
     cb.add_argument("--when", required=True, help="when the call was made, RFC 3339 with an offset, such as 2026-10-12T09:30:00+00:00")
     cb.add_argument("--channel", required=True, help="voice, video, in_person or other")
     cb.add_argument("--outcome", required=True, help="confirmed or not_confirmed")
