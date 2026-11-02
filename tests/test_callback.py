@@ -401,7 +401,9 @@ def test_a_withdrawal_under_another_summary_of_the_letter_withdraws_every_summar
     for verified in (first, second):
         assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == withdrawn["seq"]
         assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
-    assert "did not confirm the signer's authority" in callback.standing(audit.entries("eng-1"), first, pub)["reason"]
+    assert callback.standing(audit.entries("eng-1"), first, pub)["reason"] == (
+        f"the phone callback recorded at audit chain entry {withdrawn['seq']} did not confirm the signer's authority, recorded for another "
+        "summary of the same letter, and a withdrawal holds for every summary of the letter")
     assert World().prover(public_key=pub).attach(first, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
     # A confirmation counts only for its own summary, and only when its call came after every withdrawal of the letter.
     record(key, pub, second, when="2026-10-13T09:00:00+00:00")
@@ -434,3 +436,36 @@ def test_a_scope_signature_never_reads_as_a_callback_record(tmp_path, tagged):
     assert callback.held(audit.entries("eng-1"), verified, pub) is None
     assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
     assert World().prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
+
+
+# R2 review, tests: each test below pins what the code already does and killed the mutant its comment names.
+
+
+def test_a_statement_missing_one_of_its_keys_never_reads_as_a_callback_record(tmp_path):
+    # A statement holds exactly STATEMENT_KEYS. Killed the mutant that refuses only a statement with a key too many.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    sha = authorize.summary_sha256(verified)
+    said = {"kind": callback.STATEMENT, "engagement": "eng-1", "summary_sha256": sha, "letter_sha256": "a" * 64, "authority_check": dict(FIELDS), "operator": "op"}
+
+    def append(statement: dict) -> dict:
+        text = json.dumps(statement, sort_keys=True)
+        signature = scope._private_key(key).sign(text.encode())
+        return audit.append("eng-1", callback.KIND, {"operator": "op", "summary_sha256": sha, "statement": text, "signature": signature.hex(),
+                                                     "signer": {"kind": passkey.ED25519}, "fields": dict(FIELDS)})
+
+    append(said)
+    assert callback.held(audit.entries("eng-1"), verified, pub) is None
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
+    # With its time it reads as a record, so the missing key alone refused it.
+    whole = append({**said, "time": "2026-10-12T09:31:00+00:00"})
+    assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == whole["seq"]
+
+
+def test_of_two_confirmations_of_the_same_call_time_the_later_in_the_chain_decides(tmp_path):
+    # Killed the mutant that keeps the earlier of two records that rank alike.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    record(key, pub, verified)
+    second = record(key, pub, verified)
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": second["seq"], "at": FIELDS["when"]}

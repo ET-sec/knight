@@ -2773,7 +2773,8 @@ def test_a_withdrawal_recorded_after_the_scope_is_signed_again_stops_the_run(tmp
     (stop,) = _kinds("authorization_revoked")
     assert stop["entry"] == "authority_check" and stop["reason"] == withdrawn
     assert audit.legal_hold(audit.entries("eng-1"), pub)["kind"] == "authorization_revoked"
-    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
+    # The calls read the chain's own reason, never the stop's wording (R2 review: killed the mutant that writes the stop's).
+    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"] == {"confirmed": False, "reason": withdrawn}
     # The run is stopped once.
     prover.recheck(scope.verify(path, pub))
     assert len(revoked) == 1 and len(_kinds("authorization_revoked")) == 1
@@ -2897,6 +2898,64 @@ def test_a_withdrawal_found_before_the_first_call_stops_the_run(tmp_path, monkey
     with pytest.raises(authorize.AuthorizationError, match=re.escape(withdrawn)):
         prover.recheck(verified)
     assert len(revoked) == 1 and killed == ["eng-1"]
+    (stop,) = _kinds("authorization_revoked")
+    assert stop["entry"] == "authority_check" and stop["reason"] == withdrawn
+
+
+# R2 review, tests: each test below pins what the code already does and killed the mutant its comment names.
+
+
+def test_a_scope_signed_again_out_of_letter_mode_stops_the_run(tmp_path, monkeypatch):
+    # The renewal reads the run's summaries whatever mode the file on disk is in now, so a file signed again in internal
+    # mode stops a letter mode run. Killed the mutant that reads the callback again only for a letter scope on disk.
+    path, pub, verified, prover, revoked, killed = _watched(tmp_path, monkeypatch)
+    internal = _resign(path, pub, authorization={"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
+    assert not authorize.Prover.required(internal)
+    with pytest.raises(authorize.AuthorizationError, match="the scope was signed again with another summary"):
+        prover.recheck(internal)
+    assert len(revoked) == 1 and killed == ["eng-1"]
+    (stop,) = _kinds("authorization_revoked")
+    assert stop["entry"] == "summary_sha256" and stop["reason"] == revoked[0]
+
+
+def test_a_change_whose_revocation_entry_cannot_be_written_stays_with_the_prover_until_it_is(tmp_path, monkeypatch):
+    # As the withdrawal test above, on the changed branch: the Prover sets the run's summary aside only once the
+    # authorization_revoked entry is written, so a recheck asked of it again stops again. Killed the mutant that sets
+    # the changed summary aside before the stop.
+    path, pub, verified, prover, revoked, killed = _watched(tmp_path, monkeypatch)
+    narrower = _resign(path, pub, techniques=[t for t in TECHNIQUES if t != "web/exploit"])
+    real = audit.append
+
+    def busy(engagement, kind, *args, **kwargs):
+        if kind == "authorization_revoked":
+            raise audit.LockTimeout("the chain lock was held for 60 seconds")
+        return real(engagement, kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", busy)
+    with pytest.raises(audit.LockTimeout):
+        prover.recheck(narrower)
+    assert _kinds("authorization_revoked") == [] and len(revoked) == 1
+    monkeypatch.setattr(audit, "append", real)
+    with pytest.raises(authorize.AuthorizationError, match="the scope was signed again with another summary"):
+        prover.recheck(narrower)
+    (stop,) = _kinds("authorization_revoked")
+    assert stop["entry"] == "summary_sha256"
+    prover.recheck(narrower)
+    assert len(_kinds("authorization_revoked")) == 1
+
+
+def test_a_withdrawal_of_two_summaries_the_run_carried_names_the_first_ones_reason(tmp_path, monkeypatch):
+    # The run's calls carried two summaries of the letter, and one withdrawal ends both: the stop gives the reason read
+    # for the summary the run kept first. Killed the mutant that takes the last withdrawn summary's reason.
+    path, pub, verified, prover, revoked, killed = _watched(tmp_path, monkeypatch)
+    wider = {**verified, "targets": ["app.example.test", "www.example.test"]}
+    confirm(pub, wider, when="2026-10-12T10:00:00+00:00")
+    assert prover.attach(wider, "app.example.test")["authorization"]["authority_check"]["confirmed"] is True
+    later = confirm(pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+    withdrawn = f"the phone callback recorded at audit chain entry {later['seq']} did not confirm the signer's authority"
+    with pytest.raises(authorize.AuthorizationError):
+        prover.recheck(verified)
+    assert revoked == [f"the signer's authority is no longer confirmed: {withdrawn}"] and killed == ["eng-1"]
     (stop,) = _kinds("authorization_revoked")
     assert stop["entry"] == "authority_check" and stop["reason"] == withdrawn
 
