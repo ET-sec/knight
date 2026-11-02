@@ -22,7 +22,30 @@ RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0"]
 WORKDIR /src
 COPY go.mod go.sum ./
 ENV CGO_ENABLED=1 GOFLAGS=-mod=readonly GOTOOLCHAIN=local
-RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/naabu", "github.com/projectdiscovery/naabu/v2/cmd/naabu"]
+# naabu raises -rate 1000 to 1500 when it runs unprivileged, as Knight runs it
+# (pkg/runner/validate.go, validateOptions: options.Rate == DefaultRateSynScan
+# becomes DefaultRateConnectScan), so a scope rate of 1000 would send 1500
+# connects a second. The build drops that branch, so naabu sends at the rate
+# Knight gives it. The module cache is read only, so the naabu module, checked
+# against go.sum by go mod download, is copied and the copy is patched. The
+# build fails unless the line matches exactly once, so a release that changes
+# it is read again and the patch is dropped once upstream stops raising it.
+RUN go mod download github.com/projectdiscovery/naabu/v2 \
+ && cp -R "$(go list -m -f '{{.Dir}}' github.com/projectdiscovery/naabu/v2)" naabu \
+ && chmod -R u+w naabu
+WORKDIR /src/naabu/pkg/runner
+RUN test "$(grep -cF '} else if !privileges.IsPrivileged && options.Rate == DefaultRateSynScan {' validate.go)" -eq 1 \
+ && sed -e 's/} else if !privileges\.IsPrivileged && options\.Rate == DefaultRateSynScan {/} else if false {/' validate.go > validate.go.new \
+ && mv validate.go.new validate.go \
+ && test "$(grep -cF '} else if false {' validate.go)" -eq 1 \
+ && ! grep -qF 'options.Rate == DefaultRateSynScan' validate.go
+# A replace in the image's copy of go.mod points the build at the patched
+# copy; this folder's go.mod and go.sum stay as committed, and every other
+# module is still checked against go.sum. (A Go workspace would not do: it
+# loads modules that go.sum does not list.)
+WORKDIR /src
+RUN go mod edit -replace=github.com/projectdiscovery/naabu/v2=./naabu \
+ && go build -trimpath -ldflags='-s -w' -o /out/naabu github.com/projectdiscovery/naabu/v2/cmd/naabu
 
 FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libcrypto3=3.5.9-r0", "libssl3=3.5.9-r0", "zlib=1.3.2-r1"]

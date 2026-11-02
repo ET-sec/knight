@@ -837,3 +837,70 @@ def test_an_id_read_on_a_daemon_that_does_not_answer_is_a_daemon_error(monkeypat
         " check that the Docker daemon answers, then run knight doctor"
     )
     assert isinstance(failed.value.__cause__, subprocess.TimeoutExpired)
+
+
+# --- naabu/Dockerfile: the build uses the rate it is given ---------------------------------------------
+
+NAABU_RAISE = "} else if !privileges.IsPrivileged && options.Rate == DefaultRateSynScan {"
+
+
+def _validate_go(raises):
+    """The rate check of naabu 2.7.0 pkg/runner/validate.go, with the unprivileged raise `raises` times."""
+    raise_lines = f"\t{NAABU_RAISE}\n\t\toptions.Rate = DefaultRateConnectScan\n" * raises
+    return f'\tif options.Rate == 0 {{\n\t\treturn errkit.Wrap(errZeroValue, "rate")\n{raise_lines}\t}}\n'
+
+
+def _naabu_dockerfile_runs():
+    """Each RUN line of naabu/Dockerfile with its continuation lines joined, and the WORKDIR it runs in."""
+    workdir, runs = "/", []
+    for line in (REPO / "naabu" / "Dockerfile").read_text().replace("\\\n", " ").splitlines():
+        if line.startswith("WORKDIR "):
+            workdir = line.split(None, 1)[1].strip()
+        elif line.startswith("RUN "):
+            runs.append((workdir, line[len("RUN "):]))
+    return runs
+
+
+def _naabu_rate_patch():
+    patches = [(workdir, run) for workdir, run in _naabu_dockerfile_runs() if "validate.go" in run]
+    assert len(patches) == 1, "naabu/Dockerfile has no single RUN line that edits validate.go"
+    assert patches[0][0] == "/src/naabu/pkg/runner", patches[0][0]
+    return patches[0][1]
+
+
+def test_naabus_build_drops_the_raise_of_an_unprivileged_rate_of_1000_to_1500(tmp_path):
+    # naabu 2.7.0 pkg/runner/validate.go turns -rate 1000 into 1500 when it runs unprivileged, which is how Knight runs
+    # it (user 65534, every capability dropped), so a scope rate of 1000 would send 1500 connects a second. The build
+    # drops that branch, so naabu sends at the rate Knight gives it.
+    (tmp_path / "validate.go").write_text(_validate_go(1))
+    done = subprocess.run(["sh", "-c", _naabu_rate_patch()], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    patched = (tmp_path / "validate.go").read_text()
+    assert NAABU_RAISE not in patched
+    assert patched == _validate_go(1).replace(NAABU_RAISE, "} else if false {")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["validate.go"]
+
+
+@pytest.mark.parametrize("raises", [0, 2])
+def test_naabus_build_fails_when_the_rate_raise_does_not_match_exactly_once(tmp_path, raises):
+    # A release that moves, rewrites or drops the line fails the build, so the patch never edits the wrong code and is
+    # removed once upstream no longer raises the rate.
+    (tmp_path / "validate.go").write_text(_validate_go(raises))
+    done = subprocess.run(["sh", "-c", _naabu_rate_patch()], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert done.returncode != 0
+    assert (tmp_path / "validate.go").read_text() == _validate_go(raises)
+
+
+def test_naabus_build_compiles_the_patched_copy_with_every_module_pinned():
+    # The module cache is read only, so the build patches a copy of the naabu module and points a replace in the
+    # image's copy of go.mod at it; the committed go.mod and go.sum stay as they are, -mod=readonly still refuses a
+    # module go.sum does not list, and GOTOOLCHAIN=local still keeps Go from fetching a toolchain.
+    text = (REPO / "naabu" / "Dockerfile").read_text()
+    assert "ENV CGO_ENABLED=1 GOFLAGS=-mod=readonly GOTOOLCHAIN=local\n" in text
+    runs = [run for _, run in _naabu_dockerfile_runs()]
+    copy = next(run for run in runs if "go mod download" in run)
+    assert copy.index("go mod download github.com/projectdiscovery/naabu/v2") < copy.index("cp -R") < copy.index("chmod -R u+w naabu")
+    build = next(run for run in runs if "go build" in run)
+    assert build.index("go mod edit -replace=github.com/projectdiscovery/naabu/v2=./naabu") < build.index("go build")
+    assert "go work" not in text
+    assert runs.index(build) > runs.index(_naabu_rate_patch()) > runs.index(copy)

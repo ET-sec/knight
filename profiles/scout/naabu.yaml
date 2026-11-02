@@ -7,6 +7,10 @@
 # (-scan-type c), which works without raw sockets under rootless containers;
 # host discovery is skipped (-Pn) and the update check is off (-duc).
 #
+# naabu itself turns -rate 1000 into 1500 when it runs unprivileged
+# (pkg/runner/validate.go, ValidateOptions). Knight's build in naabu/ removes
+# that branch, so naabu sends at exactly the rate given here.
+#
 # Built by Knight from naabu/: the same naabu release compiled from source
 # with a current Go on patched Alpine, every Go module pinned by hash in
 # go.sum, running as nobody. ProjectDiscovery's own image carried fixable
