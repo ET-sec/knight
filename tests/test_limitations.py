@@ -471,7 +471,7 @@ def test_the_callback_docs_say_when_a_withdrawal_holds_and_what_is_checked() -> 
         assert phrase in effect, f"the letter row does not say {phrase!r}"
     gap, effect, closed = _row_with(rows, "withdrawn phone callback")
     for phrase in ("for every summary the run's calls used", "signed again with another summary", "`summary_sha256`",
-                   "made again at the next recheck", "after the run has ended revokes nothing", "cannot write to that chain"):
+                   "after the run has ended revokes nothing", "cannot write to that chain"):
         assert phrase in effect, f"the withdrawal row does not say {phrase!r}"
     gap, effect, closed = _row_with(rows, "no domain prefix")
     assert "seven keys" in effect and "`scope.sign`" in closed
@@ -481,7 +481,7 @@ def test_the_callback_docs_say_when_a_withdrawal_holds_and_what_is_checked() -> 
     adr = (ROOT / "docs" / "decisions" / "0030-authority-and-policy.md").read_text()
     phone = adr.split("## The phone callback record", 1)[1].split("## ", 1)[0]
     for phrase in ('`"kind": "knight.authority_check.v1"`', "exactly those seven keys", "ed25519 signature alone",
-                   "withdraws every summary", "`summary_sha256`", "made again at the next recheck", "no domain prefix",
+                   "withdraws every summary", "`summary_sha256`", "no domain prefix",
                    "between `ipv6_targets_narrow` and `family_ok`"):
         assert phrase in phone, phrase
     assert "in the same slot as `technique_ok`" not in phone
@@ -506,3 +506,28 @@ def test_the_callback_docs_say_when_a_withdrawal_holds_and_what_is_checked() -> 
     assert "the worksheet said so" not in (ROOT / "docs" / "lessons.md").read_text()
     assert "Passive OSINT" not in (ROOT / "templates" / "rules-of-engagement.md").read_text()
     assert "through a public phone number." not in (ROOT / "docs" / "trust" / "README.md").read_text()
+
+
+def test_the_callback_docs_say_what_a_letter_mode_run_holds_in_memory() -> None:
+    """A changed summary stops only a letter mode run, a stop whose entry the
+    chain refuses is not made again because the revoked credential is never renewed, the client's choices join the
+    owner's record only where that record is required, and the worksheet's callback item follows the order of use.
+    Failed before: the pages said such a stop is made again at the next recheck, that the choices always join the
+    record, that the callback is shown at review time, and JSON was not spelled out."""
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "withdrawn phone callback")
+    adr = (ROOT / "docs" / "decisions" / "0030-authority-and-policy.md").read_text()
+    phone = adr.split("## The phone callback record", 1)[1].split("## ", 1)[0]
+    for text in (effect, phone):
+        assert "made again at the next recheck" not in text
+        for phrase in ("In a `letter` mode run", "another authorization mode", "holds in memory even when the chain refuses the entry",
+                       "`credential_revoke`", "no later recheck retries the entry"):
+            assert phrase in text, phrase
+    roe = (ROOT / "templates" / "rules-of-engagement.md").read_text()
+    assert ("In letter mode, and in internal mode for a target outside the private ranges and the administrator's list, the "
+            "techniques") in roe
+    worksheet = (ROOT / "templates" / "scope-worksheet.md").read_text()
+    assert "`knight authorize check` shows a confirmed phone callback for this scope" not in worksheet
+    assert "after the scope is signed and the owner's record published" in worksheet and "step 6" in worksheet
+    acronyms = (ROOT / "LIMITATIONS.md").read_text().splitlines()[2]
+    assert acronyms.startswith("Acronyms:") and "JavaScript Object Notation (JSON)" in acronyms

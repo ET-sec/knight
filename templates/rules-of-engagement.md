@@ -83,7 +83,7 @@ These values become the `limits` block in the scope file. Knight reads `requests
 
 **Recheck interval.** [minutes, from 1 to 15<!--fact:recheck_ceiling_minutes-->; 5<!--fact:proof_recheck_minutes--> when left out]. How long a run reuses the owner's proof before checking it again. It becomes `authorization.recheck_minutes` in the scope file.
 
-**The Client's choices are bound into the owner's record.** The techniques, autonomy level, standing approvals and recheck interval in this section, and the capture segments, join the summary the owner's DNS record names, so a change to any of them after the owner publishes the record needs a new record.
+**The Client's choices are bound into the owner's record.** In letter mode, and in internal mode for a target outside the private ranges and the administrator's list, the techniques, autonomy level, standing approvals and recheck interval in this section, and the capture segments, join the summary the owner's record names, so a change to any of them after the owner publishes the record needs a new record.
 
 **Autonomy level.** [ask / standing / autonomous]. At `ask` the Tester signs every exploit or capture call. At `standing` the standing approvals below also count. At `autonomous` any planned call that passes every other check runs without a signature. Standing approvals and `autonomous` cover only calls from a recorded plan.
 

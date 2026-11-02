@@ -115,7 +115,7 @@ The schema accepts these today and the gate does not read them yet. Answer them 
 
 ## 11. Review
 
-- [ ] In `letter` mode, `knight authorize check` shows a confirmed phone callback for this scope.
+- [ ] In `letter` mode, after the scope is signed and the owner's record published, the operator records the phone callback and `knight authorize check` shows it confirmed before the first call ([templates README](README.md), step 6).
 - [ ] Every target appears in schedule A of the authorization letter, or in schedule A of the [internal approval](internal-approval.md), or is self owned as defined above.
 - [ ] Every exclusion and decoy is listed, with addresses for hostnames.
 - [ ] The window matches the rules of engagement.
