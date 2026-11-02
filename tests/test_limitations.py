@@ -390,3 +390,67 @@ def test_limitations_says_what_ipv6_reach_leaves_open() -> None:
     assert "`args_sha256`" in effect and "`address_families`" in effect and "Planned: " in closed
     gap, effect, closed = _row_with(rows, "The capture witness watches the lab only")
     assert "IPv6 lab traffic" in effect and "Slice 3.7 " not in closed and closed.startswith("Not yet scheduled for IPv6")
+
+
+def test_decision_0030_records_the_clients_choices_and_the_phone_callback() -> None:
+    """Decision 0030 takes steps 8 to 10 in place, as its status line said later steps would,
+    its index row and decision 0014's Notes say so, and the scope page and templates say what the code does."""
+    decisions = ROOT / "docs" / "decisions"
+    adr = (decisions / "0030-authority-and-policy.md").read_text()
+    status = next(line for line in adr.splitlines() if line.startswith("Status: "))
+    assert "Steps 8 to 10 are built" in status and "Later steps of slice 3A add" not in status
+    for named in ("src/knight/callback.py", "tests/test_callback.py", "policy/gate_roe_test.rego", "policy/gate_callback_test.rego"):
+        assert named in status, named
+    for heading in ("## The client's choices in the owner's record", "## The phone callback record"):
+        assert heading in adr, heading
+    choices = adr.split("## The client's choices in the owner's record", 1)[1].split("## ", 1)[0]
+    for named in ("`techniques`", "`authorization.recheck_minutes`", "`technique_ok`", "only shorten", "new owner's record"):
+        assert named in choices, named
+    phone = adr.split("## The phone callback record", 1)[1].split("## ", 1)[0]
+    for named in ("`knight authorize callback`", "`authority_check`", "`letter_authority_ok`", "latest signed call time", "tie never confirms",
+                  "another key", "Admin mode", "slice 3B pull request 2", "as the operator entered them", "next renewal"):
+        assert named in phone, named
+    consequences = adr.split("## Consequences", 1)[1].split("## ", 1)[0]
+    assert "new hash" in consequences
+    index = (decisions / "README.md").read_text()
+    row = next(line for line in index.splitlines() if line.startswith("| [0030](0030-authority-and-policy.md) |"))
+    assert "phone callback" in row and "steps 5, 6 and 8 to 10 built" in row
+    notes = (decisions / "0014-proof-of-authorization.md").read_text().split("## Notes", 1)[1].split("## As built", 1)[0]
+    note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-02:") and "0030-authority-and-policy.md" in line]
+    assert len(note) == 1, "ADR 0014 holds no note of 2026-11-02 that points to decision 0030"
+    assert "item 10" in note[0] and "signed" in note[0] and "audit chain" in note[0]
+    # The scope page: the recheck range is the ceiling fact, config only shortens, and the callback is built.
+    scope_md = (ROOT / "docs" / "scope.md").read_text()
+    assert "between 1 and 60" not in scope_md and "from 1 to 15<!--fact:recheck_ceiling_minutes-->" in scope_md
+    assert "may only shorten" in scope_md and "Knight does not record it yet" not in scope_md
+    assert "changing an operator setting such as `autonomy`" not in scope_md
+    for named in ("| `techniques` |", "| `recheck_minutes` |", "| `authority_check` |", "latest signed call time", "a passkey approver added"):
+        assert named in scope_md, named
+    # The templates name the record that decides by its call time.
+    for page in ("templates/authorization-letter.md", "templates/scope-worksheet.md"):
+        text = (ROOT / page).read_text()
+        assert "newest" not in text and "latest call time" in text, page
+    assert "`techniques`" in (ROOT / "templates" / "scope-worksheet.md").read_text()
+
+
+def test_limitations_says_what_the_phone_callback_and_the_clients_choices_leave_open() -> None:
+    """The letter row says the callback is recorded and required and that Knight cannot hear
+    the call, and each limit of the callback, the client's choices and the recheck ceiling has its own row."""
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "Knight cannot prove a letter is real")
+    for phrase in ("`knight authorize callback`", "cannot hear the call", "signed word", "same user", "slice 3B", "latest signed call time", "chain position"):
+        assert phrase in effect, f"the letter row does not say {phrase!r}"
+    assert "slice 3A" in closed
+    gap, effect, closed = _row_with(rows, "officer's name")
+    for phrase in ("as the operator entered them", "audit chain", "`knight engagement close`", "sealed"):
+        assert phrase in effect, f"the callback data row does not say {phrase!r}"
+    gap, effect, closed = _row_with(rows, "withdrawn phone callback")
+    assert "1<!--fact:credential_renew_minutes--> min" in effect and "`authorization_revoked`" in effect and "legal hold" in effect
+    gap, effect, closed = _row_with(rows, "client's choices")
+    for phrase in ("`techniques`", "`autonomy`", "new owner's record", "rules of engagement"):
+        assert phrase in effect, f"the choices row does not say {phrase!r}"
+    gap, effect, closed = _row_with(rows, "recheck interval")
+    assert "15<!--fact:recheck_ceiling_minutes-->" in effect and "only shorten" in effect
+    gap, effect, closed = _row_with(rows, "signing summary")
+    for phrase in ("hostname", "documentation ranges", "changed back", "passkey approver"):
+        assert phrase in effect, f"the signing display row does not say {phrase!r}"

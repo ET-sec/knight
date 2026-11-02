@@ -76,8 +76,12 @@ Leave `capture` empty unless section 4 of the authorization letter names the seg
 | Which autonomy level did the client approve: `ask` (every exploit or capture call is signed), `standing` (standing approvals below also count) or `autonomous` (any planned call that passes every other check runs)? | [ask / standing / autonomous] | `autonomy.level` |
 | Which never-auto effects, if any, has the client allowed to run without a signature: `privilege_escalation`, `credential_use`, `persistence`, `data_change`, `off_plan`? Name each one; there is no wildcard. | [none / list] | `autonomy.allow_never_auto` |
 | Which exploit or capture class steps has the client approved for the whole engagement? Give lane, tool, profile and target for each, copied from section 6 of the rules of engagement. Leave empty at level `ask`. The operator adds each entry's `exec_sha256` from `knight tools list` later, when writing the scope. | [list] | `standing_approvals` |
+| Which lane and class pairs does section 6 of the rules of engagement allow? Copy the scope entry of every family marked allowed there, and nothing else. Required in `letter` mode. | [list, such as scout/recon, scout/scan, web/scan] | `techniques` |
+| How many minutes may a run reuse the owner's proof before checking it again? From 1 to 15<!--fact:recheck_ceiling_minutes-->; leave it empty for 5. | [minutes] | `authorization.recheck_minutes` |
 
 An entry without a profile matches only calls that name no profile. Standing approvals count only at level `standing` or `autonomous` and only for planned calls; the gate refuses a scope that lists them at level `ask`. Anything not covered needs a signed approval for the exact call or a batch approval over a plan.
+
+In `letter` mode the owner's record binds every answer in this section and the capture segments in section 7, so a change to any of them after the owner publishes the record needs a new record. Knight refuses a letter mode call whose lane and class pair `techniques` leaves out.
 
 ## 9. Authorization mode
 
@@ -89,7 +93,7 @@ Pick one. The gate refuses a scope whose proof for the chosen mode is missing.
 | `internal` | An in-house team testing its own organization | Who approved the test, and what is the change or engagement ticket id? For a target or address outside the private ranges and the administrator's list, the owner's proof that mode `letter` needs (section 4). | `authorization.mode: internal`, `authorization.approver`, `authorization.ticket`, and `authorization.token` for any target outside them |
 | `self_owned` | An individual testing systems they own, or the bundled lab | What is your ownership statement? Which private ranges do you own, each with its own statement? | `authorization.mode: self_owned`, `authorization.owner_statement`, `authorization.owned` |
 
-In `letter` mode the operator also calls the client back on a number the client publishes, never one from the letter or its sender, to confirm the signer's authority, and records the answer with `knight authorize callback SCOPE --pub ... --key ...` and the fields of the letter's phone callback table. Knight refuses every letter mode call until the newest such record for the signed scope confirms it, so record it again after the scope changes. The record is kept in the audit chain, not in the scope file.
+In `letter` mode the operator also calls the client back on a number the client publishes, never one from the letter or its sender, to confirm the signer's authority, and records the answer with `knight authorize callback SCOPE --pub ... --key ...` and the fields of the letter's phone callback table. Knight refuses every letter mode call until, of these records for the signed scope, the one with the latest call time confirms it; when two give the same call time it is not confirmed. A record counts only for the scope summary it was made for, so record the call again after a change the owner's record covers. The record is kept in the audit chain, not in the scope file.
 
 In `self_owned` mode every target must be loopback, a `*.lab.test` host from the bundled lab, or a private range no larger than a /24 (IPv4) or /120 (IPv6) listed under `authorization.owned` with its own statement. A private address on its own is not treated as owned.
 
@@ -117,6 +121,7 @@ The schema accepts these today and the gate does not read them yet. Answer them 
 - [ ] The window matches the rules of engagement.
 - [ ] Capture segments match the letter.
 - [ ] Autonomy level, allowed never-auto effects and standing approvals match the rules of engagement.
+- [ ] `techniques` and the recheck interval match section 6 of the rules of engagement.
 - [ ] The third-party checklist is complete for every target.
 - [ ] The client contact has checked this worksheet: [name], [date].
 

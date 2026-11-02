@@ -28,7 +28,7 @@ The person signing for the Client confirms that:
 
 ### Phone callback
 
-Before testing starts, the Tester confirms the signer's authority by calling the Client back on a number published by the Client, never one taken from this letter or from the person who sent it, and records the call here. The Tester also records it in the engagement's audit chain with `knight authorize callback`, signed with the operator's key, and Knight runs no letter mode call until the newest record for the signed scope confirms the signer's authority. A later record that does not confirm it stops the run. The flag for each field is in the last column.
+Before testing starts, the Tester confirms the signer's authority by calling the Client back on a number published by the Client, never one taken from this letter or from the person who sent it, and records the call here. The Tester also records it in the engagement's audit chain with `knight authorize callback`, signed with the operator's key, and Knight runs no letter mode call until, of the records for the signed scope, the one with the latest call time confirms the signer's authority. A record of a later call that does not confirm it stops the run, and when two records give the same call time the authority is not confirmed. The flag for each field is in the last column.
 
 | Field | Entry | Flag |
 |-------|-------|------|
