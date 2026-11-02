@@ -65,17 +65,25 @@ These values become the `limits` block in the scope file. Knight reads `requests
 
 ## 6. Techniques and approvals
 
-| Technique family | Allowed | Approval needed | Notes |
-|------------------|---------|-----------------|-------|
-| Reconnaissance, discovery and scanning | [yes / no] | No | |
-| Web application scanning, passive | [yes / no] | No | |
-| Web application active testing | [yes / no] | Yes, exploit class | |
-| Identity and token testing against live services | [yes / no] | Yes, exploit class | |
-| AI and agent testing (prompt injection with canary content) | [yes / no] | Depends on tool profile | Probe sets that request harmful content categories need a signed approval |
-| Known vulnerability checks and exploit modules | [yes / no] | Depends on tool profile | nuclei `detect` is scan class; nuclei `default-logins` and `kev-verify` and Metasploit `check` are exploit class. Check-only modules by default |
-| Endpoint technique emulation on designated test hosts | [yes / no] | Yes | Designated hosts: [list] |
-| Traffic capture | [yes / no] | Yes, capture class | Only on segments named in the authorization letter |
-| Denial of service, social engineering, implants, telemetry tampering | No | Not available | Outside Knight's design |
+| Technique family | Allowed | Approval needed | Scope entry | Notes |
+|------------------|---------|-----------------|-------------|-------|
+| Reconnaissance, discovery and scanning | [yes / no] | No | `scout/recon`, `scout/scan`, `web/recon`, `cicd/recon`, `cloud-audit/scan` | |
+| Web application scanning, passive | [yes / no] | No | `web/scan` | |
+| Web application active testing | [yes / no] | Yes, exploit class | `web/exploit` | |
+| Replaying a finding's recorded request to verify it | [yes / no] | No | `web/verify` | |
+| Identity and token testing against live services | [yes / no] | Yes, exploit class | `identity/scan`, `identity/analyze`, `identity/exploit` | |
+| AI and agent testing (prompt injection with canary content) | [yes / no] | Depends on tool profile | `ai/scan`, `ai/exploit`, `mcp/scan`, `mcp/exploit` | Probe sets that request harmful content categories need a signed approval |
+| Known vulnerability checks and exploit modules | [yes / no] | Depends on tool profile | `infra/scan`, `infra/exploit` | nuclei `detect` is scan class; nuclei `default-logins` and `kev-verify` and Metasploit `check` are exploit class. Check-only modules by default |
+| Offline analysis of pipeline definitions and binaries | [yes / no] | No | `cicd/analyze`, `re/analyze` | |
+| Endpoint technique emulation on designated test hosts | [yes / no] | Yes | `emulate/analyze`, `emulate/exploit` | Designated hosts: [list] |
+| Traffic capture | [yes / no] | Yes, capture class | `capture/capture`, `capture/analyze` | Only on segments named in the authorization letter |
+| Denial of service, social engineering, implants, telemetry tampering | No | Not available | none | Outside Knight's design |
+
+**Scope entries.** The scope file's `techniques` list holds the entry of every family marked allowed, and nothing else. In letter mode Knight refuses a scope without the list and any call whose entry the list leaves out. Passive OSINT lookups are judged by the scope's `osint` block instead.
+
+**Recheck interval.** [minutes, from 1 to 15<!--fact:recheck_ceiling_minutes-->; 5<!--fact:proof_recheck_minutes--> when left out]. How long a run reuses the owner's proof before checking it again. It becomes `authorization.recheck_minutes` in the scope file.
+
+**The Client's choices are bound into the owner's record.** The techniques, autonomy level, standing approvals and recheck interval in this section, and the capture segments, join the summary the owner's DNS record names, so a change to any of them after the owner publishes the record needs a new record.
 
 **Autonomy level.** [ask / standing / autonomous]. At `ask` the Tester signs every exploit or capture call. At `standing` the standing approvals below also count. At `autonomous` any planned call that passes every other check runs without a signature. Standing approvals and `autonomous` cover only calls from a recorded plan.
 

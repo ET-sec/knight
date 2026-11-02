@@ -56,6 +56,13 @@ facts:
     untagged:
       - 'reused for (\d+) minutes'
       - 'checks? again every (\d+) minutes'
+  recheck_ceiling_minutes:
+    # The longest recheck interval a scope may sign, equal to the run credential's lifetime (decision 0030).
+    source: {python: src/knight/authorize.py, name: RECHECK_CEILING_MINUTES}
+    copies:
+      - {yaml: schemas/scope.schema.json, path: $defs.authorization.properties.recheck_minutes.maximum}
+    untagged:
+      - 'recheck[^.]{0,80}?from 1 to (\d+)'
   attest_min_prefix_v4:
     source: {python: src/knight/authorize.py, name: ATTEST_MIN_PREFIX_V4}
     untagged:

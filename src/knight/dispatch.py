@@ -155,7 +155,7 @@ def execute_many(
     """Run every call in priority order; results come back in the order the calls were given.
 
     One `prover` serves the whole run, so an owner's proof is checked before the first call to its
-    target and reused for `Prover.recheck_after`; `recheck` should check it again (Prover.recheck).
+    target and reused for `Prover.after(scope)`; `recheck` should check it again (Prover.recheck).
     `reader` is the engagement's reader the command unlocked for the run's replay calls (run.replay_reader).
     """
     if not 1 <= workers <= MAX_WORKERS:

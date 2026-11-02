@@ -1285,7 +1285,7 @@ def test_a_first_plan_under_passphrase_custody_refuses_in_one_line_and_leaves_no
 
 def test_a_letter_mode_first_plan_makes_no_file_custody_key(home, tmp_path, keys):
     # The key check reads the verified scope's authorization mode: file custody is refused for a letter mode scope.
-    path = signed(tmp_path, keys, authorization={"mode": "letter", "letter_sha256": "a" * 64, "token": "engagementlabel0123"})
+    path = signed(tmp_path, keys, authorization={"mode": "letter", "letter_sha256": "a" * 64, "token": "engagementlabel0123"}, techniques=["scout/recon"])
     with pytest.raises(plan.PlanError, match="file custody is refused for a letter mode scope"):
         plan.make("lab-001", path, keys[1])
     assert audit.read("lab-001") == []

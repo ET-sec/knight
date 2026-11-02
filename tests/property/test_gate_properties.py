@@ -193,6 +193,7 @@ PROPERTIES: dict[str, Property] = {
     "allow_means_proof_fits_class": lambda c, v: (
         not v["allow"] or osint(c) or ref._mode(c["scope"]) not in ("internal", "letter") or ref.proof_fits_class(c["scope"], c["input"], call_class(c["input"]), TOOLS)
     ),
+    "allow_means_technique_listed": lambda c, v: not v["allow"] or osint(c) or ref.technique_ok(c["scope"], c["input"], call_class(c["input"])),
 }
 
 
@@ -455,6 +456,10 @@ AUTHORITY_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
         drop_between(["proof_class_ok(p) if {", "\tp.strength in weak_proofs"], ["\tcall_class in weak_classes"], ["}"]),
         ("allow_means_proof_fits_class",),
     ),
+    "a call outside the client's techniques allowed": (
+        drop_between(["\tfamily_ok"], ["\ttechnique_ok"], ["\treplay_ok"]),
+        ("allow_means_technique_listed", "allow_means_no_reason"),
+    ),
 }
 
 # What the letter and internal mode cases reach on the gate, about half of what the seed gives, so a change to the
@@ -616,6 +621,7 @@ def ipv6_cases() -> list[dict[str, Any]]:
                 sc["authorization"].update({"mode": "internal", "approver": "ciso", "ticket": "SEC-1", "admin_ranges": change.get("admin_ranges", [])})
             elif mode == "letter":
                 sc["authorization"].update({"mode": "letter", "letter_sha256": "ef" * 32})
+                sc["techniques"] = list(generator.TECHNIQUES)
             for a in IPV6_ADDRESSES:
                 # A name's answer is of the family the call names, so an IPv6 answer comes with address_family 6.
                 named = {"address_family": 6} if ref.family_of(a) == 6 else {}

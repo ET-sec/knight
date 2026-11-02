@@ -462,3 +462,45 @@ def test_duplicate_provided_material_is_refused(lab, keys):
     scope.sign(lab, keys[0])
     with pytest.raises(scope.ScopeError, match="unique"):
         scope.verify(lab, keys[1])
+
+
+# Decision 0030, OQ5: the lane/class pairs the client's rules of engagement allow, required in letter mode.
+def letter_doc() -> dict:
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["authorization"] = {"mode": "letter", "letter_sha256": "a" * 64, "token": "engagementlabel0123"}
+    return doc
+
+
+def test_letter_mode_requires_techniques():
+    doc = letter_doc()
+    assert any(p.endswith("scope: missing required field 'techniques'") for p in schema.check_scope(doc))
+    doc["scope"]["techniques"] = ["scout/recon"]
+    assert schema.check_scope(doc) == []
+    # Other modes may leave it out, which leaves every class to the other checks.
+    assert "techniques" not in yaml.safe_load(EXAMPLE.read_text())["scope"]
+    assert schema.check_scope(yaml.safe_load(EXAMPLE.read_text())) == []
+
+
+@pytest.mark.parametrize("good", [[], ["scout/recon"], ["web/exploit", "cloud-audit/scan", "capture/capture", "re/analyze", "web/verify"]])
+def test_a_technique_list_of_lane_and_class_pairs_is_accepted(good):
+    doc = letter_doc()
+    doc["scope"]["techniques"] = good
+    assert schema.check_scope(doc) == []
+
+
+@pytest.mark.parametrize("bad", ["scout/recon", ["scout"], ["Scout/recon"], ["scout/attack"], ["scout/recon", "scout/recon"], ["/recon"], ["scout/recon "], [1], ["9x/recon"], ["scout/recon/scan"], None, {"scout/recon": True}])
+def test_a_technique_string_names_a_lane_and_a_class(bad):
+    doc = letter_doc()
+    doc["scope"]["techniques"] = bad
+    problems = schema.check_scope(doc)
+    assert problems and all("scope.techniques" in p for p in problems), problems
+
+
+def test_the_signing_summary_names_the_techniques_and_recheck():
+    base = {"engagement": "e", "window": {}}
+    assert "techniques not listed" in scope.summary(base)
+    assert "recheck 5 minutes by default" in scope.summary(base)
+    text = scope.summary(base | {"techniques": ["scout/recon", "web/scan"], "authorization": {"mode": "letter", "recheck_minutes": 3}})
+    assert "techniques scout/recon, web/scan" in text
+    assert "recheck 3 minutes" in text and "by default" not in text
+    assert "techniques none" in scope.summary(base | {"techniques": []})

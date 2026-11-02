@@ -135,6 +135,23 @@ def passkey_path(scope_path: Path) -> Path:
     return scope_path.with_name(scope_path.name + PASSKEY_SUFFIX)
 
 
+def _techniques(scope: dict[str, Any]) -> str:
+    """The lane/class pairs the client allows, as the signer should read them: letter mode refuses every call without them."""
+    if "techniques" not in scope:
+        return "not listed"
+    value = scope["techniques"]
+    return (", ".join(str(x) for x in value) or "none") if isinstance(value, list) else repr(value)
+
+
+def _recheck(scope: dict[str, Any]) -> str:
+    """The recheck interval the scope signs, or the default when it signs none."""
+    auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
+    if "recheck_minutes" not in auth:
+        # authorize.DEFAULT_RECHECK_MINUTES; scope.py does not import authorize, which pulls in the network code.
+        return "5 minutes by default"
+    return f"{auth['recheck_minutes']} minutes"
+
+
 def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     """What a person sees before touching an authenticator for a scope: what it covers and every field that grants authority.
 
@@ -157,6 +174,8 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
         f"standing approvals {len(standing)}"
         + (": " + ", ".join(f"{a.get('lane')}/{a.get('tool')}{'/' + a['profile'] if a.get('profile') else ''} on {a.get('target')} exec {str(a.get('exec_sha256') or 'none')[:12]} until {a.get('expires') or 'none'}" for a in standing if isinstance(a, dict)) if standing else ""),
         f"capture {', '.join(str(x) for x in scope.get('capture') or []) or 'none'}",
+        f"techniques {_techniques(scope)}",
+        f"recheck {_recheck(scope)}",
     ]
     # The address families, only when the scope names one, so the signer sees that IPv6 is on. Absent reads [4].
     if "address_families" in scope or "resolved_families" in scope:

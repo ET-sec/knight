@@ -56,6 +56,7 @@ checks_but_approval if {
 	carried_ok
 	ipv6_targets_narrow
 	family_ok
+	technique_ok
 	replay_ok
 	not target_never_connect
 	not address_never_connect
@@ -1398,6 +1399,43 @@ family_ok if {
 	not family_needs_resolved
 }
 
+# --- the client's rules of engagement --------------------------------------
+
+# The lane/class pairs the client's rules of engagement allow, signed into the
+# scope and bound into the owner's record (decision 0030, OQ5). Letter mode
+# needs the list. Any other mode is unrestricted while the field is absent. A
+# value that is not a list refuses in every mode, so a malformed field never
+# reads as no limit.
+techniques_present if "techniques" in object.keys(data.scope)
+
+call_technique := sprintf("%s/%s", [input.lane, call_class]) if is_string(input.lane)
+
+technique_ok if {
+	not techniques_present
+	object.get(auth, "mode", null) != "letter"
+}
+
+technique_ok if {
+	is_array(data.scope.techniques)
+	call_technique in data.scope.techniques
+}
+
+techniques_unsound if {
+	auth.mode == "letter"
+	not techniques_present
+}
+
+techniques_unsound if {
+	techniques_present
+	not is_array(data.scope.techniques)
+}
+
+listed_techniques := sort([t | some t in data.scope.techniques; is_string(t)])
+
+techniques_text := concat(", ", listed_techniques) if count(listed_techniques) > 0
+
+techniques_text := "no technique" if count(listed_techniques) == 0
+
 # --- reasons, for the decision record --------------------------------------
 
 deny contains msg if {
@@ -1786,6 +1824,12 @@ run_wide if {
 	family_needs_resolved
 }
 
+# A missing or malformed techniques field is the scope's, and fails every call alike.
+run_wide if {
+	not osint_call
+	techniques_unsound
+}
+
 deny contains msg if {
 	present("target")
 	target_is_decoy
@@ -1892,6 +1936,21 @@ deny contains msg if {
 deny contains "address family 6 needs the scope's resolved_families to be [4, 6] when excluded or flagged_decoys lists a name, so the IPv6 addresses each name resolves to were looked up and signed" if {
 	not osint_call
 	family_needs_resolved
+}
+
+deny contains "the scope's techniques must be a list of the lane/class pairs the client's rules of engagement allow, and letter mode needs it; fix the scope and sign it again" if {
+	not osint_call
+	techniques_unsound
+}
+
+# A call outside the list names its pair. The plan or the advisor proposed the
+# call, and target content can steer that proposal, so this refusal counts
+# toward the injection pause.
+deny contains msg if {
+	not osint_call
+	is_array(data.scope.techniques)
+	not call_technique in data.scope.techniques
+	msg := sprintf("the client's rules of engagement allow %s; this call is %s", [techniques_text, call_technique])
 }
 
 deny contains msg if {

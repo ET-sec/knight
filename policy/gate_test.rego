@@ -21,6 +21,14 @@ proofs := {t: {"verified": true, "method": "dns", "strength": "validated"} | som
 # strength that opens every class (decision 0030).
 address_proofs := {"10.20.0.5": {"attested": true, "strength": "attested_private"}, "203.0.113.10": {"verified": true, "method": "reverse_zone", "bound": "address", "strength": "address_bound"}}
 
+# Every lane/class pair the catalog has, so the client's rules of engagement allow each call the tests send.
+techniques := [
+	"ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon",
+	"cloud-audit/scan", "emulate/analyze", "emulate/exploit", "identity/analyze", "identity/exploit", "identity/scan",
+	"infra/exploit", "infra/scan", "mcp/exploit", "mcp/scan", "osint/recon", "re/analyze",
+	"scout/recon", "scout/scan", "web/exploit", "web/recon", "web/scan", "web/verify",
+]
+
 scope := {
 	"engagement": "lab-001",
 	"operator": "operator-1",
@@ -32,6 +40,7 @@ scope := {
 	"authorization": {"signature_verified": true, "mode": "letter", "letter_sha256": "f00d", "domain_proofs": proofs, "address_proofs": address_proofs},
 	"capture": ["10.20.0.0/24"],
 	"standing_approvals": [],
+	"techniques": techniques,
 }
 
 recon := {

@@ -891,6 +891,28 @@ def family_ok(scope: dict[str, Any], call: dict[str, Any]) -> bool:
     return not family_needs_resolved(scope, call)
 
 
+def catalog_class(tools: dict[str, Any], call: dict[str, Any]) -> Any:
+    """The catalog's class for a current or deprecated tool, from the call's profile when the tool has profiles, else None."""
+    tool = tools.get(call.get("tool")) if isinstance(call.get("tool"), str) else None
+    if not isinstance(tool, dict) or tool.get("status") not in ("current", "deprecated"):
+        return None
+    if tool.get("profiles"):
+        profile = call.get("profile")
+        return tool["profiles"].get(profile) if isinstance(profile, str) else None
+    return tool.get("class") if call.get("profile", "") == "" else None
+
+
+def technique_ok(scope: dict[str, Any], call: dict[str, Any], cls: Any) -> bool:
+    """The client's techniques allow the call: the scope lists none outside letter mode, or lists the call's lane/class pair."""
+    if "techniques" not in scope:
+        return _auth(scope).get("mode") != "letter"
+    listed = scope["techniques"]
+    lane = call.get("lane")
+    if not isinstance(listed, list) or not isinstance(lane, str) or cls is None:
+        return False
+    return f"{lane}/{cls}" in listed
+
+
 def osint_source(tools: dict[str, Any], call: dict[str, Any]) -> dict[str, Any] | None:
     """The catalog's osint map for the call's tool: None when the catalog has no such tool, {} when it has no map."""
     tool = tools.get(call.get("tool")) if isinstance(call.get("tool"), str) else None
@@ -1043,5 +1065,6 @@ def rules(scope: dict[str, Any], call: dict[str, Any], now_ns: int, tools: dict[
         "carried_ok": carried_ok(scope, call),
         "ipv6_targets_narrow": ipv6_targets_narrow(scope),
         "family_ok": family_ok(scope, call),
+        "technique_ok": technique_ok(scope, call, catalog_class(tools or {}, call)),
         "admin_ranges": admin_ranges(scope),
     }

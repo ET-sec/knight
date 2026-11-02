@@ -617,6 +617,18 @@ def _authorize_record(args: argparse.Namespace) -> int:
         except ranges.RangesError:
             admin = []
     print(f"authorization summary SHA-256: {authorize.summary_sha256(sc)}")
+    # The client's choices the record binds (decision 0030, OQ5), each as the summary holds it, or what its absence reads as.
+    roe = authorize.summary(sc)
+
+    def bound(key: str, absent: str) -> str:
+        return json.dumps(roe[key], sort_keys=True) if key in roe else absent
+
+    print("\nThe record binds the client's choices in the rules of engagement; a change to any of them needs a new owner's record:")
+    print(f"  autonomy: {bound('autonomy', 'left out, so every exploit and capture call needs a signed approval')}")
+    print(f"  standing_approvals: {bound('standing_approvals', 'none')}")
+    print(f"  capture: {bound('capture', 'none')}")
+    print(f"  techniques: {bound('techniques', 'not listed, so letter mode refuses every call' if mode == 'letter' else 'not listed')}")
+    print(f"  authorization.recheck_minutes: {bound('recheck_minutes', f'{authorize.DEFAULT_RECHECK_MINUTES} by default')}")
     for entry in sc.get("targets") or []:
         if mode == "internal" and isinstance(entry, str) and ranges.free_entry(entry, admin):
             where = "inside the private ranges" if ranges.free_entry(entry, []) else "on the administrator's list"

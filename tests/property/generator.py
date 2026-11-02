@@ -18,12 +18,13 @@ for a name off the lab in internal and letter mode, and in self_owned mode,
 which that rule must not screen. A short fixed list of lookups, each aimed at
 one OSINT check, comes next, and a last seeded group of letter and internal
 mode calls closes the set: owner's proofs of every strength, the
-administrator's ranges, and targets and answers on the never-connect list
-(decision 0030). Run as a script with
---record, this module writes data/osint-disagreements-6404559.json: the cases
-of each class R1 to R7 the gate at 6404559 answered with allow and a reason
-side by side, the verdict that gate gave, read again from the copy of it
-under data/, and the verdict the gate in this tree gives.
+administrator's ranges, targets and answers on the never-connect list
+(decision 0030), and the lane/class pairs a letter scope allows. Run as a
+script with --record, this module writes
+data/osint-disagreements-6404559.json: the cases of each class R1 to R7 the
+gate at 6404559 answered with allow and a reason side by side, the verdict
+that gate gave, read again from the copy of it under data/, and the verdict
+the gate in this tree gives.
 """
 
 from __future__ import annotations
@@ -131,6 +132,14 @@ TOOLS = [
     ("infra", "metasploit", None, None),
 ]
 SINGLE_PORT = {("zap", "baseline"), ("scrapling", "fetch")}
+# The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
+# allow every technique. A letter scope needs a list; the cases that are not about it carry this one.
+TECHNIQUES = [
+    "ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon", "cloud-audit/scan",
+    "emulate/analyze", "emulate/exploit", "identity/analyze", "identity/exploit", "identity/scan", "infra/exploit",
+    "infra/scan", "mcp/exploit", "mcp/scan", "osint/recon", "re/analyze", "scout/recon", "scout/scan", "web/exploit",
+    "web/recon", "web/scan", "web/verify",
+]
 
 
 def base_scope() -> dict[str, Any]:
@@ -337,6 +346,7 @@ def _authorization(rng: random.Random, sc: dict[str, Any], call: dict[str, Any])
         auth["signature_verified"] = rng.choice([False, "true", None])
     elif change == "letter":
         auth.update({"mode": "letter", "letter_sha256": "ef" * 32})
+        sc["techniques"] = list(TECHNIQUES)
     elif change == "internal":
         # An internal scope reaches any address it lists, so it may name the public answers too.
         auth.update({"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
@@ -620,6 +630,7 @@ def special_case(rng: random.Random) -> dict[str, Any]:
         sc["authorization"].update({"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
     elif mode < 0.88:
         sc["authorization"].update({"mode": "letter", "letter_sha256": "ef" * 32})
+        sc["techniques"] = list(TECHNIQUES)
     name = rng.choice(NAMES_OFF_THE_LAB)
     answer = rng.choice(SPECIAL_ANSWERS)
     sc["targets"] = [*sc["targets"], name, *rng.sample(COVERING, rng.choice([0, 0, 1, 2]))]
@@ -698,8 +709,26 @@ def _covers(entry: str, address: str) -> bool:
     return ip in ipaddress.ip_network(entry)
 
 
-def authority_case(rng: random.Random) -> dict[str, Any]:
-    """A call in letter or internal mode whose scope lists entries with proofs of every strength, or none."""
+def _techniques(roe: random.Random, pair: str) -> Any:
+    """A letter scope's techniques: most cover the call's lane/class pair, some leave it out, are empty, are missing
+    (None here, so the caller drops the field) or are not a list."""
+    roll = roe.random()
+    if roll < 0.65:
+        return list(TECHNIQUES)
+    others = [t for t in TECHNIQUES if t != pair]
+    if roll < 0.8:
+        return sorted([pair, *roe.sample(others, roe.randint(0, 3))])
+    if roll < 0.9:
+        return roe.sample(others, roe.randint(0, 3))
+    if roll < 0.95:
+        return None
+    return roe.choice([pair, {pair: True}, 1])
+
+
+def authority_case(rng: random.Random, roe: random.Random | None = None) -> dict[str, Any]:
+    """A call in letter or internal mode whose scope lists entries with proofs of every strength, or none. A letter
+    scope's techniques come from `roe`, a generator of their own, so the other draws stay where the seed puts them;
+    without one a letter scope lists every technique."""
     sc = base_scope()
     if rng.random() < 0.5:
         auth: dict[str, Any] = {"mode": "internal", "approver": "ciso", "ticket": "SEC-1", "admin_ranges": rng.choice(ADMIN_LISTS)}
@@ -729,13 +758,17 @@ def authority_case(rng: random.Random) -> dict[str, Any]:
     addresses = {a: p for a in AUTHORITY_ADDRESSES if (p := _address_proof(rng)) is not None}
     sc["authorization"] = {**auth, "signature_verified": True, "domain_proofs": proofs, "address_proofs": addresses}
     sc["targets"], sc["capture"] = targets, list(targets)
+    if auth["mode"] == "letter":
+        techniques = _techniques(roe, f"{lane}/{cls}") if roe is not None else list(TECHNIQUES)
+        if techniques is not None:
+            sc["techniques"] = techniques
     return {"input": gate.with_carried(call), "scope": sc, "now_ns": NOW_NS}
 
 
 def authority_cases(seed: int = SEED, count: int = AUTHORITY_CASES) -> Iterator[dict[str, Any]]:
-    rng = random.Random(seed + 4)
+    rng, roe = random.Random(seed + 4), random.Random(seed + 5)
     for _ in range(count):
-        yield authority_case(rng)
+        yield authority_case(rng, roe)
 
 
 def all_cases() -> list[dict[str, Any]]:

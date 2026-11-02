@@ -33,10 +33,18 @@ import fakedns as f
 import sealed
 # tests/test_decision.py reads World, R1 and R2 from here too.
 from fakedns import R1, R2, World
-from knight import addresses, audit, authorize, cli, credential, daemons, doh, gate, run, scope
+from knight import addresses, audit, authorize, cli, credential, daemons, doh, gate, run, schema, scope
 
 LABEL = "engagementlabel0123"
 needs_ssh_keygen = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
+
+
+# Every lane/class pair the catalog has: a letter mode scope lists the pairs the client's rules of engagement allow.
+TECHNIQUES = [
+    "ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon", "cloud-audit/scan", "emulate/analyze",
+    "emulate/exploit", "identity/analyze", "identity/exploit", "identity/scan", "infra/exploit", "infra/scan", "mcp/exploit", "mcp/scan",
+    "osint/recon", "re/analyze", "scout/recon", "scout/scan", "web/exploit", "web/recon", "web/scan", "web/verify",
+]
 
 
 def letter(targets=("app.example.test",), **auth) -> dict:
@@ -49,6 +57,7 @@ def letter(targets=("app.example.test",), **auth) -> dict:
         "targets": list(targets),
         "excluded": [],
         "flagged_decoys": [],
+        "techniques": list(TECHNIQUES),
     }
 
 
@@ -108,10 +117,31 @@ def proofs_for(world: World, sc: dict, target: str = "app.example.test", path: P
 # --- summary, token and record ----------------------------------------------------
 
 
-def test_the_summary_covers_what_the_owner_agrees_to_and_nothing_else():
-    sc = letter()
+# The client's choices the rules of engagement record (decision 0030, OQ5): each joins the owner's record when present.
+ROE_CHOICES = (
+    {"autonomy": {"level": "autonomous"}},
+    {"standing_approvals": [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": "app.example.test", "exec_sha256": "e" * 64, "expires": "2026-10-19T00:00:00Z"}]},
+    {"capture": ["10.20.0.0/24"]},
+    {"techniques": ["scout/recon"]},
+)
+
+
+def test_the_client_choices_in_the_roe_change_the_summary():
+    sc = {k: v for k, v in letter().items() if k != "techniques"}
     base = authorize.summary_sha256(sc)
-    assert authorize.summary_sha256({**sc, "autonomy": {"level": "autonomous"}, "limits": {"requests_per_second_per_target": 5}}) == base
+    for change in ROE_CHOICES:
+        assert authorize.summary({**sc, **change}) == {**authorize.summary(sc), **change}
+        assert authorize.summary_sha256({**sc, **change}) != base
+    # Each value counts, so a client's later change of mind needs a new owner's record.
+    assert authorize.summary_sha256({**sc, "techniques": ["scout/recon", "web/scan"]}) != authorize.summary_sha256({**sc, "techniques": ["scout/recon"]})
+    assert authorize.summary_sha256({**sc, "autonomy": {"level": "standing"}}) != authorize.summary_sha256({**sc, "autonomy": {"level": "autonomous"}})
+    # The recheck interval the client signed joins from the authorization block, beside the token and mode.
+    timed = {**sc, "authorization": {**sc["authorization"], "recheck_minutes": 3}}
+    assert authorize.summary(timed) == {**authorize.summary(sc), "recheck_minutes": 3}
+    assert authorize.summary_sha256(timed) != base
+    assert authorize.summary_sha256({**sc, "authorization": {**sc["authorization"], "recheck_minutes": 4}}) != authorize.summary_sha256(timed)
+    # Limits stay out: they slow Knight down and grant nothing.
+    assert authorize.summary_sha256({**sc, "limits": {"requests_per_second_per_target": 5}}) == base
     # Decoys and the addresses recorded for excluded names are part of what the owner agrees to.
     for change in ({"targets": ["other.example.test"]}, {"excluded": ["x.example.test"]}, {"window": {"start": "a", "end": "b"}}, {"engagement": "eng-2"}, {"flagged_decoys": ["d.example.test"]}, {"resolved": {"x.example.test": ["10.0.0.9"]}}):
         assert authorize.summary_sha256({**sc, **change}) != base
@@ -119,6 +149,14 @@ def test_the_summary_covers_what_the_owner_agrees_to_and_nothing_else():
         assert authorize.summary_sha256({**sc, "authorization": {**sc["authorization"], key: new}}) != base
     # The harness's own results never change it.
     assert authorize.summary_sha256({**sc, "authorization": {**sc["authorization"], "domain_proofs": {"x": 1}, "signature_verified": True}}) == base
+
+
+def test_a_scope_without_the_roe_fields_keeps_its_summary_hash():
+    # Every absence reads narrow at the gate, so a scope that sets none of the five fields keeps the record its owner published.
+    sc = {k: v for k, v in letter().items() if k != "techniques"}
+    assert not {"autonomy", "standing_approvals", "capture", "techniques", "recheck_minutes"} & set(authorize.summary(sc))
+    assert authorize.summary_sha256(sc) == "507ef3f5b6509bed500ec3dca65f390622a73e1c7a64206034efca534be94df5"
+    assert authorize.summary_sha256({**sc, "address_families": [4, 6]}) == "41e111828777137c7070c2b511270bcf2b39c73976f32c698bb62cb50a17e9af"
 
 
 def test_address_families_and_resolved_families_join_the_summary_only_when_present():
@@ -547,13 +585,14 @@ def test_only_the_entries_a_target_falls_under_are_checked():
 # --- the run's memory, the hourly check and revocation ---------------------------------
 
 
-@pytest.mark.parametrize(("configured", "minutes"), [(None, 5), (30, 30), (1, 1)])
-def test_an_answer_is_reused_for_the_recheck_window_then_checked_again(configured, minutes):
-    # The default comes from config/knight.toml (5 minutes, the common 300 second TXT time to live).
-    sc = letter()
+@pytest.mark.parametrize(("signed", "configured", "minutes"), [(None, None, 5), (15, 15, 15), (12, 30, 12), (1, None, 1), (None, 1, 1)])
+def test_an_answer_is_reused_for_the_recheck_window_then_checked_again(signed, configured, minutes):
+    # The scope signs the interval (5 minutes when it signs none, the common 300 second TXT time to live), and
+    # config/knight.toml may only shorten it.
+    sc = letter(**({"recheck_minutes": signed} if signed is not None else {}))
     world = World({rec("app.example.test"): [value(sc)]})
     prover = world.prover(recheck=configured)
-    assert prover.recheck_after == timedelta(minutes=minutes)
+    assert prover.after(sc) == timedelta(minutes=minutes)
     prover.attach(sc, "app.example.test")
     asked = world.queries()
     world.clock[0] += timedelta(minutes=minutes) - timedelta(seconds=1)
@@ -575,21 +614,69 @@ def test_the_recheck_window_comes_from_knight_toml(tmp_path, monkeypatch):
     assert authorize.Prover().recheck_after == timedelta(minutes=17)
 
 
-@pytest.mark.parametrize("bad", ["0", "61", "-5", '"5"', "5.0", "true"])
+@pytest.mark.parametrize("bad", ["0", "16", "61", "-5", '"5"', "5.0", "true"])
 def test_a_recheck_window_out_of_bounds_is_refused(tmp_path, bad):
     path = tmp_path / "knight.toml"
     path.write_text(f"[authorization]\nrecheck_minutes = {bad}\n")
-    with pytest.raises(authorize.AuthorizationError, match="recheck_minutes must be a whole number from 1 to 60"):
+    with pytest.raises(authorize.AuthorizationError, match="recheck_minutes must be a whole number from 1 to 15"):
         authorize.recheck_minutes(path)
 
 
 def test_a_broken_recheck_setting_stops_the_run_before_any_call(monkeypatch):
     def broken(path=None):
-        raise authorize.AuthorizationError("recheck_minutes must be a whole number from 1 to 60, not 0")
+        raise authorize.AuthorizationError("recheck_minutes must be a whole number from 1 to 15, not 0")
 
     monkeypatch.setattr(authorize, "recheck_minutes", broken)
     with pytest.raises(authorize.AuthorizationError, match="recheck_minutes"):
         authorize.Prover()
+
+
+def test_a_recheck_from_unsigned_config_is_ignored():
+    # 07 AUTHZ-07: the interval is the client's, signed in the scope. knight.toml is unsigned, so a longer value there
+    # never stretches it, and without a signed interval the default holds.
+    sc = letter(recheck_minutes=3)
+    world = World({rec("app.example.test"): [value(sc)]})
+    prover = world.prover(recheck=15)
+    assert prover.after(sc) == timedelta(minutes=3)
+    assert prover.after(letter()) == timedelta(minutes=authorize.DEFAULT_RECHECK_MINUTES)
+    prover.attach(sc, "app.example.test")
+    asked = world.queries()
+    world.clock[0] += timedelta(minutes=3) - timedelta(seconds=1)
+    prover.attach(sc, "app.example.test")
+    assert world.queries() == asked
+    world.clock[0] += timedelta(seconds=2)
+    prover.attach(sc, "app.example.test")
+    assert world.queries() > asked
+
+
+def test_the_recheck_interval_stops_at_its_ceiling(tmp_path):
+    assert authorize.RECHECK_CEILING_MINUTES == authorize.RECHECK_MINUTES_MAX == 15
+    path = tmp_path / "knight.toml"
+    path.write_text("[authorization]\nrecheck_minutes = 16\n")
+    with pytest.raises(authorize.AuthorizationError, match="recheck_minutes must be a whole number from 1 to 15, not 16"):
+        authorize.recheck_minutes(path)
+    # The schema holds the scope's interval to the same bounds.
+    doc = {"scope": letter(recheck_minutes=15) | {"techniques": ["scout/recon"]}}
+    assert schema.check_scope(doc) == []
+    for bad in (16, 0, 5.5, "5", True):
+        doc["scope"]["authorization"]["recheck_minutes"] = bad
+        assert any("authorization.recheck_minutes" in p for p in schema.check_scope(doc)), bad
+    # A value that reached the prover without the schema never lengthens the interval either.
+    prover = authorize.Prover(recheck=60)
+    assert prover.after(letter(recheck_minutes=15)) == timedelta(minutes=15)
+    for bad in (16, 60, 0, -1, "15", 2.5, True, None):
+        assert prover.after(letter(recheck_minutes=bad)) == timedelta(minutes=authorize.DEFAULT_RECHECK_MINUTES), bad
+
+
+def test_config_may_only_shorten_the_recheck():
+    for signed, configured, minutes in ((10, 3, 3), (3, 10, 3), (None, 2, 2), (None, 12, 5), (15, 15, 15), (12, None, 5)):
+        sc = letter(recheck_minutes=signed) if signed is not None else letter()
+        assert authorize.Prover(recheck=configured).after(sc) == timedelta(minutes=minutes), (signed, configured)
+
+
+def test_the_recheck_ceiling_equals_the_run_credential_lifetime():
+    # An owner's withdrawal stops the run within one run credential's life at the latest.
+    assert timedelta(minutes=authorize.RECHECK_CEILING_MINUTES) == credential.LIFETIME
 
 
 @pytest.mark.parametrize("configured", [None, 15])
@@ -597,7 +684,8 @@ def test_a_deleted_record_stops_a_batch_within_recheck_plus_one_renewal(monkeypa
     # The owner's worst case: deleted just after a check, it is noticed once the answer is due, at the next renewal.
     killed = []
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
-    sc = letter()
+    # The longest case: the scope signs the ceiling and the config allows it.
+    sc = letter(**({"recheck_minutes": configured} if configured is not None else {}))
     world = World({rec("app.example.test"): [value(sc)]})
     # Renewal checks the window too, so the credential renews on the World's clock, inside the window.
     on_the_clock(monkeypatch, lambda: world.clock[0])
@@ -613,9 +701,9 @@ def test_a_deleted_record_stops_a_batch_within_recheck_plus_one_renewal(monkeypa
         renewals += 1
         world.clock[0] = deleted + renewals * credential.RENEW_EVERY
         cred.renew()
-    bound = prover.recheck_after + credential.RENEW_EVERY
+    bound = prover.after(sc) + credential.RENEW_EVERY
     assert world.clock[0] - deleted <= bound
-    assert world.clock[0] - deleted >= prover.recheck_after
+    assert world.clock[0] - deleted >= prover.after(sc) == timedelta(minutes=configured or 5)
     assert "no longer holds: no owner's record" in cred.revoked_reason and killed == ["eng-1"]
 
 
@@ -899,12 +987,12 @@ def test_a_proof_unknown_entry_that_never_writes_still_stops_the_run_at_the_boun
 def test_a_sustained_outage_stops_running_work_at_recheck_plus_one_renewal(monkeypatch, configured, phase):
     # Both sides of decision 0014's bound, on the fake clock. Renewals come a minute after the last one ended, as
     # credential.Renewer runs them, `phase` seconds out of step with the last answer that held. The stop lands no later
-    # than that answer plus recheck_after plus one renewal, and no earlier than the first due renewal, where a
+    # than that answer plus the recheck interval plus one renewal, and no earlier than the first due renewal, where a
     # deleted record stops the same run. The retries at 5, 10 and 20 seconds run inside that renewal while each, with
     # one more whole check, fits.
     stops = []
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: stops.append(world.clock[0]) or ["c1"])
-    sc = letter()
+    sc = letter(**({"recheck_minutes": configured} if configured is not None else {}))
     world = World({rec("app.example.test"): [value(sc)]})
     on_the_clock(monkeypatch, lambda: world.clock[0])
     outage: set[str] = set()
@@ -922,8 +1010,8 @@ def test_a_sustained_outage_stops_running_work_at_recheck_plus_one_renewal(monke
         world.clock[0] += credential.RENEW_EVERY
         ticks.append(world.clock[0])
         cred.renew()
-    bound = held + prover.recheck_after + credential.RENEW_EVERY
-    first_due = next(t for t in ticks if t - held >= prover.recheck_after)
+    bound = held + prover.after(sc) + credential.RENEW_EVERY
+    first_due = next(t for t in ticks if t - held >= prover.after(sc))
     expected, at = [], first_due
     for pause in (5, 10, 20):
         # Each retry also keeps room for one whole check through both resolvers, though the checks here take no time.
@@ -2083,6 +2171,19 @@ def test_cli_record_prints_every_kind_of_target(tmp_path, capsys):
     assert "203.0.113.0/28: the owner publishes this TXT record in the reverse DNS zone" in out
     assert out_file.read_bytes() == authorize.summary_bytes(sc)
     assert "-n knight-scope" in out
+
+
+def test_cli_record_names_the_client_choices_it_binds(tmp_path, capsys):
+    sc = letter(recheck_minutes=3) | {"capture": ["10.20.0.0/24"], "techniques": ["scout/recon", "web/scan"]}
+    path, _ = write_scope(tmp_path, sc)
+    assert cli.main(["authorize", "record", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "a change to any of them needs a new owner's record" in out
+    assert "  autonomy: left out, so every exploit and capture call needs a signed approval" in out
+    assert "  standing_approvals: none" in out
+    assert '  capture: ["10.20.0.0/24"]' in out
+    assert '  techniques: ["scout/recon", "web/scan"]' in out
+    assert "  authorization.recheck_minutes: 3" in out
 
 
 def test_cli_record_with_an_expiry(tmp_path, capsys):

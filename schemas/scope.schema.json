@@ -42,6 +42,12 @@
         "required": ["autonomy"],
         "properties": { "autonomy": { "required": ["level"], "properties": { "level": { "enum": ["standing", "autonomous"] } } } }
       },
+      "allOf": [
+        {
+          "if": { "required": ["authorization"], "properties": { "authorization": { "required": ["mode"], "properties": { "mode": { "const": "letter" } } } } },
+          "then": { "required": ["techniques"] }
+        }
+      ],
       "properties": {
         "engagement": { "$ref": "#/$defs/nonempty", "description": "Engagement id. Every call must name the same id." },
         "operator": { "$ref": "#/$defs/nonempty", "description": "Operator identity whose signature the gate accepts on per-call approvals." },
@@ -60,6 +66,12 @@
         "excluded": { "$ref": "#/$defs/entries" },
         "flagged_decoys": { "$ref": "#/$defs/entries" },
         "capture": { "$ref": "#/$defs/entries", "description": "Segments where capture class tools may run." },
+        "techniques": {
+          "description": "The lane/class pairs the client's rules of engagement allow, such as scout/recon or web/exploit (decision 0030). Required in letter mode, where a call whose pair is not listed is refused; in other modes, leaving it out leaves every class to the other checks. Bound into the owner's record, so a change needs a new one.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*/(recon|scan|analyze|verify|exploit|capture)$" }
+        },
         "standing_approvals": {
           "description": "Lane, tool, profile and target that may run exploit or capture work without a per-call signature, bound to the exec_sha256 of what the call runs (knight tools list prints it), until the entry's expires, which may be no later than the window's end. An entry covers a call only while the call's exec_sha256 matches and only until it expires, so editing the profile, catalog entry, images, isolation or limits ends it until the scope is re-signed, and past its expires the call needs a signature. They count only when autonomy.level is standing or autonomous, only for planned calls, and never for a never-auto effect the scope does not lift.",
           "type": "array",
@@ -363,6 +375,12 @@
           }
         },
         "letter_sha256": { "$ref": "#/$defs/sha256" },
+        "recheck_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 15,
+          "description": "How long a run reuses the owner's answer before asking again, as the client's rules of engagement set it: 1 to 15 minutes, 5 when left out. Bound into the owner's record. knight.toml's recheck_minutes may only shorten it."
+        },
         "approver": { "$ref": "#/$defs/nonempty" },
         "ticket": { "$ref": "#/$defs/nonempty" },
         "owner_statement": { "$ref": "#/$defs/nonempty" },

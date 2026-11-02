@@ -78,8 +78,11 @@ for any other address, a name's own proof included when it resolved there
 (decision 0030). `self_owned` mode is unchanged.
 
 Each run checks a target before its first call and keeps the answer for
-`recheck_minutes` (five by default, set in knight.toml), or until the
-record's own expiry if that comes first. The run credential of a
+recheck_minutes, or until the record's own expiry if that comes first. The
+interval is the client's choice, signed as `authorization.recheck_minutes` in
+the scope and bound into the owner's record: five minutes by default, fifteen
+at most, the run credential's lifetime. knight.toml's `recheck_minutes` may
+only shorten it. The run credential of a
 `knight run --calls` batch renews every minute and checks again any answer
 that is due, so a record that disappears, stops matching or expires stops
 the run within about recheck_minutes plus one minute; a single call is its
@@ -175,11 +178,14 @@ from knight import addresses, audit, container, credential, daemons, doh, failur
 from knight import ranges as internal_ranges
 from knight.gate import repo_root
 
-# How long a run reuses an owner's answer before asking again, unless knight.toml sets recheck_minutes.
+# How long a run reuses an owner's answer before asking again, unless the scope signs `authorization.recheck_minutes`.
 # Five minutes matches the common 300 second TXT time to live: resolvers cache to it, so asking sooner learns nothing.
 DEFAULT_RECHECK_MINUTES = 5
 RECHECK_MINUTES_MIN = 1
-RECHECK_MINUTES_MAX = 60
+# The longest interval a scope may sign, equal to a run credential's lifetime (credential.LIFETIME), so an owner's
+# withdrawal stops a run within one credential's life. knight.toml may only shorten the interval, never past this.
+RECHECK_CEILING_MINUTES = 15
+RECHECK_MINUTES_MAX = RECHECK_CEILING_MINUTES
 # The pauses, in seconds, before each new try at a due proof that held and could not be checked, all inside one
 # renewal and never past decision 0014's bound (Prover.recheck).
 RETRY_SECONDS = (5, 10, 20)
@@ -200,7 +206,14 @@ COSIGN_SUFFIX = ".cosig"
 # Client co-signature keys Knight accepts, and the RSA floor it shares with the passkey verifier.
 COSIGN_KEY_TYPES = ("ssh-ed25519", "sk-ssh-ed25519@openssh.com", "ecdsa-sha2-nistp256", "ssh-rsa")
 COSIGN_RSA_MIN_BITS = 2048
+# The fields every owner's record covers. The client's choices in the rules of engagement (autonomy,
+# standing_approvals, capture, techniques and authorization.recheck_minutes) join only when present (summary), since
+# the gate reads each absence as the narrow choice: autonomy ask, no standing approval, no capture, no technique in
+# letter mode, and the default recheck. A scope that sets none keeps the record its owner already published.
 SUMMARY_FIELDS = ("engagement", "targets", "excluded", "flagged_decoys", "resolved", "window")
+# The client's choices that join the owner's record when the scope has them, and the one inside authorization.
+ROE_FIELDS = ("autonomy", "standing_approvals", "capture", "techniques")
+ROE_AUTH_FIELDS = ("recheck_minutes",)
 # The widest range an attestation may cover in letter mode, as a prefix length.
 ATTEST_MIN_PREFIX_V4 = 16
 ATTEST_MIN_PREFIX_V6 = 48
@@ -300,12 +313,15 @@ def new_token() -> str:
 
 
 def summary(scope: dict[str, Any]) -> dict[str, Any]:
-    """The part of the scope the owner agrees to. Operator settings such as autonomy and rate limits are left out."""
+    """The part of the scope the owner agrees to, with the client's choices in the rules of engagement. Operator
+    settings such as rate limits are left out."""
     auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
     body = {f: scope.get(f) for f in SUMMARY_FIELDS}
-    # The family fields join only when the scope has them, so a scope without them keeps the summary, and the owner's
-    # record, it had before they existed. Never move them into SUMMARY_FIELDS, which writes a null for an absent key.
-    body.update({f: scope[f] for f in ("address_families", "resolved_families") if f in scope})
+    # The family fields and the client's choices join only when the scope has them, so a scope without them keeps the
+    # summary, and the owner's record, it had before they existed. Never move them into SUMMARY_FIELDS, which writes a
+    # null for an absent key.
+    body.update({f: scope[f] for f in ("address_families", "resolved_families", *ROE_FIELDS) if f in scope})
+    body.update({f: auth[f] for f in ROE_AUTH_FIELDS if f in auth})
     body.update(token=auth.get("token"), mode=auth.get("mode"), letter_sha256=auth.get("letter_sha256"))
     return body
 
@@ -456,7 +472,8 @@ def _config(path: Path | None) -> tuple[Path, dict[str, Any]]:
 
 
 def recheck_minutes(path: Path | None = None) -> int:
-    """How long an owner's answer is reused within a run: `[authorization] recheck_minutes` in knight.toml, a whole number from 1 to 60."""
+    """The longest an operator lets an owner's answer be reused within a run: `[authorization] recheck_minutes` in
+    knight.toml, a whole number from 1 to 15. It may only shorten the interval the scope signs (Prover.after)."""
     path, section = _config(path)
     value = section.get("recheck_minutes", DEFAULT_RECHECK_MINUTES)
     if type(value) is not int or not RECHECK_MINUTES_MIN <= value <= RECHECK_MINUTES_MAX:
@@ -588,7 +605,7 @@ def _expired(proof: dict[str, Any], now: datetime) -> bool:
 class Prover:
     """Checks and remembers owner proofs for one run, and looks target names off the lab up (decision 0023).
 
-    An owner's answer older than `recheck_after` is checked again. `fetch`, `fetch_at` and `monotonic` default to
+    An owner's answer older than `after(scope)` is checked again. `fetch`, `fetch_at` and `monotonic` default to
     None, so doh.https, doh.https_at and time.monotonic are read when each request is made, never when the prover was
     built: a test or a wrapper that replaces one reaches a default prover too.
     """
@@ -605,7 +622,8 @@ class Prover:
         fetch_at: doh.FetchAt | None = None,
     ) -> None:
         self.scope_path = scope_path
-        # Read once, when the run starts; a broken setting stops the run before any call.
+        # Read once, when the run starts; a broken setting stops the run before any call. It only ever shortens the
+        # interval the scope signs (after); `recheck` stands in for knight.toml in tests.
         self.recheck_after = timedelta(minutes=recheck if recheck is not None else recheck_minutes())
         self._anchors = anchors
         self._fetch = fetch
@@ -631,6 +649,17 @@ class Prover:
         self._owed: set[tuple[str, str]] = set()
         # engagement -> the hash of the administrator's list last recorded in its chain by this prover.
         self._recorded_ranges: dict[str, str] = {}
+
+    def after(self, scope: dict[str, Any]) -> timedelta:
+        """How long this run reuses an owner's answer for `scope`: the scope's signed `authorization.recheck_minutes`,
+        or DEFAULT_RECHECK_MINUTES without one, shortened and never lengthened by knight.toml, and never past
+        RECHECK_CEILING_MINUTES. A signed value outside 1 to the ceiling, which the schema refuses, reads as the default.
+        """
+        auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
+        signed = auth.get("recheck_minutes", DEFAULT_RECHECK_MINUTES)
+        if type(signed) is not int or not RECHECK_MINUTES_MIN <= signed <= RECHECK_CEILING_MINUTES:
+            signed = DEFAULT_RECHECK_MINUTES
+        return min(timedelta(minutes=signed), self.recheck_after, timedelta(minutes=RECHECK_CEILING_MINUTES))
 
     # --- what needs a proof
 
@@ -849,7 +878,7 @@ class Prover:
         return {"attested": False, **kept, "reason": reason, **({"unknown": True} if unknown else {})}
 
     def proof(self, scope: dict[str, Any], entry: str, fresh: bool = False) -> dict[str, Any]:
-        """The proof for one scope entry, from this run's memory if checked within `recheck_after`.
+        """The proof for one scope entry, from this run's memory if checked within `after(scope)`.
 
         A failed answer is remembered too, so a batch of calls to a target whose owner has not agreed
         asks the resolvers once for the whole batch; each refused call still revokes the run credential
@@ -864,15 +893,15 @@ class Prover:
             cached = self._cache.get(key)
             # An unknown answer whose proof_unknown entry is still owed is checked again, so that check writes it.
             pending = self._unknown.get(key) if key not in self._owed else None
-        if not fresh and cached and now - cached[0] < self.recheck_after and not _expired(cached[1], now):
+        if not fresh and cached and now - cached[0] < self.after(scope) and not _expired(cached[1], now):
             return cached[1]
-        if not fresh and cached and pending is not None and now < self._stale_at(cached[0]) and not _expired(cached[1], now):
+        if not fresh and cached and pending is not None and now < self._stale_at(scope, cached[0]) and not _expired(cached[1], now):
             return pending
         return self._settle(scope, entry, key, self.check(scope, entry))
 
-    def _stale_at(self, checked: datetime) -> datetime:
-        """Decision 0014's bound for a proof whose last holding answer was checked at `checked`."""
-        return checked + self.recheck_after + credential.RENEW_EVERY
+    def _stale_at(self, scope: dict[str, Any], checked: datetime) -> datetime:
+        """Decision 0014's bound for a proof of `scope` whose last holding answer was checked at `checked`."""
+        return checked + self.after(scope) + credential.RENEW_EVERY
 
     def _settle(self, scope: dict[str, Any], entry: str, key: tuple[str, str], result: dict[str, Any]) -> dict[str, Any]:
         """Keep a fresh answer and act on it: revoke when a holding proof stops holding, or note that it went unknown."""
@@ -888,8 +917,8 @@ class Prover:
                     # The holding answer ran out at the record's own expiry and nobody could say it was renewed, so it
                     # no longer holds, as when a resolver shows the record expired.
                     result = {**{k: v for k, v in result.items() if k != "unknown"}, "reason": f"it expired at {current[1].get('expires')} and could not be checked again: {result.get('reason')}"}
-                elif now >= self._stale_at(current[0]) and not self.ended():
-                    result, stale = self._stale(current[0], result), True
+                elif now >= self._stale_at(scope, current[0]) and not self.ended():
+                    result, stale = self._stale(scope, current[0], result), True
                 else:
                     # Due and unanswered: the holding answer stays with its time, and this one answers the calls.
                     kept_at, first = current[0], key not in self._unknown or key in self._owed
@@ -904,7 +933,7 @@ class Prover:
             if first:
                 # One entry when a holding proof goes unknown, never one per retry; every check has its own entry too.
                 try:
-                    audit.append(str(scope.get("engagement", "")), PROOF_UNKNOWN, {"entry": entry, "reason": result.get("reason"), "held_at": kept_at.strftime(STAMP), "stale_at": self._stale_at(kept_at).strftime(STAMP)})
+                    audit.append(str(scope.get("engagement", "")), PROOF_UNKNOWN, {"entry": entry, "reason": result.get("reason"), "held_at": kept_at.strftime(STAMP), "stale_at": self._stale_at(scope, kept_at).strftime(STAMP)})
                 except (audit.AuditError, OSError):
                     # The chain lock timed out or the disk is full: the entry stays owed, so the next check that finds
                     # the proof unknown writes it, and this one still answers unknown, since attach never raises. The
@@ -917,13 +946,13 @@ class Prover:
             self._stop(scope, entry, result, stale)
         return result
 
-    def _stale(self, checked: datetime, result: dict[str, Any]) -> dict[str, Any]:
+    def _stale(self, scope: dict[str, Any], checked: datetime, result: dict[str, Any]) -> dict[str, Any]:
         """The answer for a proof that held and could not be checked again within decision 0014's bound."""
         return {
             "verified": False,
             "method": result.get("method"),
             "cause": PROOF_STALE,
-            "reason": f"{PROOF_STALE}: it could not be checked again by {self._stale_at(checked).strftime(STAMP)}, the last answer that held "
+            "reason": f"{PROOF_STALE}: it could not be checked again by {self._stale_at(scope, checked).strftime(STAMP)}, the last answer that held "
                       f"({checked.strftime(STAMP)}) plus recheck_minutes plus one renewal (decision 0014): {result.get('reason')}",
             "checked_at": result.get("checked_at"),
         }
@@ -946,13 +975,13 @@ class Prover:
                                                            **({"failure_class": failure.INFRA_FATAL} if result.get("failure_class") == failure.INFRA_FATAL else {})})
 
     def recheck(self, scope: dict[str, Any]) -> dict[str, Any]:
-        """For the run credential: check again every proof older than `recheck_after`. A proof that stopped holding stops the run.
+        """For the run credential: check again every proof older than `after(scope)`. A proof that stopped holding stops the run.
 
         A validated negative (the record gone, for another scope or expired, as any resolver answers it) stops the run
         at once. A proof that held and cannot be checked now is unknown: it is asked again after each pause of
         RETRY_SECONDS, inside this renewal, while the pause and one more whole check (_check_budget) end by decision
         0014's bound, the last answer that held
-        plus `recheck_after` plus one renewal (RENEW_EVERY). The first renewal that finds a proof due comes inside that
+        plus `after(scope)` plus one renewal (RENEW_EVERY). The first renewal that finds a proof due comes inside that
         bound and the next one after it, so a proof still unknown after the last retry that fits goes stale here: the
         run credential is revoked with kills, every container of the engagement is killed, and this raises with the
         cause proof_stale. When `wait` or `ended` says the run is over, the check ends without a verdict, and nothing is
@@ -960,8 +989,9 @@ class Prover:
         """
         sha = summary_sha256(scope)
         now = self._now()
+        window = self.after(scope)
         with self._lock:
-            due = [(k, v) for k, v in self._cache.items() if k[0] == sha and (now - v[0] >= self.recheck_after or _expired(v[1], now))]
+            due = [(k, v) for k, v in self._cache.items() if k[0] == sha and (now - v[0] >= window or _expired(v[1], now))]
         for (_, entry), (checked, before) in due:
             after: dict[str, Any] | None = self.proof(scope, entry, fresh=True)
             if self.ended():
@@ -977,7 +1007,7 @@ class Prover:
 
     def _retry(self, scope: dict[str, Any], entry: str, checked: datetime) -> dict[str, Any] | None:
         """Ask again after each pause that ends by the bound; the first answer that is not unknown decides, else it goes stale."""
-        bound = self._stale_at(checked)
+        bound = self._stale_at(scope, checked)
         for pause in RETRY_SECONDS:
             # The pause and the whole check after it must end by the bound, so a check of resolvers that never answer
             # cannot carry the stop past it.
@@ -1014,7 +1044,7 @@ class Prover:
             if current is None or current[0] != checked or not holds(current[1]) or pending is None:
                 # A call's check since then held, refused or already went stale: that answer stands.
                 return current[1] if current is not None else {"verified": False, "reason": "no answer is remembered for this proof"}
-            result = self._stale(checked, pending)
+            result = self._stale(scope, checked, pending)
             self._cache[key] = (now, result)
             del self._unknown[key]
             self._owed.discard(key)
