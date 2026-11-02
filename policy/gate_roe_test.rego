@@ -100,3 +100,45 @@ test_an_osint_call_needs_neither_callback_nor_techniques if {
 	allowed(o.ct, with_techniques(osint_letter, "osint/recon"))
 	count(reasons(o.ct, osint_letter)) == 0
 }
+
+# Each `not osint_call` guard on the rules of engagement has a case
+# that breaks without it. A lookup is judged by the osint block, so a list that
+# leaves osint/recon out adds no reason beside its allow, and a lookup refused
+# for its own subject still counts toward the injection pause when the scope's
+# list is malformed or the phone callback is missing.
+osint_letter := object.remove(o.scope, ["techniques"])
+
+osint_off_list := object.union(o.ct, {"subject": "shop.example"})
+
+osint_unconfirmed := object.union(object.remove(o.scope, ["authorization"]), {"authorization": object.remove(o.scope.authorization, ["authority_check"])})
+
+test_an_osint_lookup_outside_the_listed_techniques_carries_no_reason if {
+	allowed(o.ct, with_techniques(osint_letter, ["scout/recon"]))
+	count(reasons(o.ct, with_techniques(osint_letter, ["scout/recon"]))) == 0
+}
+
+test_a_refused_osint_lookup_counts_toward_the_pause_under_a_malformed_list if {
+	s := with_techniques(osint_letter, "osint/recon")
+	not allowed(osint_off_list, s)
+	not run_wide(osint_off_list, s)
+	not run_wide(osint_off_list, osint_letter)
+}
+
+test_a_refused_osint_lookup_counts_toward_the_pause_without_a_callback if {
+	not allowed(osint_off_list, osint_unconfirmed)
+	not run_wide(osint_off_list, osint_unconfirmed)
+	allowed(o.ct, osint_unconfirmed)
+}
+
+# A listed techniques array binds in every mode, so internal and
+# self_owned calls outside it are refused with their pair.
+test_a_techniques_list_restricts_internal_and_self_owned_calls if {
+	listed_internal := with_techniques(internal_scope, ["web/scan"])
+	not allowed(internal_call, listed_internal)
+	"the client's rules of engagement allow web/scan; this call is scout/recon" in reasons(internal_call, listed_internal)
+	not run_wide(internal_call, listed_internal)
+	owned := with_techniques(owned_scope, ["web/scan"])
+	not allowed(owned_call, owned)
+	"the client's rules of engagement allow web/scan; this call is scout/recon" in reasons(owned_call, owned)
+	not run_wide(owned_call, owned)
+}

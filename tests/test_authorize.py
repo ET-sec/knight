@@ -1032,6 +1032,58 @@ def test_a_sustained_outage_stops_running_work_at_recheck_plus_one_renewal(monke
 
 
 
+# R1 review: the signed interval rules the renewal path when knight.toml says nothing. A scope signs 3 minutes and the
+# config leaves the default 5; the stop lands within the signed 3 minutes plus one renewal, never at the config's 5.
+# Failed before (as a mutant): Prover.recheck's window from recheck_after, and _stale_at from recheck_after, each
+# moved the stop to 5 or 6 minutes and every test still passed, since each one signed what the config allowed.
+def test_a_deleted_record_stops_at_the_signed_recheck_when_knight_toml_sets_none(monkeypatch):
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
+    sc = letter(recheck_minutes=3)
+    world = World({rec("app.example.test"): [value(sc)]})
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    prover = world.prover(recheck=None)
+    prover.attach(sc, "app.example.test")
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(sc))
+    prover.on_revoke = cred.revoke
+    world.records = {}
+    world.publish()
+    deleted = world.clock[0]
+    renewals = 0
+    while cred.revoked_reason is None and renewals < 20:
+        renewals += 1
+        world.clock[0] = deleted + renewals * credential.RENEW_EVERY
+        cred.renew()
+    assert timedelta(minutes=3) <= world.clock[0] - deleted <= timedelta(minutes=3) + credential.RENEW_EVERY
+    assert "no longer holds: no owner's record" in cred.revoked_reason and killed == ["eng-1"]
+
+
+@pytest.mark.parametrize("phase", [0, 1, 30, 59])
+def test_a_sustained_outage_stops_at_the_signed_recheck_when_knight_toml_sets_none(monkeypatch, phase):
+    stops = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: stops.append(world.clock[0]) or ["c1"])
+    sc = letter(recheck_minutes=3)
+    world = World({rec("app.example.test"): [value(sc)]})
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    outage: set[str] = set()
+    prover = _outage_prover(world, outage, recheck=None)
+    prover.attach(sc, "app.example.test")
+    held = world.clock[0]
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(sc), sc)
+    prover.on_revoke = cred.revoke
+    _fake_waits(world, prover, [])
+    outage.update({R1, R2})
+    world.clock[0] = held + timedelta(seconds=phase)
+    renewals = 0
+    while cred.revoked_reason is None and renewals < 20:
+        renewals += 1
+        world.clock[0] += credential.RENEW_EVERY
+        cred.renew()
+    (stop,) = stops
+    assert held + timedelta(minutes=3) <= stop <= held + timedelta(minutes=3) + credential.RENEW_EVERY
+    assert "proof_stale" in cred.revoked_reason
+
+
 @pytest.mark.parametrize("phase", [0, 1, 20, 21, 30, 59])
 def test_a_slow_outage_stops_running_work_by_the_bound(monkeypatch, phase):
     # Each check of a blackholed resolver waits doh.DEADLINE_SECONDS before it fails, so a
@@ -1975,6 +2027,28 @@ def test_the_strength_lists_equal_the_gates():
     assert sorted(authorize.WEAK_CLASSES) == sorted(gate_list("weak_classes"))
 
 
+# R1 review: the lane/class pairs a scope may list come from catalog/tools.yaml, and every hand-written copy is held to
+# it. A class or lane the catalog gains that the schema's pattern refuses, the template omits or a copy leaves out
+# would otherwise leave every test green while letter mode refuses that pair.
+def test_the_technique_pairs_follow_the_catalog():
+    root = gate.repo_root()
+    tools = yaml.safe_load((root / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+    pairs = {f"{lane}/{cls}" for tool in tools.values() for lane in tool["lanes"] for cls in {tool["class"], *(tool.get("profiles") or {}).values()}}
+    pattern = json.loads((root / "schemas" / "scope.schema.json").read_text(encoding="utf-8"))["$defs"]["scope"]["properties"]["techniques"]["items"]["pattern"]
+    assert [p for p in sorted(pairs) if not re.search(pattern, p)] == []
+    # The template's section 6 lists every pair the client may allow; passive OSINT lookups go by the osint block.
+    template = (root / "templates" / "rules-of-engagement.md").read_text(encoding="utf-8")
+    section = template.split("\n## 6. ")[1].split("\n## 7. ")[0]
+    rows = [line.split("|") for line in section.splitlines() if line.startswith("|") and not line.startswith("|---")]
+    column = rows[0].index(" Scope entry ")
+    assert set(re.findall(r"`([^`]+)`", "".join(row[column] for row in rows[1:]))) == {p for p in pairs if not p.startswith("osint/")}
+    assert set(TECHNIQUES) == pairs and len(TECHNIQUES) == len(pairs)
+    rego = (root / "policy" / "gate_test.rego").read_text(encoding="utf-8")
+    assert sorted(re.findall(r'"([^"]+)"', re.search(r"^techniques := \[(.*?)\]", rego, re.S | re.M).group(1))) == sorted(pairs)
+    generator = (root / "tests" / "property" / "generator.py").read_text(encoding="utf-8")
+    assert sorted(re.findall(r'"([^"]+)"', re.search(r"^TECHNIQUES = \[(.*?)\]", generator, re.S | re.M).group(1))) == sorted(pairs)
+
+
 def test_cli_check_says_what_each_proof_opens(tmp_path, capsys, world_cli):
     sc = letter(targets=("app.example.test", "unsigned.test", "10.20.0.0/24"), attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}])
     path, pub = write_scope(tmp_path, sc)
@@ -1985,6 +2059,23 @@ def test_cli_check_says_what_each_proof_opens(tmp_path, capsys, world_cli):
     assert "  strength validated: opens every class" in out
     assert "  strength unsigned: opens recon and scan only; analyze, verify, exploit and capture calls need a stronger proof" in out
     assert "  strength attested_private: opens every class" in out
+
+
+# R1 review: knight authorize check says whether a confirmed phone callback for this summary stands. Failed before (as
+# a mutant): dropping the callback line left every test green, so the command could stop saying it or say the wrong one.
+def test_cli_check_says_whether_a_confirmed_callback_stands(tmp_path, capsys, world_cli):
+    sc = letter()
+    path, pub = write_scope(tmp_path, sc)
+    world_cli(World({rec("app.example.test"): [value(sc)]}))
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    out = capsys.readouterr().out
+    assert "\nphone callback: NOT confirmed, so every letter mode call is refused: the audit chain holds no phone callback record for this scope's summary" in out
+    assert "phone callback: confirmed" not in out
+    seq = confirm(pub, scope.verify(path, pub))["seq"]
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    out = capsys.readouterr().out
+    assert f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {seq} for the call at {CALLBACK['when']}" in out
+    assert "NOT confirmed" not in out
 
 
 # --- client co-signature -----------------------------------------------------------------
@@ -2593,6 +2684,29 @@ def test_a_chain_that_does_not_verify_refuses_calls_without_revoking(tmp_path, m
     chain.write_bytes(good)
     prover.recheck(verified)
     assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is True
+
+
+# R1 review: a chain that cannot be read for any reason refuses the calls through the gate and never raises out of
+# attach or the recheck. Failed before (as a mutant): narrowing _read_authority's catch to audit.AuditError let each of
+# these escape attach mid-run, and only the AuditError case had a test.
+@pytest.mark.parametrize("error", [OSError(28, "No space left on device"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), ValueError("bad line")], ids=["os", "unicode", "value"])
+def test_a_chain_read_that_fails_otherwise_refuses_calls_and_never_raises(tmp_path, monkeypatch, error):
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    path, pub = write_scope(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    confirm(pub, verified)
+
+    def failing(engagement):
+        raise error
+
+    monkeypatch.setattr(audit, "entries", failing)
+    prover = World().prover(public_key=pub)
+    revoked = []
+    prover.on_revoke = lambda why, **kw: revoked.append(why)
+    state = prover.attach(verified, "app.example.test")["authorization"]["authority_check"]
+    assert state["confirmed"] is False and state["reason"].startswith("the audit chain does not verify")
+    prover.recheck(verified)
+    assert revoked == []
 
 
 # R1 review fixes for the callback recheck. Each test below failed before its fix, but the one that pins `ended`,

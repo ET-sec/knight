@@ -587,6 +587,7 @@ def osint_guard_cases() -> list[dict[str, Any]]:
 
     The seeded lookups seldom carry a target and a resolved address at once, and the target-lane address reasons
     quote the target, so these cases make sure a stand-in that drops a `not osint_call` guard has a case to break.
+    The last two sit in letter scopes whose rules of engagement or phone callback would refuse a target-lane call.
     """
     internal = {**base_scope()["authorization"], "mode": "internal", "approver": "ciso", "ticket": "SEC-1"}
     letter = {**base_scope()["authorization"], "mode": "letter", "letter_sha256": "ef" * 32}
@@ -604,6 +605,10 @@ def osint_guard_cases() -> list[dict[str, Any]]:
         ({}, {"flagged_decoys": ["example.com"]}),
         ({}, {"targets": [*base_scope()["targets"], "jüice-shop.lab.test"]}),
         ({}, {}),
+        # A letter scope whose list leaves osint/recon out and that holds no phone callback, then one whose list is
+        # malformed: the lookup goes by the osint block alone, with no reason and never run-wide (R1 review).
+        ({}, {"authorization": letter, "techniques": ["scout/recon"]}),
+        ({}, {"authorization": {**letter, "authority_check": dict(CONFIRMED)}, "techniques": "osint/recon"}),
     ]
     out = []
     for change, scope_change in rows:
@@ -742,13 +747,13 @@ def _authority_check(callback: random.Random) -> Any:
     return callback.choice([{"confirmed": "true", "entry": 1}, {"entry": 1}, True, [dict(CONFIRMED)]])
 
 
-def authority_case(rng: random.Random, roe: random.Random | None = None, callback: random.Random | None = None) -> dict[str, Any]:
+def authority_case(rng: random.Random, roe: random.Random | None = None, callback: random.Random | None = None, letter: bool = False) -> dict[str, Any]:
     """A call in letter or internal mode whose scope lists entries with proofs of every strength, or none. A letter
     scope's techniques come from `roe` and its phone callback from `callback`, generators of their own, so the other
     draws stay where the seed puts them; without them a letter scope lists every technique and carries a confirmed
-    callback."""
+    callback. With `letter` the call is in letter mode whatever the mode draw says, which is still made."""
     sc = base_scope()
-    if rng.random() < 0.5:
+    if rng.random() < 0.5 and not letter:
         auth: dict[str, Any] = {"mode": "internal", "approver": "ciso", "ticket": "SEC-1", "admin_ranges": rng.choice(ADMIN_LISTS)}
     else:
         auth = {"mode": "letter", "letter_sha256": "ef" * 32}
@@ -792,10 +797,21 @@ def authority_cases(seed: int = SEED, count: int = AUTHORITY_CASES) -> Iterator[
         yield authority_case(rng, roe, callback)
 
 
+# Letter mode calls that list every technique and carry a confirmed callback, so the proof rules keep letter cases to
+# break once the authority cases above vary the techniques and the callback (R1 review).
+LETTER_CASES = 200
+
+
+def letter_cases(seed: int = SEED, count: int = LETTER_CASES) -> Iterator[dict[str, Any]]:
+    rng = random.Random(seed + 7)
+    for _ in range(count):
+        yield authority_case(rng, letter=True)
+
+
 def all_cases() -> list[dict[str, Any]]:
-    """Every case the suite holds the gate to: target lanes, OSINT lookups, special-use answers, the guard cases, then
-    the letter and internal mode cases, so each earlier group keeps its place."""
-    return [*cases(), *osint_cases(), *special_cases(), *osint_guard_cases(), *authority_cases()]
+    """Every case the suite holds the gate to: target lanes, OSINT lookups, special-use answers, the guard cases, the
+    letter and internal mode cases, then the letter mode cases, so each earlier group keeps its place."""
+    return [*cases(), *osint_cases(), *special_cases(), *osint_guard_cases(), *authority_cases(), *letter_cases()]
 
 
 # --- the disagreements the gate at 6404559 gave ------------------------------------------------

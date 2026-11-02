@@ -316,6 +316,44 @@ def test_knight_authorize_callback_end_to_end(tmp_path, capsys):
     assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
 
 
+def _callback_argv(path, key, pub):
+    return ["authorize", "callback", str(path), "--pub", str(pub), "--key", str(key), "--confirmed-by", FIELDS["confirmed_by"], "--title", FIELDS["title"],
+            "--called-by", FIELDS["called_by"], "--number", FIELDS["number"], "--published-at", FIELDS["published_at"], "--when", FIELDS["when"],
+            "--channel", "voice", "--outcome", "confirmed"]
+
+
+def _no_authenticator(monkeypatch):
+    from knight import authenticator
+
+    def signer(method):
+        def sign(document, approvers, summary):
+            raise passkey.PasskeyError("no authenticator answered")
+
+        return sign
+
+    monkeypatch.setattr(authenticator, "signer", signer)
+
+
+# R1 review: --no-passkey on knight authorize callback, as on every other command that takes it. Failed before (as a
+# mutant): the flag's own refusal replaced with `pass`, and the key-file path with approvers listed, had no test.
+def test_a_callback_with_no_passkey_is_refused_where_the_scope_needs_a_passkey(tmp_path, monkeypatch, capsys):
+    path, key, pub = signed(tmp_path, letter(), SoftAuthenticator())
+    _no_authenticator(monkeypatch)
+    assert cli.main([*_callback_argv(path, key, pub), "--no-passkey"]) == 2
+    assert "this scope does not accept the key file alone; drop --no-passkey" in capsys.readouterr().err
+    assert not audit.chain_path("eng-1").exists() or not [e for e in audit.entries("eng-1") if e["kind"] == callback.KIND]
+
+
+def test_a_callback_with_no_passkey_signs_with_the_key_file_where_the_scope_allows_it(tmp_path, monkeypatch, capsys):
+    path, key, pub = signed(tmp_path, {**letter(), "approval_signers": ["webauthn", "ed25519"]}, SoftAuthenticator())
+    _no_authenticator(monkeypatch)
+    assert cli.main([*_callback_argv(path, key, pub), "--no-passkey"]) == 0
+    assert "signed with the key file" in capsys.readouterr().out
+    (entry,) = [e for e in audit.entries("eng-1") if e["kind"] == callback.KIND]
+    assert entry["data"]["signer"]["kind"] == passkey.ED25519
+    assert callback.standing(audit.entries("eng-1"), scope.verify(path, pub), pub)["confirmed"] is True
+
+
 # Each test below failed before its fix.
 
 

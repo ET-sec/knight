@@ -234,8 +234,15 @@ def special_seeded() -> list[dict[str, Any]]:
     return seeded()[generator.CASES + generator.OSINT_CASES : generator.CASES + generator.OSINT_CASES + generator.SPECIAL_CASES]
 
 
+AUTHORITY_START = generator.CASES + generator.OSINT_CASES + generator.SPECIAL_CASES + len(generator.osint_guard_cases())
+
+
 def authority_seeded() -> list[dict[str, Any]]:
-    return seeded()[-generator.AUTHORITY_CASES :]
+    return seeded()[AUTHORITY_START : AUTHORITY_START + generator.AUTHORITY_CASES]
+
+
+def letter_seeded() -> list[dict[str, Any]]:
+    return seeded()[-generator.LETTER_CASES :]
 
 
 @needs_opa
@@ -244,7 +251,7 @@ def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
     cases = seeded()
     got = verdicts(cases)
     elapsed = time.monotonic() - start
-    assert len(cases) >= 5000 + generator.OSINT_CASES + generator.SPECIAL_CASES + len(generator.osint_guard_cases()) + generator.AUTHORITY_CASES
+    assert len(cases) >= 5000 + generator.OSINT_CASES + generator.SPECIAL_CASES + len(generator.osint_guard_cases()) + generator.AUTHORITY_CASES + generator.LETTER_CASES
     assert len(got) == len(cases)
     assert elapsed < 60, f"{len(cases)} cases took {elapsed:.1f} s"
     found = broken(cases, got)
@@ -273,7 +280,7 @@ def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
     # The letter and internal mode cases reach each rule the authority properties read: internal calls let through on
     # a proof outside the free ranges, gated work on a strong proof, gated work refused on a weak one, and calls that
     # reach the never-connect list.
-    authority = list(zip(authority_seeded(), got[-generator.AUTHORITY_CASES :], strict=True))
+    authority = list(zip(authority_seeded(), got[AUTHORITY_START : AUTHORITY_START + generator.AUTHORITY_CASES], strict=True))
     allowed_authority = [c for c, v in authority if v["allow"]]
     assert len(allowed_authority) >= AUTHORITY_FLOORS["allowed"]
     internal_proven = [c for c in allowed_authority if c["scope"]["authorization"]["mode"] == "internal" and not free_call(c)]
@@ -427,6 +434,29 @@ OSINT_GUARD_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
     "the decoy-address reason on a lookup": (_unguard("\taddress_is_decoy(resolved_address)"), ("osint_reasons_skip_target_address_rules",)),
     "the self_owned address reason on a lookup": (_unguard("\tnot self_owned_address_ok(resolved_address)"), ("osint_reasons_skip_target_address_rules",)),
     "the special-use answer reason on a lookup": (_unguard("\tr := uncovered_special_row(resolved_address)"), ("osint_reasons_skip_target_address_rules",)),
+    # R1 review: the rules of engagement and the phone callback bind target-lane calls only; a lookup goes by the osint
+    # block, so none of these may add a reason beside its allow or mark it run-wide.
+    "the unlisted-technique reason on a lookup": (
+        _unguard("\tis_array(data.scope.techniques)", "\tnot call_technique in data.scope.techniques"),
+        ("allow_means_no_reason",),
+    ),
+    "the malformed-techniques reason on a lookup": (
+        drop_between(
+            ["deny contains \"the scope's techniques must be a list of the lane/class pairs the client's rules of engagement allow, and letter mode needs it; fix the scope and sign it again\" if {"],
+            ["\tnot osint_call"],
+            ["\ttechniques_unsound"],
+        ),
+        ("allow_means_no_reason",),
+    ),
+    "the phone callback reason on a lookup": (_unguard("\tauthority_unconfirmed"), ("allow_means_no_reason",)),
+    "a lookup under a malformed techniques list marked run-wide": (
+        drop_between(["run_wide if {"], ["\tnot osint_call"], ["\ttechniques_unsound", "}"]),
+        ("run_wide_means_no_allow",),
+    ),
+    "a lookup with no confirmed phone callback marked run-wide": (
+        drop_between(["run_wide if {"], ["\tnot osint_call"], ["\tauthority_unconfirmed", "}"]),
+        ("run_wide_means_no_allow",),
+    ),
 }
 
 SPECIAL_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
@@ -471,6 +501,13 @@ AUTHORITY_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
 # What the letter and internal mode cases reach on the gate, about half of what the seed gives, so a change to the
 # generator that stops reaching a rule fails here first.
 AUTHORITY_FLOORS = {"allowed": 40, "internal allowed on a proof": 5, "gated work allowed": 15, "gated work on a weak proof": 15, "never-connect": 80}
+# What the letter mode cases of both groups reach, about half of what the seed gives (R1 review). Before the letter
+# mode group, the authority cases alone gave 11 letter allows, 2 of them gated work, 9 gated calls on a weak proof, 67
+# on the never-connect list, and 7 and 1 letter cases breaking the never-connect and unsigned proof stand-ins.
+LETTER_FLOORS = {
+    "allowed": 18, "gated work allowed": 6, "gated work on a weak proof": 14, "never-connect": 80,
+    "breaking a never-connect address allowed": 9, "breaking an unsigned proof opening exploit work": 3,
+}
 
 
 def patched_gate(tmp: Path, patch: Callable[[list[str]], list[str]]) -> Path:
@@ -502,7 +539,7 @@ def stand_in_runs() -> dict[str, tuple[Patch, tuple[str, ...], list[dict[str, An
     for name, (patch, breaks) in SPECIAL_STAND_INS.items():
         runs[name] = (patch, breaks, special_seeded())
     for name, (patch, breaks) in AUTHORITY_STAND_INS.items():
-        runs[name] = (patch, breaks, authority_seeded())
+        runs[name] = (patch, breaks, authority_seeded() + letter_seeded())
     return runs
 
 
@@ -572,6 +609,25 @@ def test_the_suite_catches_an_authority_stand_in(stand_in: str) -> None:
     found = stand_in_found(stand_in)
     missed = [p for p in AUTHORITY_STAND_INS[stand_in][1] if p not in found]
     assert not missed, f"stand-in {stand_in!r} breaks {missed} on no letter or internal mode case; the suite reports only {sorted(found)}"
+
+
+@needs_opa
+def test_the_letter_mode_cases_reach_the_proof_rules() -> None:
+    # The authority cases vary the client's techniques and the phone callback, which leaves fewer letter calls for the
+    # proof rules; the letter mode group restores them, so a letter-only change to a proof rule has cases to break.
+    letters = [c for c in authority_seeded() + letter_seeded() if c["scope"]["authorization"]["mode"] == "letter"]
+    got = verdicts(letters)
+    allowed = [c for c, v in zip(letters, got, strict=True) if v["allow"]]
+    assert len(allowed) >= LETTER_FLOORS["allowed"]
+    assert sum(call_class(c["input"]) in ("exploit", "capture") for c in allowed) >= LETTER_FLOORS["gated work allowed"]
+    weak_gated = [v for c, v in zip(letters, got, strict=True) if call_class(c["input"]) in ("exploit", "capture") and weak_only(c)]
+    assert len(weak_gated) >= LETTER_FLOORS["gated work on a weak proof"] and not any(v["allow"] for v in weak_gated)
+    assert sum(never_connect(c) for c in letters) >= LETTER_FLOORS["never-connect"]
+    for stand_in in ("a never-connect address allowed", "an unsigned proof opening exploit work"):
+        runs = stand_in_runs()[stand_in][2]
+        first = AUTHORITY_STAND_INS[stand_in][1][0]
+        hits = sum(runs[i]["scope"]["authorization"]["mode"] == "letter" for i in stand_in_found(stand_in).get(first, []))
+        assert hits >= LETTER_FLOORS[f"breaking {stand_in}"], (stand_in, hits)
 
 
 
