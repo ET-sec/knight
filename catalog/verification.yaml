@@ -53,10 +53,16 @@
 # heuristics, and every rule this file does not list. Each stays a candidate,
 # and verify.web.replayable says why.
 #
-# Each row was checked on 2026-10-29 against pscanrules release 76, the add-on
-# whose SHA-256 zap/harden.py pins: its help page for the rule and the rule's
-# compiled code (alert references, headers read, the test applied). Where ZAP
-# looks at more than the row does, the row's note says so.
+# Each row was checked on 2026-10-29 against pscanrules release 76: its help
+# page for the rule and the rule's compiled code (alert references, headers
+# read, the test applied). Where ZAP looks at more than the row does, the
+# row's note says so. On 2026-11-02 every row was checked again against
+# release 77, the add-on whose SHA-256 zap/harden.py pins now: between the
+# pscanrules-v76 and pscanrules-v77 tags of zaproxy/zap-extensions, the source
+# of the six rules, their help page sections and their messages are the same.
+# Release 77 adds rule 20020, which this file does not list. When the
+# pscanrules pin moves again, check every row the same way and update this
+# paragraph, or the row whose rule changed.
 verification:
   version: 1
   web:

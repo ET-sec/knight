@@ -25,4 +25,7 @@ To move to a new ZAP release: change the tag and digest in `Dockerfile`
 together (check the index with `docker buildx imagetools inspect`), the jar
 name in `baseline.py`, the add-on file names and SHA-256 pins in `harden.py`
 (the release ships new versions), review the add-on list against the release, then run
-`tests/test_zap.py` with `KNIGHT_LAB_TESTS=1`.
+`tests/test_zap.py` with `KNIGHT_LAB_TESTS=1`. When the `pscanrules` add-on
+moves, check every row of `catalog/verification.yaml` against the new release
+as its header says, and update its dated paragraph, or the row whose rule
+changed.
