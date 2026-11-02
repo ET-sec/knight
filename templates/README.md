@@ -32,7 +32,7 @@ Every template leaves governing law and jurisdiction blank as [governing law: __
 3. Rules of engagement and data handling, agreed and signed.
 4. Authorization letter, signed by someone with authority over every target, or the internal approval for an in-house test.
 5. `knight init` builds the scope file from the worksheet, with a fresh token from `knight authorize token`. The operator signs it.
-6. In mode `letter`, `knight authorize record` prints the DNS record (or the well-known file line) for each target, and the client publishes it. `knight authorize check` confirms it and prints the confirmation message the operator sends through the client's published contact.
+6. In mode `letter`, `knight authorize record` prints the DNS record (or the well-known file line) for each target, and the client publishes it. `knight authorize check` confirms it and prints the confirmation message the operator sends through the client's published contact. The operator calls the client back on a number the client publishes and records the call with `knight authorize callback`; `knight authorize check` must show a confirmed callback before any letter mode call runs.
 7. The engagement runs.
 8. Cleanup attestation, then the findings report.
 
@@ -55,9 +55,11 @@ The scope file is described in [../docs/scope.md](../docs/scope.md) and checked 
 | `targets` | Authorization letter, schedule A; scope worksheet, section 4 | Yes. Hostnames, IP addresses or CIDR ranges; each call names one host |
 | `excluded` | Authorization letter, schedule B; rules of engagement, section 3; scope worksheet, section 5 | Yes. Wins over `targets` |
 | `flagged_decoys` | Scope worksheet, section 6 | Yes. The lane stops at a decoy |
-| `capture` | Authorization letter, section 4; scope worksheet, section 7 | Yes. A capture class call needs an approval and a target inside a listed segment |
-| `autonomy` | Rules of engagement, section 6; scope worksheet, section 8 | Yes. `level` is `ask` (the default when missing), `standing` or `autonomous`; `allow_never_auto` names each never-auto effect the client allows to run without a signature |
-| `standing_approvals` | Rules of engagement, section 6; scope worksheet, section 8 | Yes. Lane, tool, optional profile and target, approved for the whole engagement; they count only at autonomy level `standing` or `autonomous` and only for planned calls. The client's documents never carry an entry's `exec_sha256`, the hash of what the call runs: before signing, add it to each entry from `knight tools list`, or the gate refuses every call under the scope |
+| `capture` | Authorization letter, section 4; scope worksheet, section 7 | Yes. A capture class call needs an approval and a target inside a listed segment. Joins the owner's summary |
+| `autonomy` | Rules of engagement, section 6; scope worksheet, section 8 | Yes. `level` is `ask` (the default when missing), `standing` or `autonomous`; `allow_never_auto` names each never-auto effect the client allows to run without a signature. Joins the owner's summary |
+| `standing_approvals` | Rules of engagement, section 6; scope worksheet, section 8 | Yes. Lane, tool, optional profile and target, approved for the whole engagement; they count only at autonomy level `standing` or `autonomous` and only for planned calls. The client's documents never carry an entry's `exec_sha256`, the hash of what the call runs: before signing, add it to each entry from `knight tools list`, or the gate refuses every call under the scope. Joins the owner's summary |
+| `techniques` | Rules of engagement, section 6 (the scope entry column); scope worksheet, section 8 | Yes. Required in mode `letter`; a call whose `lane/class` pair is not listed is refused. Joins the owner's summary |
+| `authorization.recheck_minutes` | Rules of engagement, section 6; scope worksheet, section 8 | Not directly. The harness reuses an owner's proof for at most this many minutes, 1 to 15<!--fact:recheck_ceiling_minutes-->, 5<!--fact:proof_recheck_minutes--> when left out. Joins the owner's summary |
 | `white_cell`, `source_ips` | Rules of engagement, section 7 | Planned |
 | `limits` | Rules of engagement, section 5 | Planned |
 | `model_policy`, `ai_endpoints` | Third-party checklist, section 4; data handling, section 5 | Planned |

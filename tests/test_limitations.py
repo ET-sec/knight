@@ -454,3 +454,55 @@ def test_limitations_says_what_the_phone_callback_and_the_clients_choices_leave_
     gap, effect, closed = _row_with(rows, "signing summary")
     for phrase in ("hostname", "documentation ranges", "changed back", "passkey approver"):
         assert phrase in effect, f"the signing display row does not say {phrase!r}"
+
+
+def test_the_callback_docs_say_when_a_withdrawal_holds_and_what_is_checked() -> None:
+    """The pages say what the code does after the fixes. A withdrawal holds for
+    every summary of the letter, a re-signed scope stops the run at its next recheck, the statement names its purpose,
+    the passkey is checked when the record is written and not when it is read, the scope and callback signatures share
+    no domain prefix, the signing check verifies the signature over what was shown, and mapped ranges read as IPv4.
+    Failed before: the pages said a passkey must sign the record, that a withdrawal counted for its own summary only,
+    and that a file changed and changed back around the signing was still signed."""
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "Knight cannot prove a letter is real")
+    assert "passkey must sign" not in effect
+    for phrase in ("only then, when it writes the record", "ed25519 signature alone", "slice 3B pull request 2",
+                   "any summary of the same engagement and letter", "a future one included", "knight.authority_check.v1"):
+        assert phrase in effect, f"the letter row does not say {phrase!r}"
+    gap, effect, closed = _row_with(rows, "withdrawn phone callback")
+    for phrase in ("for every summary the run's calls used", "signed again with another summary", "`summary_sha256`",
+                   "made again at the next recheck", "after the run has ended revokes nothing", "cannot write to that chain"):
+        assert phrase in effect, f"the withdrawal row does not say {phrase!r}"
+    gap, effect, closed = _row_with(rows, "no domain prefix")
+    assert "seven keys" in effect and "`scope.sign`" in closed
+    gap, effect, closed = _row_with(rows, "signing summary")
+    assert "is still signed" not in effect and "must verify over the canonical form shown" in effect and "`read as`" in effect
+
+    adr = (ROOT / "docs" / "decisions" / "0030-authority-and-policy.md").read_text()
+    phone = adr.split("## The phone callback record", 1)[1].split("## ", 1)[0]
+    for phrase in ('`"kind": "knight.authority_check.v1"`', "exactly those seven keys", "ed25519 signature alone",
+                   "withdraws every summary", "`summary_sha256`", "made again at the next recheck", "no domain prefix",
+                   "between `ipv6_targets_narrow` and `family_ok`"):
+        assert phrase in phone, phrase
+    assert "in the same slot as `technique_ok`" not in phone
+    choices = adr.split("## The client's choices in the owner's record", 1)[1].split("## ", 1)[0]
+    assert "changed and changed back between the read" not in choices and "`read as <network>`" in choices
+    consequences = adr.split("## Consequences\n\n", 1)[1].split("## Notes", 1)[0]
+    assert "\n\n- " not in consequences and consequences.endswith("\n\n"), "the Consequences list is one list, with a blank line before Notes"
+
+    scope_md = (ROOT / "docs" / "scope.md").read_text()
+    for phrase in ("`read as <network>`", "must verify over the canonical form", "for the whole run.", "ed25519 signature alone",
+                   "withdraws an earlier confirmation of every summary of the letter"):
+        assert (phrase in scope_md) is (phrase != "for the whole run."), phrase
+    threat = (ROOT / "docs" / "threat-model.md").read_text()
+    row = next(line for line in threat.splitlines() if "`letter_authority_ok`" in line and line.startswith("| Spoofing"))
+    assert "(and a passkey when the scope lists approvers)" not in row and "checks it only then" in row
+    contact = (ROOT / "docs" / "trust" / "owner-contact-check.md").read_text()
+    assert "is not the phone callback" in contact and "records the reply" not in contact
+    kit = (ROOT / "templates" / "README.md").read_text()
+    assert "`knight authorize callback`" in kit and "| `techniques` |" in kit and "| `authorization.recheck_minutes` |" in kit
+    passkeys = (ROOT / "docs" / "passkeys.md").read_text()
+    assert "`knight authorize callback --no-passkey`" in passkeys and "record a phone callback (`knight authorize callback`)" in passkeys
+    assert "the worksheet said so" not in (ROOT / "docs" / "lessons.md").read_text()
+    assert "Passive OSINT" not in (ROOT / "templates" / "rules-of-engagement.md").read_text()
+    assert "through a public phone number." not in (ROOT / "docs" / "trust" / "README.md").read_text()

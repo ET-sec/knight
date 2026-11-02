@@ -79,7 +79,7 @@ These values become the `limits` block in the scope file. Knight reads `requests
 | Traffic capture | [yes / no] | Yes, capture class | `capture/capture`, `capture/analyze` | Only on segments named in the authorization letter |
 | Denial of service, social engineering, implants, telemetry tampering | No | Not available | none | Outside Knight's design |
 
-**Scope entries.** The scope file's `techniques` list holds the entry of every family marked allowed, and nothing else. In letter mode Knight refuses a scope without the list and any call whose entry the list leaves out. Passive OSINT lookups are judged by the scope's `osint` block instead.
+**Scope entries.** The scope file's `techniques` list holds the entry of every family marked allowed, and nothing else. In letter mode Knight refuses a scope without the list and any call whose entry the list leaves out. Passive open source intelligence (OSINT) lookups are judged by the scope's `osint` block instead.
 
 **Recheck interval.** [minutes, from 1 to 15<!--fact:recheck_ceiling_minutes-->; 5<!--fact:proof_recheck_minutes--> when left out]. How long a run reuses the owner's proof before checking it again. It becomes `authorization.recheck_minutes` in the scope file.
 

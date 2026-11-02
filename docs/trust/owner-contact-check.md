@@ -1,6 +1,6 @@
 # The owner's security contact
 
-Status: built, [decision 0014](../decisions/0014-proof-of-authorization.md) item 8. Recorded when found, never required.
+Status: built, [decision 0014](../decisions/0014-proof-of-authorization.md) item 8. Recorded when found, never required; the phone callback that `letter` mode requires is a separate record ([scope.md](../scope.md#the-owners-proof)).
 
 Acronyms: Request for Comments (RFC), Hypertext Transfer Protocol Secure (HTTPS).
 
@@ -10,7 +10,7 @@ Many organizations publish a `security.txt` file at `https://<host>/.well-known/
 
 ## How Knight verifies it
 
-It only reads and records. The file must be served as `text/plain`, and an `Expires` without a time zone counts as invalid. The operator records the reply (who confirmed, who called, the number and where it is published, when, by what channel, and the outcome) with `knight authorize callback`, which signs it into the engagement's audit chain; in `letter` mode Knight runs no call until a record for the scope's summary confirms the signer's authority.
+It only reads and records. The file must be served as `text/plain`, and an `Expires` without a time zone counts as invalid. A reply through this contact is the operator's to keep and is not the phone callback. In `letter` mode the operator also calls the client back on a number the client publishes and records that call with `knight authorize callback` ([scope.md](../scope.md#the-owners-proof)); Knight runs no letter mode call until such a record for the scope's summary confirms the signer's authority.
 
 ## What leaves the machine
 

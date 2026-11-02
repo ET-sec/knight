@@ -349,7 +349,7 @@
         },
         "authority_check": {
           "type": "object",
-          "description": "Set by the harness in letter mode: whether the newest phone callback record in the engagement's audit chain for this scope's summary, signed with the operator's key, confirms the letter signer's authority (knight authorize callback, decision 0030). Leave it out of scope files; a value written here is discarded."
+          "description": "Set by the harness in letter mode: whether the phone callback record with the latest signed call time in the engagement's audit chain, of the confirmations for this scope's summary and the withdrawals for any summary of its letter, signed with the operator's key, confirms the letter signer's authority (knight authorize callback, decision 0030). Leave it out of scope files; a value written here is discarded."
         },
         "mode": { "type": "string", "enum": ["letter", "internal", "self_owned"] },
         "token": {

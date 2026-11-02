@@ -77,7 +77,7 @@ Solo mode has one operator on one machine and no sign-in. Team and enterprise mo
 | [Attested addresses](owner-attested-addresses.md) | The operator's statement that the letter names a private range's owner; on a public range, a registry match kept as supporting evidence only | Built | Yes in `letter` mode for each private, loopback, link local or carrier shared address a call reaches |
 | [Contact check](owner-contact-check.md) | Knight reads the owner's `security.txt` and prints a message to send | Built | Never; recorded when found |
 
-How each one is checked, re-checked and revoked is in [scope.md](../scope.md) and [decision 0014](../decisions/0014-proof-of-authorization.md). Authority to approve a test stays a human check: a named officer signs the letter, and someone confirms it through a public phone number.
+How each one is checked, re-checked and revoked is in [scope.md](../scope.md) and [decision 0014](../decisions/0014-proof-of-authorization.md). Authority to approve a test stays a human check: a named officer signs the letter, and someone calls the client back on a number it publishes and records the call with `knight authorize callback`, which letter mode requires ([scope.md](../scope.md#the-owners-proof)).
 
 ## Related documents
 
