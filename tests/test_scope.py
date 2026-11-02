@@ -9,7 +9,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import cli, gate, opa, schema, scope
+from knight import addresses, cli, gate, opa, passkey, schema, scope
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
 
@@ -504,3 +504,76 @@ def test_the_signing_summary_names_the_techniques_and_recheck():
     assert "techniques scout/recon, web/scan" in text
     assert "recheck 3 minutes" in text and "by default" not in text
     assert "techniques none" in scope.summary(base | {"techniques": []})
+
+
+# GA-236: signing with the key file alone shows what is signed, since no authenticator shows it. Failed before 3A/10:
+# knight scope sign printed one line, "signed ...".
+def _sign_out(path, keys, capsys):
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(path), "--key", str(keys[0])]) == 0
+    return capsys.readouterr().out.splitlines()
+
+
+def _with_targets(path, targets):
+    doc = yaml.safe_load(path.read_text())
+    doc["scope"]["targets"] = targets
+    path.write_text(yaml.safe_dump(doc))
+
+
+def test_signing_with_the_key_file_prints_the_summary(lab, keys, capsys, monkeypatch):
+    out = _sign_out(lab, keys, capsys)
+    assert out == [scope.summary(scope.load(lab)), f"signed {lab}; signature in {scope.signature_path(lab)}"]
+    # What is signed does not change: the signature is scope.sign's, over the same bytes.
+    scope.verify(lab, keys[1])
+    # A scope with a passkey approver, or an engagement with a pin, shows its summary at the authenticator instead.
+    monkeypatch.setattr(scope, "sign", lambda *a, **k: scope.signature_path(lab))
+    monkeypatch.setattr(cli, "_signer", lambda args: None)
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["approvers"] = [{"name": "Example Approver"}]
+    listed = lab.with_name("listed.yaml")
+    listed.write_text(yaml.safe_dump(doc))
+    assert not any(line.startswith("scope for engagement") for line in _sign_out(listed, keys, capsys))
+    monkeypatch.setattr(passkey, "pinned", lambda engagement: {"engagement": engagement, "approvers": [], "scope_sha256": "a" * 64})
+    assert not any(line.startswith("scope for engagement") for line in _sign_out(lab, keys, capsys))
+
+
+def test_a_public_range_is_flagged_when_signing(lab, keys, capsys):
+    _with_targets(lab, ["juice-shop.lab.test", "203.0.113.0/24", "10.0.0.0/8"])
+    out = _sign_out(lab, keys, capsys)
+    assert out[1:3] == ["target 203.0.113.0/24: 256 addresses, public", "target 10.0.0.0/8: 16,777,216 addresses, private, wider than /16"]
+    assert out[3].startswith("signed ")
+    # Public is any address an operator may not attest on its own word (the gate's attest-only ranges); a name gets no line.
+    # A range with host bits set is read as the network that holds it, and printed as written.
+    assert scope.target_lines({"targets": [
+        "juice-shop.lab.test", "203.0.113.7", "10.1.2.3", "100.64.0.0/10", "203.0.113.0/16", "203.0.113.0/15",
+        "2001:db8::/48", "2001:db8::/47", "fd12:3456::/32", "10.0.0.0/7", 7,
+    ]}) == [
+        "target 203.0.113.7: 1 address, public",
+        "target 10.1.2.3: 1 address, private",
+        "target 100.64.0.0/10: 4,194,304 addresses, private, wider than /16, holds addresses on the never-connect list (a cloud metadata address)",
+        "target 203.0.113.0/16: 65,536 addresses, public",
+        "target 203.0.113.0/15: 131,072 addresses, public, wider than /16",
+        "target 2001:db8::/48: 2^80 addresses, public",
+        "target 2001:db8::/47: 2^81 addresses, public, wider than /48",
+        "target fd12:3456::/32: 2^96 addresses, private, wider than /48",
+        "target 10.0.0.0/7: 33,554,432 addresses, public, wider than /16",
+    ]
+    assert scope.target_lines({}) == []
+
+
+def test_a_range_on_the_never_connect_list_is_flagged(lab, keys, capsys):
+    _with_targets(lab, ["169.254.169.254"])
+    out = _sign_out(lab, keys, capsys)
+    assert out[1] == "target 169.254.169.254: 1 address, public, on the never-connect list (link-local)"
+    lines = scope.target_lines({"targets": ["127.0.0.1", "169.254.0.0/16", "fd00:ec2::254", "169.254.0.0/4", "203.0.113.7"]})
+    assert lines == [
+        "target 127.0.0.1: 1 address, private, on the never-connect list (loopback)",
+        "target 169.254.0.0/16: 65,536 addresses, public, on the never-connect list (link-local)",
+        "target fd00:ec2::254: 1 address, private, on the never-connect list (a cloud metadata address)",
+        "target 169.254.0.0/4: 268,435,456 addresses, public, wider than /16, holds addresses on the never-connect list "
+        "(link-local, a cloud metadata address)",
+        "target 203.0.113.7: 1 address, public",
+    ]
+    # One address carries the kind addresses.never_kind names for it.
+    for address in ("127.0.0.1", "fd00:ec2::254"):
+        assert f"({addresses.never_kind(address)})" in scope.target_lines({"targets": [address]})[0]

@@ -224,6 +224,15 @@ def _signer(args: argparse.Namespace):
 
 
 def _sign(args: argparse.Namespace) -> int:
+    # With no passkey listed or pinned, no authenticator shows the summary, so it is printed here first, with a line
+    # for each address target. It asks nothing and leaves what is signed to scope.sign.
+    doc = scope.load(Path(args.scope))
+    try:
+        alone = not passkey.approvers(doc) and passkey.pinned(str(doc.get("engagement"))) is None
+    except passkey.PasskeyError:
+        alone = False  # scope.sign refuses an unreadable pin with its own message
+    if alone:
+        print("\n".join(t(line) for line in [scope.summary(doc), *scope.target_lines(doc)]))
     out = scope.sign(Path(args.scope), Path(args.key), _signer(args), change_approvers=args.change_approvers)
     extra = scope.passkey_path(Path(args.scope))
     print(f"signed {args.scope}; signature in {out}" + (f", passkey signature in {extra}" if extra.exists() else ""))

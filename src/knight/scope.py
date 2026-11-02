@@ -28,6 +28,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import ipaddress
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -41,7 +42,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-from knight import anchor, passkey
+from knight import addresses, anchor, passkey
 
 SIGNATURE_SUFFIX = ".sig"
 PASSKEY_SUFFIX = ".passkey.json"
@@ -204,6 +205,47 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
         parts.append(f"APPROVER CHANGE: adds {', '.join(added) or 'none'}; removes {', '.join(removed) or 'none'}")
     parts.extend(passkey.key_changes(passkey.approvers(scope), pin))
     return "; ".join(parts)
+
+
+def _count(n: int) -> str:
+    if n == 1:
+        return "1 address"
+    # A network holds a power of two; past 2^32 the digits stop being readable.
+    return f"{n:,} addresses" if n <= 2**32 else f"2^{n.bit_length() - 1} addresses"
+
+
+def target_lines(scope: dict[str, Any]) -> list[str]:
+    """One line per address or range under `targets`, for a person signing with the key file alone (GA-236).
+
+    Each line gives the address count, `public` or `private`, `wider than /16`
+    for IPv4 or `wider than /48` for IPv6, and the never-connect rows it sits
+    in or holds. Private means wholly inside the ranges an operator may attest
+    on its own word (addresses.ATTEST_ONLY, the gate's attest_only_ranges);
+    anything else is public, and its owner's proof must be tied to it. A
+    hostname gets no line. Nothing here touches the network or a registry.
+    """
+    lines = []
+    for entry in scope.get("targets") or []:
+        if not isinstance(entry, str):
+            continue
+        try:
+            net = ipaddress.ip_network(addresses.canonical(entry.lower().rstrip(".")), strict=False)
+        except (ValueError, addresses.AddressError):
+            continue
+        private = any(net.version == b.version and net.subnet_of(b) for b in addresses.ATTEST_ONLY)  # type: ignore[arg-type]
+        flags = [_count(net.num_addresses), "private" if private else "public"]
+        widest = 16 if net.version == 4 else 48
+        if net.prefixlen < widest:
+            flags.append(f"wider than /{widest}")
+        rows = addresses.NEVER_V4 if net.version == 4 else addresses.NEVER_V6
+        kinds = list(dict.fromkeys(kind for row, kind in rows if net.overlaps(row)))
+        if net.num_addresses == 1 and kinds:
+            flags.append(f"on the never-connect list ({addresses.never_kind(net.network_address)})")
+        elif kinds:
+            inside = any(net.subnet_of(row) for row, _ in rows)  # type: ignore[arg-type]
+            flags.append(("on the never-connect list" if inside else "holds addresses on the never-connect list") + f" ({', '.join(kinds)})")
+        lines.append(f"target {entry}: {', '.join(flags)}")
+    return lines
 
 
 def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner | None = None, change_approvers: bool = False) -> Path:
