@@ -54,6 +54,7 @@ verdict := {
 		"ipv6_targets_narrow": ipv6_targets_narrow,
 		"family_ok": family_ok,
 		"technique_ok": technique_ok,
+		"letter_authority_ok": letter_authority_ok,
 		"admin_ranges": g.admin_ranges,
 	},
 }
@@ -130,6 +131,8 @@ ipv6_targets_narrow := true if g.ipv6_targets_narrow else := false
 family_ok := true if g.family_ok else := false
 
 technique_ok := true if g.technique_ok else := false
+
+letter_authority_ok := true if g.letter_authority_ok else := false
 
 target_is_ip := true if g.is_ip(g.target) else := false
 

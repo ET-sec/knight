@@ -347,6 +347,10 @@
           "items": { "type": "string" },
           "description": "Set by the harness in internal mode: the IPv4 and IPv6 ranges the administrator lists under [internal] ranges in the root owned administrator's file, which internal mode reaches with no owner's proof (decision 0030). Leave it out of scope files; a value written here is discarded."
         },
+        "authority_check": {
+          "type": "object",
+          "description": "Set by the harness in letter mode: whether the newest phone callback record in the engagement's audit chain for this scope's summary, signed with the operator's key, confirms the letter signer's authority (knight authorize callback, decision 0030). Leave it out of scope files; a value written here is discarded."
+        },
         "mode": { "type": "string", "enum": ["letter", "internal", "self_owned"] },
         "token": {
           "type": "string",

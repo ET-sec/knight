@@ -28,17 +28,17 @@ The person signing for the Client confirms that:
 
 ### Phone callback
 
-Before testing starts, the Tester confirms the signer's authority by calling the Client back on a number published by the Client, never one taken from this letter or from the person who sent it, and records the call here.
+Before testing starts, the Tester confirms the signer's authority by calling the Client back on a number published by the Client, never one taken from this letter or from the person who sent it, and records the call here. The Tester also records it in the engagement's audit chain with `knight authorize callback`, signed with the operator's key, and Knight runs no letter mode call until the newest record for the signed scope confirms the signer's authority. A later record that does not confirm it stops the run. The flag for each field is in the last column.
 
-| Field | Entry |
-|-------|-------|
-| Who confirmed (name and title at the Client) | [name], [title] |
-| Who called (name, for the Tester) | [name] |
-| Number called | [number] |
-| Where the number was published (never this letter) | [for example the Client's website contact page or a public register, with its address or reference] |
-| When | [date and time with time zone offset] |
-| Channel | [for example a voice call to a landline] |
-| Outcome | [authority confirmed / not confirmed] |
+| Field | Entry | Flag |
+|-------|-------|------|
+| Who confirmed (name and title at the Client) | [name], [title] | `--confirmed-by`, `--title` |
+| Who called (name, for the Tester) | [name] | `--called-by` |
+| Number called | [number: digits, spaces and `+ - ( ) .`, 6 to 20 characters] | `--number` |
+| Where the number was published (never this letter) | [for example the Client's website contact page or a public register, with its address or reference] | `--published-at` |
+| When | [date and time with time zone offset, such as 2026-10-12T09:30:00+00:00] | `--when` |
+| Channel | [voice, video, in_person or other] | `--channel` |
+| Outcome | [authority confirmed / not confirmed] | `--outcome confirmed` or `--outcome not_confirmed` |
 
 ## 3. What is authorized
 

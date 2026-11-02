@@ -913,6 +913,16 @@ def technique_ok(scope: dict[str, Any], call: dict[str, Any], cls: Any) -> bool:
     return f"{lane}/{cls}" in listed
 
 
+def letter_authority_ok(scope: dict[str, Any]) -> bool:
+    """The signer's authority stands: true outside letter mode, and in letter mode only when the harness found a confirmed
+    phone callback record for the scope's summary (authorization.authority_check.confirmed is the boolean true)."""
+    auth = _auth(scope)
+    if auth.get("mode") != "letter":
+        return True
+    check = auth.get("authority_check")
+    return isinstance(check, dict) and check.get("confirmed") is True
+
+
 def osint_source(tools: dict[str, Any], call: dict[str, Any]) -> dict[str, Any] | None:
     """The catalog's osint map for the call's tool: None when the catalog has no such tool, {} when it has no map."""
     tool = tools.get(call.get("tool")) if isinstance(call.get("tool"), str) else None
@@ -1066,5 +1076,6 @@ def rules(scope: dict[str, Any], call: dict[str, Any], now_ns: int, tools: dict[
         "ipv6_targets_narrow": ipv6_targets_narrow(scope),
         "family_ok": family_ok(scope, call),
         "technique_ok": technique_ok(scope, call, catalog_class(tools or {}, call)),
+        "letter_authority_ok": letter_authority_ok(scope),
         "admin_ranges": admin_ranges(scope),
     }

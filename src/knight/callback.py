@@ -1,0 +1,262 @@
+"""The signed phone callback that confirms a letter's signer has the authority to authorize the test (decision 0030, OQ6).
+
+A letter names someone who agrees to the test on the client's behalf, and nothing in the letter proves that person may.
+Before letter mode runs, the operator calls the client back on a number the client publishes (its website, a filing,
+a directory; never a number the letter or its sender gave), asks whether the signer has that authority, and records
+the answer with `knight authorize callback` (`record`): who confirmed it and their title, who called, the number and
+where it is published, when, over which channel, and whether the authority was confirmed.
+
+The record is one `authority_check` entry in the engagement's audit chain, signed as `audit.acknowledge` signs a lifted
+pause: the operator's key signs a statement that binds the engagement, the hash of the scope's summary (the part the
+owner's record covers, letter_sha256 among it), the letter's hash, the fields, the operator and the time; when the
+scope lists passkey approvers a passkey signs the same statement, held to the scope's `approval_signers`. The entry
+holds the statement, the signature, the signer (never the passkey assertion) and the fields, which are kept as the
+operator entered them.
+
+`held` reads it back from a verified read of the chain: the newest `authority_check` entry that the operator's key
+signed for this engagement and this summary. The newest decides, so a later `not_confirmed` record withdraws an earlier
+confirmation, and a record for another summary (a scope changed since) counts for nothing. `standing` turns that into
+what the harness writes for the gate under `authorization.authority_check` (authorize.Prover.attach): letter mode runs
+only while it says confirmed. Internal and self_owned mode need no callback, and admin mode waives nothing.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from knight import audit
+from knight.anchor import AnchorError
+
+KIND = "authority_check"
+FIELDS = ("confirmed_by", "title", "called_by", "number", "published_at", "when", "channel", "outcome")
+CHANNELS = ("voice", "video", "in_person", "other")
+OUTCOMES = ("confirmed", "not_confirmed")
+CONFIRMED = "confirmed"
+# A name or title, and the place the number is published, as the operator entered them: one line of printable text.
+TEXT_MAX = 256
+PUBLISHED_AT_MIN = 8
+PUBLISHED_AT_MAX = 2048
+NUMBER = re.compile(r"[0-9 +\-().]{6,20}")
+# RFC 3339 with seconds and an offset, so the time is never read in the machine's own zone.
+WHEN = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})")
+NO_KEY = "Knight was given no operator public key to check it with"
+
+
+class CallbackError(Exception):
+    """A phone callback record that cannot be made: a field that does not validate, the wrong mode or engagement, or a signer the scope refuses."""
+
+
+def _text(name: str, value: Any, longest: int = TEXT_MAX) -> str:
+    if not isinstance(value, str):
+        raise CallbackError(f"{name} must be text")
+    if not value.strip():
+        raise CallbackError(f"{name} is empty")
+    if len(value) > longest:
+        raise CallbackError(f"{name} is longer than {longest} characters")
+    if any(not ch.isprintable() for ch in value):
+        raise CallbackError(f"{name} holds a control character; give it on one line")
+    return value
+
+
+def _when(value: Any, now: datetime) -> str:
+    if not isinstance(value, str) or WHEN.fullmatch(value) is None:
+        raise CallbackError(f"when must be an RFC 3339 time with seconds and an offset, such as 2026-10-12T09:30:00+00:00, not {value!r}")
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise CallbackError(f"when is not a real time: {value!r}") from exc
+    if at > now:
+        raise CallbackError(f"when ({value}) is in the future; record the call after it was made")
+    return value
+
+
+def validate(fields: dict[str, Any], now: datetime | None = None) -> dict[str, str]:
+    """The callback's fields, each checked; CallbackError naming the first field that does not validate.
+
+    Names and title are non-empty single lines; the number holds digits, spaces and `+ - ( ) .` only, 6 to 20 characters
+    with at least one digit; `published_at` says where the client publishes it, at least 8 characters; `when` is RFC 3339
+    with an offset and not in the future; `channel` is one of CHANNELS; `outcome` is one of OUTCOMES.
+    """
+    if not isinstance(fields, dict):
+        raise CallbackError("the callback record must be a mapping of its fields")
+    unknown = sorted(str(k) for k in fields if k not in FIELDS)
+    if unknown:
+        raise CallbackError(f"unknown field {', '.join(unknown)}; a callback record holds {', '.join(FIELDS)}")
+    missing = [f for f in FIELDS if f not in fields]
+    if missing:
+        raise CallbackError(f"the callback record is missing {', '.join(missing)}")
+    out = {name: _text(name, fields[name]) for name in ("confirmed_by", "title", "called_by")}
+    number = fields["number"]
+    if not isinstance(number, str) or NUMBER.fullmatch(number) is None or not any(ch.isdigit() for ch in number):
+        raise CallbackError(f"number must be 6 to 20 characters of digits, spaces and + - ( ) . with at least one digit, not {number!r}")
+    out["number"] = number
+    published = _text("published_at", fields["published_at"], PUBLISHED_AT_MAX)
+    if len(published.strip()) < PUBLISHED_AT_MIN:
+        raise CallbackError(f"published_at must say where the client publishes the number, at least {PUBLISHED_AT_MIN} characters, such as the page's address")
+    out["published_at"] = published
+    out["when"] = _when(fields["when"], now or datetime.now(UTC))
+    if fields["channel"] not in CHANNELS:
+        raise CallbackError(f"channel must be one of {', '.join(CHANNELS)}, not {fields['channel']!r}")
+    out["channel"] = fields["channel"]
+    if fields["outcome"] not in OUTCOMES:
+        raise CallbackError(f"outcome must be one of {', '.join(OUTCOMES)}, not {fields['outcome']!r}")
+    out["outcome"] = fields["outcome"]
+    return out
+
+
+def _auth(scope: dict[str, Any]) -> dict[str, Any]:
+    auth = scope.get("authorization")
+    return auth if isinstance(auth, dict) else {}
+
+
+def record(
+    engagement: str,
+    operator: str,
+    private_key: Path,
+    public_key: Path,
+    *,
+    verified_scope: dict[str, Any],
+    fields: dict[str, Any],
+    passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None = None,
+) -> dict[str, Any]:
+    """Record one phone callback for the scope's summary, signed as the scope's signer policy asks; return the `authority_check` entry.
+
+    Built as `audit.acknowledge` is. The operator's key signs a statement binding the engagement, the summary hash, the
+    letter's hash, the fields, the operator and the time, and the public key, which the anchor pins when there is one,
+    checks it. When the scope lists passkey approvers `passkey_signer` is asked for an assertion over the same statement,
+    and `passkey.check_document` holds the pair to the scope's `approval_signers`. The settings in force and the
+    passkey's counter are recorded, then the entry with its signer (never the assertion, only its digest). Refused
+    outside letter mode, for a scope of another engagement, and for a field that does not validate, before anything is signed.
+    """
+    from knight import passkey
+    from knight.authorize import summary_sha256
+    from knight.scope import _private_key, _public_key
+
+    if verified_scope.get("engagement") != engagement:
+        raise CallbackError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
+    auth = _auth(verified_scope)
+    if auth.get("mode") != "letter":
+        raise CallbackError(f"a phone callback is recorded only in letter mode; this scope's authorization mode is {auth.get('mode')!r}")
+    checked = validate(fields)
+    summary = summary_sha256(verified_scope)
+    said = {"engagement": engagement, "summary_sha256": summary, "letter_sha256": auth.get("letter_sha256"), "authority_check": checked, "operator": operator, "time": audit._now()}
+    statement = json.dumps(said, sort_keys=True).encode()
+    signature = _private_key(private_key).sign(statement)
+    try:
+        _public_key(public_key).verify(signature, statement)
+    except AnchorError:
+        raise  # the anchor pins another key: say so, not that the two halves differ
+    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
+        raise CallbackError("the private key does not match the operator's public key") from exc
+    listed = passkey.approvers(verified_scope)
+    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    answer = "confirmed" if checked["outcome"] == CONFIRMED else "did not confirm"
+    try:
+        if listed and passkey_signer is not None:
+            doc["passkey"] = passkey_signer(statement, listed, f"record the phone callback that {answer} the signer's authority for scope summary {summary[:16]} on engagement {engagement}, as {operator}")
+        signer = passkey.check_document(doc, statement, verified_scope, what="to record the phone callback")
+        # The settings in force, recorded again when they changed since the last record, as at an approval spend.
+        passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
+    except passkey.PasskeyError as exc:
+        raise CallbackError(str(exc)) from exc
+    warning = passkey.note_counter(signer)
+    if warning:
+        signer["counter_warning"] = warning
+    return audit.append(engagement, KIND, {"operator": operator, "summary_sha256": summary, "statement": statement.decode(), "signature": signature.hex(), "signer": signer, "fields": checked})
+
+
+def _signed(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] | None:
+    """The statement of an `authority_check` entry the operator's key signed for `engagement`, whose data says what it says; None otherwise."""
+    data = entry.get("data")
+    if not isinstance(data, dict):
+        return None
+    try:
+        statement = data["statement"]
+        key.verify(bytes.fromhex(data["signature"]), statement.encode())
+        said = json.loads(statement)
+    except Exception:  # noqa: BLE001 - a record that does not verify says nothing
+        return None
+    if not isinstance(said, dict) or said.get("engagement") != engagement or entry.get("engagement") != engagement:
+        return None
+    fields = said.get("authority_check")
+    if not isinstance(fields, dict) or fields.get("outcome") not in OUTCOMES or data.get("fields") != fields:
+        return None
+    if not isinstance(said.get("summary_sha256"), str) or data.get("summary_sha256") != said["summary_sha256"]:
+        return None
+    return said
+
+
+def _key(public_key: Path | None) -> Any:
+    from knight.scope import _public_key
+
+    return _public_key(public_key) if public_key is not None else None
+
+
+def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """The newest record signed for this engagement and summary, and the newest signed for this engagement at all."""
+    from knight.authorize import summary_sha256
+
+    engagement = str(scope.get("engagement", ""))
+    summary = summary_sha256(scope)
+    letter = _auth(scope).get("letter_sha256")
+    newest_any = None
+    for entry in reversed(entries):
+        if entry.get("kind") != KIND:
+            continue
+        said = _signed(entry, engagement, key)
+        if said is None:
+            continue
+        if said["summary_sha256"] == summary and said.get("letter_sha256") == letter:
+            return entry, newest_any or entry
+        newest_any = newest_any or entry
+    return None, newest_any
+
+
+def held(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path | None) -> dict[str, Any] | None:
+    """The newest `authority_check` entry the operator's key signed for this engagement and this scope's summary, or None.
+
+    `entries` must come from a verified read of the chain. Without the operator's key (None, a file that cannot be read,
+    or one the anchor does not pin) no record counts.
+    """
+    try:
+        key = _key(public_key)
+    except Exception:  # noqa: BLE001 - without the operator's key no record can count
+        return None
+    if key is None:
+        return None
+    return _newest(entries, scope, key)[0]
+
+
+def standing(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path | None) -> dict[str, Any] | None:
+    """What the harness writes for the gate under `authorization.authority_check` in letter mode; None in any other mode.
+
+    `{"confirmed": True, "entry": seq, "at": when}` while the newest record for this summary confirms the signer's
+    authority, else `{"confirmed": False, "reason": ...}` saying why: no key, a key that cannot be used, no record, a
+    record only for another summary, or a record that did not confirm. `entries` must come from a verified read.
+    """
+    from knight.authorize import summary_sha256
+
+    if _auth(scope).get("mode") != "letter":
+        return None
+    if public_key is None:
+        return {"confirmed": False, "reason": NO_KEY}
+    try:
+        key = _key(public_key)
+    except Exception as exc:  # noqa: BLE001 - the anchor or the file refuses it: nothing counts, and the reason says why
+        return {"confirmed": False, "reason": f"the operator's public key cannot be used: {exc}"}
+    found, newest = _newest(entries, scope, key)
+    summary = summary_sha256(scope)[:16]
+    if found is None and newest is not None:
+        return {"confirmed": False, "reason": f"the phone callback recorded at audit chain entry {newest['seq']} is for another summary of the scope, so it does not count for this scope's summary {summary}"}
+    if found is None:
+        return {"confirmed": False, "reason": f"the audit chain holds no phone callback record for this scope's summary {summary} signed with the operator's key"}
+    fields = found["data"]["fields"]
+    if fields["outcome"] != CONFIRMED:
+        return {"confirmed": False, "reason": f"the phone callback recorded at audit chain entry {found['seq']} did not confirm the signer's authority"}
+    return {"confirmed": True, "entry": found["seq"], "at": fields["when"]}

@@ -431,10 +431,12 @@ class World:
             h.holding(owner).add(owner.to_text(), "CNAME", N(target).to_text())
             h.finish()
 
-    def prover(self, scope_path: Path | None = None, recheck: int | None = None, monotonic: Callable[[], float] | None = None) -> authorize.Prover:
+    def prover(self, scope_path: Path | None = None, recheck: int | None = None, monotonic: Callable[[], float] | None = None, public_key: Path | None = None) -> authorize.Prover:
         # The lookup budget's clock is passed only when a test brings one, so every other prover keeps its own default.
+        # `public_key` is the operator's key, which reads the signed phone callback in letter mode (decision 0030, OQ6).
         clock = {} if monotonic is None else {"monotonic": monotonic}
-        return authorize.Prover(scope_path, fetch=self.web, fetch_at=self._served_at, now=lambda: self.clock[0], resolver_urls=[R1, R2], anchors=self.h.anchors(), recheck=recheck, **clock)
+        return authorize.Prover(scope_path, fetch=self.web, fetch_at=self._served_at, now=lambda: self.clock[0], resolver_urls=[R1, R2], anchors=self.h.anchors(), recheck=recheck,
+                                public_key=public_key, **clock)
 
     def queries(self) -> int:
         return sum(len(r.queries) for r in self.resolvers)

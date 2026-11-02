@@ -19,7 +19,8 @@ which that rule must not screen. A short fixed list of lookups, each aimed at
 one OSINT check, comes next, and a last seeded group of letter and internal
 mode calls closes the set: owner's proofs of every strength, the
 administrator's ranges, targets and answers on the never-connect list
-(decision 0030), and the lane/class pairs a letter scope allows. Run as a
+(decision 0030), the lane/class pairs a letter scope allows and whether a
+phone callback confirmed the letter's signer. Run as a
 script with --record, this module writes
 data/osint-disagreements-6404559.json: the cases of each class R1 to R7 the
 gate at 6404559 answered with allow and a reason side by side, the verdict
@@ -140,6 +141,9 @@ TECHNIQUES = [
     "infra/scan", "mcp/exploit", "mcp/scan", "osint/recon", "re/analyze", "scout/recon", "scout/scan", "web/exploit",
     "web/recon", "web/scan", "web/verify",
 ]
+# What the harness writes in letter mode when a signed phone callback record confirms the signer's authority for the
+# scope's summary (decision 0030, OQ6). A letter scope needs one; the cases that are not about it carry this one.
+CONFIRMED = {"confirmed": True, "entry": 1, "at": "2026-10-12T09:30:00+00:00"}
 
 
 def base_scope() -> dict[str, Any]:
@@ -345,7 +349,7 @@ def _authorization(rng: random.Random, sc: dict[str, Any], call: dict[str, Any])
     if change == "unsigned":
         auth["signature_verified"] = rng.choice([False, "true", None])
     elif change == "letter":
-        auth.update({"mode": "letter", "letter_sha256": "ef" * 32})
+        auth.update({"mode": "letter", "letter_sha256": "ef" * 32, "authority_check": dict(CONFIRMED)})
         sc["techniques"] = list(TECHNIQUES)
     elif change == "internal":
         # An internal scope reaches any address it lists, so it may name the public answers too.
@@ -629,7 +633,7 @@ def special_case(rng: random.Random) -> dict[str, Any]:
     if mode < 0.6:
         sc["authorization"].update({"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
     elif mode < 0.88:
-        sc["authorization"].update({"mode": "letter", "letter_sha256": "ef" * 32})
+        sc["authorization"].update({"mode": "letter", "letter_sha256": "ef" * 32, "authority_check": dict(CONFIRMED)})
         sc["techniques"] = list(TECHNIQUES)
     name = rng.choice(NAMES_OFF_THE_LAB)
     answer = rng.choice(SPECIAL_ANSWERS)
@@ -725,10 +729,24 @@ def _techniques(roe: random.Random, pair: str) -> Any:
     return roe.choice([pair, {pair: True}, 1])
 
 
-def authority_case(rng: random.Random, roe: random.Random | None = None) -> dict[str, Any]:
+def _authority_check(callback: random.Random) -> Any:
+    """What the harness wrote about the phone callback: most letter scopes carry a confirmed record, some one that did
+    not confirm, and a few none (None here, so the caller drops the field) or a value that is not the boolean true."""
+    roll = callback.random()
+    if roll < 0.7:
+        return dict(CONFIRMED)
+    if roll < 0.82:
+        return {"confirmed": False, "reason": "the phone callback recorded at audit chain entry 7 did not confirm the signer's authority"}
+    if roll < 0.92:
+        return None
+    return callback.choice([{"confirmed": "true", "entry": 1}, {"entry": 1}, True, [dict(CONFIRMED)]])
+
+
+def authority_case(rng: random.Random, roe: random.Random | None = None, callback: random.Random | None = None) -> dict[str, Any]:
     """A call in letter or internal mode whose scope lists entries with proofs of every strength, or none. A letter
-    scope's techniques come from `roe`, a generator of their own, so the other draws stay where the seed puts them;
-    without one a letter scope lists every technique."""
+    scope's techniques come from `roe` and its phone callback from `callback`, generators of their own, so the other
+    draws stay where the seed puts them; without them a letter scope lists every technique and carries a confirmed
+    callback."""
     sc = base_scope()
     if rng.random() < 0.5:
         auth: dict[str, Any] = {"mode": "internal", "approver": "ciso", "ticket": "SEC-1", "admin_ranges": rng.choice(ADMIN_LISTS)}
@@ -762,13 +780,16 @@ def authority_case(rng: random.Random, roe: random.Random | None = None) -> dict
         techniques = _techniques(roe, f"{lane}/{cls}") if roe is not None else list(TECHNIQUES)
         if techniques is not None:
             sc["techniques"] = techniques
+        check = _authority_check(callback) if callback is not None else dict(CONFIRMED)
+        if check is not None:
+            sc["authorization"]["authority_check"] = check
     return {"input": gate.with_carried(call), "scope": sc, "now_ns": NOW_NS}
 
 
 def authority_cases(seed: int = SEED, count: int = AUTHORITY_CASES) -> Iterator[dict[str, Any]]:
-    rng, roe = random.Random(seed + 4), random.Random(seed + 5)
+    rng, roe, callback = random.Random(seed + 4), random.Random(seed + 5), random.Random(seed + 6)
     for _ in range(count):
-        yield authority_case(rng, roe)
+        yield authority_case(rng, roe, callback)
 
 
 def all_cases() -> list[dict[str, Any]]:

@@ -36,7 +36,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, paths, plan, profile, ranges, reconcile, records, report, run, scope, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, paths, plan, profile, ranges, reconcile, records, report, run, scope, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -469,7 +469,7 @@ def _check(args: argparse.Namespace) -> int:
         finally:
             ledger.close()
     # The owner's proof for the target, checked now, as the run loop would.
-    prover = authorize.Prover(Path(args.scope))
+    prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
     verified = prover.attach(verified, call.get("target"))
     if isinstance(call.get("resolved_address"), str):
         verified = prover.attach_address(verified, call["resolved_address"], call.get("target"))
@@ -517,7 +517,7 @@ def _run(args: argparse.Namespace) -> int:
         raise run.RunError("give --approval for one call or --batch for a signed plan, not both")
     batch_doc = batch.load(Path(args.batch)) if args.batch else None
     # One prover per run: owner proofs are checked at the first call to each target and again once they are due.
-    prover = authorize.Prover(Path(args.scope))
+    prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
     if args.calls:
         calls = _load_calls(Path(args.calls))
         results = dispatch.execute_many(
@@ -676,7 +676,7 @@ def _authorize_check(args: argparse.Namespace) -> int:
     from datetime import UTC, datetime
 
     verified = scope.verify(Path(args.scope), Path(args.pub))
-    prover = authorize.Prover(Path(args.scope))
+    prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
     if not prover.wanted(verified):
         print(f"authorization mode {t((verified.get('authorization') or {}).get('mode'))} needs no proof from the owner")
         return 0
@@ -716,9 +716,39 @@ def _authorize_check(args: argparse.Namespace) -> int:
                 print(f"  security.txt ({state}) contacts: {t(', '.join(contact.get('contacts') or [])) or 'none listed'}")
             else:
                 print(f"  no security.txt ({t(contact.get('reason'))}); recorded, not refused")
-    print("\nSend this through the owner's published contact and record the reply in the engagement worksheet. Knight sends nothing:")
+    if prover.required(verified):
+        # Letter mode runs only while a signed callback record for this summary confirms the signer's authority (decision 0030).
+        state = prover.authority(verified)
+        if state.get("confirmed") is True:
+            print(f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {t(state.get('entry'))} for the call at {t(state.get('at'))}")
+        else:
+            print(f"\nphone callback: NOT confirmed, so every letter mode call is refused: {t(state.get('reason'))}")
+    print("\nSend this through the owner's published contact and record the reply with knight authorize callback. Knight sends nothing:")
     print(f"  {t(authorize.confirmation(verified))}")
     return 2 if failed else 0
+
+
+def _authorize_callback(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+        raise callback.CallbackError("this scope does not accept the key file alone; drop --no-passkey")
+    fields = {"confirmed_by": args.confirmed_by, "title": args.title, "called_by": args.called_by, "number": args.number,
+              "published_at": args.published_at, "when": args.when, "channel": args.channel, "outcome": args.outcome}
+    # Every field is checked before a passkey is asked for anything.
+    callback.validate(fields)
+    engagement = str(verified.get("engagement", ""))
+    listed = [] if args.no_passkey else passkey.approvers(verified)
+    entry = callback.record(engagement, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, fields=fields, passkey_signer=_signer(args) if listed else None)
+    signer = entry["data"]["signer"]
+    by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
+    said = "confirmed" if args.outcome == callback.CONFIRMED else "did not confirm"
+    print(f"recorded the phone callback for {t(engagement)} at audit chain entry {entry['seq']}, signed with {by}: {t(args.confirmed_by)} {said} the signer's authority "
+          f"for scope summary {entry['data']['summary_sha256'][:16]}")
+    if args.outcome != callback.CONFIRMED:
+        print("letter mode calls for this scope are refused from now on, and a run in progress stops at its next recheck")
+    if signer.get("counter_warning"):
+        print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
+    return 0
 
 
 def _halt(args: argparse.Namespace) -> int:
@@ -1172,7 +1202,7 @@ def _report_sign(args: argparse.Namespace) -> int:
 def _verify_findings(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     # One prover for the whole run, as knight run --calls keeps: owner proofs checked at the first call to each target.
-    prover = authorize.Prover(Path(args.scope))
+    prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
     report = verifier.verify(
         args.engagement,
         args.run_id,
@@ -1712,6 +1742,21 @@ def build_parser() -> argparse.ArgumentParser:
     chk.add_argument("scope")
     chk.add_argument("--pub", required=True, help="the operator's public key")
     chk.set_defaults(func=_authorize_check)
+    cb = authz_sub.add_parser("callback", help="record, signed into the audit chain, the phone callback that confirms or withdraws the letter signer's authority; letter mode runs only while one confirms it")
+    cb.add_argument("scope")
+    cb.add_argument("--pub", required=True, help="the operator's public key")
+    cb.add_argument("--key", required=True, help="the operator's private key")
+    cb.add_argument("--confirmed-by", required=True, help="the name of the person at the client who answered")
+    cb.add_argument("--title", required=True, help="their title at the client")
+    cb.add_argument("--called-by", required=True, help="the name of the person who made the call")
+    cb.add_argument("--number", required=True, help="the number called: digits, spaces and + - ( ) ., 6 to 20 characters")
+    cb.add_argument("--published-at", required=True, help="where the client publishes that number, such as its contact page address; never the letter or its sender")
+    cb.add_argument("--when", required=True, help="when the call was made, RFC 3339 with an offset, such as 2026-10-12T09:30:00+00:00")
+    cb.add_argument("--channel", required=True, help="voice, video, in_person or other")
+    cb.add_argument("--outcome", required=True, help="confirmed or not_confirmed")
+    cb.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    cb.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    cb.set_defaults(func=_authorize_callback)
 
     osint_cmd = sub.add_parser("osint", help="organization-level OSINT: ask a listed source about a listed subject, and list what was found")
     osint_sub = osint_cmd.add_subparsers(dest="osint_cmd", required=True)
@@ -1934,7 +1979,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command not in ("halt", "doctor", "anchor"):
             passkey.edition()
         return args.func(args)
-    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError) as exc:
+    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
     finally:

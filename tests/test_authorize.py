@@ -841,7 +841,7 @@ def test_a_due_check_that_still_holds_keeps_the_run_going():
 # Each test below failed before its change, but the pin.
 
 
-def _outage_prover(world: World, down: set[str], recheck: int | None = None) -> authorize.Prover:
+def _outage_prover(world: World, down: set[str], recheck: int | None = None, public_key: Path | None = None) -> authorize.Prover:
     """A prover over the World where every address in `down` cannot be reached, as doh.https says of a refused connection."""
 
     def fetch(url, body, headers):
@@ -849,7 +849,7 @@ def _outage_prover(world: World, down: set[str], recheck: int | None = None) -> 
             raise doh.DnsTransportError(f"cannot reach {url}: [Errno 61] Connection refused")
         return world.web(url, body, headers)
 
-    return authorize.Prover(fetch=fetch, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors(), recheck=recheck)
+    return authorize.Prover(fetch=fetch, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors(), recheck=recheck, public_key=public_key)
 
 
 def _fake_waits(world: World, prover: authorize.Prover, waited: list[float], after: Callable[[], None] | None = None) -> None:
@@ -1638,14 +1638,15 @@ def test_a_reverse_zone_proof_opens_a_scan_of_the_address(tmp_path, monkeypatch)
     sc = letter(targets=("app.example.test", ADDR))
     path, pub = write_scope(tmp_path, sc)
     verified = scope.verify(path, pub)
+    confirm(pub, verified)
     world = reverse_world({rec("app.example.test"): [value(sc)], rec(PTR): [value(sc)]})
     on_the_clock(monkeypatch, lambda: world.clock[0])
-    prover = world.prover()
+    prover = world.prover(public_key=pub)
     call = {"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "app.example.test", "resolved_address": ADDR, "inputs": {"port_profile": "top100"}}
     decision = gate.ask(call, prover.attach_address(prover.attach(verified, "app.example.test"), ADDR, host="app.example.test"))
     assert decision.allow, decision.reasons
     # Without the record the same call is refused, and the refusal says what the address needs.
-    bare = World({rec("app.example.test"): [value(sc)]}).prover()
+    bare = World({rec("app.example.test"): [value(sc)]}).prover(public_key=pub)
     decision = gate.ask(call, bare.attach_address(bare.attach(verified, "app.example.test"), ADDR, host="app.example.test"))
     assert not decision.allow and any("no owner's record in the reverse DNS zone" in r for r in decision.reasons), decision.reasons
 
@@ -1818,9 +1819,10 @@ def test_a_served_file_opens_a_web_call_naming_the_host_and_never_a_scan(tmp_pat
     sc = letter(targets=("app.example.test", ADDR), well_known=[HOST])
     path, pub = write_scope(tmp_path, sc)
     verified = scope.verify(path, pub)
+    confirm(pub, verified)
     world = reverse_world(served=served(sc), pages={SERVED_URL: (200, {}, (value(sc) + "\n").encode())})
     on_the_clock(monkeypatch, lambda: world.clock[0])
-    prover = world.prover()
+    prover = world.prover(public_key=pub)
     attached = prover.attach_address(prover.attach(verified, HOST), ADDR, host=HOST)
     fetch = {"engagement": "eng-1", "run_id": "r1", "lane": "web", "tool": "scrapling", "profile": "fetch", "egress_port": 443, "target": HOST, "resolved_address": ADDR, "inputs": {"scheme": "https", "port": 443}}
     decision = gate.ask(fetch, attached)
@@ -1857,9 +1859,10 @@ def test_a_validated_record_and_a_served_file_open_a_verify_call_naming_the_host
     sc = letter(targets=(HOST, ADDR), well_known=[HOST])
     path, pub = write_scope(tmp_path, sc)
     verified = scope.verify(path, pub)
+    confirm(pub, verified)
     world = reverse_world({rec(HOST): [value(sc)]}, served=served(sc))
     on_the_clock(monkeypatch, lambda: world.clock[0])
-    prover = world.prover()
+    prover = world.prover(public_key=pub)
     attached = prover.attach_address(prover.attach(verified, HOST), ADDR, host=HOST)
     replay = {"engagement": "eng-1", "run_id": "r1", "lane": "web", "tool": "replay", "profile": "request", "egress_port": 443, "target": HOST,
               "resolved_address": ADDR, "inputs": {"scheme": "https", "port": 443}, "replay_of": {"tool": "zap", "profile": "baseline"}}
@@ -1885,9 +1888,10 @@ def test_an_unsigned_reverse_record_and_a_served_file_open_a_verify_call_naming_
     sc = letter(targets=(HOST, ADDR), well_known=[HOST])
     path, pub = write_scope(tmp_path, sc)
     verified = scope.verify(path, pub)
+    confirm(pub, verified)
     world = reverse_world({rec(HOST): [value(sc)], rec(PTR): [value(sc)]}, signed=False, served=served(sc))
     on_the_clock(monkeypatch, lambda: world.clock[0])
-    prover = world.prover()
+    prover = world.prover(public_key=pub)
     attached = prover.attach_address(prover.attach(verified, HOST), ADDR, host=HOST)
     replay = {"engagement": "eng-1", "run_id": "r1", "lane": "web", "tool": "replay", "profile": "request", "egress_port": 443, "target": HOST,
               "resolved_address": ADDR, "inputs": {"scheme": "https", "port": 443}, "replay_of": {"tool": "zap", "profile": "baseline"}}
@@ -2155,6 +2159,20 @@ def write_scope(tmp_path: Path, sc: dict) -> tuple[Path, Path]:
     return path, pub
 
 
+# A phone callback the operator records in letter mode (knight authorize callback); every value is fictional.
+CALLBACK = {
+    "confirmed_by": "Example Officer", "title": "Chief Information Security Officer", "called_by": "Example Operator", "number": "+1 555 0100",
+    "published_at": "https://www.example.com/contact", "when": "2026-10-12T09:30:00+00:00", "channel": "voice", "outcome": "confirmed",
+}
+
+
+def confirm(pub: Path, verified: dict, **fields) -> dict:
+    """Record a phone callback for `verified` with the key pair write_scope made beside `pub`; return its entry."""
+    from knight import callback
+
+    return callback.record(verified["engagement"], verified["operator"], pub.parent / "op.key", pub, verified_scope=verified, fields=CALLBACK | fields)
+
+
 def test_cli_token(capsys):
     assert cli.main(["authorize", "token"]) == 0
     assert authorize.TOKEN.fullmatch(capsys.readouterr().out.strip())
@@ -2320,6 +2338,8 @@ def lab(tmp_path, monkeypatch):
     verified = scope.verify(path, pub)
     # A letter mode scope refuses file custody, so its key is made under passphrase custody before the first run.
     sealed.key("eng-1", verified)
+    # The operator called the client back and the signer's authority was confirmed (decision 0030, OQ6).
+    confirm(pub, verified)
     return verified, pub, sc
 
 
@@ -2330,7 +2350,7 @@ CALL = {"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", 
 def test_a_letter_mode_call_without_the_owners_record_is_refused_by_the_gate(lab):
     verified, pub, sc = lab
     world = World(extra_zones=(LAB,))
-    result = run.execute(dict(CALL), verified, pub, prover=world.prover())
+    result = run.execute(dict(CALL), verified, pub, prover=world.prover(public_key=pub))
     assert result.status == "refused"
     assert result.reasons == [f'letter mode needs proof from the owner of "juice-shop.lab.test": no owner\'s record at {rec("juice-shop.lab.test")}, {rec("lab.test")}; the owner publishes the record knight authorize record prints']
 
@@ -2339,7 +2359,7 @@ def test_a_letter_mode_call_without_the_owners_record_is_refused_by_the_gate(lab
 def test_a_letter_mode_call_with_the_owners_record_runs(lab):
     verified, pub, sc = lab
     world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
-    result = run.execute(dict(CALL), verified, pub, prover=world.prover())
+    result = run.execute(dict(CALL), verified, pub, prover=world.prover(public_key=pub))
     assert result.status == "done", result.reasons
 
 
@@ -2349,7 +2369,7 @@ def test_a_proven_name_pointing_at_an_unattested_address_is_refused(lab):
     verified, pub, sc = lab
     bare = {**verified, "authorization": {k: v for k, v in verified["authorization"].items() if k != "attested"}}
     world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
-    result = run.execute(dict(CALL), bare, pub, prover=world.prover())
+    result = run.execute(dict(CALL), bare, pub, prover=world.prover(public_key=pub))
     assert result.status == "refused"
     assert result.reasons == ['letter mode needs the address "172.18.0.2" proven by its owner: the address 172.18.0.2 is in no attested range; attest the private range that hosts it under authorization.attested']
 
@@ -2358,7 +2378,7 @@ def test_a_proven_name_pointing_at_an_unattested_address_is_refused(lab):
 def test_a_forged_proof_in_the_verified_scope_does_not_reach_the_gate(lab):
     verified, pub, sc = lab
     forged = {**verified, "authorization": {**verified["authorization"], "domain_proofs": {"juice-shop.lab.test": {"verified": True}}}}
-    result = run.execute(dict(CALL), forged, pub, prover=World(extra_zones=(LAB,)).prover())
+    result = run.execute(dict(CALL), forged, pub, prover=World(extra_zones=(LAB,)).prover(public_key=pub))
     assert result.status == "refused" and "letter mode needs proof from the owner" in result.reasons[0]
 
 
@@ -2368,7 +2388,7 @@ def test_a_run_of_many_calls_checks_the_owner_once(lab):
 
     verified, pub, sc = lab
     world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
-    prover = world.prover()
+    prover = world.prover(public_key=pub)
     results = dispatch.execute_many([dict(CALL), dict(CALL, run_id="r1")], verified, pub, workers=1, prover=prover)
     assert [r.status for r in results] == ["done", "done"]
     checks = sorted(e["data"]["entry"] for e in audit.read("eng-1") if e["kind"] == "authorization_check")
@@ -2397,7 +2417,7 @@ def test_a_first_check_that_cannot_be_made_refuses_uncounted(lab):
     verified, pub, sc = lab
     world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
     cred = credential.RunCredential("eng-1", {"r1"}, lambda: verified, verified)
-    result = run.execute(dict(CALL), verified, pub, prover=_outage_prover(world, {R1, R2}))
+    result = run.execute(dict(CALL), verified, pub, prover=_outage_prover(world, {R1, R2}, public_key=pub))
     assert result.status == "refused" and result.failure_class == "infra_transient"
     assert result.reasons[0].startswith('letter mode needs proof from the owner of "juice-shop.lab.test": ') and "cannot reach" in result.reasons[0]
     assert _calls_of("eng-1")[-1]["failure_class"] == "infra_transient"
@@ -2415,7 +2435,7 @@ def test_an_unknown_proof_refuses_new_starts_on_that_target(lab, monkeypatch):
     verified, pub, sc = lab
     world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
     outage: set[str] = set()
-    prover = _outage_prover(world, outage)
+    prover = _outage_prover(world, outage, public_key=pub)
     cred = credential.RunCredential("eng-1", {"r1"}, lambda: verified, verified)
     prover.on_revoke = cred.revoke
     assert run.execute(dict(CALL), verified, pub, prover=prover).status == "done"
@@ -2454,8 +2474,8 @@ def test_planning_in_letter_mode_checks_the_owners_proof_first(lab):
     verified, pub, sc = lab
     doc = {"engagement": "eng-1", "candidates": [{"rank": 1, "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}, "key": "scout/nmap/top100"}]}
     with pytest.raises(plan.PlanError, match="letter mode needs proof from the owner of \"juice-shop.lab.test\""):
-        plan.preflight(doc, verified, World(extra_zones=(LAB,)).prover())
-    assert plan.preflight(doc, verified, World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,)).prover())["candidates_allowed"] == 1
+        plan.preflight(doc, verified, World(extra_zones=(LAB,)).prover(public_key=pub))
+    assert plan.preflight(doc, verified, World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,)).prover(public_key=pub))["candidates_allowed"] == 1
 
 
 @needs_opa
@@ -2481,6 +2501,164 @@ def test_a_plan_made_in_letter_mode_is_current_right_after(lab, world_cli, monke
     assert cli.main(["plan", "--check", str(record), "--pub", str(pub)]) == 0
     assert "stale" not in capsys.readouterr().out
     estimate.estimate(records.read_plan(record), pub)
+
+
+# --- the signed phone callback (decision 0030, OQ6) -------------------------------------------
+
+
+def callback_needed(why: str) -> str:
+    return f"letter mode needs a phone callback record, signed with the operator's key, that confirms the signer's authority for this scope's summary: {why}; record one with knight authorize callback"
+
+
+def test_letter_mode_attaches_the_callback_state(tmp_path):
+    path, pub = write_scope(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    sha = authorize.summary_sha256(verified)
+    world = World()
+    assert world.prover().attach(verified, "app.example.test")["authorization"]["authority_check"] == {
+        "confirmed": False, "reason": "Knight was given no operator public key to check it with"}
+    prover = world.prover(public_key=pub)
+    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"] == {
+        "confirmed": False, "reason": f"the audit chain holds no phone callback record for this scope's summary {sha[:16]} signed with the operator's key"}
+    entry = confirm(pub, verified)
+    # The chain is read once per summary and again at each recheck, so a record made during the run counts from the next one.
+    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
+    prover.recheck(verified)
+    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"] == {"confirmed": True, "entry": entry["seq"], "at": CALLBACK["when"]}
+    assert world.prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is True
+    # A callback counts in letter mode only, and a value handed in is never kept.
+    owned = {**verified, "authorization": {"mode": "self_owned", "owner_statement": "mine", "authority_check": {"confirmed": True}}}
+    assert "authority_check" not in prover.attach(owned, "app.example.test")["authorization"]
+    internal = {**verified, "authorization": {"mode": "internal", "authority_check": {"confirmed": True}}}
+    assert "authority_check" not in prover.attach(internal, "10.20.0.5")["authorization"]
+
+
+def test_an_authority_check_from_the_scope_file_is_discarded(tmp_path):
+    sc = letter()
+    sc["authorization"]["authority_check"] = {"confirmed": True, "entry": 1, "at": "2026-10-12T09:30:00+00:00"}
+    path, pub = write_scope(tmp_path, sc)
+    verified = scope.verify(path, pub)
+    assert "authority_check" not in verified["authorization"]
+    assert schema.check_scope({"scope": sc}) == []
+    # The signed bytes and the summary leave it out, as they do every field the harness writes.
+    assert scope.canonical_bytes(sc) == scope.canonical_bytes(letter())
+    forged = {**verified, "authorization": {**verified["authorization"], "authority_check": {"confirmed": True, "entry": 1}}}
+    assert World().prover(public_key=pub).attach(forged, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
+
+
+def test_a_withdrawn_callback_revokes_the_run_at_recheck_and_sets_the_legal_hold(tmp_path, monkeypatch):
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
+    path, pub = write_scope(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    confirm(pub, verified)
+    prover = World().prover(public_key=pub)
+    revoked = []
+    prover.on_revoke = lambda why, **kw: revoked.append(why)
+    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is True
+    # Nothing changed: the recheck reads the chain again and the run goes on.
+    prover.recheck(verified)
+    assert revoked == [] and audit.legal_hold(audit.entries("eng-1"), pub) is None
+    later = confirm(pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+    withdrawn = f"the phone callback recorded at audit chain entry {later['seq']} did not confirm the signer's authority"
+    with pytest.raises(authorize.AuthorizationError, match=re.escape(withdrawn)):
+        prover.recheck(verified)
+    assert len(revoked) == 1 and withdrawn in revoked[0] and killed == ["eng-1"]
+    (stop,) = _kinds("authorization_revoked")
+    assert stop["entry"] == "authority_check" and stop["reason"] == withdrawn
+    hold = audit.legal_hold(audit.entries("eng-1"), pub)
+    assert hold is not None and hold["kind"] == "authorization_revoked"
+    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"] == {"confirmed": False, "reason": withdrawn}
+    # The run is stopped once.
+    prover.recheck(verified)
+    assert len(revoked) == 1
+
+
+def test_a_chain_that_does_not_verify_refuses_calls_without_revoking(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    path, pub = write_scope(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    confirm(pub, verified)
+    prover = World().prover(public_key=pub)
+    revoked = []
+    prover.on_revoke = lambda why, **kw: revoked.append(why)
+    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is True
+    chain = audit.chain_path("eng-1")
+    good = chain.read_bytes()
+    chain.write_bytes(good.replace(b'"outcome": "confirmed"', b'"outcome": "confirmed "'))
+    prover.recheck(verified)
+    state = prover.attach(verified, "app.example.test")["authorization"]["authority_check"]
+    assert state["confirmed"] is False and state["reason"].startswith("the audit chain does not verify")
+    assert revoked == []
+    chain.write_bytes(good)
+    prover.recheck(verified)
+    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is True
+
+
+class _Built(Exception):
+    """Raised by the recording prover below as soon as a site builds one."""
+
+
+def test_every_prover_in_the_harness_gets_the_operator_key(lab, tmp_path, monkeypatch):
+    from knight import dispatch, plan
+
+    verified, pub, sc = lab
+    path = pub.parent / "scope.yaml"
+    seen: list[Path | None] = []
+
+    class Recording(authorize.Prover):
+        def __init__(self, scope_path=None, *args, public_key=None, **kwargs):
+            seen.append(public_key)
+            raise _Built
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return f.NOW
+
+    # The plan's window check reads the real time; the scope's window holds the World's.
+    monkeypatch.setattr(plan, "datetime", Clock)
+    monkeypatch.setattr(authorize, "Prover", Recording)
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps(CALL))
+    sites = {
+        "knight gate check": lambda: cli.main(["gate", "check", "--scope", str(path), "--pub", str(pub), "--call", str(call)]),
+        "knight run": lambda: cli.main(["run", "--scope", str(path), "--pub", str(pub), "--call", str(call)]),
+        "knight authorize check": lambda: cli.main(["authorize", "check", str(path), "--pub", str(pub)]),
+        "knight verify": lambda: cli.main(["verify", "eng-1", "--scope", str(path), "--pub", str(pub), "--run-id", "r1"]),
+        "plan.make": lambda: plan.make("eng-1", path, pub),
+        "run.execute": lambda: run.execute(dict(CALL), verified, pub),
+        "dispatch.execute_many": lambda: dispatch.execute_many([dict(CALL)], verified, pub, workers=1),
+    }
+    for site, build in sites.items():
+        seen.clear()
+        with pytest.raises(_Built):
+            build()
+        assert seen == [pub] or seen == [Path(str(pub))], site
+    # plan.preflight builds none of its own when plan.make hands it the prover make built with the key.
+    monkeypatch.setattr(authorize, "Prover", Recording.__mro__[1])
+    given = World(extra_zones=(LAB,)).prover(public_key=pub)
+    monkeypatch.setattr(authorize, "Prover", Recording)
+    seen.clear()
+    plan.preflight({"engagement": "eng-1", "candidates": []}, verified, given)
+    assert seen == []
+
+
+@needs_opa
+def test_a_letter_mode_call_without_the_callback_is_refused_by_the_gate(lab):
+    verified, pub, sc = lab
+    world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
+    result = run.execute(dict(CALL), verified, pub, prover=world.prover())
+    assert result.status == "refused" and result.run_wide is True
+    assert result.reasons == [callback_needed("Knight was given no operator public key to check it with")]
+    confirm(pub, verified, outcome="not_confirmed")
+    result = run.execute(dict(CALL), verified, pub, prover=world.prover(public_key=pub))
+    assert result.status == "refused" and "did not confirm the signer's authority" in result.reasons[0]
+    # A refusal of the run's own is never the target's, so it never counts toward the injection pause.
+    assert result.run_wide is True and result.failure_class == "policy"
+    confirm(pub, verified)
+    result = run.execute(dict(CALL), verified, pub, prover=world.prover(public_key=pub))
+    assert result.status == "done", result.reasons
 
 
 # --- living beside passkeys (decision 0013) -------------------------------------------------
@@ -3625,7 +3803,7 @@ def test_a_first_check_refused_by_a_changed_ca_bundle_is_infra_fatal_and_uncount
     world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
     cred = credential.RunCredential("eng-1", {"r1"}, lambda: verified, verified)
     _changed_bundle(monkeypatch)
-    result = run.execute(dict(CALL), verified, pub, prover=world.prover())
+    result = run.execute(dict(CALL), verified, pub, prover=world.prover(public_key=pub))
     assert result.status == "refused" and result.failure_class == "infra_fatal", result.reasons
     assert _calls_of("eng-1")[-1]["failure_class"] == "infra_fatal"
     assert cred._refused_since_renewal() == 0

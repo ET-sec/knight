@@ -174,7 +174,7 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 
-from knight import addresses, audit, container, credential, daemons, doh, failure, guard, lab, trust
+from knight import addresses, audit, callback, container, credential, daemons, doh, failure, guard, lab, trust
 from knight import ranges as internal_ranges
 from knight.gate import repo_root
 
@@ -620,8 +620,12 @@ class Prover:
         recheck: int | None = None,
         monotonic: Callable[[], float] | None = None,
         fetch_at: doh.FetchAt | None = None,
+        public_key: Path | None = None,
     ) -> None:
         self.scope_path = scope_path
+        # The operator's public key, the one the scope verified with: the only key a phone callback record is checked
+        # with (callback.standing). Without it no callback counts, so letter mode refuses every call.
+        self.public_key = public_key
         # Read once, when the run starts; a broken setting stops the run before any call. It only ever shortens the
         # interval the scope signs (after); `recheck` stands in for knight.toml in tests.
         self.recheck_after = timedelta(minutes=recheck if recheck is not None else recheck_minutes())
@@ -649,6 +653,10 @@ class Prover:
         self._owed: set[tuple[str, str]] = set()
         # engagement -> the hash of the administrator's list last recorded in its chain by this prover.
         self._recorded_ranges: dict[str, str] = {}
+        # summary hash -> the phone callback state last read from the chain; read once, then again at each recheck.
+        self._authority: dict[str, dict[str, Any]] = {}
+        # Summary hashes whose callback this run has seen confirmed on a verified read, until a withdrawal stops it.
+        self._authority_held: set[str] = set()
 
     def after(self, scope: dict[str, Any]) -> timedelta:
         """How long this run reuses an owner's answer for `scope`: the scope's signed `authorization.recheck_minutes`,
@@ -729,6 +737,9 @@ class Prover:
         auth.pop("domain_proofs", None)
         auth.pop("address_proofs", None)
         auth.pop("admin_ranges", None)
+        auth.pop("authority_check", None)
+        if self.required(scope):
+            auth["authority_check"] = self.authority(scope)
         if not self.wanted(scope):
             return out
         entries = self.entries_for(scope, target)
@@ -957,10 +968,10 @@ class Prover:
             "checked_at": result.get("checked_at"),
         }
 
-    def _stop(self, scope: dict[str, Any], entry: str, result: dict[str, Any], stale: bool) -> None:
+    def _stop(self, scope: dict[str, Any], entry: str, result: dict[str, Any], stale: bool, why: str | None = None) -> None:
         """Whatever noticed first, a call or the credential's check, the run stops here."""
         engagement = str(scope.get("engagement", ""))
-        why = _lost(entry, result)
+        why = why or _lost(entry, result)
         if self.on_revoke is not None:
             # No new calls start: the run credential every worker checks is revoked first. A stale proof's revocation
             # also says it kills, so a call whose tool the kill below ends is recorded halted with its cause.
@@ -988,6 +999,8 @@ class Prover:
         revoked or killed for it.
         """
         sha = summary_sha256(scope)
+        if self.required(scope):
+            self._recheck_authority(scope, sha)
         now = self._now()
         window = self.after(scope)
         with self._lock:
@@ -1004,6 +1017,56 @@ class Prover:
             if holds(before) and not holds(after):
                 raise AuthorizationError(_lost(entry, after))
         return scope
+
+    # --- the signed phone callback (decision 0030, OQ6)
+
+    def authority(self, scope: dict[str, Any]) -> dict[str, Any]:
+        """The phone callback state for `scope`'s summary, as the gate reads it under `authorization.authority_check`. Never raises.
+
+        Read from the engagement's chain the first time it is asked for, then kept until the next recheck reads it again.
+        """
+        sha = summary_sha256(scope)
+        with self._lock:
+            known = self._authority.get(sha)
+        if known is not None:
+            return dict(known)
+        state, verified = self._read_authority(scope)
+        with self._lock:
+            self._authority.setdefault(sha, state)
+            if verified and state.get("confirmed") is True:
+                self._authority_held.add(sha)
+            return dict(self._authority[sha])
+
+    def _read_authority(self, scope: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """The callback state from a verified read of the chain, and whether the read verified. Never raises."""
+        try:
+            entries = audit.entries(str(scope.get("engagement", "")))
+        except (audit.AuditError, OSError, UnicodeDecodeError, ValueError) as exc:
+            return {"confirmed": False, "reason": f"the audit chain does not verify, so the phone callback cannot be read: {exc}"}, False
+        state = callback.standing(entries, scope, self.public_key)
+        return (state if state is not None else {"confirmed": False, "reason": "Knight did not look for one"}), True
+
+    def _recheck_authority(self, scope: dict[str, Any], sha: str) -> None:
+        """Read the callback again; a confirmation this run held that a verified read no longer finds stops the run.
+
+        A later record that did not confirm, or a confirmation gone for this summary, revokes the run credential, kills
+        the engagement's containers and writes `authorization_revoked`, which sets the legal hold. A chain that does not
+        verify refuses every call through the gate and revokes nothing, since nothing in it can be read as a withdrawal.
+        """
+        state, verified = self._read_authority(scope)
+        with self._lock:
+            self._authority[sha] = state
+            confirmed = state.get("confirmed") is True
+            withdrawn = verified and not confirmed and sha in self._authority_held
+            if verified and confirmed:
+                self._authority_held.add(sha)
+            if withdrawn:
+                self._authority_held.discard(sha)
+        if not withdrawn or self.ended():
+            return
+        why = f"the signer's authority is no longer confirmed: {state.get('reason')}"
+        self._stop(scope, callback.KIND, state, False, why=why)
+        raise AuthorizationError(why)
 
     def _retry(self, scope: dict[str, Any], entry: str, checked: datetime) -> dict[str, Any] | None:
         """Ask again after each pause that ends by the bound; the first answer that is not unknown decides, else it goes stale."""

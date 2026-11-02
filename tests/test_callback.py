@@ -1,0 +1,249 @@
+"""The signed phone callback (src/knight/callback.py, decision 0030, OQ6).
+
+In letter mode the operator calls the client back on a number the client publishes, asks whether the person who
+signed the letter has the authority to authorize the test, and records the answer with `knight authorize callback`.
+The record is signed with the operator's key (and a passkey when the scope lists approvers) over a statement that
+names the engagement and the hash of the scope's summary, so a record for another scope, or an older one a later
+record withdrew, never counts. All names and numbers here are fictional.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime, timedelta
+
+import pytest
+import yaml
+
+import anchorfix
+from knight import anchor, audit, authorize, callback, cli, passkey, paths, scope
+from softauth import SoftAuthenticator
+from test_authorize import letter
+
+FIELDS = {
+    "confirmed_by": "Example Officer",
+    "title": "Chief Information Security Officer",
+    "called_by": "Example Operator",
+    "number": "+1 555 0100",
+    "published_at": "https://www.example.com/contact",
+    "when": "2026-10-12T09:30:00+00:00",
+    "channel": "voice",
+    "outcome": "confirmed",
+}
+PINNED = "is not the key the anchor pins"
+
+
+def signed(tmp_path, sc, auth=None, name="scope.yaml"):
+    """`sc` written and signed with a key pair made in `tmp_path`, with one passkey approver when `auth` is given: (path, private, public)."""
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump({"scope": sc}))
+    key, pub = tmp_path / "op.key", tmp_path / "op.pub"
+    if not key.exists():
+        scope.generate_key(key, pub)
+    if auth is not None:
+        scope.add_approver(path, auth.approver("laptop"))
+    scope.sign(path, key, auth.signer() if auth is not None else None)
+    return path, key, pub
+
+
+def record(key, pub, verified, **fields):
+    return callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS | fields)
+
+
+def test_a_callback_record_is_signed_and_chained(tmp_path):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    entry = record(key, pub, verified)
+    assert entry["kind"] == callback.KIND == "authority_check"
+    said = json.loads(entry["data"]["statement"])
+    assert said == {
+        "engagement": "eng-1",
+        "summary_sha256": authorize.summary_sha256(verified),
+        "letter_sha256": "a" * 64,
+        "authority_check": FIELDS,
+        "operator": "op",
+        "time": said["time"],
+    }
+    scope._public_key(pub).verify(bytes.fromhex(entry["data"]["signature"]), entry["data"]["statement"].encode())
+    assert entry["data"]["fields"] == FIELDS
+    assert audit.verify(audit.chain_path("eng-1")) == entry["seq"] + 1
+    assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == entry["seq"]
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": entry["seq"], "at": FIELDS["when"]}
+
+
+def test_the_entry_holds_the_signer_and_never_the_assertion(tmp_path):
+    owner = SoftAuthenticator()
+    path, key, pub = signed(tmp_path, letter(), owner)
+    verified = scope.verify(path, pub)
+    made = []
+
+    def sign(document, approvers, summary):
+        made.append(summary)
+        return owner.assertion(document)
+
+    entry = callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS, passkey_signer=sign)
+    signer = entry["data"]["signer"]
+    assert signer["kind"] == passkey.WEBAUTHN and signer["name"] == "laptop"
+    text = json.dumps(entry)
+    assert "authenticator_data" not in text and "client_data_json" not in text
+    assert made and "phone callback" in made[0] and "eng-1" in made[0]
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is True
+
+
+def test_pinned_approvers_refuse_the_key_file_alone(tmp_path):
+    owner = SoftAuthenticator()
+    path, key, pub = signed(tmp_path, letter(), owner)
+    verified = scope.verify(path, pub)
+    with pytest.raises(callback.CallbackError, match="needs a passkey signature from a listed approver to record the phone callback"):
+        record(key, pub, verified)
+    assert not audit.chain_path("eng-1").exists() or not [e for e in audit.entries("eng-1") if e["kind"] == callback.KIND]
+
+
+@pytest.mark.parametrize("unpinned", ["private", "public"])
+def test_an_unpinned_operator_key_is_refused_by_the_anchor(tmp_path, monkeypatch, unpinned):
+    owner = (tmp_path / "owner.key", tmp_path / "owner.pub")
+    agent = (tmp_path / "agent.key", tmp_path / "agent.pub")
+    scope.generate_key(*owner)
+    scope.generate_key(*agent)
+    path = tmp_path / "scope.yaml"
+    path.write_text(yaml.safe_dump({"scope": letter()}))
+    scope.sign(path, owner[0])
+    verified = scope.verify(path, owner[1])
+    # A record the agent signed for itself before the anchor counted then, and counts for nothing once it is pinned.
+    callback.record("eng-1", "op", agent[0], agent[1], verified_scope=verified, fields=FIELDS)
+    assert callback.standing(audit.entries("eng-1"), verified, agent[1])["confirmed"] is True
+    anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home(), keys=(anchor.fingerprint_file(owner[1]),)))
+    assert callback.standing(audit.entries("eng-1"), verified, agent[1])["confirmed"] is False
+    before = audit.chain_path("eng-1").read_bytes()
+    private, public = (agent[0], owner[1]) if unpinned == "private" else (owner[0], agent[1])
+    with pytest.raises(anchor.AnchorError, match=re.escape(f"operator key {anchor.fingerprint_file(agent[1])} {PINNED}")):
+        callback.record("eng-1", "op", private, public, verified_scope=verified, fields=FIELDS)
+    assert audit.chain_path("eng-1").read_bytes() == before
+    callback.record("eng-1", "op", owner[0], owner[1], verified_scope=verified, fields=FIELDS)
+    assert callback.standing(audit.entries("eng-1"), verified, owner[1])["confirmed"] is True
+
+
+def test_a_record_for_another_summary_does_not_count(tmp_path):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    entry = record(key, pub, verified)
+    wider, _, _ = signed(tmp_path, letter(targets=("app.example.test", "www.example.test")), name="wider.yaml")
+    other = scope.verify(wider, pub)
+    assert authorize.summary_sha256(other) != authorize.summary_sha256(verified)
+    assert callback.held(audit.entries("eng-1"), other, pub) is None
+    state = callback.standing(audit.entries("eng-1"), other, pub)
+    assert state["confirmed"] is False and "for this scope's summary" in state["reason"]
+    # The record still stands for the scope it names.
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": entry["seq"], "at": FIELDS["when"]}
+    # Without the operator's key nothing counts.
+    assert callback.standing(audit.entries("eng-1"), verified, None)["confirmed"] is False
+
+
+def test_a_later_not_confirmed_record_withdraws(tmp_path):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    record(key, pub, verified)
+    later = record(key, pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+    assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == later["seq"]
+    state = callback.standing(audit.entries("eng-1"), verified, pub)
+    assert state == {"confirmed": False, "reason": f"the phone callback recorded at audit chain entry {later['seq']} did not confirm the signer's authority"}
+    # A record nobody signed with the operator's key, or one whose data says other than its statement, decides nothing.
+    forged = dict(later["data"], fields=FIELDS | {"outcome": "confirmed"})
+    audit.append("eng-1", callback.KIND, forged)
+    audit.append("eng-1", callback.KIND, dict(forged, signature="00" * 64))
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
+    again = record(key, pub, verified, when="2026-10-13T09:00:00+00:00")
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": again["seq"], "at": "2026-10-13T09:00:00+00:00"}
+
+
+def test_a_callback_in_the_future_is_refused(tmp_path):
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    soon = (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="seconds")
+    with pytest.raises(callback.CallbackError, match="is in the future"):
+        record(key, pub, verified, when=soon)
+    assert not audit.chain_path("eng-1").exists()
+
+
+BAD = [
+    ("confirmed_by", ""),
+    ("confirmed_by", "   "),
+    ("confirmed_by", "Example\nOfficer"),
+    ("title", ""),
+    ("called_by", ""),
+    ("called_by", "x" * 257),
+    ("number", "555-CALL"),
+    ("number", "12345"),
+    ("number", "1" * 21),
+    ("number", "+-() ."),
+    ("published_at", "website"),
+    ("when", "2026-10-12"),
+    ("when", "2026-10-12T09:30:00"),
+    ("when", "yesterday"),
+    ("channel", "email"),
+    ("channel", ""),
+    ("outcome", "yes"),
+    ("outcome", "Confirmed"),
+]
+
+
+@pytest.mark.parametrize(("field", "bad"), BAD)
+def test_each_field_is_validated(tmp_path, field, bad):
+    with pytest.raises(callback.CallbackError, match=re.escape(field)):
+        callback.validate(FIELDS | {field: bad})
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    with pytest.raises(callback.CallbackError):
+        record(key, pub, verified, **{field: bad})
+    assert not audit.chain_path("eng-1").exists()
+
+
+def test_the_fields_are_exactly_the_named_ones():
+    assert callback.FIELDS == ("confirmed_by", "title", "called_by", "number", "published_at", "when", "channel", "outcome")
+    assert callback.validate(FIELDS) == FIELDS
+    for good in ("+44 (0)20 7946 0000", "555.0100", "+1-555-0100"):
+        callback.validate(FIELDS | {"number": good})
+    for channel in ("voice", "video", "in_person", "other"):
+        callback.validate(FIELDS | {"channel": channel})
+    callback.validate(FIELDS | {"when": "2026-10-12T04:30:00-05:00", "outcome": "not_confirmed"})
+    with pytest.raises(callback.CallbackError, match="missing"):
+        callback.validate({k: v for k, v in FIELDS.items() if k != "title"})
+    with pytest.raises(callback.CallbackError, match="unknown"):
+        callback.validate(FIELDS | {"note": "x"})
+    with pytest.raises(callback.CallbackError, match="number"):
+        callback.validate(FIELDS | {"number": 5550100})
+
+
+def test_a_callback_outside_letter_mode_is_refused(tmp_path):
+    sc = {**letter(targets=("10.20.0.0/24",)), "authorization": {"mode": "self_owned", "owner_statement": "mine", "owned": [{"range": "10.20.0.0/24", "statement": "home lab"}]}}
+    path, key, pub = signed(tmp_path, sc)
+    verified = scope.verify(path, pub)
+    with pytest.raises(callback.CallbackError, match="only in letter mode"):
+        record(key, pub, verified)
+    path, key, pub = signed(tmp_path, letter(), name="letter.yaml")
+    verified = scope.verify(path, pub)
+    with pytest.raises(callback.CallbackError, match="'eng-1', not 'eng-2'"):
+        callback.record("eng-2", "op", key, pub, verified_scope=verified, fields=FIELDS)
+    assert not audit.chain_path("eng-1").exists() and not audit.chain_path("eng-2").exists()
+    assert callback.standing([], {**verified, "authorization": {"mode": "internal"}}, pub) is None
+
+
+def test_knight_authorize_callback_end_to_end(tmp_path, capsys):
+    path, key, pub = signed(tmp_path, letter())
+    flags = ["--confirmed-by", FIELDS["confirmed_by"], "--title", FIELDS["title"], "--called-by", FIELDS["called_by"], "--number", FIELDS["number"],
+             "--published-at", FIELDS["published_at"], "--when", FIELDS["when"], "--channel", "voice"]
+    argv = ["authorize", "callback", str(path), "--pub", str(pub), "--key", str(key), *flags]
+    assert cli.main([*argv, "--outcome", "confirmed"]) == 0
+    out = capsys.readouterr().out
+    verified = scope.verify(path, pub)
+    state = callback.standing(audit.entries("eng-1"), verified, pub)
+    assert state["confirmed"] is True
+    assert f"recorded the phone callback for eng-1 at audit chain entry {state['entry']}" in out and "signed with the key file" in out
+    assert authorize.summary_sha256(verified)[:16] in out
+    # A bad field is refused before anything is signed.
+    assert cli.main([*argv[:-2], "--channel", "email", "--outcome", "confirmed"]) == 2
+    assert "channel" in capsys.readouterr().err
+    assert cli.main([*argv, "--outcome", "not_confirmed"]) == 0
+    assert "did not confirm" in capsys.readouterr().out
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False

@@ -194,6 +194,7 @@ PROPERTIES: dict[str, Property] = {
         not v["allow"] or osint(c) or ref._mode(c["scope"]) not in ("internal", "letter") or ref.proof_fits_class(c["scope"], c["input"], call_class(c["input"]), TOOLS)
     ),
     "allow_means_technique_listed": lambda c, v: not v["allow"] or osint(c) or ref.technique_ok(c["scope"], c["input"], call_class(c["input"])),
+    "allow_in_letter_mode_means_callback_confirmed": lambda c, v: not v["allow"] or osint(c) or ref.letter_authority_ok(c["scope"]),
 }
 
 
@@ -460,6 +461,11 @@ AUTHORITY_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
         drop_between(["\tfamily_ok"], ["\ttechnique_ok"], ["\treplay_ok"]),
         ("allow_means_technique_listed", "allow_means_no_reason"),
     ),
+    # Anchored on the rule above it, since the stand-ins before it anchor family_ok, technique_ok and replay_ok.
+    "letter mode allowed with no confirmed phone callback": (
+        drop_between(["\tipv6_targets_narrow"], ["\tletter_authority_ok"], ["\tfamily_ok"]),
+        ("allow_in_letter_mode_means_callback_confirmed", "allow_means_no_reason"),
+    ),
 }
 
 # What the letter and internal mode cases reach on the gate, about half of what the seed gives, so a change to the
@@ -620,7 +626,7 @@ def ipv6_cases() -> list[dict[str, Any]]:
             if mode == "internal":
                 sc["authorization"].update({"mode": "internal", "approver": "ciso", "ticket": "SEC-1", "admin_ranges": change.get("admin_ranges", [])})
             elif mode == "letter":
-                sc["authorization"].update({"mode": "letter", "letter_sha256": "ef" * 32})
+                sc["authorization"].update({"mode": "letter", "letter_sha256": "ef" * 32, "authority_check": dict(generator.CONFIRMED)})
                 sc["techniques"] = list(generator.TECHNIQUES)
             for a in IPV6_ADDRESSES:
                 # A name's answer is of the family the call names, so an IPv6 answer comes with address_family 6.

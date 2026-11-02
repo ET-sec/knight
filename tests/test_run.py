@@ -5672,16 +5672,17 @@ def test_a_call_killed_by_a_stale_proof_is_halted_with_that_cause(tmp_path, home
     # the tool returns, and the call is halted with the cause. The renewal runs while the tool runs, at the due
     # recheck, with no resolver answering through every retry.
     from knight import dispatch
-    from test_authorize import CALL, LAB, _outage_prover, lab_letter, on_the_clock, rec, value, write_scope
+    from test_authorize import CALL, LAB, _outage_prover, confirm, lab_letter, on_the_clock, rec, value, write_scope
 
     sc = lab_letter()
     path, pub = write_scope(tmp_path, sc)
     verified = scope.verify(path, pub)
     sealed.key(verified["engagement"], verified)
+    confirm(pub, verified)
     world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
     on_the_clock(monkeypatch, lambda: world.clock[0])
     outage: set[str] = set()
-    prover = _outage_prover(world, outage)
+    prover = _outage_prover(world, outage, public_key=pub)
 
     def wait(self, seconds):
         world.clock[0] += timedelta(seconds=seconds)

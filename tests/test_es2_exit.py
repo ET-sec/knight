@@ -13,12 +13,15 @@ Each test failed before the fix, on the gate's or the HTTPS client's answer.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from opabin import needs_opa
 from test_authorize import (
     LABEL,
     RDAP,
     admin_file,  # noqa: F401  (a fixture)
+    confirm,
     internal_scope,
     letter,
     on_the_clock,
@@ -59,6 +62,15 @@ def signed_for(call: dict) -> dict:
 def verified(tmp_path, sc: dict) -> dict:
     path, pub = write_scope(tmp_path, sc)
     return scope.verify(path, pub)
+
+
+def confirmed(tmp_path, sc: dict) -> tuple[dict, Path]:
+    """The verified scope and the operator's public key; in letter mode the signed phone callback is recorded first (decision 0030)."""
+    path, pub = write_scope(tmp_path, sc)
+    checked = scope.verify(path, pub)
+    if checked["authorization"]["mode"] == "letter":
+        confirm(pub, checked)
+    return checked, pub
 
 
 @needs_opa
@@ -138,10 +150,10 @@ def test_a_literal_metadata_address_is_refused_in_every_mode(tmp_path, monkeypat
     # list either range, so there the list's refusal stands beside that one. The run loop's literal screen refuses
     # both addresses too, before any claim.
     admin_file.write_text('[internal]\nranges = ["169.254.169.0/24", "100.100.100.0/24"]\n')
-    checked_scope = verified(tmp_path, metadata_scope(mode))
+    checked_scope, pub = confirmed(tmp_path, metadata_scope(mode))
     world = World()
     on_the_clock(monkeypatch, lambda: world.clock[0])
-    prover = world.prover()
+    prover = world.prover(public_key=pub)
     for address, (entry, row, kind) in METADATA.items():
         for target in (address, f"::ffff:{address}"):
             never = f'target "{target}" is in {row} on the never-connect list, which no target can be; Knight does not connect to it'
@@ -165,10 +177,10 @@ def test_an_unsigned_zone_proof_never_opens_exploit_or_capture(tmp_path, monkeyp
     # only. The same calls on a DNSSEC validated zone's proof are allowed, so the strength is the one difference.
     targets = ("app.example.test", "unsigned.test")
     sc = {**letter(targets=targets), "capture": list(targets)}
-    checked_scope = verified(tmp_path, sc)
+    checked_scope, pub = confirmed(tmp_path, sc)
     world = World({rec(t): [value(sc)] for t in targets})
     on_the_clock(monkeypatch, lambda: world.clock[0])
-    prover = world.prover()
+    prover = world.prover(public_key=pub)
     for target in targets:
         checked = prover.attach(checked_scope, target)
         strength = checked["authorization"]["domain_proofs"][target]["strength"]

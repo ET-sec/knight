@@ -1170,7 +1170,7 @@ def _execute(
     # runtime entry names the class the call ran under (runc when the profile names none).
     gate_class = {"isolation": prof.isolation} if "isolation" in prof.data else {}
     # The gate has no network, so the harness checks the owner's proof and hands the gate the result.
-    prover = prover or authorize.Prover()
+    prover = prover or authorize.Prover(public_key=public_key)
     verified_scope = prover.attach(verified_scope, call["target"])
 
     # The containers of the lookup or the tool last started, named here so a call that may still run can name them.

@@ -747,7 +747,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     running = decision.claimed_work(entries)
     if running:
         raise PlanError(running)
-    prover = authorize.Prover()
+    prover = authorize.Prover(public_key=pub)
     if prover.internal(verified):
         # The administrator's list goes into the chain when it changed, before the plan reads the chain's head, so
         # the preflight's own reading never makes this plan stale (decision 0030).

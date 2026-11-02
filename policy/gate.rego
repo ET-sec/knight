@@ -55,6 +55,7 @@ checks_but_approval if {
 	ipv6_space_ok
 	carried_ok
 	ipv6_targets_narrow
+	letter_authority_ok
 	family_ok
 	technique_ok
 	replay_ok
@@ -1436,6 +1437,33 @@ techniques_text := concat(", ", listed_techniques) if count(listed_techniques) >
 
 techniques_text := "no technique" if count(listed_techniques) == 0
 
+# --- the signer's authority, confirmed by phone ------------------------------
+
+# In letter mode the operator calls the client back on a number the client
+# publishes and records the answer, signed with the operator's key, in the
+# audit chain (knight authorize callback, decision 0030, OQ6). The harness
+# reads the chain and writes what it found under authorization.authority_check,
+# which a scope file can never set (scope.HARNESS_FIELDS). A letter mode call
+# runs only while a confirmed record for the scope's summary stands. Other modes
+# need none, and admin mode waives nothing here.
+letter_authority_ok if object.get(auth, "mode", null) != "letter"
+
+letter_authority_ok if {
+	auth.mode == "letter"
+	auth.authority_check.confirmed == true
+}
+
+authority_unconfirmed if {
+	auth.mode == "letter"
+	not letter_authority_ok
+}
+
+# Why the harness found no confirmed record; a value it did not write says nothing.
+authority_reason := r if {
+	r := auth.authority_check.reason
+	is_string(r)
+} else := "Knight did not look for one"
+
 # --- reasons, for the decision record --------------------------------------
 
 deny contains msg if {
@@ -1830,6 +1858,13 @@ run_wide if {
 	techniques_unsound
 }
 
+# No confirmed phone callback is the run's, never a target's, and fails every
+# call alike, so it never counts toward the injection pause.
+run_wide if {
+	not osint_call
+	authority_unconfirmed
+}
+
 deny contains msg if {
 	present("target")
 	target_is_decoy
@@ -1951,6 +1986,12 @@ deny contains msg if {
 	is_array(data.scope.techniques)
 	not call_technique in data.scope.techniques
 	msg := sprintf("the client's rules of engagement allow %s; this call is %s", [techniques_text, call_technique])
+}
+
+deny contains msg if {
+	not osint_call
+	authority_unconfirmed
+	msg := sprintf("letter mode needs a phone callback record, signed with the operator's key, that confirms the signer's authority for this scope's summary: %s; record one with knight authorize callback", [authority_reason])
 }
 
 deny contains msg if {

@@ -178,7 +178,7 @@ def execute_many(
     interrupted: list[str] = []
     engagement = str(verified_scope.get("engagement", ""))
     run_ids = {str(c.get("run_id")) for c in calls}
-    prover = prover or authorize.Prover()
+    prover = prover or authorize.Prover(public_key=public_key)
     cred = credential.RunCredential(engagement, run_ids, recheck or (lambda: verified_scope), verified_scope) if calls and engagement else None
     if cred is not None:
         # A call that sees an owner's proof stop holding revokes the credential, so no worker starts another call.

@@ -10,7 +10,7 @@ Many organizations publish a `security.txt` file at `https://<host>/.well-known/
 
 ## How Knight verifies it
 
-It only reads and records. The file must be served as `text/plain`, and an `Expires` without a time zone counts as invalid. The operator records the confirmation (who, when, by what channel) in the engagement worksheet.
+It only reads and records. The file must be served as `text/plain`, and an `Expires` without a time zone counts as invalid. The operator records the reply (who confirmed, who called, the number and where it is published, when, by what channel, and the outcome) with `knight authorize callback`, which signs it into the engagement's audit chain; in `letter` mode Knight runs no call until a record for the scope's summary confirms the signer's authority.
 
 ## What leaves the machine
 

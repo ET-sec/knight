@@ -1011,6 +1011,16 @@ def test_only_refused_calls_naming_the_plan_are_exempt(home):
     assert [e["seq"] for e in decision.moved(entries, None, entries[0])] == [1]
 
 
+def test_an_authority_check_makes_a_plan_stale(home):
+    # Decision 0030, OQ6: a phone callback recorded after a plan, confirming or withdrawing the signer's authority, is
+    # a new fact, so the plan made before it is stale and is made again.
+    from knight import callback
+
+    entries = _chain(("plan", {"sha256": "a" * 64}), (callback.KIND, {"fields": {"outcome": "not_confirmed"}}))
+    assert callback.KIND not in decision.NO_FACT
+    assert [e["kind"] for e in decision.moved(entries, None, entries[0])] == ["authority_check"]
+
+
 def test_passkey_bookkeeping_does_not_make_a_plan_stale(home):
     entries = _chain(("plan", {"sha256": "a" * 64}), ("approver_added", {}), ("passkey_policy", {}), ("passkey_policy_changed", {}), ("passkey_fresh_engagement", {}), ("passkey_pin_moved", {}), ("passkey_pin_dropped", {}), ("halt", {}))
     assert [e["kind"] for e in decision.moved(entries, None, entries[0])] == ["halt"]
@@ -1064,6 +1074,8 @@ def test_a_planned_call_with_an_owners_proof_check_is_still_current(home, tmp_pa
     # A letter mode scope refuses file custody, so the engagement's key is made under passphrase custody first, as the
     # operator would before its first run (decision 0022); the evidence_key entry changes no fact either.
     sealed.key("lab-001", {"authorization": auth})
+    # Letter mode also needs the signed phone callback for the scope's summary, recorded before the plan is made.
+    ta.confirm(keys[1], scope.verify(signed(tmp_path, keys, authorization=auth, techniques=ta.TECHNIQUES), keys[1]))
     path, doc, calls = planned(tmp_path, keys, capsys, authorization=auth, techniques=ta.TECHNIQUES)
     result = run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
     assert result.status == "done", result.reasons

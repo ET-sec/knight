@@ -89,6 +89,8 @@ Pick one. The gate refuses a scope whose proof for the chosen mode is missing.
 | `internal` | An in-house team testing its own organization | Who approved the test, and what is the change or engagement ticket id? For a target or address outside the private ranges and the administrator's list, the owner's proof that mode `letter` needs (section 4). | `authorization.mode: internal`, `authorization.approver`, `authorization.ticket`, and `authorization.token` for any target outside them |
 | `self_owned` | An individual testing systems they own, or the bundled lab | What is your ownership statement? Which private ranges do you own, each with its own statement? | `authorization.mode: self_owned`, `authorization.owner_statement`, `authorization.owned` |
 
+In `letter` mode the operator also calls the client back on a number the client publishes, never one from the letter or its sender, to confirm the signer's authority, and records the answer with `knight authorize callback SCOPE --pub ... --key ...` and the fields of the letter's phone callback table. Knight refuses every letter mode call until the newest such record for the signed scope confirms it, so record it again after the scope changes. The record is kept in the audit chain, not in the scope file.
+
 In `self_owned` mode every target must be loopback, a `*.lab.test` host from the bundled lab, or a private range no larger than a /24 (IPv4) or /120 (IPv6) listed under `authorization.owned` with its own statement. A private address on its own is not treated as owned.
 
 Do not write `authorization.signature_verified` in the file. The harness sets it after it checks the operator's signature.
@@ -109,6 +111,7 @@ The schema accepts these today and the gate does not read them yet. Answer them 
 
 ## 11. Review
 
+- [ ] In `letter` mode, `knight authorize check` shows a confirmed phone callback for this scope.
 - [ ] Every target appears in schedule A of the authorization letter, or in schedule A of the [internal approval](internal-approval.md), or is self owned as defined above.
 - [ ] Every exclusion and decoy is listed, with addresses for hostnames.
 - [ ] The window matches the rules of engagement.
