@@ -467,7 +467,7 @@ def test_the_callback_docs_say_when_a_withdrawal_holds_and_what_is_checked() -> 
     gap, effect, closed = _row_with(rows, "Knight cannot prove a letter is real")
     assert "passkey must sign" not in effect
     for phrase in ("only then, when it writes the record", "ed25519 signature alone", "slice 3B pull request 2",
-                   "any summary of the same engagement and letter", "a future one included", "knight.authority_check.v1"):
+                   "any summary of the same engagement and letter", "a future one included", "knight.authority_check.v2"):
         assert phrase in effect, f"the letter row does not say {phrase!r}"
     gap, effect, closed = _row_with(rows, "withdrawn phone callback")
     for phrase in ("for every summary the run's calls used", "signed again with another summary", "`summary_sha256`",
@@ -779,3 +779,51 @@ def test_limitations_says_a_paused_call_whose_guard_may_still_stand_is_refused_a
         assert part in effect, part
     assert closed.startswith("Accepted"), closed
     assert not re.findall(r"\d+\.\d+ seconds", effect)
+
+
+def test_the_callback_docs_say_the_personal_fields_are_sealed() -> None:
+    """The pages say the callback's personal fields are sealed under the
+    engagement key and erased at close while the record still decides, that `knight authorize check` says where they
+    stand, that the key is made before the call, and that a record in the old format counts for nothing. Failed before:
+    the callback data row said the fields are not sealed and sealing them is not scheduled, and the scope page said they
+    stay in the audit chain after close."""
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "officer's name")
+    assert "They are not sealed" not in effect and "not scheduled" not in closed
+    for phrase in ("only in one object sealed to the engagement's evidence key", "salted", "still decides",
+                   "`knight authorize check` says whether they are sealed, missing or erased", "`knight evidence migrate`",
+                   "`knight.authority_check.v1`", "counts for nothing", "never migrated", "No command shows the opened details yet"):
+        assert phrase in effect, f"the callback data row does not say {phrase!r}"
+    assert "slice 3A pull request 3" in closed and "owner decision B" in closed
+    gap, effect, closed = _row_with(rows, "Knight cannot prove a letter is real")
+    assert '`"kind": "knight.authority_check.v2"`' in effect and "knight.authority_check.v1" not in effect
+
+    scope_md = (ROOT / "docs" / "scope.md").read_text()
+    assert "stay in the audit chain as entered" not in scope_md
+    for phrase in ('`"kind": "knight.authority_check.v2"`', "sealed under the engagement's evidence key", "sealed, missing or erased",
+                   "`knight evidence migrate` first", "counts for nothing: record the call again"):
+        assert phrase in scope_md, phrase
+    threat = (ROOT / "docs" / "threat-model.md").read_text()
+    row = next(line for line in threat.splitlines() if "`letter_authority_ok`" in line and line.startswith("| Spoofing"))
+    for phrase in ('`"kind": "knight.authority_check.v2"`', "sealed under the engagement's evidence key", "salted SHA-256",
+                   "`test_a_record_in_the_v1_format_counts_for_nothing`", "`test_the_officer_fields_never_reach_the_chain`"):
+        assert phrase in row, phrase
+    kit = (ROOT / "templates" / "README.md").read_text()
+    step = next(line for line in kit.splitlines() if line.startswith("6. "))
+    assert "`knight evidence migrate" in step and step.index("knight evidence migrate") < step.index("knight authorize callback")
+
+    decisions = ROOT / "docs" / "decisions"
+    adr = (decisions / "0030-authority-and-policy.md").read_text()
+    status = next(line for line in adr.splitlines() if line.startswith("Status: "))
+    assert "owner decision B" in status and "slice 3A pull request 3" in status
+    item = next(line for line in adr.splitlines() if line.startswith("17. "))
+    assert '`"kind": "knight.authority_check.v1"`' in item and item.endswith("Amended by owner decision B, 2026-11-02: see the note of that date.")
+    notes = adr.split("## Notes", 1)[1]
+    note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-02:")]
+    assert len(note) == 1, "ADR 0030 holds no single note of 2026-11-02"
+    for phrase in ("item 17", '`"kind": "knight.authority_check.v2"`', "`personal_sha256`", "sealed to the engagement's evidence key",
+                   "`knight evidence migrate`", "counts for nothing", "never migrated", "sealed, missing or erased"):
+        assert phrase in note[0], phrase
+    index = (decisions / "README.md").read_text()
+    row = next(line for line in index.splitlines() if line.startswith("| [0030](0030-authority-and-policy.md) |"))
+    assert "slice 3A pull request 3 (note of 2026-11-02)" in row

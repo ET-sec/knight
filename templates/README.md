@@ -32,7 +32,7 @@ Every template leaves governing law and jurisdiction blank as [governing law: __
 3. Rules of engagement and data handling, agreed and signed.
 4. Authorization letter, signed by someone with authority over every target, or the internal approval for an in-house test.
 5. `knight init` builds the scope file from the worksheet, with a fresh token from `knight authorize token`. The operator signs it.
-6. In mode `letter`, `knight authorize record` prints the DNS record (or the well-known file line) for each target, and the client publishes it. `knight authorize check` confirms it and prints the confirmation message the operator sends through the client's published contact. The operator calls the client back on a number the client publishes and records the call with `knight authorize callback`; `knight authorize check` must show a confirmed callback before any letter mode call runs.
+6. In mode `letter`, `knight authorize record` prints the DNS record (or the well-known file line) for each target, and the client publishes it. `knight authorize check` confirms it and prints the confirmation message the operator sends through the client's published contact. The operator makes the engagement's evidence key with `knight evidence migrate <engagement> --scope <scope> --pub <key>`, since the call's personal details are sealed under it, then calls the client back on a number the client publishes and records the call with `knight authorize callback`; `knight authorize check` must show a confirmed callback before any letter mode call runs.
 7. The engagement runs.
 8. Cleanup attestation, then the findings report.
 
