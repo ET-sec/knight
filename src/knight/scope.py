@@ -214,26 +214,39 @@ def _count(n: int) -> str:
     return f"{n:,} addresses" if n <= 2**32 else f"2^{n.bit_length() - 1} addresses"
 
 
+def _special(net: addresses.Network) -> bool:
+    """Whether a range lies wholly inside the gate's special_ranges, which addresses.NON_GLOBAL_V4 and V6 copy.
+
+    The rows are merged first, so a range spanning two adjacent rows counts.
+    For IPv6, everything outside global unicast, 2000::/3, is reserved and so
+    special too, as addresses.special_row reads it.
+    """
+    if net.version == 6 and not net.overlaps(addresses.UNICAST_V6):
+        return True
+    rows = addresses.NON_GLOBAL_V4 if net.version == 4 else addresses.NON_GLOBAL_V6
+    return any(net.subnet_of(row) for row in ipaddress.collapse_addresses(rows))  # type: ignore[arg-type]
+
+
 def target_lines(scope: dict[str, Any]) -> list[str]:
     """One line per address or range under `targets`, for a person signing with the key file alone (GA-236).
 
     Each line gives the address count, `public` or `private`, `wider than /16`
     for IPv4 or `wider than /48` for IPv6, and the never-connect rows it sits
-    in or holds. Private means wholly inside the ranges an operator may attest
-    on its own word (addresses.ATTEST_ONLY, the gate's attest_only_ranges);
-    anything else is public, and its owner's proof must be tied to it. A
-    hostname gets no line. Nothing here touches the network or a registry.
+    in or holds. Private means wholly inside special-purpose space that is not
+    globally routable (`_special`); a range that holds any global address is
+    public. A hostname gets no line, and targets that are not a list get none.
+    Nothing here touches the network or a registry.
     """
-    lines = []
-    for entry in scope.get("targets") or []:
+    targets = scope.get("targets")
+    lines: list[str] = []
+    for entry in targets if isinstance(targets, list) else []:
         if not isinstance(entry, str):
             continue
         try:
             net = ipaddress.ip_network(addresses.canonical(entry.lower().rstrip(".")), strict=False)
         except (ValueError, addresses.AddressError):
             continue
-        private = any(net.version == b.version and net.subnet_of(b) for b in addresses.ATTEST_ONLY)  # type: ignore[arg-type]
-        flags = [_count(net.num_addresses), "private" if private else "public"]
+        flags = [_count(net.num_addresses), "private" if _special(net) else "public"]
         widest = 16 if net.version == 4 else 48
         if net.prefixlen < widest:
             flags.append(f"wider than /{widest}")

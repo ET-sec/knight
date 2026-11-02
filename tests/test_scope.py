@@ -538,23 +538,25 @@ def test_signing_with_the_key_file_prints_the_summary(lab, keys, capsys, monkeyp
 
 
 def test_a_public_range_is_flagged_when_signing(lab, keys, capsys):
-    _with_targets(lab, ["juice-shop.lab.test", "203.0.113.0/24", "10.0.0.0/8"])
+    _with_targets(lab, ["juice-shop.lab.test", "203.0.113.0/16", "10.0.0.0/8"])
     out = _sign_out(lab, keys, capsys)
-    assert out[1:3] == ["target 203.0.113.0/24: 256 addresses, public", "target 10.0.0.0/8: 16,777,216 addresses, private, wider than /16"]
+    assert out[1:3] == ["target 203.0.113.0/16: 65,536 addresses, public", "target 10.0.0.0/8: 16,777,216 addresses, private, wider than /16"]
     assert out[3].startswith("signed ")
-    # Public is any address an operator may not attest on its own word (the gate's attest-only ranges); a name gets no line.
-    # A range with host bits set is read as the network that holds it, and printed as written.
+    # Public is any range that holds a globally routable address; private is a range wholly inside special-purpose
+    # space (addresses.NON_GLOBAL_V4 and NON_GLOBAL_V6). A name gets no line. A range with host bits set is read as
+    # the network that holds it, and printed as written.
     assert scope.target_lines({"targets": [
         "juice-shop.lab.test", "203.0.113.7", "10.1.2.3", "100.64.0.0/10", "203.0.113.0/16", "203.0.113.0/15",
-        "2001:db8::/48", "2001:db8::/47", "fd12:3456::/32", "10.0.0.0/7", 7,
+        "2001:db8::/48", "2001:db8::/47", "2001:db8::/31", "fd12:3456::/32", "10.0.0.0/7", 7,
     ]}) == [
-        "target 203.0.113.7: 1 address, public",
+        "target 203.0.113.7: 1 address, private",
         "target 10.1.2.3: 1 address, private",
         "target 100.64.0.0/10: 4,194,304 addresses, private, wider than /16, holds addresses on the never-connect list (a cloud metadata address)",
         "target 203.0.113.0/16: 65,536 addresses, public",
         "target 203.0.113.0/15: 131,072 addresses, public, wider than /16",
-        "target 2001:db8::/48: 2^80 addresses, public",
-        "target 2001:db8::/47: 2^81 addresses, public, wider than /48",
+        "target 2001:db8::/48: 2^80 addresses, private",
+        "target 2001:db8::/47: 2^81 addresses, private, wider than /48",
+        "target 2001:db8::/31: 2^97 addresses, public, wider than /48",
         "target fd12:3456::/32: 2^96 addresses, private, wider than /48",
         "target 10.0.0.0/7: 33,554,432 addresses, public, wider than /16",
     ]
@@ -564,16 +566,119 @@ def test_a_public_range_is_flagged_when_signing(lab, keys, capsys):
 def test_a_range_on_the_never_connect_list_is_flagged(lab, keys, capsys):
     _with_targets(lab, ["169.254.169.254"])
     out = _sign_out(lab, keys, capsys)
-    assert out[1] == "target 169.254.169.254: 1 address, public, on the never-connect list (link-local)"
+    assert out[1] == "target 169.254.169.254: 1 address, private, on the never-connect list (link-local)"
     lines = scope.target_lines({"targets": ["127.0.0.1", "169.254.0.0/16", "fd00:ec2::254", "169.254.0.0/4", "203.0.113.7"]})
     assert lines == [
         "target 127.0.0.1: 1 address, private, on the never-connect list (loopback)",
-        "target 169.254.0.0/16: 65,536 addresses, public, on the never-connect list (link-local)",
+        "target 169.254.0.0/16: 65,536 addresses, private, on the never-connect list (link-local)",
         "target fd00:ec2::254: 1 address, private, on the never-connect list (a cloud metadata address)",
         "target 169.254.0.0/4: 268,435,456 addresses, public, wider than /16, holds addresses on the never-connect list "
         "(link-local, a cloud metadata address)",
-        "target 203.0.113.7: 1 address, public",
+        "target 203.0.113.7: 1 address, private",
     ]
     # One address carries the kind addresses.never_kind names for it.
     for address in ("127.0.0.1", "fd00:ec2::254"):
         assert f"({addresses.never_kind(address)})" in scope.target_lines({"targets": [address]})[0]
+
+
+# 3A/10 repair: private means wholly inside special-purpose space that is not globally routable, the gate's
+# special_ranges as addresses.NON_GLOBAL_V4 and NON_GLOBAL_V6 copy them; a range touching global space reads public.
+# Failed before: private meant the ranges an operator may attest on its own word, so link-local, the documentation
+# ranges and the other special-purpose blocks read public.
+def test_link_local_reads_private_and_keeps_its_never_connect_flag():
+    assert scope.target_lines({"targets": ["169.254.169.254", "fe80::1"]}) == [
+        "target 169.254.169.254: 1 address, private, on the never-connect list (link-local)",
+        "target fe80::1: 1 address, private, on the never-connect list (link-local)",
+    ]
+
+
+def test_private_loopback_cgnat_and_unique_local_ranges_read_private():
+    assert scope.target_lines({"targets": ["192.168.1.0/24", "127.0.0.0/8", "100.64.0.0/16", "fd00::/8", "198.18.0.0/15"]}) == [
+        "target 192.168.1.0/24: 256 addresses, private",
+        "target 127.0.0.0/8: 16,777,216 addresses, private, wider than /16, on the never-connect list (loopback)",
+        "target 100.64.0.0/16: 65,536 addresses, private",
+        "target fd00::/8: 2^120 addresses, private, wider than /48, holds addresses on the never-connect list (a cloud metadata address)",
+        "target 198.18.0.0/15: 131,072 addresses, private, wider than /16",
+    ]
+
+
+def test_a_range_touching_global_space_reads_public():
+    # 10.0.0.0/7 holds the global /8 after 10.0.0.0/8, 2001:db8::/31 holds 2001:db9::/32 and ::/0 holds all of global unicast.
+    assert scope.target_lines({"targets": ["10.0.0.0/7", "203.0.113.0/23", "2001:db8::/31", "::/0"]}) == [
+        "target 10.0.0.0/7: 33,554,432 addresses, public, wider than /16",
+        "target 203.0.113.0/23: 512 addresses, public",
+        "target 2001:db8::/31: 2^97 addresses, public, wider than /48",
+        "target ::/0: 2^128 addresses, public, wider than /48, holds addresses on the never-connect list "
+        "(unspecified, loopback, link-local, site-local, multicast, a cloud metadata address, AS112 anycast)",
+    ]
+
+
+def test_a_documentation_range_reads_private_since_it_is_special_purpose_space():
+    assert scope.target_lines({"targets": ["203.0.113.0/24", "192.0.2.10", "2001:db8::/32"]}) == [
+        "target 203.0.113.0/24: 256 addresses, private",
+        "target 192.0.2.10: 1 address, private",
+        "target 2001:db8::/32: 2^96 addresses, private, wider than /48",
+    ]
+
+
+# 3A/10 repair: the scope that signs is the scope that was shown. Failed before: _sign printed the summary of one
+# read and scope.sign signed whatever its own read found, so a file swapped between the two was signed unseen.
+def _swap_then_sign(monkeypatch, targets):
+    real = scope.sign
+
+    def swap(path, *args, **kwargs):
+        _with_targets(path, targets)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(scope, "sign", swap)
+
+
+def test_a_scope_swapped_after_its_summary_is_shown_is_not_signed(lab, keys, capsys, monkeypatch):
+    _swap_then_sign(monkeypatch, ["203.0.113.0/16"])
+    shown = scope.summary(scope.load(lab))
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert out.out.splitlines()[0] == shown
+    assert out.err.startswith(f"refuse: {lab} changed while it was signed")
+    assert not scope.signature_path(lab).exists() and not scope.passkey_path(lab).exists()
+
+
+def test_a_swap_puts_back_a_signature_that_was_there_before(lab, keys, capsys, monkeypatch):
+    _sign_out(lab, keys, capsys)
+    before = scope.signature_path(lab).read_bytes()
+    original = lab.read_text()
+    _swap_then_sign(monkeypatch, ["203.0.113.0/16"])
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    assert scope.signature_path(lab).read_bytes() == before
+    # The old signature covers the scope it was made for, and the swapped file fails it.
+    with pytest.raises(scope.ScopeError, match="does not match"):
+        scope.verify(lab, keys[1])
+    lab.write_text(original)
+    scope.verify(lab, keys[1])
+
+
+# 3A/10 repair: a scope with a malformed field shows no summary and goes to scope.sign as it is. Failed before: the
+# summary iterated `targets: 5` and knight scope sign ended in a TypeError traceback.
+def test_a_scope_whose_targets_is_not_a_list_shows_no_summary(lab, keys, capsys):
+    _with_targets(lab, 5)
+    assert _sign_out(lab, keys, capsys) == [f"signed {lab}; signature in {scope.signature_path(lab)}"]
+    # scope.sign signs any canonical bytes; the schema check in verify is what refuses the scope.
+    with pytest.raises(scope.ScopeError, match="targets: expected array"):
+        scope.verify(lab, keys[1])
+    assert scope.target_lines({"targets": 5}) == [] and scope.target_lines({"targets": "10.0.0.1"}) == []
+
+
+# 3A/10 repair: an unreadable pin prints nothing, and scope.sign refuses it with its own message.
+def test_an_unreadable_pin_prints_no_summary_and_sign_refuses(lab, keys, capsys, monkeypatch):
+    def unreadable(engagement):
+        raise passkey.PasskeyError(f"the pin for {engagement} cannot be read")
+
+    monkeypatch.setattr(passkey, "pinned", unreadable)
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == f"refuse: the pin for {scope.load(lab)['engagement']} cannot be read\n"
+    assert not scope.signature_path(lab).exists()

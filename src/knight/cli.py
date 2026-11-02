@@ -226,15 +226,42 @@ def _signer(args: argparse.Namespace):
 def _sign(args: argparse.Namespace) -> int:
     # With no passkey listed or pinned, no authenticator shows the summary, so it is printed here first, with a line
     # for each address target. It asks nothing and leaves what is signed to scope.sign.
-    doc = scope.load(Path(args.scope))
+    path = Path(args.scope)
+    doc = scope.load(path)
     try:
         alone = not passkey.approvers(doc) and passkey.pinned(str(doc.get("engagement"))) is None
     except passkey.PasskeyError:
         alone = False  # scope.sign refuses an unreadable pin with its own message
+    shown = None
     if alone:
-        print("\n".join(t(line) for line in [scope.summary(doc), *scope.target_lines(doc)]))
-    out = scope.sign(Path(args.scope), Path(args.key), _signer(args), change_approvers=args.change_approvers)
-    extra = scope.passkey_path(Path(args.scope))
+        try:
+            lines = [scope.summary(doc), *scope.target_lines(doc)]
+            shown = scope.canonical_bytes(doc)
+        except (TypeError, AttributeError, ValueError, scope.ScopeError):
+            # A malformed field, such as targets that are not a list, shows nothing. scope.sign gets the file as it
+            # is, and refuses it with its own message or signs it for verify's schema check to refuse.
+            shown = None
+        else:
+            print("\n".join(t(line) for line in lines))
+    # scope.sign reads the file again, so what it signed is held to what was shown: the file is read once more after
+    # sign returns, and on a change what sign wrote is undone, a file it made removed and a file it replaced put back.
+    written = (scope.signature_path(path), scope.passkey_path(path)) if shown is not None else ()
+    before = {p: p.read_bytes() if p.exists() else None for p in written}
+    out = scope.sign(path, Path(args.key), _signer(args), change_approvers=args.change_approvers)
+    if shown is not None:
+        try:
+            same = scope.canonical_bytes(scope.load(path)) == shown
+        except scope.ScopeError:
+            same = False
+        if not same:
+            for p, old in before.items():
+                if old is None:
+                    p.unlink(missing_ok=True)
+                else:
+                    p.write_bytes(old)
+            raise scope.ScopeError(f"{path} changed while it was signed, so what was signed may not be the scope shown above; "
+                                   "its signature is withdrawn, check the file and sign it again")
+    extra = scope.passkey_path(path)
     print(f"signed {args.scope}; signature in {out}" + (f", passkey signature in {extra}" if extra.exists() else ""))
     return 0
 
