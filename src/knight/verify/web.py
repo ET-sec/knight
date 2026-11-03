@@ -10,7 +10,8 @@ verdict carries it.
 
 `replayable(finding)` says why a finding cannot be judged (no row for its
 rule, a variant or scheme the row does not judge, another source or method,
-a path the parser cut, a loot placeholder) or returns None. `judge(finding,
+a path the parser cut, a path the replay tool would refuse, a loot
+placeholder) or returns None. `judge(finding,
 responses)` reads the records parse.replay_v1 made of one replay call's
 three sends and returns a Verdict:
 
@@ -57,6 +58,10 @@ ROW_KEYS = {"alert_refs", "criteria", "markers"}
 ROW_OPTIONAL = {"schemes", "only_without_evidence"}
 HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9a-z-]{1,256}$")  # an HTTP token (RFC 9110), lowercase
 STATUS = re.compile(r"^[1-5][0-9x][0-9x]$")
+# Copies of replay/replay.py PATH and MAX_PATH: the tool is standard library only and runs in its own image, so it is
+# never imported here, and tests/test_verify.py holds the two to the same answers.
+ORIGIN_FORM = re.compile(r"/(?!/)[\x21\x22\x24-\x5b\x5d-\x7e]*")
+MAX_PATH = 1024
 
 
 class Table(NamedTuple):
@@ -277,6 +282,9 @@ def replayable(finding: Mapping[str, Any]) -> str | None:
         return f"it was seen with method {loc['method']}, and only GET and HEAD are replayed"
     if loc.get("path_truncated"):
         return "its path was cut short by the parser, so the request ZAP sent is not known whole"
+    path = loc["path"]
+    if not isinstance(path, str) or len(path) > MAX_PATH or not ORIGIN_FORM.fullmatch(path):
+        return "its path is not in origin form, so the replay tool would refuse it"
     if any(isinstance(v, str) and loot.HANDLE_TEXT.search(v) for v in (loc["path"], loc.get("param"))):
         return "its path or parameter holds a secret, and Knight will not resend a secret"
     return None

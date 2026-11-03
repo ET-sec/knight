@@ -306,6 +306,41 @@ def test_dry_run_names_every_call_and_every_skipped_finding_with_its_reason(veri
 
 
 @needs_opa
+def test_a_finding_with_a_path_out_of_origin_form_is_skipped_with_its_reason_and_no_call_is_planned(verified, home, docker, monkeypatch, capsys):
+    found = scanned(verified, docker, monkeypatch)
+    replayable = [f for f in found if web.replayable(f) is None]
+    # A request only one finding covers, so skipping that finding leaves no call for its path.
+    alone = sorted((f for f in replayable if sum(g["location"]["path"] == f["location"]["path"] for g in replayable) == 1), key=lambda f: f["id"])[0]
+    path = alone["location"]["path"]
+    # ZAP's parser writes every path in origin form, and the schema lets a second leading slash through, so the
+    # finding is given one after it is read.
+    real = findings.collect
+
+    def collect(engagement, **kw):
+        out = real(engagement, **kw)
+        for f in out:
+            if f["id"] == alone["id"]:
+                f["location"] = {**f["location"], "path": "//evil"}
+        return out
+
+    monkeypatch.setattr(findings, "collect", collect)
+    why = "its path is not in origin form, so the replay tool would refuse it"
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    assert [(f["id"], reason) for f, reason in skipped if reason == why] == [(alone["id"], why)]
+    assert all(alone["id"] not in {f["id"] for f in g.findings} for g in groups)
+    sent = answer(docker, monkeypatch, OPEN)
+    capsys.readouterr()
+    assert verify(verified, "--dry-run") == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert f"skip {alone['id']}: {why}" in lines
+    calls = [line.split()[3] for line in lines if line.startswith("call ")]
+    assert calls == [f"http://juice-shop.lab.test:3000{p}" for p in REQUESTS if p != path]
+    assert verify(verified, "--workers", "1") == 0
+    assert sorted(p for _, p, _ in sent) == sorted(p for p in REQUESTS if p != path)
+    assert alone["id"] not in {e["data"]["finding"] for e in verdicts()}
+
+
+@needs_opa
 def test_knight_verify_refuses_an_engagement_halted_before_it_starts(verified, home, docker, idle_daemons, monkeypatch, capsys):
     scanned(verified, docker, monkeypatch)
     sent = answer(docker, monkeypatch, OPEN)

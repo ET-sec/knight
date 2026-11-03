@@ -303,3 +303,57 @@ def test_the_schema_bounds_of_replays_follow_the_sends_constant():
     sends = replays["items"]["properties"]["sends"]
     assert (sends["minimum"], sends["maximum"]) == (1, web.SENDS)
     assert (replays["minItems"], replays["maxItems"]) == (1, web.SENDS)
+
+
+# The eight paths of the replay tool's own refusal test (tests/test_replay.py), each one it refuses before any connection.
+OUT_OF_FORM = ["//evil", "http://x/", "/a\\b", "/a b", "/a#b", "/café", "", "/a\tb"]
+
+
+def with_path(path):
+    f = row_finding(10038)
+    f["location"]["path"] = path
+    return f
+
+
+def test_a_path_the_replay_tool_would_refuse_is_not_replayable():
+    for path in OUT_OF_FORM:
+        assert web.replayable(with_path(path)) == "its path is not in origin form, so the replay tool would refuse it", repr(path)
+    assert web.replayable(with_path("/a?b=1")) is None
+    # A path that is no string at all is out of form too.
+    assert web.replayable(with_path(None)) == "its path is not in origin form, so the replay tool would refuse it"
+    # A path the parser cut keeps its own reason, which comes first.
+    cut = with_path("//evil")
+    cut["location"]["path_truncated"] = True
+    assert "cut short" in web.replayable(cut)
+
+
+def replay_tool():
+    """The replay tool loaded as tests/test_replay.py loads it, from replay/replay.py; src/knight never imports it."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("replay_tool", ROOT / "replay" / "replay.py")
+    mod = importlib.util.module_from_spec(spec)
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = before
+    return mod
+
+
+def test_the_copy_of_the_path_pattern_agrees_with_the_tool(capsys):
+    tool = replay_tool()
+    assert (web.ORIGIN_FORM.pattern, web.MAX_PATH) == (tool.PATH.pattern, tool.MAX_PATH)
+    for path in [*OUT_OF_FORM, "/a?b=1", "/", "/" + "a" * 1023, "/" + "a" * 1024]:
+        argv = ["--address", "192.0.2.10", "--host-header", "app.example.test", "--target", "app.example.test", "--scheme", "http",
+                "--port", "80", "--method", "GET", "--path", path, "--sends", "1", "--gap", "0"]
+        try:
+            tool.arguments(argv)
+        except SystemExit as exc:
+            assert exc.code == 2
+            refused = True
+        else:
+            refused = False
+        assert refused == (web.replayable(with_path(path)) is not None), (repr(path)[:40], refused)
+    capsys.readouterr()
