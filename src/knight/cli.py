@@ -39,7 +39,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, paths, plan, profile, ranges, reconcile, records, report, run, scope, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, paths, plan, profile, ranges, reconcile, records, report, run, sarif, scope, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -1224,6 +1224,39 @@ def _report_render(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_sarif(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise report.ReportError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    model = report.build(args.engagement, verified, args.at, report.load_notes(Path(args.notes)))
+    try:
+        sha256 = ci.write(Path(args.out), sarif.document(model, verified))
+    except (sarif.SarifError, ci.CiError) as exc:
+        raise report.ReportError(str(exc)) from exc
+    print(f"wrote the SARIF document at audit chain entry {model.head['seq']} to {t(args.out)}, SHA-256 {sha256}")
+    return 0
+
+
+def _ci(args: argparse.Namespace) -> int:
+    # Every error is exit 1, whatever raised it: 2 is kept for a finding at or above --fail-on.
+    try:
+        out = ci.run(Path(args.scope), Path(args.pub), Path(args.calls), Path(args.sarif), run_id=args.run_id, fail_on=args.fail_on,
+                     notes_path=Path(args.notes) if args.notes else None)
+    except Exception as exc:
+        print(f"refuse: {t(exc)}", file=sys.stderr)
+        return ci.ERROR
+    for n, r in enumerate(out.results):
+        print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
+    if out.checked is not None:
+        counts = {k: sum(o.result == k for o in out.checked.outcomes) for k in ("reproduced", "not_reproduced", "inconclusive", "unrecorded")}
+        print(f"verify: {counts['reproduced']} reproduced, {counts['not_reproduced']} not reproduced, {counts['inconclusive']} inconclusive, {counts['unrecorded']} unrecorded")
+    for problem in out.problems:
+        print(f"problem: {t(problem)}", file=sys.stderr)
+    print(f"wrote SARIF at audit chain entry {out.head['seq']} to {t(args.sarif)}, SHA-256 {out.sarif_sha256}")
+    print(f"highest verified finding: {out.highest or 'none'}; fail on {args.fail_on}; exit {out.code}")
+    return out.code
+
+
 def _report_lint(args: argparse.Namespace) -> int:
     problems = report.lint(Path(args.file), args.engagement, pub=Path(args.pub), scope=Path(args.scope), notes=Path(args.notes), signed=args.signed)
     for problem in problems:
@@ -1700,6 +1733,16 @@ def build_parser() -> argparse.ArgumentParser:
     rlint.add_argument("--signed", action="store_true", help="also check that a report_signed entry names the file, its signature verifies and it signed the findings section 4 holds")
     _passphrase_option(rlint)
     rlint.set_defaults(func=_report_lint)
+    rsarif = report_sub.add_parser("sarif", help="write the report model pinned at one audit chain entry as a SARIF 2.1.0 file, owner-only; "
+                                   "appends nothing to the audit chain")
+    rsarif.add_argument("engagement")
+    rsarif.add_argument("--scope", required=True)
+    rsarif.add_argument("--pub", required=True, help="the operator's public key")
+    rsarif.add_argument("--notes", required=True, help="the tester's notes file (schemas/report-notes.schema.json); the SARIF file holds none of it")
+    rsarif.add_argument("--at", type=int, metavar="SEQ", help="the audit chain entry the document is pinned at (default: the current head)")
+    rsarif.add_argument("--out", required=True, metavar="FILE", help="the SARIF file to write, in a folder only you can write")
+    _passphrase_option(rsarif)
+    rsarif.set_defaults(func=_report_sarif)
     rsign = report_sub.add_parser("sign", help="as the tester of record, sign both tiers of one report, the findings verified, dropped and still "
                                   "candidates, and the not tested list in one signed audit chain entry; both files must lint")
     rsign.add_argument("engagement")
@@ -1713,6 +1756,18 @@ def build_parser() -> argparse.ArgumentParser:
     rsign.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
     _passphrase_option(rsign)
     rsign.set_defaults(func=_report_sign)
+
+    ci_cmd = sub.add_parser("ci", help="run recon and scan jobs under the signed scope with no approval, replay the candidates, write the report "
+                            "as SARIF, and exit 2 when a verified finding is at or above --fail-on, 1 on any error, else 0")
+    ci_cmd.add_argument("--scope", required=True, help="the offline-signed scope; every job's target is one of its targets")
+    ci_cmd.add_argument("--pub", required=True, help="the operator's public key, the one the anchor pins")
+    ci_cmd.add_argument("--calls", required=True, help="JSON array or JSON Lines file of jobs: lane, tool, profile, target, inputs")
+    ci_cmd.add_argument("--sarif", required=True, metavar="FILE", help="the SARIF file to write, in a folder only you can write")
+    ci_cmd.add_argument("--fail-on", choices=ci.FAIL_ON, default=ci.DEFAULT_FAIL_ON, help=f"the lowest ZAP risk of a verified finding that exits 2 (default {ci.DEFAULT_FAIL_ON})")
+    ci_cmd.add_argument("--run-id", help="the run id the calls are made under; the replays take it with .verify appended (default ci- and 12 random hexadecimal digits)")
+    ci_cmd.add_argument("--notes", help="a tester's notes file to build the report model with (default: knight ci's own; the SARIF file holds none of it)")
+    _passphrase_option(ci_cmd)
+    ci_cmd.set_defaults(func=_ci)
 
     plan_cmd = sub.add_parser("plan", help="rank the next jobs from the signed scope and the attack graph, or check a recorded plan")
     plan_cmd.add_argument("engagement", nargs="?")
@@ -2019,7 +2074,13 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:2] == ["findings", "reject"]:
         args = _findings_reject_parser().parse_args(argv[2:])
     else:
-        args = build_parser().parse_args(argv)
+        try:
+            args = build_parser().parse_args(argv)
+        except SystemExit as exc:
+            # knight ci keeps 2 for a finding at or above --fail-on, so its usage errors exit 1.
+            if argv[:1] == ["ci"] and exc.code == 2:
+                return ci.ERROR
+            raise
     # The kill switch takes no handlers: a signal turned into an interrupt would cut its sweep short, and the daemons
     # it had not reached yet would keep their containers.
     previous = {} if getattr(args, "command", None) == "halt" else _unwind_on_signals()
@@ -2033,7 +2094,8 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
-        return 2
+        # knight ci keeps 2 for a finding at or above --fail-on; a refusal to start, such as the edition's, exits 1.
+        return ci.ERROR if args.command == "ci" else 2
     finally:
         records.passphrase_from(None)
         # The handlers the command found come back once it returns; one not set from Python cannot be put back.
