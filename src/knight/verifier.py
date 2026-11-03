@@ -227,7 +227,7 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
                  bodies: dict[str, dict[str, Any]]) -> list[Outcome]:
     """One verdict entry for each finding of the group, judged on the replies of its three replay calls together.
 
-    `results` holds the request's calls by ordinal: None for a call not made since an earlier one did not finish, and a
+    `results` holds the request's calls by ordinal: None for a call not made since the first did not finish, and a
     NotMade for one the second pass did not make."""
     of = len(results)
     entries: list[dict[str, Any] | None] = []
@@ -266,8 +266,7 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
 
 def _why_not_done(result: Any, cdata: dict[str, Any], body: dict[str, Any], ordinal: int = 1, of: int = 1) -> str:
     which = f"replay call {ordinal} of {of}" if of > 1 else "the replay call"
-    if result is None:
-        return f"{which} was not made, so it gave no replies to judge"
+    # A None slot never reaches here: it follows a first call that did not finish, which is named first.
     if isinstance(result, NotMade):
         return f"{which} was not made, so it gave no replies to judge: {result.why}"
     reasons = "; ".join(str(r) for r in result.reasons) or "no reason given"

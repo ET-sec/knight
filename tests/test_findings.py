@@ -1322,9 +1322,16 @@ def test_an_inconclusive_verdict_whose_first_call_never_reached_the_chain_moves_
     scan()
     f = csp_at_root()
     later = [replay_one(f, "error.jsonl", n, f"v{n + 1}", n + 1, status="halted") for n in (1, 2)]
-    three_verdict("finding_replay_inconclusive", f, later, replay_entry=None, result="inconclusive", reason="x", run_id=None, record=None,
-                  record_sha256=None, evidence_sha256=None)
+    unfinished = {"replay_entry": None, "result": "inconclusive", "reason": "x", "run_id": None, "record": None, "record_sha256": None, "evidence_sha256": None}
+    v = three_verdict("finding_replay_inconclusive", f, later, **unfinished)
+    assert v["data"]["replay_entries"] == [e["seq"] for e in later]
     assert by_id(f["id"])["status"] == "candidate"
+    assert v["seq"] in [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]]
+    # With no replay entry named, the entries it cites are still held to their shape: here out of chain order.
+    a, b = (e["seq"] for e in later)
+    three_verdict("finding_replay_inconclusive", f, later, **unfinished, replay_entries=[b, a])
+    with pytest.raises(findings.FindingError, match=rf"names replay entries \[{b}, {a}\], which are not one to three entries before it in ascending chain order"):
+        findings.collect(ENGAGEMENT)
 
 
 def test_a_tester_rejection_of_a_verified_finding_keeps_its_three_replays(tmp_path, home, keys):
