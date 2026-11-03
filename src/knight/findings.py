@@ -179,8 +179,11 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
     always rests on replays that add up to the sends a verdict needs, run in
     chain order and end at the block's own run, entry and evidence; it names the
     replay call and the request the finding was seen with, of work a replay
-    may come from. A verifier's verdict also comes after every replay entry,
-    and every entry after each source the finding had at the verdict.
+    may come from, at a location whose url its own fields give, with no path
+    the parser cut and no secret's place in its path or param. The verdict or
+    the tester's rejection comes after every replay entry, and under a
+    verifier's verdict every entry comes after each source the finding had at
+    the verdict.
     """
     out: list[str] = []
     rep, ver, by, loc = f.get("reproduce"), f.get("verification"), f.get("found_by"), f.get("location")
@@ -198,8 +201,8 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
     if missing:
         out.append(f"finding.reproduce: a web reproduce block needs replays and every replay field; missing {', '.join(missing)}")
         return out
-    # Only the verifier fills a block, so the rules below hold it under a tester's rejection too; only the verdict's
-    # own chain entry is the verifier's, so only a verifier's verdict is held to come after the replays.
+    # Only the verifier fills a block, so the rules below hold it under a tester's rejection too. The tester rejects a
+    # finding after the verdict that filled its block, so a rejection comes after the replays as a verdict does.
     verdict = result in ("reproduced", "not_reproduced")
     replays = rep["replays"]
     if not isinstance(replays, list) or not replays or not all(isinstance(e, dict) and type(e.get("chain_seq")) is int and type(e.get("sends")) is int for e in replays):
@@ -216,11 +219,12 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
         if rep[key] != last.get(key):
             out.append(f"finding.reproduce.{key}: {rep[key]} is not the last replay entry's {last.get(key)}")
     seq = ver.get("chain_seq") if isinstance(ver, dict) else None
-    if verdict and (type(seq) is not int or seq <= max(seqs)):
+    if (verdict or result == "rejected") and (type(seq) is not int or seq <= max(seqs)):
         out.append(f"finding.verification.chain_seq: {seq} is not after every replay entry; the last is {max(seqs)}")
     if verdict and type(seq) is int:
-        # As _judged_again reads it: a replay no later than a source the finding had at its verdict is stale. A
-        # rejection keeps the block of an earlier verdict whose chain entry the document no longer holds, so only a verdict is held.
+        # _judged_again holds the replay it judges to this, and this rule holds every entry: a replay no later than a source
+        # the finding had at its verdict is stale. A rejection keeps the block of an earlier verdict whose chain entry the
+        # document no longer holds, so only a verdict is held.
         sources = f.get("sources")
         earlier = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int and s["chain_seq"] < seq] if isinstance(sources, list) else []
         stale = [n for n in seqs if earlier and n <= max(earlier)]

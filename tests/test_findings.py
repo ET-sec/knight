@@ -1032,9 +1032,16 @@ def test_a_tester_rejection_keeps_the_block_it_kept_to_the_replay_rules():
         (url, f"finding.reproduce.request.url: 'http://203.0.113.7:3000/' is not the finding's own, {own['url']!r}"),
     ):
         assert findings.problems(got) == [line], line
-    # The rejection is no verdict on the replay, so its own chain entry is not held to come after it.
-    doc = rejected(finding_2())
-    doc["verification"]["chain_seq"] = entry["chain_seq"]
+    # The tester rejects a finding after the verdict the block came from, so the rejection's chain entry comes after every replay entry too.
+    for at in (entry["chain_seq"], entry["chain_seq"] - 1):
+        doc = rejected(finding_2())
+        doc["verification"]["chain_seq"] = at
+        assert findings.problems(doc) == [f"finding.verification.chain_seq: {at} is not after every replay entry; the last is {entry['chain_seq']}"], at
+    doc = rejected(finding_2(replays=entries_at(2, 3, 4)))
+    doc["reproduce"]["run_id"], doc["reproduce"]["chain_seq"], doc["reproduce"]["evidence_sha256"] = "v4", 4, f"{4:064x}"
+    doc["verification"]["chain_seq"] = 4
+    assert findings.problems(doc) == ["finding.verification.chain_seq: 4 is not after every replay entry; the last is 4"]
+    doc["verification"]["chain_seq"] = 5
     assert findings.problems(doc) == []
 
 
