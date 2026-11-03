@@ -177,7 +177,7 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
     names its replay entries. Only the verifier fills a block, and the tester
     of record's rejection of a verified finding keeps it, so a full block
     always rests on replays that add up to the sends a verdict needs, run in
-    chain order and end at the block's own entry and evidence; it names the
+    chain order and end at the block's own run, entry and evidence; it names the
     replay call and the request the finding was seen with, of work a replay
     may come from. A verifier's verdict also comes after every replay entry.
     """
@@ -211,7 +211,7 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
     if any(a >= b for a, b in zip(seqs, seqs[1:], strict=False)):
         out.append(f"finding.reproduce.replays: the entries' chain_seq values {seqs} do not each come after the one before")
     last = replays[-1]
-    for key in ("chain_seq", "evidence_sha256"):
+    for key in ("run_id", "chain_seq", "evidence_sha256"):
         if rep[key] != last.get(key):
             out.append(f"finding.reproduce.{key}: {rep[key]} is not the last replay entry's {last.get(key)}")
     seq = ver.get("chain_seq") if isinstance(ver, dict) else None

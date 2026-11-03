@@ -701,9 +701,9 @@ def entries_at(*seqs, sends=1):
 
 
 def last_of(doc):
-    """Point the block's chain_seq and evidence at its last replay entry, as a verdict on those entries would."""
+    """Point the block's run, chain_seq and evidence at its last replay entry, as a verdict on those entries would."""
     rep = doc["reproduce"]
-    rep["chain_seq"], rep["evidence_sha256"] = rep["replays"][-1]["chain_seq"], rep["replays"][-1]["evidence_sha256"]
+    rep["run_id"], rep["chain_seq"], rep["evidence_sha256"] = (rep["replays"][-1][k] for k in ("run_id", "chain_seq", "evidence_sha256"))
     doc["verification"]["evidence_sha256"] = rep["evidence_sha256"]
     return doc
 
@@ -785,6 +785,22 @@ def test_a_web_block_names_the_request_its_finding_was_seen_with_field_by_field(
     doc = rejected(finding_2())
     doc["reproduce"]["request"]["method"] = "HEAD"
     assert findings.problems(doc) == ["finding.reproduce.request.method: 'HEAD' is not the method the finding was seen with, 'GET'"]
+
+
+def test_the_blocks_run_id_is_the_last_replay_entrys():
+    # As its chain_seq and evidence are: the block names the run of the replay its verdict was judged on.
+    for kind in ("verified", "dropped"):
+        doc = finding_2(kind)
+        last = doc["reproduce"]["replays"][-1]["run_id"]
+        doc["reproduce"]["run_id"] = "v9"
+        assert findings.problems(doc) == [f"finding.reproduce.run_id: v9 is not the last replay entry's {last}"], kind
+    doc = last_of(finding_2(replays=entries_at(0, 1, 2)))
+    assert doc["reproduce"]["run_id"] == "v2"
+    doc["reproduce"]["replays"][-1]["run_id"] = "v1"
+    assert "finding.reproduce.run_id: v2 is not the last replay entry's v1" in findings.problems(doc)
+    doc = rejected(finding_2())
+    doc["reproduce"]["replays"][0]["run_id"] = "v9"
+    assert findings.problems(doc) == ["finding.reproduce.run_id: v1 is not the last replay entry's v9"]
 
 
 def test_a_three_entry_verdict_validates():
