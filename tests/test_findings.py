@@ -821,6 +821,18 @@ def test_a_filled_web_block_for_a_cut_path_or_a_secret_in_the_path_or_param_fail
     assert findings.problems(doc) == []
 
 
+def test_a_filled_web_blocks_location_url_is_the_one_its_own_fields_give():
+    for make in (lambda: finding_2(), lambda: finding_2("dropped"), lambda: rejected(finding_2())):
+        doc = make()
+        own = doc["location"]["url"]
+        assert own == findings._url(doc["location"])
+        doc["location"]["url"] = "http://juice-shop.lab.test/"
+        assert findings.problems(doc) == [f"finding.location.url: 'http://juice-shop.lab.test/' is not the url its own fields give, {own!r}"]
+        doc = make()
+        doc["location"]["url"] = own + "admin"
+        assert findings.problems(doc) == [f"finding.location.url: {own + 'admin'!r} is not the url its own fields give, {own!r}"]
+
+
 def test_the_blocks_run_id_is_the_last_replay_entrys():
     # As its chain_seq and evidence are: the block names the run of the replay its verdict was judged on.
     for kind in ("verified", "dropped"):

@@ -239,13 +239,17 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
     for key in ("path", "param"):
         if isinstance(loc.get(key), str) and loot.HANDLE_TEXT.search(loc[key]):
             out.append(f"finding.location.{key}: {loc[key]!r} holds a secret's place, and the verifier never resends a secret")
+    whole = (isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int
+             and isinstance(loc.get("method"), str) and isinstance(loc.get("path"), str))
+    # candidate builds the url from these fields, and the request below is built from them, so the url cannot name another place.
+    if whole and loc.get("url") != _url(loc):
+        out.append(f"finding.location.url: {loc.get('url')!r} is not the url its own fields give, {_url(loc)!r}")
     req = rep["request"]
     if not isinstance(req, dict):
         return out
     if req.get("method") not in REPLAY_METHODS:
         out.append(f"finding.reproduce.request.method: {req.get('method')!r} is not a method a replay sends ({', '.join(REPLAY_METHODS)})")
-    if not (isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int
-            and isinstance(loc.get("method"), str) and isinstance(loc.get("path"), str)):
+    if not whole:
         return out
     # The request is the one _judged_again and knight verify build from the location, field by field.
     if req.get("method") in REPLAY_METHODS and req["method"] != loc["method"]:
