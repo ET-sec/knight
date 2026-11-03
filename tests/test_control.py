@@ -356,6 +356,24 @@ def test_a_pause_whose_flag_cannot_be_written_still_holds_the_engagement(monkeyp
         assert daemon.holds.held(ENG) and daemon.holds.reason(ENG) == "drill"
 
 
+def test_a_pause_whose_flag_cannot_be_written_is_named_in_knightds_log(monkeypatch, capsys):
+    """knight status reads only files, so a hold with no flag is seen in run/knightd.log alone: knightd writes a line
+    there naming the engagement, the reason it is held and why the flag could not be written."""
+    with kf.running():
+
+        def unwritable(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise OSError("the drill's disk is full")
+
+        monkeypatch.setattr(control, "write_pause", unwritable)
+        capsys.readouterr()
+        found = ask(operator("pause", engagement=ENG, reason="drill"))
+        assert codes(found) == ["flag_unwritten"]
+        logged = [line for line in capsys.readouterr().err.splitlines() if "the drill's disk is full" in line]
+    assert len(logged) == 1, logged
+    assert logged[0].startswith("knightd: warning: ") and ENG in logged[0] and "drill" in logged[0]
+    assert "knight continue" in logged[0]
+
+
 class Permissive:
     """A Tokens that lets every request through as the kind it is told, so only Control's own checks are left."""
 

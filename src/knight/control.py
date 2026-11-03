@@ -23,7 +23,8 @@ first, then the frame, then the token, the verb and presence (`Tokens.check`). T
 - `status`, for every kind of client: knightd's pid, its epoch and the engagements it holds, each with its reason.
 - `pause`, for the operator: keep the readable flag already there or write one, hold the engagement, answer, and only
   then hand the entry to the commit service, so the answer never waits on the chain, the commit service or the
-  intake.
+  intake. When the flag cannot be written, the engagement is still held, in memory only, the pause is refused
+  `flag_unwritten`, and a line in run/knightd.log names the hold, since knight status reads only the flags.
 - `continue`, for the operator present at the terminal: refused while the engagement is halted (a halt is lifted by
   `knight resume` alone) or while its chain does not verify (`knight audit repair` mends it). An engagement whose
   restart could not settle what the last knightd left (`chain_broken`, `reconcile_failed`, knightd.py) has that
@@ -345,8 +346,11 @@ class Control(intake.Intake):
                     flag = write_pause(engagement, reason, client["kind"], client["pid"])
                 except (ControlError, OSError) as exc:
                     self.holds.hold(engagement, reason)
+                    # knight status reads only files, so this hold, with no flag, is seen in knightd's log alone.
+                    self._warn(f"the pause flag of {engagement} could not be written ({exc}); it is held ({reason}) in "
+                               "memory until knight continue or until knightd stops")
                     return refusal("flag_unwritten", f"the pause flag of {engagement} could not be written ({exc}); "
-                                   "this knightd holds the engagement until it stops", "pause"), None
+                                   "this knightd holds the engagement until knight continue or until it stops", "pause"), None
             self.holds.hold(engagement, flag["reason"])
         kept: dict[str, Any] = flag
         answer = {"verb": "pause", "engagement": engagement, "paused": True, "reason": kept["reason"], "refused": []}
