@@ -187,7 +187,8 @@ class Pump:
             with self._lock:
                 pausing = self._pausing.copy()
                 parked = {s for s, e in self._live.items() if any(e == pe and s != ps for pe, ps in pausing)}
-            self.sched.set_held(self.holds.snapshot(), parked)
+            # The holds are read under the scheduler's lock, where a sched_unwritten hold is placed (`_unwritten`).
+            self.sched.sync_held(self.holds.snapshot, parked)
 
     def held(self, engagement: str) -> bool:
         """Whether `engagement` is held: by a hold in memory, or by a halt or a close on disk, which this holds as

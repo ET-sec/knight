@@ -276,17 +276,15 @@ class Scheduler:
         """The engagements that may start nothing, and the submissions `parked`, which may start nothing while the
         rest of their engagement goes on. Their assignments not yet handed out go back to their places. An engagement
         held because a record could not be written stays so until `engagements` leaves it out."""
-        held, parked = frozenset(engagements), frozenset(parked)
         with self._cond:
-            if held == self._held and parked == self._parked:
-                return
-            self._held, self._parked = held, parked
-            self._unwritten &= held
-            for sub_id, sub in self._subs.items():
-                if sub.engagement in held or sub_id in parked:
-                    while sub.assigned:
-                        self._unassign(sub.assigned.popleft())
-            self._tick()
+            self._set_held(frozenset(engagements), frozenset(parked))
+
+    def sync_held(self, read: Callable[[], Iterable[str]], parked: Iterable[str] = ()) -> None:
+        """`set_held` with the engagements `read()` returns, read under the scheduler's lock. A hold placed by a
+        record that could not be written lands under the same lock (`record`'s `on_unwritten`), so a read never
+        predates one and lets its engagement go."""
+        with self._cond:
+            self._set_held(frozenset(read()), frozenset(parked))
 
     @property
     def credits(self) -> decide.Credits:
@@ -304,6 +302,17 @@ class Scheduler:
             return self._last
 
     # Everything below runs under the lock.
+
+    def _set_held(self, held: frozenset[str], parked: frozenset[str]) -> None:
+        if held == self._held and parked == self._parked:
+            return
+        self._held, self._parked = held, parked
+        self._unwritten &= held
+        for sub_id, sub in self._subs.items():
+            if sub.engagement in held or sub_id in parked:
+                while sub.assigned:
+                    self._unassign(sub.assigned.popleft())
+        self._tick()
 
     def _snapshot(self) -> decide.Snapshot:
         held = frozenset(self._engagements[e] for e in self._held if e in self._engagements)

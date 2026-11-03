@@ -27,7 +27,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, audit, commitsvc, control, credential, dispatch, passkey, paths, pump, queuestore, run, scope
+from knight import admission, audit, commitsvc, control, credential, dispatch, passkey, paths, pump, queuestore, run, sched, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -903,9 +903,9 @@ def test_the_configured_slots_bound_the_calls_running_across_submissions(monkeyp
 def test_knightd_tells_the_scheduler_which_engagements_are_held_on_each_poll(monkeypatch):
     told: list[frozenset[str]] = []
     with kf.running() as daemon:
-        given = daemon.pump.sched.set_held
-        monkeypatch.setattr(daemon.pump.sched, "set_held", lambda engagements, parked=(): (
-            told.append(frozenset(engagements)), given(engagements, parked)))
+        given = daemon.pump.sched.sync_held
+        monkeypatch.setattr(daemon.pump.sched, "sync_held", lambda read, parked=(): (
+            told.append(frozenset(read())), given(read, parked)))
         found = kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": ENG}, kf.control_path(), 10)
         assert found["refused"] == []
         assert told == []
@@ -1144,3 +1144,51 @@ def test_a_pause_whose_entry_cannot_be_written_still_stops_the_batches_beside_it
         # The operator goes on, and the call beside runs.
         assert _operator("continue", presence="terminal")["refused"] == []
         wait_for(lambda: by_id(stored())[later[1]].state == "done", seconds=10, what="y2 after continue")
+
+
+class RecordsAfterOneFailure:
+    """A recorder whose first dispatch record raises, as a full disk would, and whose later ones are written."""
+
+    def __init__(self) -> None:
+        self.dispatched: list[str] = []
+
+    def dispatch(self, engagement: str, start: Any, frame: Any, tick: int) -> None:
+        if not self.dispatched:
+            self.dispatched.append("")
+            raise OSError("the drill's first dispatch record fails")
+        self.dispatched.append(start.call_id)
+
+    def defer(self, engagement: str, deferral: Any, frame: Any) -> None:
+        return None
+
+
+def test_a_hold_the_scheduler_places_while_the_holds_are_read_is_not_undone_by_that_read(monkeypatch, tmp_path):
+    """A decision whose record fails holds its engagement sched_unwritten. A sync of the held engagements that read the
+    holds before that hold landed must not hand the scheduler a set without it. Failed before its change: the read
+    ran outside the scheduler's lock, so the stale set let the engagement go and the next tick dispatched its call."""
+    holds = control.Holds()
+    recorder = RecordsAfterOneFailure()
+    runner = pump.Pump(recorder, holds, sched.Scheduler(1))  # type: ignore[arg-type]
+    sub = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), sub_id="a" * 32)
+    rows = [queuestore.Row(call_id="c" * 32, sub_id=sub.sub_id, idx=0, engagement=ENG, run_id="r1", lane="scout",
+                           tool="nmap", rank=None, payload=json.dumps(call("a.lab.test")).encode(),
+                           priority_class="P3", cost=0)]
+    real = holds.snapshot
+    racing: list[threading.Thread] = []
+
+    def snapshot() -> dict[str, str]:
+        found = real()
+        if not racing:
+            # A tick on another thread fails to record, and holds the engagement, after this read.
+            racing.append(threading.Thread(target=runner.sched.add, args=(sub, rows), daemon=True))
+            racing[0].start()
+            racing[0].join(0.5)
+        return found
+
+    monkeypatch.setattr(holds, "snapshot", snapshot)
+    runner.sync_held()
+    racing[0].join(5)
+    assert not racing[0].is_alive()
+    assert holds.reason(ENG) == pump.SCHED_UNWRITTEN
+    assert runner.sched.snapshot().held == frozenset({0})
+    assert runner.sched.snapshot().running == () and recorder.dispatched == [""]
