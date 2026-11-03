@@ -273,6 +273,11 @@ class CommitService:
             raise CommitError(f"a finished call is {', '.join(FINISHED)}, and this result is {status!r}")
         return self._call(lambda: self._held().transition(call_id, status, outcome_seq=outcome_seq))
 
+    def put_back(self, call_id: str) -> bool:
+        """Move a leased call back to queued, keeping its call document and its lease count: a call the pump took and
+        the dispatcher handed back before it started (dispatch.HeldBack). No chain entry, since nothing of it ran."""
+        return self._call(lambda: self._held().transition(call_id, "queued"))
+
     # What a restart asks (knightd.py), before the pump starts.
 
     def _me(self) -> dict[str, Any]:

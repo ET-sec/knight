@@ -15,9 +15,17 @@ dispatcher's own code, run as it runs for `knight run --calls`. It hands the dis
 - `hold`: asked by each worker before it takes its next call. While the engagement is held (a pause, control.py) it
   waits on the pump's stop event `HOLD_SECONDS` at a time, so a worker sees a pause before its next call and a
   continue within `HOLD_SECONDS`. It returns False once knightd is stopping, and the worker takes no more calls.
+  Asked again by a call that waited for its target's slot (dispatch.py), it never waits: it says stop while the
+  engagement is held or knightd is stopping, and the dispatcher hands that call back not run.
 - `on_take`: leases the row through the commit service before the call's stops are read.
 - `on_result`: finishes the row in the state its result names (done, failed, halted or refused), which drops its
-  call document.
+  call document. A call handed back (`dispatch.HeldBack`) is put back to queued instead, with its document, so a
+  pause or a stop that lands while a call waits for its slot never starts it and never finishes it as refused.
+
+An engagement whose halt file or closed marker is on disk (`audit.halted`) is held too, with reason `halted`: no
+submission of it is taken up, no worker takes another of its calls, and a call of it waiting for its slot goes back
+to queued, so a halt or a close after admission leaves the calls not started queued rather than refused. knight
+continue refuses while the halt stands; once `knight resume` lifts it, continue lets the hold go.
 
 A row the batch never took stays queued with its document, for the next knightd or the next turn of the pump. A
 hook that raises stops every worker (the dispatcher fails closed); the pump then finishes, as the dispatcher answered
@@ -40,7 +48,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from knight import admission, authorize, batch, commitsvc, control, dispatch, failure, osint, queuestore, run, scope
+from knight import admission, audit, authorize, batch, commitsvc, control, dispatch, failure, osint, queuestore, run, scope
 from knight.output import terminal as t
 from knight.queuestore import Row, Submission
 
@@ -53,6 +61,7 @@ POLL_SECONDS: float = 0.25
 SCOPE_INVALID = "scope_invalid"
 SETUP_FAILED = "setup_failed"
 DISPATCH_FAILED = "dispatch_failed"
+HALTED = "halted"
 
 
 class PumpError(Exception):
@@ -83,6 +92,26 @@ class Pump:
     def _warn(self, why: str) -> None:
         print(f"knightd: warning: {t(why)}", file=sys.stderr)
 
+    def held(self, engagement: str) -> bool:
+        """Whether `engagement` is held: by a hold in memory, or by a halt or a close on disk, which this holds as
+        `halted` until continue lets it go. A halt that cannot be read holds it too."""
+        if self.holds.held(engagement):
+            return True
+        try:
+            halted = audit.halted(engagement)
+        except Exception as exc:  # noqa: BLE001 - a halt that cannot be read holds the engagement
+            halted = True
+            why = f"whether engagement {engagement} is halted cannot be read ({exc})"
+        else:
+            why = f"engagement {engagement} is halted or closed"
+        if not halted:
+            return False
+        if self.holds.reason(engagement) is None:
+            self.holds.hold(engagement, HALTED)
+            self._warn(f"{why}; it is held, its calls not started stay queued, and knight continue takes it up once "
+                       "the halt is lifted")
+        return True
+
     def _serve(self) -> None:
         while not self._stop.is_set():
             try:
@@ -103,7 +132,7 @@ class Pump:
         """The oldest submission with a queued row, an admit entry in the chain and an engagement not held."""
         for sub_id in self.commit.queued_submissions():
             sub = self.commit.submission(sub_id)
-            if sub is None or sub.admit_seq is None or self.holds.held(sub.engagement):
+            if sub is None or sub.admit_seq is None or self.held(sub.engagement):
                 continue
             return sub
         return None
@@ -148,9 +177,16 @@ class Pump:
         taken: set[int] = set()
         answered: set[int] = set()
         failed: list[str] = []
+        # The call each worker thread has taken and not yet been told the result of, by the thread's id.
+        taking: dict[int, int] = {}
 
         def hold() -> bool:
-            while self.holds.held(sub.engagement):
+            with lock:
+                waiting = threading.get_ident() in taking
+            if waiting:
+                # Asked again by a call holding its target's slot: never waits, so a held call goes back to queued.
+                return not (self._stop.is_set() or self.held(sub.engagement))
+            while self.held(sub.engagement):
                 if self._stop.wait(HOLD_SECONDS):
                     return False
             return not self._stop.is_set()
@@ -168,10 +204,13 @@ class Pump:
                 raise PumpError(f"call {ids[n]} of submission {sub.sub_id} was no longer queued")
             with lock:
                 taken.add(n)
+                taking[threading.get_ident()] = n
 
         def on_result(n: int, result: run.Result | osint.Result) -> None:
+            with lock:
+                taking.pop(threading.get_ident(), None)
             try:
-                self.commit.finish(ids[n], result)
+                self._answer(ids[n], result)
             except Exception as exc:
                 with lock:
                     failed.append(f"call {ids[n]} could not be finished: {exc}")
@@ -203,14 +242,23 @@ class Pump:
         if failed:
             self._hold(sub, DISPATCH_FAILED, f"submission {sub.sub_id} stopped: {failed[0]}")
 
+    def _answer(self, call_id: str, result: run.Result | osint.Result) -> None:
+        """Finish the row as its result names, or put it back to queued when the dispatcher handed it back not run."""
+        if isinstance(result, dispatch.HeldBack):
+            if not self.commit.put_back(call_id):
+                raise PumpError(f"call {call_id} was handed back not run and is no longer leased")
+            return
+        self.commit.finish(call_id, result)
+
     def _settle(self, sub: Submission, ids: list[str], calls: list[Any], left: set[int],
                 results: list[run.Result | osint.Result] | None) -> None:
-        """Finish each row a worker leased and no `on_result` finished, as the dispatcher answered it."""
+        """Finish each row a worker leased and no `on_result` finished, as the dispatcher answered it; one it handed
+        back goes back to queued."""
         for n in sorted(left):
             result = results[n] if results is not None else run.Result(
                 "refused", dict(calls[n]) if isinstance(calls[n], dict) else {},
                 reasons=["not run: the dispatcher stopped"], failure_class=failure.INFRA_FATAL)
             try:
-                self.commit.finish(ids[n], result)
+                self._answer(ids[n], result)
             except Exception as exc:  # noqa: BLE001 - the row stays leased; the next knightd settles it
                 self._warn(f"call {ids[n]} of submission {sub.sub_id} stays leased: {exc}")

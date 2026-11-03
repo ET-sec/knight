@@ -14,6 +14,7 @@ in its test, which waits for the calls it was running; every client socket is cl
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections.abc import Callable
@@ -23,7 +24,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import audit, control, dispatch, paths, queuestore, run
+from knight import audit, control, dispatch, paths, pump, queuestore, run
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -187,7 +188,9 @@ def test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission(
     rows = stored()
     assert {r.call_id for r in rows} == set(admitted)
     queued = [r for r in rows if r.state == "queued"]
-    assert len(queued) == 5000 - seen and all(r.payload is not None and r.lease_count == 0 for r in queued)
+    assert len(queued) == 5000 - seen and all(r.payload is not None for r in queued)
+    # A call a worker took and that waited for its target's slot past the pause went back with its one lease.
+    assert all(r.lease_count <= 1 for r in queued) and sum(r.lease_count for r in queued) <= workers
     assert set(starts.ids()) == {r.call_id for r in rows if r.state == "done"}
 
 
@@ -293,3 +296,95 @@ def test_a_finished_row_keeps_no_call_document(monkeypatch, signed):
     assert [rows[i].state for i in admitted] == ["done", "refused", "done"]
     assert all(rows[i].payload is None for i in admitted)
     assert "lane_stopped" not in kinds()
+
+
+# --- A call taken and still waiting to start goes back to queued when its engagement is held ---------
+# Each failed before its change: the waiting call started once its slot freed, or ran into the halt and was refused.
+
+
+def test_a_pause_stops_a_call_waiting_for_its_targets_slot_and_puts_it_back_queued(monkeypatch, signed):
+    starts = stub(monkeypatch, Starts(blocked=("x.lab.test",)))
+    # Two calls to one target, one slot per target, two workers: the second is leased and waits on the slot.
+    batch = [call("x.lab.test", rank=1), call("x.lab.test", rank=2)]
+    with kf.running() as daemon:
+        admitted = submitted(signed, batch, workers=2, per_target=1)["admitted"]
+        wait_for(lambda: starts.count == 1 and daemon.commit.counts(ENG)["leased"] == 2, what="both calls leased")
+        time.sleep(0.2)
+        found = kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": ENG}, kf.control_path(), 10)
+        assert found["refused"] == []
+        starts.release.set()
+        wait_for(settled(daemon), what="the first call to finish and the second to go back")
+        time.sleep(0.5)
+        assert starts.ids() == [admitted[0]]
+        rows = by_id(stored())
+        assert rows[admitted[0]].state == "done"
+        second = rows[admitted[1]]
+        # Queued again with its call document, never finished as refused; its one lease is counted.
+        assert (second.state, second.lease_count, second.epoch) == ("queued", 1, None)
+        assert second.payload is not None
+        assert daemon.holds.held(ENG)
+        # Continue runs it.
+        answer = kf.ask({"verb": "continue", "token": kf.operator_token(), "engagement": ENG, "presence": "terminal"},
+                        kf.control_path())
+        assert answer["refused"] == []
+        wait_for(finished(daemon, 2), what="the second call to run after continue")
+    assert starts.ids() == admitted
+
+
+def test_a_stopping_knightd_puts_a_call_waiting_for_its_slot_back_queued(monkeypatch, signed):
+    starts = stub(monkeypatch, Starts(blocked=("x.lab.test",)))
+    batch = [call("x.lab.test", rank=1), call("x.lab.test", rank=2)]
+    with kf.running() as daemon:
+        admitted = submitted(signed, batch, workers=2, per_target=1)["admitted"]
+        wait_for(lambda: starts.count == 1 and daemon.commit.counts(ENG)["leased"] == 2, what="both calls leased")
+        time.sleep(0.2)
+        # What a SIGTERM leads to: the pump takes no more calls and lets each running one finish.
+        stopping = threading.Thread(target=daemon.pump.stop)
+        stopping.start()
+        time.sleep(0.2)
+        starts.release.set()
+        stopping.join(10)
+        assert not stopping.is_alive()
+        rows = by_id(stored())
+        assert [rows[i].state for i in admitted] == ["done", "queued"]
+        assert rows[admitted[1]].payload is not None
+    assert starts.ids() == [admitted[0]]
+
+
+def test_a_halt_after_admission_keeps_the_calls_not_started_queued(monkeypatch, signed):
+    starts = stub(monkeypatch, Starts(blocked=("h0.lab.test",)))
+    with kf.running() as daemon:
+        admitted = submitted(signed, kf.calls(6), workers=1)["admitted"]
+        wait_for(lambda: starts.count == 1, what="the first call")
+        path = audit.halt_path(ENG)
+        paths.private_dir(path.parent)
+        path.write_text(json.dumps({"engagement": ENG, "halted": True}))
+        starts.release.set()
+        wait_for(lambda: daemon.commit.counts(ENG)["done"] == 1, what="the first call to finish")
+        time.sleep(0.5)
+        counts = daemon.commit.counts(ENG)
+        assert {k: v for k, v in counts.items() if v} == {"done": 1, "queued": 5}
+        assert daemon.holds.reason(ENG) == pump.HALTED
+        # Its submission is not taken up again while the halt stands.
+        assert daemon.pump.next() is None
+    assert starts.ids() == [admitted[0]]
+    rows = by_id(stored())
+    assert all(rows[i].state == "queued" and rows[i].payload is not None for i in admitted[1:])
+    assert not [e for e in audit.entries(ENG) if e["kind"] == "call" and e["data"].get("status") == "refused"]
+
+
+def test_a_closed_engagement_is_held_halted_and_its_submission_not_taken(monkeypatch, signed):
+    starts = stub(monkeypatch, Starts())
+    with kf.running() as daemon:
+        assert kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": ENG}, kf.control_path())["refused"] == []
+        submitted(signed, kf.calls(2), workers=1)
+        marker = audit.closed_path(ENG)
+        paths.private_dir(marker.parent)
+        marker.write_text("closed\n")
+        # The pause goes, and the close still holds every call.
+        daemon.holds.release(ENG)
+        control.clear_pause(ENG)
+        time.sleep(0.6)
+        assert starts.count == 0
+        assert daemon.holds.reason(ENG) == pump.HALTED
+        assert daemon.commit.counts(ENG)["queued"] == 2
