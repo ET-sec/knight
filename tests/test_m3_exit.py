@@ -20,8 +20,10 @@
 and the flip service's own request log shows that a replay sent only GET or
 HEAD, one request per replay call. Every send's request hash, as the tool
 printed it, is the hash of the request whose Host header is the approved
-target (findings.request_bytes), so no send carried another Host. The flip
-service logs no Host header, and the lab stays as it is.
+target (findings.request_bytes). The flip service logs no Host header, and the
+lab stays as it is; so test 2 also hands one replay call the Host header
+evil.test through the harness's host-header slot, and checks that the tool
+exits on it (failure tool_exit) and that the flip service logs no request.
 
 With a capture witness (tests/witness.py, KNIGHT_WITNESS_PCAP), the packets
 Knight's side sent while the replay calls of tests 1 and 2 ran went only to the
@@ -47,7 +49,7 @@ import pytest
 import livelab
 import witness
 import yaml
-from knight import audit, authenticator, cli, daemons, findings, images, lab, records, report, scope
+from knight import audit, authenticator, cli, daemons, findings, images, lab, records, report, run, scope
 from softauth import SoftAuthenticator
 from test_report import render_sign_lint
 
@@ -218,7 +220,7 @@ def test_a_zap_finding_is_confirmed_by_an_independent_replay(engagement, capsys)
     witnessed(eng, "m3-verify", start_ns, 3000)
 
 
-def test_a_finding_seen_once_is_dropped(engagement, capsys):
+def test_a_finding_seen_once_is_dropped(engagement, capsys, monkeypatch):
     keys, tmp, eng = engagement
     # The flip service remembers each path it has answered; a restart gives it a clean memory for this test.
     _docker("restart", FLIP_CONTAINER)
@@ -227,6 +229,23 @@ def test_a_finding_seen_once_is_dropped(engagement, capsys):
     csp = [f for f in found if f["standards"]["zap_plugin_id"] == CSP]
     assert csp, "ZAP's baseline raised no Content-Security-Policy finding on the flip service's first replies"
     before = len(requests_logged())
+    # The Host clause on the real tool: one call whose host-header slot names another host. The tool refuses it before
+    # it connects, so the call fails with the tool's exit, its request never reaches the flip service, and the finding
+    # stays a candidate for the verify below. The flip service remembers only paths it answered, so it is unchanged.
+    real = run.replay_request
+
+    def evil(call, prof, values, port, reader=None):
+        got = real(call, prof, values, port, reader)
+        return None if got is None else ({**got[0], "replay.host_header": "evil.test"}, got[1])
+
+    with monkeypatch.context() as m:
+        m.setattr(run, "replay_request", evil)
+        assert cli.main(["verify", eng, *keys, "--run-id", "m3-evil", "--finding", csp[0]["id"], "--workers", "1"]) == 1
+    (refused,) = replay_calls(eng, "m3-evil")
+    assert refused["data"]["status"] == "failed" and refused["data"]["tool"] == "replay", refused
+    wrong = verdict_of(eng, "finding_replay_inconclusive", csp[0]["id"])["data"]
+    assert wrong["failure"] == "tool_exit" and wrong["replay_entry"] == refused["seq"] and wrong["replay_entries"] == [refused["seq"]], wrong
+    assert len(requests_logged()) == before
     start_ns = time.time_ns()
     assert cli.main(["verify", eng, *keys, "--run-id", "m3-flip", *(x for f in csp for x in ("--finding", f["id"])), "--workers", "1"]) == 0
     calls = {c["seq"]: c for c in replay_calls(eng, "m3-flip")}
