@@ -28,7 +28,7 @@ diff when there is one. In order:
    The diff can only leave jobs out. A job with a focus runs when a changed path matches one of its patterns; a job
    with none always runs; an empty diff, or none, leaves the run whole. A diff entry is only ever compared with focus
    patterns, never read as a target, host or address, so a target the signed scope does not hold is never scanned;
-   each entry that selects no job is ignored, and the run names it.
+   each entry that selects no job is ignored, and the run names the first 20 of them (IGNORED_SHOWN) and counts the rest.
    `key_refusal` refuses a Knight home that holds a key encryption key or an evidence key for the engagement, so the
    job's key is its own; then `keystore.create` makes the engagement's evidence key under file custody
    (keystore.FileCustody), whatever knight.toml names: the key encryption key `$KNIGHT_HOME/kek.file`, the wrapped
@@ -46,7 +46,9 @@ diff when there is one. In order:
    unwind as Ctrl+C does (cli._unwind_on_signals), so those end here too; a SIGKILL or a power loss does not. It
    deletes the key encryption key, the wrapped root (Custody.destroy, as knight engagement close shreds a key) and
    the writer card, and drops every key the process holds (records.forget). What was sealed opens nowhere after it,
-   so the job's evidence never leaves the job; the SARIF file and the job log carry metadata and hashes only.
+   so the job's evidence never leaves the job; the SARIF file and the job log carry metadata and hashes only. A
+   refusal of the calls file quotes Knight's own profile and binding error text about that file; a call's reasons and
+   the text of an exception raised after a call (AfterCalls) never reach the job log.
 
 The exit code: `ERROR` (1) on any problem, `REACHED` (2) when a verified finding's ZAP risk is at or above
 `--fail-on`, else `CLEAN` (0). A problem is an error before the run, a halted call, a paused run, a call refused or
@@ -107,6 +109,11 @@ NOTES: dict[str, Any] = {
 
 class CiError(Exception):
     """knight ci refuses before it makes any call, or cannot finish the run."""
+
+
+class AfterCalls(Exception):
+    """An error raised once the run's calls had started. Its text is the type name of the error it stands for (its
+    cause), whose own text never reaches the job log; the audit chain and the run records hold what happened."""
 
 
 @dataclass
@@ -324,7 +331,12 @@ def event_refusal(environ: Mapping[str, str]) -> str | None:
 def notes(path: Path | None) -> report.Notes:
     """The notes file when given, else `NOTES`, checked against the notes schema either way."""
     if path is not None:
-        return report.load_notes(path)
+        try:
+            return report.load_notes(path)
+        except report.ReportError as exc:
+            # Fixed text: a YAML or schema error quotes the file's own values.
+            raise CiError(f"the notes file {path} cannot be read, or does not match the notes schema "
+                          "(schemas/report-notes.schema.json); knight report lint names what is wrong") from exc
     s = report.notes_schema()
     wrong: list[str] = []
     schema.validate(NOTES, s, s, "notes", wrong)
@@ -585,8 +597,9 @@ def _calls(n: int) -> str:
 
 
 def result_line(n: int, result: runner.Result, targets: tuple[str, ...]) -> str:
-    """One call's line in the job log: its number, status, lane and tool, the scope target as signed, its failure class
-    and its reason code. Never its reasons, which can quote what a lookup or the tool returned."""
+    """One call's line in the job log: its number `n` among the jobs run, from 1, its status, lane and tool, the scope
+    target as signed, its failure class and its reason code. Never its reasons, which can quote what a lookup or the
+    tool returned."""
     call = result.call
     target = call.get("target")
     names = [str(call.get(k)) if isinstance(call.get(k), str) else "?" for k in ("lane", "tool")]
@@ -702,26 +715,33 @@ def _job(scope_path: Path, public_key: Path, sarif_path: Path, verified: dict[st
         # Each renewal re-reads and re-verifies the scope file from disk, and checks again any owner proof that is due.
         return prover.recheck(scope.verify(scope_path, public_key))
 
-    results = dispatch.execute_many(calls(jobs, engagement, run_id), verified, public_key, recheck=recheck, prover=prover)
-    trouble = problems(results, results.paused)
-    checked = None
-    if not trouble:
-        checked = verifier.verify(engagement, run_id + VERIFY_SUFFIX, verified, public_key, recheck=recheck, prover=prover)
-        trouble += problems(checked.results, checked.paused)
-        unrecorded = sum(o.result == "unrecorded" for o in checked.outcomes)
-        if unrecorded:
-            trouble.append(f"{unrecorded} finding verdict{'s' if unrecorded != 1 else ''} could not be recorded")
-    if audit.halted(engagement):
-        trouble.append(f"engagement {engagement} is halted")
-    model = report.build(engagement, verified, None, note)
-    doc = sarif.document(model, verified)
-    sha256 = write(sarif_path, doc)
-    top = highest(doc, engagement, model.head["seq"])
-    if trouble:
-        code = ERROR
-    elif top is not None and RANK[top] >= RANK[fail_on]:
-        code = REACHED
-    else:
-        code = CLEAN
-    targets = tuple(t for t in verified.get("targets") or [] if isinstance(t, str))
-    return Outcome(code, engagement, run_id, list(results), checked, trouble, top, dict(model.head), sha256, targets=targets)
+    # Every error from the first call on stands for its type alone (AfterCalls), and the job log points to the records;
+    # knight ci's own refusals keep their fixed text.
+    try:
+        results = dispatch.execute_many(calls(jobs, engagement, run_id), verified, public_key, recheck=recheck, prover=prover)
+        trouble = problems(results, results.paused)
+        checked = None
+        if not trouble:
+            checked = verifier.verify(engagement, run_id + VERIFY_SUFFIX, verified, public_key, recheck=recheck, prover=prover)
+            trouble += problems(checked.results, checked.paused)
+            unrecorded = sum(o.result == "unrecorded" for o in checked.outcomes)
+            if unrecorded:
+                trouble.append(f"{unrecorded} finding verdict{'s' if unrecorded != 1 else ''} could not be recorded")
+        if audit.halted(engagement):
+            trouble.append(f"engagement {engagement} is halted")
+        model = report.build(engagement, verified, None, note)
+        doc = sarif.document(model, verified)
+        sha256 = write(sarif_path, doc)
+        top = highest(doc, engagement, model.head["seq"])
+        if trouble:
+            code = ERROR
+        elif top is not None and RANK[top] >= RANK[fail_on]:
+            code = REACHED
+        else:
+            code = CLEAN
+        targets = tuple(t for t in verified.get("targets") or [] if isinstance(t, str))
+        return Outcome(code, engagement, run_id, list(results), checked, trouble, top, dict(model.head), sha256, targets=targets)
+    except CiError:
+        raise
+    except Exception as exc:
+        raise AfterCalls(type(exc).__name__) from exc

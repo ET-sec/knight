@@ -1244,11 +1244,15 @@ def _ci(args: argparse.Namespace) -> int:
                      notes_path=Path(args.notes) if args.notes else None, diff_path=Path(args.diff) if args.diff else None)
     except ci.CiError as exc:
         # Knight's own refusal, in fixed text. Any other exception prints its type alone: its text can carry what a
-        # lookup or a tool returned, and a job log is read by more people than the evidence.
+        # lookup or a tool returned, and a job log is read by more people than the evidence. Only one raised once the
+        # calls had started (ci.AfterCalls) points to the records, which hold nothing of an error before them.
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return ci.ERROR
+    except ci.AfterCalls as exc:
+        print(f"refuse: {t(exc)}; the audit chain and the run records hold what happened", file=sys.stderr)
+        return ci.ERROR
     except Exception as exc:
-        print(f"refuse: {type(exc).__name__}; the audit chain and the run records hold what happened", file=sys.stderr)
+        print(f"refuse: {type(exc).__name__}, raised before any call", file=sys.stderr)
         return ci.ERROR
     if out.focus is not None:
         if out.focus.left_out:
@@ -1257,7 +1261,7 @@ def _ci(args: argparse.Namespace) -> int:
             print(f"ignored diff entry {t(repr(entry))}: it matches no job's focus; a diff entry is a changed path, never a target")
         if len(out.focus.ignored) > ci.IGNORED_SHOWN:
             print(f"ignored {len(out.focus.ignored) - ci.IGNORED_SHOWN} more diff entries that match no job's focus")
-    for n, r in enumerate(out.results):
+    for n, r in enumerate(out.results, 1):
         print(t(ci.result_line(n, r, out.targets)))
     if out.checked is not None:
         counts = {k: sum(o.result == k for o in out.checked.outcomes) for k in ("reproduced", "not_reproduced", "inconclusive", "unrecorded")}

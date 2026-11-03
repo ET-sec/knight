@@ -887,7 +887,50 @@ def test_the_job_log_carries_no_reason_or_exception_text(verified, home, docker,
     for reason in reasons:
         assert reason not in log, (reason, log)
     if case == "exception":
+        # Raised once the calls had started, so the line points to the records that hold what happened.
+        assert f"refuse: RuntimeError; {HELD_BY_THE_CHAIN}" in shown.err, shown.err
+
+
+HELD_BY_THE_CHAIN = "the audit chain and the run records hold what happened"
+
+
+@needs_opa
+@pytest.mark.parametrize("case", ["unreadable-notes", "notes-off-schema", "error-before-a-call"])
+def test_a_refusal_before_any_call_never_points_to_the_audit_chain(verified, home, docker, monkeypatch, tmp_path, capsys, case):
+    # A notes file knight ci could not read printed "refuse: ReportError" and pointed to the audit
+    # chain and the run records, which held nothing of it. A notes file it cannot use is refused in fixed text naming
+    # the file, and an error raised before any call names its type alone.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    jobs, out = write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif"
+    bad = tmp_path / "notes.yaml"
+    extra = ["--notes", str(bad)]
+    if case == "unreadable-notes":
+        bad.write_text("{", encoding="utf-8")
+    elif case == "notes-off-schema":
+        bad.write_text("tester: 169.254.169.254\nsurprise: 192.0.2.7\n", encoding="utf-8")
+    else:
+        extra = []
+        monkeypatch.setattr(ci_mode, "narrow", _raise(RuntimeError("the diff could not reach 192.0.2.7")))
+    assert ci(verified, jobs, out, *extra, "--fail-on", "critical") == 1
+    shown = capsys.readouterr()
+    assert HELD_BY_THE_CHAIN not in shown.err and not IP_LITERAL.findall(shown.out + shown.err), shown.err
+    if case == "error-before-a-call":
         assert "refuse: RuntimeError" in shown.err, shown.err
+    else:
+        assert f"refuse: the notes file {bad} " in shown.err, shown.err
+    assert docker.calls == [] and calls() == [] and not out.exists()
+
+
+@needs_opa
+def test_each_call_line_carries_its_number_among_the_jobs_run_from_1(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # The call lines counted from 0, while the diff names the jobs it left out counting from 1.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    assert ci(verified, write_jobs(tmp_path, ZAP, NAABU), tmp_path / "knight.sarif", "--fail-on", "critical") == 0
+    shown = capsys.readouterr().out
+    numbers = [int(m[1]) for m in re.finditer(r"(?m)^ *(\d+)  \S+ +(?:web|scout)/", shown)]
+    assert numbers == [1, 2], shown
 
 
 # --- exit precedence, a shred that fails, a home that holds a key, and the exit criteria end to end -------------------
