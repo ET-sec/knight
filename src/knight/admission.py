@@ -1,0 +1,339 @@
+"""knightd's admission: a submission of calls is admitted whole or refused whole, before any call of it runs.
+
+`submit` checks a submission in this order and stops at the first check it fails:
+
+1. The request: more than `MAX_CALLS` calls is `request_too_many`, before any call is looked at. `allow_rootful` is
+   `rootful_not_allowed`. The scope, its public key and any batch are absolute paths (`path_not_absolute`): knightd
+   cannot know the folder the client ran in. Any other fault in the request's own fields is `bad_request`.
+2. Each call's shape (`shape`, naming the call by its index): a JSON object with `run.REQUIRED` as non-empty strings,
+   or `osint.CALL_FIELDS` for a lookup, an engagement and a run id that can name a file, and one engagement for the
+   whole submission. The fields only the harness sets are dropped as run.py drops them, and so is any `call_id`, so a
+   caller never chooses the id its call runs under. The call's own `approval` stays: the dispatcher hands it to
+   `run.execute` as the call's approval, as `knight run --calls` does.
+3. A call whose profile replays a finding (`needs_reader`): its finding is sealed, and knightd holds no passphrase.
+4. The engagement: closed (`closed`) or halted (`halted`), then the signed window (`window_closed`).
+5. The scope: `scope.verify` on the paths sent, and the scope names the calls' engagement (`scope_invalid`).
+6. The engagement's queue cap (`queue_cap`): its unfinished calls and these past `queue_cap()`. The commit service
+   checks it again inside the transaction that inserts the rows, so two submissions cannot pass it together.
+
+The cap is `QUEUE_CAP`, which `knight.toml` `[queue] cap` sets to a whole number from 1 to `QUEUE_CAP_MAX`; an unknown
+key or a value out of range refuses every submission (`config_invalid`), naming the file, as `daemons.context_name`
+refuses an unknown docker setting.
+
+Admission never asks the gate, spends a nonce, takes a claim or looks a name up: `run.execute` and `osint.execute`
+keep every check of their own for when the call runs. It writes nothing itself. An admitted submission's rows and its
+`sched` admit entry go through the commit service, and so does the one `sched` refuse entry of a refused submission.
+A refusal is recorded only in a chain the submission's scope verified for, and never in a closed engagement's: a
+request whose scope does not verify could name any engagement. The answer is
+`{"admitted": [call_id, ...], "sub_id": ..., "refused": [{"index", "reason_code", "reason"}, ...]}`, with every call
+in `admitted` or none.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+import tomllib
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path, PurePath
+from typing import Any
+
+from knight import audit, dispatch, gate, osint, paths, profile, queuestore, run, scope
+from knight.commitsvc import CommitService
+from knight.queuestore import Row, Submission
+
+QUEUE_CAP = 1000
+QUEUE_CAP_MAX = 10000
+QUEUE_KEYS = ("cap",)
+MAX_CALLS = 10000
+# A shape refusal names at most this many calls, so a bad batch of thousands gets an answer of readable size.
+MAX_NAMED = 50
+# What run.py `_execute` drops from a call before anything reads it, beside `approval`, which the dispatcher reads
+# first; and `call_id`, which only knightd mints.
+HARNESS_FIELDS = ("resolved_address", "planned", "egress_port", "replay_of", *gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
+DROPPED = (*HARNESS_FIELDS, "call_id")
+REQUEST_KEYS = {"scope", "pub", "batch", "workers", "per_target", "allow_rootful", "calls"}
+
+
+class AdmissionError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Refusal:
+    reason_code: str
+    reason: str
+    index: int | None = None
+
+    def answer(self) -> dict[str, Any]:
+        return {"index": self.index, "reason_code": self.reason_code, "reason": self.reason}
+
+
+def config_path() -> Path:
+    return paths.home() / "knight.toml"
+
+
+def queue_cap(path: Path | None = None) -> int:
+    """The engagement queue cap: `[queue] cap` in knight.toml, else QUEUE_CAP. Raise AdmissionError naming the file
+    for an unknown key or a value that is not a whole number from 1 to QUEUE_CAP_MAX."""
+    path = path or config_path()
+    if not path.exists():
+        return QUEUE_CAP
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise AdmissionError(f"cannot read {path}: {exc}") from exc
+    if "queue" not in doc:
+        return QUEUE_CAP
+    table = doc["queue"]
+    if not isinstance(table, dict):
+        raise AdmissionError(f"{path} [queue] must be a table holding cap, not {table!r}")
+    unknown = sorted(set(table) - set(QUEUE_KEYS))
+    if unknown:
+        raise AdmissionError(f"{path} [queue] holds unknown keys {unknown}; it takes {list(QUEUE_KEYS)}")
+    if "cap" not in table:
+        return QUEUE_CAP
+    value = table["cap"]
+    if type(value) is not int or not 1 <= value <= QUEUE_CAP_MAX:
+        raise AdmissionError(f"{path} [queue] cap must be a whole number from 1 to {QUEUE_CAP_MAX}, not {value!r}")
+    return value
+
+
+def payload_sha256(calls: list[Any]) -> str:
+    """The digest of the calls as sent, which the sched entry keeps in place of the calls."""
+    return hashlib.sha256(json.dumps(calls, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def check_call(n: int, call: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Call `n` as the queue keeps it, or why its shape is refused."""
+    if not isinstance(call, dict):
+        return None, f"call {n} is {type(call).__name__}, and a call is a JSON object"
+    kept = {k: v for k, v in call.items() if k not in DROPPED}
+    needed = sorted(osint.CALL_FIELDS) if kept.get("lane") == osint.LANE else list(run.REQUIRED)
+    missing = [f for f in needed if not isinstance(kept.get(f), str) or not kept[f]]
+    if missing:
+        return None, f"call {n} is missing {', '.join(missing)}"
+    for key in ("engagement", "run_id"):
+        if not paths.safe_id(kept[key]):
+            return None, f"call {n}: {key} {kept[key]!r} must be letters, digits, dot, dash or underscore"
+    return kept, None
+
+
+def replays(call: dict[str, Any], seen: dict[tuple[Any, Any, Any], bool]) -> bool:
+    """Whether the call's profile replays a finding, read as run.replay_reader reads it. A profile that does not load
+    is left to run.execute, which refuses it."""
+    key = (call.get("lane"), call.get("tool"), call.get("profile") or None)
+    if key not in seen:
+        try:
+            prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile") or None)
+            seen[key] = run.replays(prof)
+        except (KeyError, TypeError, profile.ProfileError):
+            seen[key] = False
+    return seen[key]
+
+
+def _stamp(value: object) -> datetime:
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def window_refusal(verified: dict[str, Any], now: datetime) -> str | None:
+    found = verified.get("window")
+    window: dict[str, Any] = found if isinstance(found, dict) else {}
+    try:
+        start, end = _stamp(window["start"]), _stamp(window["end"])
+    except (KeyError, TypeError, ValueError):
+        return "the scope has no engagement window knightd can read"
+    if not start <= now <= end:
+        return f"the engagement window runs from {window['start']} to {window['end']}, and it is {now.isoformat()}"
+    return None
+
+
+class Check:
+    """One submission on its way through the checks."""
+
+    def __init__(self, request: Any, client: dict[str, Any], commit: CommitService, now: datetime) -> None:
+        self.request = request
+        self.client = client
+        self.commit = commit
+        self.now = now
+        self.calls: list[Any] = []
+        self.engagement: str | None = None
+        self.verified: dict[str, Any] | None = None
+        self.scope_error: str | None = None
+        self.sha = payload_sha256([])
+
+    def answer(self, refusals: list[Refusal]) -> dict[str, Any]:
+        """The answer to a refused submission, after its one sched refuse entry where one may be written."""
+        first = refusals[0]
+        if self.recordable() and self.engagement is not None:
+            try:
+                self.commit.refuse(self.engagement, first.reason_code, len(self.calls), self.sha, self.client)
+            except Exception:  # noqa: BLE001 - the submission is refused whether or not its entry could be written
+                pass
+        return {"admitted": [], "sub_id": None, "refused": [r.answer() for r in refusals]}
+
+    def recordable(self) -> bool:
+        """Whether a refusal may go in the engagement's chain: the scope verified and names it, and it is not closed."""
+        if self.engagement is None or self.verified is None or self.verified.get("engagement") != self.engagement:
+            return False
+        try:
+            return not audit.closed_path(self.engagement).exists()
+        except audit.AuditError:
+            return False
+
+    def request_refusal(self) -> Refusal | None:
+        req = self.request
+        if not isinstance(req, dict):
+            return Refusal("bad_request", "a submission is a JSON object")
+        calls = req.get("calls")
+        if not isinstance(calls, list):
+            return Refusal("bad_request", "a submission holds its calls as a list under calls")
+        if len(calls) > MAX_CALLS:
+            return Refusal("request_too_many", f"a submission holds at most {MAX_CALLS} calls, and this one holds {len(calls)}")
+        self.calls = calls
+        self.sha = payload_sha256(calls)
+        self.engagement = self._one_engagement(calls)
+        located = self._paths(req)
+        if isinstance(located, Refusal):
+            return located
+        self._verify(*located)
+        unknown = sorted(set(req) - REQUEST_KEYS)
+        if req.get("allow_rootful") not in (None, False):
+            return Refusal("rootful_not_allowed", "knightd runs no call with --allow-rootful; run it in the foreground "
+                           "with knight run")
+        if unknown:
+            return Refusal("bad_request", f"a submission takes {', '.join(sorted(REQUEST_KEYS))}, and not {', '.join(unknown)}")
+        if not calls:
+            return Refusal("bad_request", "the submission holds no call")
+        workers, per_target = req.get("workers", dispatch.DEFAULT_WORKERS), req.get("per_target", dispatch.DEFAULT_PER_TARGET)
+        if type(workers) is not int or not 1 <= workers <= dispatch.MAX_WORKERS:
+            return Refusal("bad_request", f"workers is a whole number from 1 to {dispatch.MAX_WORKERS}")
+        if type(per_target) is not int or not 1 <= per_target <= workers:
+            return Refusal("bad_request", "per_target is a whole number from 1 to workers")
+        return None
+
+    @staticmethod
+    def _one_engagement(calls: list[Any]) -> str | None:
+        """The one engagement every call names, when they all name the same one that can name a file."""
+        named = {c.get("engagement") if isinstance(c, dict) else None for c in calls}
+        if len(named) != 1:
+            return None
+        (only,) = named
+        return only if isinstance(only, str) and paths.safe_id(only) else None
+
+    def _paths(self, req: dict[str, Any]) -> tuple[Path, Path] | Refusal:
+        for key in ("scope", "pub", "batch"):
+            value = req.get(key)
+            if value is None and key == "batch":
+                continue
+            if not isinstance(value, str) or not value:
+                return Refusal("bad_request", f"{key} is a path, as a string")
+            if not PurePath(value).is_absolute():
+                return Refusal("path_not_absolute", f"{key} {value!r} is relative, and knightd cannot know the folder "
+                               "it is relative to; send absolute paths")
+        return Path(req["scope"]), Path(req["pub"])
+
+    def _verify(self, scope_path: Path, pub_path: Path) -> None:
+        try:
+            self.verified = scope.verify(scope_path, pub_path)
+        except (scope.ScopeError, OSError, ValueError) as exc:
+            self.scope_error = str(exc)
+
+    def call_refusals(self) -> tuple[list[dict[str, Any]], list[Refusal]]:
+        kept: list[dict[str, Any]] = []
+        refusals: list[Refusal] = []
+        engagement: str | None = None
+        for n, call in enumerate(self.calls):
+            doc, why = check_call(n, call)
+            if doc is not None and engagement is not None and doc["engagement"] != engagement:
+                why = f"call {n} is for engagement {doc['engagement']}, and the submission for {engagement}"
+                doc = None
+            if doc is None:
+                if len(refusals) < MAX_NAMED:
+                    refusals.append(Refusal("shape", why or f"call {n} is refused", n))
+                continue
+            engagement = engagement or doc["engagement"]
+            kept.append(doc)
+        return kept, refusals
+
+    def engagement_refusal(self, engagement: str) -> Refusal | None:
+        try:
+            if audit.closed_path(engagement).exists():
+                return Refusal("closed", f"engagement {engagement} is closed and takes no call")
+            if audit.halt_path(engagement).exists():
+                return Refusal("halted", f"engagement {engagement} is halted; knight resume lifts a halt")
+        except audit.AuditError as exc:
+            return Refusal("shape", str(exc))
+        if self.verified is not None:
+            why = window_refusal(self.verified, self.now)
+            if why:
+                return Refusal("window_closed", why)
+        return None
+
+    def scope_refusal(self, engagement: str) -> Refusal | None:
+        if self.verified is None:
+            return Refusal("scope_invalid", f"the scope does not verify: {self.scope_error}")
+        named = self.verified.get("engagement")
+        if named != engagement:
+            return Refusal("scope_invalid", f"the scope is for engagement {named}, and the calls are for {engagement}")
+        return None
+
+
+def submit(request: Any, client: dict[str, Any], commit: CommitService, now: datetime | None = None) -> dict[str, Any]:
+    """Admit `request` whole through `commit`, or refuse it whole; return the answer for the client."""
+    check = Check(request, client, commit, now or datetime.now(UTC))
+    first = check.request_refusal()
+    if first is not None:
+        return check.answer([first])
+    kept, shapes = check.call_refusals()
+    if shapes:
+        return check.answer(shapes)
+    seen: dict[tuple[Any, Any, Any], bool] = {}
+    readers = [Refusal("needs_reader", f"call {n} replays a finding from the engagement's sealed evidence, and knightd "
+                       "holds no passphrase to read it; run it in the foreground with knight run", n)
+               for n, call in enumerate(kept) if replays(call, seen)]
+    if readers:
+        return check.answer(readers[:MAX_NAMED])
+    engagement = kept[0]["engagement"]
+    for step in (check.engagement_refusal, check.scope_refusal):
+        found = step(engagement)
+        if found is not None:
+            return check.answer([found])
+    try:
+        cap = queue_cap()
+    except AdmissionError as exc:
+        return check.answer([Refusal("config_invalid", str(exc))])
+    unfinished = sum(n for state, n in commit.counts(engagement).items() if state in queuestore.UNFINISHED)
+    if unfinished + len(kept) > cap:
+        return check.answer([Refusal("queue_cap", f"engagement {engagement} has {unfinished} unfinished calls, and these "
+                                     f"{len(kept)} would pass its queue cap of {cap}")])
+    return admit(check, kept, engagement, cap)
+
+
+def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int) -> dict[str, Any]:
+    """Hand the rows to the commit service, which checks the cap again inside the insert."""
+    req: dict[str, Any] = check.request
+    sub_id = secrets.token_hex(16)
+    rows = [Row(call_id=secrets.token_hex(16), sub_id=sub_id, idx=n, engagement=engagement, run_id=call["run_id"],
+                lane=call["lane"], tool=call["tool"], rank=_rank(call),
+                payload=json.dumps(call, sort_keys=True).encode("utf-8"))
+            for n, call in enumerate(kept)]
+    sub = Submission(sub_id=sub_id, engagement=engagement, run_ids=tuple(sorted({r.run_id for r in rows})),
+                     scope_path=req["scope"], pub_path=req["pub"], batch_path=req.get("batch"),
+                     workers=req.get("workers", dispatch.DEFAULT_WORKERS),
+                     per_target=req.get("per_target", dispatch.DEFAULT_PER_TARGET), client_kind=check.client["kind"],
+                     payload_sha256=check.sha, admitted_at="")
+    answer = check.commit.admit(sub, rows, cap, check.client)
+    if not answer.admitted:
+        # The commit service wrote the refusal's entry, when it could; nothing more is written here.
+        refusal = Refusal(answer.reason_code or "refused", answer.reason or "the commit service refused the submission")
+        return {"admitted": [], "sub_id": None, "refused": [refusal.answer()]}
+    return {"admitted": [r.call_id for r in rows], "sub_id": sub_id, "refused": []}
+
+
+def _rank(call: dict[str, Any]) -> int | None:
+    rank = call.get("rank")
+    return rank if type(rank) is int and 1 <= rank <= dispatch.MAX_RANK else None
+

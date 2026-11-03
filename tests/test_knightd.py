@@ -29,6 +29,7 @@ import pytest
 
 import knight
 from knight import audit, commitsvc, knightd, paths, queuestore
+from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -37,8 +38,10 @@ CLIENT = {"kind": "operator", "pid": 4242}
 
 
 @pytest.fixture(autouse=True)
-def _no_time_machine(monkeypatch):
-    monkeypatch.setattr(queuestore, "TMUTIL", None)
+def _short_home(short_home):
+    """knightd binds its sockets in the home's run folder, and pytest's own folders can pass the 103 bytes a socket
+    path takes; short_home also points the queue's Time Machine exclusion at None."""
+    return short_home
 
 
 def epoch_stored() -> str:
@@ -265,7 +268,7 @@ def test_a_second_signal_exits_at_once(monkeypatch):
 
 def test_knightd_reads_no_variable_from_its_environment():
     """knightd takes KNIGHT_HOME through paths.home and reads nothing else from its environment (decision B10)."""
-    for name in ("knightd.py", "commitsvc.py"):
+    for name in ("knightd.py", "commitsvc.py", "tokens.py", "intake.py", "admission.py"):
         tree = ast.parse((ROOT / "src" / "knight" / name).read_text(encoding="utf-8"))
         reads = [node.lineno for node in ast.walk(tree)
                  if (isinstance(node, ast.Attribute) and node.attr in ("environ", "environb", "getenv", "getenvb", "putenv"))

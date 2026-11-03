@@ -82,6 +82,8 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `tool_grace_seconds` | 30 | `src/knight/commit.py` `TOOL_GRACE_SECONDS` |
 | `guard_margin_seconds` | 120 | `src/knight/commit.py` `GUARD_GRACE_SECONDS` |
 | `release_margin_minutes` | five | `src/knight/reconcile.py` `RELEASE_MARGIN_SECONDS` |
+| `queue_cap_default` | 1000 | `src/knight/admission.py` `QUEUE_CAP` |
+| `queue_cap_max` | 10000 | `src/knight/admission.py` `QUEUE_CAP_MAX` |
 | `crawler_output_cap_mb` | 8 | `crawler/crawl.py` `MAX_OUTPUT` |
 | `crawler_links_per_page` | 256 | `crawler/crawl.py` `MAX_LINKS` |
 | `crawler_rate_cap` | 10 | `crawler/crawl.py` |

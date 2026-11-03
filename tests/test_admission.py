@@ -1,0 +1,300 @@
+"""knightd's admission: a submission is admitted whole or refused whole.
+
+Admission checks, in order and stopping at the first: the request's own shape and size, each call's shape (by its
+index), a call that would replay a finding (knightd holds no passphrase), the halt file, the closed marker and the
+signed window, the scope's signature, and the engagement's queue cap. The cap is 1,000 unfinished calls per
+engagement, which `knight.toml` `[queue] cap` sets up to 10,000; the commit service checks it again inside the
+transaction that inserts the rows. Admission never asks the gate, spends a nonce, takes a claim or looks a name up:
+`run.execute` keeps its own checks when the call runs. Each admitted call gets a call id only knightd mints.
+
+The exit clause "a 1,500-call batch refused whole with `queue_cap`" goes over knightd's real socket under a short
+home; the other tests hand admission a commit service directly in the test's own home.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+import knightd_fixtures as kf
+from knight import admission, audit, commitsvc, dispatch, gate, osint, paths, queuestore, run
+from knight.commitsvc import CommitService
+from knightd_fixtures import short_home  # noqa: F401 - a fixture
+
+pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
+
+CLIENT = {"kind": "operator", "pid": 4242}
+
+
+@pytest.fixture(autouse=True)
+def _no_time_machine(monkeypatch):
+    monkeypatch.setattr(queuestore, "TMUTIL", None)
+
+
+@pytest.fixture
+def service():
+    svc = CommitService()
+    svc.start()
+    try:
+        yield svc
+    finally:
+        svc.stop()
+
+
+@pytest.fixture
+def signed(tmp_path):
+    return kf.signed_scope(tmp_path)
+
+
+def request(signed, batch: list[Any], **more: Any) -> dict[str, Any]:
+    return {"scope": str(signed[0]), "pub": str(signed[1]), "calls": batch, **more}
+
+
+def codes(answer: dict[str, Any]) -> list[str]:
+    return [r["reason_code"] for r in answer["refused"]]
+
+
+def sched(engagement: str = kf.ENGAGEMENT) -> list[dict[str, Any]]:
+    if not audit.chain_path(engagement).exists():
+        return []
+    return [e["data"] for e in audit.entries(engagement) if e["kind"] == commitsvc.SCHED]
+
+
+def stored(engagement: str = kf.ENGAGEMENT) -> list[queuestore.Row]:
+    if not queuestore.queue_path().exists():
+        return []
+    reader = queuestore.SqliteQueue(queuestore.queue_path())
+    try:
+        return reader.rows(engagement)
+    finally:
+        reader.close()
+
+
+def write_toml(text: str):
+    home = paths.private_dir(paths.home())
+    (home / "knight.toml").write_text(text, encoding="utf-8")
+    return home / "knight.toml"
+
+
+@pytest.mark.usefixtures("short_home")
+def test_a_1500_call_batch_is_refused_whole_with_queue_cap(tmp_path):
+    """Exit clause 1: the default cap of 1,000 refuses 1,500 calls whole, in one sched entry, with no row stored."""
+    signed = kf.signed_scope(tmp_path)
+    batch = kf.calls(1500)
+    with kf.running():
+        found = kf.ask(kf.submit(signed, batch, kf.operator_token()))
+        assert found["admitted"] == [] and len(found["refused"]) == 1
+        refusal = found["refused"][0]
+        assert refusal["reason_code"] == "queue_cap" and refusal["index"] is None and found["sub_id"] is None
+        assert "1000" in refusal["reason"] and "1500" in refusal["reason"]
+        reader = queuestore.SqliteQueue(queuestore.queue_path())
+        try:
+            assert reader.rows() == [] and reader.unfinished_engagements() == []
+        finally:
+            reader.close()
+    entries = [e for e in audit.entries(kf.ENGAGEMENT) if e["kind"] in (commitsvc.SCHED, commitsvc.KNIGHTD_START)]
+    assert [e["kind"] for e in entries] == ["knightd_start", "sched"]
+    data = entries[1]["data"]
+    assert data["op"] == "refuse" and data["reason"] == "queue_cap" and data["count"] == 1500
+    assert data["client"] == {"kind": "operator", "pid": data["client"]["pid"]} and type(data["client"]["pid"]) is int
+    assert data["payload_sha256"] == hashlib.sha256(json.dumps(batch, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    # No target reached the chain.
+    assert "lab.test" not in json.dumps(entries)
+
+
+def test_a_batch_that_fits_is_admitted_whole_with_one_row_per_call(service, signed):
+    batch = kf.calls(20)
+    found = admission.submit(request(signed, batch, workers=3, per_target=1), CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 20 and len(set(found["admitted"])) == 20
+    assert all(len(i) == 32 and int(i, 16) >= 0 and i == i.lower() for i in found["admitted"])
+    rows = stored()
+    assert [r.call_id for r in rows] == found["admitted"]
+    assert [r.idx for r in rows] == list(range(20)) and {r.state for r in rows} == {"queued"}
+    assert [json.loads(r.payload or b"") for r in rows] == batch
+    assert [r.rank for r in rows] == list(range(1, 21)) and {(r.lane, r.tool, r.run_id) for r in rows} == {("scout", "nmap", "r1")}
+    sub = service.submission(found["sub_id"])
+    assert sub is not None and sub.scope_path == str(signed[0]) and sub.pub_path == str(signed[1])
+    assert (sub.workers, sub.per_target, sub.client_kind, sub.run_ids, sub.batch_path) == (3, 1, "operator", ("r1",), None)
+    assert sub.admit_seq is not None
+    admits = [d for d in sched() if d["op"] == "admit"]
+    assert len(admits) == 1 and admits[0]["count"] == 20 and admits[0]["sub_id"] == found["sub_id"]
+
+
+class Done:
+    status = "done"
+
+
+def test_the_cap_counts_unfinished_rows_from_earlier_submissions(service, signed):
+    write_toml("[queue]\ncap = 10\n")
+    first = admission.submit(request(signed, kf.calls(6)), CLIENT, service)
+    assert len(first["admitted"]) == 6
+    second = admission.submit(request(signed, kf.calls(5)), CLIENT, service)
+    assert codes(second) == ["queue_cap"] and second["admitted"] == []
+    assert len(stored()) == 6
+    # Two of the first six finish; the cap counts only what is unfinished, so five more fit.
+    for call_id in first["admitted"][:2]:
+        assert service.lease(call_id) and service.finish(call_id, Done())
+    third = admission.submit(request(signed, kf.calls(5)), CLIENT, service)
+    assert third["refused"] == [] and len(third["admitted"]) == 5
+    assert service.counts(kf.ENGAGEMENT)["queued"] == 9
+    assert [d["op"] for d in sched()] == ["admit", "refuse", "admit"]
+
+
+def test_knight_toml_raises_the_cap_to_at_most_10000(service, signed):
+    assert admission.QUEUE_CAP == 1000 and admission.QUEUE_CAP_MAX == 10000
+    assert admission.queue_cap() == 1000
+    write_toml('mode = "solo"\n\n[queue]\n')
+    assert admission.queue_cap() == 1000
+    write_toml("[queue]\ncap = 10000\n")
+    assert admission.queue_cap() == 10000
+    found = admission.submit(request(signed, kf.calls(1500)), CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 1500
+    assert service.counts(kf.ENGAGEMENT)["queued"] == 1500
+
+
+@pytest.mark.parametrize("text", [
+    "[queue]\ncaps = 5\n",
+    "[queue]\ncap = 5\nburst = 2\n",
+    "[queue]\ncap = 0\n",
+    "[queue]\ncap = 10001\n",
+    '[queue]\ncap = "5000"\n',
+    "[queue]\ncap = true\n",
+    "[queue]\ncap = 2.5\n",
+    "queue = 5000\n",
+])
+def test_an_unknown_queue_key_or_a_cap_out_of_range_refuses(service, signed, text):
+    path = write_toml(text)
+    with pytest.raises(admission.AdmissionError, match="knight.toml"):
+        admission.queue_cap()
+    found = admission.submit(request(signed, kf.calls(3)), CLIENT, service)
+    assert codes(found) == ["config_invalid"] and str(path) in found["refused"][0]["reason"]
+    assert found["admitted"] == [] and stored() == []
+
+
+def test_a_knight_toml_that_does_not_parse_refuses_naming_it(service, signed):
+    path = write_toml("[queue\ncap = 5\n")
+    with pytest.raises(admission.AdmissionError, match="knight.toml"):
+        admission.queue_cap()
+    # scope.verify reads the same file for its passkey settings, so the scope check refuses first, naming the file.
+    found = admission.submit(request(signed, kf.calls(3)), CLIENT, service)
+    assert codes(found) == ["scope_invalid"] and str(path) in found["refused"][0]["reason"]
+    assert found["admitted"] == [] and stored() == []
+
+
+def test_a_shape_refusal_names_the_call_by_index(service, signed):
+    batch: list[Any] = kf.calls(8)
+    del batch[3]["tool"]
+    batch[5] = ["not", "a", "call"]
+    batch[6]["run_id"] = "../r1"
+    found = admission.submit(request(signed, batch), CLIENT, service)
+    assert [(r["index"], r["reason_code"]) for r in found["refused"]] == [(3, "shape"), (5, "shape"), (6, "shape")]
+    assert "tool" in found["refused"][0]["reason"] and found["admitted"] == []
+    # One engagement per submission.
+    mixed = kf.calls(3)
+    mixed[2]["engagement"] = "lab-002"
+    found = admission.submit(request(signed, mixed), CLIENT, service)
+    assert [(r["index"], r["reason_code"]) for r in found["refused"]] == [(2, "shape")]
+    # A lookup is held to the lookup lane's fields.
+    lookup = {"engagement": kf.ENGAGEMENT, "run_id": "r1", "lane": osint.LANE, "tool": "crtsh", "subject_kind": "domain"}
+    found = admission.submit(request(signed, [lookup]), CLIENT, service)
+    assert codes(found) == ["shape"] and "subject" in found["refused"][0]["reason"]
+    # The request's own fields: no calls, an empty list, a bad worker count, an unknown key.
+    for bad in (request(signed, []), {"scope": str(signed[0]), "pub": str(signed[1])},
+                request(signed, kf.calls(1), workers=dispatch.MAX_WORKERS + 1),
+                request(signed, kf.calls(1), workers=2, per_target=3), request(signed, kf.calls(1), extra=1)):
+        found = admission.submit(bad, CLIENT, service)
+        assert codes(found) == ["bad_request"] and found["refused"][0]["index"] is None, bad
+    assert stored() == []
+
+
+def test_a_halted_or_closed_engagement_refuses_the_submission(service, signed):
+    halt = audit.halt_path(kf.ENGAGEMENT)
+    paths.private_dir(halt.parent)
+    halt.write_text("{}", encoding="utf-8")
+    found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+    assert codes(found) == ["halted"] and found["admitted"] == []
+    halt.unlink()
+    closed = audit.closed_path(kf.ENGAGEMENT)
+    paths.private_dir(closed.parent)
+    closed.write_text("", encoding="utf-8")
+    found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+    assert codes(found) == ["closed"] and found["admitted"] == []
+    assert stored() == []
+    # A halted engagement's refusal is recorded; a closed engagement takes no new entry, a refusal included.
+    assert [(d["op"], d["reason"]) for d in sched()] == [("refuse", "halted")]
+
+
+def test_a_window_that_is_not_open_refuses_the_submission(service, signed):
+    for when in (datetime(2026, 10, 12, tzinfo=UTC), datetime(2028, 1, 1, tzinfo=UTC)):
+        found = admission.submit(request(signed, kf.calls(2)), CLIENT, service, now=when)
+        assert codes(found) == ["window_closed"] and found["admitted"] == []
+    assert admission.submit(request(signed, kf.calls(2)), CLIENT, service, now=datetime(2026, 11, 3, tzinfo=UTC))["refused"] == []
+
+
+def test_a_scope_that_does_not_verify_refuses_the_submission(service, signed, tmp_path):
+    (tmp_path / "other").mkdir()
+    other = kf.signed_scope(tmp_path / "other")
+    found = admission.submit({**request(signed, kf.calls(2)), "pub": str(other[1])}, CLIENT, service)
+    assert codes(found) == ["scope_invalid"]
+    # A scope for another engagement does not cover these calls.
+    found = admission.submit(request(signed, kf.calls(2, engagement="lab-009")), CLIENT, service)
+    assert codes(found) == ["scope_invalid"] and "lab-009" in found["refused"][0]["reason"]
+    signed[0].write_text(signed[0].read_text(encoding="utf-8").replace("lab-001", "lab-002"), encoding="utf-8")
+    found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+    assert codes(found) == ["scope_invalid"] and found["admitted"] == []
+    # The client sends absolute paths; a path relative to its own folder means nothing to knightd.
+    found = admission.submit({**request(signed, kf.calls(2)), "scope": "lab.yaml"}, CLIENT, service)
+    assert codes(found) == ["path_not_absolute"]
+    found = admission.submit({**request(signed, kf.calls(2)), "batch": "plan.json"}, CLIENT, service)
+    assert codes(found) == ["path_not_absolute"]
+    assert stored() == [] and stored("lab-009") == []
+    # Nothing is written to a chain the scope did not verify for.
+    assert sched() == [] and sched("lab-009") == []
+
+
+def test_a_replay_call_is_refused_needs_reader(service, signed):
+    batch: list[dict[str, Any]] = kf.calls(3)
+    batch.append({"engagement": kf.ENGAGEMENT, "run_id": "v1", "lane": "web", "tool": "replay", "profile": "request",
+                  "target": "juice-shop.lab.test", "inputs": {"finding": "0" * 64}})
+    found = admission.submit(request(signed, batch), CLIENT, service)
+    assert [(r["index"], r["reason_code"]) for r in found["refused"]] == [(3, "needs_reader")]
+    assert found["admitted"] == [] and stored() == []
+
+
+def test_allow_rootful_is_refused(service, signed):
+    found = admission.submit(request(signed, kf.calls(2), allow_rootful=True), CLIENT, service)
+    assert codes(found) == ["rootful_not_allowed"] and stored() == []
+
+
+def test_a_caller_cannot_choose_a_call_id(service, signed):
+    chosen = "a" * 32
+    batch = kf.calls(2)
+    batch[0] |= {"call_id": chosen, "exec_sha256": "b" * 64, "resolved_address": "192.0.2.7", "planned": True,
+                 "replay_of": {"finding": "x"}, "egress_port": 443, "embedded_ipv4": "192.0.2.8",
+                 "approval": {"nonce": "n1"}}
+    found = admission.submit(request(signed, batch), CLIENT, service)
+    assert found["refused"] == [] and chosen not in found["admitted"]
+    first = json.loads(stored()[0].payload or b"")
+    # The harness's fields go as run.py drops them; the call's own approval stays for the dispatcher to hand on.
+    assert first == {**kf.calls(1)[0], "approval": {"nonce": "n1"}}
+    # Sent again, the same document gets new ids, so no caller can name a row.
+    again = admission.submit(request(signed, batch), CLIENT, service)
+    assert not set(again["admitted"]) & set(found["admitted"]) and chosen not in again["admitted"]
+
+
+def test_admission_never_asks_the_gate(service, signed, monkeypatch):
+    def never(*args, **kwargs):
+        raise AssertionError("admission reached the gate, a call or the dispatcher")
+
+    for module, name in ((gate, "ask"), (run, "execute"), (osint, "execute"), (dispatch, "execute_many")):
+        monkeypatch.setattr(module, name, never)
+    found = admission.submit(request(signed, kf.calls(5)), CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 5
+    # A call the gate would refuse (a target outside the scope) is still admitted: run.execute keeps that check.
+    outside = kf.calls(1)
+    outside[0]["target"] = "www.example.com"
+    assert admission.submit(request(signed, outside), CLIENT, service)["refused"] == []

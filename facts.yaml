@@ -254,6 +254,14 @@ facts:
     untagged:
       - '\b(\w+) minutes after (?:a|the|its|the call.s) hard deadline'
 
+  # knightd's queue
+  queue_cap_default:
+    # The unfinished calls an engagement may have in knightd's queue, unless knight.toml [queue] cap says otherwise.
+    source: {python: src/knight/admission.py, name: QUEUE_CAP}
+  queue_cap_max:
+    # The most knight.toml [queue] cap may raise it to.
+    source: {python: src/knight/admission.py, name: QUEUE_CAP_MAX}
+
   # Crawler
   crawler_output_cap_mb:
     source: {python: crawler/crawl.py, name: MAX_OUTPUT, divide_by: 1048576}
