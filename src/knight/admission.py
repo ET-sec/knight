@@ -18,7 +18,9 @@
    scope once it verified.
 5. The files (`file_refused`): before anything reads the scope, its signature and passkey files, the public key or
    the batch approval, each must be a regular file owned by this user, opened without following a symlink and without
-   waiting, and no larger than its cap (`file_problem`). A FIFO, a device, a symlink or another user's file is never
+   waiting, and no larger than its cap (`file_problem`), in folders no other user can swap it in: no folder above it
+   may be another user's or writable by its group or others, unless it has the sticky bit and what it holds there is
+   this user's (`folders_problem`). A FIFO, a device, a symlink or another user's file is never
    read, so one there at the check cannot hang the intake or the pump. The batch approval is checked here though only
    the pump reads it. A swap between the check and the read, and the pump's renewal recheck, which verifies the scope
    with no file check, are left to the user who owns the files (LIMITATIONS.md).
@@ -159,17 +161,59 @@ def replays(call: dict[str, Any], seen: dict[tuple[Any, Any, Any], bool]) -> boo
     return seen[key]
 
 
+def _swappable(folder: Path, found: os.stat_result, inside: os.stat_result) -> str | None:
+    """Why another user could swap what `folder` holds, or None. `found` is the folder as lstat saw it, `inside` the
+    next part of the path. A folder owned by another user but root, or one its group or others can write, lets them;
+    a folder of this user or root with the sticky bit, whose next part is this user's, does not."""
+    me = os.geteuid()
+    if found.st_uid not in (me, 0):
+        return f"{folder}, above a file knightd reads, is owned by user {found.st_uid}, who can swap what it holds"
+    if found.st_mode & 0o022 and not (found.st_mode & stat.S_ISVTX and inside.st_uid == me):
+        return (f"{folder}, above a file knightd reads, can be written by users other than {me}, who can swap what "
+                f"it holds")
+    return None
+
+
+def folders_problem(path: Path) -> str | None:
+    """Why a folder above `path` lets another user swap the file after knightd checks it, or None. Each folder from the
+    root down is looked at twice: along the path as given, without following links, and along the path with its links
+    resolved, so a link in a safe folder that leads into an unsafe one is refused too. A part that is not there is
+    left to `file_problem`, which refuses nothing that is not there."""
+    absolute = Path(os.path.abspath(path))
+    for walk in (absolute, Path(os.path.realpath(absolute.parent)) / absolute.name):
+        parts = walk.parts
+        try:
+            folder = os.lstat(parts[0])
+            for n in range(1, len(parts)):
+                inside = os.lstat(Path(*parts[: n + 1]))
+                # A link along the path as given is not a folder: the walk along the resolved path looks at where it
+                # leads.
+                why = _swappable(Path(*parts[:n]), folder, inside) if stat.S_ISDIR(folder.st_mode) else None
+                if why is not None:
+                    return why
+                folder = inside
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            return f"a folder above {path} cannot be looked at: {exc.strerror}"
+    return None
+
+
 def file_problem(path: Path, cap: int) -> str | None:
-    """Why knightd will not read `path`, or None when it is a regular file of this user no larger than `cap` bytes, or
-    is not there (whatever reads it then refuses it by name). The path is looked at without following its last part,
-    then opened with OPEN_FLAGS and looked at again, so a file swapped between the two is refused too. A swap after
-    this check and before the read is left to the user who owns both."""
+    """Why knightd will not read `path`, or None when it is a regular file of this user no larger than `cap` bytes, in
+    folders no other user can swap it in (`folders_problem`), or is not there (whatever reads it then refuses it by
+    name). The path is looked at without following its last part, then opened with OPEN_FLAGS and looked at again, so
+    a file swapped between the two is refused too. A swap after this check and before the read is left to the user who
+    owns the file and its folders."""
     try:
         before = os.lstat(path)
     except FileNotFoundError:
         return None
     except OSError as exc:
         return f"{path} cannot be looked at: {exc.strerror}"
+    above = folders_problem(path)
+    if above is not None:
+        return above
     if not stat.S_ISREG(before.st_mode):
         return f"{path} is not a regular file, and knightd reads only regular files"
     try:

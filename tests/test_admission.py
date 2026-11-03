@@ -388,3 +388,106 @@ def test_admissions_cap_check_refuses_on_its_own_before_the_commit_service_is_as
     # At the cap exactly, admission lets it through to the commit service.
     assert len(admission.submit(request(signed, kf.calls(4)), CLIENT, service)["admitted"]) == 4
     assert asked == [4]
+
+
+# --- The folders above a file knightd reads ------------------------------------------------------------
+# Each failed before its change: only the last part of the path was looked at, so a folder another user can write,
+# anywhere above the scope, the key or the batch, let that user swap the file after the check.
+
+
+def _moved_under(folder, signed) -> tuple:
+    """The signed scope, its signature and its key moved into `folder`; the new scope and key paths."""
+    folder.mkdir(parents=True, exist_ok=True)
+    moved = []
+    for path in (signed[0], scope.signature_path(signed[0]), signed[1]):
+        target = folder / path.name
+        path.rename(target)
+        moved.append(target)
+    return moved[0], moved[2]
+
+
+@pytest.mark.parametrize("mode", [0o777, 0o775, 0o757])
+def test_a_scope_under_a_folder_another_user_can_write_is_refused_unread(service, signed, tmp_path, monkeypatch, mode):
+    asked: list[Any] = []
+    monkeypatch.setattr(scope, "verify", lambda *a, **k: asked.append(a))
+    shared = tmp_path / "shared"
+    moved = _moved_under(shared / "inner", signed)
+    # The folder another user can write is above the one holding the files, which is owner-only.
+    (shared / "inner").chmod(0o700)
+    shared.chmod(mode)
+    try:
+        found = admission.submit(request(moved, kf.calls(2)), CLIENT, service)
+    finally:
+        shared.chmod(0o700)
+    assert codes(found) == ["file_refused"] and str(shared) in found["refused"][0]["reason"]
+    assert asked == [] and stored() == [] and sched() == []
+
+
+def test_a_key_or_batch_under_a_folder_another_user_can_write_is_refused(service, signed, tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    key = shared / "op.pub"
+    key.write_bytes(signed[1].read_bytes())
+    batch = shared / "plan.json"
+    batch.write_text("{}", encoding="utf-8")
+    shared.chmod(0o777)
+    try:
+        found = admission.submit({**request(signed, kf.calls(2)), "pub": str(key)}, CLIENT, service)
+        assert codes(found) == ["file_refused"] and str(shared) in found["refused"][0]["reason"]
+        found = admission.submit({**request(signed, kf.calls(2)), "batch": str(batch)}, CLIENT, service)
+        assert codes(found) == ["file_refused"] and str(shared) in found["refused"][0]["reason"]
+    finally:
+        shared.chmod(0o700)
+    assert stored() == []
+
+
+def test_a_link_to_a_folder_another_user_can_write_is_refused(service, signed, tmp_path):
+    shared = tmp_path / "shared"
+    _moved_under(shared, signed)
+    link = tmp_path / "safe"
+    link.symlink_to(shared)
+    shared.chmod(0o777)
+    try:
+        found = admission.submit(request((link / signed[0].name, link / signed[1].name), kf.calls(2)), CLIENT, service)
+    finally:
+        shared.chmod(0o700)
+    assert codes(found) == ["file_refused"]
+
+
+def test_a_sticky_folder_is_allowed_when_what_it_holds_is_this_users(service, signed, tmp_path):
+    sticky = tmp_path / "sticky"
+    moved = _moved_under(sticky / "mine", signed)
+    sticky.chmod(0o1777)
+    try:
+        found = admission.submit(request(moved, kf.calls(2)), CLIENT, service)
+        assert codes(found) == [] and len(found["admitted"]) == 2
+        # The same folder with no sticky bit lets another user rename what it holds.
+        sticky.chmod(0o777)
+        found = admission.submit(request(moved, kf.calls(2)), CLIENT, service)
+        assert codes(found) == ["file_refused"]
+    finally:
+        sticky.chmod(0o700)
+
+
+def test_a_sticky_folder_whose_next_part_another_user_owns_is_refused(signed, tmp_path, monkeypatch):
+    sticky = tmp_path / "sticky"
+    moved = _moved_under(sticky / "theirs", signed)
+    sticky.chmod(0o1777)
+    real = os.lstat
+    other = os.geteuid() + 1
+
+    def lstat(path, *a, **k):
+        found = real(path, *a, **k)
+        if os.path.basename(os.fspath(path)) == "theirs":
+            fields = list(found)
+            fields[4] = other
+            return os.stat_result(fields)
+        return found
+
+    monkeypatch.setattr(admission.os, "lstat", lstat)
+    try:
+        why = admission.file_problem(moved[0], admission.SCOPE_FILE_MAX)
+    finally:
+        monkeypatch.undo()
+        sticky.chmod(0o700)
+    assert why is not None and str(sticky) in why
