@@ -232,6 +232,28 @@ def test_continue_refuses_while_the_chain_does_not_verify():
         assert path.read_text(encoding="utf-8") == broken
 
 
+def closed() -> bytes:
+    """Close ENG as knight close leaves it, its `engagement_closed` entry and its marker; return the chain's bytes."""
+    audit.append(ENG, audit.CLOSED, {"shred": {"status": "complete"}})
+    marker = audit.closed_path(ENG)
+    paths.private_dir(marker.parent)
+    marker.write_text("", encoding="utf-8")
+    return audit.chain_path(ENG).read_bytes()
+
+
+def test_a_pause_of_a_closed_engagement_holds_it_and_records_nothing():
+    chain = closed()
+    with kf.running() as daemon:
+        found = ask(operator("pause", engagement=ENG))
+        assert codes(found) == [] and found["paused"] is True
+        assert daemon.holds.held(ENG) and control.paused(ENG)
+        # Two polls of the pause folder and the pause's own hand-off have had their chance to write.
+        time.sleep(4 * knightd.POLL_SECONDS)
+        daemon.poll()
+        assert audit.chain_path(ENG).read_bytes() == chain
+    assert audit.chain_path(ENG).read_bytes() == chain
+
+
 def test_escalate_and_dlq_retry_answer_not_built_to_the_operator():
     with kf.running() as daemon:
         paused_by_operator()

@@ -434,6 +434,28 @@ def test_a_started_row_with_no_start_in_the_chain_is_abandoned_and_not_counted_a
         assert [e["data"]["count"] for e in sched("requeue")] == [1]
 
 
+def test_a_restart_over_a_closed_engagements_rows_holds_it_and_appends_nothing(monkeypatch, signed):
+    monkeypatch.setattr(reconcile, "reconcile", lambda *a, **k: pytest.fail("reconcile ran on a closed engagement"))
+    ids = admitted(signed, kf.calls(3))
+    with writer() as store:
+        assert store.lease(ids[0], 1)
+    audit.append(ENG, audit.CLOSED, {"shred": {"status": "complete"}})
+    marker = audit.closed_path(ENG)
+    paths.private_dir(marker.parent)
+    marker.write_text("", encoding="utf-8")
+    chain = audit.chain_path(ENG).read_bytes()
+    before = stored()
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) == "halted"
+        time.sleep(4 * knightd.POLL_SECONDS)
+        assert stored() == before
+        assert audit.chain_path(ENG).read_bytes() == chain
+        assert [r["reason_code"] for r in proceed()["refused"]] == ["halted"]
+    assert audit.chain_path(ENG).read_bytes() == chain
+    flag = control.read_pause(ENG)
+    assert flag is not None and flag["reason"] == "halted"
+
+
 def test_every_child_is_reaped(tmp_path):
     """The helper's own cleanup: a child whose test fails inside the block is killed and reaped all the same."""
     log, out = tmp_path / "held.log", tmp_path / "child.out"

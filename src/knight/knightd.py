@@ -14,6 +14,8 @@ What this module holds so far:
   the only writer of queue.db and of the chain entries knightd writes.
 - The restart (`recover`), once the epoch is taken and before any token is written, so before any client is
   answered and before the pump takes a call. Each engagement with unfinished rows is settled from its own chain:
+  - A closed engagement (its marker, or `engagement_closed` in its chain) is held and paused as `halted`, its rows
+    as they were, and nothing is written to its chain.
   - Its chain is read, verified (`audit.entries`). One that does not verify keeps the engagement paused
     (`chain_broken`) with its rows untouched, and knightd names `knight audit repair`.
   - When a row is leased or started under an older epoch, or a row's call reached its commit, `reconcile.reconcile`
@@ -23,13 +25,15 @@ What this module holds so far:
     run.py and osint.py write before anything runs (commit.py). Such a row is never queued again. It takes the
     final state of its outcome, the last `call` or `osint_query` entry naming that start (`reconcile._outcome`), or
     `abandoned` when reconcile left it none. A leased row whose call has no start goes back to queued, keeping its
-    lease count and its call document, and the engagement's chain gets one `sched` requeue entry counting them.
+    lease count and its call document, and the engagement's chain gets one `sched` requeue entry counting them. A
+    row started in the queue with no start in the chain is `abandoned`, since whether its call ran cannot be told.
   - A submission whose admit entry was never recorded on it (`admit_seq`) takes the admit entry the chain holds for
     it, or one written now and marked recovered.
   - The engagement is paused: a flag with reason `knightd_restart`, unless a flag is there already, which is kept.
     No call of it starts before the operator's knight continue.
   Every step reads the queue and the chain again, so a knightd that dies during the restart leaves what the next
-  one settles in the same way. Whether a call started is read from the chain alone, never from a clock.
+  one settles in the same way. An engagement the restart could not settle is settled by knight continue, which runs
+  it again first (control.py). Whether a call started is read from the chain alone, never from a clock.
 - The epoch's tokens (tokens.py): the operator's is written to `run/operator.token` once the epoch is known.
 - The pauses (control.py): before either socket is served, every pause flag in `$KNIGHT_HOME/pause` holds its
   engagement and is recorded once; `Daemon.serve` reads the folder again every `POLL_SECONDS`, so a flag written
@@ -86,6 +90,8 @@ _exit_now = os._exit
 RESTART = commitsvc.RESTART
 CHAIN_BROKEN = "chain_broken"
 RECONCILE_FAILED = "reconcile_failed"
+# An engagement closed (its marker on disk, or engagement_closed in its chain) is held as halted and settled by nobody.
+HALTED = pump.HALTED
 # The states a dead knightd may have left a row in with its call possibly taken.
 TAKEN = ("leased", "started")
 # macOS's confstr name for the user's own temporary folder (_CS_DARWIN_USER_TEMP_DIR), which Python does not name.
@@ -412,9 +418,13 @@ def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: 
             _pause(engagement, reason, holds)
         return reason
 
+    if audit.closed_path(engagement).exists():
+        return failed(HALTED)
     entries = _chain(engagement)
     if entries is None:
         return failed(CHAIN_BROKEN)
+    if audit.closed_entry(entries) is not None:
+        return failed(HALTED)
     rows = commit.rows(engagement, queuestore.UNFINISHED)
     starts = _starts(entries)
     if any((r.state in TAKEN and (r.epoch is None or r.epoch < commit.epoch)) or r.call_id in starts for r in rows):

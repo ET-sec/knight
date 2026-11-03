@@ -280,8 +280,11 @@ class Control(intake.Intake):
         data = {"op": "pause", "client": {"kind": flag["client"], "pid": flag["pid"]}, "reason": flag["reason"],
                 "nonce": nonce}
         try:
-            if any(e.get("kind") == commitsvc.SCHED and isinstance(e.get("data"), dict) and e["data"].get("op") == "pause"
-                   and e["data"].get("nonce") == nonce for e in audit.entries(engagement)):
+            entries = audit.entries(engagement)
+            # A closed engagement stays held and its chain takes nothing more.
+            if audit.closed_entry(entries) is not None or any(
+                    e.get("kind") == commitsvc.SCHED and isinstance(e.get("data"), dict) and e["data"].get("op") == "pause"
+                    and e["data"].get("nonce") == nonce for e in entries):
                 return
             self.commit.record(engagement, data)
         except (commitsvc.CommitError, audit.AuditError, queuestore.QueueError, OSError) as exc:

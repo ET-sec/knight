@@ -207,14 +207,16 @@ class CommitService:
         return self.epoch
 
     def _append(self, engagement: str, data: dict[str, Any]) -> dict[str, Any]:
-        """Write one sched entry, after this epoch's knightd_start when the engagement has none yet. Commit thread only."""
+        """Write one sched entry, after this epoch's knightd_start when the engagement has none yet. Commit thread only.
+        Neither is written once the chain holds `engagement_closed`: audit.append refuses it (audit.not_closed)."""
         if not (isinstance(engagement, str) and paths.safe_id(engagement)):
             raise CommitError(f"engagement {engagement!r} cannot name an engagement")
         checked = check_sched(data)
         if engagement not in self._announced:
-            audit.append(engagement, KNIGHTD_START, {"epoch": self.epoch, "pid": os.getpid()})
+            audit.append(engagement, KNIGHTD_START, {"epoch": self.epoch, "pid": os.getpid()},
+                         check=audit.not_closed(engagement))
             self._announced.add(engagement)
-        return audit.append(engagement, SCHED, checked)
+        return audit.append(engagement, SCHED, checked, check=audit.not_closed(engagement))
 
     # What other threads ask.
 
