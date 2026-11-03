@@ -5,7 +5,8 @@ The engagement id is checked as a chain's is (`paths.safe_id` and `audit.chain_p
 flags already there, so two ids that differ only by case never share one flag on a volume that ignores case. A flag
 is written whole through `paths.replace_private` (`write_pause`), owner-only, holding `{"reason", "client", "pid",
 "time", "nonce"}`: a reason code, the kind of client that asked, its process id, when, and 32 random hexadecimal
-digits that name this pause alone.
+digits that name this pause alone. The client is a token's kind, or `knightd` for the pause a restart writes
+(knightd.py).
 
 knightd holds an engagement in memory (`Holds`) while a flag names it. `Control.poll`, which knightd runs at start and
 every `knightd.POLL_SECONDS` after, reads the pause folder: each flag holds its engagement, and each flag's pause is
@@ -57,6 +58,8 @@ from knight.output import terminal as t
 PAUSE_FOLDER = "pause"
 SUFFIX = ".json"
 THREAD = "knightd-control"
+# Who may write a flag: a token's kind, or knightd itself when it starts again after it died.
+FLAG_CLIENTS = (*tokens.KINDS, commitsvc.KNIGHTD)
 # The reason a pause carries when its client names none.
 DEFAULT_REASON = "operator"
 # The reason a hold carries when its flag cannot be read.
@@ -107,7 +110,7 @@ def check_reason(reason: object) -> str:
 def check_flag(doc: object) -> dict[str, Any]:
     """`doc` when it is a whole pause flag; else ControlError."""
     if not (isinstance(doc, dict) and set(doc) == FLAG_KEYS and isinstance(doc["reason"], str)
-            and commitsvc.REASON.fullmatch(doc["reason"]) and doc["client"] in tokens.KINDS and type(doc["pid"]) is int
+            and commitsvc.REASON.fullmatch(doc["reason"]) and doc["client"] in FLAG_CLIENTS and type(doc["pid"]) is int
             and isinstance(doc["time"], str) and isinstance(doc["nonce"], str) and NONCE.fullmatch(doc["nonce"])):
         raise ControlError(f"a pause flag holds {', '.join(sorted(FLAG_KEYS))}, each of its kind, and this one does not")
     return doc
@@ -116,8 +119,8 @@ def check_flag(doc: object) -> dict[str, Any]:
 def write_pause(engagement: str, reason: str, client: str, pid: int) -> dict[str, Any]:
     """Write `engagement`'s pause flag whole, owner-only, in place of any flag there; return what it holds."""
     path = pause_path(engagement)
-    if client not in tokens.KINDS or type(pid) is not int:
-        raise ControlError(f"a pause's client is one of {', '.join(tokens.KINDS)} with a whole-number pid")
+    if client not in FLAG_CLIENTS or type(pid) is not int:
+        raise ControlError(f"a pause's client is one of {', '.join(FLAG_CLIENTS)} with a whole-number pid")
     doc = {"reason": check_reason(reason), "client": client, "pid": pid, "time": datetime.now(UTC).isoformat(),
            "nonce": secrets.token_hex(16)}
     paths.private_dir(path.parent)

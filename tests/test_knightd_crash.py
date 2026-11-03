@@ -1,0 +1,363 @@
+"""knightd after a death: it comes back paused, keeps every unfinished call, and never queues a
+call again once that call reached its commit.
+
+At start, before the pump takes anything, knightd reads each engagement with unfinished rows from its chain. Whether
+a call reached its commit is read from the chain alone: its `call_started` entry, the commit run.py and osint.py
+write (commit.py), found by the call id the queue gave it. A row with no start goes back to queued, counted in one
+`sched` requeue entry per engagement; a row with a start takes the state of the outcome that names that start, the
+last one, as reconcile.py reads it, and is `abandoned` when knight reconcile, run first, leaves it with none. A chain
+that does not verify, or a reconcile that raises, keeps the engagement paused with its rows as they were. Every
+engagement with unfinished rows is paused, so no call starts before knight continue.
+
+The exit clause "`kill -9` restarts paused with the queue intact" runs a real knightd as a child process
+(tests/knightd_child.py) on the test's short home, kills it with SIGKILL while its stub holds two calls open, and
+starts a second one. Nothing but those children is ever signalled. Every child is stopped and reaped when its block
+ends, however it ends, and `_reaped` checks that after each test. The other tests run knightd in this process, on
+the fake container backend, so knight reconcile reaches no daemon.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import fakebackend
+import knightd_fixtures as kf
+from childenv import child_env
+from knight import audit, commitsvc, control, knightd, paths, queuestore, reconcile, run
+from knight.queuestore import Row, SqliteQueue, Submission
+from knightd_fixtures import short_home  # noqa: F401 - a fixture
+
+pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
+
+ENG = kf.ENGAGEMENT
+CHILD = Path(__file__).resolve().parent / "knightd_child.py"
+# What a commit on the fake daemon records about it, as tests/test_reconcile.py writes one.
+DAEMON = {"name": "test", "host": "unix:///knight-test/docker.sock", "id": "test-daemon"}
+ADDRESS = "172.18.0.2"
+# Every child a test here started, for `_reaped`.
+STARTED: list[subprocess.Popen[bytes]] = []
+
+
+@pytest.fixture(autouse=True)
+def _reaped():
+    """After each test, no child it started is left running or unreaped."""
+    yield
+    children, STARTED[:] = list(STARTED), []
+    for child in children:
+        assert child.returncode is not None, f"knightd child {child.pid} was left running"
+        assert knightd.process_started(child.pid) is None, f"knightd child {child.pid} is still a process"
+
+
+@pytest.fixture
+def signed(tmp_path):
+    return kf.signed_scope(tmp_path)
+
+
+# A real knightd in a child process.
+
+
+def reap(child: subprocess.Popen[bytes]) -> None:
+    """Kill the child with SIGKILL when it still runs, then wait for it. Only that one process is signalled."""
+    if child.poll() is None:
+        child.kill()
+    child.wait(timeout=60)
+
+
+@contextmanager
+def knightd_child(mode: str, log: Path, out: Path) -> Iterator[subprocess.Popen[bytes]]:
+    """A knightd child on this test's home whose run.execute is the `mode` stub of tests/knightd_child.py, reaped when
+    the block ends however it ends. What it prints goes to `out`."""
+    with open(out, "ab") as sink:
+        child = subprocess.Popen([sys.executable, str(CHILD), mode, str(log)], env=child_env(paths.home()),
+                                 stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT, cwd=paths.home())
+    STARTED.append(child)
+    try:
+        yield child
+    finally:
+        reap(child)
+
+
+def ready(child: subprocess.Popen[bytes], out: Path, seconds: float = 60) -> dict[str, Any]:
+    """Wait until the child's control socket answers status as that child, then return the answer."""
+    deadline = time.monotonic() + seconds
+    while True:
+        assert child.poll() is None, f"knightd exited {child.returncode}: {out.read_text(errors='replace')}"
+        try:
+            found = kf.ask({"verb": "status", "token": kf.operator_token()}, kf.control_path(), 5)
+            if found.get("pid") == child.pid:
+                return found
+        except (OSError, ValueError):
+            pass
+        assert time.monotonic() < deadline, f"knightd did not answer in {seconds} seconds: {out.read_text(errors='replace')}"
+        time.sleep(0.05)
+
+
+def lines(log: Path) -> list[str]:
+    return log.read_text(encoding="ascii").split() if log.exists() else []
+
+
+# Reading and setting up the queue and the chain.
+
+
+def wait_for(done: Callable[[], bool], seconds: float = 60, what: str = "the condition") -> None:
+    deadline = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < deadline, f"waited {seconds} seconds for {what}"
+        time.sleep(0.02)
+
+
+def stored(engagement: str = ENG) -> dict[str, Row]:
+    """The engagement's rows by call id, as a reader of queue.db sees them."""
+    reader = SqliteQueue(queuestore.queue_path())
+    try:
+        return {r.call_id: r for r in reader.rows(engagement)}
+    finally:
+        reader.close()
+
+
+def counted(state: str) -> int:
+    return sum(1 for r in stored().values() if r.state == state)
+
+
+@contextmanager
+def writer() -> Iterator[SqliteQueue]:
+    """The queue opened to write by the test, with no knightd running, to leave it as a dead knightd would."""
+    store = SqliteQueue(queuestore.queue_path(), writer=True)
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+def sched(op: str, engagement: str = ENG) -> list[dict[str, Any]]:
+    return [e for e in audit.entries(engagement) if e["kind"] == commitsvc.SCHED and e["data"].get("op") == op]
+
+
+def admitted(signed: tuple[Path, Path], batch: list[dict[str, Any]]) -> list[str]:
+    """Admit `batch` through a knightd in this process that runs none of it, stop that knightd and take its pause flag
+    away, so the queue is as a knightd that died before running a call leaves it, under epoch 1."""
+    with kf.running() as daemon:
+        assert kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": ENG}, kf.control_path())["refused"] == []
+        found = kf.ask(kf.submit(signed, batch, kf.operator_token(), workers=1))
+        assert found["refused"] == [] and len(found["admitted"]) == len(batch)
+        assert daemon.epoch == 1
+    assert control.clear_pause(ENG)
+    return list(found["admitted"])
+
+
+def start(call_id: str) -> dict[str, Any]:
+    """A commit as run.execute writes it (commit.entry_data), on the fake daemon."""
+    return audit.append(ENG, audit.CALL_STARTED, {
+        "call_id": call_id, "run_id": "r1", "lane": "scout", "tool": "nmap", "plan": None, "daemon": dict(DAEMON),
+        "target": "h0.lab.test", "address": ADDRESS, "deadline": "2099-01-01T00:00:00Z"})
+
+
+def outcome(started: dict[str, Any], status: str) -> dict[str, Any]:
+    """The call's own `call` entry naming its start, as run._record_call writes one."""
+    d = started["data"]
+    return audit.append(ENG, "call", {"call_id": d["call_id"], "status": status, "run_id": d["run_id"], "lane": d["lane"],
+                                      "tool": d["tool"], "target": d["target"], "plan": None, "daemon": d["daemon"],
+                                      "start_entry": started["seq"], "reasons": []})
+
+
+class Seen:
+    """Stands in for run.execute in this process: notes each call id it is handed and answers done."""
+
+    def __init__(self) -> None:
+        self.ids: list[str | None] = []
+
+    def __call__(self, c: dict[str, Any], *args: Any, **kwargs: Any) -> run.Result:
+        self.ids.append(kwargs.get("call_id"))
+        return run.Result("done", dict(c))
+
+
+def proceed() -> dict[str, Any]:
+    return kf.ask({"verb": "continue", "token": kf.operator_token(), "engagement": ENG, "presence": "terminal"},
+                  kf.control_path())
+
+
+# The tests.
+
+
+def test_kill_9_knightd_restarts_paused_with_the_queue_intact(signed, tmp_path):
+    """Exit clause 4."""
+    held_log, done_log = tmp_path / "held.log", tmp_path / "done.log"
+    first_out, second_out = tmp_path / "first.out", tmp_path / "second.out"
+    with knightd_child("hold", held_log, first_out) as first:
+        assert ready(first, first_out)["epoch"] == 1
+        found = kf.ask(kf.submit(signed, kf.calls(50), kf.operator_token(), workers=2), timeout=120)
+        assert found["refused"] == [] and len(found["admitted"]) == 50
+        ids = list(found["admitted"])
+        wait_for(lambda: len(lines(held_log)) == 2 and counted("leased") == 2, what="the stub to hold two calls open")
+        held = lines(held_log)
+        os.kill(first.pid, signal.SIGKILL)
+        assert first.wait(timeout=60) == -signal.SIGKILL
+    before = stored()
+    assert {i for i, r in before.items() if r.state == "leased"} == set(held)
+    with knightd_child("done", done_log, second_out) as second:
+        status = ready(second, second_out)
+        assert status["epoch"] == 2
+        assert status["paused"] == {ENG: "knightd_restart"}
+        rows = stored()
+        # Every call id is still there, all 50 unfinished, and the two the dead knightd held are queued again.
+        assert set(rows) == set(ids)
+        assert [r.state for r in rows.values()] == ["queued"] * 50
+        for call_id in held:
+            assert (rows[call_id].lease_count, rows[call_id].epoch) == (1, None)
+            assert rows[call_id].payload == before[call_id].payload is not None
+        flag = control.read_pause(ENG)
+        assert flag is not None and (flag["reason"], flag["client"], flag["pid"]) == ("knightd_restart", "knightd", second.pid)
+        requeued = sched("requeue")
+        assert [e["data"] for e in requeued] == [
+            {"op": "requeue", "reason": "knightd_restart", "count": 2, "client": {"kind": "knightd", "pid": second.pid}}]
+        # Paused: no call starts before continue.
+        time.sleep(1.0)
+        assert lines(done_log) == [] and counted("queued") == 50
+        assert proceed()["refused"] == []
+        wait_for(lambda: counted("done") == 50, what="the 50 calls to run after continue")
+        # Each call ran once, the two the dead knightd held included, since neither reached its commit.
+        assert sorted(lines(done_log)) == sorted(ids)
+        second.terminate()
+        assert second.wait(timeout=60) == 0
+    assert "Traceback" not in first_out.read_text(errors="replace") + second_out.read_text(errors="replace")
+
+
+def test_a_call_that_reached_its_commit_is_never_queued_again(monkeypatch, signed):
+    fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address=ADDRESS))
+    seen = Seen()
+    monkeypatch.setattr(run, "execute", seen)
+    finished, unfinished, leased, waiting = admitted(signed, kf.calls(4))
+    with writer() as store:
+        for call_id in (finished, unfinished, leased):
+            assert store.lease(call_id, 1)
+    done_at = outcome(start(finished), "done")
+    open_start = start(unfinished)
+    with kf.running() as daemon:
+        rows = stored()
+        # The call with a start and its outcome takes that outcome; the one with a start and none is abandoned by
+        # knight reconcile, run first, and takes that; only the call that never reached its commit is queued again.
+        assert (rows[finished].state, rows[finished].outcome_seq) == ("done", done_at["seq"])
+        abandoned = [e for e in audit.entries(ENG) if e["kind"] == "call" and e["data"].get("start_entry") == open_start["seq"]]
+        assert [e["data"]["status"] for e in abandoned] == [reconcile.ABANDONED]
+        assert (rows[unfinished].state, rows[unfinished].outcome_seq) == ("abandoned", abandoned[0]["seq"])
+        assert rows[finished].payload is None and rows[unfinished].payload is None
+        assert (rows[leased].state, rows[leased].lease_count) == ("queued", 1)
+        assert (rows[waiting].state, rows[waiting].lease_count) == ("queued", 0)
+        assert [e["data"]["count"] for e in sched("requeue")] == [1]
+        assert daemon.holds.reason(ENG) == "knightd_restart"
+        assert proceed()["refused"] == []
+        wait_for(lambda: counted("done") == 3, what="the two queued calls to run")
+    assert sorted(seen.ids) == sorted([leased, waiting])
+    # Run again on what is now settled, a start changes nothing: the next knightd requeues nothing.
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) is None
+    assert [e["data"]["count"] for e in sched("requeue")] == [1]
+
+
+def test_a_crash_between_the_rows_and_the_admit_entry_records_the_entry_at_restart(monkeypatch, signed):
+    seen = Seen()
+    monkeypatch.setattr(run, "execute", seen)
+    paths.private_dir(paths.home())
+    subs: list[Submission] = []
+    ids: list[str] = []
+    with writer() as store:
+        assert store.bump_epoch() == 1
+        for _ in range(2):
+            sub = Submission(sub_id=secrets.token_hex(8), engagement=ENG, run_ids=("r1",), scope_path=str(signed[0]),
+                             pub_path=str(signed[1]), batch_path=None, workers=1, per_target=1, client_kind="operator",
+                             payload_sha256=secrets.token_hex(32), admitted_at="2026-11-03T00:00:00+00:00")
+            new = [Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=n, engagement=ENG, run_id="r1", lane="scout",
+                       tool="nmap", rank=n + 1, payload=json.dumps(c).encode()) for n, c in enumerate(kf.calls(2))]
+            assert store.enqueue(sub, new, 1000) == 2
+            subs.append(sub)
+            ids += [r.call_id for r in new]
+    # The second died after its admit entry and before its sequence was recorded; the first before the entry.
+    written = audit.append(ENG, commitsvc.SCHED, {"op": "admit", "sub_id": subs[1].sub_id, "count": 2,
+                                                  "payload_sha256": subs[1].payload_sha256,
+                                                  "client": {"kind": "operator", "pid": 4242}})
+    with kf.running() as daemon:
+        admits = sched("admit")
+        assert [e["data"]["sub_id"] for e in admits] == [subs[1].sub_id, subs[0].sub_id]
+        assert admits[1]["data"] == {"op": "admit", "sub_id": subs[0].sub_id, "count": 2,
+                                     "payload_sha256": subs[0].payload_sha256, "submitted_by": "operator",
+                                     "recovered": True, "client": {"kind": "knightd", "pid": os.getpid()}}
+        assert daemon.commit.submission(subs[0].sub_id).admit_seq == admits[1]["seq"]
+        assert daemon.commit.submission(subs[1].sub_id).admit_seq == written["seq"]
+        assert [r.state for r in stored().values()] == ["queued"] * 4
+        assert daemon.holds.reason(ENG) == "knightd_restart"
+        assert seen.ids == []
+        assert proceed()["refused"] == []
+        wait_for(lambda: counted("done") == 4, what="both submissions to run")
+    assert sorted(seen.ids) == sorted(ids)
+
+
+def test_a_chain_that_does_not_verify_keeps_its_engagement_paused_and_names_knight_audit_repair(monkeypatch, signed, capsys):
+    monkeypatch.setattr(reconcile, "reconcile", lambda *a, **k: pytest.fail("reconcile ran on a chain that does not verify"))
+    ids = admitted(signed, kf.calls(3))
+    with writer() as store:
+        assert store.lease(ids[0], 1)
+    chain = audit.chain_path(ENG)
+    text = chain.read_text(encoding="utf-8").splitlines(keepends=True)
+    last = json.loads(text[-1])
+    last["data"]["reason"] = "rewritten"
+    chain.write_text("".join(text[:-1]) + json.dumps(last) + "\n", encoding="utf-8")
+    broken = chain.read_bytes()
+    before = stored()
+    capsys.readouterr()
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) == "chain_broken"
+        assert stored() == before
+    err = capsys.readouterr().err
+    assert f"knight audit repair {ENG}" in err
+    assert chain.read_bytes() == broken
+    flag = control.read_pause(ENG)
+    assert flag is not None and flag["reason"] == "chain_broken"
+
+
+def test_a_failed_reconcile_keeps_the_engagement_paused_with_its_rows_untouched(monkeypatch, signed, capsys):
+    def fails(engagement, clock=None):
+        raise reconcile.ReconcileError("the drill's reconcile fails")
+
+    monkeypatch.setattr(reconcile, "reconcile", fails)
+    ids = admitted(signed, kf.calls(3))
+    with writer() as store:
+        assert store.lease(ids[0], 1) and store.lease(ids[1], 1)
+    before = stored()
+    capsys.readouterr()
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) == "reconcile_failed"
+        assert stored() == before
+        assert [before[i].state for i in ids] == ["leased", "leased", "queued"]
+    assert "the drill's reconcile fails" in capsys.readouterr().err
+    assert sched("requeue") == []
+    flag = control.read_pause(ENG)
+    assert flag is not None and flag["reason"] == "reconcile_failed"
+
+
+def test_every_child_is_reaped(tmp_path):
+    """The helper's own cleanup: a child whose test fails inside the block is killed and reaped all the same."""
+    log, out = tmp_path / "held.log", tmp_path / "child.out"
+    with pytest.raises(AssertionError, match="a failed assertion"):
+        with knightd_child("hold", log, out) as child:
+            ready(child, out)
+            raise AssertionError("a failed assertion")
+    assert child.returncode == -signal.SIGKILL
+    assert knightd.process_started(child.pid) is None
+    # A child that has already left is waited for, never signalled again.
+    with knightd_child("hold", log, out) as gone:
+        ready(gone, out)
+        gone.terminate()
+        assert gone.wait(timeout=60) == 0
+    assert gone.returncode == 0

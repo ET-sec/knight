@@ -12,6 +12,24 @@ What this module holds so far:
   and before any thread starts, and each is served on threads of its own.
 - The commit service (commitsvc.py), started once the sockets are bound. It opens the queue, takes a new epoch and is
   the only writer of queue.db and of the chain entries knightd writes.
+- The restart (`recover`), once the epoch is taken and before any token is written, so before any client is
+  answered and before the pump takes a call. Each engagement with unfinished rows is settled from its own chain:
+  - Its chain is read, verified (`audit.entries`). One that does not verify keeps the engagement paused
+    (`chain_broken`) with its rows untouched, and knightd names `knight audit repair`.
+  - When a row is leased or started under an older epoch, or a row's call reached its commit, `reconcile.reconcile`
+    runs first, so each open start whose call died with the old knightd gets its outcome. A reconcile that raises
+    keeps the engagement paused (`reconcile_failed`) with its rows untouched.
+  - A call reached its commit when the chain holds a `call_started` entry whose `call_id` is the row's: the entry
+    run.py and osint.py write before anything runs (commit.py). Such a row is never queued again. It takes the
+    final state of its outcome, the last `call` or `osint_query` entry naming that start (`reconcile._outcome`), or
+    `abandoned` when reconcile left it none. A leased row whose call has no start goes back to queued, keeping its
+    lease count and its call document, and the engagement's chain gets one `sched` requeue entry counting them.
+  - A submission whose admit entry was never recorded on it (`admit_seq`) takes the admit entry the chain holds for
+    it, or one written now and marked recovered.
+  - The engagement is paused: a flag with reason `knightd_restart`, unless a flag is there already, which is kept.
+    No call of it starts before the operator's knight continue.
+  Every step reads the queue and the chain again, so a knightd that dies during the restart leaves what the next
+  one settles in the same way. Whether a call started is read from the chain alone, never from a clock.
 - The epoch's tokens (tokens.py): the operator's is written to `run/operator.token` once the epoch is known.
 - The pauses (control.py): before either socket is served, every pause flag in `$KNIGHT_HOME/pause` holds its
   engagement and is recorded once; `Daemon.serve` reads the folder again every `POLL_SECONDS`, so a flag written
@@ -52,7 +70,7 @@ from types import FrameType
 from typing import Any
 
 import knight
-from knight import anchor, audit, commitsvc, control, intake, passkey, paths, pump, queuestore, tokens
+from knight import anchor, audit, commitsvc, control, intake, passkey, paths, pump, queuestore, reconcile, tokens
 from knight.output import terminal as t
 
 IDLE_SECONDS: float = 60
@@ -64,6 +82,12 @@ SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 EXIT_AT_ONCE = 1
 # Ends the process without unwinding; a test stands a list's append in for it.
 _exit_now = os._exit
+# Why the restart pauses an engagement (`recover`).
+RESTART = commitsvc.RESTART
+CHAIN_BROKEN = "chain_broken"
+RECONCILE_FAILED = "reconcile_failed"
+# The states a dead knightd may have left a row in with its call possibly taken.
+TAKEN = ("leased", "started")
 # macOS's confstr name for the user's own temporary folder (_CS_DARWIN_USER_TEMP_DIR), which Python does not name.
 DARWIN_USER_TEMP_DIR = 65537
 # sysctl's name for one process's kinfo_proc on macOS: CTL_KERN, KERN_PROC, KERN_PROC_PID.
@@ -318,10 +342,121 @@ class Daemon:
             self.held.release()
 
 
+def _warn(why: str) -> None:
+    print(f"knightd: warning: {t(why)}", file=sys.stderr)
+
+
+def _pause(engagement: str, reason: str, holds: control.Holds) -> None:
+    """Hold the engagement and write its pause flag with `reason`, unless a flag is there already, which is kept and
+    recorded as the operator left it. A flag that cannot be written leaves the hold in memory, which only continue
+    releases."""
+    holds.hold(engagement, reason)
+    try:
+        if control.read_pause(engagement) is not None:
+            return
+    except control.ControlError:
+        # A flag is there and cannot be read: it holds the engagement already, and continue clears it.
+        return
+    except OSError as exc:
+        _warn(f"the pause flag of {engagement} cannot be read ({exc}); it is held until knight continue")
+        return
+    try:
+        control.write_pause(engagement, reason, commitsvc.KNIGHTD, os.getpid())
+    except (control.ControlError, OSError) as exc:
+        _warn(f"the pause flag of {engagement} could not be written ({exc}); it is held until knight continue")
+
+
+def _chain(engagement: str) -> list[dict[str, Any]] | None:
+    """The engagement's chain, verified; None, with a warning naming knight audit repair, when it does not verify."""
+    try:
+        return audit.entries(engagement)
+    except (audit.AuditError, UnicodeDecodeError, ValueError) as exc:
+        _warn(f"the audit chain of {engagement} does not verify ({exc}), so knightd cannot tell which of its calls "
+              f"started; its calls stay as they were and it stays paused. Mend the chain with knight audit repair "
+              f"{engagement}, then knight continue {engagement}")
+        return None
+
+
+def _starts(entries: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Each commit in the chain by its call id: the `call_started` entry run.py or osint.py wrote (commit.py)."""
+    found: dict[str, dict[str, Any]] = {}
+    for e in entries:
+        data = e.get("data")
+        if e.get("kind") == audit.CALL_STARTED and type(e.get("seq")) is int and isinstance(data, dict):
+            call_id = data.get("call_id")
+            if isinstance(call_id, str):
+                found.setdefault(call_id, e)
+    return found
+
+
+def _admits(entries: list[dict[str, Any]]) -> dict[str, int]:
+    """The sequence of each submission's sched admit entry in the chain, by its sub_id."""
+    found: dict[str, int] = {}
+    for e in entries:
+        data = e.get("data")
+        if (e.get("kind") == commitsvc.SCHED and isinstance(data, dict) and data.get("op") == "admit"
+                and isinstance(data.get("sub_id"), str) and type(e.get("seq")) is int):
+            found.setdefault(data["sub_id"], e["seq"])
+    return found
+
+
+def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: control.Holds) -> None:
+    """Settle what a dead knightd left of one engagement (module docstring, the restart), then pause it."""
+    entries = _chain(engagement)
+    if entries is None:
+        _pause(engagement, CHAIN_BROKEN, holds)
+        return
+    rows = commit.rows(engagement, queuestore.UNFINISHED)
+    starts = _starts(entries)
+    if any((r.state in TAKEN and (r.epoch is None or r.epoch < commit.epoch)) or r.call_id in starts for r in rows):
+        try:
+            report = reconcile.reconcile(engagement)
+        except Exception as exc:  # noqa: BLE001 - whatever stops reconcile leaves every row as it was
+            _warn(f"knight reconcile {engagement} failed ({exc}), so knightd cannot settle the calls the last knightd "
+                  "left; they stay as they were and the engagement stays paused")
+            _pause(engagement, RECONCILE_FAILED, holds)
+            return
+        for why in report.get("left", []):
+            _warn(f"reconcile of {engagement}: {why}")
+        entries = _chain(engagement)
+        if entries is None:
+            _pause(engagement, CHAIN_BROKEN, holds)
+            return
+        rows = commit.rows(engagement, queuestore.UNFINISHED)
+        starts = _starts(entries)
+    requeue: list[str] = []
+    for row in rows:
+        started = starts.get(row.call_id)
+        if started is not None:
+            found = reconcile._outcome(entries, started["seq"])
+            status = found["data"].get("status") if found is not None else reconcile.ABANDONED
+            state = status if status in queuestore.FINAL else "failed"
+            commit.settle(row.call_id, state, found["seq"] if found is not None else None)
+        elif row.state in TAKEN and (row.epoch is None or row.epoch < commit.epoch):
+            requeue.append(row.call_id)
+    if requeue:
+        _, moved = commit.requeue(engagement, requeue)
+        for call_id in sorted(set(requeue) - set(moved)):
+            _warn(f"call {call_id} of {engagement} never reached its commit and could not be put back to queued; it "
+                  "stays as it was")
+    admits = _admits(entries)
+    for sub_id in dict.fromkeys(r.sub_id for r in rows):
+        sub = commit.submission(sub_id)
+        if sub is not None and sub.admit_seq is None:
+            commit.recover_admit(sub_id, admits.get(sub_id))
+    _pause(engagement, RESTART, holds)
+
+
+def recover(commit: commitsvc.CommitService, holds: control.Holds) -> None:
+    """The restart: settle and pause each engagement with unfinished rows, before any call can start."""
+    for engagement in commit.unfinished_engagements():
+        recover_engagement(commit, engagement, holds)
+
+
 def start(stop: Stop | None = None) -> Daemon:
-    """Check the run folder, take the lock, bind the sockets, start the commit service, which takes a new epoch, write
-    the epoch's operator token, hold every engagement a pause flag names, serve the control socket, start taking
-    submissions, then start the pump."""
+    """Check the run folder, take the lock, bind the sockets, start the commit service, which takes a new epoch,
+    settle and pause what a dead knightd left (`recover`), write the epoch's operator token, hold every engagement a
+    pause flag names, serve the control socket, start taking submissions, then start the pump."""
     folder = run_dir()
     held = lock(folder)
     bound: list[tuple[socket.socket, Path]] = []
@@ -336,8 +471,10 @@ def start(stop: Stop | None = None) -> Daemon:
         bound = list(zip(intake.bind_sockets(places), places, strict=True))
         commit = commitsvc.CommitService()
         commit.start()
+        holds = control.Holds()
+        recover(commit, holds)
         held_tokens = tokens.Tokens(commit.epoch, folder)
-        steer = control.Control(bound[1][0], bound[1][1], held_tokens, commit, control.Holds())
+        steer = control.Control(bound[1][0], bound[1][1], held_tokens, commit, holds)
         steer.poll()
         steer.start()
         server = intake.Intake(bound[0][0], bound[0][1], held_tokens, commit)

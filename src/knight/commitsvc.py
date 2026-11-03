@@ -20,6 +20,13 @@ and a refusal appends one `sched` refuse entry and writes no row.
 No `sched` entry names a target or holds a list of calls: it carries a submission's id, its call count, the digest
 of what was sent and who sent it, so it stays under 16 KiB (kibibytes) however large the submission. Every entry is
 checked against that bound before it is written.
+
+When knightd starts again after it died (knightd.py, the restart), three more requests settle what the dead one left:
+`requeue` appends one `sched` requeue entry, then puts the named leased rows back to queued; `settle` moves a row to
+the final state its outcome in the chain names; `recover_admit` records the admit entry of a submission whose rows
+were written and whose `admit_seq` never was, writing that entry first, marked `"recovered": true`, when the chain
+holds none for it. `requeue` and `recover_admit` write their entry before they change a row, so a knightd that dies
+between the two leaves rows that the next restart settles in the same way.
 """
 
 from __future__ import annotations
@@ -49,9 +56,13 @@ SCHED_MAX_BYTES = 16 * 1024
 # What an entry's data may take: the rest of the 16 KiB holds the entry's own fields (seq, time, engagement, kind,
 # prev, hash, sync), which come to under 600 bytes with the longest engagement id.
 SCHED_DATA_MAX = SCHED_MAX_BYTES - 1024
-CLIENT_KINDS = ("operator", "loop", "viewer")
+# The clients a sched entry names: a token's kind (tokens.KINDS), or knightd itself for what its restart records.
+KNIGHTD = "knightd"
+CLIENT_KINDS = ("operator", "loop", "viewer", KNIGHTD)
 RECORD_OPS = ("pause", "continue")
 FINISHED = ("done", "failed", "halted", "refused")
+# The reason a restart's requeue entry and its pause flags carry (knightd.py).
+RESTART = "knightd_restart"
 REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -98,12 +109,13 @@ def check_reason(reason: Any) -> str:
 
 def check_sched(data: dict[str, Any]) -> dict[str, Any]:
     """Raise CommitError unless `data` can be a sched entry: a known client, no list or mapping but the client, and
-    small enough that the whole entry stays under 16 KiB."""
+    small enough that the whole entry stays under 16 KiB. A field is a string, a whole number, true or false, or None."""
     out = dict(data)
     out["client"] = check_client(out.get("client"))
     for key, value in out.items():
-        if key != "client" and not (value is None or isinstance(value, str) or type(value) is int):
-            raise CommitError(f"the sched field {key!r} is a string, a whole number or None; an entry holds no list")
+        if key != "client" and not (value is None or isinstance(value, str) or type(value) in (int, bool)):
+            raise CommitError(f"the sched field {key!r} is a string, a whole number, a boolean or None; an entry holds "
+                              "no list")
     size = len(json.dumps(out, sort_keys=True).encode("utf-8"))
     if size > SCHED_DATA_MAX:
         raise CommitError(f"a sched entry stays under 16 KiB: its data may take {SCHED_DATA_MAX} bytes, and this one "
@@ -260,6 +272,63 @@ class CommitService:
         if status not in FINISHED:
             raise CommitError(f"a finished call is {', '.join(FINISHED)}, and this result is {status!r}")
         return self._call(lambda: self._held().transition(call_id, status, outcome_seq=outcome_seq))
+
+    # What a restart asks (knightd.py), before the pump starts.
+
+    def _me(self) -> dict[str, Any]:
+        return {"kind": KNIGHTD, "pid": os.getpid()}
+
+    def requeue(self, engagement: str, call_ids: Sequence[str]) -> tuple[dict[str, Any], list[str]]:
+        """Append one sched requeue entry for the engagement's `call_ids`, then put each leased one back to queued;
+        return the entry and the call ids moved. Rows keep their lease count and their call document."""
+        ids = list(call_ids)
+        if not ids:
+            raise CommitError("a requeue names at least one call")
+
+        def requeue() -> tuple[dict[str, Any], list[str]]:
+            store = self._held()
+            entry = self._append(engagement, {"op": "requeue", "reason": RESTART, "count": len(ids), "client": self._me()})
+            return entry, [i for i in ids if store.transition(i, "queued")]
+
+        return self._call(requeue)
+
+    def settle(self, call_id: str, state: str, outcome_seq: int | None) -> bool:
+        """Move an unfinished row to the final `state` its outcome in the chain names (or `abandoned`, with none). A
+        row still queued is leased under this epoch first, since a row moves to a final state only from a lease."""
+        if state not in queuestore.FINAL:
+            raise CommitError(f"a settled call is {', '.join(sorted(queuestore.FINAL))}, and this one is {state!r}")
+        if outcome_seq is not None and type(outcome_seq) is not int:
+            raise CommitError(f"the outcome's sequence {outcome_seq!r} is not a whole number")
+
+        def settle() -> bool:
+            store = self._held()
+            if store.transition(call_id, state, outcome_seq=outcome_seq):
+                return True
+            return store.lease(call_id, self.epoch) and store.transition(call_id, state, outcome_seq=outcome_seq)
+
+        return self._call(settle)
+
+    def recover_admit(self, sub_id: str, seq: int | None) -> int:
+        """Record the admit entry of a submission whose `admit_seq` was never set: the entry at `seq` when the chain
+        holds one for it, or else a new one marked recovered, written now. Return the entry's sequence."""
+
+        def recover() -> int:
+            store = self._held()
+            sub = store.submission(sub_id)
+            if sub is None:
+                raise CommitError(f"submission {sub_id} is not in the queue")
+            if sub.admit_seq is not None:
+                return sub.admit_seq
+            found = seq
+            if found is None:
+                count = sum(1 for r in store.rows(sub.engagement) if r.sub_id == sub_id)
+                found = self._append(sub.engagement, {
+                    "op": "admit", "sub_id": sub_id, "count": count, "payload_sha256": sub.payload_sha256,
+                    "client": self._me(), "submitted_by": sub.client_kind, "recovered": True})["seq"]
+            store.admit_seq(sub_id, found)
+            return found
+
+        return self._call(recover)
 
     def wait(self, sub_id: str, reason: str | None) -> int:
         """Name why the submission's queued rows wait, or clear it with None (pump.py)."""
