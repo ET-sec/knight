@@ -5,6 +5,15 @@ the verifier moves it to `verified`, after a second tool reproduces it, and
 the verifier or the tester of record moves it to `dropped`, each with the
 evidence decision 0019 asks for (docs/decisions/0019-finding-record.md).
 
+`collect` lists every finding as a `knight.finding/2` document: its `lane`
+is the lane it was found in, and a reproduce block the verifier filled names
+in `replays` the replay entries its verdict rests on, whose sends add up to
+the three a verdict needs. A verdict entry names one replay call today, so
+the block holds that one entry with all three sends. The verdict entries
+`knight verify` writes did not change with the schema id, so a chain written
+under `knight.finding/1` lists the same findings, with the same ids, as
+finding/2. schemas/finding.schema.json still takes a finding/1 document.
+
 A finding's state is read from the chain, never stored. `knight verify`
 writes one verdict entry per finding it judged: `finding_replayed`
 (reproduced), `finding_dropped` (not_reproduced) or
@@ -80,8 +89,9 @@ from knight import loot, records, schema
 from knight.gate import repo_root
 from knight.verify import web
 
-SCHEMA_ID = "knight.finding/1"
+SCHEMA_ID = "knight.finding/2"
 # The ids schemas/finding.schema.json takes, one branch each: finding/2 adds the lane and the web reproduce block's replays.
+# collect writes finding/2; a finding/1 document still validates under its own branch.
 SCHEMA_IDS = ("knight.finding/1", "knight.finding/2")
 STATUSES = ("candidate", "verified", "dropped")
 # Which record field holds scanner alerts, and the tool and parser each came from.
@@ -275,10 +285,16 @@ def _url(alert: dict[str, Any]) -> str:
 
 
 def candidate(engagement: str, call: dict[str, Any], alert: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
-    """One candidate finding from one parsed alert and the chain entry that vouches for it."""
+    """One candidate finding from one parsed alert and the chain entry that vouches for it, as a knight.finding/2 document.
+
+    Its `lane` is the lane of the call that found it, the same value as
+    `found_by.lane`. The id hashes the same fields it did under finding/1, so
+    no finding's id moved with the schema id.
+    """
     target = records.canonical_target(call["target"])
     return {
         "schema": SCHEMA_ID,
+        "lane": call["lane"],
         "id": finding_id(engagement, target, alert),
         "engagement": engagement,
         "status": "candidate",
@@ -631,10 +647,17 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
 
 
 def blocks(request: dict[str, Any], criteria: list[dict[str, Any]], run_id: Any, ref: int, evidence: Any, result: str, reason: str,
-           time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The reproduce and verification blocks a verdict at entry `seq`, judged on replay entry `ref`, fills in a finding."""
+           time: str, seq: int, replays: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a verdict at entry `seq`, judged on replay entry `ref`, fills in a finding.
+
+    `replays` lists the replay entries the verdict rests on, in chain order,
+    the last of them `ref`. With none, the block holds the one replay call
+    `knight verify` makes today, at `ref`, carrying all the sends a verdict needs.
+    """
+    if replays is None:
+        replays = [{"chain_seq": ref, "run_id": run_id, "evidence_sha256": evidence, "sends": web.SENDS}]
     reproduce = {"lane": REPLAY_CALL[0], "tool": REPLAY_CALL[1], "profile": REPLAY_CALL[2], "request": request, "criteria": criteria,
-                 "run_id": run_id, "chain_seq": ref, "evidence_sha256": evidence}
+                 "run_id": run_id, "chain_seq": ref, "evidence_sha256": evidence, "replays": replays}
     verification = {"result": result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": evidence, "reason": reason}
     return reproduce, verification
 

@@ -612,6 +612,14 @@ def a_candidate():
     return findings.candidate("lab-001", dict(SCAN), a, source)
 
 
+def a_finding_1():
+    """The candidate as a knight.finding/1 document, the branch REPRODUCE is written for: no lane, and a block without
+    replays. The finding/2 web rules on the same block are in tests/test_findings.py."""
+    f = a_candidate()
+    del f["lane"]
+    return {**f, "schema": "knight.finding/1"}
+
+
 REPRODUCE = {
     "lane": "web", "tool": "replay", "profile": None,
     "request": {"method": "GET", "url": "http://juice-shop.lab.test:3000/", "param": None, "request_sha256": "c" * 64},
@@ -658,7 +666,7 @@ def test_the_schema_holds_each_state_to_its_evidence(change, message):
 
 
 def test_verified_and_dropped_records_fit_when_their_evidence_is_there():
-    f = a_candidate()
+    f = a_finding_1()
     assert findings.problems({**f, "status": "verified", "reproduce": REPRODUCE, "verification": verification("reproduced")}) == []
     assert findings.problems({**f, "status": "dropped", "reproduce": REPRODUCE, "verification": verification("not_reproduced", reason="the header was present on replay")}) == []
     assert findings.problems({**f, "status": "dropped", "verification": verification("rejected", by="tester", reason="the page is a static error page")}) == []
@@ -666,7 +674,7 @@ def test_verified_and_dropped_records_fit_when_their_evidence_is_there():
 
 def test_a_verifier_drop_needs_its_replay_evidence():
     # A drop by the verifier with an empty reproduce block fit the schema before (P2): nothing showed the replay it rests on.
-    f = a_candidate()
+    f = a_finding_1()
     dropped = {**f, "status": "dropped", "verification": verification("not_reproduced", reason="the header was present on replay")}
     assert findings.problems(dropped) == ["finding.reproduce: a not_reproduced verdict by the verifier needs the replay that gave it; missing lane, tool, profile, request, criteria, run_id, chain_seq, evidence_sha256"]
     # A tester's rejection rests on the tester's reason, so it needs no replay.
@@ -675,7 +683,7 @@ def test_a_verifier_drop_needs_its_replay_evidence():
 
 def test_reproduce_and_verification_must_agree():
     # A verdict citing other evidence than its replay, or written before the replay, fit the schema before (P3).
-    f = a_candidate()
+    f = a_finding_1()
     other = {**f, "status": "verified", "reproduce": REPRODUCE, "verification": {**verification("reproduced"), "chain_seq": 40, "evidence_sha256": "e" * 64}}
     assert findings.problems(other) == ["finding.verification.evidence_sha256: " + "e" * 64 + " is not the replay's evidence " + "d" * 64]
     early = {**f, "status": "verified", "reproduce": REPRODUCE, "verification": {**verification("reproduced"), "chain_seq": 9}}
@@ -873,7 +881,7 @@ def test_only_the_verifier_verifies_and_only_the_tester_rejects():
 
 
 def test_the_replay_must_come_from_a_second_tool():
-    f = a_candidate()
+    f = a_finding_1()
     same = {**f, "status": "verified", "reproduce": {**REPRODUCE, "tool": "zap"}, "verification": verification("reproduced")}
     assert findings.problems(same) == ["finding.reproduce.tool: 'zap' is the tool that reported the finding; the replay needs a second tool"]
 

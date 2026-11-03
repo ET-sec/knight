@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 import sealed
 
-from knight import audit, authenticator, cli, decision, findings, parse, records, run, scope
+from knight import audit, authenticator, cli, decision, findings, parse, records, run, sarif, scope
 from knight.verify import web
 from softauth import SoftAuthenticator
 from test_decision import keys, signed  # noqa: F401 - fixture
@@ -565,6 +565,9 @@ def test_a_verdict_that_lands_while_a_rejection_is_signed_refuses_it(tmp_path, h
 FINDING_1 = ROOT / "tests" / "fixtures" / "findings"
 # Each fixture's kind and the status it lists with: a tester's rejection drops a finding as a verifier's drop does.
 FOUR_KINDS = {"candidate": "candidate", "verified": "verified", "dropped": "dropped", "rejected": "dropped"}
+# The keys a finding/2 web document adds to a finding/1 one: the lane, and in a block the verifier wrote, its replays.
+FINDING_2_KEYS = {"lane", "reproduce.replays", "reproduce.replays[].chain_seq", "reproduce.replays[].run_id",
+                  "reproduce.replays[].evidence_sha256", "reproduce.replays[].sends"}
 
 
 def four_kinds(tmp_path, keys):
@@ -618,7 +621,9 @@ def test_a_chain_of_the_four_kinds_lists_with_the_fixtures_key_sets_and_ids(tmp_
     for kind, fid in ids.items():
         doc, got = finding_1(kind), by_id(fid)
         assert got["id"] == doc["id"] and got["status"] == FOUR_KINDS[kind], kind
-        assert key_paths(got) == key_paths(doc), kind
+        # Every finding/1 key is still there; the only keys added are the ones finding/2 brought.
+        assert key_paths(doc) <= key_paths(got), kind
+        assert key_paths(got) - key_paths(doc) <= FINDING_2_KEYS, kind
 
 
 # --- knight.finding/2, the web branch ----------------------------------------------------
@@ -793,3 +798,72 @@ def test_a_finding_2_lane_that_differs_from_found_by_fails():
         doc = finding_2(kind)
         doc["found_by"]["lane"] = "network"
         assert "finding.lane: 'web' is not the lane of found_by, 'network'" in findings.problems(doc), kind
+
+
+# --- collect lists knight.finding/2 ---------------------------------------------------------
+
+def one_replay(rep):
+    """The replays a block holds for the one replay call `knight verify` judges today: its entry, carrying all three sends."""
+    return [{"chain_seq": rep["seq"], "run_id": rep["data"]["run_id"], "evidence_sha256": rep["data"]["evidence_sha256"], "sends": web.SENDS}]
+
+
+def test_collect_lists_a_verified_web_finding_as_finding_2(home):
+    # Exit criterion 6.1, first clause: web findings validate under knight.finding/2.
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-positive.jsonl")
+    v = verdict("finding_replayed", f, rep)
+    got = by_id(f["id"])
+    assert (got["schema"], got["lane"], got["status"]) == ("knight.finding/2", "web", "verified")
+    r = got["reproduce"]
+    assert r["replays"] == one_replay(rep) and [e["sends"] for e in r["replays"]] == [3]
+    assert (r["chain_seq"], r["evidence_sha256"]) == (rep["seq"], rep["data"]["evidence_sha256"]) and got["verification"]["chain_seq"] == v["seq"]
+    assert findings.problems(got) == []
+    # Every finding the scan gave is a finding/2 web document, the candidates with an empty block.
+    for g in findings.collect(ENGAGEMENT):
+        assert (g["schema"], g["lane"]) == ("knight.finding/2", g["found_by"]["lane"]) and findings.problems(g) == [], g["id"]
+
+
+def test_a_chain_written_before_the_branch_still_lists(tmp_path, home, keys):
+    # Exit criterion 6.1, second clause: findings from knight.finding/1 records still list. The chain holds the same
+    # entries the finding/1 fixtures were written from, and the fixtures still validate under their own branch.
+    ids = four_kinds(tmp_path, keys)
+    for kind, fid in ids.items():
+        doc, got = finding_1(kind), by_id(fid)
+        assert findings.problems(doc) == [] and doc["schema"] == "knight.finding/1", kind
+        assert (got["id"], got["status"]) == (doc["id"], FOUR_KINDS[kind]), kind
+        assert (got["schema"], got["lane"]) == ("knight.finding/2", "web") and findings.problems(got) == [], kind
+        assert key_paths(got) - FINDING_2_KEYS == key_paths(doc), kind
+        # Only a block the verifier wrote holds replays; a candidate's and a tester rejection's stay empty.
+        assert key_paths(got) - key_paths(doc) == ({"lane"} if doc["reproduce"] == {} else FINDING_2_KEYS), kind
+        for key in ("chain_seq", "run_id", "evidence_sha256"):
+            assert [e[key] for e in got["reproduce"].get("replays", [])] == ([doc["reproduce"][key]] if doc["reproduce"] else []), (kind, key)
+
+
+def test_an_inconclusive_verdict_still_leaves_a_candidate_with_an_empty_reproduce_block(home):
+    scan()
+    f = csp_at_root()
+    verdict("finding_replay_inconclusive", f, replay(f, "mixed.jsonl"))
+    got = by_id(f["id"])
+    assert (got["schema"], got["lane"], got["status"]) == ("knight.finding/2", "web", "candidate")
+    assert got["reproduce"] == {} and got["verification"] is None and findings.problems(got) == []
+
+
+def test_a_tester_rejection_of_a_verified_finding_keeps_its_replays(tmp_path, home, keys):
+    path = signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-positive.jsonl")
+    verdict("finding_replayed", f, rep)
+    entry = findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
+    got = by_id(f["id"])
+    assert (got["schema"], got["status"], got["verification"]["result"]) == ("knight.finding/2", "dropped", "rejected")
+    assert got["verification"]["chain_seq"] == entry["seq"] and got["reproduce"]["replays"] == one_replay(rep)
+    assert findings.problems(got) == []
+
+
+def test_sarif_fingerprints_of_a_finding_2_equal_those_of_its_finding_1_fixture(tmp_path, home, keys):
+    # Pinned: the fingerprints hash the rule and the place, never the schema id, so a finding keeps them across the change.
+    ids = four_kinds(tmp_path, keys)
+    for kind in ("candidate", "verified"):
+        assert sarif.fingerprints(by_id(ids[kind])) == sarif.fingerprints(finding_1(kind)), kind
