@@ -404,21 +404,23 @@ def test_a_leased_call_waiting_for_its_targets_slot_goes_back_to_queued_when_a_p
     batch = [call("x.lab.test", rank=1), call("x.lab.test", rank=2)]
     with kf.running() as daemon:
         admitted = submitted(signed, batch, workers=2, per_target=1)["admitted"]
-        wait_for(lambda: starts.count == 1 and by_id(stored())[admitted[1]].state == "leased",
-                 what="the first call running, the second leased and waiting for the slot")
+        wait_for(lambda: starts.count == 1, what="a call to start")
+        # The two workers race for the dispatcher's slot: whichever call won it runs, and the other waits for it.
+        first = starts.ids()[0]
+        (other,) = set(admitted) - {first}
+        wait_for(lambda: by_id(stored())[other].state == "leased", what="the other call leased and waiting for the slot")
         assert _operator("pause")["refused"] == []
         starts.release.set()
-        wait_for(lambda: by_id(stored())[admitted[0]].state == "done", what="the first call to finish")
+        wait_for(lambda: by_id(stored())[first].state == "done", what="the running call to finish")
         wait_for(settled(daemon), what="no call leased or started")
-        rows = by_id(stored())
-        second = rows[admitted[1]]
+        second = by_id(stored())[other]
         assert (second.state, second.lease_count) == ("queued", 1)
         assert second.payload is not None
-        assert starts.ids() == [admitted[0]]
+        assert starts.ids() == [first]
         assert daemon.holds.held(ENG)
         assert _operator("continue", presence="terminal")["refused"] == []
-        wait_for(finished(daemon, 2), what="the second call to run after continue")
-    assert starts.ids() == admitted
+        wait_for(finished(daemon, 2), what="the other call to run after continue")
+    assert starts.ids() == [first, other]
 
 
 def test_a_stopping_knightd_never_starts_a_call_waiting_for_its_slot_and_it_stays_queued(monkeypatch, signed):
@@ -817,6 +819,16 @@ def test_a_decoy_submitted_through_intake_stops_its_lane_like_run_call(monkeypat
     assert [rows[i].lease_count for i in admitted] == [1, 1, 1, 1]
 
 
+def deferred(call_ids: list[str]) -> Callable[[], bool]:
+    """True once the chain holds a sched defer entry for each of `call_ids`: the scheduler holds those calls and they
+    wait. A row's wait_reason reads None for a moment before the scheduler takes it, so it cannot tell this."""
+    def check() -> bool:
+        named = {e["data"].get("call_id") for e in audit.entries(ENG)
+                 if e["kind"] == commitsvc.SCHED and e["data"].get("op") == "defer"}
+        return set(call_ids) <= named
+    return check
+
+
 def test_a_p2_call_submitted_during_a_long_batch_starts_before_the_batch_calls_not_yet_started(monkeypatch, signed):
     kf.scheduler_slots(1)
     starts = stub(monkeypatch, Gated(gated=("p0.lab.test",)))
@@ -825,9 +837,8 @@ def test_a_p2_call_submitted_during_a_long_batch_starts_before_the_batch_calls_n
         long = submitted(signed, batch, workers=1)["admitted"]
         wait_for(lambda: starts.count == 1, what="the long batch's first call")
         urgent = submitted(signed, [call("q.lab.test", rank=1)], workers=1, interactive=True)["admitted"]
-        # Its row reads as taken up (no longer behind a submission) once the scheduler holds it.
-        wait_for(lambda: by_id(stored())[urgent[0]].wait_reason is None, seconds=10,
-                 what="the P2 submission to be taken up")
+        # The scheduler holds it once it writes the call's deferral: the one slot is busy.
+        wait_for(deferred(urgent), seconds=10, what="the P2 submission to be taken up")
         starts.open()
         wait_for(finished(daemon, 7), what="both submissions")
     assert starts.ids() == [long[0], urgent[0], *long[1:]]
@@ -842,8 +853,7 @@ def test_two_submissions_of_one_engagement_run_together_and_the_lower_class_wait
         low = submitted(signed, planned, workers=2)["admitted"]
         wait_for(lambda: starts.count == 2, what="the P3 submission to fill both slots")
         high = submitted(signed, interactive, workers=2, interactive=True)["admitted"]
-        wait_for(lambda: all(r.wait_reason is None for r in stored() if r.call_id in high), seconds=10,
-                 what="the P2 submission to be taken up")
+        wait_for(deferred(high), seconds=10, what="the P2 submission to be taken up")
         time.sleep(0.3)
         assert starts.count == 2
         starts.open("a0.lab.test")
