@@ -208,6 +208,23 @@ def test_a_tool_exempt_by_name_whose_lock_disagrees_with_its_folder_refuses(repo
     assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - {tool}
 
 
+def test_install_builds_even_when_a_labelled_image_already_holds_the_tag(repo, store):
+    # An image under the tag with the folder's full hash in its knight.src label is no proof it was
+    # built from the verified artifacts: anyone who can run Docker can plant one. The install builds from the verified
+    # artifacts every time, and the manifest records the id of the image it built, never the planted one.
+    planted = "sha256:" + "e" * 64
+    for folder in FOLDERS.values():
+        store.images[f"knight-{folder}:{context_of(repo, folder)[:16]}"] = (context_of(repo, folder), planted)
+    found = install(repo)
+    assert {tool: r["status"] for tool, r in found.items()} == dict.fromkeys(FOLDERS, "installed")
+    assert sorted(store.built()) == sorted(f"knight-{f}:{context_of(repo, f)[:16]}" for f in FOLDERS.values())
+    rows = supply.manifest()
+    for tool in FOLDERS:
+        assert rows[tool].image_id != planted and rows[tool].image_id == store.images[rows[tool].tag][1], tool
+    nmap = dict(store.contexts)[rows["nmap"].tag]
+    assert nmap[f"artifacts/{TARBALL}"] == BODY
+
+
 def test_the_build_context_holds_only_artifacts_that_rehash_to_the_lock(repo, store, monkeypatch):
     install(repo)
     contexts = dict(store.contexts)
@@ -229,11 +246,11 @@ def test_the_build_context_holds_only_artifacts_that_rehash_to_the_lock(repo, st
 
     monkeypatch.setattr(supply, "fetch", swapped)
     (repo / "nmap" / "NOTICE").write_text("a new file, so the folder needs a new image\n")
-    count = len(store.contexts)
+    count = len([tag for tag in store.built() if tag.startswith("knight-nmap:")])
     found = install(repo)
     assert (found["nmap"]["status"], found["nmap"]["stage"]) == ("failed", "build")
     assert f"artifact {TARBALL}" in found["nmap"]["reason"] and BODY_SHA in found["nmap"]["reason"]
-    assert len(store.contexts) == count
+    assert len([tag for tag in store.built() if tag.startswith("knight-nmap:")]) == count
     assert supply.manifest()["nmap"] == before
 
 
@@ -245,8 +262,8 @@ def test_a_failed_build_keeps_the_previous_install_and_says_why(repo, store):
     found = install(repo)
     assert (found["nmap"]["status"], found["nmap"]["stage"]) == ("failed", "build")
     assert "cannot build nmap: failed to fetch the base image: network unreachable" in found["nmap"]["reason"]
-    # A failed tool fails alone: naabu's image is still there, so it is installed again without a build.
-    assert found["naabu"]["status"] == "installed"
+    # An install builds every tool again, so each fails at its own build, in turn, and each keeps its previous install.
+    assert {tool: (r["status"], r["stage"]) for tool, r in found.items()} == dict.fromkeys(FOLDERS, ("failed", "build"))
     assert supply.manifest() == rows and supply.machine_lock() == locked and store.images == held
     last = [e for e in install_entries() if e["data"]["tool"] == "nmap"][-1]
     assert last["kind"] == supply.INSTALL_FAILED

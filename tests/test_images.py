@@ -180,19 +180,22 @@ def test_with_no_lock_given_the_hash_is_unchanged(tmp_path):
         assert images.source_sha256(name, lock=None) == images.source_sha256(name), name
 
 
-@pytest.mark.parametrize("edit_at", ["none", "inspect"])
+@pytest.mark.parametrize("edit_at", ["none", "copy"])
 def test_the_private_build_copy_holds_the_given_lock_and_hashes_to_the_bound_value(tmp_path, monkeypatch, edit_at):
     _folder_with(tmp_path, {"run.sh": b"#!/bin/sh\necho ok\n", "tool.lock": COMMITTED})
     full = images.source_sha256("box", tmp_path, lock=MACHINE)
     bound = images.build_ref("box", full)
     builds = []
+    copytree = shutil.copytree
+
+    def edited(src, dst, **kw):
+        # Anything else in the folder saved after the hash was taken, just before the copy is made, still refuses.
+        (tmp_path / "box" / "run.sh").write_bytes(b"#!/bin/sh\necho planted\n")
+        return copytree(src, dst, **kw)
 
     def fake(cmd, **kw):
         args = dockerargv.args(cmd)
         if args[:2] == ["image", "inspect"]:
-            if edit_at == "inspect":
-                # Anything else in the folder saved after the hash was taken still refuses.
-                (tmp_path / "box" / "run.sh").write_bytes(b"#!/bin/sh\necho planted\n")
             return subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
         if args[0] == "build":
             builds.append((_tree(Path(args[-1])), args[args.index("--label") + 1]))
@@ -201,7 +204,8 @@ def test_the_private_build_copy_holds_the_given_lock_and_hashes_to_the_bound_val
 
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", fake)
-    if edit_at == "inspect":
+    if edit_at == "copy":
+        monkeypatch.setattr(images.shutil, "copytree", edited)
         with pytest.raises(images.SourceMoved, match=rf"^build folder box changed after its hash was taken: the copy Knight builds from hashes to [0-9a-f]{{12}}, not {full[:12]}"):
             images.ready("box", tmp_path, daemon=daemons.lanes(), bound=bound, lock=MACHINE, installing=True)
         assert builds == []

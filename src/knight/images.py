@@ -174,7 +174,8 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
 
     A third-party folder (`third_party`) is never built or pulled here unless `installing` is set, which only
     supply.install sets: its tag's id on `daemon` is held against the manifest (supply.installed_refusal), and NotInstalled
-    is raised with the reason when the tool was not installed at this hash or its image id moved since.
+    is raised with the reason when the tool was not installed at this hash or its image id moved since. With
+    `installing` set the folder is always built, even when an image with its label already holds the tag.
 
     `bound` is the image as a call's exec_sha256 names it (`build_ref`). When the folder hashes to anything else now,
     it changed after the hash was taken, and SourceMoved is raised before Docker is asked anything, so an approval or
@@ -207,7 +208,9 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
             raise NotInstalled(why)
         return wanted
     env = daemon.env()
-    if not _labelled(wanted, full, daemon=daemon):
+    # An install always builds: an image already under the tag with the matching label may have been built or tagged
+    # by anyone who can reach the daemon, and the install records the id it is about to vouch for.
+    if installing or not _labelled(wanted, full, daemon=daemon):
         _build(name, root, full, wanted, daemon, env, lock=lock, artifacts=artifacts)
     return wanted
 
