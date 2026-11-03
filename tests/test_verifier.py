@@ -695,3 +695,119 @@ def test_a_request_the_gate_refuses_is_refused_once_and_does_not_pause_the_run(v
         assert d["reason"].startswith("replay call 1 of 3 was refused, so it gave no replies to judge") and "refused for this test" in d["reason"]
     assert "paused" not in capsys.readouterr().err
     assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "candidate"
+
+
+# --- what the first calls leave for the second and third --------------------------------------------------------------
+
+
+def leads():
+    """The finding id each request's calls name, by path."""
+    groups, _skipped = verifier.plan(ENGAGEMENT)
+    return {g.key[3]: g.findings[0]["id"] for g in groups}
+
+
+def gate_refuses(monkeypatch, refused, **decision):
+    """The gate refuses each replay call whose (finding, ordinal) is in `refused`, and asks the real gate for every other call."""
+    real = gate.ask
+
+    def ask(call, sc, root=None, **k):
+        inputs = call.get("inputs") or {}
+        if call.get("tool") == "replay" and (inputs.get("finding"), inputs.get("ordinal")) in refused:
+            return gate.Decision(False, ["refused for this test"], **decision)
+        return real(call, sc, root, **k)
+
+    monkeypatch.setattr(run.gate, "ask", ask)
+
+
+def kept(monkeypatch):
+    """The reports knight verify gets back from verifier.verify, one per run."""
+    real, got = verifier.verify, []
+    monkeypatch.setattr(verifier, "verify", lambda *a, **k: got.append(real(*a, **k)) or got[-1])
+    return got
+
+
+def issued():
+    return sum(e["kind"] == "credential_issue" for e in audit.entries(ENGAGEMENT))
+
+
+def not_made(found, path, why):
+    """Each verdict for a finding at `path` names call 2 as not made, for `why`, and cites the first call alone."""
+    at = {f["id"] for f in found if f["location"]["path"] == path and f["standards"]["zap_plugin_id"] in (10038, 10098)}
+    got = [e for e in verdicts() if e["data"]["finding"] in at]
+    assert len(got) == len(at) > 0
+    (first,) = of_request(replay_calls(), found[[f["id"] for f in found].index(min(at))])
+    for e in got:
+        d = e["data"]
+        assert e["kind"] == "finding_replay_inconclusive" and d["met"] == []
+        assert d["reason"].startswith("replay call 2 of 3 was not made, so it gave no replies to judge: ") and why in d["reason"]
+        assert d["replay_entry"] is None and d["replay_entries"] == [first]
+
+
+@needs_opa
+def test_a_lane_a_decoy_stopped_among_the_first_calls_gets_no_second_or_third_call(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    # The dispatcher's lane stop lasts one batch, so a second batch would start the lane again after a decoy.
+    found = scanned(verified, docker, monkeypatch)
+    lead = leads()
+    gate_refuses(monkeypatch, {(lead[REQUESTS[1]], 1)}, stop_lane=True)
+    log = []
+    answer(docker, monkeypatch, OPEN, log=log)
+    reports = kept(monkeypatch)
+    assert verify(verified, "--workers", "1") == 1
+    # The first request's first call ran before the decoy; nothing ran in the lane after it.
+    assert [(path, ordinal) for _method, path, _host, _sends, ordinal in log] == [(REQUESTS[0], "1")]
+    # The report holds the calls that were made, one first call per request, and nothing for the calls that were not.
+    (report,) = reports
+    assert [r.call["inputs"]["ordinal"] for r in report.results] == [1] * len(REQUESTS) and report.paused is None
+    calls = replay_calls()
+    # The calls after the decoy were refused by the stopped lane before they reached the run loop, so only the decoy's has an entry.
+    assert [e["data"]["status"] for e in calls] == ["done", "refused"]
+    assert calls[1]["data"]["decoy"] is True
+    assert [e["data"]["lane"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "lane_stopped"] == ["web"]
+    not_made(found, REQUESTS[0], "a first call reached a flagged decoy and stopped its lane")
+    assert issued() == 1
+    after = findings.collect(ENGAGEMENT)
+    assert {f["status"] for f in after} == {"candidate"}
+
+
+@needs_opa
+def test_refused_calls_split_over_the_first_and_later_calls_never_slip_under_the_pause(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    # Two first calls refused, then two second calls: four refusals in one run, which one batch pauses at three. The
+    # second calls never start once a first call is refused, so no refusal is counted where the first ones are not.
+    found = scanned(verified, docker, monkeypatch)
+    lead = leads()
+    gate_refuses(monkeypatch, {(lead[REQUESTS[1]], 1), (lead[REQUESTS[2]], 1), (lead[REQUESTS[3]], 2), (lead[REQUESTS[4]], 2)})
+    log = []
+    answer(docker, monkeypatch, OPEN, log=log)
+    assert verify(verified, "--workers", "1") == 1
+    finished = [p for p in REQUESTS if p not in REQUESTS[1:3]]
+    assert [(path, ordinal) for _method, path, _host, _sends, ordinal in log] == [(p, "1") for p in finished]
+    calls = replay_calls()
+    assert len(calls) == len(REQUESTS) and sum(e["data"]["status"] == "refused" for e in calls) == 2
+    assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "injection_suspected"] == []
+    for path in finished:
+        not_made(found, path, "2 of the first calls were refused")
+    assert issued() == 1
+    assert "ALERT" not in capsys.readouterr().err
+
+
+@needs_opa
+def test_a_run_three_refused_first_calls_paused_makes_no_second_call_and_issues_no_second_credential(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    found = scanned(verified, docker, monkeypatch)
+    lead = leads()
+    gate_refuses(monkeypatch, {(lead[p], 1) for p in REQUESTS[1:4]})
+    log = []
+    answer(docker, monkeypatch, OPEN, log=log)
+    reports = kept(monkeypatch)
+    capsys.readouterr()
+    assert verify(verified, "--workers", "1") == 1
+    assert [(path, ordinal) for _method, path, _host, _sends, ordinal in log] == [(REQUESTS[0], "1")]
+    (report,) = reports
+    assert report.paused is not None and report.paused.startswith("run paused as likely injection")
+    # One finished first call and the three the gate refused; the pause refused the rest before they reached the run loop.
+    assert [e["data"]["status"] for e in replay_calls()] == ["done"] + ["refused"] * 3
+    (paused,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "injection_suspected"]
+    assert paused["data"]["run_ids"] == ["v1"] and len(paused["data"]["refusals"]) == 3
+    # The report keeps the first calls' pause, so the command still raises the alert.
+    assert "ALERT: run paused as likely injection" in capsys.readouterr().err
+    not_made(found, REQUESTS[0], "the first calls left the run paused")
+    assert issued() == 1

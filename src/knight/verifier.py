@@ -20,7 +20,13 @@ The steps, in order:
    whose first call finished. A request the gate refuses is refused once, so
    one request never counts three times toward the dispatcher's injection
    pause, and the gap between a request's calls spaces its sends. The gate,
-   the guard and the argument hash judge each call as any other.
+   the guard and the argument hash judge each call as any other. The second
+   pass does not start when the first paused the run, when a first call
+   reached a flagged decoy and stopped its lane, or when any first call was
+   refused in a way the run credential counts (failure.counted): a lane stop,
+   the pause's count of refusals and the credential all last one dispatch, so
+   a second one would start each of them clean. With none of those, the
+   second pass runs as the rest of one batch would.
 5. Read each call's record back through the records the chain vouches for,
    judge every finding of its group on the replies of its three calls
    together (verify.web.judge_replays), and append one verdict entry per
@@ -37,7 +43,8 @@ The steps, in order:
 
 When any of a request's three calls was refused, failed, halted or not made,
 each finding of its group gets an inconclusive verdict naming the first such
-call, its reasons and its `failure` word (run.FAILURES), so infrastructure
+call, its reasons (for a call the second pass did not make, why it did not
+start) and its `failure` word (run.FAILURES), so infrastructure
 never drops a finding and replies from fewer than three finished calls are
 never judged. findings.collect judges every verdict again when it reads the
 chain, so a verdict entry written here proves nothing on its own.
@@ -64,6 +71,15 @@ CALL_SENDS = 1
 
 class VerifierError(Exception):
     """knight verify refuses before it makes any call."""
+
+
+@dataclass
+class NotMade:
+    """A request's second or third call that was never made, since the first pass left a reason the second must not start."""
+
+    why: str
+    status: str = "not made"
+    record: None = None
 
 
 @dataclass
@@ -175,11 +191,12 @@ def verify(
     # the gate refuses counts once toward the injection pause, and one that failed or halted sends nothing more.
     firsts = execute([calls[0] for calls in planned])
     more = [n for n, result in enumerate(firsts) if result.status == "done"]
-    rest = execute([c for n in more for c in planned[n][1:]]) if more else []
+    held = _held(firsts, report.paused)
+    rest = execute([c for n in more for c in planned[n][1:]]) if more and held is None else []
     made: list[list[Any]] = [[result, None, None] for result in firsts]
     for i, n in enumerate(more):
-        made[n][1:] = rest[2 * i:2 * i + 2]
-    report.results = [r for three in made for r in three if r is not None]
+        made[n][1:] = rest[2 * i:2 * i + 2] if held is None else [NotMade(held), NotMade(held)]
+    report.results = [r for three in made for r in three if r is not None and not isinstance(r, NotMade)]
     # Every call of the run as the chain holds it, and the records of the ones that ran, read back through the chain.
     _head, entries = records.counted(engagement)
     by_record = {e["data"]["record"]: e for e in entries
@@ -191,11 +208,27 @@ def verify(
     return report
 
 
+def _held(firsts: list[Any], paused: str | None) -> str | None:
+    """Why the second pass must not start after the first calls, or None.
+
+    Each dispatch keeps its own lane stops, its own count toward the injection pause and its own run credential, so a
+    second one would forget a decoy, a pause or a refusal the first saw. It runs only after a first pass with none."""
+    if paused:
+        return f"the first calls left the run paused ({dispatch.PAUSED})"
+    if any(result.stop_lane for result in firsts):
+        return "a first call reached a flagged decoy and stopped its lane"
+    refused = sum(failure.counted({"status": result.status, "failure_class": result.failure_class}) for result in firsts)
+    if refused:
+        return f"{refused} of the first calls {'was' if refused == 1 else 'were'} refused, and a second pass would count its refusals afresh"
+    return None
+
+
 def _judge_group(engagement: str, group: Group, results: list[Any], by_record: dict[str, dict[str, Any]],
                  bodies: dict[str, dict[str, Any]]) -> list[Outcome]:
     """One verdict entry for each finding of the group, judged on the replies of its three replay calls together.
 
-    `results` holds the request's calls by ordinal, None for a call that was not made."""
+    `results` holds the request's calls by ordinal: None for a call not made since an earlier one did not finish, and a
+    NotMade for one the second pass did not make."""
     of = len(results)
     entries: list[dict[str, Any] | None] = []
     for n, result in enumerate(results, 1):
@@ -235,6 +268,8 @@ def _why_not_done(result: Any, cdata: dict[str, Any], body: dict[str, Any], ordi
     which = f"replay call {ordinal} of {of}" if of > 1 else "the replay call"
     if result is None:
         return f"{which} was not made, so it gave no replies to judge"
+    if isinstance(result, NotMade):
+        return f"{which} was not made, so it gave no replies to judge: {result.why}"
     reasons = "; ".join(str(r) for r in result.reasons) or "no reason given"
     # A cause the call recorded (window_closed) is named beside its reasons.
     cause = cdata.get("cause", body.get("cause"))
