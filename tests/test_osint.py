@@ -2726,3 +2726,28 @@ def test_a_start_an_abandoned_query_names_takes_no_further_query():
         _asked(gone, question="certificates for %.example.com", sent=True, status="done", http_status=200)
     assert audit.read("lab-001") == before
     assert _asked(live, question="certificates for %.example.com", sent=True, status="done", http_status=200)["data"]["start_entry"] == live["seq"]
+
+
+
+# --- wait_needed reads only the last sent query to this source --------------------------------------
+# Each test below kills a change to wait_needed that every lookup test let through: counting from the oldest query,
+# which a fixed clock hides by giving every entry one time, and counting another source's query or one never sent,
+# which no lookup test put ahead of a wait.
+
+def query_entry(at, source="crtsh", sent=True):
+    return {"kind": osint.QUERY, "time": at.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), "data": {"source": source, "sent": sent}}
+
+
+def test_the_wait_counts_from_the_latest_query_to_the_source_not_the_oldest():
+    entries = [query_entry(AT - timedelta(seconds=10)), query_entry(AT - timedelta(seconds=2))]
+    assert osint.wait_needed(entries, "crtsh", 12.0, AT) == 10.0
+
+
+def test_a_query_to_another_source_does_not_count_toward_this_sources_wait():
+    entries = [query_entry(AT - timedelta(seconds=10)), query_entry(AT - timedelta(seconds=1), source="rdap")]
+    assert osint.wait_needed(entries, "crtsh", 12.0, AT) == 2.0
+
+
+def test_a_query_that_was_never_sent_does_not_count_toward_the_wait():
+    entries = [query_entry(AT - timedelta(seconds=10)), query_entry(AT - timedelta(seconds=1), sent=False)]
+    assert osint.wait_needed(entries, "crtsh", 12.0, AT) == 2.0
