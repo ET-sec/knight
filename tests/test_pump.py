@@ -610,7 +610,10 @@ def test_an_injection_pause_holds_the_engagement_so_its_next_submission_waits_fo
                                       blocked=("offscope.lab.test",)))
     first = [call(target, rank=n + 1) for n, target in enumerate(
         ["offscope.lab.test", "excluded.lab.test", "0x0a000001", "a.lab.test"])]
-    second = [call("b.lab.test", rank=1, run_id="r2"), call("c.lab.test", rank=2, run_id="r2")]
+    # One slot, and the second submission's ranks behind every rank of the first, so no call of the second can take
+    # a slot before the first submission's pause lands, however the threads are scheduled.
+    second = [call("b.lab.test", rank=5, run_id="r2"), call("c.lab.test", rank=6, run_id="r2")]
+    kf.scheduler_slots(1)
     with kf.running() as daemon:
         submitted(signed, first, workers=1)
         wait_for(lambda: starts.count == 1, what="the first call")
