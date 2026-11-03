@@ -357,3 +357,107 @@ def test_the_copy_of_the_path_pattern_agrees_with_the_tool(capsys):
             refused = False
         assert refused == (web.replayable(with_path(path)) is not None), (repr(path)[:40], refused)
     capsys.readouterr()
+
+
+def one_send_calls(responses):
+    """The replies as three one-send replay calls print them: each call's only reply is its send 1."""
+    return [[{**r, "send": 1}] for r in responses]
+
+
+def test_three_one_send_replays_judge_like_one_three_send_replay():
+    for plugin in sorted(ROWS):
+        f = row_finding(plugin)
+        for name in (f"{plugin}-positive.jsonl", f"{plugin}-negative.jsonl", "mixed.jsonl", "error.jsonl"):
+            whole = replies(name)
+            # The same result, criteria, met list and reason, so a verdict reads the same however the sends were made.
+            assert web.judge_replays(f, one_send_calls(whole)) == web.judge(f, whole), (plugin, name)
+    # A reason that names a send keeps its text: the position in the replay is the send number.
+    assert web.judge_replays(row_finding(10038), one_send_calls(replies("error.jsonl"))).reason.startswith("send 2 ")
+
+
+def test_judge_replays_of_a_single_call_of_three_equals_judge():
+    for plugin in sorted(ROWS):
+        f = row_finding(plugin)
+        for name in (f"{plugin}-positive.jsonl", f"{plugin}-negative.jsonl", "mixed.jsonl", "error.jsonl"):
+            assert web.judge_replays(f, [replies(name)]) == web.judge(f, replies(name)), (plugin, name)
+    # A finding no replay can judge keeps the judge's reason, whatever the calls hold.
+    other = finding(10038, tool="nuclei", profile="web")
+    assert web.judge_replays(other, [replies("10038-positive.jsonl")]) == web.judge(other, replies("10038-positive.jsonl"))
+    assert web.judge_replays(other, one_send_calls(replies("10038-positive.jsonl"))).reason == web.replayable(other)
+    assert web.judge_replays(other, [replies("10038-positive.jsonl")[:2]]) == ("inconclusive", [], [], web.replayable(other))
+
+
+def test_judge_replays_needs_the_three_replies_and_names_the_count():
+    f = row_finding(10038)
+    for name in ("10038-positive.jsonl", "10038-negative.jsonl"):
+        whole = replies(name)
+        one = one_send_calls(whole)
+        cases = [
+            (one[:2], "the replay gave 2 replies from 2 calls"),
+            ([whole[:2], one[2]], "the replay gave 3 replies from 2 calls"),
+            ([*one, one[0]], "the replay gave 4 replies from 4 calls"),
+            ([whole[:2], one[1], one[2]], "the replay gave 4 replies from 3 calls"),
+            ([whole[:2]], "the replay gave 2 replies from 1 call"),
+            ([], "the replay gave 0 replies from 0 calls"),
+            ([one[0], [], one[2]], "replay call 2 of 3 gave no reply"),
+            ([whole[:2], [], one[2]], "replay call 2 of 3 gave no reply"),
+            ([[], *one], "replay call 1 of 4 gave no reply"),
+        ]
+        for calls, said in cases:
+            got = web.judge_replays(f, calls)
+            assert got.result == "inconclusive", (name, said, got)
+            assert got.reason.startswith(said) and got.reason.endswith(f"a verdict needs all {web.SENDS} replies"), (name, got.reason)
+            assert got.criteria == web.table().rows[10038]["criteria"], (name, said)
+            assert len(got.reason) <= web.REASON_MAX
+
+
+def test_a_negative_fixture_with_one_positive_reply_swapped_in_never_confirms():
+    for plugin in sorted(ROWS):
+        f = row_finding(plugin)
+        negative, positive = replies(f"{plugin}-negative.jsonl"), replies(f"{plugin}-positive.jsonl")
+        for at in range(web.SENDS):
+            swapped = [{**positive[0], "send": at + 1} if n == at else r for n, r in enumerate(negative)]
+            for calls in ([swapped], one_send_calls(swapped)):
+                got = web.judge_replays(f, calls)
+                assert got.result == "inconclusive", (plugin, at, len(calls), got)
+                assert got.reason == f"the replies disagree: 1 of {web.SENDS} met the criteria", (plugin, at, got.reason)
+                assert got.met == [n == at for n in range(web.SENDS)]
+
+
+def test_every_row_drops_its_negative_fixture_through_three_calls_and_confirms_its_positive():
+    for plugin in sorted(ROWS):
+        f = row_finding(plugin)
+        positive = web.judge_replays(f, one_send_calls(replies(f"{plugin}-positive.jsonl")))
+        assert (positive.result, positive.met) == ("reproduced", [True] * web.SENDS), (plugin, positive)
+        negative = web.judge_replays(f, one_send_calls(replies(f"{plugin}-negative.jsonl")))
+        assert (negative.result, negative.met) == ("not_reproduced", [False] * web.SENDS), (plugin, negative)
+        assert negative.reason.startswith(f"all {web.SENDS} replies arrived and none met the criteria (send 1: ")
+    assert web.fixture_problems(FIXTURES) == []
+
+
+def test_a_judge_that_confirms_everything_fails_the_fixture_check(monkeypatch):
+    def confirms(f, responses):
+        return web.Verdict("reproduced", [], [True] * len(responses), "always")
+
+    monkeypatch.setattr(web, "judge", confirms)
+    problems = web.fixture_problems(FIXTURES)
+    # Each negative fixture is named once, and no positive one is.
+    assert sorted(p.split(":")[0] for p in problems) == sorted(f"{plugin}-negative.jsonl" for plugin in ROWS), problems
+    assert all("judged it reproduced" in p and "not not_reproduced" in p for p in problems), problems
+
+
+def test_the_fixture_check_judges_each_fixture_as_one_call_and_as_three_calls_of_one(monkeypatch):
+    real = web.judge_replays
+    for split in (False, True):
+        def wrong_one_way(f, calls, split=split):
+            if len(calls) == web.SENDS:
+                assert all(len(c) == 1 and c[0]["send"] == 1 for c in calls), calls
+            if (len(calls) == web.SENDS) == split:
+                return web.Verdict("reproduced", [], [True] * web.SENDS, "always")
+            return real(f, calls)
+
+        monkeypatch.setattr(web, "judge_replays", wrong_one_way)
+        problems = web.fixture_problems(FIXTURES)
+        assert sorted(p.split(":")[0] for p in problems) == sorted(f"{plugin}-negative.jsonl" for plugin in ROWS), (split, problems)
+        way = f"as {web.SENDS} calls of one send" if split else "as one call"
+        assert all(f"judged it reproduced {way}, not not_reproduced" in p for p in problems), (split, problems)

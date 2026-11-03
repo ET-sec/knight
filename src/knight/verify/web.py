@@ -23,7 +23,11 @@ three sends and returns a Verdict:
   header value the record does not keep, or a finding that is not replayable.
 
 So a drop needs three replies that all arrived and all missed, and anything
-the replay could not show leaves the finding a candidate. The judge is pure:
+the replay could not show leaves the finding a candidate.
+`judge_replays(finding, calls)` judges the replies of one call of three sends,
+or of three one-send calls joined in chain order, with `judge`, and gives
+`inconclusive` for any other shape, so three one-send calls and one call of
+three give the same verdict. The judge is pure:
 no I/O, no clock, no model. Header names match without case; a
 `header_matches` value is the table's fixed pattern, matched in full against
 the value as the record holds it. A verdict's reason names only the table's
@@ -339,11 +343,43 @@ def judge(finding: Mapping[str, Any], responses: Sequence[Any]) -> Verdict:
     return Verdict("inconclusive", criteria, met, f"the replies disagree: {hits} of {SENDS} met the criteria")
 
 
+def _calls(n: int) -> str:
+    return f"{n} call{'' if n == 1 else 's'}"
+
+
+def judge_replays(finding: Mapping[str, Any], calls: Sequence[Sequence[Any]]) -> Verdict:
+    """The verdict the replies of one replay call of three sends, or of three one-send calls, give on a finding.
+
+    `calls` holds each call's replies, in chain order. One call of three is
+    judged exactly as `judge` judges it. Three calls of one are joined, and
+    each reply is copied with its send set to its position from 1, so the
+    unchanged judge reads them as one replay and a reason that names a send
+    names the call. Any other shape, a call with no reply included, is
+    inconclusive: a verdict needs all three replies, and no call counts for
+    another.
+    """
+    counts = [len(c) for c in calls]
+    if counts == [SENDS]:
+        return judge(finding, calls[0])
+    joined = [{**r, "send": n} if isinstance(r, Mapping) else r for n, r in enumerate((r for c in calls for r in c), 1)]
+    verdict = judge(finding, joined)
+    if counts == [1] * SENDS or replayable(finding) is not None:
+        return verdict
+    if 0 in counts:
+        reason = f"replay call {counts.index(0) + 1} of {len(counts)} gave no reply, and a verdict needs all {SENDS} replies"
+    else:
+        reason = (f"the replay gave {sum(counts)} replies from {_calls(len(counts))} in place of one call of {SENDS} or {SENDS} calls of one, "
+                  f"and a verdict needs all {SENDS} replies")
+    return Verdict("inconclusive", verdict.criteria, verdict.met, reason)
+
+
 def fixture_problems(folder: Path) -> list[str]:
     """Each row judged on its fixtures in `folder`: <plugin id>-positive.jsonl must reproduce and -negative.jsonl must not.
 
     The repository checker runs this, so a judge that confirms everything, or
-    one that drops everything, fails the build. The fixtures are replay tool
+    one that drops everything, fails the build. Each fixture is judged through
+    `judge_replays` as one call of three and as three calls of one, and both
+    must give the wanted result. The fixtures are replay tool
     output, read through the registry's replay_v1 entry and its field check,
     as the run loop reads it.
     """
@@ -364,7 +400,11 @@ def fixture_problems(folder: Path) -> list[str]:
             except (OSError, parse.ParseError) as exc:
                 problems.append(f"{name}: cannot read the fixture for row {plugin}: {exc}")
                 continue
-            got = judge(finding, responses)
-            if got.result != want:
-                problems.append(f"{name}: row {plugin} judged it {got.result}, not {want} ({got.reason})")
+            # Judged both ways a replay is made: as one call of three sends, and as three one-send calls, each of
+            # which prints its one reply as send 1. One line per fixture, for the first way that gets it wrong.
+            for way, calls in (("as one call", [responses]), (f"as {SENDS} calls of one send", [[{**r, "send": 1}] for r in responses])):
+                got = judge_replays(finding, calls)
+                if got.result != want:
+                    problems.append(f"{name}: row {plugin} judged it {got.result} {way}, not {want} ({got.reason})")
+                    break
     return problems
