@@ -206,6 +206,10 @@ def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate:
         floor = est["requests_at_least"][prof.mode(c["inputs"])]
         # One connection attempt per listed port at the least.
         requests, bound = (len(values[floor]) if isinstance(floor, str) else floor), "at_least"
+        # A call that names how many times it sends its request (the replay profile's `sends`) counts that many, so one
+        # replayed request is three requests whether it is one call of three sends or three calls of one.
+        if prof.data["inputs"].get("sends", {}).get("type") == "int" and type(values.get("sends")) is int:
+            requests = values["sends"]
     else:
         requests, bound = values[est["requests_at_most"]], "at_most"
     timeout = prof.timeout_seconds

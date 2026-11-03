@@ -1,9 +1,9 @@
-"""`knight verify`: one replay call per distinct request of the replayable candidates, three sends each, and a verdict
-entry for every finding the call covers.
+"""`knight verify`: three replay calls of one send per distinct request of the replayable candidates, and a verdict
+entry for every finding the request covers that cites all three.
 
 The scan runs through the run loop on the Juice Shop baseline report, and each replay call through the same loop on a
-fake Docker that prints the replay tool's three lines for the request the call's argv names. Nothing reaches Docker,
-the network or a model.
+fake Docker that prints one replay tool line per send the call's argv asks for, for the request its argv names. Nothing
+reaches Docker, the network or a model.
 """
 
 import importlib.util
@@ -12,7 +12,7 @@ import subprocess
 
 from opabin import needs_opa
 
-from knight import audit, cli, decision, findings, gate, run, verifier
+from knight import audit, cli, decision, findings, gate, records, run, verifier
 from knight.verify import web
 from test_run import ZAP_JUICE_SHOP, ZAP_SCAN, docker, home, verified  # noqa: F401 - fixtures
 
@@ -41,8 +41,10 @@ def scanned(verified, docker, monkeypatch):
     return found
 
 
-def answer(docker, monkeypatch, headers, returncode=0, before=None):
-    """Answer every replay run with three replies carrying `headers`, for the request its argv names; the requests sent."""
+def answer(docker, monkeypatch, headers, returncode=0, before=None, log=None):
+    """Answer every replay run with one reply per send its argv asks for, carrying `headers`, for the request its argv
+    names; the requests sent, one per run. `headers` and `returncode` may be functions of the run's ordinal, so one
+    call of a request's three can answer differently, and `log` gets (method, path, host, sends, ordinal) per run."""
     sent = []
 
     def fake(cmd, **kwargs):
@@ -50,17 +52,32 @@ def answer(docker, monkeypatch, headers, returncode=0, before=None):
             return docker(cmd, **kwargs)
         docker.calls.append(cmd)
         tail = cmd[cmd.index(IMAGE) + 1:]
-        method, path, host = (tail[tail.index(flag) + 1] for flag in ("--method", "--path", "--host-header"))
+        method, path, host, sends, ordinal = (tail[tail.index(flag) + 1] for flag in ("--method", "--path", "--host-header", "--sends", "--ordinal"))
         sent.append((method, path, host))
+        if log is not None:
+            log.append((method, path, host, sends, ordinal))
         if before is not None:
             before()
         _, sha256 = findings.request_bytes(method, path, host)
-        out = b"".join(json.dumps({"send": n, "request_sha256": sha256, "status": 200, "headers": headers, "body_b64": "", "body_truncated": False,
-                                   "started": "2026-10-29T10:00:00.000000Z"}).encode() + b"\n" for n in (1, 2, 3))
-        return subprocess.CompletedProcess(cmd, returncode, out, b"")
+        said = headers(int(ordinal)) if callable(headers) else headers
+        out = b"".join(json.dumps({"send": n, "request_sha256": sha256, "status": 200, "headers": said, "body_b64": "", "body_truncated": False,
+                                   "started": "2026-10-29T10:00:00.000000Z"}).encode() + b"\n" for n in range(1, int(sends) + 1))
+        return subprocess.CompletedProcess(cmd, returncode(int(ordinal)) if callable(returncode) else returncode, out, b"")
 
     monkeypatch.setattr(run.subprocess, "run", fake)
     return sent
+
+
+def replay_calls(run_id="v1"):
+    """The replay call entries of a run, in chain order."""
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["tool"] == "replay" and e["data"]["run_id"] == run_id]
+
+
+def of_request(calls, f):
+    """The chain entries of the replay calls that resent finding `f`'s request, in chain order."""
+    loc = f["location"]
+    _, sha256 = findings.request_bytes(loc["method"], loc["path"], findings.host_header(loc["host"], loc["scheme"], loc["port"]))
+    return [e["seq"] for e in calls if e["data"]["replay_of"]["request_sha256"] == sha256]
 
 
 def verify(verified, *extra):
@@ -75,24 +92,34 @@ def by_path(found, plugin):
     return {f["location"]["path"]: f for f in found if f["standards"]["zap_plugin_id"] == plugin}
 
 
+def in_chain_order(results, by_record):
+    """The chain entries of a group's three replay calls, in chain order."""
+    return sorted((by_record[r.record.name] for r in results), key=lambda e: e["seq"])
+
+
 @needs_opa
-def test_knight_verify_replays_each_distinct_request_once(verified, home, docker, monkeypatch, capsys):
+def test_knight_verify_replays_each_distinct_request_in_three_one_send_calls(verified, home, docker, monkeypatch, capsys):
     found = scanned(verified, docker, monkeypatch)
     sent = answer(docker, monkeypatch, OPEN)
     assert verify(verified, "--workers", "1") == 0
-    # One call per distinct request, in the order of the lowest finding id each covers, each to the approved target.
-    assert sent == [("GET", path, "juice-shop.lab.test:3000") for path in REQUESTS]
-    calls = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["tool"] == "replay"]
-    assert [e["data"]["status"] for e in calls] == ["done"] * len(REQUESTS)
+    # Three calls per distinct request, each to the approved target: every request's first call, in the order of the
+    # lowest finding id each covers, then the second and third of each in that order.
+    target = "juice-shop.lab.test:3000"
+    assert sent == [("GET", path, target) for path in REQUESTS] + [("GET", path, target) for path in REQUESTS for _ in (2, 3)]
+    calls = replay_calls()
+    assert [e["data"]["status"] for e in calls] == ["done"] * 3 * len(REQUESTS)
     at = {}
-    for path, e in zip(REQUESTS, calls, strict=True):
+    for path in REQUESTS:
         covered = [f for f in found if f["location"]["path"] == path and f["standards"]["zap_plugin_id"] in (10038, 10098)]
-        assert e["data"]["replay_of"]["finding"] == min(f["id"] for f in covered)
-        at.update({f["id"]: e["seq"] for f in covered})
-    # A verdict for each of the ten findings the calls cover, each judged on the call at its own request.
+        mine = of_request(calls, covered[0])
+        assert len(mine) == 3
+        assert {e["data"]["replay_of"]["finding"] for e in calls if e["seq"] in mine} == {min(f["id"] for f in covered)}
+        at.update({f["id"]: mine for f in covered})
+    # A verdict for each of the ten findings the calls cover, each judged on the three calls at its own request.
     got = verdicts()
     assert len(got) == 10 and {e["kind"] for e in got} == {"finding_replayed"}
-    assert {e["data"]["finding"]: e["data"]["replay_entry"] for e in got} == at
+    assert {e["data"]["finding"]: e["data"]["replay_entries"] for e in got} == at
+    assert all(e["data"]["replay_entry"] == e["data"]["replay_entries"][-1] for e in got)
     after = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
     assert sorted(fid for fid, f in after.items() if f["status"] == "verified") == sorted(at)
     assert {f["standards"]["zap_plugin_id"] for f in after.values() if f["status"] == "candidate"} == {10109}
@@ -248,19 +275,19 @@ def test_a_criteria_table_that_does_not_load_stops_the_verifier_and_not_the_kill
 
 
 @needs_opa
-def test_a_second_verdict_for_a_moved_finding_is_never_written(verified, home, docker, monkeypatch):
+def test_a_second_verdict_on_three_replays_for_a_moved_finding_is_never_written(verified, home, docker, monkeypatch):
     found = scanned(verified, docker, monkeypatch)
     root = by_path(found, 10038)["/"]
     answer(docker, monkeypatch, OPEN)
-    # Two shells judge the same replay: the first verdict moves the finding, and the check under the lock refuses the second.
+    # Two shells judge the same three replays: the first verdict moves the finding, and the check under the lock refuses the second.
     real = verifier._judge_group
     seen = []
 
-    def twice(engagement, group, result, by_record, bodies):
-        first = real(engagement, group, result, by_record, bodies)
-        entry = by_record[result.record.name]
-        replies = bodies[entry["data"]["record"]]["responses"]
-        seen.extend(verifier._append(engagement, f, entry, web.judge(f, replies), {}) for f in group.findings)
+    def twice(engagement, group, results, by_record, bodies):
+        first = real(engagement, group, results, by_record, bodies)
+        entries = in_chain_order(results, by_record)
+        replies = [bodies[e["data"]["record"]]["responses"] for e in entries]
+        seen.extend(verifier._append(engagement, f, entries[-1], web.judge_replays(f, replies), {}, entries) for f in group.findings)
         return first
 
     monkeypatch.setattr(verifier, "_judge_group", twice)
@@ -306,7 +333,7 @@ def test_dry_run_names_every_call_and_every_skipped_finding_with_its_reason(veri
 
 
 @needs_opa
-def test_a_finding_with_a_path_out_of_origin_form_is_skipped_with_its_reason_and_no_call_is_planned(verified, home, docker, monkeypatch, capsys):
+def test_a_finding_with_a_path_out_of_origin_form_is_skipped_with_its_reason_and_none_of_its_three_calls_is_planned(verified, home, docker, monkeypatch, capsys):
     found = scanned(verified, docker, monkeypatch)
     replayable = [f for f in found if web.replayable(f) is None]
     # A request only one finding covers, so skipping that finding leaves no call for its path.
@@ -336,7 +363,7 @@ def test_a_finding_with_a_path_out_of_origin_form_is_skipped_with_its_reason_and
     calls = [line.split()[3] for line in lines if line.startswith("call ")]
     assert calls == [f"http://juice-shop.lab.test:3000{p}" for p in REQUESTS if p != path]
     assert verify(verified, "--workers", "1") == 0
-    assert sorted(p for _, p, _ in sent) == sorted(p for p in REQUESTS if p != path)
+    assert sorted(p for _, p, _ in sent) == sorted(p for p in REQUESTS if p != path for _ in range(3))
     assert alone["id"] not in {e["data"]["finding"] for e in verdicts()}
 
 
@@ -354,24 +381,26 @@ def test_knight_verify_refuses_an_engagement_halted_before_it_starts(verified, h
 
 
 @needs_opa
-def test_a_halt_between_two_replay_calls_exits_as_halted(verified, home, docker, idle_daemons, monkeypatch, capsys):
+def test_a_halt_after_a_requests_third_call_exits_as_halted(verified, home, docker, idle_daemons, monkeypatch, capsys):
     scanned(verified, docker, monkeypatch)
     sent = answer(docker, monkeypatch, OPEN)
     real = run.execute
 
-    def halt_after_first(*args, **kwargs):
-        result = real(*args, **kwargs)
-        if not audit.halted(ENGAGEMENT):
+    def halt_after_a_third(call, *args, **kwargs):
+        result = real(call, *args, **kwargs)
+        if call["inputs"].get("ordinal") == 3 and not audit.halted(ENGAGEMENT):
             audit.halt(ENGAGEMENT, "drill", "tester")
         return result
 
-    monkeypatch.setattr(run, "execute", halt_after_first)
-    # The first call finished before the halt, and every later call is refused by it: no result reads halted, and the
-    # exit code still says the kill switch stopped the run.
+    monkeypatch.setattr(run, "execute", halt_after_a_third)
+    # The first request's three calls finished before the halt, and every later call is refused by it: no result reads
+    # halted, and the exit code still says the kill switch stopped the run.
     assert verify(verified, "--workers", "1") == 3
-    assert sent == [("GET", REQUESTS[0], "juice-shop.lab.test:3000")]
-    calls = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["tool"] == "replay"]
-    assert calls[0]["data"]["status"] == "done" and "halted" not in {e["data"]["status"] for e in calls}
+    target = "juice-shop.lab.test:3000"
+    assert sent == [("GET", path, target) for path in REQUESTS] + [("GET", REQUESTS[0], target)] * 2
+    calls = replay_calls()
+    assert [e["data"]["status"] for e in calls[:len(REQUESTS) + 2]] == ["done"] * (len(REQUESTS) + 2)
+    assert "halted" not in {e["data"]["status"] for e in calls}
     assert "finding_replayed" in {e["kind"] for e in verdicts()}
 
 
@@ -384,17 +413,17 @@ def held_back(verified, monkeypatch, *extra):
 
 
 @needs_opa
-def test_a_verdict_the_reader_would_refuse_for_its_schema_is_never_written(verified, home, docker, monkeypatch):
+def test_a_verdict_citing_three_entries_that_would_break_the_schema_is_never_written(verified, home, docker, monkeypatch):
     found = scanned(verified, docker, monkeypatch)
     root = by_path(found, 10038)["/"]
     answer(docker, monkeypatch, CLOSED)
-    ((engagement, group, result, by_record, bodies),) = held_back(verified, monkeypatch, "--finding", root["id"])
-    entry = by_record[result.record.name]
-    judged = web.judge(root, bodies[entry["data"]["record"]]["responses"])
+    ((engagement, group, results, by_record, bodies),) = held_back(verified, monkeypatch, "--finding", root["id"])
+    entries = in_chain_order(results, by_record)
+    judged = web.judge_replays(root, [bodies[e["data"]["record"]]["responses"] for e in entries])
     assert judged.result == "not_reproduced"
     before = audit.entries(ENGAGEMENT)
     long = judged._replace(reason="x" * 600)
-    got = verifier._append(engagement, root, entry, long, {})
+    got = verifier._append(engagement, root, entries[-1], long, {}, entries)
     assert got.result == "unrecorded"
     assert got.reason.startswith(f"finding {root['id']} would break schemas/finding.schema.json with this verdict")
     assert "longer than 512 characters" in got.reason
@@ -403,31 +432,35 @@ def test_a_verdict_the_reader_would_refuse_for_its_schema_is_never_written(verif
 
 
 @needs_opa
-def test_a_verdict_whose_replay_entry_is_missing_or_replays_another_request_is_never_written(verified, home, docker, monkeypatch):
-    # The reader would refuse either verdict for good, so the check under the append lock refuses it first.
+def test_a_verdict_whose_replay_entries_are_missing_or_replay_another_request_is_never_written(verified, home, docker, monkeypatch):
+    # The reader would refuse any of these verdicts for good, so the check under the append lock refuses it first.
     found = scanned(verified, docker, monkeypatch)
     answer(docker, monkeypatch, OPEN)
     held = held_back(verified, monkeypatch, "--workers", "1")
-    (_, first, result, by_record, bodies), (_, second, _, _, _) = held[:2]
+    (_, first, results, by_record, bodies), (_, second, theirs, _, _) = held[:2]
     assert first.key[3] != second.key[3]
-    entry = by_record[result.record.name]
+    entries, others = in_chain_order(results, by_record), in_chain_order(theirs, by_record)
+    replies = [bodies[e["data"]["record"]]["responses"] for e in entries]
     f = second.findings[0]
     before = audit.entries(ENGAGEMENT)
-    judged = web.judge(f, bodies[entry["data"]["record"]]["responses"])
-    # The first group's call, cited for a finding of the second group.
-    other = verifier._append(ENGAGEMENT, f, entry, judged, {})
-    assert (other.result, other.reason) == ("unrecorded", f"replay entry {entry['seq']} is a replay of another request than finding {f['id']}'s, so no verdict is written")
-    # A seq and record pair the chain does not hold.
+    judged = web.judge_replays(f, replies)
+    # The first group's calls cited for a finding of the second group, all three or one among the second group's own.
+    for cited, foreign in ((entries, entries[0]), ([others[0], entries[1], others[2]], entries[1])):
+        other = verifier._append(ENGAGEMENT, f, cited[-1], judged, {}, cited)
+        assert (other.result, other.reason) == ("unrecorded", f"replay entry {foreign['seq']} is a replay of another request than finding {f['id']}'s, so no verdict is written")
+    # A seq and record pair the chain does not hold, at any of the three places.
     f = first.findings[0]
-    for planted in ({**entry, "data": {**entry["data"], "record": "planted.json"}}, {**entry, "seq": entry["seq"] + 100}):
-        missing = verifier._append(ENGAGEMENT, f, planted, web.judge(f, bodies[entry["data"]["record"]]["responses"]), {})
+    for n, planted in enumerate(({**entries[0], "data": {**entries[0]["data"], "record": "planted.json"}}, {**entries[1], "seq": entries[2]["seq"] + 100},
+                                 {**entries[2], "data": {**entries[2]["data"], "record": "planted.json"}})):
+        cited = [*entries[:n], planted, *entries[n + 1:]]
+        missing = verifier._append(ENGAGEMENT, f, cited[-1], web.judge_replays(f, replies), {}, cited)
         assert (missing.result, missing.reason) == ("unrecorded", f"replay entry {planted['seq']} for finding {f['id']} is not in the audit chain, so no verdict is written")
     assert audit.entries(ENGAGEMENT) == before
     assert len(findings.collect(ENGAGEMENT)) == len(found)
 
 
 @needs_opa
-def test_a_get_and_a_head_at_one_path_are_two_requests(verified, home, docker, monkeypatch):
+def test_a_get_and_a_head_at_one_path_are_two_requests_of_three_calls_each(verified, home, docker, monkeypatch):
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     report = json.loads(ZAP_JUICE_SHOP.read_bytes())
     (csp,) = [a for a in report["site"][0]["alerts"] if a["pluginid"] == "10038"]
@@ -443,7 +476,7 @@ def test_a_get_and_a_head_at_one_path_are_two_requests(verified, home, docker, m
     assert [f["location"]["method"] for f in head.findings] == ["HEAD"]
     sent = answer(docker, monkeypatch, OPEN)
     assert verify(verified, "--workers", "1") == 0
-    assert sorted(s for s in sent if s[1] == "/") == [("GET", "/", "juice-shop.lab.test:3000"), ("HEAD", "/", "juice-shop.lab.test:3000")]
+    assert sorted(s for s in sent if s[1] == "/") == [("GET", "/", "juice-shop.lab.test:3000")] * 3 + [("HEAD", "/", "juice-shop.lab.test:3000")] * 3
     ids = {f["id"] for f in at_root}
     assert {f["status"] for f in findings.collect(ENGAGEMENT) if f["id"] in ids} == {"verified"}
 
@@ -467,3 +500,198 @@ def test_knight_verify_refuses_a_finding_that_is_not_a_candidate_and_a_scope_for
     assert cli.main(["verify", other, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v2"]) == 2
     assert f"the scope is for engagement '{ENGAGEMENT}', not '{other}'" in capsys.readouterr().err
     assert sent == [] and audit.entries(ENGAGEMENT) == before and audit.entries(other) == []
+
+
+# --- three one-send calls per request ---------------------------------------------------------------------------------
+
+
+@needs_opa
+def test_a_group_makes_three_calls_that_differ_only_in_sends_and_ordinal(verified, home, docker, monkeypatch):
+    scanned(verified, docker, monkeypatch)
+    groups, _skipped = verifier.plan(ENGAGEMENT)
+    assert len(groups) == len(REQUESTS)
+    for g in groups:
+        scheme, port, _method, _path, host = g.key
+        base = {"engagement": ENGAGEMENT, "run_id": "v1", "lane": "web", "tool": "replay", "profile": "request", "target": host}
+        assert g.calls(ENGAGEMENT, "v1") == [{**base, "inputs": {"finding": g.findings[0]["id"], "scheme": scheme, "port": port, "sends": 1, "ordinal": n}}
+                                             for n in (1, 2, 3)]
+
+
+@needs_opa
+def test_knight_verify_writes_three_replay_entries_and_one_verdict_citing_them(verified, home, docker, monkeypatch):
+    scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    assert verify(verified) == 0
+    calls = replay_calls()
+    assert len(calls) == 3 * len(REQUESTS) and {e["data"]["status"] for e in calls} == {"done"}
+    after = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    got = verdicts()
+    assert len(got) == 10
+    for e in got:
+        d, f = e["data"], after[e["data"]["finding"]]
+        mine = of_request(calls, f)
+        # One verdict per finding, after all three of its request's calls, citing them in chain order and the last as its replay entry.
+        assert len(mine) == 3 and d["replay_entries"] == mine and d["replay_entry"] == mine[-1] and e["seq"] > mine[-1]
+        assert f["status"] == "verified" and findings.problems(f) == []
+        rep = f["reproduce"]
+        assert rep["chain_seq"] == mine[-1]
+        assert [(r["chain_seq"], r["sends"]) for r in rep["replays"]] == [(n, 1) for n in mine]
+
+
+@needs_opa
+def test_a_dropped_finding_cites_its_three_replay_entries_and_the_last_ones_evidence(verified, home, docker, monkeypatch):
+    found = scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, CLOSED)
+    assert verify(verified) == 0
+    calls = {e["seq"]: e for e in replay_calls()}
+    after = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    csp = by_path(found, 10038)
+    assert len(csp) == 5
+    for f in csp.values():
+        (e,) = [v for v in verdicts() if v["data"]["finding"] == f["id"]]
+        got = after[f["id"]]
+        ver, rep = got["verification"], got["reproduce"]
+        assert e["kind"] == "finding_dropped" and got["status"] == "dropped" and ver["result"] == "not_reproduced"
+        mine = e["data"]["replay_entries"]
+        assert len(mine) == 3 and rep["chain_seq"] == mine[-1]
+        assert ver["evidence_sha256"] == rep["evidence_sha256"] == calls[mine[-1]]["data"]["evidence_sha256"]
+        assert [r["evidence_sha256"] for r in rep["replays"]] == [calls[n]["data"]["evidence_sha256"] for n in mine]
+
+
+@needs_opa
+def test_each_replay_call_asks_the_tool_for_one_send_and_its_ordinal(verified, home, docker, monkeypatch):
+    scanned(verified, docker, monkeypatch)
+    log = []
+    answer(docker, monkeypatch, OPEN, log=log)
+    assert verify(verified, "--workers", "1") == 0
+    assert len(log) == 3 * len(REQUESTS)
+    for path in REQUESTS:
+        assert sorted((sends, ordinal) for _method, p, _host, sends, ordinal in log if p == path) == [("1", "1"), ("1", "2"), ("1", "3")]
+
+
+@needs_opa
+def test_a_verdict_is_inconclusive_and_moves_nothing_when_one_of_three_replays_failed(verified, home, docker, monkeypatch):
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    # The second call's tool exits 1; the first and third answer as a reproduced finding would.
+    answer(docker, monkeypatch, OPEN, returncode=lambda ordinal: 1 if ordinal == 2 else 0)
+    assert verify(verified, "--finding", root["id"]) == 1
+    calls = replay_calls()
+    assert sorted(e["data"]["status"] for e in calls) == ["done", "done", "failed"]
+    (failed,) = [e for e in calls if e["data"]["status"] == "failed"]
+    (v,) = verdicts()
+    d = v["data"]
+    assert v["kind"] == "finding_replay_inconclusive" and d["result"] == "inconclusive" and d["met"] == []
+    assert d["reason"].startswith("replay call 2 of 3 was failed, so it gave no replies to judge")
+    assert d["replay_entry"] == failed["seq"] and d["replay_entries"] == [e["seq"] for e in calls]
+    assert d["failure"] == "tool_exit"
+    assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "candidate"
+
+
+@needs_opa
+def test_a_second_call_that_disagrees_gives_an_inconclusive_verdict_never_a_confirmation(verified, home, docker, monkeypatch):
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    # Two calls of three say the header is missing and one says it is there, either way round: no verdict moves the finding.
+    for run_id, odd, rest, met in (("v1", CLOSED, OPEN, 2), ("v2", OPEN, CLOSED, 1)):
+        answer(docker, monkeypatch, lambda ordinal, odd=odd, rest=rest: odd if ordinal == 2 else rest)
+        assert cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", run_id, "--finding", root["id"]]) == 1
+        calls = replay_calls(run_id)
+        assert [e["data"]["status"] for e in calls] == ["done"] * 3
+        v = verdicts()[-1]
+        assert v["kind"] == "finding_replay_inconclusive" and v["data"]["result"] == "inconclusive"
+        assert v["data"]["reason"] == f"the replies disagree: {met} of 3 met the criteria"
+        assert v["data"]["replay_entries"] == [e["seq"] for e in calls]
+        assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "candidate"
+
+
+@needs_opa
+def test_the_verdict_names_the_three_entries_in_ascending_chain_order_with_four_workers(verified, home, docker, monkeypatch):
+    scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    # The dispatcher does not promise that a request's calls finish in ordinal order, so the judge is handed them the
+    # other way round: the verdict still names them in chain order.
+    real = verifier._judge_group
+    monkeypatch.setattr(verifier, "_judge_group", lambda engagement, group, results, *rest: real(engagement, group, list(reversed(results)), *rest))
+    assert verify(verified, "--workers", "4") == 0
+    calls = replay_calls()
+    after = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    got = verdicts()
+    assert len(got) == 10 and {e["kind"] for e in got} == {"finding_replayed"}
+    for e in got:
+        mine = of_request(calls, after[e["data"]["finding"]])
+        assert e["data"]["replay_entries"] == mine == sorted(mine) and e["data"]["replay_entry"] == mine[-1]
+        assert after[e["data"]["finding"]]["status"] == "verified"
+
+
+@needs_opa
+def test_a_scan_between_the_first_and_third_replay_writes_no_verdict(verified, home, docker, monkeypatch, capsys):
+    # A baseline that finishes after a request's first replay call and before its third reports the finding again. The
+    # reader holds staleness to the first entry, so no verdict is written and the finding stays a candidate.
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    answer(docker, monkeypatch, CLOSED)
+    real, late = run.execute, []
+
+    def scan_before_the_third(call, *args, **kwargs):
+        if call["inputs"].get("ordinal") == 3 and not late:
+            late.append(real(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2]))
+        return real(call, *args, **kwargs)
+
+    monkeypatch.setattr(run, "execute", scan_before_the_third)
+    capsys.readouterr()
+    assert verify(verified, "--finding", root["id"], "--workers", "1") == 1
+    assert late[0].status == "done"
+    assert verdicts() == []
+    mine = of_request(replay_calls(), root)
+    scan_seq = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == "z2"][0]["seq"]
+    assert len(mine) == 3 and mine[0] < scan_seq < mine[-1]
+    out = capsys.readouterr().out
+    assert f"was reported again by audit entry {scan_seq}, after its replay entry {mine[0]}" in out
+    (after,) = [f for f in findings.collect(ENGAGEMENT) if f["id"] == root["id"]]
+    assert after["status"] == "candidate" and len(after["sources"]) == 2
+
+
+@needs_opa
+def test_a_one_entry_caller_of_append_still_writes_the_old_verdict_shape(verified, home, docker, monkeypatch):
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    answer(docker, monkeypatch, OPEN)
+    # One replay call of three sends, as knight run --call makes it, judged and appended with no replay entries given.
+    lane, tool, prof = findings.REPLAY_CALL
+    loc = root["location"]
+    call = {"engagement": ENGAGEMENT, "run_id": "v1", "lane": lane, "tool": tool, "profile": prof, "target": loc["host"],
+            "inputs": {"finding": root["id"], "scheme": loc["scheme"], "port": loc["port"]}}
+    assert run.execute(call, verified[0], verified[2], reader=run.replay_reader([call], ENGAGEMENT)).status == "done"
+    (entry,) = replay_calls()
+    _head, vouched = records.open(ENGAGEMENT).vouched_records(statuses=("done",), run_id="v1")
+    (body,) = [b for _e, d, b in vouched if d["record"] == entry["data"]["record"]]
+    assert len(body["responses"]) == 3
+    got = verifier._append(ENGAGEMENT, root, entry, web.judge(root, body["responses"]), {})
+    assert got.result == "reproduced"
+    assert "replay_entries" not in got.entry["data"] and got.entry["data"]["replay_entry"] == entry["seq"]
+    (after,) = [f for f in findings.collect(ENGAGEMENT) if f["id"] == root["id"]]
+    assert after["status"] == "verified" and findings.problems(after) == []
+    assert after["reproduce"]["replays"] == [{"chain_seq": entry["seq"], "run_id": "v1", "evidence_sha256": entry["data"]["evidence_sha256"], "sends": 3}]
+
+
+@needs_opa
+def test_a_request_the_gate_refuses_is_refused_once_and_does_not_pause_the_run(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    # Each refusal counts toward the dispatcher's injection pause, so a request the gate refuses stops at its first call.
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    real = gate.ask
+    monkeypatch.setattr(run.gate, "ask", lambda call, sc, root=None, **k: gate.Decision(False, ["refused for this test"]) if call.get("tool") == "replay" else real(call, sc, root, **k))
+    sent = answer(docker, monkeypatch, CLOSED)
+    for n in (1, 2):
+        # The same run id twice: the second run is refused by the gate again, and never as paused.
+        assert verify(verified, "--finding", root["id"]) == 1
+        assert sent == []
+        assert [e["data"]["status"] for e in replay_calls()] == ["refused"] * n
+        assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "injection_suspected"] == []
+        v = verdicts()[-1]
+        d = v["data"]
+        assert v["kind"] == "finding_replay_inconclusive" and d["replay_entry"] == replay_calls()[-1]["seq"] and d["replay_entries"] == [d["replay_entry"]]
+        assert d["reason"].startswith("replay call 1 of 3 was refused, so it gave no replies to judge") and "refused for this test" in d["reason"]
+    assert "paused" not in capsys.readouterr().err
+    assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "candidate"

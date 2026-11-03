@@ -821,3 +821,15 @@ def test_the_estimate_names_the_ports_a_service_scan_will_scan():
     assert "    ports      22,8080" in estimate.lines(est)
     # A job that scans no list carries no ports field, so its figures and their hash do not change.
     assert "ports" not in estimate.summarize(doc_with([NMAP]))["jobs"][0]
+
+
+def test_one_replayed_request_counts_its_three_sends_as_one_call_or_three():
+    # A replay call counts the sends it asks for: one call of three sends and three calls of one are the same three
+    # requests to the target.
+    asked = {"finding": "F-" + "0" * 24, "scheme": "http", "port": 3000}
+    one = candidate(1, "web", "replay", asked, "request")
+    three = [candidate(n, "web", "replay", asked | {"sends": 1, "ordinal": n}, "request") | {"key": f"web/replay/request/{TARGET}/{n}"} for n in (1, 2, 3)]
+    for cands, each in (([one], 3), (three, 1)):
+        est = estimate.summarize(doc_with(cands))
+        assert [(j["requests"], j["requests_bound"]) for j in est["jobs"]] == [(each, "at_least")] * len(cands)
+        assert est["batch"]["targets"][TARGET]["requests"] == 3

@@ -373,10 +373,10 @@ def zap_findings(verified, docker, monkeypatch, body=None):
     return findings.collect("lab-001")
 
 
-def replies(sha256):
-    """What the replay tool prints for three sends of the request whose hash is given, each answered 200."""
+def replies(sha256, sends=3):
+    """What the replay tool prints for `sends` sends of the request whose hash is given, each answered 200."""
     return b"".join(json.dumps({"send": n, "request_sha256": sha256, "status": 200, "headers": [["Server", "lab"]], "body_b64": "",
-                                "body_truncated": False, "started": "2026-10-29T10:00:00.000000Z"}).encode() + b"\n" for n in (1, 2, 3))
+                                "body_truncated": False, "started": "2026-10-29T10:00:00.000000Z"}).encode() + b"\n" for n in range(1, sends + 1))
 
 
 def replay(verified, docker, finding, dry_run=False, **change):
@@ -554,11 +554,12 @@ def test_a_finding_on_one_target_is_not_replayed_by_a_call_on_another(tmp_path, 
 
 
 @needs_opa
-def test_a_finding_a_verdict_dropped_is_not_replayed_again(verified, home, docker, monkeypatch):
+def test_a_finding_dropped_on_its_three_replays_is_not_replayed_again(verified, home, docker, monkeypatch):
     (root,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/" and f["standards"]["zap_plugin_id"] == 10038]
     _, sha256 = findings.request_bytes("GET", "/", "juice-shop.lab.test:3000")
-    # Three replies that carry the header rule 10038 says is missing: the finding is dropped as not reproduced.
-    docker.stdout = replies(sha256).replace(b'[["Server", "lab"]]', b'[["Content-Security-Policy", "default-src \'self\'"]]')
+    # Each of knight verify's three one-send calls gets a reply that carries the header rule 10038 says is missing: the
+    # finding is dropped as not reproduced.
+    docker.stdout = replies(sha256, 1).replace(b'[["Server", "lab"]]', b'[["Content-Security-Policy", "default-src \'self\'"]]')
     assert cli.main(["verify", "lab-001", "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", "--finding", root["id"]]) == 0
     (after,) = [f for f in findings.collect("lab-001") if f["id"] == root["id"]]
     assert after["status"] == "dropped"
