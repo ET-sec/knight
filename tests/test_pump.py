@@ -1101,3 +1101,46 @@ def test_a_call_beside_an_injection_pause_gets_no_dispatch_entry_and_no_slot_whi
         wait_for(lambda: daemon.holds.reason(ENG) == pump.INJECTION_SUSPECTED, seconds=10, what="the hold")
         assert _operator("continue", presence="terminal")["refused"] == []
         wait_for(lambda: by_id(stored())[later[1]].state == "done", seconds=10, what="y2 after continue")
+
+
+def test_a_pause_whose_entry_cannot_be_written_still_stops_the_batches_beside_it(monkeypatch, signed):
+    """The dispatcher's injection_suspected append raises, so its worker dies before the pump is told of the pause.
+    The batch beside takes no call from then on, and the engagement is held once the batch that died ends. Failed
+    before its change: y2 started beside the batch whose worker died."""
+    starts = stub(monkeypatch, Gated(gated=("slow.lab.test", "y1.lab.test"),
+                                     refused=("offscope.lab.test", "excluded.lab.test", "0x0a000001")))
+    real = audit.append
+    raised: list[str] = []
+
+    def append(engagement: str, kind: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        if kind == "injection_suspected":
+            raised.append(kind)
+            raise OSError("the drill's append of the pause fails")
+        return real(engagement, kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", append)
+    beside = [call("y1.lab.test", rank=1, run_id="r2"), call("y2.lab.test", rank=2, run_id="r2")]
+    paused = [call(target, rank=n + 1) for n, target in enumerate(
+        ["slow.lab.test", "offscope.lab.test", "excluded.lab.test", "0x0a000001", "a.lab.test"])]
+    with kf.running() as daemon:
+        later = submitted(signed, beside, workers=1)["admitted"]
+        wait_for(lambda: starts.running_targets() == {"y1.lab.test"}, seconds=10, what="y1 running")
+        first = submitted(signed, paused, workers=2, per_target=1)["admitted"]
+        wait_for(lambda: raised == ["injection_suspected"], seconds=10, what="the pause's append to fail")
+        assert "slow.lab.test" in starts.running_targets()
+        starts.open("y1.lab.test")
+        wait_for(lambda: by_id(stored())[later[0]].state == "done", seconds=10, what="y1 to finish")
+        time.sleep(0.5)
+        # The batch whose worker died still runs its slow call, and the call beside it has not started.
+        assert by_id(stored())[first[0]].state != "done"
+        assert later[1] not in starts.ids()
+        assert by_id(stored())[later[1]].lease_count == 0
+        starts.open("slow.lab.test")
+        wait_for(lambda: by_id(stored())[first[0]].state == "done", seconds=10, what="the batch that died to end")
+        wait_for(lambda: daemon.holds.reason(ENG) is not None, seconds=10, what="the hold")
+        time.sleep(0.3)
+        assert daemon.holds.reason(ENG) in (pump.DISPATCH_FAILED, pump.INJECTION_SUSPECTED)
+        assert later[1] not in starts.ids()
+        # The operator goes on, and the call beside runs.
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(lambda: by_id(stored())[later[1]].state == "done", seconds=10, what="y2 after continue")

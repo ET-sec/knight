@@ -352,6 +352,11 @@ class Pump:
         def dead(why: str) -> None:
             with lock:
                 failed.append(f"a worker of the dispatcher died ({why})")
+            # The batch ends held dispatch_failed. Until then the batches beside it wait, as beside a pause: the death
+            # may be the pause's own entry failing to be written, which the pump is then never told of.
+            with self._lock:
+                self._pausing.add((sub.engagement, sub.sub_id))
+            self.sync_held()
 
         def hold() -> bool:
             with lock:
