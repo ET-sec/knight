@@ -130,23 +130,30 @@ PLANS, PLAN = "plans", "plan"
 # only stops a crafted blob built to exhaust a parser. The refusal must not depend on the interpreter: CPython
 # 3.12's json raises RecursionError on very deep nesting, but 3.14's parser does not, so the cap is enforced here.
 MAX_JSON_DEPTH = 100
-# The four structural characters the depth scan tracks, plus the backslash that escapes one inside a string.
-# finditer walks only these in C, so a large record with plain filler costs no more than json.loads itself.
+# The characters the depth scan visits: quotes, the backslash that escapes inside a string, and the four brackets.
+# finditer skips everything else, so filler between them costs the scan little.
 _JSON_STRUCTURE = re.compile(r'["\\\[\]{}]')
 
 
 def _loads(raw: bytes | str) -> Any:
     """json.loads, but a document nested deeper than MAX_JSON_DEPTH is refused with a ValueError before parsing,
-    so over-deep records are refused the same way on every interpreter. Every caller already turns a ValueError
-    into a RecordError that reads 'is not a JSON document', so the cap needs no new handling at the call sites.
+    so over-deep records are refused the same way on every interpreter. Every caller already catches ValueError:
+    the record, query detail and loot readers report it as 'not a JSON document', read_plan as 'cannot read plan',
+    and the stderr lookup returns None, so the cap needs no new handling at the call sites.
 
     Knight writes every record as UTF-8, so the bytes are decoded as UTF-8 (one leading byte order mark dropped,
     as parse.utf8 allows) and both the scan and the parser read that one text. json.loads of bytes would instead
     detect UTF-16 or UTF-32 and decode differently from a byte scan, which a crafted blob could use to slip real
-    brackets past the cap; decoding first closes that. A blob that is not UTF-8 raises UnicodeDecodeError, which
-    is a ValueError, so it is refused as 'not a JSON document' like any other unreadable record."""
+    brackets past the cap; decoding first closes that. A blob that is not UTF-8 raises UnicodeDecodeError, a
+    ValueError, and a wide-encoded blob that happens to decode leaves NUL characters the parser refuses."""
     text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
     text = text.removeprefix("﻿")
+    check_depth(text)
+    return json.loads(text)
+
+
+def check_depth(text: str, cap: int = MAX_JSON_DEPTH) -> None:
+    """Raise ValueError when the JSON in `text` nests deeper than `cap`. Brackets inside strings do not count."""
     depth = 0
     in_str = False
     escaped_at = -1  # index of the one character a preceding backslash escapes inside a string
@@ -165,11 +172,18 @@ def _loads(raw: bytes | str) -> Any:
             in_str = True
         elif char in "[{":
             depth += 1
-            if depth > MAX_JSON_DEPTH:
-                raise ValueError(f"JSON nests deeper than {MAX_JSON_DEPTH} levels")
+            if depth > cap:
+                raise ValueError(f"JSON nests deeper than {cap} levels")
         elif char in "]}":
             depth -= 1
-    return json.loads(text)
+
+
+def _readable(kind: str, name: str, raw: bytes) -> None:
+    """Refuse to seal a JSON record the reader would refuse, so nothing Knight writes is unreadable later."""
+    try:
+        check_depth(raw.decode("utf-8"))
+    except ValueError as exc:
+        raise RecordError(f"{kind} {name} is not written: {exc}, so Knight could not read it back") from exc
 
 
 class RecordError(Exception):
@@ -324,6 +338,7 @@ def write_run_record(engagement: str, run_id: str, name: str, raw: bytes) -> tup
     """Write a new run record sealed and owner-only; returns its path and the SHA-256 of its plaintext, hashed in memory."""
     if not RECORD_NAME.fullmatch(name):
         raise RecordError(f"run record name {name!r} is not a plain file name")
+    _readable("run record", name, raw)
     card = _card(engagement)
     path = paths.private_dir(run_dir(engagement, run_id)) / name
     paths.write_private(path, _seal(card, RUN, raw))
@@ -334,6 +349,7 @@ def write_osint_record(engagement: str, name: str, raw: bytes) -> tuple[Path, st
     """Write a new OSINT facts record sealed and owner-only; returns its path and the SHA-256 of its plaintext."""
     if not OSINT_RECORD_NAME.fullmatch(name):
         raise RecordError(f"OSINT record name {name!r} is not a time stamp and a source")
+    _readable("OSINT record", name, raw)
     card = _card(engagement)
     path = paths.private_dir(osint_dir(engagement) / "records") / name
     paths.write_private(path, _seal(card, FACTS, raw))
@@ -355,6 +371,7 @@ def write_report(engagement: str, name: str, raw: bytes) -> Path:
 
 def write_loot(engagement: str, handle: str, raw: bytes) -> Path:
     """Keep one secret under its handle, sealed to the engagement's key and owner-only. One already kept stays as it is."""
+    _readable("loot", handle, raw)
     card = _card(engagement)
     path = loot_path(engagement, card.name_key, handle)
     paths.private_dir(path.parent)

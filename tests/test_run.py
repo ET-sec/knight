@@ -1295,6 +1295,18 @@ def test_missing_fields_are_refused(verified, home):
         run.execute(dict(SCAN, inputs=["top100"]), verified[0], verified[2])
 
 
+@pytest.mark.parametrize("depth", [records.MAX_JSON_DEPTH // 2, records.MAX_JSON_DEPTH + 1, 5000])
+def test_a_call_nested_deep_enough_to_make_its_record_unreadable_is_refused_before_anything_runs(verified, home, docker, depth):
+    # A key the harness does not own passes into the sealed record, and the reader refuses a record nested past the
+    # cap, so such a call would leave the engagement's graph and findings unreadable. It is refused before the gate.
+    note = 0
+    for _ in range(depth):
+        note = [note]
+    with pytest.raises(run.RunError, match="call is refused"):
+        run.execute(dict(SCAN, note=note), verified[0], verified[2])
+    assert docker.calls == [] and audit.read("lab-001") == []
+
+
 @needs_opa
 def test_a_failing_tool_is_recorded_as_failed(verified, home, docker):
     docker.returncode = 1

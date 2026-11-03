@@ -986,6 +986,17 @@ def execute(
         return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id)
 
 
+def _refuse_a_call_too_deep_to_record(call: dict[str, Any]) -> None:
+    """The call is sealed inside its record, and the reader refuses a record nested past records.MAX_JSON_DEPTH, so a
+    call deep enough to make its own record unreadable is refused before the gate or any tool sees it. Half the cap
+    leaves room for the record around it; a real call is a few levels deep. (A helper, since _execute names its parsed
+    output `records`.)"""
+    try:
+        records.check_depth(json.dumps(call), records.MAX_JSON_DEPTH // 2)
+    except (ValueError, RecursionError) as exc:  # json.dumps itself gives up on a very deep call
+        raise RunError(f"call is refused: {exc}") from exc
+
+
 def _execute(
     call: dict[str, Any],
     verified_scope: dict[str, Any],
@@ -1012,6 +1023,7 @@ def _execute(
     attempt = 1
     # Fields only the harness may set; a caller's value is discarded.
     call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port", "replay_of", *gate.EMBEDDED_FIELDS, *EXEC_FIELDS)}
+    _refuse_a_call_too_deep_to_record(call)
     try:
         # The plan reference is the harness's business; the gate never sees it.
         ref = decision.plan_ref(call)

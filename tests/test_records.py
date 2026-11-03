@@ -584,7 +584,8 @@ def test_brackets_and_escaped_quotes_inside_strings_do_not_count_toward_the_cap(
 @pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-16", "utf-32-le", "utf-32-be"])
 def test_a_wide_encoded_record_cannot_carry_deep_nesting_past_the_cap(encoding):
     # json.loads of bytes detects UTF-16 and UTF-32 and decodes them differently from a byte scan, which a crafted
-    # blob could use to slip real brackets past the cap. The reader decodes UTF-8 first, so the blob is refused.
+    # blob could use to slip real brackets past the cap. The reader decodes UTF-8 first and parses that text: the
+    # BOM case does not decode, and the others decode to text with NUL characters that the parser refuses.
     doc = '["\\"",' + "[" * 5000 + "]" * 5000 + "]"
     with pytest.raises(ValueError):
         records._loads(doc.encode(encoding))
@@ -592,3 +593,29 @@ def test_a_wide_encoded_record_cannot_carry_deep_nesting_past_the_cap(encoding):
 
 def test_a_record_with_one_leading_byte_order_mark_still_reads():
     assert records._loads(b"\xef\xbb\xbf" + b'{"a": 1}') == {"a": 1}
+
+
+@pytest.mark.parametrize("write", ["run", "osint", "loot"])
+def test_a_record_the_reader_would_refuse_is_never_sealed(write):
+    sealed.key(ENGAGEMENT)
+    cap = records.MAX_JSON_DEPTH
+    raw = json.dumps({"x": json.loads("[" * cap + "]" * cap)}).encode()
+    before = {p for p in records.engagement_dir(ENGAGEMENT).rglob("*") if p.is_file()}
+    with pytest.raises(records.RecordError, match=f"nests deeper than {cap} levels"):
+        if write == "run":
+            records.write_run_record(ENGAGEMENT, "r1", "deep.json", raw)
+        elif write == "osint":
+            records.write_osint_record(ENGAGEMENT, "20261103T000000000000Z-crtsh.json", raw)
+        else:
+            records.write_loot(ENGAGEMENT, "L-0123456789ab", raw)
+    assert {p for p in records.engagement_dir(ENGAGEMENT).rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("as_bytes", [True, False])
+@pytest.mark.parametrize("opener", ['"\\\\"', '"\\""'], ids=["escaped-backslash", "escaped-quote"])
+def test_nesting_past_the_cap_after_a_string_with_an_escape_is_still_refused(as_bytes, opener):
+    # A scan that left the string late, or never, would hide every bracket after it from the cap.
+    cap = records.MAX_JSON_DEPTH
+    text = "[" + opener + ", " + "[" * (cap + 1) + "]" * (cap + 1) + "]"
+    with pytest.raises(ValueError, match=f"nests deeper than {cap} levels"):
+        records._loads(text.encode() if as_bytes else text)
