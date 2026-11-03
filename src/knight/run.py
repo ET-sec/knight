@@ -953,6 +953,8 @@ def execute(
     run_killed: Callable[[], tuple[str, str] | None] | None = None,
     per_target: int = 1,
     reader: records.Reader | None = None,
+    *,
+    call_id: str | None = None,
 ) -> Result:
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None.
 
@@ -972,13 +974,19 @@ def execute(
     `reader` is the engagement's reader its command unlocked (replay_reader), which a replay call reads its finding
     through; a replay call without one is refused `infra_fatal`, since the run never asks for a passphrase. A dry run
     with no reader opens its own.
+    `call_id`, when given, is the id this attempt runs under in place of a new one: knightd hands each call the id its
+    queue row holds (dispatch.execute_many `call_ids`). It must be 32 lowercase hex digits, else RunError before any
+    entry or lease. The call document never names it.
     """
     # The id of this attempt at the call, minted before any entry, so its commit, its outcome, its run record and its
     # containers' names and labels all name it, and a call refused before its commit names one too. The call's lease
     # (reconcile.lease) is held from here until the call returns, so knight reconcile leaves the call alone while this
     # process lives and may settle it once the process has died. A dry run, which writes nothing, takes no lease, and
     # neither does a call whose engagement cannot name a folder, which _execute refuses before any entry.
-    call_id = secrets.token_hex(16)
+    if call_id is None:
+        call_id = secrets.token_hex(16)
+    elif not isinstance(call_id, str) or not re.fullmatch(r"[0-9a-f]{32}", call_id):
+        raise RunError("call_id must be 32 lowercase hex digits")
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if dry_run or not isinstance(engagement, str) or not paths.safe_id(engagement):
         return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id)

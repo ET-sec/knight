@@ -2658,6 +2658,29 @@ def test_an_osint_call_holds_its_lease_while_it_runs(signed, box, monkeypatch):
     assert not leases.exists() or list(leases.iterdir()) == []
 
 
+@needs_opa
+def test_a_lookup_takes_the_call_id_it_is_given(signed, box, monkeypatch):
+    # knightd hands each lookup the id its queue row holds, so its start, its lease, its fetcher and every
+    # query it records name that id; an id that is not 32 lowercase hex digits is refused before any entry or lease.
+    given = "fedcba9876543210" * 2
+    leased = []
+    real_lease = osint.reconcile.lease
+    monkeypatch.setattr(osint.reconcile, "lease", lambda engagement, call_id: leased.append(call_id) or real_lease(engagement, call_id))
+    for bad in ("F" * 32, "f" * 31, "f" * 32 + "\n", 5):
+        with pytest.raises(osint.OsintError, match="call_id"):
+            osint.execute(call(), verified(signed), call_id=bad)
+    assert leased == [] and box.cmds == []
+    assert not audit.chain_path("lab-001").exists()
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert osint.execute(call(), verified(signed), resolver=lambda host: PUBLIC, sleep=box.sleeps.append, call_id=given).status == "done"
+    (cmd,) = box.cmds
+    assert cmd[cmd.index("--name") + 1] == f"knight-{given}-1"
+    (start,) = [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    assert start["data"]["call_id"] == given
+    assert [q.get("call_id") for q in entries(osint.QUERY)] == [given]
+    assert leased == [given]
+
+
 # The fake daemon's identity, as an osint start on it records it (tests/fakebackend.py).
 FAKE_DAEMON = {"name": "test", "host": "unix:///knight-test/docker.sock", "id": "test-daemon"}
 

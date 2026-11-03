@@ -941,3 +941,147 @@ def test_two_names_for_one_address_do_not_run_at_once_at_per_target_1(monkeypatc
         f"address 172.18.0.2 is held by the call at audit chain entry {start['seq']}; it frees when that call's outcome is recorded, or knight reconcile or knight halt releases it"
     ]
     assert refused.failure_class == "infra_transient"
+
+
+# --- A batch handed its call ids, held between calls, and told of each call it takes ----------------
+# Each test below failed before its change, except the decoy pin rerun with every hook given.
+
+IDS = [f"{n:032x}" for n in range(1, 9)]
+
+
+def test_given_call_ids_reach_each_call(monkeypatch, home, halts):
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: seen.update({c["run_id"]: k.get("call_id", "none given")}) or run.Result("done", dict(c)))
+    monkeypatch.setattr(osint, "execute", lambda c, s, **k: seen.update({c["run_id"]: k.get("call_id", "none given")}) or osint.Result("done", dict(c)))
+    calls = [ranked("a.lab.test", 0, rank=2), ranked("b.lab.test", 1, rank=1), lookup(2, rank=3)]
+    results = dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=1, call_ids=IDS[:3])
+    assert [r.status for r in results] == ["done", "done", "done"]
+    # Each id follows its call's place in the batch, whatever order the calls start in.
+    assert seen == {"r0": IDS[0], "r1": IDS[1], "r2": IDS[2]}
+    # With none given, no call is handed an id and each lane mints its own, as before.
+    seen.clear()
+    dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=1)
+    assert seen == {"r0": "none given", "r1": "none given", "r2": "none given"}
+
+
+@pytest.mark.parametrize("ids", [
+    [IDS[0], IDS[0]],
+    [IDS[0], "A" * 32],
+    [IDS[0], IDS[1][:31]],
+    [IDS[0], IDS[1] + "0"],
+    [IDS[0], IDS[1][:31] + "g"],
+    [IDS[0], IDS[1] + "\n"],
+    [IDS[0], int(IDS[1], 16)],
+    [IDS[0]],
+    [IDS[0], IDS[1], IDS[2]],
+])
+def test_call_ids_that_repeat_or_are_not_hex_refuse_the_batch_before_anything_runs(monkeypatch, home, ids):
+    asked = []
+    monkeypatch.setattr(dispatch.anchor, "require", lambda kind: asked.append(kind))
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: asked.append(c["run_id"]) or run.Result("done", dict(c)))
+    with pytest.raises(run.RunError, match="call_ids"):
+        dispatch.execute_many([ranked("a.lab.test", 0), ranked("b.lab.test", 1)], {"engagement": "lab-001"}, Path("x"), workers=1, call_ids=ids)
+    # Refused before the anchor is asked, so nothing ran and nothing was written.
+    assert asked == []
+    assert not audit.chain_path("lab-001").exists()
+
+
+def test_a_held_batch_starts_no_call_until_released(monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+    release = threading.Event()
+    asked = threading.Event()
+
+    def hold():
+        asked.set()
+        release.wait(5)
+        return True
+
+    out: list[dispatch.Results] = []
+    t = threading.Thread(target=lambda: out.append(dispatch.execute_many([ranked("a.lab.test", 0), ranked("b.lab.test", 1)], {}, Path("x"), workers=2, hold=hold)))
+    t.start()
+    assert asked.wait(2)
+    time.sleep(0.2)
+    assert rec.started == []
+    release.set()
+    t.join(5)
+    assert sorted(rec.started) == ["r0", "r1"]
+    assert [r.status for r in out[0]] == ["done", "done"]
+
+
+def test_a_hold_that_says_stop_takes_no_more_calls_and_reports_none_of_them(monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+    answers = iter([True, False])
+    taken, reported = [], []
+    calls = [ranked("a.lab.test", 0, rank=1), ranked("b.lab.test", 1, rank=2), ranked("c.lab.test", 2, rank=3)]
+    results = dispatch.execute_many(calls, {}, Path("x"), workers=1, hold=lambda: next(answers), on_take=taken.append, on_result=lambda n, r: reported.append(n))
+    assert rec.started == ["r0"]
+    assert taken == [0] and reported == [0]
+    assert [r.status for r in results] == ["done", "refused", "refused"]
+    assert results[1].reasons == results[2].reasons == ["not run: the dispatcher stopped"]
+    assert results[1].failure_class == "infra_fatal"
+
+
+def test_on_take_and_on_result_see_each_taken_call_once(monkeypatch, home):
+    rec = Recorder(decoys={"lure.lab.test"})
+    monkeypatch.setattr(run, "execute", rec)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    lock = threading.Lock()
+    events: list[tuple] = []
+
+    def on_take(n):
+        with lock:
+            events.append(("take", n))
+
+    def on_result(n, result):
+        with lock:
+            # Told after the lane stop, so a decoy's result comes once its lane's stop is written.
+            events.append(("result", n, result.status, any(e["kind"] == "lane_stopped" for e in audit.read("lab-001"))))
+
+    calls = [ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2), ranked("b.lab.test", 2, rank=3, lane="web")]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1, on_take=on_take, on_result=on_result)
+    assert [r.status for r in results] == ["refused", "refused", "done"]
+    assert events == [
+        ("take", 0), ("result", 0, "refused", True),
+        ("take", 1), ("result", 1, "refused", True),
+        ("take", 2), ("result", 2, "done", True),
+    ]
+
+
+def test_a_hook_that_raises_kills_its_worker_as_a_raising_call_path_does(monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+
+    def on_result(n, result):
+        raise OSError("queue gone")
+
+    results = dispatch.execute_many([ranked("a.lab.test", 0, rank=1), ranked("b.lab.test", 1, rank=2)], {}, Path("x"), workers=1, on_result=on_result)
+    assert rec.started == ["r0"]
+    assert results[1].reasons == ["not run: the dispatcher stopped (OSError: queue gone)"]
+
+
+def test_a_decoy_stops_its_lane_with_hooks_given(monkeypatch, home):
+    # The decoy pin above, rerun with every hook given and passing through: the same starts, results and records.
+    rec = Recorder(decoys={"lure.lab.test"})
+    killed = []
+    monkeypatch.setattr(run, "execute", rec)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append((engagement, lane)) or ["c1"])
+    calls = [
+        ranked("lure.lab.test", 0, rank=1),
+        ranked("a.lab.test", 1, rank=2),
+        ranked("b.lab.test", 2, rank=3, lane="web"),
+        ranked("c.lab.test", 3, rank=4),
+    ]
+    taken, told = [], []
+    results = dispatch.execute_many(
+        calls, {"engagement": "lab-001"}, Path("x"), workers=1,
+        call_ids=IDS[:4], hold=lambda: True, on_take=taken.append, on_result=lambda n, r: told.append(n),
+    )
+    assert rec.started == ["r0", "r2"]
+    assert [r.status for r in results] == ["refused", "refused", "done", "refused"]
+    assert results[1].reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
+    assert killed == [("lab-001", "scout")]
+    stops = [e for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert len(stops) == 1 and stops[0]["data"]["lane"] == "scout" and stops[0]["data"]["containers_killed"] == ["c1"]
+    assert taken == told == [0, 1, 2, 3]

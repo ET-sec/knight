@@ -87,6 +87,17 @@ its guard is removed, its lease goes with the process, and knight reconcile
 closes its start. Knight makes no process group of its own for the docker
 commands it runs, so a signal sent to Knight alone never reaches a tool.
 
+A caller that keeps its own queue (knightd) can hand the batch four more
+things, each optional, and with none of them the run goes as described
+above. `call_ids` gives each call the id it runs under, in place of the one
+its lane would mint. `hold` is asked by each worker before it takes its next
+call: it may block while the caller holds the batch, and returns True to go
+on or False to take no more calls, so the calls left are answered as not
+run. `on_take` is told the place of each call a worker takes, before the
+call's lane or run stop is read, and `on_result` is told each taken call's
+result once its lane stop and the pause count are done. A hook that raises
+stops every worker, as a write that fails does.
+
 This is the solo form of the team mode design, where runners on many
 machines pull jobs from one Postgres queue ordered by priority
 (architecture.md, scaling).
@@ -95,6 +106,7 @@ machines pull jobs from one Postgres queue ordered by priority
 from __future__ import annotations
 
 import heapq
+import re
 import threading
 from collections import defaultdict
 from collections.abc import Callable
@@ -151,17 +163,33 @@ def execute_many(
     batch_doc: dict[str, Any] | None = None,
     prover: authorize.Prover | None = None,
     reader: records.Reader | None = None,
+    *,
+    call_ids: list[str] | None = None,
+    hold: Callable[[], bool] | None = None,
+    on_take: Callable[[int], None] | None = None,
+    on_result: Callable[[int, run.Result | osint.Result], None] | None = None,
 ) -> Results:
     """Run every call in priority order; results come back in the order the calls were given.
 
     One `prover` serves the whole run, so an owner's proof is checked before the first call to its
     target and reused for `Prover.after(scope)`; `recheck` should check it again (Prover.recheck).
     `reader` is the engagement's reader the command unlocked for the run's replay calls (run.replay_reader).
+    `call_ids`, when given, holds one id per call, in the calls' order: 32 lowercase hex digits each, no two the
+    same, checked before the anchor is asked, else RunError. Each call's run.execute or osint.execute gets its
+    id. `hold`, `on_take` and `on_result` are the caller's hooks (module docstring); a `hold` that blocks keeps its
+    worker until it returns, an interrupt included. With all four None the run is the one it always was.
     """
     if not 1 <= workers <= MAX_WORKERS:
         raise run.RunError(f"workers must be 1 to {MAX_WORKERS}")
     if not 1 <= per_target <= workers:
         raise run.RunError("per_target must be at least 1 and no more than workers")
+    if call_ids is not None:
+        if not isinstance(call_ids, list) or len(call_ids) != len(calls):
+            raise run.RunError("call_ids must hold one id for each call")
+        if not all(isinstance(i, str) and re.fullmatch(r"[0-9a-f]{32}", i) for i in call_ids):
+            raise run.RunError("call_ids must each be 32 lowercase hex digits")
+        if len(set(call_ids)) != len(call_ids):
+            raise run.RunError("call_ids must not repeat")
     if calls:
         # Decision B2: every call knight run starts needs the anchor. Asked once before any call, so a run on a host with
         # none is refused whole and writes nothing, as a single knight run --call is. Asked for recon, the class with the
@@ -227,7 +255,9 @@ def execute_many(
                 pass
         return run.Result("refused", dict(call), reasons=[why], failure_class=cls)
 
-    def one(call: dict[str, Any]) -> run.Result | osint.Result:
+    def one(call: dict[str, Any], call_id: str | None) -> run.Result | osint.Result:
+        # An id is passed on only when the caller gave one, so a run without call_ids calls each lane as it always did.
+        given = {} if call_id is None else {"call_id": call_id}
         with guard:
             slot = limits[_key(call)]
         approval_doc = call.get("approval")
@@ -249,7 +279,7 @@ def execute_many(
                     # The lookup is held to this read: under admin mode its start says so, as a call's commit does.
                     pinned = anchor.require("recon")
                     # The run's stops, asked by the lane before it resolves, after its rate wait and around its guard.
-                    return osint.execute(_lookup(call), verified_scope, lane_stopped=check, run_stopped=run_stopped, public_key=public_key, pinned=pinned)
+                    return osint.execute(_lookup(call), verified_scope, lane_stopped=check, run_stopped=run_stopped, public_key=public_key, pinned=pinned, **given)
                 except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                     return raised(call, exc)
             if batch_doc is not None and approval_doc is not None:
@@ -269,6 +299,7 @@ def execute_many(
                     run_killed=cred.killed if cred is not None else None,
                     per_target=per_target,
                     reader=reader,
+                    **given,
                 )
             except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                 return raised(call, exc)
@@ -330,24 +361,40 @@ def execute_many(
         finally:
             finished.set()
 
+    def stop_for(lane: str) -> tuple[str | None, str]:
+        """Why a call in `lane` must not start, and its mark; read under the guard."""
+        stop = interrupted or paused
+        return (stop[0] if stop else stopped.get(lane)), ("run_stopped" if stop else "lane_stopped")
+
     def pull() -> None:
         while True:
+            # The caller's hold, outside the guard, since it may block; False takes no more calls.
+            if hold is not None and not hold():
+                return
             with guard:
                 if not queue or died:
                     return
                 _, n = heapq.heappop(queue)
                 lane = str(calls[n].get("lane", ""))
-                stop = interrupted or paused
-                why = stop[0] if stop else stopped.get(lane)
-                mark = "run_stopped" if stop else "lane_stopped"
+                if on_take is None:
+                    why, mark = stop_for(lane)
+            if on_take is not None:
+                # Told before the stops are read, outside the guard, which is taken again to read them.
+                on_take(n)
+                with guard:
+                    why, mark = stop_for(lane)
             if why is not None:
-                results[n] = refused(calls[n], why, **{mark: True})
+                answer = results[n] = refused(calls[n], why, **{mark: True})
+                if on_result is not None:
+                    on_result(n, answer)
                 continue
-            result = one(calls[n])
+            result = one(calls[n], call_ids[n] if call_ids is not None else None)
             results[n] = result
             if result.stop_lane:
                 stop_lane(lane, n, result)
             pause_if_due(n, result)
+            if on_result is not None:
+                on_result(n, result)
 
     def drain() -> None:
         # Each worker says when it is done. Thread.join is not used: an interrupt that lands in a join marks the

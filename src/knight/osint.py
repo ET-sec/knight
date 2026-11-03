@@ -709,6 +709,7 @@ def execute(
     redirects: int = 1,
     public_key: Path | None = None,
     pinned: anchor.Anchor | None = None,
+    call_id: str | None = None,
 ) -> Result:
     """Check and run one osint call, record every query, and keep what it found as candidate facts.
 
@@ -721,8 +722,14 @@ def execute(
     name it, and its lease (reconcile.lease) is held from there until it returns, so knight reconcile leaves the
     lookup alone while this process lives and may settle it once the process has died. A call whose engagement
     cannot name a folder takes no lease; _execute refuses it before anything is recorded. The rest is _execute's.
+    `call_id`, when given, is the id the lookup runs under in place of a new one: knightd hands each lookup the id its
+    queue row holds (dispatch.execute_many `call_ids`). It must be 32 lowercase hex digits, else OsintError before any
+    entry or lease. The call document never names it.
     """
-    call_id = secrets.token_hex(16)
+    if call_id is None:
+        call_id = secrets.token_hex(16)
+    elif not isinstance(call_id, str) or not re.fullmatch(r"[0-9a-f]{32}", call_id):
+        raise OsintError("call_id must be 32 lowercase hex digits")
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
         return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id,

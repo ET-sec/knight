@@ -3748,6 +3748,35 @@ def test_every_entry_of_an_attempt_names_its_call_id(verified, home, docker):
     assert json.loads(sealed.text(refused.record))["call_id"] == other["call_id"]
 
 
+@needs_opa
+def test_a_given_call_id_names_the_commit_the_record_and_the_containers(verified, home, docker, monkeypatch):
+    # knightd hands each call the id its queue row holds, so the commit, the outcome, the run record, the
+    # lease and every container name that id, and no id is minted for the call.
+    given = "0123456789abcdef" * 2
+    leased = []
+    real_lease = run.reconcile.lease
+    monkeypatch.setattr(run.reconcile, "lease", lambda engagement, call_id: leased.append(call_id) or real_lease(engagement, call_id))
+    result = run.execute(dict(SCAN), verified[0], verified[2], call_id=given)
+    assert result.status == "done", result.reasons
+    (start,) = _starts()
+    assert start["data"]["call_id"] == given == _calls()[-1]["call_id"] == json.loads(sealed.text(result.record))["call_id"]
+    assert leased == [given]
+    lookup, tool = docker.calls
+    assert lookup[lookup.index("--name") + 1] == f"knight-{given}-1-resolve"
+    assert tool[tool.index("--name") + 1] == f"knight-{given}-1"
+    assert [e[1] for e in docker.guard_events if e[0] == "start"] == [f"knight-{given}-1-resolve-guard", f"knight-{given}-1-guard"]
+
+
+@pytest.mark.parametrize("given", ["A" * 32, "a" * 31, "a" * 33, "g" * 32, "a" * 32 + "\n", "", 7, b"a" * 32])
+def test_a_call_id_that_is_not_32_hex_is_refused_before_any_entry(verified, home, docker, monkeypatch, given):
+    leased = []
+    monkeypatch.setattr(run.reconcile, "lease", lambda engagement, call_id: leased.append(call_id))
+    with pytest.raises(run.RunError, match="call_id"):
+        run.execute(dict(SCAN), verified[0], verified[2], call_id=given)
+    assert leased == [] and docker.calls == []
+    assert not audit.chain_path("lab-001").exists()
+
+
 # --- The commit refuses at the last moment, and a stop after it keeps the tool from starting ---------
 # Each test below failed before its fix, except the pin marked as one.
 
