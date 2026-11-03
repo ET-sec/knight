@@ -12,6 +12,8 @@ import dataclasses
 import json
 import secrets
 import threading
+import time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -435,3 +437,162 @@ def test_the_places_follow_the_admission_order_the_scheduler_was_shown(clock):
     assert now(scheduler, a) == 0 and now(scheduler, b) is None
     # Every index admission allows fits under the stride.
     assert sched.STRIDE >= admission.MAX_CALLS
+
+
+# --- One test for each guard of the scheduler that none pinned -------------------------
+# Each fails with its guarded line taken out.
+
+
+class Noting:
+    """A recorder that notes each dispatch and deferral it is asked to write, and raises for those `fails` names."""
+
+    def __init__(self, fails: Callable[[str, str], bool] = lambda op, engagement: False) -> None:
+        self.fails = fails
+        self.dispatched: list[str] = []
+        self.deferred: list[tuple[str, str]] = []
+
+    def dispatch(self, engagement: str, start: Any, frame: Any, tick: int) -> None:
+        if self.fails("dispatch", engagement):
+            raise OSError("the drill's dispatch record fails")
+        self.dispatched.append(start.call_id)
+
+    def defer(self, engagement: str, deferral: Any, frame: Any) -> None:
+        if self.fails("defer", engagement):
+            raise OSError("the drill's deferral record fails")
+        self.deferred.append((deferral.call_id, deferral.reason))
+
+
+def test_a_start_recorded_before_a_deferral_of_its_engagement_fails_on_the_same_tick_is_not_acted_on(clock):
+    scheduler = sched.Scheduler(1, clock)
+    told: list[str] = []
+    noting = Noting(lambda op, engagement: op == "defer")
+    scheduler.record(noting, lambda engagement, why: told.append(engagement))
+    sub = submission("eng-a")
+    batch = rows(sub, [call("h1.test"), call("h2.test")])
+    scheduler.add(sub, batch)
+    # h1's dispatch was written, then h2's deferral failed and held the engagement: h1 is not handed to a worker.
+    assert noting.dispatched == [batch[0].call_id] and told == ["eng-a"]
+    assert now(scheduler, sub) is None
+    assert scheduler.snapshot().running == ()
+
+
+def test_the_scheduler_refuses_word_of_a_call_it_did_not_hand_to_a_worker(clock):
+    scheduler = sched.Scheduler(1, clock)
+    sub = submission("eng-a")
+    batch = rows(sub, [call("h1.test"), call("h2.test")])
+    scheduler.add(sub, batch)
+    # h1 is assigned and not handed out, h2 waits, and the third id is unknown.
+    for word in (scheduler.took, scheduler.finished, scheduler.gave_back):
+        for call_id in (batch[0].call_id, batch[1].call_id, "0" * 32):
+            with pytest.raises(sched.SchedError, match="is not one the scheduler handed to a worker"):
+                word(call_id)
+    assert now(scheduler, sub) == 0
+    scheduler.took(batch[0].call_id)
+    scheduler.finished(batch[0].call_id)
+    with pytest.raises(sched.SchedError):
+        scheduler.finished(batch[0].call_id)
+
+
+def test_a_worker_that_gives_up_hands_back_a_call_assigned_while_it_asked(clock):
+    scheduler = sched.Scheduler(1, clock)
+    running, planned, urgent = submission("eng-a"), submission("eng-b"), submission("eng-c")
+    running_rows = rows(running, [call("h1.test")])
+    planned_rows = rows(planned, [call("h2.test")])
+    urgent_rows = rows(urgent, [call("h3.test")], cls="P2")
+    scheduler.add(running, running_rows)
+    assert now(scheduler, running) == 0
+    scheduler.took(running_rows[0].call_id)
+    scheduler.add(planned, planned_rows)
+
+    def give_up() -> bool:
+        # While the worker asks, the slot frees and goes to its call, and then a P2 call arrives and waits.
+        scheduler.finished(running_rows[0].call_id)
+        scheduler.add(urgent, urgent_rows)
+        return True
+
+    assert scheduler.pick_for(planned.sub_id, give_up) is None
+    # The call it gave up on went back to its place, so the free slot went to the P2 call.
+    assert now(scheduler, urgent) == 0
+    assert [i.call_id for i in scheduler.snapshot().items] == [planned_rows[0].call_id]
+
+
+def test_a_call_that_started_and_waits_again_has_its_reason_written_again(clock):
+    scheduler = sched.Scheduler(1, clock)
+    noting = Noting()
+    scheduler.record(noting, lambda engagement, why: None)
+    planned, urgent = submission("eng-a"), submission("eng-b")
+    planned_rows = rows(planned, [call("h1.test"), call("h2.test")])
+    second = planned_rows[1].call_id
+    scheduler.add(planned, planned_rows)
+    assert noting.deferred == [(second, "capacity")]
+    assert now(scheduler, planned) == 0
+    scheduler.took(planned_rows[0].call_id)
+    scheduler.finished(planned_rows[0].call_id)
+    # h2 started, so the recorder cleared its row's reason. Handed back as a P2 call takes the slot, it waits for
+    # capacity again, and that is written again.
+    assert now(scheduler, planned) == 1
+    scheduler.add(urgent, rows(urgent, [call("h3.test")], cls="P2"))
+    scheduler.gave_back(second)
+    assert [d for d in noting.deferred if d[0] == second] == [(second, "capacity"), (second, "capacity")]
+
+
+def test_a_waiting_worker_runs_a_tick_once_the_clock_moves_on(clock, monkeypatch):
+    scheduler = sched.Scheduler(1, clock)
+    busy, waiting = submission("eng-a"), submission("eng-b")
+    busy_rows = rows(busy, [call("h1.test")])
+    scheduler.add(busy, busy_rows)
+    scheduler.add(waiting, rows(waiting, [call("h2.test")]))
+    assert now(scheduler, busy) == 0
+    ticks: list[float] = []
+    real = sched.decide.decide
+
+    def counted(snapshot: Any, at: float) -> Any:
+        ticks.append(at)
+        return real(snapshot, at)
+
+    monkeypatch.setattr(sched.decide, "decide", counted)
+    worker = Worker(scheduler, waiting)
+    worker.start()
+    try:
+        assert blocked(worker)
+        assert ticks == []
+        clock.now += sched.CLOCK_SECONDS
+        deadline = time.monotonic() + WAIT
+        while not ticks and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ticks == [clock.now]
+    finally:
+        worker.stop.set()
+        answered(worker)
+
+
+def test_the_scheduler_refuses_a_submission_or_a_call_it_already_holds(clock):
+    scheduler = sched.Scheduler(1, clock)
+    sub, other = submission("eng-a"), submission("eng-a")
+    batch = rows(sub, [call("h1.test"), call("h2.test")])
+    scheduler.add(sub, batch)
+    with pytest.raises(sched.SchedError, match="is already held"):
+        scheduler.add(sub, rows(sub, [call("h3.test")]))
+    taken = [dataclasses.replace(batch[1], sub_id=other.sub_id, idx=0)]
+    with pytest.raises(sched.SchedError, match="already holds"):
+        scheduler.add(other, taken)
+    twice = rows(other, [call("h4.test")])
+    with pytest.raises(sched.SchedError, match="already holds"):
+        scheduler.add(other, [twice[0], dataclasses.replace(twice[0], idx=1)])
+    assert len(scheduler.snapshot().items) == 1 and len(scheduler.snapshot().running) == 1
+
+
+def test_no_deferral_is_written_for_an_engagement_held_for_an_unwritten_start(clock):
+    scheduler = sched.Scheduler(1, clock)
+    noting = Noting(lambda op, engagement: op == "dispatch" and engagement == "eng-a")
+    told: list[str] = []
+    scheduler.record(noting, lambda engagement, why: told.append(engagement))
+    held, other = submission("eng-a"), submission("eng-b")
+    scheduler.add(held, rows(held, [call("h1.test"), call("h2.test")]))
+    # h1's start could not be written, so nothing more of eng-a is written: neither h2's deferral on that tick nor
+    # any later one, while eng-b goes on.
+    assert told == ["eng-a"]
+    other_rows = rows(other, [call("h3.test"), call("h4.test")])
+    scheduler.add(other, other_rows)
+    assert noting.deferred == [(other_rows[1].call_id, "capacity")]
+    assert noting.dispatched == [other_rows[0].call_id]
