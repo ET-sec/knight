@@ -827,14 +827,33 @@ def test_no_replay_entry_comes_at_or_before_a_source_the_finding_had_at_its_verd
     assert findings.problems(doc) == []
 
 
+def through_blocks(kind, replays):
+    """A finding/2 whose blocks come from findings.blocks, the seam a verdict on more than one replay call fills a finding
+    through: judged on the last of `replays`, with the verdict at the entry after it."""
+    doc = finding_2(kind)
+    rep, ver, last = doc["reproduce"], doc["verification"], replays[-1]
+    doc["reproduce"], doc["verification"] = findings.blocks(rep["request"], rep["criteria"], last["run_id"], last["chain_seq"], last["evidence_sha256"],
+                                                            ver["result"], ver["reason"], ver["time"], last["chain_seq"] + 1, replays=replays)
+    return doc
+
+
+def test_blocks_returns_the_replay_entries_it_is_given():
+    replays = entries_at(10, 12, 14)
+    reproduce, verification = findings.blocks({}, [], "v14", 14, f"{14:064x}", "reproduced", "met", "2026-11-03T00:00:00Z", 15, replays=replays)
+    assert reproduce["replays"] == entries_at(10, 12, 14)
+    assert (reproduce["run_id"], reproduce["chain_seq"], reproduce["evidence_sha256"]) == ("v14", 14, f"{14:064x}") and verification["chain_seq"] == 15
+    # With none given, the block holds the one replay call knight verify makes today, carrying every send.
+    reproduce, _ = findings.blocks({}, [], "v14", 14, f"{14:064x}", "reproduced", "met", "2026-11-03T00:00:00Z", 15)
+    assert reproduce["replays"] == [{"chain_seq": 14, "run_id": "v14", "evidence_sha256": f"{14:064x}", "sends": web.SENDS}]
+
+
 def test_a_three_entry_verdict_validates():
-    doc = last_of(finding_2(replays=entries_at(10, 12, 14)))
-    doc["verification"]["chain_seq"] = 15
-    assert findings.problems(doc) == []
-    assert [e["sends"] for e in doc["reproduce"]["replays"]] == [1, 1, 1] and doc["reproduce"]["chain_seq"] == 14
-    doc = finding_2("dropped", replays=entries_at(3, 4, 5))
-    last_of(doc)["verification"]["chain_seq"] = 6
-    assert findings.problems(doc) == []
+    for kind, seqs in (("verified", (10, 12, 14)), ("dropped", (3, 4, 5))):
+        doc = through_blocks(kind, entries_at(*seqs))
+        assert findings.problems(doc) == [], kind
+        rep = doc["reproduce"]
+        assert [e["chain_seq"] for e in rep["replays"]] == list(seqs) and [e["sends"] for e in rep["replays"]] == [1, 1, 1], kind
+        assert rep["chain_seq"] == seqs[-1] and doc["verification"]["chain_seq"] == seqs[-1] + 1, kind
 
 
 def test_a_web_drop_with_an_empty_reproduce_block_fails_and_a_tester_rejection_of_a_candidate_does_not():
@@ -865,6 +884,72 @@ def test_the_schema_asks_every_verifier_verdict_for_its_replays():
     del doc["reproduce"]["replays"]
     assert findings.problems(doc) == [missing]
     assert findings.problems(finding_2("candidate")) == [] and findings.problems(finding_2("rejected")) == []
+
+
+def test_a_web_verdict_citing_other_evidence_and_a_rejected_block_replayed_by_the_scanner_fail():
+    # The finding/2 twins of the finding/1 tests in tests/test_zap.py that _verdict_problems and the second-tool rule pass.
+    doc = finding_2()
+    doc["verification"]["evidence_sha256"] = "e" * 64
+    assert findings.problems(doc) == [f"finding.verification.evidence_sha256: {'e' * 64} is not the replay's evidence {doc['reproduce']['evidence_sha256']}"]
+    doc = rejected(finding_2())
+    doc["reproduce"]["tool"] = "zap"
+    assert findings.problems(doc) == ["finding.reproduce.tool: 'zap' is the tool that reported the finding; the replay needs a second tool",
+                                      "finding.reproduce.tool: 'zap' is not the replay call's 'replay'"]
+
+
+@pytest.mark.parametrize("field, value, line", [
+    ("lane", "Web", "finding.reproduce.lane: 'Web' does not match ^[a-z0-9_-]{1,64}$"),
+    ("tool", "re play", "finding.reproduce.tool: 're play' does not match ^[a-z0-9_-]{1,64}$"),
+    ("profile", 7, "finding.reproduce.profile: expected string or null, found int"),
+    ("request", "x", "finding.reproduce.request: expected object, found str"),
+    ("criteria", [], "finding.reproduce.criteria: needs at least 1 item(s)"),
+    ("run_id", "../x", "finding.reproduce.run_id: '../x' does not match ^[A-Za-z0-9_.-]{1,128}$"),
+    ("chain_seq", -1, "finding.reproduce.chain_seq: below 0"),
+    ("evidence_sha256", "zz", "finding.reproduce.evidence_sha256: 'zz' does not match ^[0-9a-f]{64}$"),
+])
+def test_each_field_of_a_rejected_web_block_keeps_its_schema_rule(field, value, line):
+    # A tester's rejection of a verified finding keeps the verifier's block, and every field of it keeps the rule reproduce gives it.
+    doc = rejected(finding_2())
+    doc["reproduce"][field] = value
+    assert line in findings.problems(doc)
+
+
+@pytest.mark.parametrize("at, value, line", [
+    (None, "x", "finding.reproduce.replays: expected array, found str"),
+    ("chain_seq", "2", "finding.reproduce.replays[0].chain_seq: expected integer, found str"),
+    ("chain_seq", -1, "finding.reproduce.replays[0].chain_seq: below 0"),
+    ("run_id", "../x", "finding.reproduce.replays[0].run_id: '../x' does not match ^[A-Za-z0-9_.-]{1,128}$"),
+    ("evidence_sha256", "zz", "finding.reproduce.replays[0].evidence_sha256: 'zz' does not match ^[0-9a-f]{64}$"),
+    ("sends", "3", "finding.reproduce.replays[0].sends: expected integer, found str"),
+])
+def test_a_replays_list_or_entry_of_the_wrong_shape_fails(at, value, line):
+    doc = finding_2()
+    if at is None:
+        doc["reproduce"]["replays"] = value
+    else:
+        doc["reproduce"]["replays"][0][at] = value
+    assert line in findings.problems(doc)
+
+
+def test_a_rejected_block_without_criteria_gives_the_missing_field_line_alone():
+    # reproduce_web lists no required fields, so problems() names a field the block lacks, for a block no verdict rests on too.
+    doc = rejected(finding_2())
+    del doc["reproduce"]["criteria"]
+    assert findings.problems(doc) == ["finding.reproduce: a web reproduce block needs replays and every replay field; missing criteria"]
+
+
+def test_problems_never_raises_on_a_hand_made_web_finding():
+    # A request the replay tool could not write, a request or a location of another type: lines, never an exception.
+    doc = finding_2()
+    doc["location"]["path"] = "/\u00e9"
+    wrong = findings.problems(doc)
+    assert f"finding.reproduce.request.request_sha256: {doc['reproduce']['request']['request_sha256']} is not the hash of the finding's own request, None" in wrong
+    doc = finding_2()
+    doc["reproduce"]["request"] = "x"
+    assert "finding.reproduce.request: expected object, found str" in findings.problems(doc)
+    doc = finding_2()
+    doc["location"] = "x"
+    assert "finding.location: expected object, found str" in findings.problems(doc)
 
 
 def test_a_finding_2_lane_that_differs_from_found_by_fails():
