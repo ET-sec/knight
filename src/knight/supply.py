@@ -930,9 +930,14 @@ MAX_SIGNATURE = 64 << 10
 FETCH_SECONDS = 60
 MAX_REDIRECTS = 5
 CHUNK = 1 << 20
-# gpgv status keywords that refuse a signature whatever else the run printed.
+# gpgv status keywords that refuse a signature whatever else the run printed. PLAINTEXT means the signature file
+# carried signed data of its own, so what verified may be that data and not the artifact named beside it.
 REFUSING_STATUS = frozenset({"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY", "KEYEXPIRED",
-                             "KEYREVOKED", "FAILURE", "NODATA", "UNEXPECTED", "BADARMOR"})
+                             "KEYREVOKED", "FAILURE", "NODATA", "UNEXPECTED", "BADARMOR", "PLAINTEXT"})
+# Where Knight looks for gpgv, in this order: the system's own, then Homebrew's on Apple silicon and on Intel Macs.
+# PATH is never searched, so a gpgv put earlier on PATH cannot answer for a signature. Homebrew's folders are writable
+# by the user who installed it, so on a Mac this keeps out a program that can only change the environment, and no more.
+GPGV_PATHS = ("/usr/bin/gpgv", "/opt/homebrew/bin/gpgv", "/usr/local/bin/gpgv")
 ARMOR_BEGIN = b"-----BEGIN PGP PUBLIC KEY BLOCK-----"
 ARMOR_END = b"-----END PGP PUBLIC KEY BLOCK-----"
 
@@ -976,14 +981,22 @@ def fetch(entry: dict[str, Any], row: TrustRow, *, today: datetime.date | None =
     return _verified(files, entry, row, owner_only, lambda artifact: artifact_path(artifact["sha256"]))
 
 
+def gpgv_path() -> str | None:
+    """The first of GPGV_PATHS that is an executable regular file, or None."""
+    for path in GPGV_PATHS:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
 def _verified(files: list[dict[str, Any]], entry: dict[str, Any], row: TrustRow, prepare: Callable[[], Path],
               place: Callable[[dict[str, Any]], Path]) -> dict[str, Path]:
     """Download `files` into temp files in the folder `prepare` makes and returns once the signature is in hand, verify
     each, and only then give each its name, `place(artifact)`; on any refusal remove every temp file and keep nothing.
     """
-    if shutil.which("gpgv") is None:
-        raise VerifyError(f"{row.tool}: gpgv is not installed, so the signature on {row.tool}'s release cannot be "
-                         "checked; install GnuPG's gpgv and run knight doctor")
+    if gpgv_path() is None:
+        raise VerifyError(f"{row.tool}: gpgv is not installed at any of {', '.join(GPGV_PATHS)}, so the signature on "
+                         f"{row.tool}'s release cannot be checked; install GnuPG's gpgv and run knight doctor")
     # Imported here: the repository checker loads this module without the package's dependencies.
     from knight import paths, trust
 
@@ -1238,14 +1251,16 @@ def verify_sha256(path: Path, sha256: str, what: str) -> None:
 def verify_openpgp(signature: bytes, path: Path, row: TrustRow) -> None:
     """Refuse the file at `path` unless `signature` is a good detached signature over it from the row's pinned key.
 
-    The system gpgv checks it against a keyring holding the pinned key alone, in an empty home folder of its own, so
-    no key the user's own GnuPG trusts takes part. It passes only on a zero exit with a good signature whose primary
-    key fingerprint is the row's identity, and with no status that marks a bad, expired or revoked signature or key.
+    The system gpgv, the first of GPGV_PATHS that is there (`gpgv_path`; PATH is never searched), checks it against a
+    keyring holding the pinned key alone, in an empty home folder of its own, so no key the user's own GnuPG trusts
+    takes part. It passes only on a zero exit with a good signature whose primary key fingerprint is the row's
+    identity, and with no status that marks a bad, expired or revoked signature or key, or signed data inside the
+    signature file (REFUSING_STATUS).
     """
-    gpgv = shutil.which("gpgv")
+    gpgv = gpgv_path()
     if gpgv is None:
-        raise VerifyError(f"{row.tool}: gpgv is not installed, so the signature cannot be checked; install GnuPG's gpgv "
-                         "and run knight doctor")
+        raise VerifyError(f"{row.tool}: gpgv is not installed at any of {', '.join(GPGV_PATHS)}, so the signature "
+                         "cannot be checked; install GnuPG's gpgv and run knight doctor")
     keyring = _keyring(row.key)
     with tempfile.TemporaryDirectory(prefix="knight-gpgv-") as work:
         folder = Path(work)

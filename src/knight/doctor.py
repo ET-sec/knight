@@ -603,7 +603,7 @@ def vm_neighbours() -> Check:
 
 
 def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = None) -> Check:
-    """Whether gpgv is found, each third-party tool the consent screen lists is installed, and the daemon still gives
+    """Whether gpgv is found where the install looks (supply.gpgv_path), each third-party tool the consent screen lists is installed, and the daemon still gives
     each installed image the id the manifest recorded (supply.install). It asks the lanes daemon, or `daemon`, for ids
     alone and builds nothing.
 
@@ -613,9 +613,9 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
     as not installable yet.
     """
     failing, warning, notes = [], [], []
-    if shutil.which("gpgv") is None:
-        failing.append("gpgv is not on PATH, so knight tools install cannot check a release's signature; install "
-                       "GnuPG's gpgv")
+    if supply.gpgv_path() is None:
+        failing.append(f"gpgv is not at any of {', '.join(supply.GPGV_PATHS)}, where knight tools install looks for it, "
+                       "so it cannot check a release's signature; install GnuPG's gpgv")
     try:
         listed = [tool["tool"] for tool in supply.screen(root).tools]
         rows = {row.tool: row for row in supply.trust_rows(root)}

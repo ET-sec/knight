@@ -884,16 +884,21 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     daemon = daemons.lanes()
     held: dict[str, str] = {}
     monkeypatch.setattr(images, "image_id", lambda wanted, *, daemon: held.get(wanted))
-    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None if name == "gpgv" else f"/usr/bin/{name}")
+    # gpgv on PATH and at none of the fixed places the install looks.
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
+    monkeypatch.setattr(supply, "GPGV_PATHS", (str(tmp_path / "bin" / "gpgv"),), raising=False)
     row = doctor.tools_installed(repo, daemon)
     assert (row.name, row.status) == ("tools", doctor.FAIL), row
-    assert "gpgv is not on PATH" in row.detail
+    assert f"gpgv is not at any of {tmp_path / 'bin' / 'gpgv'}, where knight tools install looks for it" in row.detail
     # ZAP and Scrapling pin no identity and install as the tools exempt by name (default D-A), so
     # the row wants all four.
     assert "not installed: nmap, naabu, zap, scrapling; run knight tools install" in row.detail
     assert "not installable yet" not in row.detail
     # gpgv found, and each tool installed with the id the daemon still holds.
-    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
+    gpgv = tmp_path / "bin" / "gpgv"
+    gpgv.parent.mkdir()
+    gpgv.write_text("#!/bin/sh\nexit 0\n")
+    gpgv.chmod(0o755)
     rows = {}
     for folder, tool in supply.locked_folders(repo).items():
         entry = lock(repo, folder)

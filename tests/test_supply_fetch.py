@@ -317,13 +317,50 @@ def test_an_artifact_younger_than_the_rows_cooldown_is_refused(keys, https):
     assert supply.fetch(entry(BODY, keys.fingerprint["a"], released="2026-11-01"), row(keys), today=TODAY)
 
 
-def test_a_missing_gpgv_refuses_naming_knight_doctor(keys, https, monkeypatch):
+def test_a_missing_gpgv_refuses_naming_knight_doctor(keys, https, monkeypatch, tmp_path):
     serve(https, BODY, keys.sign("a", BODY))
-    real = shutil.which
-    monkeypatch.setattr(supply.shutil, "which", lambda name, *a, **k: None if name == "gpgv" else real(name, *a, **k))
+    # gpgv is on PATH, and at none of the fixed places the fetch looks.
+    assert shutil.which("gpgv") is not None
+    monkeypatch.setattr(supply, "GPGV_PATHS", (str(tmp_path / "bin" / "gpgv"),), raising=False)
     with pytest.raises(supply.FetchError, match="knight doctor"):
         supply.fetch(entry(BODY, keys.fingerprint["a"]), row(keys), today=TODAY)
     assert https.seen == [] and kept() == {}
+
+
+def _program(path: Path, mode: int = 0o755) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n")
+    path.chmod(mode)
+    return path
+
+
+def test_gpgv_runs_from_a_fixed_path_and_never_from_path(tmp_path, monkeypatch):
+    # A gpgv put first on PATH that says every signature is good is never run: Knight looks only
+    # at GPGV_PATHS, in order, and takes the first executable file there.
+    nmap = {r.tool: r for r in supply.trust_rows(REPO)}["nmap"]
+    assert nmap.identity == PINNED
+    artifact = tmp_path / "nmap.tar.bz2"
+    artifact.write_bytes(BODY)
+    _program(tmp_path / "path" / "gpgv")
+    monkeypatch.setenv("PATH", str(tmp_path / "path"))
+    not_executable = _program(tmp_path / "first" / "gpgv", 0o644)
+    fixed = _program(tmp_path / "fixed" / "gpgv")
+    ran = []
+
+    def run(argv, **kw):
+        ran.append(argv[0])
+        return subprocess.CompletedProcess(argv, 0, GOOD.encode(), b"")
+
+    monkeypatch.setattr(supply.subprocess, "run", run)
+    monkeypatch.setattr(supply, "GPGV_PATHS", (str(tmp_path / "missing" / "gpgv"), str(not_executable), str(fixed)),
+                        raising=False)
+    supply.verify_openpgp(b"a signature", artifact, nmap)
+    assert ran == [str(fixed)]
+    # With nothing at the fixed places, the gpgv on PATH is not a stand-in: the check refuses and runs nothing.
+    monkeypatch.setattr(supply, "GPGV_PATHS", (str(tmp_path / "missing" / "gpgv"), str(not_executable)), raising=False)
+    with pytest.raises(supply.VerifyError, match="gpgv is not installed at any of"):
+        supply.verify_openpgp(b"a signature", artifact, nmap)
+    assert ran == [str(fixed)]
 
 
 def test_a_failed_fetch_leaves_earlier_artifacts_untouched(keys, https):
@@ -450,6 +487,8 @@ def test_only_a_good_signature_from_the_pinned_primary_key_passes():
         "no VALIDSIG": ("[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG 01AF9F036B9355D0 x\n", 0),
         "nothing": ("", 0),
         "a second signature that is not good": (GOOD + "[GNUPG:] NEWSIG\n", 0),
+        # Signed data inside the signature file, which may be what verified.
+        "signed data in the signature file": (GOOD + "[GNUPG:] PLAINTEXT 62 1792700000 \n", 0),
     }
     for case, (status, code) in cases.items():
         assert supply._signature_problem(status, code, PINNED), case
