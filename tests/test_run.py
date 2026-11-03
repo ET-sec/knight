@@ -65,6 +65,7 @@ REAL_WHICH = shutil.which
 REAL_GUARD_START = guard.start
 REAL_LAB_SUBNETS = container.Docker.lab_subnets
 REAL_IMAGE_ID = run.images.image_id
+REAL_ENSURE = run.images.ensure
 
 
 # The docker fixture's name for the image of a build folder, as its images.ensure gives it.
@@ -4894,13 +4895,14 @@ def test_a_name_whose_answers_hold_an_excluded_or_decoy_address_is_refused_befor
 
 def test_a_call_to_a_name_off_the_lab_builds_no_list_scan_image(home, docker, quiet_host, monkeypatch):
     # Every hostname call made nmap's image ready for a list scan, so a crawl of a name off the lab built nmap for a
-    # lookup no container now runs; only the tool's own image is made ready.
+    # lookup no container now runs; only the tool's own image is made ready, and as a third-party image it is looked up
+    # on the daemon and held against the manifest, never built (the real images.ensure over a store of images).
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
-    ensured = []
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: ensured.append(folder) or f"knight-{folder}:test")
+    seen = _image_store(docker, monkeypatch, _installed_store())
     crawl = dict(OFF_LAB, lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "http", "port": 80, "max_pages": 50})
     result = run.execute(crawl, off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
-    assert ensured == ["crawler"], result.reasons
+    assert ("inspect", fakebackend.supply.manifest()["scrapling"].tag) in seen, (seen, result.reasons)
+    assert not [tag for _, tag in seen if tag.startswith("knight-nmap:")] and not [tag for what, tag in seen if what == "build"], seen
     assert "resolve_image" not in json.loads(sealed.text(result.record))
 
 
@@ -6320,25 +6322,116 @@ def test_a_moved_image_id_stays_a_policy_refusal_a_run_credential_counts(verifie
     assert cred.revoked_reason == "1 refused calls since the last renewal"
 
 
+def _installed_store():
+    """The images the docker fixture's manifest records, each under its tag with its id and its knight.src label, as
+    knight tools install leaves them on the daemon."""
+    from knight import supply
+
+    return {row.tag: (row.image_id, row.context_sha256) for row in supply.manifest().values()}
+
+
+def _image_store(docker, monkeypatch, held):
+    """The docker fixture with the real images.ensure and images.image_id, over a daemon's store of images: `held` maps
+    a tag to its id and its knight.src label (None for none). An inspect reads the store; a build adds its tag, except
+    one whose Dockerfile copies artifacts/ its context lacks, which fails as Docker's COPY does. Returns each image
+    command as ("inspect" or "build", tag), in order."""
+    monkeypatch.setattr(run.images, "ensure", REAL_ENSURE)
+    monkeypatch.setattr(run.images, "image_id", REAL_IMAGE_ID)
+    store = dict(held)
+    seen = []
+
+    def answer(cmd, **kwargs):
+        args = dockerargv.args(cmd) if cmd[0] == "/usr/bin/docker" else []
+        if args[:2] == ["image", "inspect"]:
+            seen.append(("inspect", args[-1]))
+            if args[-1] not in store:
+                return subprocess.CompletedProcess(cmd, 1, "", f"Error: No such image: {args[-1]}\n")
+            image_id, label = store[args[-1]]
+            return subprocess.CompletedProcess(cmd, 0, (image_id if args[3] == "{{.Id}}" else label or "") + "\n", "")
+        if args[:1] == ["build"]:
+            tag, context = args[args.index("-t") + 1], Path(args[-1])
+            seen.append(("build", tag))
+            if "artifacts/" in (context / "Dockerfile").read_text() and not (context / "artifacts").is_dir():
+                return subprocess.CompletedProcess(cmd, 1, "", "COPY failed: file not found in build context: artifacts\n")
+            store[tag] = (fakebackend.fake_image_id(tag), args[args.index("--label") + 1].removeprefix("knight.src="))
+            return subprocess.CompletedProcess(cmd, 0, store[tag][0] + "\n", "")
+        return docker(cmd, **kwargs)
+
+    monkeypatch.setattr(run.subprocess, "run", answer)
+    return seen
+
+
+# The four tests below failed while images.ensure built a third-party folder on the run path: an uninstalled nmap, or
+# an image under nmap's tag with no knight.src label, was built from the checkout, failed without its verified
+# artifacts and refused infra_fatal ("cannot build nmap"), and an in-house image was built before the resolver's check.
+
+
+@needs_opa
+def test_an_uninstalled_nmap_refuses_tool_not_installed_and_nothing_is_built(verified, home, docker, monkeypatch):
+    fakebackend.uninstalled("nmap")
+    seen = _image_store(docker, monkeypatch, _installed_store())
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.OPERATOR, (result.status, result.reasons)
+    (why,) = result.reasons
+    assert why.startswith("tool_not_installed: ") and "build folder nmap" in why and "run knight tools install" in why, why
+    assert [what for what, _ in seen] == ["inspect"], seen
+    assert _claims() == [] and docker.calls == [] and docker.guard_events == []
+    assert _calls()[-1]["failure_class"] == failure.OPERATOR
+
+
+@needs_opa
+def test_an_image_with_no_label_under_the_nmap_tag_refuses_image_id_moved_and_nothing_is_built(verified, home, docker, monkeypatch):
+    # `docker tag alpine knight-nmap:<hash16>`: the tag is there, its id is not the one install recorded, and it carries
+    # no knight.src label. The call refuses as policy, counted, and nothing is rebuilt over it.
+    from knight import supply
+
+    held = _installed_store()
+    nmap = supply.manifest()["nmap"]
+    planted = "sha256:" + "e" * 64
+    held[nmap.tag] = (planted, None)
+    seen = _image_store(docker, monkeypatch, held)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+    (why,) = result.reasons
+    assert why.startswith("image_id_moved: ") and planted in why and nmap.image_id in why, why
+    assert not [tag for what, tag in seen if what == "build"], seen
+    assert _claims() == [] and docker.calls == [] and docker.guard_events == []
+
+
 @needs_opa
 def test_in_house_images_still_build_on_demand(verified, home, docker, monkeypatch):
-    # replay's folder carries no tool.lock: its image is readied at the call through images.ensure, as before, with
-    # no manifest row, beside nmap's lookup image, which the manifest holds. guard, osint and replay need no row; a
-    # third-party folder does.
+    # replay's folder carries no tool.lock: its image is built at the call through the real images.ensure, with no
+    # manifest row, while nmap's lookup image, which the manifest holds, is only looked up. guard, osint and replay need
+    # no row; a third-party folder does. This replaced `ensured == ["replay", "nmap"]`, which stubbed ensure and so
+    # could not tell a build from a lookup.
     from knight import images, supply
 
     (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
-    ensured = []
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: ensured.append(folder) or f"knight-{folder}:test")
+    seen = _image_store(docker, monkeypatch, _installed_store())
     docker.stdout = replies(findings.request_bytes("GET", "/ftp", "juice-shop.lab.test:3000")[1])
     result = replay(verified, docker, ftp["id"])
     assert result.status == "done", result.reasons
-    assert ensured == ["replay", "nmap"] and not [r for r in supply.manifest().values() if r.tag.startswith("knight-replay:")]
+    nmap, replay_tag = supply.manifest()["nmap"].tag, images.tag("replay")
+    assert [tag for what, tag in seen if what == "build"] == [replay_tag], seen
+    assert ("inspect", nmap) in seen and not [r for r in supply.manifest().values() if r.tag.startswith("knight-replay:")]
     for folder in ("guard", "osint", "replay"):
         assert supply.installed_refusal(images.build_ref(folder, images.source_sha256(folder)), None) is None, folder
     fakebackend.uninstalled("scrapling")
     crawler = supply.installed_refusal(images.build_ref("crawler", images.source_sha256("crawler")), None)
     assert crawler is not None and crawler.startswith("tool_not_installed: "), crawler
+
+
+@needs_opa
+def test_an_uninstalled_resolver_refuses_before_an_in_house_image_is_built(verified, home, docker, monkeypatch):
+    # A replay of a lab name needs nmap's image for the lookup. With nmap not installed the call refuses
+    # tool_not_installed before replay's own image is built: the installed check comes before any build.
+    (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
+    fakebackend.uninstalled("nmap")
+    seen = _image_store(docker, monkeypatch, _installed_store())
+    result = replay(verified, docker, ftp["id"])
+    assert result.status == "refused" and result.failure_class == failure.OPERATOR, (result.status, result.reasons)
+    assert result.reasons[0].startswith("tool_not_installed: ") and "build folder nmap" in result.reasons[0], result.reasons
+    assert not [tag for what, tag in seen if what == "build"], seen
 
 
 @needs_opa

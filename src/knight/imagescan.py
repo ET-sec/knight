@@ -30,11 +30,12 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from knight import daemons, images, paths
+from knight import daemons, images, paths, supply
 
 GRYPE_VERSION = "0.121.0"
 # The SHA-256 of each release archive, from the release's checksums file; linux_amd64 is the one the workflow pins.
@@ -123,16 +124,29 @@ def freshness() -> ModuleType:
     return module
 
 
-def scan(names: list[str], root: Path | None = None, *, daemon: daemons.Daemon) -> list[tuple[str, dict[str, Any]]]:
+def scan(names: list[str], root: Path | None = None, *, daemon: daemons.Daemon,
+         skipped: Callable[[str, str], None] | None = None) -> list[tuple[str, dict[str, Any]]]:
     """Build or find each folder's image on `daemon`, scan it by id, and write its record; returns (folder, record) pairs.
 
-    The image is made ready without the scan check (images.ready), so a flagged image can be scanned again.
+    The image is made ready without the scan check (images.ready), so a flagged image can be scanned again. A
+    third-party folder's image is never built here: it is scanned under the tag knight tools install recorded, read
+    with the machine lock in force (supply.effective_lock), and a folder not installed at that hash, or whose image id
+    moved since, is skipped and handed to `skipped` with the reason, so the folders after it are still scanned.
     """
     tf = freshness()
     binary = grype()
     out = []
     for name in names:
-        wanted = images.ready(name, root, daemon=daemon)
+        try:
+            lock = supply.effective_lock(name, root)
+        except supply.LockError as exc:
+            raise images.ImageError(str(exc)) from exc
+        try:
+            wanted = images.ready(name, root, daemon=daemon, lock=lock)
+        except images.NotInstalled as exc:
+            if skipped is not None:
+                skipped(name, str(exc))
+            continue
         image_id = images.image_id(wanted, daemon=daemon)
         if image_id is None:
             raise images.ImageError(f"the Docker daemon has no image {wanted} after it was built or found; run knight tools build")

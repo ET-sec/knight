@@ -15,6 +15,7 @@ import re
 import shutil
 from pathlib import Path
 
+import fakebackend
 import gitrepo
 import pytest
 import yaml
@@ -368,10 +369,17 @@ def test_a_machine_lock_that_moved_after_the_hash_was_taken_refuses_before_any_b
     assert bound == images.build_ref("nmap", images.source_sha256("nmap", root, lock=supply.effective_lock("nmap", root)))
     assert bound != images.build_ref("nmap", images.source_sha256("nmap", root))
     full = bound.split("@", 1)[1]
+    # knight tools install built nmap under the machine lock and recorded the image's id in the manifest.
+    image = "sha256:" + "d" * 64
+    row = json.loads(supply.effective_lock("nmap", root))
+    fakebackend._write_manifest({"nmap": {
+        "tool": "nmap", "version": row["version"], "lock_entry_sha256": supply.lock_sha256(row), "context_sha256": full,
+        "tag": f"knight-nmap:{full[:16]}", "image_id": image, "daemon": {"name": "test", "host": "unix:///knight-test/docker.sock"},
+        "built": fakebackend.INSTALLED_AT}})
 
     def labelled(cmd, **kw):
-        # The daemon already holds the image under the bound hash: nothing builds.
-        return subprocess.CompletedProcess(cmd, 0, full + "\n", "")
+        # The daemon holds the image install recorded under the bound hash: nothing builds.
+        return subprocess.CompletedProcess(cmd, 0, image + "\n", "")
 
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", labelled)

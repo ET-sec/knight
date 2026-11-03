@@ -1879,7 +1879,7 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
     try:
         context = images.source_sha256(name, repo, lock=lock)
         tag = images.ready(name, repo, daemon=docker, bound=images.build_ref(name, context), lock=lock,
-                           artifacts=tuple(fetched))
+                           artifacts=tuple(fetched), installing=True)
     except (images.ImageError, daemons.DaemonError) as exc:
         return failed("build", str(exc))
     try:

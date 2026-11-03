@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 import dockerargv
+import fakebackend
 from knight import audit, container, daemons, decision, doctor, guard, images, imagescan, profile, tools
 
 REPO = Path(__file__).resolve().parents[1]
@@ -202,10 +203,11 @@ def test_the_private_build_copy_holds_the_given_lock_and_hashes_to_the_bound_val
     monkeypatch.setattr(images.subprocess, "run", fake)
     if edit_at == "inspect":
         with pytest.raises(images.SourceMoved, match=rf"^build folder box changed after its hash was taken: the copy Knight builds from hashes to [0-9a-f]{{12}}, not {full[:12]}"):
-            images.ready("box", tmp_path, daemon=daemons.lanes(), bound=bound, lock=MACHINE)
+            images.ready("box", tmp_path, daemon=daemons.lanes(), bound=bound, lock=MACHINE, installing=True)
         assert builds == []
         return
-    assert images.ready("box", tmp_path, daemon=daemons.lanes(), bound=bound, lock=MACHINE) == f"knight-box:{full[:16]}"
+    # A folder with a tool.lock is built only by knight tools install, which readies it with `installing`.
+    assert images.ready("box", tmp_path, daemon=daemons.lanes(), bound=bound, lock=MACHINE, installing=True) == f"knight-box:{full[:16]}"
     [(context, label)] = builds
     assert context["tool.lock"] == MACHINE
     assert label == f"knight.src={full}"
@@ -323,6 +325,8 @@ def _repo_built(monkeypatch, *names):
 def test_the_backend_vets_the_tool_and_guard_images_a_call_asks_for(monkeypatch):
     # Pins behavior: the images a call runs come through container.Docker, and both are refused or waived there.
     _repo_built(monkeypatch, "nmap", "guard")
+    # nmap is a third-party tool: the daemon's image is held against the manifest install wrote.
+    fakebackend.installed("nmap", image_id=IMAGE_ID)
     _record()
     box = container.Docker(daemons.lanes())
     prof = profile.load("scout", "nmap")
@@ -553,6 +557,68 @@ def test_a_scan_writes_the_record_under_the_image_id(tmp_path, monkeypatch):
     assert json.loads((_home() / "freshness" / f"{'a' * 64}.json").read_text()) == wrote == record | {"image": images.tag("box", tmp_path), "folder": "box"}
     assert saved and saved[0][-1] == IMAGE_ID and ["image", "inspect", "--format", "{{.Id}}", images.tag("box", tmp_path)] in seen
 
+
+
+def _store(monkeypatch, held):
+    """A daemon's store of images: `held` maps a tag to its id and its knight.src label. An inspect reads the store, a
+    save writes a stand-in archive, and a build adds its tag unless its Dockerfile copies artifacts/ its context lacks,
+    which fails as Docker's COPY does. Returns each command as ("inspect", "save" or "build", tag or id), in order."""
+    store = dict(held)
+    seen = []
+
+    def fake(cmd, **kw):
+        args = dockerargv.args(cmd)
+        assert kw.get("timeout"), f"docker {args} has no time limit"
+        if args[:2] == ["image", "inspect"]:
+            seen.append(("inspect", args[-1]))
+            if args[-1] not in store:
+                return subprocess.CompletedProcess(cmd, 1, "", f"Error: No such image: {args[-1]}\n")
+            return subprocess.CompletedProcess(cmd, 0, store[args[-1]][0 if args[3] == "{{.Id}}" else 1] + "\n", "")
+        if args[:2] == ["image", "save"]:
+            seen.append(("save", args[-1]))
+            Path(args[args.index("-o") + 1]).write_bytes(b"tar")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if args[0] == "build":
+            tag, context = args[args.index("-t") + 1], Path(args[-1])
+            seen.append(("build", tag))
+            if "artifacts/" in (context / "Dockerfile").read_text() and not (context / "artifacts").is_dir():
+                return subprocess.CompletedProcess(cmd, 1, "", "COPY failed: file not found in build context: artifacts\n")
+            store[tag] = (OTHER_ID, args[args.index("--label") + 1].removeprefix("knight.src="))
+            return subprocess.CompletedProcess(cmd, 0, OTHER_ID + "\n", "")
+        raise AssertionError(f"unexpected docker {args}")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+    return seen
+
+
+def test_a_scan_skips_a_third_party_folder_that_was_not_installed_and_scans_the_rest(monkeypatch):
+    # knight tools scan built every folder it lists, nmap's among them: with no verified artifacts nmap's build failed
+    # and the scan stopped there, so no folder after it was scanned. A third-party folder is now scanned only under the
+    # tag the manifest recorded, never built, and one not installed is skipped with the reason.
+    seen = _store(monkeypatch, {images.tag("guard"): (IMAGE_ID, images.source_sha256("guard"))})
+
+    class Freshness:
+        @staticmethod
+        def local_record(target, image_id, grype):
+            return {"image_id": image_id, "scanned": "2026-10-25T08:00:00+00:00", "grype_version": imagescan.GRYPE_VERSION,
+                    "db_built": "2026-10-25T04:00:00Z", "findings": []}
+
+    monkeypatch.setattr(imagescan, "freshness", lambda: Freshness)
+    monkeypatch.setattr(imagescan, "grype", lambda: "/fake/grype")
+    fakebackend.uninstalled()
+    assert [folder for folder, _ in imagescan.scan(["nmap", "guard"], daemon=daemons.lanes())] == ["guard"]
+    assert not [tag for what, tag in seen if what == "build"], seen
+    skipped = []
+    imagescan.scan(["nmap"], daemon=daemons.lanes(), skipped=lambda folder, why: skipped.append((folder, why)))
+    [(folder, why)] = skipped
+    assert folder == "nmap" and why.startswith("tool_not_installed: build folder nmap "), why
+    fakebackend.installed("nmap", image_id=IMAGE_ID)
+    tag = fakebackend.supply.manifest()["nmap"].tag
+    seen = _store(monkeypatch, {tag: (IMAGE_ID, fakebackend.supply.manifest()["nmap"].context_sha256)})
+    [(folder, record)] = imagescan.scan(["nmap"], daemon=daemons.lanes())
+    assert (folder, record["image"], record["image_id"]) == ("nmap", tag, IMAGE_ID)
+    assert not [t for what, t in seen if what == "build"], seen
 
 # --- the bake path: a COPY only Dockerfile on knight-re ------------------------------------------------
 

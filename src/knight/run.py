@@ -1349,21 +1349,23 @@ def _execute(
         # off the lab is looked up over DNS over HTTPS below and needs no image.
         # Each image is checked against the one exec_sha256 bound, the resolver's too: a build folder that changed
         # since the hash was taken is refused before anything is built (images.ready), and a pinned image must be the
-        # string hashed.
+        # string hashed. A third-party folder's image is never built here: images.ready only asks the daemon for its
+        # tag's id and holds it against the manifest, raising images.NotInstalled. The resolver's image comes first,
+        # then the tool's, then the guard's, so a third-party image is checked before an in-house one is built.
         try:
+            lookup = network == lab.NETWORK and not gate.is_ip_literal(target)
+            resolve_image = None
+            if lookup and lookup_prof is not prof:
+                resolve_image = box.image(lookup_prof, call["engagement"], bound=bound["resolver"]["image"])
+                if "build" not in lookup_prof.data and resolve_image != bound["resolver"]["image"]:
+                    raise images.SourceMoved(
+                        f"the resolver image {resolve_image!r} is not {bound['resolver']['image']!r}, the one the call's exec_sha256 is bound to; nothing was run"
+                    )
             image = box.image(prof, call["engagement"], bound=bound["image"])
             if "build" not in prof.data and image != bound["image"]:
                 raise images.SourceMoved(f"the image {image!r} is not {bound['image']!r}, the one the call's exec_sha256 is bound to; nothing was run")
-            resolve_image = None
-            if network == lab.NETWORK and not gate.is_ip_literal(target):
-                if lookup_prof is prof:
-                    resolve_image = image
-                else:
-                    resolve_image = box.image(lookup_prof, call["engagement"], bound=bound["resolver"]["image"])
-                    if "build" not in lookup_prof.data and resolve_image != bound["resolver"]["image"]:
-                        raise images.SourceMoved(
-                            f"the resolver image {resolve_image!r} is not {bound['resolver']['image']!r}, the one the call's exec_sha256 is bound to; nothing was run"
-                        )
+            if lookup and lookup_prof is prof:
+                resolve_image = image
             guard_image = box.guard_image(call["engagement"], bound=bound["guard_image"])
             # The id the daemon gives each image the call readied, asked now, before any container: the record says
             # which images the daemon held when the call was let through, None for one it has no id for (a pinned image
@@ -1377,6 +1379,10 @@ def _execute(
             # What runs is not what the approval, the batch or the standing entry was given for: refused before any
             # claim or spend. No target caused it.
             return refuse([str(exc)], failure.POLICY)
+        except images.NotInstalled as exc:
+            # Classed as the manifest check below classes the same reasons.
+            why = str(exc)
+            return refuse([why], failure.OPERATOR if why.startswith(f"{supply.NOT_INSTALLED}: ") else failure.POLICY)
         except (images.ImageError, guard.GuardError, profile.ProfileError) as exc:
             # An image that cannot be built fails the same way on the next try.
             return refuse([str(exc)], failure.INFRA_FATAL)

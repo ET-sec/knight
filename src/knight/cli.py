@@ -1529,7 +1529,10 @@ def _tools_scan(args: argparse.Namespace) -> int:
     if args.name is not None and args.name not in names:
         print(f"knight: {args.name} is not a folder knight tools build builds; choose one of {', '.join(names)}", file=sys.stderr)
         return 2
-    for folder, record in imagescan.scan([args.name] if args.name else names, daemon=daemons.lanes()):
+    def skipped(folder: str, why: str) -> None:
+        print(f"{t(folder)}: not scanned: {t(why)}")
+
+    for folder, record in imagescan.scan([args.name] if args.name else names, daemon=daemons.lanes(), skipped=skipped):
         found = images.flagged(record)
         applied, _ = images.waiver(record["image_id"]) if found else (None, "")
         verdict = "no fixable Critical or High finding" if not found else f"{len(found)} fixable Critical or High: {', '.join(f['id'] for f in found)}; " + (

@@ -81,6 +81,18 @@ class SourceMoved(ImageError):
     """The folder no longer hashes to the one a call's exec_sha256 bound (binding.py), so nothing is built for it."""
 
 
+class NotInstalled(ImageError):
+    """A third-party folder's image is not the one knight tools install recorded: the message is
+    supply.installed_refusal's reason, which starts with supply.NOT_INSTALLED or supply.ID_MOVED. Nothing was built."""
+
+
+def third_party(name: str, root: Path | None = None) -> bool:
+    """Whether build folder `name` carries a tool.lock, a link in its place included: a third-party tool's folder,
+    whose image only knight tools install builds (supply.install)."""
+    committed = (root or repo_root()) / name / LOCK
+    return committed.is_symlink() or committed.exists()
+
+
 def _folder(name: str, root: Path | None = None) -> Path:
     if not FOLDER.fullmatch(name):
         raise ImageError(f"build folder {name!r} must be one folder name")
@@ -136,8 +148,9 @@ def tag(name: str, root: Path | None = None) -> str:
 
 
 def ensure(name: str, root: Path | None = None, *, daemon: daemons.Daemon, engagement: str | None = None, bound: str | None = None) -> str:
-    """The image tag for this folder, building it first if `daemon` does not have it, and refusing it when its
-    scan record lists a fixable Critical or High finding that no waiver covers (`vet`).
+    """The image tag for this folder, made ready as `ready` makes it (a third-party folder's is only looked up and held
+    against the manifest, and raises NotInstalled), and refused when its scan record lists a fixable Critical or High
+    finding that no waiver covers (`vet`).
 
     A waiver applied for a call is written to `engagement`'s audit chain. `bound` is as for `ready`. Raises
     daemons.DaemonError when no docker command line can be found.
@@ -156,8 +169,12 @@ def ensure(name: str, root: Path | None = None, *, daemon: daemons.Daemon, engag
 
 
 def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: str | None = None, lock: bytes | None = None,
-          artifacts: Collection[str] = ()) -> str:
+          artifacts: Collection[str] = (), installing: bool = False) -> str:
     """The image tag for this folder, building it first if `daemon` does not have it; no scan record is read.
+
+    A third-party folder (`third_party`) is never built or pulled here unless `installing` is set, which only
+    supply.install sets: its tag's id on `daemon` is held against the manifest (supply.installed_refusal), and NotInstalled
+    is raised with the reason when the tool was not installed at this hash or its image id moved since.
 
     `bound` is the image as a call's exec_sha256 names it (`build_ref`). When the folder hashes to anything else now,
     it changed after the hash was taken, and SourceMoved is raised before Docker is asked anything, so an approval or
@@ -182,6 +199,13 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
     if bound is not None and build_ref(name, full) != bound:
         raise SourceMoved(f"build folder {name} changed after the call's exec_sha256 was taken: it hashes to {full[:12]} now, and the call is bound to {bound}; nothing was built or run, so run the call again, and sign it again if it needs a signature")
     wanted = f"knight-{name}:{full[:16]}"
+    if not installing and third_party(name, root):
+        # Only knight tools install builds this image, from the artifacts its verified fetch keeps; a call, a scan or a
+        # build here would make it from the checkout with no consent, so the daemon is only asked for the tag's id.
+        why = supply.installed_refusal(build_ref(name, full), image_id(wanted, daemon=daemon), root)
+        if why is not None:
+            raise NotInstalled(why)
+        return wanted
     env = daemon.env()
     if not _labelled(wanted, full, daemon=daemon):
         _build(name, root, full, wanted, daemon, env, lock=lock, artifacts=artifacts)

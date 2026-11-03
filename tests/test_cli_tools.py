@@ -175,3 +175,25 @@ def test_install_refuses_while_an_engagement_has_open_work(monkeypatch, capsys, 
     assert supply.tools_entries() == []
     assert not supply.tools_chain().exists()
     nothing_installed()
+
+
+def test_tools_scan_names_each_folder_it_did_not_scan_and_goes_on(monkeypatch, capsys):
+    # knight tools scan stopped at the first folder it could not build, nmap's when nmap was not installed. A
+    # third-party folder not installed is now skipped with its reason, and the scan goes on (imagescan.scan).
+    from knight import imagescan, tools
+
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["nmap", "guard"])
+    monkeypatch.setattr(cli.daemons, "lanes", lambda: None)
+    record = {"image": "knight-guard:" + "c" * 16, "image_id": "sha256:" + "c" * 64, "grype_version": "0.121.0",
+              "db_built": "2026-11-03T04:00:00Z", "findings": []}
+
+    def scan(names, root=None, *, daemon, skipped):
+        assert names == ["nmap", "guard"]
+        skipped("nmap", "tool_not_installed: build folder nmap at 246e192e9c7e has no row in the manifest")
+        return [("guard", record)]
+
+    monkeypatch.setattr(imagescan, "scan", scan)
+    assert cli.main(["tools", "scan"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "nmap: not scanned: tool_not_installed: build folder nmap at 246e192e9c7e has no row in the manifest"
+    assert out[1].startswith("guard: knight-guard:" + "c" * 16)

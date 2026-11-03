@@ -273,14 +273,15 @@ def test_the_image_is_built_once_per_call_and_a_refusal_names_the_build(verified
     calls = []
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: calls.append(folder) or f"knight-{folder}:{len(calls)}")
     # The manifest holds the id the daemon gives each image under the tag it is readied as (GA-305a).
-    fakebackend.installed("crawler", tag="knight-{folder}:1")
-    fakebackend.installed("nmap", tag="knight-{folder}:2")
+    fakebackend.installed("nmap", tag="knight-{folder}:1")
+    fakebackend.installed("crawler", tag="knight-{folder}:2")
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "done", result.reasons
-    # The crawler's own image and nmap's, whose list scan resolves the crawl's hostname: each once.
-    assert calls == ["crawler", "nmap"] and "knight-crawler:1" in docker.calls[-1]
-    assert "-sL" in docker.calls[0] and "knight-nmap:2" in docker.calls[0]
+    # nmap's image, whose list scan resolves the crawl's hostname, then the crawler's own: each once. The resolver's
+    # comes first, so a third-party image is held against the manifest before an in-house one is built.
+    assert calls == ["nmap", "crawler"] and "knight-crawler:2" in docker.calls[-1]
+    assert "-sL" in docker.calls[0] and "knight-nmap:1" in docker.calls[0]
 
     def broken(folder, root=None, **_):
         raise images.ImageError("no")
@@ -396,7 +397,7 @@ def test_the_image_is_built_only_after_the_gate_says_yes(verified, home, docker,
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "done", result.reasons
-    assert order[:3] == ["gate", "build crawler", "build nmap"] and len(order) == 4  # the second gate check, after resolving
+    assert order[:3] == ["gate", "build nmap", "build crawler"] and len(order) == 4  # the second gate check, after resolving
 
 
 def test_a_failing_resolver_build_refuses_before_any_claim_or_container(verified, home, docker, allow_all, monkeypatch):
