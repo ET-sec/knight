@@ -2158,7 +2158,7 @@ def build_parser() -> argparse.ArgumentParser:
     tools_scan.add_argument("name", nargs="?", help="one build folder, such as zap (default: every image knight tools build builds)")
     tools_scan.set_defaults(func=_tools_scan)
     tools_install = tools_sub.add_parser("install", help="show the consent screen for every third-party tool Knight builds, record the answer in the tools chain, and install nothing without a yes")
-    tools_install.add_argument("--accept-lock", metavar="SHA256", help="consent without a terminal, to exactly the lock hash the screen shows")
+    tools_install.add_argument("--accept-lock", metavar="SHA256", help="in CI mode only, consent without a terminal to exactly the lock hash the screen shows")
     tools_install.set_defaults(func=_tools_install)
 
     assets_cmd = sub.add_parser("assets", help="show the asset inventory a run has built")

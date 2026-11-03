@@ -8,14 +8,21 @@ written with the audit chain's own entry format and hash rules under one reserve
 consent covers the lock hash it names and nothing else.
 
 No test here reaches the network: every fetch and build function fails the test if it is called.
+
+`--accept-lock` consents only in CI mode, as knight ci detects its job (ci.mode_refusal), only with the current lock
+hash exactly, only from a process that holds no run credential (the operator's command, never the run loop), and is
+recorded as "how": "flag" (owner answers of 2026-11-03, third set).
 """
 
+import ast
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
-from knight import audit, decision, images, paths, supply
+import anchorfix
+from knight import audit, credential, decision, images, paths, supply
 from test_supply_lock import copy_repo
 
 # The tools the screen lists, in catalog order, with each one's build folder, license and official source.
@@ -24,6 +31,41 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("zap", "zap", "Apache-2.0", "https://github.com/zaproxy/zaproxy"),
          ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"))
 ANSWER_KEYS = {"lock_sha256", "screen_sha256", "tools", "how", "pid"}
+SCOPE = {"engagement": "lab-001", "halted": False, "window": {"start": "2026-01-01T00:00:00Z", "end": "2099-01-01T00:00:00Z"}}
+
+
+@pytest.fixture(autouse=True)
+def _outside_github_actions(monkeypatch):
+    # Knight's own CI runs these tests inside a GitHub Actions job, whose event would otherwise reach ci.mode_refusal.
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+
+
+def github_job(monkeypatch, tmp_path, name="push", payload=None):
+    """The event a GitHub Actions job names: GITHUB_EVENT_NAME, and the payload file at GITHUB_EVENT_PATH."""
+    monkeypatch.setenv("GITHUB_EVENT_NAME", name)
+    path = tmp_path / "event.json"
+    path.write_text(json.dumps({} if payload is None else payload), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(path))
+
+
+def anchor_installed(monkeypatch, tmp_path, *, admin=False):
+    """A stand-in for the root-owned anchor that pins this test's home, with admin mode on or off."""
+    anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home(), admin="true" if admin else "false"))
+
+
+def holds_no_run_credential(monkeypatch):
+    """This process made no run credential: other tests in the same worker made theirs in their own homes."""
+    monkeypatch.setattr(credential, "_ISSUED", [], raising=False)
+
+
+@pytest.fixture
+def ci_mode(monkeypatch, tmp_path):
+    """CI mode as knight ci detects its job: a GitHub Actions push event, under an installed anchor with admin mode off,
+    in a process that made no run credential."""
+    github_job(monkeypatch, tmp_path)
+    anchor_installed(monkeypatch, tmp_path)
+    holds_no_run_credential(monkeypatch)
 
 
 @pytest.fixture
@@ -117,7 +159,7 @@ def test_the_screen_refuses_a_lock_that_breaks_its_pins(repo, no_install):
         supply.screen(repo)
 
 
-def test_the_tools_chain_verifies_with_audit_rules(no_install):
+def test_the_tools_chain_verifies_with_audit_rules(ci_mode, no_install):
     shown = supply.screen()
     first = supply.consent(at_terminal=True, confirm=lambda question: False, accept_lock=None, show=quiet)
     second = supply.consent(at_terminal=False, confirm=never, accept_lock=shown.lock_sha256, show=quiet)
@@ -176,7 +218,7 @@ def test_the_tools_chain_id_is_refused_as_an_engagement_id():
     assert not (paths.home() / "audit").exists()
 
 
-def test_a_consent_for_one_lock_does_not_install_another(repo, no_install):
+def test_a_consent_for_one_lock_does_not_install_another(repo, ci_mode, no_install):
     before = supply.screen(repo)
     entry = supply.consent(at_terminal=False, confirm=never, accept_lock=before.lock_sha256, show=quiet, root=repo)
     assert entry["kind"] == "tool_consent" and entry["data"]["lock_sha256"] == before.lock_sha256
@@ -233,3 +275,107 @@ def test_in_use_names_each_engagement_with_open_work_or_a_live_run_credential():
     chain = audit.chain_path("eng-old")
     chain.write_text(chain.read_text(encoding="utf-8").replace("efgh5678", "zzzz5678"), encoding="utf-8")
     assert any(line.startswith("engagement eng-old: its audit chain does not verify") for line in supply.in_use())
+
+
+# --- --accept-lock, owner answers of 2026-11-03, third set: each limit below is held by its own test ---------------
+
+
+@pytest.mark.parametrize("outside", ["no_github_job", "no_anchor", "admin_mode", "refused_event", "fork"])
+@pytest.mark.parametrize("at_terminal", [False, True], ids=["no_terminal", "terminal"])
+def test_accept_lock_refuses_outside_ci_mode(monkeypatch, tmp_path, no_install, outside, at_terminal):
+    # Limit (a). CI mode is what knight ci checks before it starts (ci.mode_refusal): a GitHub Actions job, named by
+    # GITHUB_EVENT_NAME, whose event knight ci runs under and that no fork made, under an installed anchor with admin
+    # mode off. Each case lacks one part, and the exact lock hash refuses, at a terminal too, recording nothing.
+    holds_no_run_credential(monkeypatch)
+    fork = {"pull_request": {"number": 7, "head": {"repo": {"full_name": "someone/app", "fork": True}},
+                             "base": {"repo": {"full_name": "example/app", "fork": False}}}}
+    if outside == "refused_event":
+        github_job(monkeypatch, tmp_path, "pull_request_target")
+    elif outside == "fork":
+        github_job(monkeypatch, tmp_path, "pull_request", fork)
+    elif outside != "no_github_job":
+        github_job(monkeypatch, tmp_path)
+    if outside != "no_anchor":
+        anchor_installed(monkeypatch, tmp_path, admin=outside == "admin_mode")
+    shown = supply.screen()
+    with pytest.raises(supply.ConsentError, match="only in CI mode") as refused:
+        supply.consent(at_terminal=at_terminal, confirm=never, accept_lock=shown.lock_sha256, show=quiet)
+    why = str(refused.value)
+    assert "--accept-lock" in why and "nothing was recorded or installed" in why, why
+    expected = {"no_github_job": "GITHUB_EVENT_NAME", "no_anchor": "no root-owned anchor", "admin_mode": "admin mode on",
+                "refused_event": "pull_request_target", "fork": "fork"}[outside]
+    assert expected in why, why
+    assert supply.tools_entries() == [] and not supply.tools_chain().exists()
+
+
+def test_accept_lock_takes_only_the_current_lock_hash_exactly(repo, ci_mode, no_install):
+    # Limit (b): the flag must equal the SHA-256 of the lock the checkout holds now, byte for byte. A stale hash, from
+    # before the nmap lock moved, refuses, and so do a prefix, a hash in upper or mixed case, and one with a space, a
+    # newline or one digit more; none records anything. The current hash records a consent for it.
+    before = supply.screen(repo)
+    lock = json.loads((repo / "nmap" / supply.LOCK).read_bytes())
+    lock["artifacts"][0]["size"] = 13_000_000
+    (repo / "nmap" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(lock))
+    current = supply.screen(repo).lock_sha256
+    assert current != before.lock_sha256 and current.upper() != current
+    letter = next(n for n, c in enumerate(current) if c.isalpha())
+    mixed = current[:letter] + current[letter].upper() + current[letter + 1:]
+    for given in (before.lock_sha256, current[:63], current[:12], current.upper(), mixed, f" {current}", f"{current}\n",
+                  f"{current}0"):
+        with pytest.raises(supply.ConsentError, match="--accept-lock"):
+            supply.consent(at_terminal=False, confirm=never, accept_lock=given, show=quiet, root=repo)
+        assert supply.tools_entries() == [], given
+    entry = supply.consent(at_terminal=False, confirm=never, accept_lock=current, show=quiet, root=repo)
+    assert entry["kind"] == "tool_consent" and entry["data"]["lock_sha256"] == current
+    assert supply.consented(entry, repo) == entry
+
+
+def test_accept_lock_is_recorded_as_how_flag_in_the_tools_chain(ci_mode, no_install):
+    # Limit (c): a consent by the flag is a tool_consent entry with "how": "flag", even with a terminal there, and
+    # nobody is asked.
+    shown = supply.screen()
+    entry = supply.consent(at_terminal=True, confirm=never, accept_lock=shown.lock_sha256, show=quiet)
+    assert entry["kind"] == "tool_consent" and entry["engagement"] == supply.TOOLS_CHAIN_ID
+    assert entry["data"]["how"] == "flag" and set(entry["data"]) == ANSWER_KEYS
+    assert entry["data"]["lock_sha256"] == shown.lock_sha256 and entry["data"]["screen_sha256"] == shown.screen_sha256
+    assert supply.tools_entries() == [entry] and audit.verify(supply.tools_chain()) == 1
+    assert supply.consented(entry) == entry
+
+
+def test_a_process_that_made_a_run_credential_never_consents_by_flag(monkeypatch, ci_mode, no_install):
+    # Limit (d): the run loop starts calls under a run credential (credential.RunCredential), so a process that made
+    # one is the loop's, and the flag consents only from an operator command, a process that made none. supply.in_use
+    # already refuses any install while a credential under the home is live; this rule holds by itself, so in_use is
+    # set aside here, and it holds after the credential is revoked and its run has ended.
+    shown = supply.screen()
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: SCOPE, SCOPE)
+    monkeypatch.setattr(supply, "in_use", lambda now=None: [])
+    for _ in range(2):
+        with pytest.raises(supply.ConsentError, match="only from an operator command") as refused:
+            supply.consent(at_terminal=False, confirm=never, accept_lock=shown.lock_sha256, show=quiet)
+        why = str(refused.value)
+        assert "run r1 of engagement lab-001" in why and "nothing was recorded or installed" in why, why
+        assert supply.tools_entries() == [] and not supply.tools_chain().exists()
+        cred.revoke("the run ended")
+        cred.end()
+    # A terminal yes in the same process is the person's own answer, and the flag is the only thing refused.
+    entry = supply.consent(at_terminal=True, confirm=lambda question: True, accept_lock=None, show=quiet)
+    assert entry["kind"] == "tool_consent" and entry["data"]["how"] == "terminal"
+
+
+def test_only_the_operator_command_hands_the_flag_to_consent():
+    # Limit (d): knight tools install (cli._tools_install) is the one caller of supply.consent and the one place that
+    # passes accept_lock, so no run loop, plan, dispatch or knight ci path can hand it a lock hash.
+    callers = set()
+    for path in sorted(Path(supply.__file__).parent.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for func in ast.walk(tree):
+            if not isinstance(func, ast.FunctionDef):
+                continue
+            for node in ast.walk(func):
+                if not isinstance(node, ast.Call):
+                    continue
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+                if name == "consent" or any(k.arg == "accept_lock" for k in node.keywords):
+                    callers.add((path.name, func.name))
+    assert callers == {("cli.py", "_tools_install")}, callers

@@ -130,6 +130,10 @@ The tests check the document against the official SARIF 2.1.0<!--fact:sarif_vers
 - The calls file, and for a pull request the diff file `git diff --name-only -z --no-renames` writes.
 - A SARIF path outside the Knight home. Uploading the file, and keeping or discarding the Knight home after the job, are the job's own steps; `knight ci` uploads nothing.
 
+## Consent to install the tools in CI mode
+
+`knight tools install --accept-lock <sha256>` consents to the tool lock without a terminal, and only in CI mode. Knight detects CI mode as `knight ci` detects the job it runs in (`src/knight/ci.py` `mode_refusal`): the process runs in a GitHub Actions job, which names its event in `GITHUB_EVENT_NAME`; the event is one `knight ci` runs under and comes from no fork; and the root-owned anchor is installed with admin mode off. The value must be the current lock hash exactly, so a stale hash, a prefix or a hash in another case refuses. The consent goes into the tools chain with `"how": "flag"`. A process that made a run credential runs the run loop and never takes the flag; only an operator command does. Outside CI mode the operator types yes at a terminal.
+
 ## What CI mode never does
 
 - Signs anything, or loads a private key to use it. It reads key files only to find a private key and refuse; a file it parses as a key, to tell what the file holds, is never used.

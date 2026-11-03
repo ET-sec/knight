@@ -1300,8 +1300,12 @@ def _keyring(key: bytes) -> bytes:
 # official source, its license, what its upstream signs and the identity Knight pins for it, its build folder and every
 # artifact the lock names. The screen ends with the lock hash, the SHA-256 of the canonical map of every lock entry it
 # shows, and its own SHA-256. At a terminal the answer is a typed yes; without one, only `--accept-lock` naming the lock
-# hash shown consents (plan, Stop and ask 8). `consent` records the answer, `tool_consent` or `tool_declined`, and an
-# install proceeds only on the newest answer being a consent for the lock hash the checkout holds then (`consented`).
+# hash shown consents (plan, Stop and ask 8). The flag consents only in CI mode, as knight ci detects its job
+# (ci.mode_refusal: a GitHub Actions job named by GITHUB_EVENT_NAME, for an event knight ci runs under and from no
+# fork, under an installed anchor with admin mode off), only with the current lock hash exactly, and only from an
+# operator command: never in a process that made a run credential (credential.issued_here), which is the run loop's.
+# `consent` records the answer, `tool_consent` or `tool_declined`, and an install proceeds only on the newest answer
+# being a consent for the lock hash the checkout holds then (`consented`).
 #
 # The answers go into the tools chain, `tools_chain`, beside the machine lock in the pinned Knight home. It is written
 # with the audit chain's own entry format, hash rules, lock and flushed write (audit.py `_entry`, `verified_entries`,
@@ -1449,10 +1453,10 @@ def consent(*, at_terminal: bool, confirm: Callable[[str], bool], accept_lock: s
             root: Path | None = None) -> dict[str, Any]:
     """Show the consent screen through `show`, take the answer, and record it in the tools chain; returns its entry.
 
-    It refuses first, asking nothing, while a tool may be in use (`in_use`). Then `accept_lock`, when given, must be
-    the lock hash shown, and records a consent with "how": "flag"; otherwise at a terminal `confirm` asks the person,
-    and a yes records `tool_consent` and anything else `tool_declined`, each with "how": "terminal". Without a
-    terminal and without `accept_lock` it refuses. Every refusal raises ConsentError and records nothing.
+    It refuses first, asking nothing, while a tool may be in use (`in_use`). Then `accept_lock`, when given, is refused
+    in a process that made a run credential and outside CI mode, must be the lock hash shown, and records a consent
+    with "how": "flag"; otherwise at a terminal `confirm` asks the person, and a yes records `tool_consent` and
+    anything else `tool_declined`, each with "how": "terminal". Without a terminal and without `accept_lock` it refuses. Every refusal raises ConsentError and records nothing.
     """
     busy = in_use()
     if busy:
@@ -1462,6 +1466,17 @@ def consent(*, at_terminal: bool, confirm: Callable[[str], bool], accept_lock: s
     shown = screen(root)
     show(shown.text)
     if accept_lock is not None:
+        from knight import ci, credential
+
+        made = credential.issued_here()
+        if made:
+            raise ConsentError("--accept-lock consents only from an operator command, and this process made the run "
+                               f"credential for {'; '.join(made)}, so it runs the run loop; nothing was recorded or "
+                               "installed")
+        outside = ci.mode_refusal(os.environ)
+        if outside:
+            raise ConsentError(f"--accept-lock consents only in CI mode, and this is not CI mode: {outside}; at a "
+                               "terminal, type yes instead; nothing was recorded or installed")
         if not SHA256.fullmatch(accept_lock):
             raise ConsentError("--accept-lock must be the lock hash the screen shows, 64 lower-case hexadecimal digits; "
                                "nothing was recorded or installed")

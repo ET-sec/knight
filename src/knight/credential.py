@@ -78,6 +78,17 @@ RENEW_RETRY_SECONDS = (1, 5, 15)
 TRANSIENT = (OSError, audit.LockTimeout)
 
 
+# Each run credential this process made, as "run <ids> of engagement <id>". A process that made one runs the run loop,
+# and supply.consent never takes --accept-lock from it: the flag consents only from an operator command (owner answers
+# of 2026-11-03, third set). It is never emptied, so a revoked, ended or expired credential still counts.
+_ISSUED: list[str] = []
+
+
+def issued_here() -> list[str]:
+    """Each run credential this process made or tried to make, revoked, ended and expired ones too."""
+    return list(_ISSUED)
+
+
 class CredentialError(Exception):
     """The run credential has expired or been revoked."""
 
@@ -139,6 +150,7 @@ class RunCredential:
         self.renewed_at = _now()
         # The seq of the chain entry that issued the credential in use; the next renewal counts refusals after it.
         self.issued_seq = -1
+        _ISSUED.append(f"run {self.run_id} of engagement {engagement}")
         self._issue("issue")
 
     def _issue(self, kind: str, check: Callable[[list[dict[str, Any]]], str | None] | None = None) -> None:

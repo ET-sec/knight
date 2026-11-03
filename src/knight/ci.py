@@ -328,6 +328,28 @@ def event_refusal(environ: Mapping[str, str]) -> str | None:
     return None
 
 
+def mode_refusal(environ: Mapping[str, str]) -> str | None:
+    """Why this process is not in CI mode; None when it is. supply.consent asks it before `--accept-lock` consents.
+
+    CI mode is detected as knight ci detects the job it runs in, from what `preflight` reads and nothing more: a GitHub
+    Actions job, which names its event in GITHUB_EVENT_NAME, for an event `event_refusal` accepts (one in
+    ALLOWED_EVENTS, from no fork), under an installed root-owned anchor with admin mode off."""
+    if environ.get("GITHUB_EVENT_NAME") is None:
+        return "GITHUB_EVENT_NAME is not set, so this is no GitHub Actions job"
+    why = event_refusal(environ)
+    if why:
+        return why
+    try:
+        found = anchor.load()
+    except anchor.AnchorError as exc:
+        return f"the root-owned anchor cannot be trusted: {exc}"
+    if found is None:
+        return f"no root-owned anchor is installed at {anchor.anchor_path()}"
+    if found.admin:
+        return f"the anchor at {found.path} has admin mode on"
+    return None
+
+
 def notes(path: Path | None) -> report.Notes:
     """The notes file when given, else `NOTES`, checked against the notes schema either way."""
     if path is not None:

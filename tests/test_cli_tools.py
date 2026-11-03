@@ -1,7 +1,7 @@
 """`knight tools install`: the consent screen at the command line, and every way it installs nothing.
 
 At a terminal the person types yes; without one only `--accept-lock <sha256>` naming the lock hash the screen shows
-consents. A no is recorded in the tools chain, and nothing is fetched, built or written to the machine lock without a
+consents, and only in CI mode (tests/test_supply_consent.py holds each limit of the flag). A no is recorded in the tools chain, and nothing is fetched, built or written to the machine lock without a
 yes; a yes hands the consent to the install (tests/test_supply_install.py). While any engagement under the home has
 open work or a run credential not yet expired, the command refuses before it asks, naming the engagement, and tries
 nothing again later.
@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from knight import audit, cli, supply
-from test_supply_consent import ANSWER_KEYS, no_install  # noqa: F401 - a fixture, used by name
+from test_supply_consent import ANSWER_KEYS, _outside_github_actions, ci_mode, holds_no_run_credential, no_install  # noqa: F401 - fixtures, used by name
 
 
 @pytest.fixture
@@ -115,7 +115,7 @@ def test_a_yes_at_a_terminal_is_recorded_as_tool_consent(monkeypatch, capsys, te
     assert "naabu 2.7.0: not installed, at the build stage: cannot build naabu: no network" in capsys.readouterr().out
 
 
-def test_accept_lock_with_another_hash_refuses(monkeypatch, capsys, no_terminal, no_install):
+def test_accept_lock_with_another_hash_refuses(monkeypatch, capsys, no_terminal, ci_mode, no_install):
     shown = supply.screen()
     other = "0" * 64
     assert cli.main(["tools", "install", "--accept-lock", other]) == 2
@@ -133,6 +133,20 @@ def test_accept_lock_with_another_hash_refuses(monkeypatch, capsys, no_terminal,
     (entry,) = supply.tools_entries()
     assert entry["kind"] == "tool_consent" and entry["data"]["how"] == "flag"
     assert given == [entry]
+
+
+def test_accept_lock_outside_ci_mode_refuses_at_the_command(monkeypatch, capsys, no_terminal, no_install):
+    # Owner answers of 2026-11-03, third set, limit (a), at the operator's command: outside CI mode the exact lock hash
+    # shown refuses with exit 2, the screen still shown, and nothing is recorded or installed. Other tests in this
+    # worker made run credentials, so the registry is emptied first to reach the CI mode check.
+    holds_no_run_credential(monkeypatch)
+    shown = supply.screen()
+    assert cli.main(["tools", "install", "--accept-lock", shown.lock_sha256]) == 2
+    out, err = capsys.readouterr()
+    assert shown.text in out
+    assert "--accept-lock consents only in CI mode" in err and "GITHUB_EVENT_NAME" in err, err
+    assert supply.tools_entries() == []
+    nothing_installed()
 
 
 def test_install_without_a_terminal_or_accept_lock_refuses(capsys, no_terminal, no_install):

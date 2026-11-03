@@ -114,8 +114,9 @@ def never(question: str) -> bool:
 
 
 def consent(repo: Path) -> dict:
-    return supply.consent(at_terminal=False, confirm=never, accept_lock=supply.screen(repo).lock_sha256,
-                          show=lambda text: None, root=repo)
+    """A yes typed at a terminal; tests/test_supply_consent.py holds the flag, which only CI mode takes."""
+    return supply.consent(at_terminal=True, confirm=lambda question: True, accept_lock=None, show=lambda text: None,
+                          root=repo)
 
 
 def install(repo: Path) -> dict[str, dict]:
