@@ -434,15 +434,19 @@ def test_a_started_row_with_no_start_in_the_chain_is_abandoned_and_not_counted_a
         assert [e["data"]["count"] for e in sched("requeue")] == [1]
 
 
-def test_a_restart_over_a_closed_engagements_rows_holds_it_and_appends_nothing(monkeypatch, signed):
+# Each layer that tells a closed engagement alone, then both as knight close leaves them: its marker, its entry.
+@pytest.mark.parametrize("layers", [("marker", "entry"), ("marker",), ("entry",)])
+def test_a_restart_over_a_closed_engagements_rows_holds_it_and_appends_nothing(monkeypatch, signed, layers):
     monkeypatch.setattr(reconcile, "reconcile", lambda *a, **k: pytest.fail("reconcile ran on a closed engagement"))
     ids = admitted(signed, kf.calls(3))
     with writer() as store:
         assert store.lease(ids[0], 1)
-    audit.append(ENG, audit.CLOSED, {"shred": {"status": "complete"}})
-    marker = audit.closed_path(ENG)
-    paths.private_dir(marker.parent)
-    marker.write_text("", encoding="utf-8")
+    if "entry" in layers:
+        audit.append(ENG, audit.CLOSED, {"shred": {"status": "complete"}})
+    if "marker" in layers:
+        marker = audit.closed_path(ENG)
+        paths.private_dir(marker.parent)
+        marker.write_text("", encoding="utf-8")
     chain = audit.chain_path(ENG).read_bytes()
     before = stored()
     with kf.running() as daemon:

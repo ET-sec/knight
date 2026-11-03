@@ -288,9 +288,11 @@ class Control(intake.Intake):
             self._handled.add(nonce)
         data = {"op": "pause", "client": {"kind": flag["client"], "pid": flag["pid"]}, "reason": flag["reason"],
                 "nonce": nonce}
+        # A closed engagement stays held and its chain takes nothing more: its marker alone tells it, as its entry does.
+        if audit.closed_path(engagement).exists():
+            return
         try:
             entries = audit.entries(engagement)
-            # A closed engagement stays held and its chain takes nothing more.
             if audit.closed_entry(entries) is not None or any(
                     e.get("kind") == commitsvc.SCHED and isinstance(e.get("data"), dict) and e["data"].get("op") == "pause"
                     and e["data"].get("nonce") == nonce for e in entries):
