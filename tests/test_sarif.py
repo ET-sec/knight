@@ -20,7 +20,8 @@ import sealed
 import yaml
 
 from knight import audit, findings, parse, report, run, scope
-from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, csp_at_root, replay, verdict
+from knight.verify import web
+from test_findings import APPROVED, ENGAGEMENT, SCAN, VERIFIER, ZAP_JUICE_SHOP, csp_at_root, replay, request_of, verdict
 from test_report import EXAMPLE, HOSTILE, NOTES, keys, refused_call, scan_session_values, signed, verified_csp  # noqa: F401 - fixtures
 from test_run import home  # noqa: F401 - fixture
 from test_zap import CANARIES
@@ -277,12 +278,18 @@ def metadata_only(doc, found, named):
     for word in (*CANARIES, "{loot:", "L-0123456789ab", "jsessionid", APPROVED, "offscope.lab.test", "decoy.lab.test", "/rest/user/login",
                  "not in scope", "refused for the test", "example.com", "lab-001"):
         assert word.lower() not in text.lower(), word
-    # Every place a result names is the scope's target and a path, with no query.
+    # Every place a result names is the scope's target and a path, with no query. Each character of the URI is one RFC 3986
+    # lets a path carry unencoded (sarif.URI_SAFE), or a bracket around an IPv6 literal host, and each percent sign starts
+    # an encoded octet.
     for r in results(doc):
         for loc in r.get("locations", []):
             if "physicalLocation" in loc:
-                uri = urlsplit(loc["physicalLocation"]["artifactLocation"]["uri"])
+                raw = loc["physicalLocation"]["artifactLocation"]["uri"]
+                uri = urlsplit(raw)
                 assert uri.hostname in named and not uri.query and not uri.fragment and uri.path.startswith("/")
+                brackets = {"[", "]"} if uri.netloc.startswith("[") else set()
+                assert set(raw) <= sarif().URI_SAFE | brackets, raw
+                assert not re.search(r"%(?![0-9A-F]{2})", raw), raw
             for logical in loc.get("logicalLocations", []):
                 assert logical["fullyQualifiedName"] in named
     # A finding result's properties are the hashes and the verdict result, nothing else.
@@ -296,6 +303,77 @@ def test_a_result_carries_no_evidence_body_secret_or_address_beyond_the_scope_ta
     assert [r["kind"] for r in finding_results(doc)] == ["fail", "open"]
     metadata_only(doc, found, scope.verify(*signed)["targets"])
     assert of(doc, cors)["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "http://juice-shop.lab.test:3000/"
+
+
+def odd_path_scan(paths):
+    """A ZAP baseline whose CSP alerts move from each path `paths` keys to the path it maps to; the candidates they make, in order."""
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    for was, now in paths.items():
+        (moved,) = [a for a in alerts if a["plugin_id"] == 10038 and a["path"] == was]
+        moved["path"] = now
+    run.write_record(run.Result("done", {**SCAN, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    found = {g["location"]["path"]: g for g in findings.collect(ENGAGEMENT) if g["standards"]["zap_plugin_id"] == 10038}
+    return [found[now] for now in paths.values()]
+
+
+def not_resent(f, why):
+    """The inconclusive verdict knight verify records with no replay entry, for a finding it will not resend."""
+    return audit.append(ENGAGEMENT, "finding_replay_inconclusive", {
+        "finding": f["id"], "replay_entry": None, "run_id": None, "record": None, "record_sha256": None, "evidence_sha256": None,
+        "request": request_of(f), "criteria": web.judge(f, []).criteria, "met": [], "result": "inconclusive",
+        "reason": why, "table_sha256": web.table().sha256, "by": dict(VERIFIER)})
+
+
+def test_a_location_path_stops_before_a_query_fragment_path_parameter_or_loot_handle(home, signed):
+    # No fixture reached the path redaction. ZAP's parser percent-encodes a space and a non-ASCII
+    # character and keeps a path parameter and a query.
+    encoded = parse._zap_location("http://juice-shop.lab.test:3000/café menu/a;jsessionid=abc/b?q=1", "test")["path"]
+    assert encoded == "/caf%C3%A9%20menu/a;jsessionid=abc/b?q=1"
+    # One path in that form also holds a loot handle, a query, a fragment and a path parameter after it; another a path
+    # parameter first. The order keeps the scrubber off both paths: a handle's text followed by `;name=value` reads to it
+    # as a cookie header, so the parameter value here stays shorter than a secret.
+    held, param = f"/caf%C3%A9%20menu/{HELD}/a?q=1#f;jsessionid=abc", "/ftp/a;jsessionid=abc/b?q=1#f"
+    f, g = odd_path_scan({"/ftp/eastere.gg": held, "/ftp/coupons_2013.md.bak": param})
+    # Knight will not resend a secret, so knight verify records an inconclusive verdict with no replay entry: an open result.
+    not_resent(f, f"the finding holds a secret in its path, {held}")
+    not_resent(g, f"the replay call was halted, at {param}")
+    doc = document(signed)
+    uris = {x["location"]["path"]: of(doc, x)["locations"] for x in (f, g)}
+    assert uris == {held: [{"physicalLocation": {"artifactLocation": {"uri": "http://juice-shop.lab.test:3000/caf%C3%A9%20menu/"}}}],
+                    param: [{"physicalLocation": {"artifactLocation": {"uri": "http://juice-shop.lab.test:3000/ftp/a"}}}]}
+    assert [of(doc, x)["kind"] for x in (f, g)] == ["open", "open"]
+    metadata_only(doc, findings.collect(ENGAGEMENT), scope.verify(*signed)["targets"])
+    for word in ("q=1", "#f", "%7B", "loot"):
+        assert word not in json.dumps(doc), word
+    # B2: the redaction check refuses a URI that holds a character RFC 3986 does not let a path carry unencoded, or a
+    # percent sign that starts no encoded octet, though such a URI names the scope's target with no query.
+    for bad in ("/a b", "/{x}", "/café", "/a%2", "/a%zz"):
+        broken = copy.deepcopy(doc)
+        of(broken, g)["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] = f"http://juice-shop.lab.test:3000{bad}"
+        with pytest.raises(AssertionError):
+            metadata_only(broken, findings.collect(ENGAGEMENT), scope.verify(*signed)["targets"])
+
+
+@pytest.mark.parametrize(("path", "shown"), [
+    ("/a b/c", "/a%20b/c"),
+    ("/café/x", "/caf%C3%A9/x"),
+    ("/x/y?q=1/z", "/x/y"),
+    ("/x/y#f/z", "/x/y"),
+    ("/x/y;jsessionid=abc/z", "/x/y"),
+    (f"/x/{HELD}/z", "/x/"),
+    (f"/x{HELD}", "/"),
+    ("/a%2Fb/c", "/a%2Fb/c"),
+    ("/a\"<b>`{c}|d\\e^", "/a%22%3Cb%3E%60%7Bc%7D%7Cd%5Ce%5E"),
+    ("x", "/x"),
+])
+def test_each_path_stop_and_each_unsafe_character(path, shown):
+    # Each cut on its own, and the encoding of a character a finding schema forbids, as a second line behind it. A percent
+    # sign the parser wrote stays, so an encoded octet is never encoded twice.
+    assert sarif()._path(path) == shown
+    assert set(shown) <= sarif().URI_SAFE
 
 
 def test_the_primary_fingerprint_is_stable_across_runs_and_engagements(home, tmp_path, keys, signed):
