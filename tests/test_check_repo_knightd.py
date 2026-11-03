@@ -8,6 +8,7 @@ a call, a reference, an import of the name or an alias of the module, and no mod
 is left alone. Tests are not checked: they open writers of their own in their own homes.
 """
 
+import argparse
 import importlib.util
 import sys
 from pathlib import Path
@@ -84,3 +85,28 @@ def test_the_repository_keeps_knightd_writes_in_the_commit_service():
     errors: list[str] = []
     load().check_knightd_writers(errors)
     assert errors == []
+
+
+def test_check_repo_runs_the_knightd_writer_check(tmp_path, capsys):
+    mod = load()
+    # Every other check stands down, so the one error printed is this check's.
+    for name in [n for n in vars(mod) if n.startswith("check_") and n != "check_knightd_writers"]:
+        setattr(mod, name, lambda *args, **kwargs: None)
+    mod.ROOT = tmp_path
+    gitrepo.init(tmp_path)
+    (tmp_path / "src/knight").mkdir(parents=True)
+    (tmp_path / "src/knight/knightd.py").write_text('from knight import audit\n\naudit.append("e", "sched", {})\n')
+    gitrepo.stage(tmp_path, "src/knight/knightd.py")
+    args = argparse.Namespace(record_renders=False, strict_freshness=False)
+    assert mod.run(args) == 1
+    out = capsys.readouterr().out
+    assert f"error: src/knight/knightd.py:3: {WRITE.format(what='reaches audit.append')}" in out.splitlines()
+    assert "1 errors, 0 warnings" in out
+
+
+def test_queuestore_itself_opening_the_queue_to_write_fails(tmp_path):
+    files = {
+        "src/knight/queuestore.py": ("class SqliteQueue:\n    def __init__(self, path, writer=False):\n        pass\n\n\n"
+                                     "SqliteQueue(p)\nSqliteQueue(p, writer=True)\n"),
+    }
+    assert checked(tmp_path, files) == [f"src/knight/queuestore.py:7: {QUEUE}"]
