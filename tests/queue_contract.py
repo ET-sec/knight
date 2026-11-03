@@ -256,3 +256,24 @@ class QueueContract:
         assert not store.admit_seq(sub.sub_id, 42)
         assert not store.admit_seq("no-such-submission", 1)
         assert store.submission(sub.sub_id).admit_seq == 41  # type: ignore[union-attr]
+
+    def test_withdraw_removes_a_submission_whose_admit_entry_is_not_recorded(self) -> None:
+        # The commit service takes back a submission whose admit entry could not be written.
+        store = self.make()
+        keep, kept = self.admitted(store, 2)
+        sub = submission()
+        assert store.enqueue(sub, rows(sub, 4), cap=6) == 4
+        assert store.withdraw(sub.sub_id)
+        assert store.submission(sub.sub_id) is None
+        assert [r.call_id for r in store.rows()] == [r.call_id for r in kept]
+        assert store.counts(ENGAGEMENT)["queued"] == 2
+        # The rows it held count against the cap no more.
+        again = submission()
+        assert store.enqueue(again, rows(again, 4), cap=6) == 4
+        # Nothing is taken back once its admit entry is recorded, once a row has left queued, or when it is unknown.
+        assert store.admit_seq(keep.sub_id, 7)
+        assert not store.withdraw(keep.sub_id)
+        assert store.lease(store.rows()[-1].call_id, 1)
+        assert not store.withdraw(again.sub_id)
+        assert not store.withdraw("no-such-submission")
+        assert store.counts(ENGAGEMENT)["queued"] + store.counts(ENGAGEMENT)["leased"] == 6

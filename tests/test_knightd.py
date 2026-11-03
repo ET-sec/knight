@@ -1,0 +1,280 @@
+"""One knightd per Knight home: the lock, the epoch, the clean environment and the daemon's life.
+
+knightd takes `flock` on `$KNIGHT_HOME/run/knightd.pid` for the whole of its life and writes its pid and its start
+time there, so a second one refuses naming the first. Its commit service takes a new epoch at start, and the first
+entry knightd writes to an engagement in an epoch is `knightd_start`. It refuses a run folder other users can write,
+checks the edition before anything else, exits once idle, and stops on a signal. The environment it is started with
+is built from nothing the caller's environment holds but nothing (`clean_env`).
+
+Every test runs knightd in this process, on the test's own home, and returns only once it has stopped: no process,
+socket or file is left behind. The queue's Time Machine exclusion is pointed at None, as in tests/test_queuestore.py.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import pwd
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import knight
+from knight import audit, commitsvc, knightd, paths, queuestore
+
+pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
+
+ROOT = Path(__file__).resolve().parents[1]
+CLIENT = {"kind": "operator", "pid": 4242}
+
+
+@pytest.fixture(autouse=True)
+def _no_time_machine(monkeypatch):
+    monkeypatch.setattr(queuestore, "TMUTIL", None)
+
+
+def epoch_stored() -> str:
+    db = sqlite3.connect(queuestore.queue_path().absolute().as_uri() + "?mode=ro", uri=True)
+    try:
+        return str(db.execute("SELECT value FROM meta WHERE key = 'epoch'").fetchone()[0])
+    finally:
+        db.close()
+
+
+def test_a_second_knightd_refuses_on_the_lock(capsys):
+    folder = knightd.run_dir()
+    held = knightd.lock(folder)
+    try:
+        written = json.loads((folder / "knightd.pid").read_text())
+        assert written == {"pid": os.getpid(), "started": knightd.process_started(os.getpid())}
+        assert written["started"] is not None and time.time() - 86_400 * 30 < written["started"] <= time.time()
+        assert stat.S_IMODE((folder / "knightd.pid").stat().st_mode) == 0o600
+        assert knightd.main([]) == 2
+        err = capsys.readouterr().err
+        assert f"pid {os.getpid()}" in err and "knightd already runs" in err
+        # The second one stopped at the lock: it took no epoch and opened no queue.
+        assert not queuestore.queue_path().exists()
+        assert json.loads((folder / "knightd.pid").read_text()) == written
+    finally:
+        held.release()
+    # Released, the lock is free again.
+    knightd.lock(folder).release()
+
+
+def test_start_takes_a_new_epoch_and_records_it_once_per_engagement():
+    first = knightd.start()
+    try:
+        assert first.epoch == 1
+        for engagement in ("eng-a", "eng-a", "eng-b"):
+            first.commit.record(engagement, {"op": "pause", "client": CLIENT, "reason": "drill"})
+    finally:
+        first.close()
+    second = knightd.start()
+    try:
+        assert second.epoch == 2
+        second.commit.record("eng-a", {"op": "continue", "client": CLIENT, "presence": "terminal"})
+    finally:
+        second.close()
+    assert epoch_stored() == "2"
+    a = audit.entries("eng-a")
+    assert [e["kind"] for e in a] == ["knightd_start", "sched", "sched", "knightd_start", "sched"]
+    assert a[0]["data"] == {"epoch": 1, "pid": os.getpid()} and a[3]["data"] == {"epoch": 2, "pid": os.getpid()}
+    b = audit.entries("eng-b")
+    assert [e["kind"] for e in b] == ["knightd_start", "sched"] and b[0]["data"] == {"epoch": 1, "pid": os.getpid()}
+    # Each start held the lock until it closed.
+    knightd.lock(knightd.run_dir()).release()
+
+
+PLANTED = {
+    "DOCKER_HOST": "tcp://192.0.2.10:2375",
+    "KNIGHT_ADMIN_MODE": "1",
+    "DIRENV_DIR": "-/planted/project",
+    "DIRENV_DIFF": "planted-diff",
+    "DYLD_INSERT_LIBRARIES": "/planted/lib.dylib",
+    "LD_PRELOAD": "/planted/lib.so",
+    "PYTHONSTARTUP": "/planted/startup.py",
+}
+
+
+def test_knightd_gets_only_its_own_environment(monkeypatch, tmp_path):
+    planted_path = str(tmp_path / "planted-python-path")
+    for name, value in {**PLANTED, "PYTHONPATH": planted_path, "HOME": str(tmp_path / "planted-home"),
+                        "TMPDIR": str(tmp_path / "planted-tmp"), "PATH": f"{tmp_path}/planted-bin:/usr/bin"}.items():
+        monkeypatch.setenv(name, value)
+    home = paths.home()
+    env = knightd.clean_env(home)
+    assert set(env) == {"HOME", "PATH", "TMPDIR", "LANG", "KNIGHT_HOME", "PYTHONPATH"}
+    assert env["HOME"] == pwd.getpwuid(os.geteuid()).pw_dir
+    assert env["PATH"] == f"/usr/bin:/bin:/usr/sbin:/sbin:{Path(sys.executable).parent}"
+    assert env["LANG"] == "C.UTF-8"
+    assert env["KNIGHT_HOME"] == str(home.absolute()) and Path(env["KNIGHT_HOME"]).is_absolute()
+    # This session runs Knight from this tree, so PYTHONPATH is its src folder, never the caller's.
+    assert env["PYTHONPATH"] == str(ROOT / "src")
+    tmp = Path(env["TMPDIR"])
+    assert tmp.is_dir() and tmp.stat().st_uid == os.geteuid() and "planted" not in env["TMPDIR"]
+    assert not any("planted" in value for value in env.values())
+    # A child started with it holds none of the parent's variables. macOS adds __CF_USER_TEXT_ENCODING to every
+    # process and Python its locale coercion; neither comes from the parent.
+    shown = subprocess.run([sys.executable, "-I", "-c", "import json, os; print(json.dumps(dict(os.environ)))"], env=env,
+                           capture_output=True, text=True, timeout=60, check=True)
+    child = json.loads(shown.stdout)
+    assert {name: child.get(name) for name in env} == env
+    assert set(child) - set(env) <= {"__CF_USER_TEXT_ENCODING", "LC_CTYPE"}
+    assert not set(child) & set(PLANTED)
+
+
+def test_pythonpath_passes_only_from_a_source_tree(tmp_path):
+    home = paths.home()
+    tree = tmp_path / "tree" / "src" / "knight"
+    tree.mkdir(parents=True)
+    assert knightd.clean_env(home, package=tree)["PYTHONPATH"] == str(tree.parent.resolve())
+    installed = tmp_path / "venv" / "lib" / "python3.12" / "site-packages" / "knight"
+    installed.mkdir(parents=True)
+    assert "PYTHONPATH" not in knightd.clean_env(home, package=installed)
+    # The default is where the running knight package sits.
+    assert knightd.clean_env(home)["PYTHONPATH"] == str(Path(knight.__file__).resolve().parent.parent)
+
+
+def test_a_shared_run_folder_refuses_to_start(capsys, monkeypatch, tmp_path):
+    folder = paths.private_dir(paths.home() / "run")
+    folder.chmod(0o770)
+    assert knightd.main([]) == 2
+    err = capsys.readouterr().err
+    assert str(folder) in err and "other users can write" in err
+    assert not (folder / "knightd.pid").exists() and not queuestore.queue_path().exists()
+    folder.chmod(0o700)
+    # A run folder another user owns, or a link in its place, refuses too.
+    with monkeypatch.context() as other:
+        other.setattr(knightd.os, "geteuid", lambda: os.getuid() + 1)
+        with pytest.raises(knightd.KnightdError, match="owned by"):
+            knightd.run_dir()
+    folder.rmdir()
+    elsewhere = paths.private_dir(tmp_path / "elsewhere")
+    folder.symlink_to(elsewhere)
+    with pytest.raises(knightd.KnightdError, match="not a folder"):
+        knightd.run_dir()
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_an_idle_knightd_exits_and_releases_its_lock(monkeypatch, capsys):
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 0.3)
+    monkeypatch.setattr(knightd, "POLL_SECONDS", 0.05)
+    began = time.monotonic()
+    assert knightd.main([]) == 0
+    assert 0.3 <= time.monotonic() - began < 20
+    assert "idle" in capsys.readouterr().err
+    assert epoch_stored() == "1"
+    # The lock is free, and no thread of the daemon is left.
+    knightd.lock(knightd.run_dir()).release()
+    assert not [t for t in threading.enumerate() if t.name == commitsvc.THREAD]
+
+
+def test_knightd_checks_the_edition_at_start(capsys):
+    home = paths.home()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "knight.toml").write_text('mode = "team"\n')
+    assert knightd.main([]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("refuse: ") and "mode 'team' is not built" in err
+    assert not (home / "run").exists() and not queuestore.queue_path().exists()
+
+
+def unfinished_row() -> None:
+    """One queued row in the queue, so knightd is never idle."""
+    store = queuestore.SqliteQueue(queuestore.queue_path(), writer=True)
+    try:
+        sub = queuestore.Submission(sub_id="s1", engagement="eng-a", run_ids=("r1",), scope_path="/s.yaml", pub_path="/s.pub",
+                                    batch_path=None, workers=1, per_target=1, client_kind="operator", payload_sha256="0" * 64,
+                                    admitted_at="2026-11-03T00:00:00+00:00")
+        row = queuestore.Row(call_id="a" * 32, sub_id="s1", idx=0, engagement="eng-a", run_id="r1", lane="recon",
+                             tool="nmap", rank=1, payload=b"{}")
+        assert store.enqueue(sub, [row], cap=10) == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
+def test_a_signal_stops_knightd_with_0_and_keeps_its_queue(monkeypatch, signum):
+    """A queued row keeps knightd from idling, so only the signal ends it. The test's own handler stands in for
+    pytest's while knightd runs, so a signal that came after knightd had put it back would land there."""
+    unfinished_row()
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 0.05)
+    monkeypatch.setattr(knightd, "POLL_SECONDS", 0.05)
+    exits: list[int] = []
+    monkeypatch.setattr(knightd, "_exit_now", exits.append)
+    late: list[int] = []
+    pid_file = paths.home() / "run" / "knightd.pid"
+    sent: list[int] = []
+
+    def send() -> None:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if pid_file.exists() and pid_file.read_text():
+                # Well past the idle time, so a knightd that idled out would already have returned.
+                time.sleep(0.5)
+                sent.append(signum)
+                os.kill(os.getpid(), signum)
+                return
+            time.sleep(0.01)
+
+    def mine(n: int, _frame: object) -> None:
+        late.append(n)
+
+    previous = signal.signal(signum, mine)
+    try:
+        sender = threading.Thread(target=send, name="signal-sender")
+        sender.start()
+        try:
+            assert knightd.main([]) == 0
+        finally:
+            sender.join(30)
+        assert sent == [signum] and exits == [] and late == []
+        assert signal.getsignal(signum) is mine
+    finally:
+        signal.signal(signum, previous)
+    knightd.lock(knightd.run_dir()).release()
+    reader = queuestore.SqliteQueue(queuestore.queue_path())
+    try:
+        assert reader.counts("eng-a")["queued"] == 1
+    finally:
+        reader.close()
+
+
+def test_a_second_signal_exits_at_once(monkeypatch):
+    exits: list[int] = []
+    monkeypatch.setattr(knightd, "_exit_now", exits.append)
+    daemon = knightd.start()
+    try:
+        daemon.signalled(signal.SIGTERM, None)
+        assert daemon.stopping.is_set() and exits == []
+        daemon.signalled(signal.SIGHUP, None)
+        assert exits == [knightd.EXIT_AT_ONCE]
+        # Stopping, it no longer waits to be idle.
+        assert daemon.serve() == 0
+    finally:
+        daemon.close()
+
+
+def test_knightd_reads_no_variable_from_its_environment():
+    """knightd takes KNIGHT_HOME through paths.home and reads nothing else from its environment (decision B10)."""
+    for name in ("knightd.py", "commitsvc.py"):
+        tree = ast.parse((ROOT / "src" / "knight" / name).read_text(encoding="utf-8"))
+        reads = [node.lineno for node in ast.walk(tree)
+                 if (isinstance(node, ast.Attribute) and node.attr in ("environ", "environb", "getenv", "getenvb", "putenv"))
+                 or (isinstance(node, ast.Name) and node.id in ("environ", "getenv"))]
+        assert reads == [], f"{name} reads its environment at lines {reads}"
+
+
+def test_the_process_start_time_of_a_process_that_is_gone_is_none():
+    child = subprocess.Popen([sys.executable, "-I", "-c", "pass"])
+    child.wait(timeout=60)
+    assert knightd.process_started(child.pid) is None
+    assert knightd.process_started(os.getpid()) == knightd.process_started(os.getpid())

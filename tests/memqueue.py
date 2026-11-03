@@ -110,6 +110,17 @@ class MemQueue:
         with self._lock:
             return self._subs.get(sub_id)
 
+    def withdraw(self, sub_id: str) -> bool:
+        with self._lock:
+            sub = self._subs.get(sub_id)
+            mine = [r for r in self._calls.values() if r.sub_id == sub_id]
+            if sub is None or sub.admit_seq is not None or any(r.state != "queued" for r in mine):
+                return False
+            for row in mine:
+                del self._calls[row.call_id]
+            del self._subs[sub_id]
+            return True
+
     def _ordered(self) -> list[Row]:
         """Rows in the order their submissions were admitted, each submission's by index."""
         order = {sub_id: n for n, sub_id in enumerate(self._subs)}

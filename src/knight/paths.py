@@ -4,10 +4,12 @@
 `knight anchor` commands call it: every module takes the home from `home`,
 directly or through `passkey.home` and `approval.default_ledger`, and
 `scripts/check_repo.py` `check_home_reads` refuses a read in any other module
-under src/knight. With the root-owned anchor installed (anchor.py), the home
-is the state folder it pins: `home` refuses another. Two callers ask it not
-to (`strict=False`): the kill switch, and daemons.py `config_path`, which the
-halt's sweep shares with every caller that reads the docker settings.
+under src/knight. `home_env` names the variable for a process Knight starts
+(knightd.py `clean_env`), so that name too is written only here. With the
+root-owned anchor installed (anchor.py), the home is the state folder it
+pins: `home` refuses another. Two callers ask it not to (`strict=False`):
+the kill switch, and daemons.py `config_path`, which the halt's sweep shares
+with every caller that reads the docker settings.
 
 Engagement and run ids become folder and file names, so every module that
 reads or writes by id checks it with `safe_id`: letters, digits, dot, dash
@@ -38,6 +40,11 @@ def named_home() -> Path:
     anchor pins, read it; every folder Knight keeps state in comes from `home`.
     """
     return Path(os.environ.get("KNIGHT_HOME", Path.home() / ".knight"))
+
+
+def home_env(home: Path) -> dict[str, str]:
+    """The environment entry that names `home`, as an absolute path, as the Knight home of a process Knight starts."""
+    return {"KNIGHT_HOME": str(Path(home).absolute())}
 
 
 def home(strict: bool = True) -> Path:

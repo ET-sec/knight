@@ -1,0 +1,237 @@
+"""knightd's commit service: one thread, `knightd-commit`, is the only writer of queue.db and of
+every chain entry knightd writes itself (`sched` and `knightd_start`).
+
+Every other knightd thread hands the service a request and waits for its answer. An admission inserts the submission
+and its rows, then appends one `sched` admit entry, then records that entry's sequence; when the entry cannot be
+written the rows are taken back and the answer is a refusal of class infra_transient. A refusal writes one `sched`
+entry and no row. No `sched` entry names a target or lists the calls, so each stays under 16 KiB (kibibytes) however
+large the submission.
+
+The queue file lives in each test's own Knight home. Its writer asks Time Machine to leave it out of backups, so
+every test here points `queuestore.TMUTIL` at None, as tests/test_queuestore.py does.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import threading
+from typing import Any
+
+import pytest
+
+import memqueue
+from knight import audit, cli, commitsvc, decision, failure, graph, queuestore, report
+from knight.commitsvc import CommitService
+from knight.queuestore import Row, SqliteQueue, Submission
+
+pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
+
+ENGAGEMENT = "eng-commit"
+CLIENT = {"kind": "operator", "pid": 4242}
+TARGETS = ("198.51.100.23", "web.example.test")
+STORE_WRITES = ("enqueue", "lease", "transition", "requeue_older", "bump_epoch", "admit_seq", "withdraw")
+
+
+@pytest.fixture(autouse=True)
+def _no_time_machine(monkeypatch):
+    monkeypatch.setattr(queuestore, "TMUTIL", None)
+
+
+@pytest.fixture
+def service():
+    svc = CommitService()
+    svc.start()
+    try:
+        yield svc
+    finally:
+        svc.stop()
+
+
+def submission(engagement: str = ENGAGEMENT) -> Submission:
+    return Submission(sub_id=secrets.token_hex(8), engagement=engagement, run_ids=("r1",), scope_path="/scope.yaml",
+                      pub_path="/scope.pub", batch_path=None, workers=4, per_target=1, client_kind="operator",
+                      payload_sha256=secrets.token_hex(32), admitted_at="")
+
+
+def rows(sub: Submission, count: int) -> list[Row]:
+    """`count` new rows, each call document naming one of TARGETS, as a real batch would."""
+    out = []
+    for i in range(count):
+        call = {"engagement": sub.engagement, "run_id": "r1", "lane": "recon", "tool": "nmap", "target": TARGETS[i % 2]}
+        out.append(Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1",
+                       lane="recon", tool="nmap", rank=i + 1, payload=json.dumps(call).encode()))
+    return out
+
+
+def sched(engagement: str = ENGAGEMENT) -> list[dict[str, Any]]:
+    return [e for e in audit.entries(engagement) if e["kind"] == commitsvc.SCHED]
+
+
+class Done:
+    status = "done"
+
+
+def test_only_the_commit_thread_writes(monkeypatch):
+    seen: dict[str, set[str]] = {}
+
+    def watch(name, real):
+        def wrapper(*args, **kwargs):
+            seen.setdefault(name, set()).add(threading.current_thread().name)
+            return real(*args, **kwargs)
+        return wrapper
+
+    for name in STORE_WRITES:
+        monkeypatch.setattr(SqliteQueue, name, watch(name, getattr(SqliteQueue, name)))
+    monkeypatch.setattr(SqliteQueue, "__init__", watch("open", SqliteQueue.__init__))
+    monkeypatch.setattr(audit, "append", watch("append", audit.append))
+    real_append = audit.append
+
+    def admit_fails_once(engagement, kind, data, *args, **kwargs):
+        if data.get("op") == "admit" and data["count"] == 3:
+            raise audit.AuditError("the disk is full")
+        return real_append(engagement, kind, data, *args, **kwargs)
+
+    svc = CommitService()
+    svc.start()
+    try:
+        errors: list[BaseException] = []
+
+        def client(n: int) -> None:
+            try:
+                sub = submission(f"eng-{n % 2}")
+                new = rows(sub, 5)
+                assert svc.admit(sub, new, cap=1_000, client=CLIENT).admitted
+                assert svc.lease(new[0].call_id)
+                assert svc.finish(new[0].call_id, Done())
+                assert svc.lease(new[1].call_id)
+                svc.record(sub.engagement, {"op": "pause", "client": CLIENT, "reason": f"drill {n}"})
+                svc.refuse(sub.engagement, "scope_invalid", 2, sub.payload_sha256, CLIENT)
+                svc.requeue_older()
+            except BaseException as exc:  # noqa: BLE001 - reported below on the test's thread
+                errors.append(exc)
+
+        workers = [threading.Thread(target=client, args=(n,), name=f"client-{n}") for n in range(4)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(30)
+        assert errors == []
+        # An admission whose entry fails is taken back on the commit thread too.
+        monkeypatch.setattr(audit, "append", watch("append", admit_fails_once))
+        sub = submission()
+        assert not svc.admit(sub, rows(sub, 3), cap=1_000, client=CLIENT).admitted
+    finally:
+        svc.stop()
+    assert set(seen) == {*STORE_WRITES, "open", "append"}
+    assert {name: threads for name, threads in seen.items() if threads != {commitsvc.THREAD}} == {}
+    # A request to a stopped service is refused, never queued.
+    with pytest.raises(commitsvc.CommitError, match="stopped"):
+        svc.lease(secrets.token_hex(16))
+
+
+def test_an_admission_whose_chain_entry_fails_leaves_no_rows(service, monkeypatch):
+    real_append = audit.append
+    tried: list[dict[str, Any]] = []
+
+    def no_admit_entry(engagement, kind, data, *args, **kwargs):
+        if kind == commitsvc.SCHED and data.get("op") == "admit":
+            tried.append(data)
+            raise audit.AuditError("the chain's lock was held too long")
+        return real_append(engagement, kind, data, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", no_admit_entry)
+    sub = submission()
+    answer = service.admit(sub, rows(sub, 4), cap=4, client=CLIENT)
+    assert not answer.admitted
+    assert answer.failure_class == failure.INFRA_TRANSIENT
+    assert answer.reason_code == commitsvc.CHAIN_UNWRITTEN
+    assert "lock was held too long" in (answer.reason or "")
+    assert len(tried) == 1
+    # The rows went in and came out again: nothing is left, and the cap they held is free.
+    assert service.rows() == [] and service.submission(sub.sub_id) is None
+    assert service.counts(ENGAGEMENT) == dict.fromkeys(queuestore.STATES, 0)
+    assert sched() == []
+    monkeypatch.setattr(audit, "append", real_append)
+    again = submission()
+    answer = service.admit(again, rows(again, 4), cap=4, client=CLIENT)
+    assert answer.admitted and answer.count == 4
+    (entry,) = sched()
+    assert answer.seq == entry["seq"]
+    assert service.submission(again.sub_id).admit_seq == entry["seq"]  # type: ignore[union-attr]
+
+
+def test_a_refusal_writes_one_entry_and_no_row(service):
+    sub = submission()
+    entry = service.refuse(ENGAGEMENT, "scope_invalid", 7, sub.payload_sha256, CLIENT)
+    assert entry["data"] == {"op": "refuse", "reason": "scope_invalid", "count": 7, "payload_sha256": sub.payload_sha256,
+                             "client": CLIENT}
+    assert [e["seq"] for e in sched()] == [entry["seq"]]
+    assert service.rows() == []
+    # A batch past the cap is refused by the service inside the insert: one refuse entry, no row, no submission.
+    big = submission()
+    answer = service.admit(big, rows(big, 6), cap=5, client=CLIENT)
+    assert (answer.admitted, answer.reason_code, answer.count) == (False, commitsvc.QUEUE_CAP, 6)
+    assert answer.failure_class is None
+    assert sched()[-1]["data"] == {"op": "refuse", "reason": "queue_cap", "count": 6, "payload_sha256": big.payload_sha256,
+                                   "client": CLIENT}
+    assert len(sched()) == 2
+    assert service.rows() == [] and service.submission(big.sub_id) is None
+    # A reason that is not a reason code, or a client the service does not know, writes nothing.
+    for reason, client in (("scope did not verify for 198.51.100.23", CLIENT), ("scope_invalid", {"kind": "root", "pid": 1}),
+                           ("scope_invalid", {"kind": "operator"})):
+        with pytest.raises(commitsvc.CommitError):
+            service.refuse(ENGAGEMENT, reason, 1, sub.payload_sha256, client)
+    assert len(sched()) == 2
+
+
+def test_sched_entries_name_no_target_and_stay_under_16_kib(service):
+    sub = submission()
+    assert service.admit(sub, rows(sub, 1_500), cap=10_000, client=CLIENT).admitted
+    other = submission()
+    assert service.admit(other, rows(other, 1_500), cap=1_000, client=CLIENT).reason_code == commitsvc.QUEUE_CAP
+    service.record(ENGAGEMENT, {"op": "pause", "client": CLIENT, "reason": "operator asked"})
+    service.record(ENGAGEMENT, {"op": "continue", "client": CLIENT, "presence": "terminal"})
+    entries = [e for e in audit.entries(ENGAGEMENT) if e["kind"] in (commitsvc.SCHED, commitsvc.KNIGHTD_START)]
+    assert [e["data"].get("op") for e in entries] == [None, "admit", "refuse", "pause", "continue"]
+    for e in entries:
+        text = json.dumps(e)
+        assert len(text.encode()) < 16 * 1024
+        assert not any(t in text for t in TARGETS)
+        assert not any(isinstance(v, list) for v in e["data"].values())
+    assert entries[1]["data"] == {"op": "admit", "sub_id": sub.sub_id, "count": 1_500, "payload_sha256": sub.payload_sha256,
+                                  "client": CLIENT}
+    # An entry that would pass 16 KiB is refused before it is written.
+    with pytest.raises(commitsvc.CommitError, match="16"):
+        service.record(ENGAGEMENT, {"op": "pause", "client": CLIENT, "reason": "x" * (16 * 1024)})
+    with pytest.raises(commitsvc.CommitError, match="op"):
+        service.record(ENGAGEMENT, {"op": "admit", "client": CLIENT})
+    assert len(sched()) == 4
+
+
+def test_the_service_runs_on_the_in_memory_reference_too():
+    svc = CommitService(memqueue.MemQueue)
+    assert svc.start() == 1
+    try:
+        sub = submission()
+        new = rows(sub, 2)
+        assert svc.admit(sub, new, cap=2, client=CLIENT).admitted
+        assert svc.lease(new[0].call_id) and svc.rows(states=["leased"])[0].epoch == 1
+    finally:
+        svc.stop()
+
+
+def test_the_chain_readers_take_knightd_entries(service, capsys):
+    """The Unverified point of context.md: knight audit show, the graph and the report's stops read the new kinds."""
+    sub = submission()
+    assert service.admit(sub, rows(sub, 2), cap=10, client=CLIENT).admitted
+    service.record(ENGAGEMENT, {"op": "pause", "client": CLIENT, "reason": "drill"})
+    assert {commitsvc.SCHED, commitsvc.KNIGHTD_START} <= set(decision.NO_FACT)
+    assert cli.main(["audit", "show", ENGAGEMENT]) == 0
+    shown = capsys.readouterr().out
+    assert "knightd_start" in shown and shown.count("sched") == 2 and "drill" in shown
+    built = graph.build(ENGAGEMENT)
+    assert built["done"] == [] and built["failed"] == [] and built["chain_head"]["seq"] == audit.entries(ENGAGEMENT)[-1]["seq"]
+    # Neither kind is a stop or an incident in the report.
+    (line,) = report._stops(report._Chain(audit.entries(ENGAGEMENT))).lines
+    assert line.parts == (f"No stop or incident was recorded as of audit chain entry {audit.entries(ENGAGEMENT)[-1]['seq']}.",)

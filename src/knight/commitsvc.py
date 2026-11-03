@@ -1,0 +1,279 @@
+"""knightd's commit service: the one writer of queue.db and of every chain entry knightd writes itself.
+
+`CommitService` is one thread, `knightd-commit`, over a queue of requests. Every other knightd thread hands it a
+request and waits on that request's future for the answer, so the queue file and knightd's own chain entries
+(`sched` and `knightd_start`) are written from that thread alone. The store is opened on it too. The calls the pump
+runs still write their own entries through `audit.append` under the chain's lock, as `knight run --calls` does, and
+`knight halt` stays a second writer by design; moving those behind the service is pull request 2's runner seam.
+scripts/check_repo.py `check_knightd_writers` keeps every other knightd module from appending to the chain, halting
+or opening SQLite, and every module but this one from opening the queue to write.
+
+At start the service takes a new epoch (`bump_epoch`). The first entry it writes to an engagement in that epoch is
+`knightd_start` with `{"epoch", "pid"}`, so a reader of the chain sees where each knightd's entries begin.
+
+An admission inserts the submission and its rows in one transaction, then appends one `sched` admit entry, then
+records that entry's sequence on the submission (`admit_seq`). When the entry cannot be written the submission is
+taken back in a new transaction (`withdraw`) and the answer is a refusal of class infra_transient, so no row waits
+in the queue without the entry that admitted it. A batch past the engagement's cap is refused inside the insert,
+and a refusal appends one `sched` refuse entry and writes no row.
+
+No `sched` entry names a target or holds a list of calls: it carries a submission's id, its call count, the digest
+of what was sent and who sent it, so it stays under 16 KiB (kibibytes) however large the submission. Every entry is
+checked against that bound before it is written.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import threading
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import Any, TypeVar
+
+from knight import audit, failure, paths, queuestore
+from knight.queuestore import QueueStore, Row, Submission
+
+SCHED = "sched"
+KNIGHTD_START = "knightd_start"
+THREAD = "knightd-commit"
+# The reason code of a batch refused because the engagement's unfinished calls and its own would pass the cap.
+QUEUE_CAP = "queue_cap"
+# The reason code of an admission taken back because its admit entry could not be written.
+CHAIN_UNWRITTEN = "chain_unwritten"
+SCHED_MAX_BYTES = 16 * 1024
+# What an entry's data may take: the rest of the 16 KiB holds the entry's own fields (seq, time, engagement, kind,
+# prev, hash, sync), which come to under 600 bytes with the longest engagement id.
+SCHED_DATA_MAX = SCHED_MAX_BYTES - 1024
+CLIENT_KINDS = ("operator", "loop", "viewer")
+RECORD_OPS = ("pause", "continue")
+FINISHED = ("done", "failed", "halted", "refused")
+REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+
+T = TypeVar("T")
+
+
+class CommitError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Answer:
+    """What an admission came to. A refusal carries its reason code and, when the fault was Knight's, its failure class."""
+
+    admitted: bool
+    sub_id: str
+    count: int
+    reason_code: str | None = None
+    reason: str | None = None
+    failure_class: str | None = None
+    # The sequence of the sched entry written for it; None when none could be written.
+    seq: int | None = None
+
+
+def open_queue() -> QueueStore:
+    """The Knight home's queue, opened to write. Only the commit service calls it, on its own thread."""
+    return queuestore.SqliteQueue(queuestore.queue_path(), writer=True)
+
+
+def check_client(client: Any) -> dict[str, Any]:
+    if not (isinstance(client, dict) and set(client) == {"kind", "pid"} and client["kind"] in CLIENT_KINDS
+            and type(client["pid"]) is int):
+        raise CommitError(f"a client is {{'kind': one of {', '.join(CLIENT_KINDS)}, 'pid': a whole number}}, and this "
+                          "one is not")
+    return {"kind": client["kind"], "pid": client["pid"]}
+
+
+def check_reason(reason: Any) -> str:
+    if not (isinstance(reason, str) and REASON.fullmatch(reason)):
+        raise CommitError("a refusal's reason is a reason code: a lowercase letter, then up to 63 lowercase letters, "
+                          "digits or underscores")
+    return reason
+
+
+def check_sched(data: dict[str, Any]) -> dict[str, Any]:
+    """Raise CommitError unless `data` can be a sched entry: a known client, no list or mapping but the client, and
+    small enough that the whole entry stays under 16 KiB."""
+    out = dict(data)
+    out["client"] = check_client(out.get("client"))
+    for key, value in out.items():
+        if key != "client" and not (value is None or isinstance(value, str) or type(value) is int):
+            raise CommitError(f"the sched field {key!r} is a string, a whole number or None; an entry holds no list")
+    size = len(json.dumps(out, sort_keys=True).encode("utf-8"))
+    if size > SCHED_DATA_MAX:
+        raise CommitError(f"a sched entry stays under 16 KiB: its data may take {SCHED_DATA_MAX} bytes, and this one "
+                          f"takes {size}")
+    return out
+
+
+class CommitService:
+    """One thread that owns the queue store and knightd's chain entries. `store` opens the store, on that thread."""
+
+    def __init__(self, store: Callable[[], QueueStore] = open_queue,
+                 clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+        self._open = store
+        self._clock = clock
+        self._requests: queue.Queue[tuple[Callable[[], Any], Future[Any]] | None] = queue.Queue()
+        self._state = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._stopped = False
+        self._store: QueueStore | None = None
+        # Engagements that already hold this epoch's knightd_start entry.
+        self._announced: set[str] = set()
+        self.epoch = 0
+        # What the store could not keep out of backups, one reason each (queuestore.py); knightd says so at start.
+        self.not_excluded: list[str] = []
+
+    # The thread and its requests.
+
+    def start(self) -> int:
+        """Start the thread, open the store on it and take a new epoch; return the epoch."""
+        with self._state:
+            if self._thread is not None:
+                raise CommitError("the commit service was already started")
+            self._thread = threading.Thread(target=self._serve, name=THREAD)
+            self._thread.start()
+        try:
+            return self._call(self._begin)
+        except BaseException:
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        """Answer every request already handed in, close the store and end the thread. A later request raises."""
+        with self._state:
+            thread = self._thread
+            if not self._stopped:
+                self._stopped = True
+                self._requests.put(None)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+
+    def _serve(self) -> None:
+        try:
+            while True:
+                item = self._requests.get()
+                if item is None:
+                    return
+                fn, answer = item
+                if not answer.set_running_or_notify_cancel():
+                    continue
+                try:
+                    answer.set_result(fn())
+                except BaseException as exc:  # noqa: BLE001 - handed back to the thread that asked
+                    answer.set_exception(exc)
+        finally:
+            store, self._store = self._store, None
+            close = getattr(store, "close", None)
+            if close is not None:
+                close()
+
+    def _call(self, fn: Callable[[], T]) -> T:
+        answer: Future[T] = Future()
+        with self._state:
+            if self._thread is None:
+                raise CommitError("the commit service was not started")
+            if self._stopped:
+                raise CommitError("the commit service is stopped")
+            self._requests.put((fn, answer))
+        return answer.result()
+
+    def _held(self) -> QueueStore:
+        if self._store is None:
+            raise CommitError("the commit service holds no queue")
+        return self._store
+
+    def _begin(self) -> int:
+        self._store = self._open()
+        self.not_excluded = list(getattr(self._store, "not_excluded", []))
+        self.epoch = self._store.bump_epoch()
+        return self.epoch
+
+    def _append(self, engagement: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Write one sched entry, after this epoch's knightd_start when the engagement has none yet. Commit thread only."""
+        if not (isinstance(engagement, str) and paths.safe_id(engagement)):
+            raise CommitError(f"engagement {engagement!r} cannot name an engagement")
+        checked = check_sched(data)
+        if engagement not in self._announced:
+            audit.append(engagement, KNIGHTD_START, {"epoch": self.epoch, "pid": os.getpid()})
+            self._announced.add(engagement)
+        return audit.append(engagement, SCHED, checked)
+
+    # What other threads ask.
+
+    def admit(self, submission: Submission, rows: Sequence[Row], cap: int, client: dict[str, Any]) -> Answer:
+        """Insert the submission and its rows, append its admit entry, then record that entry's sequence."""
+        who = check_client(client)
+
+        def admit() -> Answer:
+            store = self._held()
+            sub = replace(submission, admitted_at=self._clock().isoformat())
+            count = len(rows)
+            base = {"count": count, "payload_sha256": sub.payload_sha256, "client": who}
+            if store.enqueue(sub, rows, cap) is None:
+                entry = self._append(sub.engagement, {"op": "refuse", "reason": QUEUE_CAP, **base})
+                return Answer(False, sub.sub_id, count, QUEUE_CAP,
+                              f"the engagement's unfinished calls and these {count} would pass its queue cap of {cap}",
+                              None, entry["seq"])
+            try:
+                entry = self._append(sub.engagement, {"op": "admit", "sub_id": sub.sub_id, **base})
+            except Exception as exc:  # noqa: BLE001 - any failure to write the entry takes the rows back
+                if not store.withdraw(sub.sub_id):
+                    raise CommitError(f"submission {sub.sub_id} has no admit entry and could not be taken back out of "
+                                      f"the queue: {exc}") from exc
+                return Answer(False, sub.sub_id, count, CHAIN_UNWRITTEN,
+                              f"the admit entry could not be written, so the calls were taken back: {exc}",
+                              failure.INFRA_TRANSIENT)
+            store.admit_seq(sub.sub_id, entry["seq"])
+            return Answer(True, sub.sub_id, count, seq=entry["seq"])
+
+        return self._call(admit)
+
+    def refuse(self, engagement: str, reason: str, count: int, payload_sha256: str, client: dict[str, Any]) -> dict[str, Any]:
+        """Append one sched refuse entry for a submission that writes no row; return the entry."""
+        data = {"op": "refuse", "reason": check_reason(reason), "count": count, "payload_sha256": payload_sha256,
+                "client": check_client(client)}
+        if type(count) is not int or count < 0:
+            raise CommitError(f"the call count {count!r} is not a whole number")
+        if not (isinstance(payload_sha256, str) and SHA256.fullmatch(payload_sha256)):
+            raise CommitError("payload_sha256 is 64 lowercase hexadecimal characters")
+        return self._call(lambda: self._append(engagement, data))
+
+    def record(self, engagement: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Append one sched entry for a pause or a continue; return the entry."""
+        if not isinstance(data, dict) or data.get("op") not in RECORD_OPS:
+            raise CommitError(f"record writes the op {' or '.join(RECORD_OPS)}; admissions and refusals have their own requests")
+        checked = check_sched(data)
+        return self._call(lambda: self._append(engagement, checked))
+
+    def lease(self, call_id: str) -> bool:
+        return self._call(lambda: self._held().lease(call_id, self.epoch))
+
+    def finish(self, call_id: str, result: Any, outcome_seq: int | None = None) -> bool:
+        """Move a call to the final state its result names (done, failed, halted or refused)."""
+        status = getattr(result, "status", None)
+        if status not in FINISHED:
+            raise CommitError(f"a finished call is {', '.join(FINISHED)}, and this result is {status!r}")
+        return self._call(lambda: self._held().transition(call_id, status, outcome_seq=outcome_seq))
+
+    def requeue_older(self) -> list[str]:
+        """Return the rows an older epoch leased to queued."""
+        return self._call(lambda: self._held().requeue_older(self.epoch))
+
+    def unfinished_engagements(self) -> list[str]:
+        return self._call(lambda: self._held().unfinished_engagements())
+
+    def rows(self, engagement: str | None = None, states: Iterable[str] | None = None) -> list[Row]:
+        wanted = None if states is None else list(states)
+        return self._call(lambda: self._held().rows(engagement, wanted))
+
+    def counts(self, engagement: str) -> dict[str, int]:
+        return self._call(lambda: self._held().counts(engagement))
+
+    def submission(self, sub_id: str) -> Submission | None:
+        return self._call(lambda: self._held().submission(sub_id))

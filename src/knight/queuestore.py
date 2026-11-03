@@ -14,6 +14,8 @@ What every store keeps:
   failed, halted, refused, abandoned) never changes, and the move to it drops the call document in the same step.
 - `requeue_older(epoch)` returns the leased rows of an older epoch to queued, keeping their lease count; a started
   row is left as it is, since its call may have reached its commit.
+- `withdraw(sub_id)` takes a submission back whole, rows and all, only while its admit entry is unrecorded and every
+  row is still queued: the commit service's undo when that entry cannot be written.
 
 The file, `$KNIGHT_HOME/queue/queue.db`, is owner-only in an owner-only folder. The writer, which only knightd's
 commit service opens, sets write-ahead logging (WAL), full synchronous writes with the drive's cache flushed, secure
@@ -174,6 +176,10 @@ class QueueStore(Protocol):
 
     def submission(self, sub_id: str) -> Submission | None:
         """The stored submission, or None."""
+        ...
+
+    def withdraw(self, sub_id: str) -> bool:
+        """Remove the submission and its rows while its admit entry is unrecorded and every row is queued; else False."""
         ...
 
 
@@ -519,6 +525,17 @@ class SqliteQueue:
         with self._write() as db:
             done = db.execute("UPDATE submissions SET admit_seq = ? WHERE sub_id = ? AND admit_seq IS NULL", (seq, sub_id))
             return done.rowcount == 1
+
+    def withdraw(self, sub_id: str) -> bool:
+        with self._write() as db:
+            found = db.execute("SELECT admit_seq FROM submissions WHERE sub_id = ?", (sub_id,)).fetchone()
+            if found is None or found[0] is not None:
+                return False
+            if db.execute("SELECT 1 FROM calls WHERE sub_id = ? AND state != 'queued' LIMIT 1", (sub_id,)).fetchone():
+                return False
+            db.execute("DELETE FROM calls WHERE sub_id = ?", (sub_id,))
+            db.execute("DELETE FROM submissions WHERE sub_id = ?", (sub_id,))
+            return True
 
     def submission(self, sub_id: str) -> Submission | None:
         with self._lock:

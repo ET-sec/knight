@@ -1235,6 +1235,96 @@ def check_anchor_enforce(errors: list[str]) -> None:
             errors.append(f"{name}:{line}: {why.format(name=seam)}")
 
 
+KNIGHTD_MODULES = ("knightd.py", "intake.py", "control.py", "admission.py", "tokens.py", "pump.py")
+COMMIT_SERVICE = "src/knight/commitsvc.py"
+QUEUE_CLASS = "knight.queuestore.SqliteQueue"
+KNIGHTD_WRITES = ("knight.audit.append", "knight.audit.halt", "sqlite3.connect", "sqlite3.dbapi2.connect")
+
+
+def _imported_names(tree: ast.AST, own: str) -> dict[str, str]:
+    """What each name a module imports stands for, as a full dotted name: `import knight.audit as a` binds a to
+    knight.audit, `from sqlite3 import connect` binds connect to sqlite3.connect. Scope is not followed; a module that
+    binds one name two ways is read with the last."""
+    package = own.removeprefix("src/").removesuffix(".py").replace("/", ".").rsplit(".", 1)[0]
+    names: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    names[alias.asname] = alias.name
+                else:
+                    top = alias.name.split(".")[0]
+                    names[top] = top
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                parent = package.split(".")[: len(package.split(".")) - (node.level - 1)]
+                base = ".".join([*parent, *([base] if base else [])])
+            for alias in node.names:
+                names[alias.asname or alias.name] = f"{base}.{alias.name}"
+    return names
+
+
+def _dotted(node: ast.AST, names: dict[str, str]) -> str | None:
+    """The full dotted name an attribute chain on an imported name reaches, or None."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name) and node.id in names:
+        return ".".join([names[node.id], *reversed(parts)])
+    return None
+
+
+def _opens_to_write(call: ast.Call) -> bool:
+    """Whether a SqliteQueue(...) call may open the queue to write: its writer argument is anything but the constant
+    False, or it passes arguments it unpacks, which the check cannot read."""
+    if any(k.arg is None for k in call.keywords) or any(isinstance(a, ast.Starred) for a in call.args):
+        return True
+    given = [k.value for k in call.keywords if k.arg == "writer"] + call.args[1:2]
+    return any(not (isinstance(v, ast.Constant) and v.value is False) for v in given)
+
+
+def check_knightd_writers(errors: list[str]) -> None:
+    """knightd's commit service, src/knight/commitsvc.py, is the only writer of queue.db and of the chain entries
+    knightd writes itself.
+
+    knightd's own modules (KNIGHTD_MODULES) never reach `audit.append`, `audit.halt` or `sqlite3.connect`: not by a
+    call, not by a reference kept to call later, not by importing the name, and not through an alias of the module.
+    Reading the chain stays open to them. No tracked src/knight module but commitsvc.py constructs
+    `queuestore.SqliteQueue` with `writer` set to anything but the constant False, so every other open is read only.
+    The calls knightd runs still write their own entries from run.py and the modules it calls, which this does not
+    check, and tests are not checked: they open writers in their own homes.
+    """
+    write = ("{what} in a knightd module; hand the write to the commit service in src/knight/commitsvc.py, the only "
+             "writer of queue.db and of knightd's chain entries")
+    queue = ("opens the queue to write outside src/knight/commitsvc.py; only the commit service writes queue.db, and "
+             "every other open is read only")
+    found: list[tuple[str, int, str]] = []
+    for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
+        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
+        names = _imported_names(tree, name)
+        if name == "src/knight/queuestore.py":
+            names["SqliteQueue"] = QUEUE_CLASS
+        knightd = name.count("/") == 2 and name.rsplit("/", 1)[1] in KNIGHTD_MODULES
+        for node in ast.walk(tree):
+            if knightd and isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    full = names.get(alias.asname or alias.name, "") if alias.name != "*" else ""
+                    if full in KNIGHTD_WRITES:
+                        found.append((name, node.lineno, write.format(what=f"imports {full.removeprefix('knight.')}")))
+                    elif alias.name == "*" and any(w.startswith(f"{node.module}.") for w in KNIGHTD_WRITES):
+                        found.append((name, node.lineno, write.format(what=f"imports {node.module}.*")))
+            elif knightd and isinstance(node, ast.Attribute) and _dotted(node, names) in KNIGHTD_WRITES:
+                full = _dotted(node, names) or ""
+                found.append((name, node.lineno, write.format(what=f"reaches {full.removeprefix('knight.')}")))
+            if (name != COMMIT_SERVICE and isinstance(node, ast.Call) and _dotted(node.func, names) == QUEUE_CLASS
+                    and _opens_to_write(node)):
+                found.append((name, node.lineno, queue))
+    for name, line, why in sorted(set(found)):
+        errors.append(f"{name}:{line}: {why}")
+
+
 # The modules that decide what Knight trusts. Each one git tracks must be in pyproject.toml [tool.mypy] files.
 SECURITY_MODULES = (
     "src/knight/records.py",
@@ -1258,6 +1348,8 @@ SECURITY_MODULES = (
     "src/knight/sarif.py",
     "src/knight/ci.py",
     "src/knight/queuestore.py",
+    "src/knight/commitsvc.py",
+    "src/knight/knightd.py",
 )
 
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.
@@ -1449,6 +1541,7 @@ def run(args: argparse.Namespace) -> int:
     check_evidence_paths(errors)
     check_home_reads(errors)
     check_anchor_enforce(errors)
+    check_knightd_writers(errors)
     check_quality_gates(errors)
     check_pins(errors)
     for w in warnings:
