@@ -371,6 +371,33 @@ FORKS = {
 EVENT_NAMES = {"review-comment": "pull_request_review_comment", "workflow-run": "workflow_run"}
 
 
+SAME_REPOSITORY = {"repository": {"full_name": "example/app", "fork": False}}
+# Every event name outside the allowlist, each with a payload from the base repository itself, so the name alone refuses.
+REFUSED_EVENTS = {
+    "issue_comment": {**SAME_REPOSITORY, "issue": {"number": 7, "pull_request": {"url": "https://api.github.com/repos/example/app/pulls/7"}}},
+    "pull_request_target": {**SAME_REPOSITORY, **pull_request("example/app")},
+    "repository_dispatch": {**SAME_REPOSITORY, "action": "scan", "client_payload": {}},
+    "check_run": {**SAME_REPOSITORY, "check_run": {"head_sha": "0" * 40}},
+    "check_suite": {**SAME_REPOSITORY, "check_suite": {"head_sha": "0" * 40}},
+    "discussion_comment": {**SAME_REPOSITORY, "discussion": {"number": 3}},
+    "deployment_status": {**SAME_REPOSITORY, "deployment_status": {"state": "success"}},
+    "an_event_github_may_add": SAME_REPOSITORY,
+}
+
+
+@needs_opa
+@pytest.mark.parametrize("name", sorted(REFUSED_EVENTS))
+def test_ci_runs_only_under_an_allowlisted_event(verified, home, docker, monkeypatch, tmp_path, capsys, name):
+    # issue_comment and the other events that run in the base repository's context were let
+    # through, and a comment on a fork's pull request reached knight ci. Every name outside the allowlist refuses.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    jobs, out = write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif"
+    github(monkeypatch, tmp_path, name, REFUSED_EVENTS[name])
+    assert ci(verified, jobs, out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, f"the GitHub Actions event is {name}")
+
+
 @needs_opa
 @pytest.mark.parametrize("case", sorted(FORKS))
 def test_ci_refuses_a_fork_event(verified, home, docker, monkeypatch, tmp_path, capsys, case):
@@ -400,8 +427,20 @@ def test_ci_refuses_an_event_payload_it_cannot_read(verified, home, docker, monk
     refused(capsys, docker, out, "GitHub Actions event")
 
 
+ALLOWED_EVENTS = {
+    "push": ("push", {"ref": "refs/heads/main", **SAME_REPOSITORY}),
+    "schedule": ("schedule", {"schedule": "0 3 * * *", **SAME_REPOSITORY}),
+    "workflow-dispatch": ("workflow_dispatch", {"inputs": {}, **SAME_REPOSITORY}),
+    "merge-group": ("merge_group", {"merge_group": {"head_sha": "0" * 40}, **SAME_REPOSITORY}),
+    "same-repository-pull-request": ("pull_request", pull_request("example/app")),
+    "same-repository-review": ("pull_request_review", pull_request("example/app")),
+    "same-repository-review-comment": ("pull_request_review_comment", pull_request("example/app")),
+    "same-repository-workflow-run": ("workflow_run", {"workflow_run": {"head_repository": {"full_name": "example/app", "fork": False}}, **SAME_REPOSITORY}),
+}
+
+
 @needs_opa
-@pytest.mark.parametrize("case", ["outside-github-actions", "push", "same-repository-pull-request", "pull-request-in-a-forked-repository"])
+@pytest.mark.parametrize("case", ["outside-github-actions", "pull-request-in-a-forked-repository", *sorted(ALLOWED_EVENTS)])
 def test_the_event_checks_do_not_apply_outside_github_actions_and_pass_a_same_repository_event(verified, home, docker, monkeypatch, tmp_path, case):
     scanning(docker, monkeypatch)
     answer(docker, monkeypatch, OPEN)
@@ -410,10 +449,8 @@ def test_the_event_checks_do_not_apply_outside_github_actions_and_pass_a_same_re
         # No GITHUB_EVENT_NAME: not a GitHub Actions job, so no event is read, even a fork payload a path names.
         github(monkeypatch, tmp_path, "pull_request_target", pull_request("someone/app"))
         monkeypatch.delenv("GITHUB_EVENT_NAME")
-    elif case == "push":
-        github(monkeypatch, tmp_path, "push", {"ref": "refs/heads/main", "repository": {"full_name": "example/app", "fork": False}})
-    elif case == "same-repository-pull-request":
-        github(monkeypatch, tmp_path, "pull_request", pull_request("example/app"))
+    elif case in ALLOWED_EVENTS:
+        github(monkeypatch, tmp_path, *ALLOWED_EVENTS[case])
     else:
         # A branch of a repository that is itself a fork: head and base are the same repository, both marked a fork.
         github(monkeypatch, tmp_path, "pull_request", pull_request("someone/app", "someone/app", head_fork=True, base_fork=True))

@@ -10,7 +10,8 @@ diff when there is one. In order:
 1. `preflight` refuses to start, before the scope is read and so before any call, in this order: when no anchor is
    installed or its admin mode is on (`Anchor.admin`, read from the root-owned anchor alone, never the environment);
    when this user can read a private key Knight signs with or opens evidence with (`readable_keys`); and inside a
-   GitHub Actions job, when the event is `pull_request_target` or its payload shows a fork (`event_refusal`).
+   GitHub Actions job, when the event is not one it runs under (ALLOWED_EVENTS) or its payload shows a fork
+   (`event_refusal`).
 2. `scope.verify` checks the scope's signature with the public key; it refuses a key the anchor does not pin.
 3. `check` reads every job before any call. A job names a lane, a tool, its catalog profile, a target and inputs
    (`JOB_KEYS`), nothing else: no approval, no plan rank or hash, no engagement or run id, which `run` fills from the
@@ -127,9 +128,13 @@ class Focus:
 PRIVATE_PEM = b"-----BEGIN PRIVATE KEY-----"
 # How much of each file in a folder `readable_keys` reads to find that header. An operator key file is a few hundred bytes.
 KEY_HEAD_BYTES = 64 * 1024
-# The events a GitHub Actions job names in GITHUB_EVENT_NAME that knight ci never runs under, whatever the payload:
-# pull_request_target runs a fork's pull request with the base repository's secrets.
-REFUSED_EVENTS = frozenset({"pull_request_target"})
+# The only events a GitHub Actions job may name in GITHUB_EVENT_NAME for knight ci to run. Every other name refuses,
+# whatever the payload: pull_request_target, issue_comment, repository_dispatch, check_run and others run in the base
+# repository's context, with its secrets, while what started them can come from a fork, and an event GitHub adds later
+# is refused until it is judged. PULL_REQUEST_EVENTS run only once the payload shows the head repository is the base
+# (`_fork`), and workflow_run only once it shows the run's head repository is the one it runs in.
+PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_review", "pull_request_review_comment"})
+ALLOWED_EVENTS = frozenset({"push", "schedule", "workflow_dispatch", "merge_group", "workflow_run"}) | PULL_REQUEST_EVENTS
 
 
 def preflight(scope_path: Path, public_key: Path) -> anchor.Anchor | None:
@@ -218,28 +223,30 @@ def event_refusal(environ: Mapping[str, str]) -> str | None:
 
     GitHub Actions names the event in GITHUB_EVENT_NAME and writes its payload to the file GITHUB_EVENT_PATH names;
     both are read here and nothing is asked of the network. With no GITHUB_EVENT_NAME this is no GitHub Actions job
-    and nothing is read. Refused: an event in REFUSED_EVENTS; a payload that is missing, unreadable or not a JSON
-    object; a pull request event whose payload holds no pull request; and a fork, a pull request whose head repository
-    is not its base repository (`_fork`), or a workflow_run whose head repository is not the repository it runs in.
-    Each value read here can only refuse; none adds a target or lets a call through."""
+    and nothing is read. Refused: an empty name, and every name outside ALLOWED_EVENTS; a payload that is missing,
+    unreadable or not a JSON object; a pull request event whose payload holds no pull request; and a fork, a pull
+    request whose head repository is not its base repository (`_fork`), or a workflow_run whose head repository is not
+    the repository it runs in. Each value read here can only refuse; none adds a target or lets a call through."""
     name = environ.get("GITHUB_EVENT_NAME")
     if name is None:
         return None
-    if name in REFUSED_EVENTS:
-        return f"the GitHub Actions event is {name}, which runs a fork's code with the base repository's secrets; knight ci never runs under it"
     if not name:
         return "the GitHub Actions event name GITHUB_EVENT_NAME is empty, so knight ci cannot tell where the change came from"
+    if name not in ALLOWED_EVENTS:
+        return (f"the GitHub Actions event is {name}, which knight ci never runs under: it runs only under "
+                f"{', '.join(sorted(ALLOWED_EVENTS))}, since other events run with the base repository's secrets for a change "
+                "that can come from a fork")
     where = environ.get("GITHUB_EVENT_PATH")
     if not where:
         return f"the GitHub Actions event {name} names no payload file in GITHUB_EVENT_PATH, so knight ci cannot tell a fork from the base repository"
     try:
         payload = json.loads(Path(where).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        return f"the GitHub Actions event payload {where} cannot be read as JSON ({exc}), so knight ci cannot tell a fork from the base repository"
+    except (OSError, UnicodeDecodeError, ValueError):
+        return f"the GitHub Actions event payload {where} cannot be read as JSON, so knight ci cannot tell a fork from the base repository"
     if not isinstance(payload, dict):
         return f"the GitHub Actions event payload {where} is not a JSON object, so knight ci cannot tell a fork from the base repository"
     pr = payload.get("pull_request")
-    if pr is None and name.startswith("pull_request"):
+    if pr is None and name in PULL_REQUEST_EVENTS:
         return f"the GitHub Actions event {name} has no pull request in its payload {where}, so knight ci cannot tell a fork from the base repository"
     if pr is not None:
         if not isinstance(pr, dict) or not isinstance(pr.get("head"), dict) or not isinstance(pr.get("base"), dict) or _repository(pr["base"].get("repo")) is None:
