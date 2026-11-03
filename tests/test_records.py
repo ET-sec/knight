@@ -566,3 +566,29 @@ def test_a_temporary_file_a_crash_leaves_is_never_read_as_plaintext(monkeypatch)
     check = doctor.evidence_sealed()
     assert check.status == doctor.OK, check.detail
     assert list(folder.iterdir()) == [left]
+
+
+def test_the_reader_accepts_json_nested_to_its_cap_and_refuses_one_level_more():
+    cap = records.MAX_JSON_DEPTH
+    assert records._loads(("[" * cap + "]" * cap).encode()) is not None
+    with pytest.raises(ValueError, match=f"nests deeper than {cap} levels"):
+        records._loads(("[" * (cap + 1) + "]" * (cap + 1)).encode())
+
+
+@pytest.mark.parametrize("as_bytes", [True, False])
+def test_brackets_and_escaped_quotes_inside_strings_do_not_count_toward_the_cap(as_bytes):
+    text = json.dumps({"a": "[" * 500, "b": "\\\"" + "{" * 300, "c": "\\\\", "d": "]]]"})
+    assert isinstance(records._loads(text.encode() if as_bytes else text), dict)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-16", "utf-32-le", "utf-32-be"])
+def test_a_wide_encoded_record_cannot_carry_deep_nesting_past_the_cap(encoding):
+    # json.loads of bytes detects UTF-16 and UTF-32 and decodes them differently from a byte scan, which a crafted
+    # blob could use to slip real brackets past the cap. The reader decodes UTF-8 first, so the blob is refused.
+    doc = '["\\"",' + "[" * 5000 + "]" * 5000 + "]"
+    with pytest.raises(ValueError):
+        records._loads(doc.encode(encoding))
+
+
+def test_a_record_with_one_leading_byte_order_mark_still_reads():
+    assert records._loads(b"\xef\xbb\xbf" + b'{"a": 1}') == {"a": 1}

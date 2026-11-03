@@ -2491,6 +2491,14 @@ def test_a_sealed_plan_nested_past_the_parser_is_refused_in_one_line(home, tmp_p
     assert refused_line(capsys, path).startswith(f"refuse: cannot read plan {path}: ")
 
 
+def test_a_sealed_plan_nested_past_the_cap_is_refused_by_the_cap_on_any_interpreter(home, tmp_path, capsys):
+    # Balanced, so it is valid JSON that every interpreter parses at 500 deep; only the reader's cap refuses it.
+    path = named(tmp_path / "x.plan", records.PLAN, b"[" * 500 + b"]" * 500)
+    line = refused_line(capsys, path)
+    assert line.startswith(f"refuse: cannot read plan {path}: ")
+    assert f"nests deeper than {records.MAX_JSON_DEPTH} levels" in line
+
+
 @pytest.mark.parametrize("what", ["directory", "fifo"])
 def test_a_refused_plan_path_leaves_no_descriptor_open(home, tmp_path, capsys, monkeypatch, what):
     path = tmp_path / "x.plan"

@@ -130,34 +130,46 @@ PLANS, PLAN = "plans", "plan"
 # only stops a crafted blob built to exhaust a parser. The refusal must not depend on the interpreter: CPython
 # 3.12's json raises RecursionError on very deep nesting, but 3.14's parser does not, so the cap is enforced here.
 MAX_JSON_DEPTH = 100
+# The four structural characters the depth scan tracks, plus the backslash that escapes one inside a string.
+# finditer walks only these in C, so a large record with plain filler costs no more than json.loads itself.
+_JSON_STRUCTURE = re.compile(r'["\\\[\]{}]')
 
 
 def _loads(raw: bytes | str) -> Any:
     """json.loads, but a document nested deeper than MAX_JSON_DEPTH is refused with a ValueError before parsing,
     so over-deep records are refused the same way on every interpreter. Every caller already turns a ValueError
-    into a RecordError that reads 'is not a JSON document', so the cap needs no new handling at the call sites."""
+    into a RecordError that reads 'is not a JSON document', so the cap needs no new handling at the call sites.
+
+    Knight writes every record as UTF-8, so the bytes are decoded as UTF-8 (one leading byte order mark dropped,
+    as parse.utf8 allows) and both the scan and the parser read that one text. json.loads of bytes would instead
+    detect UTF-16 or UTF-32 and decode differently from a byte scan, which a crafted blob could use to slip real
+    brackets past the cap; decoding first closes that. A blob that is not UTF-8 raises UnicodeDecodeError, which
+    is a ValueError, so it is refused as 'not a JSON document' like any other unreadable record."""
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    text = text.removeprefix("﻿")
     depth = 0
     in_str = False
-    escaped = False
-    for unit in raw:
-        code = unit if isinstance(unit, int) else ord(unit)
+    escaped_at = -1  # index of the one character a preceding backslash escapes inside a string
+    for match in _JSON_STRUCTURE.finditer(text):
+        i = match.start()
+        char = text[i]
         if in_str:
-            if escaped:
-                escaped = False
-            elif code == 0x5C:  # backslash
-                escaped = True
-            elif code == 0x22:  # closing quote
+            if i == escaped_at:  # this character is escaped, so it is literal, not a quote or backslash
+                continue
+            if char == "\\":
+                escaped_at = i + 1
+            elif char == '"':
                 in_str = False
             continue
-        if code == 0x22:  # opening quote
+        if char == '"':
             in_str = True
-        elif code in (0x5B, 0x7B):  # [ or {
+        elif char in "[{":
             depth += 1
             if depth > MAX_JSON_DEPTH:
                 raise ValueError(f"JSON nests deeper than {MAX_JSON_DEPTH} levels")
-        elif code in (0x5D, 0x7D):  # ] or }
+        elif char in "]}":
             depth -= 1
-    return json.loads(raw)
+    return json.loads(text)
 
 
 class RecordError(Exception):

@@ -406,8 +406,12 @@ def test_a_record_nested_past_the_cap_is_refused_without_a_recursion_error(home)
     raw = json.dumps(body)[:-1].encode() + b', "x": ' + b"[" * 500 + b"]" * 500 + b"}"
     sealed.write(records.run_dir("lab-001", "r1") / "deep.json", raw)
     audit.append("lab-001", "call", {"status": "done", "run_id": "r1", "record": "deep.json", "record_sha256": hashlib.sha256(raw).hexdigest()})
-    with pytest.raises(graph.GraphError, match="not a JSON document"):
+    with pytest.raises(graph.GraphError, match="not a JSON document") as refused:
         graph.build("lab-001")
+    # The same message comes from a RecursionError, so the cause is pinned: the cap refused it, not the interpreter.
+    cause = refused.value.__cause__.__cause__
+    assert isinstance(cause, ValueError) and not isinstance(cause, RecursionError)
+    assert f"nests deeper than {records.MAX_JSON_DEPTH} levels" in str(cause)
 
 
 def test_a_chain_that_is_not_text_is_refused(home):
