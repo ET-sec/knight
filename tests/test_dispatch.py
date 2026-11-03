@@ -1493,3 +1493,54 @@ def test_a_picked_call_that_waited_for_its_slot_in_a_lane_a_decoy_stopped_reads_
     assert not isinstance(third, dispatch.HeldBack)
     assert third.status == "refused" and third.failure_class == failure.of({"lane_stopped": True})
     assert third.reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
+
+
+class Paced(Recorder):
+    """A Recorder whose calls take `seconds` each, but for the decoys, which answer at once. It notes the most calls
+    that ran on one target at the same time."""
+
+    def __init__(self, **more):
+        super().__init__(**more)
+        self.on_target: dict[str, int] = {}
+        self.most = 0
+
+    def __call__(self, c, *args, **kwargs):
+        if c["target"] in self.decoys:
+            with self.lock:
+                self.started.append(c["run_id"])
+            return run.Result("refused", dict(c), reasons=[f'target "{c["target"]}" is flagged as a decoy, lane stops'],
+                              stop_lane=True, gate_refused=True)
+        with self.lock:
+            self.on_target[c["target"]] = self.on_target.get(c["target"], 0) + 1
+            self.most = max(self.most, self.on_target[c["target"]])
+        try:
+            return super().__call__(c, *args, **kwargs)
+        finally:
+            with self.lock:
+                self.on_target[c["target"]] -= 1
+
+
+@pytest.mark.parametrize("hooks", [False, True], ids=["no_hooks", "hooks_passing_through"])
+def test_with_no_pick_hook_two_workers_on_one_target_slot_run_as_before(monkeypatch, home, hooks):
+    # Workers 2, per_target 1. The starts and results below were taken on the branch before the pick hook was added,
+    # from this same run. One worker takes the decoy, which answers at once, and stops lane web before it takes another
+    # call; the other runs b for 0.3 seconds, so no web call is taken before the stop. The second call to b waits for
+    # b's slot (asking hold again when one is given) and runs once b ends.
+    rec = Paced(decoys={"lure.lab.test"}, seconds=0.3)
+    monkeypatch.setattr(run, "execute", rec)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    calls = [
+        ranked("a.lab.test", 0, lane="web"), ranked("lure.lab.test", 1, rank=1, lane="web"),
+        ranked("b.lab.test", 2, rank=2), ranked("c.lab.test", 3, rank=3, lane="web"), ranked("b.lab.test", 4, rank=4),
+        ranked("d.lab.test", 5, lane="web"),
+    ]
+    more = dict(hold=lambda: True, on_take=lambda n: None, on_result=lambda n, r: None) if hooks else {}
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=2, per_target=1, pick=None,
+                                    **more)
+    assert sorted(rec.started[:2]) == ["r1", "r2"] and rec.started[2:] == ["r4"]
+    assert rec.most == 1
+    stopped = ["lane web stopped: call 1 reached a flagged decoy (lure.lab.test)"]
+    assert [[r.status, r.reasons] for r in results] == [
+        ["refused", stopped], ["refused", ['target "lure.lab.test" is flagged as a decoy, lane stops']], ["done", []],
+        ["refused", stopped], ["done", []], ["refused", stopped],
+    ]
