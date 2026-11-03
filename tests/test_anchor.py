@@ -1032,6 +1032,8 @@ def test_only_the_choke_point_loads_an_operator_key():
     # The pin holds because every operator key is loaded in scope._private_key or scope._public_key. The anchor's own
     # fingerprint_file reads a public key to print or pin it, and never decides what verifies. keystore._keys loads
     # an engagement's evidence key from the bytes its own root derives (decision 0022), never an operator key.
+    # ci._private_key loads a file only to tell whether it holds a private key and refuse the run; it returns a bool,
+    # keeps no key and signs nothing.
     import ast
 
     loaders = {"load_pem_private_key", "load_pem_public_key", "load_der_private_key", "load_der_public_key",
@@ -1044,7 +1046,9 @@ def test_only_the_choke_point_loads_an_operator_key():
                 for node in ast.walk(fn):
                     if isinstance(node, ast.Attribute) and node.attr in loaders:
                         found.append(f"{path.name}:{fn.name}:{node.attr}")
-    assert found == ["anchor.py:fingerprint_file:load_pem_public_key", "keystore.py:_keys:from_private_bytes",
+    assert found == ["anchor.py:fingerprint_file:load_pem_public_key", "ci.py:_private_key:load_der_private_key",
+                     "ci.py:_private_key:load_ssh_private_key", "ci.py:_private_key:from_private_bytes",
+                     "keystore.py:_keys:from_private_bytes",
                      "scope.py:_private_key:load_pem_private_key", "scope.py:_public_key:load_pem_public_key"]
 
 

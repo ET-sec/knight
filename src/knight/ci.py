@@ -58,6 +58,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 from collections import Counter
@@ -65,6 +66,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from knight import anchor, audit, authorize, binding, dispatch, failure, findings, keystore, paths, records, report, run as runner, sarif, schema, scope, tools, verifier
 
@@ -126,11 +131,14 @@ class Focus:
     ignored: list[str]
 
 
-# The header of the unencrypted PKCS #8 PEM private key that scope.generate_key writes and scope._private_key loads,
-# which is the only form in which Knight keeps an operator signing key. A public key's header differs.
-PRIVATE_PEM = b"-----BEGIN PRIVATE KEY-----"
-# How much of each file in a folder `readable_keys` reads to find that header. An operator key file is a few hundred bytes.
+# Any PEM private key header: unencrypted and encrypted PKCS #8, OpenSSH, and the traditional EC, RSA and DSA forms.
+# A public key's header names no PRIVATE KEY.
+PRIVATE_PEM = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+# How much of each file in a folder `readable_keys` reads to find a key; a larger file is searched for a PEM header
+# alone. An operator key file is a few hundred bytes.
 KEY_HEAD_BYTES = 64 * 1024
+# The size of a raw Ed25519 private key, the bytes Ed25519PrivateKey.private_bytes gives in the Raw format.
+RAW_ED25519_BYTES = 32
 # The only events a GitHub Actions job may name in GITHUB_EVENT_NAME for knight ci to run. Every other name refuses,
 # whatever the payload: pull_request_target, issue_comment, repository_dispatch, check_run and others run in the base
 # repository's context, with its secrets, while what started them can come from a fork, and an event GitHub adds later
@@ -149,7 +157,7 @@ def preflight(scope_path: Path, public_key: Path) -> anchor.Anchor | None:
     if found is not None and found.admin:
         raise CiError(f"the anchor at {found.path} has admin mode on; knight ci runs only under an anchor with admin mode off, "
                       "since admin mode waives the passkey every approval and plan batch needs; install the anchor without --admin")
-    held = readable_keys(scope_path, public_key)
+    held = readable_keys(scope_path, public_key, found.operator_keys if found is not None else ())
     if held:
         raise CiError(f"a private key this user can read: {', '.join(str(p) for p in held)}; the runner holds the public "
                       "key only, the scope is signed offline, and evidence is sealed under a key the job makes for itself")
@@ -159,21 +167,49 @@ def preflight(scope_path: Path, public_key: Path) -> anchor.Anchor | None:
     return found
 
 
-def _private_pem(path: Path) -> bool:
-    """Whether `path` is a regular file this user can open whose first KEY_HEAD_BYTES hold PRIVATE_PEM.
+def _head(path: Path) -> tuple[bytes, bool] | None:
+    """The first KEY_HEAD_BYTES of `path`, and whether they are the whole file, when it is a regular file this user can
+    open; None otherwise.
 
     A file this user cannot open is no key it holds. A link is followed; anything but a regular file at its end, a
     named pipe among them, is never read, and the file opened must still be a regular file."""
     try:
         if not stat.S_ISREG(path.stat().st_mode) or not os.access(path, os.R_OK):
-            return False
+            return None
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
-        return False
+        return None
     with os.fdopen(fd, "rb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            return False
-        return PRIVATE_PEM in handle.read(KEY_HEAD_BYTES)
+            return None
+        raw = handle.read(KEY_HEAD_BYTES + 1)
+    return raw[:KEY_HEAD_BYTES], len(raw) <= KEY_HEAD_BYTES
+
+
+def _private_key(path: Path, pinned: frozenset[str]) -> bool:
+    """Whether `path` holds a private key this user can read (`readable_keys`): a PEM private key header in its first
+    KEY_HEAD_BYTES, or, in a file no larger, a DER or OpenSSH private key that loads with no password, or 32 raw bytes
+    that derive a public key in `pinned`.
+
+    A key is loaded here only to tell what the file holds; nothing is signed with it."""
+    read = _head(path)
+    if read is None:
+        return False
+    raw, whole = read
+    if PRIVATE_PEM.search(raw):
+        return True
+    if not whole:
+        return False
+    for load in (serialization.load_der_private_key, serialization.load_ssh_private_key):
+        try:
+            load(raw, None)
+        except (ValueError, TypeError, UnsupportedAlgorithm):
+            continue
+        return True
+    if len(raw) == RAW_ED25519_BYTES and pinned:
+        derived = Ed25519PrivateKey.from_private_bytes(raw).public_key()
+        return anchor.fingerprint(derived) in pinned
+    return False
 
 
 def _readable(path: Path) -> bool:
@@ -184,15 +220,22 @@ def _readable(path: Path) -> bool:
         return False
 
 
-def readable_keys(scope_path: Path, public_key: Path) -> list[Path]:
+def readable_keys(scope_path: Path, public_key: Path, pinned: tuple[str, ...] = ()) -> list[Path]:
     """The key files on this runner that Knight signs with or opens evidence with and this user can read, sorted.
 
-    Checked: every file directly in the scope file's folder, the public key's folder and the Knight home that holds an
-    operator private key (PRIVATE_PEM), which finds the private half `knight scope keygen` writes beside the public key
-    under any name; the home's file custody key encryption key (keystore.FileCustody.path), which unwraps every
-    engagement root kept under file custody and so opens its evidence; and each `raw.key` of the plaintext layout
-    before sealing (records.plaintext_raw_keys), which opens that layout's raw replies. A public key, a wrapped root
-    and a writer card are no refusal: none signs, and none opens evidence without another key."""
+    Checked: every file directly in the scope file's folder, the public key's folder and the Knight home that holds a
+    private key (`_private_key`), which finds the private half `knight scope keygen` writes beside the public key
+    under any name and in any encoding: PEM, encrypted or not, DER, OpenSSH, or the 32 raw bytes of an Ed25519 key
+    whose public key is one the anchor pins (`pinned`) or the one in `public_key`; the home's file custody key
+    encryption key (keystore.FileCustody.path), which unwraps every engagement root kept under file custody and so
+    opens its evidence; and each `raw.key` of the plaintext layout before sealing (records.plaintext_raw_keys), which
+    opens that layout's raw replies. A public key, a wrapped root and a writer card are no refusal: none signs, and
+    none opens evidence without another key."""
+    fingerprints = set(pinned)
+    try:
+        fingerprints.add(anchor.fingerprint_file(Path(public_key)))
+    except anchor.AnchorError:
+        pass
     home = paths.home()
     found: set[Path] = set()
     for folder in {Path(scope_path).parent, Path(public_key).parent, home}:
@@ -200,7 +243,7 @@ def readable_keys(scope_path: Path, public_key: Path) -> list[Path]:
             entries = sorted(folder.iterdir())
         except OSError:
             continue
-        found.update(p for p in entries if _private_pem(p))
+        found.update(p for p in entries if _private_key(p, frozenset(fingerprints)))
     kek = keystore.FileCustody.path()
     if _readable(kek):
         found.add(kek)

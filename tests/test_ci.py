@@ -336,6 +336,57 @@ def test_a_public_key_and_a_private_key_this_user_cannot_read_are_no_refusal(ver
     assert ci_mode.readable_keys(verified[3], verified[2]) == [verified[1]]
 
 
+def _encodings(private):
+    """The operator's Ed25519 private key at `private` in every encoding a file on the runner could hold it, and an EC
+    key in the traditional OpenSSL form, each as the bytes a file would hold."""
+    from cryptography.hazmat.primitives import serialization as ser
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ser.load_pem_private_key(private.read_bytes(), None)
+    enc = ser.BestAvailableEncryption(b"a passphrase for the test")
+    return {
+        "pkcs8-pem": key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()),
+        "pkcs8-pem-encrypted": key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, enc),
+        "pkcs8-der": key.private_bytes(ser.Encoding.DER, ser.PrivateFormat.PKCS8, ser.NoEncryption()),
+        "openssh": key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.OpenSSH, ser.NoEncryption()),
+        "raw": key.private_bytes(ser.Encoding.Raw, ser.PrivateFormat.Raw, ser.NoEncryption()),
+        "ec-traditional-pem": ec.generate_private_key(ec.SECP256R1()).private_bytes(ser.Encoding.PEM, ser.PrivateFormat.TraditionalOpenSSL, ser.NoEncryption()),
+    }
+
+
+@needs_opa
+@pytest.mark.parametrize("encoding", ["pkcs8-pem", "pkcs8-pem-encrypted", "pkcs8-der", "openssh", "raw", "ec-traditional-pem"])
+def test_ci_refuses_a_private_key_in_any_encoding(verified, home, docker, monkeypatch, tmp_path, capsys, encoding):
+    # Only the unencrypted PKCS #8 PEM header was looked for, so the same key kept encrypted, as
+    # OpenSSH writes it, as DER or as its 32 raw bytes, under any name beside the public key, passed.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    held = _encodings(verified[1])[encoding]
+    verified[1].unlink()
+    key = verified[2].with_name("deploy.bin")
+    key.write_bytes(held)
+    key.chmod(0o600)
+    jobs, out = write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif"
+    assert run_ci(verified, jobs, out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, f"a private key this user can read: {key}")
+
+
+def test_a_wrapped_root_a_writer_card_and_other_32_byte_files_are_no_refusal(verified, home, tmp_path):
+    # The raw form is refused only when it derives the public key the scope is checked with: a wrapped root, a writer
+    # card and 32 random bytes beside the public key and in the home sign nothing and open nothing alone.
+    from knight import keystore
+
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=verified[0])
+    keystore.FileCustody.path().unlink()
+    verified[1].unlink()
+    keys = records.keys_dir(ENGAGEMENT)
+    for folder in (home, verified[2].parent):
+        for name in (keystore.WRAPPED, keystore.CARD):
+            shutil.copy(keys / name, folder / f"copy-{name}")
+        _secret(folder / "random.bin")
+    assert ci_mode.readable_keys(verified[3], verified[2]) == []
+
+
 def github(monkeypatch, tmp_path, name, payload):
     """The event a GitHub Actions job names: GITHUB_EVENT_NAME, and the payload file at GITHUB_EVENT_PATH."""
     monkeypatch.setenv("GITHUB_EVENT_NAME", name)
