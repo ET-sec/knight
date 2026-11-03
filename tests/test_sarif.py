@@ -21,7 +21,7 @@ import yaml
 
 from knight import audit, findings, parse, report, run, scope
 from knight.verify import web
-from test_findings import APPROVED, ENGAGEMENT, SCAN, VERIFIER, ZAP_JUICE_SHOP, csp_at_root, replay, request_of, verdict
+from test_findings import APPROVED, ENGAGEMENT, SCAN, VERIFIER, ZAP_JUICE_SHOP, csp_at_root, replay, request_of, scan, verdict
 from test_report import EXAMPLE, HOSTILE, NOTES, keys, refused_call, scan_session_values, signed, verified_csp  # noqa: F401 - fixtures
 from test_run import home  # noqa: F401 - fixture
 from test_zap import CANARIES
@@ -383,7 +383,7 @@ def test_the_primary_fingerprint_is_stable_across_runs_and_engagements(home, tmp
     # The same model gives the same document, byte for byte.
     assert json.dumps(document(signed, head), sort_keys=True) == json.dumps(first, sort_keys=True)
     # A later scan gives the verified finding one more source; its fingerprints stay the same.
-    from test_findings import by_id, scan
+    from test_findings import by_id
 
     scan("z2")
     later = document(signed)
@@ -412,6 +412,88 @@ def test_the_primary_fingerprint_is_stable_across_runs_and_engagements(home, tmp
     assert sarif().fingerprints(moved)["class"] == sarif().fingerprints(f)["class"]
     # Another place gives another primary fingerprint.
     assert sarif().fingerprints(ftp_finding())["primary"] != sarif().fingerprints(f)["primary"]
+
+
+def test_each_fingerprint_input_moves_the_fingerprint_it_should(home):
+    # The primary fingerprint is the rule, the alert reference and the place with its parameter; the
+    # class fingerprint is the rule and the place without the parameter. No text a target wrote moves either.
+    scan()
+    f = csp_at_root()
+    base = sarif().fingerprints(f)
+
+    def moved(**change):
+        g = copy.deepcopy(f)
+        for key, value in change.items():
+            if key in ("scheme", "port", "method", "path", "param"):
+                g["location"][key] = value
+            elif key == "alert_ref":
+                g["standards"]["zap_alert_ref"] = value
+            else:
+                g[key] = value
+        return sarif().fingerprints(g)
+
+    for change in ({"target": "elsewhere.lab.test"}, {"scheme": "https"}, {"port": 8443}, {"method": "POST"}, {"path": "/ftp"}):
+        got = moved(**change)
+        assert got["primary"] != base["primary"] and got["class"] != base["class"], change
+    for change in ({"alert_ref": "10038-2"}, {"param": "q"}):
+        got = moved(**change)
+        assert got["primary"] != base["primary"] and got["class"] == base["class"], change
+    for change in ({"title": "Another title"}, {"evidence_excerpt": "<script>alert(1)</script>"}, {"attack": "' OR 1=1 --"}):
+        assert moved(**change) == base, change
+
+
+def test_a_finding_on_a_target_the_scope_does_not_name_raises_and_a_decoy_gets_no_location(home, signed):
+    # A finding result needs a scope target that covers its target and no excluded entry or flagged
+    # decoy that does; a coverage result names no place when a decoy covers its target.
+    error = sarif().SarifError
+    f, _rep, v = verified_csp()
+    refused_call()
+    sc = scope.verify(*signed)
+    assert sarif()._finding_result(sc, f, "fail", v)["kind"] == "fail"
+    with pytest.raises(error, match="does not name"):
+        sarif()._finding_result(sc, {**f, "target": "offscope.lab.test"}, "fail", v)
+    decoy = {**sc, "targets": [*sc["targets"], "198.51.100.0/24"], "flagged_decoys": ["juice-shop.lab.test", "198.51.100.7"]}
+    for target in ("juice-shop.lab.test", "198.51.100.7"):
+        with pytest.raises(error, match="does not name"):
+            sarif()._finding_result(decoy, {**f, "target": target}, "fail", v)
+    near = sarif()._finding_result(decoy, {**f, "target": "198.51.100.8"}, "fail", v)
+    assert near["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "http://198.51.100.8:3000/"
+    with pytest.raises(error, match="does not name"):
+        sarif()._finding_result({**sc, "excluded": ["juice-shop.lab.test"]}, f, "fail", v)
+    # The same section 7 lines name the scope target under the signed scope and no place once a decoy entry covers it.
+    (seven,) = [s for s in model_of(signed).sections if s.number == 7]
+    named = [r for r in (sarif()._coverage(sc, line) for line in seven.lines) if r is not None and r["kind"] == "open"]
+    hidden = [r for r in (sarif()._coverage(decoy, line) for line in seven.lines) if r is not None and r["kind"] == "open"]
+    assert [r["ruleId"] for r in named] == [r["ruleId"] for r in hidden] == ["knight/coverage/refused"]
+    assert all("locations" in r for r in named) and not any("locations" in r for r in hidden)
+
+
+def test_document_refuses_a_sanitized_model_an_unverified_scope_and_another_scope(home, tmp_path, keys, signed):
+    # Each refusal of `document` raises SarifError and makes nothing.
+    error = sarif().SarifError
+    verified_csp()
+    model, sc = model_of(signed), scope.verify(*signed)
+    assert finding_results(sarif().document(model, sc))
+    with pytest.raises(error, match="sanitized"):
+        sarif().document(report.sanitize(model, ENGAGEMENT), sc)
+    unverified = {**sc, "authorization": {**sc["authorization"], "signature_verified": False}}
+    for bad in (unverified, {k: v for k, v in sc.items() if k != "authorization"}, None):
+        with pytest.raises(error, match="not verified"):
+            sarif().document(model, bad)
+    # A scope for another engagement, and one for this engagement that is not the scope the model was built under.
+    other = tmp_path / "scope-2.yaml"
+    data = yaml.safe_load(EXAMPLE.read_text())
+    data["scope"]["engagement"] = "lab-002"
+    other.write_text(yaml.safe_dump(data))
+    scope.sign(other, keys[0])
+    changed = tmp_path / "scope-3.yaml"
+    data = yaml.safe_load(EXAMPLE.read_text())
+    data["scope"]["targets"].append("api.lab.test")
+    changed.write_text(yaml.safe_dump(data))
+    scope.sign(changed, keys[0])
+    for path in (other, changed):
+        with pytest.raises(error, match="not the one the report model was built under"):
+            sarif().document(model, scope.verify(path, keys[1]))
 
 
 def test_the_rule_id_is_knight_own_and_never_a_title(home, signed):
