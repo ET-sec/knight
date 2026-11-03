@@ -1828,6 +1828,43 @@ def test_the_rate_wait_holds_across_engagements(signed, box, frozen):
     assert box.sleeps == [7.0]
 
 
+@needs_opa
+def test_the_chain_wait_holds_when_the_lock_stamp_is_older(signed, box, frozen):
+    # The longer of two waits applies: the chain's last query and the lock's last send. With the lock stamped long ago,
+    # only the chain can give the second lookup its 7 seconds, so a lookup that ignored the chain would not wait.
+    box.outputs = [envelope("certificates for %.example.com", b"[]"), envelope("certificates for %.example.com", b"[]")]
+    go(box, call(), verified(signed), now=frozen)
+    lock = run.knight_home() / "osint-locks" / "crtsh.lock"
+    lock.write_text(f"{(AT - timedelta(seconds=100)).timestamp():.6f}")
+    go(box, call(run_id="r2"), verified(signed), now=lambda: LATER)
+    assert box.sleeps == [7.0]
+
+
+@needs_opa
+def test_the_lock_stamps_the_send_after_the_wait_not_the_moment_the_wait_was_decided(signed, box, monkeypatch):
+    # Here the clock moves as the lookup sleeps. The second lookup waits 12 seconds and sends at AT + 12, so another
+    # engagement asking 5 seconds after that send owes 7. A stamp taken when the wait was decided would read AT, and
+    # that engagement would send at once, 5 seconds after the last request to crt.sh.
+    clock = [AT]
+    monkeypatch.setattr(audit, "_now", lambda: clock[0].strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+
+    def sleep(seconds):
+        box.sleeps.append(seconds)
+        clock[0] += timedelta(seconds=seconds)
+
+    def ask(c, scope_doc):
+        return osint.execute(c, scope_doc, resolver=lambda host: PUBLIC, sleep=sleep, now=lambda: clock[0])
+
+    box.outputs = [envelope("certificates for %.example.com", b"[]") for _ in range(3)]
+    first, other = verified(signed), verified(signed)
+    other["engagement"] = "lab-002"
+    assert ask(call(), first).status == "done"
+    assert ask(call(run_id="r2"), first).status == "done"
+    clock[0] += timedelta(seconds=5)
+    assert ask({**call(), "engagement": "lab-002"}, other).status == "done"
+    assert box.sleeps == [12.0, 7.0]
+
+
 def test_the_lock_file_records_the_last_send_and_a_garbled_one_waits_in_full(tmp_path, monkeypatch):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path))
     with osint.source_lock("crtsh") as held:
