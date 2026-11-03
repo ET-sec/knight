@@ -800,6 +800,41 @@ def test_a_finding_2_lane_that_differs_from_found_by_fails():
         assert "finding.lane: 'web' is not the lane of found_by, 'network'" in findings.problems(doc), kind
 
 
+def rejected(doc):
+    """A verified finding/2 after the tester of record rejected it: the verifier's block stays, under the tester's verification."""
+    doc["status"], doc["verification"] = "dropped", finding_1("rejected")["verification"]
+    return doc
+
+
+def test_a_tester_rejection_keeps_the_block_it_kept_to_the_replay_rules():
+    # The block is the verifier's whoever moved the finding last, so its replays, call and request hold as they did.
+    assert findings.problems(rejected(finding_2())) == []
+    (entry,) = finding_2()["reproduce"]["replays"]
+    own = finding_2()["reproduce"]["request"]
+    doc = rejected(finding_2())
+    doc["reproduce"]["chain_seq"] = 1
+    tool = rejected(finding_2())
+    tool["reproduce"]["tool"] = "curl"
+    source = rejected(finding_2())
+    source["found_by"]["profile"] = "full"
+    url = rejected(finding_2())
+    url["reproduce"]["request"]["url"] = "http://203.0.113.7:3000/"
+    for got, line in (
+        (rejected(finding_2(replays=[{**entry, "sends": 2}])), f"finding.reproduce.replays: the sends add up to 2, and a verdict needs {web.SENDS}"),
+        (rejected(finding_2(replays=[{**entry, "chain_seq": 5, "sends": 2}, {**entry, "sends": 1}])),
+         "finding.reproduce.replays: the entries' chain_seq values [5, 2] do not each come after the one before"),
+        (doc, f"finding.reproduce.chain_seq: 1 is not the last replay entry's {entry['chain_seq']}"),
+        (tool, "finding.reproduce.tool: 'curl' is not the replay call's 'replay'"),
+        (source, "finding.found_by: zap/full is not work a replay may come from"),
+        (url, f"finding.reproduce.request.url: 'http://203.0.113.7:3000/' is not the finding's own, {own['url']!r}"),
+    ):
+        assert findings.problems(got) == [line], line
+    # The rejection is no verdict on the replay, so its own chain entry is not held to come after it.
+    doc = rejected(finding_2())
+    doc["verification"]["chain_seq"] = entry["chain_seq"]
+    assert findings.problems(doc) == []
+
+
 # --- collect lists knight.finding/2 ---------------------------------------------------------
 
 def one_replay(rep):

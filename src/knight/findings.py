@@ -174,11 +174,12 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
 
     The lane is the one the finding was found in. A reproduce block is empty
     only for a candidate and for a finding the tester rejected, and a full one
-    names its replay entries. A block the verifier wrote rests on replays that
-    add up to the sends a verdict needs, run in chain order, end at the
-    block's own entry and evidence, and come before the verdict; it names the
+    names its replay entries. Only the verifier fills a block, and the tester
+    of record's rejection of a verified finding keeps it, so a full block
+    always rests on replays that add up to the sends a verdict needs, run in
+    chain order and end at the block's own entry and evidence; it names the
     replay call and the request the finding was seen with, of work a replay
-    may come from.
+    may come from. A verifier's verdict also comes after every replay entry.
     """
     out: list[str] = []
     rep, ver, by, loc = f.get("reproduce"), f.get("verification"), f.get("found_by"), f.get("location")
@@ -196,8 +197,9 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
     if missing:
         out.append(f"finding.reproduce: a web reproduce block needs replays and every replay field; missing {', '.join(missing)}")
         return out
-    if result not in ("reproduced", "not_reproduced"):
-        return out
+    # Only the verifier fills a block, so the rules below hold it under a tester's rejection too; only the verdict's
+    # own chain entry is the verifier's, so only a verifier's verdict is held to come after the replays.
+    verdict = result in ("reproduced", "not_reproduced")
     replays = rep["replays"]
     if not isinstance(replays, list) or not replays or not all(isinstance(e, dict) and type(e.get("chain_seq")) is int and type(e.get("sends")) is int for e in replays):
         # The schema names what is wrong with each entry.
@@ -213,7 +215,7 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
         if rep[key] != last.get(key):
             out.append(f"finding.reproduce.{key}: {rep[key]} is not the last replay entry's {last.get(key)}")
     seq = ver.get("chain_seq") if isinstance(ver, dict) else None
-    if type(seq) is not int or seq <= max(seqs):
+    if verdict and (type(seq) is not int or seq <= max(seqs)):
         out.append(f"finding.verification.chain_seq: {seq} is not after every replay entry; the last is {max(seqs)}")
     for key, want in zip(("lane", "tool", "profile"), REPLAY_CALL, strict=True):
         if rep[key] != want:
