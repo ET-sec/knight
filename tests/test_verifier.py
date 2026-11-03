@@ -174,9 +174,10 @@ def test_a_failed_or_refused_replay_drops_nothing(verified, home, docker, idle_d
         assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "candidate"
         return d
 
-    # The tool exits 1.
-    answer(docker, monkeypatch, CLOSED, returncode=1)
+    # The tool exits 1. A first call that failed stops the request: its second and third calls are never made.
+    sent = answer(docker, monkeypatch, CLOSED, returncode=1)
     assert verify(verified, *one) == 1
+    assert len(sent) == 1 and len(replay_calls()) == 1
     inconclusive("failed", "tool_exit")
     # The gate refuses the replay.
     real = gate.ask
