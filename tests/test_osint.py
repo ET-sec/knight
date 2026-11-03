@@ -717,13 +717,25 @@ def test_429_stops_the_source_for_the_rest_of_the_run(signed, box):
     assert statuses == ["failed", "refused", "done"]
 
 
+# One instant for the chain's entry times and for the lookups' own clock. The wait a second lookup owes is the source's
+# interval less the real time since the first, so on a loaded machine (more than a second between the two lookups)
+# the wait fell under 11 seconds and these tests failed. With time frozen it is the whole interval, every run.
+AT = datetime(2026, 11, 3, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def frozen(monkeypatch):
+    monkeypatch.setattr(audit, "_now", lambda: AT.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+    return lambda: AT
+
+
 @needs_opa
-def test_the_source_rate_is_kept_across_calls(signed, box):
+def test_the_source_rate_is_kept_across_calls(signed, box, frozen):
     box.outputs = [envelope("certificates for %.example.com", b"[]"), envelope("certificates for %.example.com", b"[]")]
-    go(box, call(), verified(signed))
+    go(box, call(), verified(signed), now=frozen)
     assert box.sleeps == []
-    go(box, call(run_id="r2"), verified(signed))
-    assert len(box.sleeps) == 1 and 11 < box.sleeps[0] <= 12
+    go(box, call(run_id="r2"), verified(signed), now=frozen)
+    assert box.sleeps == [12.0]
 
 
 @needs_opa
@@ -1507,19 +1519,19 @@ def test_the_fetcher_cuts_a_dripping_reply_off_at_its_deadline_and_keeps_what_ar
 
 
 @needs_opa
-def test_a_cut_off_fetch_is_recorded_as_sent_and_the_rate_still_holds(signed, box, monkeypatch):
+def test_a_cut_off_fetch_is_recorded_as_sent_and_the_rate_still_holds(signed, box, monkeypatch, frozen):
     def killed(cmd, name, timeout, **_):
         box.cmds.append(cmd)
         raise osint.run.RunError("tool did not finish in 300 seconds and was killed")
 
     monkeypatch.setattr(osint.container, "_container", killed)
-    result = go(box, call(), verified(signed))
+    result = go(box, call(), verified(signed), now=frozen)
     q = entries(osint.QUERY)[-1]
     assert result.status == "failed" and q["sent"] is True
     box.outputs = [envelope("certificates for %.example.com", b"[]")]
     monkeypatch.setattr(osint.container, "_container", box.container)
-    go(box, call(run_id="r2"), verified(signed))
-    assert len(box.sleeps) == 1 and box.sleeps[0] > 11
+    go(box, call(run_id="r2"), verified(signed), now=frozen)
+    assert box.sleeps == [12.0]
 
 
 def seconds_before_the_window_end(doc, seconds):
@@ -1667,7 +1679,7 @@ def test_a_429_cut_off_still_stops_the_source(signed, box):
 
 
 @needs_opa
-def test_concurrent_lookups_wait_their_turn(signed, box, monkeypatch):
+def test_concurrent_lookups_wait_their_turn(signed, box, monkeypatch, frozen):
     import threading
     import time
 
@@ -1678,12 +1690,12 @@ def test_concurrent_lookups_wait_their_turn(signed, box, monkeypatch):
 
     monkeypatch.setattr(osint.container, "_container", slow)
     s = verified(signed)
-    threads = [threading.Thread(target=go, args=(box, call(run_id=f"c{i}"), s)) for i in range(3)]
+    threads = [threading.Thread(target=go, args=(box, call(run_id=f"c{i}"), s), kwargs={"now": frozen}) for i in range(3)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert len(box.cmds) == 3 and len(box.sleeps) == 2 and all(w > 11 for w in box.sleeps)
+    assert len(box.cmds) == 3 and box.sleeps == [12.0, 12.0]
 
 
 def test_a_dotted_person_name_in_a_certificate_is_counted_not_kept():
@@ -1803,15 +1815,15 @@ def test_one_cut_off_dns_reply_costs_only_its_question(signed, box):
 
 
 @needs_opa
-def test_the_rate_wait_holds_across_engagements(signed, box):
+def test_the_rate_wait_holds_across_engagements(signed, box, frozen):
     box.outputs = [envelope("certificates for %.example.com", b"[]"), envelope("certificates for %.example.com", b"[]")]
     first = verified(signed)
     other = verified(signed)
     other["engagement"] = "lab-002"
-    assert go(box, call(), first).status == "done"
+    assert go(box, call(), first, now=frozen).status == "done"
     assert box.sleeps == []
-    assert go(box, {**call(), "engagement": "lab-002"}, other).status == "done"
-    assert len(box.sleeps) == 1 and 11 < box.sleeps[0] <= 12
+    assert go(box, {**call(), "engagement": "lab-002"}, other, now=frozen).status == "done"
+    assert box.sleeps == [12.0]
 
 
 def test_the_lock_file_records_the_last_send_and_a_garbled_one_waits_in_full(tmp_path, monkeypatch):
