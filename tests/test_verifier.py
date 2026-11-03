@@ -9,6 +9,9 @@ reaches Docker, the network or a model.
 import importlib.util
 import json
 import subprocess
+import threading
+import time
+from collections import Counter
 
 from opabin import needs_opa
 
@@ -623,6 +626,35 @@ def test_the_verdict_names_the_three_entries_in_ascending_chain_order_with_four_
         mine = of_request(calls, after[e["data"]["finding"]])
         assert e["data"]["replay_entries"] == mine == sorted(mine) and e["data"]["replay_entry"] == mine[-1]
         assert after[e["data"]["finding"]]["status"] == "verified"
+
+
+@needs_opa
+def test_replays_of_one_target_never_overlap_with_four_workers(verified, home, docker, monkeypatch):
+    # One slot per target: four workers never run two replay containers on one target at once, so the gap between a
+    # request's calls spaces its sends and no target sees replays in parallel.
+    scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    inner, guard, open_now, most = run.subprocess.run, threading.Lock(), Counter(), Counter()
+
+    def timed(cmd, **kwargs):
+        if cmd[0] != "/usr/bin/docker" or IMAGE not in cmd:
+            return inner(cmd, **kwargs)
+        target = cmd[cmd.index("--target") + 1]
+        with guard:
+            open_now[target] += 1
+            most[target] = max(most[target], open_now[target])
+        try:
+            # Long enough that a second worker given the same target's slot would start while this one runs.
+            time.sleep(0.05)
+            return inner(cmd, **kwargs)
+        finally:
+            with guard:
+                open_now[target] -= 1
+
+    monkeypatch.setattr(run.subprocess, "run", timed)
+    assert verify(verified, "--workers", "4") == 0
+    assert len(replay_calls()) == 3 * len(REQUESTS)
+    assert dict(most) == {"juice-shop.lab.test": 1}
 
 
 @needs_opa
