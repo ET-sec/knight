@@ -6248,15 +6248,16 @@ def test_a_call_whose_daemon_reports_another_image_id_refuses_with_image_id_move
 @pytest.mark.parametrize("call", [SCAN, dict(SCAN, tool="naabu"), ZAP_SCAN], ids=["nmap", "naabu", "zap"])
 def test_a_call_to_an_uninstalled_third_party_tool_refuses_naming_knight_tools_install(verified, home, docker, monkeypatch, call):
     # A build folder that carries a tool.lock is built only by knight tools install, which records the image in the
-    # manifest. With no row for the context the call's exec_sha256 is bound to, the call refuses as policy and names
-    # the command, before the claim and before any container.
+    # manifest. With no row for the context the call's exec_sha256 is bound to, the call refuses as operator (the
+    # operator's install state, decision 0039's note of 2026-11-03) and names the command, before the claim and
+    # before any container.
     fakebackend.uninstalled(call["tool"])
     result = run.execute(dict(call), verified[0], verified[2])
-    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+    assert result.status == "refused" and result.failure_class == failure.OPERATOR, (result.status, result.reasons)
     (why,) = result.reasons
     assert why.startswith("tool_not_installed: ") and f"build folder {call['tool']}" in why and "run knight tools install" in why, why
     assert _claims() == [] and docker.calls == [] and docker.guard_events == []
-    assert _calls()[-1]["status"] == "refused" and _calls()[-1]["failure_class"] == failure.POLICY
+    assert _calls()[-1]["status"] == "refused" and _calls()[-1]["failure_class"] == failure.OPERATOR
 
 
 @needs_opa
@@ -6267,7 +6268,7 @@ def test_a_lab_name_lookup_checks_the_resolver_image_against_the_manifest(verifi
     fake = _naabu_on_fake(monkeypatch, subnets=["172.18.0.0/16"])
     fakebackend.uninstalled("nmap")
     missing = run.execute(dict(SCAN, tool="naabu", run_id="n1"), verified[0], verified[2])
-    assert missing.status == "refused" and missing.failure_class == failure.POLICY, (missing.status, missing.reasons)
+    assert missing.status == "refused" and missing.failure_class == failure.OPERATOR, (missing.status, missing.reasons)
     (why,) = missing.reasons
     assert why.startswith("tool_not_installed: ") and "build folder nmap" in why, why
     fakebackend.installed("nmap", image_id="sha256:" + "b" * 64)
@@ -6275,6 +6276,7 @@ def test_a_lab_name_lookup_checks_the_resolver_image_against_the_manifest(verifi
     assert moved.status == "refused" and moved.failure_class == failure.POLICY, (moved.status, moved.reasons)
     (why,) = moved.reasons
     assert why.startswith("image_id_moved: ") and "build folder nmap" in why and fakebackend.fake_image_id(LOOKUP_IMAGE) in why, why
+    assert [c["failure_class"] for c in _calls()] == [failure.OPERATOR, failure.POLICY]
     assert fake.runs == [] and fake.events == [] and _claims() == []
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     direct = run.execute(dict(SCAN, tool="naabu", run_id="n3", target="172.18.0.2"), verified[0], verified[2])
@@ -6282,6 +6284,39 @@ def test_a_lab_name_lookup_checks_the_resolver_image_against_the_manifest(verifi
     fakebackend.installed("nmap")
     named = run.execute(dict(SCAN, tool="naabu", run_id="n4"), verified[0], verified[2])
     assert named.status == "done", named.reasons
+
+
+@needs_opa
+def test_an_uninstalled_tool_refuses_as_operator_and_no_run_credential_counts_it(verified, home, docker):
+    # Owner answers of 2026-11-03, third set: a third-party tool not installed is the operator's install state, never
+    # the target's doing, so its refusal is class operator (decision 0039, note of 2026-11-03), which failure.counted
+    # leaves out, and the run keeps its credential at renewal. It carries no uncounted mark: the class alone does it.
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: verified[0], verified[0])
+    fakebackend.uninstalled("nmap")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons[0].startswith("tool_not_installed: "), result.reasons
+    entry = _calls()[-1]
+    assert (result.failure_class, entry["failure_class"]) == (failure.OPERATOR, failure.OPERATOR)
+    assert not any(entry.get(mark) for mark in credential.UNCOUNTED)
+    assert cred._refused_since_renewal() == 0
+    assert cred.renew(), cred.revoked_reason
+
+
+@needs_opa
+def test_a_moved_image_id_stays_a_policy_refusal_a_run_credential_counts(verified, home, docker, monkeypatch):
+    # Owner answers of 2026-11-03, third set: an image whose id moved since install can mean tampering, so its refusal
+    # stays class policy and counted, and a run that meets one loses its credential at the next renewal rather than
+    # retrying the tool for free.
+    moved = "sha256:" + "c" * 64
+    monkeypatch.setattr(run.images, "image_id", lambda wanted, *, daemon: moved if wanted == "knight-nmap:test" else fakebackend.fake_image_id(wanted))
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: verified[0], verified[0])
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons[0].startswith("image_id_moved: "), result.reasons
+    entry = _calls()[-1]
+    assert (result.failure_class, entry["failure_class"]) == (failure.POLICY, failure.POLICY)
+    assert cred._refused_since_renewal() == 1
+    assert not cred.renew()
+    assert cred.revoked_reason == "1 refused calls since the last renewal"
 
 
 @needs_opa
@@ -6314,7 +6349,7 @@ def test_the_refusal_comes_before_any_claim_or_spend(verified, home, docker, mon
     _, call = _planned_sweep(verified, monkeypatch)
     signed = _approve(verified, dict(SCAN, tool="naabu"))
     refused = run.execute(dict(call), verified[0], verified[2], approval_doc=signed)
-    assert refused.status == "refused" and refused.failure_class == failure.POLICY, (refused.status, refused.reasons)
+    assert refused.status == "refused" and refused.failure_class == failure.OPERATOR, (refused.status, refused.reasons)
     assert refused.reasons[0].startswith("tool_not_installed: ") and "build folder naabu" in refused.reasons[0], refused.reasons
     assert _claims() == [] and _spends() == [] and docker.calls == [] and docker.guard_events == []
     ledger = approval.Ledger(approval.default_ledger())

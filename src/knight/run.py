@@ -1387,12 +1387,15 @@ def _execute(
         # A third-party tool runs only on the image knight tools install recorded: the id the daemon gives the tool's
         # image, and the resolver's for a lab name lookup, is held against the manifest before any claim or spend, so
         # a tool never installed, or an image rebuilt or retagged since, refuses here. An image built from a folder
-        # with no tool.lock passes, and nothing runs by id (GA-032).
+        # with no tool.lock passes, and nothing runs by id (GA-032). A tool never installed is the operator's install
+        # state, never the target's doing, so it is class operator, which no run credential counts. A moved image id
+        # can mean tampering, so it stays policy and counted, and a run never retries a tampered tool for free
+        # (decision 0039, note of 2026-11-03).
         not_installed = supply.installed_refusal(bound["image"], image_ids["image_id"])
         if not_installed is None and resolve_image and bound["resolver"] is not None:
             not_installed = supply.installed_refusal(bound["resolver"]["image"], image_ids["resolve_image_id"])
         if not_installed is not None:
-            return refuse([not_installed], failure.POLICY)
+            return refuse([not_installed], failure.OPERATOR if not_installed.startswith(f"{supply.NOT_INSTALLED}: ") else failure.POLICY)
         # The call's budget before its commit starts now, the builds done: every step from here to the commit waits
         # for the smaller of its own limit and what is left (commit.Deadline). The hard deadline counts from the
         # budget's end, the latest the commit can land, so it is known before the first container and labels them all.

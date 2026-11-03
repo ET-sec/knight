@@ -1894,7 +1894,11 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
 # (guard, osint, replay) is Knight's own, built on demand, and is not held against the manifest. Nothing here runs an
 # image or names one by id: the containers still run by tag (GA-032).
 
+# The reason codes, each the start of a refusal's reason. run._execute writes NOT_INSTALLED as failure class operator,
+# which no run credential counts, and ID_MOVED as policy, which it counts (decision 0039, note of 2026-11-03).
 NOT_INSTALLED = "tool_not_installed"
+# Reserved for slice 2.5: the alert code image_id_moved, raised to the operator when a call refuses on an image whose
+# id moved since install, since that can mean tampering. Knight has no alert code table yet, so the code is held here.
 ID_MOVED = "image_id_moved"
 BUILD_REF = re.compile(r"build:(?P<folder>[a-z0-9_-]+)@(?P<context>[0-9a-f]{64})")
 
