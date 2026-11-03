@@ -22,8 +22,8 @@
 #   hosts          https://<host name>, one per host; empty means no fetch for the tool is allowed yet.
 #   second_source  where a version is checked a second time; required for registry_digest, pypi_hash,
 #                    sigstore and none.
-#   cooldown_days  days a new release waits before Knight offers it. 2 for an
-#                    upstream that signs, 7 for one that does not.
+#   cooldown_days  days a release waits before Knight fetches it: supply.fetch refuses a lock whose released
+#                    date is fewer days ago. 2 for an upstream that signs, 7 for one that does not.
 #
 # Every row is a default until somebody confirms what each upstream signs today, and each row says so
 # in its own comment. A row that is confirmed drops its comment in the same commit that records the check.

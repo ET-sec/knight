@@ -215,8 +215,8 @@ def test_the_scout_images_are_built_from_the_releases_their_profiles_name():
     naabu = profile.load("scout", "naabu").data
     assert naabu["build"] == "naabu" and "image" not in naabu
     dockerfile = (ROOT / "nmap" / "Dockerfile").read_text()
-    assert f"https://nmap.org/dist/nmap-{nmap['version']}.tar.bz2" in dockerfile
-    assert "ADD --checksum=sha256:" in dockerfile
+    # The tarball is fetched and verified on the host (supply.fetch), and the build copies it.
+    assert f"\nCOPY artifacts/nmap-{nmap['version']}.tar.bz2 /src/nmap.tar.bz2\n" in dockerfile
     assert f"\tgithub.com/projectdiscovery/naabu/v2 v{naabu['version']} " in (ROOT / "naabu" / "go.mod").read_text()
     for folder, binary in (("nmap", nmap["binary"]), ("naabu", naabu["binary"])):
         text = (ROOT / folder / "Dockerfile").read_text()

@@ -75,7 +75,9 @@ def test_every_folder_with_a_trust_row_has_a_tool_lock_that_matches_its_pins():
     nmap = supply.read_lock("nmap", REPO)
     [tarball] = nmap["artifacts"]
     dockerfile = (REPO / "nmap" / "Dockerfile").read_text(encoding="utf-8")
-    assert f"ADD --checksum=sha256:{tarball['sha256']} \\\n    {tarball['url']} " in dockerfile
+    # Knight fetches and verifies the tarball on the host (supply.fetch); the image build copies it and fetches nothing.
+    assert f"\nCOPY artifacts/{tarball['name']} /src/nmap.tar.bz2\n" in dockerfile
+    assert "\nADD " not in dockerfile and "https://nmap.org/dist/" not in dockerfile
     assert nmap["signature"] == tarball["url"].replace("/dist/", "/dist/sigs/") + ".asc"
     [module] = supply.read_lock("naabu", REPO)["artifacts"]
     assert f"{module['path']} {module['version']} {module['h1']}\n" in (REPO / "naabu" / "go.sum").read_text(encoding="utf-8")
@@ -136,8 +138,8 @@ def test_a_lock_in_an_in_house_folder_fails(repo):
 
 
 PIN_EDITS = {
-    "nmap tarball": ("nmap", "Dockerfile", "sha256:270e55f0", "sha256:370e55f0",
-                     "nmap/tool.lock: artifact nmap-7.993.tar.bz2 is not the file nmap/Dockerfile adds"),
+    "nmap tarball": ("nmap", "Dockerfile", "COPY artifacts/nmap-7.993.tar.bz2 ", "COPY artifacts/nmap-7.992.tar.bz2 ",
+                     "nmap/tool.lock: artifact nmap-7.993.tar.bz2 is not a file nmap/Dockerfile copies from artifacts/"),
     "naabu module": ("naabu", "go.sum", "naabu/v2 v2.7.0 h1:Qx", "naabu/v2 v2.7.0 h1:Rx",
                      "naabu/tool.lock: artifact module github.com/projectdiscovery/naabu/v2 v2.7.0 is not a line of naabu/go.sum"),
     "zap image": ("zap", "Dockerfile", "zaproxy:2.17.0@sha256:030d", "zaproxy:2.17.0@sha256:130d",
@@ -160,9 +162,19 @@ def test_an_artifact_on_a_host_its_trust_row_does_not_name_fails(repo):
         entry["artifacts"][0]["url"] = entry["artifacts"][0]["url"].replace("https://nmap.org/", "https://mirror.example.com/")
 
     edit_lock(repo, "nmap", move)
-    replace(repo / "nmap" / "Dockerfile", "https://nmap.org/dist/", "https://mirror.example.com/dist/")
     assert supply.lock_problems(repo) == ["nmap/tool.lock: mirror.example.com is not one of the hosts nmap's trust row "
                                           "names (nmap.org)"]
+
+
+def test_a_signed_folder_whose_dockerfile_fetches_its_tool_itself_fails(repo):
+    # The image build must not fetch the tarball: only the host fetch checks its signature against the pinned key.
+    replace(repo / "nmap" / "Dockerfile", "COPY artifacts/nmap-7.993.tar.bz2 /src/nmap.tar.bz2",
+            "ADD --checksum=sha256:270e55f04915bfcecb5db8feb959d4c5ba86a48c094520a4f1c07571e1c79c59 "
+            "https://nmap.org/dist/nmap-7.993.tar.bz2 /src/nmap.tar.bz2")
+    assert supply.lock_problems(repo) == [
+        "nmap/tool.lock: artifact nmap-7.993.tar.bz2 is not a file nmap/Dockerfile copies from artifacts/",
+        "nmap/Dockerfile: ADD fetches https://nmap.org/dist/nmap-7.993.tar.bz2 during the build; Knight fetches and "
+        "verifies each artifact on the host (supply.fetch) and the Dockerfile copies it from artifacts/"]
 
 
 MALFORMED = {

@@ -3,13 +3,13 @@
 # sits on Alpine packages that have since been fixed. Upstream:
 # https://nmap.org (NPSL-0.95).
 #
-# The source tarball is pinned by SHA-256. Before recording a new hash, check
-# the tarball's signature against the Nmap Project Signing Key
-# (https://nmap.org/book/install.html#inst-integrity):
-#   gpg --verify nmap-<v>.tar.bz2.asc nmap-<v>.tar.bz2
-# 7.993 was verified this way on 2026-11-01. It came out on 2026-10-23, so it
-# was pinned after the 7-day cooldown every other pin follows, with no early
-# approval needed.
+# tool.lock names the source tarball by SHA-256. Knight fetches it from
+# nmap.org on the host and keeps it only once its .asc signature verifies with
+# gpgv against the Nmap Project Signing Key pinned in config/supply/trust.yaml
+# and its SHA-256 matches the lock (src/knight/supply.py fetch); the build
+# copies that verified file and fetches nothing itself. 7.993 came out on
+# 2026-10-23 and was checked by hand on 2026-11-01, after the 7-day cooldown
+# every other pin follows.
 #
 # Only nmap itself is built (no Zenmap, Ndiff, Nping or Ncat). The bundled Lua
 # is compiled in; the NSE library and the version probes ship because -sV
@@ -21,8 +21,7 @@
 FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS build
 RUN apk add --no-cache build-base=0.5-r4 linux-headers=7.0.0-r1 libpcap-dev=1.10.7-r0 \
       openssl-dev=3.5.9-r0 libssh2-dev=1.11.1-r4 zlib-dev=1.3.2-r1
-ADD --checksum=sha256:270e55f04915bfcecb5db8feb959d4c5ba86a48c094520a4f1c07571e1c79c59 \
-    https://nmap.org/dist/nmap-7.993.tar.bz2 /src/nmap.tar.bz2
+COPY artifacts/nmap-7.993.tar.bz2 /src/nmap.tar.bz2
 WORKDIR /src
 # The --top-ports and --port-ratio checks in 7.992 and 7.993 read errno after
 # strtol and strtod without clearing it first, so a value left over from an

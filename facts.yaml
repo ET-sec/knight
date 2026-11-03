@@ -375,6 +375,7 @@ facts:
     copies:
       - {file: profiles/scout/nmap.yaml, regex: 'from nmap/: nmap (\S+) compiled'}
       - {file: nmap/Dockerfile, regex: 'nmap-(\d+\.\d+)\b'}
+      - {file: nmap/tool.lock, regex: '"version":"([^"]+)"'}
       - {file: docs/tools/scout.md, regex: '^version: "(\S+)"$'}
     untagged:
       - 'runs nmap (\d+\.\d+)'

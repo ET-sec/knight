@@ -37,11 +37,18 @@ import base64
 import binascii
 import datetime
 import hashlib
+import http.client
 import json
 import os
 import re
+import shutil
 import stat
-from collections.abc import Hashable
+import subprocess
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Hashable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -599,9 +606,9 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
     """Where a committed lock disagrees with its trust row or with the pins its build folder `path` builds from.
 
     The lock names its row's tool and signer, every address it names is on one of the row's hosts, and each artifact
-    is the one the folder builds today: for openpgp the file the Dockerfile adds by checksum, for gosumdb the module
-    line of go.sum and go.mod, for registry_digest the Dockerfile's base, and for pypi_hash a hash requirements.txt
-    pins for the same version.
+    is the one the folder builds today: for openpgp a file the Dockerfile copies from the verified artifacts, with no
+    ADD fetching anything during the build; for gosumdb the module line of go.sum and go.mod; for registry_digest the
+    Dockerfile's base; and for pypi_hash a hash requirements.txt pins for the same version.
     """
     shown = f"{path.name}/{LOCK}"
     found: list[str] = []
@@ -621,7 +628,7 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
                          f"({', '.join(row.hosts) or 'none'})")
     try:
         if row.kind == "openpgp":
-            found.extend(_added(path, shown, entry))
+            found.extend(_copied(path, shown, entry))
         elif row.kind == "gosumdb":
             found.extend(_modules(path, shown, entry))
         elif row.kind == "registry_digest":
@@ -642,15 +649,25 @@ def _logical_lines(text: str) -> list[str]:
     return [" ".join(line.split()) for line in re.sub(r"\\\n", " ", text).splitlines()]
 
 
-ADD_CHECKSUM = re.compile(r"ADD --checksum=sha256:(?P<sha256>[0-9a-f]{64}) (?P<url>\S+) \S+")
+# A file the build copies from the verified artifacts Knight places beside the Dockerfile (supply.fetch).
+COPY_ARTIFACT = re.compile(r"COPY (?:--\S+ )*artifacts/(?P<name>\S+) \S+")
 FROM_LINE = re.compile(r"FROM (?:--platform=\S+ )?(?P<ref>\S+)(?: AS \S+)?", re.IGNORECASE)
 
 
-def _added(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
-    adds = {(m["url"], m["sha256"]) for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8"))
-            if (m := ADD_CHECKSUM.fullmatch(line))}
-    return [f"{shown}: artifact {a['name']} is not the file {path.name}/Dockerfile adds by checksum ({a['url']}, "
-            f"sha256 {a['sha256']})" for a in entry["artifacts"] if (a["url"], a["sha256"]) not in adds]
+def _copied(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
+    """A signed tool's build copies each artifact the host fetch verified, by its lock name, and fetches nothing."""
+    lines = _logical_lines((path / "Dockerfile").read_text(encoding="utf-8"))
+    copied = {m["name"] for line in lines if (m := COPY_ARTIFACT.fullmatch(line))}
+    found = [f"{shown}: artifact {a['name']} is not a file {path.name}/Dockerfile copies from artifacts/"
+             for a in entry["artifacts"] if a["name"] not in copied]
+    for line in lines:
+        words = line.split(" ")
+        remote = [w for w in words[1:] if "://" in w] if words[0].upper() == "ADD" else []
+        if remote:
+            found.append(f"{path.name}/Dockerfile: ADD fetches {remote[0]} during the build; Knight fetches and "
+                         "verifies each artifact on the host (supply.fetch) and the Dockerfile copies it from "
+                         "artifacts/")
+    return found
 
 
 def _modules(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
@@ -855,3 +872,322 @@ def effective_lock(folder: str, root: Path | None = None) -> bytes | None:
                                f"and {tool}'s committed lock sits in {folder}; remove the row and run knight tools "
                                "install")
     return canonical_lock_bytes(row)
+
+
+# --- the verified fetch --------------------------------------------------------------------------------------------
+#
+# `fetch` gets a lock's artifacts from the tool's official source and keeps each one only once it verifies. It reaches
+# only HTTPS hosts the trust row names, redirects included, through a TLS context built from the pinned certificate
+# bundle alone (trust.context), and has no handler for any other scheme. Every body has a size cap, every socket a
+# timeout, and nothing runs in the background: gpgv runs to its end inside the call. For an OpenPGP row the detached
+# signature must verify with the system gpgv against the pinned key alone, and the good signature's primary key must be
+# the row's fingerprint; then, for every kind, the artifact's SHA-256 must equal the lock's. Only then does the file
+# take its name, `artifact_path(sha256)`, owner-only in the Knight home. A refusal removes what it wrote and leaves
+# every artifact kept earlier as it was.
+#
+# At the repository tier only nmap's tarball is fetched on the host. naabu's module comes through the pinned Go
+# builder, which checks it against go.sum, whose h1: line the lock names (`pin_problems`), so its fetch keeps nothing.
+# A row that pins no identity (nobody has confirmed what its upstream signs) refuses, as does a Sigstore row
+# until a verifier is approved.
+
+ARTIFACTS = "artifacts"
+# The largest artifact a fetch keeps, 256 mebibytes, whatever the lock says; nmap's tarball is about 13.
+MAX_ARTIFACT = 256 << 20
+# The largest detached signature a fetch reads, 64 kibibytes.
+MAX_SIGNATURE = 64 << 10
+# Seconds each socket operation of a fetch, and gpgv, may take.
+FETCH_SECONDS = 60
+MAX_REDIRECTS = 5
+CHUNK = 1 << 20
+# gpgv status keywords that refuse a signature whatever else the run printed.
+REFUSING_STATUS = frozenset({"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY", "KEYEXPIRED",
+                             "KEYREVOKED", "FAILURE", "NODATA", "UNEXPECTED", "BADARMOR"})
+ARMOR_BEGIN = b"-----BEGIN PGP PUBLIC KEY BLOCK-----"
+ARMOR_END = b"-----END PGP PUBLIC KEY BLOCK-----"
+
+
+class FetchError(Exception):
+    """An artifact was not fetched, or did not verify, so nothing was kept."""
+
+
+def artifact_path(sha256: str) -> Path:
+    """`<Knight home>/tools/artifacts/<sha256>`: where a verified artifact is kept, named by its SHA-256."""
+    if not SHA256.fullmatch(sha256):
+        raise FetchError(f"{sha256!r} is not a SHA-256, 64 lower-case hexadecimal digits")
+    return machine_lock_path().parent / ARTIFACTS / sha256
+
+
+def fetch(entry: dict[str, Any], row: TrustRow, *, today: datetime.date | None = None) -> dict[str, Path]:
+    """Fetch the artifacts of lock `entry` from their official source, verify each under trust `row`, and keep them.
+
+    Returns each kept artifact's name with its path, `artifact_path(sha256)`; empty when the tool's artifacts are not
+    fetched on the host. `today` (by default the date in Coordinated Universal Time) is what the row's cooldown is
+    counted to. Raises FetchError, having kept nothing, when the lock or the row breaks a rule, the release is younger
+    than the cooldown, an address or a redirect leaves the row's hosts or HTTPS, a body is over its cap, gpgv is
+    missing or does not report a good signature from the pinned key, or a SHA-256 differs from the lock's.
+    """
+    files = _fetchable(entry, row, today or datetime.datetime.now(datetime.UTC).date())
+    if not files:
+        return {}
+    if shutil.which("gpgv") is None:
+        raise FetchError(f"{row.tool}: gpgv is not installed, so the signature on {row.tool}'s release cannot be "
+                         "checked; install GnuPG's gpgv and run knight doctor")
+    # Imported here: the repository checker loads this module without the package's dependencies.
+    from knight import paths, trust
+
+    try:
+        opener = _opener(row, trust.context())
+    except trust.TrustError as exc:
+        raise FetchError(f"{row.tool}: no TLS context from the pinned certificate bundle: {exc}") from exc
+    signature = _download_bytes(opener, entry["signature"], MAX_SIGNATURE, f"{row.tool}'s signature")
+    folder = artifact_path(files[0]["sha256"]).parent
+    paths.private_dir(folder)
+    _owner_only_folder(folder)
+    temps: list[Path] = []
+    try:
+        for artifact in files:
+            temp = _download_file(opener, artifact, folder, row.tool)
+            temps.append(temp)
+            verify_openpgp(signature, temp, row)
+            verify_sha256(temp, artifact["sha256"], f"{row.tool} artifact {artifact['name']}")
+        kept: dict[str, Path] = {}
+        for artifact, temp in zip(files, temps, strict=True):
+            path = artifact_path(artifact["sha256"])
+            os.replace(temp, path)
+            kept[artifact["name"]] = path
+        paths.fsync_dir(folder)
+        return kept
+    finally:
+        for temp in temps:
+            temp.unlink(missing_ok=True)
+
+
+def _fetchable(entry: dict[str, Any], row: TrustRow, today: datetime.date) -> list[dict[str, Any]]:
+    """The file artifacts of `entry` to fetch on the host, once the lock and the row allow a fetch at all."""
+    found = _lock_shape(entry)
+    if found:
+        raise FetchError(f"{row.tool}: the lock breaks {LOCK_FORMAT}: " + "; ".join(found))
+    if entry["tool"] != row.tool:
+        raise FetchError(f"{row.tool}: the lock names tool {entry['tool']}, and the trust row is {row.tool}'s")
+    want = {"kind": row.kind, "identity": row.identity}
+    if entry["signer"] != want:
+        raise FetchError(f"{row.tool}: the lock's signer is {_sorted(entry['signer'])}, and the trust row pins "
+                         f"{_sorted(want)}")
+    if not row.identity:
+        raise FetchError(f"{row.tool}: the trust row pins no identity (kind {row.kind}); nobody has confirmed "
+                         "what its upstream signs, so Knight fetches nothing for it")
+    if row.kind == "gosumdb":
+        # The pinned Go builder fetches the module and checks it against go.sum, which the lock's h1: line matches.
+        return []
+    if row.kind != "openpgp":
+        raise FetchError(f"{row.tool}: Knight has no verifier for kind {row.kind}, so it fetches nothing for it")
+    released = datetime.date.fromisoformat(entry["released"])
+    if (today - released).days < row.cooldown_days:
+        raise FetchError(f"{row.tool} {entry['version']} came out on {released}, under the {row.cooldown_days}-day "
+                         "cooldown its trust row sets; it can be fetched from "
+                         f"{released + datetime.timedelta(days=row.cooldown_days)}")
+    files = entry["artifacts"]
+    if len(files) != 1:
+        raise FetchError(f"{row.tool}: an openpgp lock names one artifact, the file its detached signature signs, and "
+                         f"this one names {len(files)}")
+    for address in [a["url"] for a in files] + [entry["signature"]]:
+        _allowed(row, address, "the lock names")
+    return list(files)
+
+
+def _allowed(row: TrustRow, address: str, how: str) -> None:
+    """Refuse an address that is not https:// on one of the row's hosts, with no port, user or password."""
+    try:
+        parts = urllib.parse.urlsplit(address)
+        port = parts.port
+    except ValueError as exc:
+        raise FetchError(f"{row.tool}: {how} {address!r}, which is not an address: {exc}") from exc
+    if parts.scheme != "https" or port is not None or parts.username is not None or parts.password is not None:
+        raise FetchError(f"{row.tool}: {how} {address}; a fetch reaches https:// addresses only, with no port or user")
+    if parts.hostname not in row.hosts:
+        raise FetchError(f"{row.tool}: {how} {address}, and {parts.hostname} is not one of the hosts its trust row "
+                         f"names ({', '.join(row.hosts) or 'none'})")
+
+
+def _https_handler(context: Any) -> urllib.request.BaseHandler:
+    """urllib's HTTPS handler on `context`; the tests put a fake in its place."""
+    return urllib.request.HTTPSHandler(context=context)
+
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to an https:// address on one of the row's hosts."""
+
+    max_redirections = MAX_REDIRECTS
+
+    def __init__(self, row: TrustRow) -> None:
+        self.row = row
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any,
+                         newurl: str) -> urllib.request.Request | None:
+        try:
+            _allowed(self.row, newurl, f"{req.full_url} answered {code} with a redirect to")
+        except FetchError:
+            fp.close()
+            raise
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _opener(row: TrustRow, context: Any) -> urllib.request.OpenerDirector:
+    """An opener with HTTPS as its only scheme and redirects held to the row's hosts; no proxy, file or FTP handler."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (_https_handler(context), _Redirects(row), urllib.request.HTTPDefaultErrorHandler(),
+                    urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener
+
+
+def _open(opener: urllib.request.OpenerDirector, address: str, what: str, cap: int) -> Any:
+    """The response for `address`, refused when its final address left the row's hosts or it announces over `cap`."""
+    request = urllib.request.Request(address, headers={"User-Agent": "knight", "Accept-Encoding": "identity"})
+    try:
+        response = opener.open(request, timeout=FETCH_SECONDS)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise FetchError(f"{what}: {address} answered {exc.code} {exc.reason}") from exc
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        raise FetchError(f"{what}: {address} could not be fetched: {exc}") from exc
+    try:
+        length = response.headers.get("Content-Length")
+        if length is not None and (not length.strip().isdigit() or int(length) > cap):
+            raise FetchError(f"{what}: {address} announces {length.strip()} bytes, over its size cap of {cap}")
+    except BaseException:
+        response.close()
+        raise
+    return response
+
+
+def _chunks(response: Any, address: str, what: str, cap: int) -> Iterator[bytes]:
+    """Each chunk of a body, refused as soon as the total runs over `cap`."""
+    total = 0
+    try:
+        while chunk := response.read(CHUNK):
+            total += len(chunk)
+            if total > cap:
+                raise FetchError(f"{what}: {address} sent more than its size cap of {cap} bytes")
+            yield chunk
+    except (OSError, http.client.HTTPException) as exc:
+        raise FetchError(f"{what}: {address} could not be read: {exc}") from exc
+
+
+def _download_bytes(opener: urllib.request.OpenerDirector, address: str, cap: int, what: str) -> bytes:
+    response = _open(opener, address, what, cap)
+    with response:
+        return b"".join(_chunks(response, address, what, cap))
+
+
+def _download_file(opener: urllib.request.OpenerDirector, artifact: dict[str, Any], folder: Path, tool: str) -> Path:
+    """The artifact's body in a new owner-only temp file in `folder`, held to the lock's size and MAX_ARTIFACT."""
+    # Imported here: the repository checker loads this module without the package's dependencies.
+    from knight import paths
+
+    what = f"{tool} artifact {artifact['name']}"
+    size = artifact["size"]
+    cap = MAX_ARTIFACT if size is None else min(size, MAX_ARTIFACT)
+    response = _open(opener, artifact["url"], what, cap)
+    fd, name = tempfile.mkstemp(dir=folder, prefix=".", suffix=".part")
+    temp = Path(name)
+    try:
+        with response, os.fdopen(fd, "wb") as out:
+            total = 0
+            for chunk in _chunks(response, artifact["url"], what, cap):
+                out.write(chunk)
+                total += len(chunk)
+            out.flush()
+            paths.flush(out.fileno())
+        if size is not None and total != size:
+            raise FetchError(f"{what}: {artifact['url']} sent {total} bytes, and the lock's size is {size}")
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+    return temp
+
+
+def _owner_only_folder(folder: Path) -> None:
+    """Refuse an artifacts folder that is a link, or not the user's own and closed to other users' writes."""
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise FetchError(f"{folder} is a link, not the user's own, or writable by other users, so another user could "
+                         "replace a verified artifact; make the folder owner-only")
+
+
+def verify_sha256(path: Path, sha256: str, what: str) -> None:
+    """Refuse the file at `path` unless its SHA-256 is `sha256`."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(CHUNK):
+            digest.update(chunk)
+    got = digest.hexdigest()
+    if got != sha256:
+        raise FetchError(f"{what}: SHA-256 is {got}, and the lock names {sha256}")
+
+
+def verify_openpgp(signature: bytes, path: Path, row: TrustRow) -> None:
+    """Refuse the file at `path` unless `signature` is a good detached signature over it from the row's pinned key.
+
+    The system gpgv checks it against a keyring holding the pinned key alone, in an empty home folder of its own, so
+    no key the user's own GnuPG trusts takes part. It passes only on a zero exit with a good signature whose primary
+    key fingerprint is the row's identity, and with no status that marks a bad, expired or revoked signature or key.
+    """
+    gpgv = shutil.which("gpgv")
+    if gpgv is None:
+        raise FetchError(f"{row.tool}: gpgv is not installed, so the signature cannot be checked; install GnuPG's gpgv "
+                         "and run knight doctor")
+    keyring = _keyring(row.key)
+    with tempfile.TemporaryDirectory(prefix="knight-gpgv-") as work:
+        folder = Path(work)
+        home = folder / "home"
+        home.mkdir(mode=0o700)
+        (folder / "pinned.gpg").write_bytes(keyring)
+        (folder / "artifact.sig").write_bytes(signature)
+        argv = [gpgv, "--homedir", str(home), "--status-fd", "1", "--keyring", str(folder / "pinned.gpg"),
+                str(folder / "artifact.sig"), str(path)]
+        try:
+            run = subprocess.run(argv, capture_output=True, timeout=FETCH_SECONDS, check=False,
+                                 env={"LC_ALL": "C", "PATH": os.defpath})
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise FetchError(f"{row.tool}: gpgv did not run to its end: {exc}") from exc
+    problem = _signature_problem(run.stdout.decode("utf-8", "replace"), run.returncode, row.identity)
+    if problem is not None:
+        raise FetchError(f"{row.tool}: the signature on {path.name} does not verify against the pinned key "
+                         f"{row.identity}: {problem}")
+
+
+def _signature_problem(status: str, code: int, identity: str) -> str | None:
+    """Why gpgv's status lines and exit code do not show a good signature from primary key `identity`, or None."""
+    lines = [line.split() for line in status.splitlines() if line.startswith("[GNUPG:] ")]
+    words = [line[1:] for line in lines if len(line) > 1]
+    refusing = sorted({w[0] for w in words if w[0] in REFUSING_STATUS})
+    if refusing:
+        return "gpgv reported " + ", ".join(refusing)
+    if code != 0:
+        return f"gpgv exited {code}"
+    signatures = sum(1 for w in words if w[0] == "NEWSIG")
+    good = sum(1 for w in words if w[0] == "GOODSIG")
+    valid = [w for w in words if w[0] == "VALIDSIG"]
+    if not valid or good != len(valid) or signatures not in (0, len(valid)):
+        return "gpgv did not report a good signature for every signature it read"
+    for w in valid:
+        primary = w[10] if len(w) == 11 else ""
+        if primary != identity:
+            return f"it was made by key {primary or 'unknown'}, and the trust row pins {identity}"
+    return None
+
+
+def _keyring(key: bytes) -> bytes:
+    """The pinned key as the binary OpenPGP packets gpgv reads as a keyring; an armored key is decoded first."""
+    if not key.lstrip().startswith(ARMOR_BEGIN):
+        return key
+    text = key.replace(b"\r\n", b"\n")
+    try:
+        body = text.split(ARMOR_BEGIN, 1)[1].split(ARMOR_END, 1)[0]
+        # Armor headers end at the first empty line; the line that starts with "=" is the optional checksum.
+        lines = body.split(b"\n\n", 1)[1].split(b"\n")
+        data = b"".join(line.strip() for line in lines if line.strip() and not line.startswith(b"="))
+        return base64.b64decode(data, validate=True)
+    except (IndexError, binascii.Error) as exc:
+        raise FetchError(f"the pinned key is not armored OpenPGP text: {exc}") from exc
