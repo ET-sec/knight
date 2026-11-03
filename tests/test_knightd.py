@@ -333,3 +333,21 @@ def test_a_connection_between_two_polls_keeps_knightd_from_idling_out(monkeypatc
     assert len(ticks) == 3
     err = capsys.readouterr().err
     assert "idle" not in err and "a signal asked it to stop" in err
+
+
+def test_knightd_warns_naming_both_paths_when_neither_tmutil_nor_the_attribute_excludes_them(monkeypatch, capsys, tmp_path):
+    """What Time Machine could not be told to leave out reaches knightd's log by name."""
+    # A tmutil that cannot run, and an attribute the file system refuses: nothing reaches Time Machine.
+    monkeypatch.setattr(queuestore, "TMUTIL", str(tmp_path / "no-tmutil"))
+
+    def refused(path: str, name: str, value: bytes) -> None:
+        raise OSError(1, "the drill's attribute is refused")
+
+    monkeypatch.setattr(queuestore, "_setxattr", refused)
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 0.3)
+    monkeypatch.setattr(knightd, "POLL_SECONDS", 0.05)
+    assert knightd.main([]) == 0
+    warned = [line for line in capsys.readouterr().err.splitlines() if line.startswith("warning: ")]
+    queue = queuestore.queue_path()
+    assert [line.split(": tmutil: ", 1)[0] for line in warned] == [f"warning: {queue.parent}", f"warning: {queue}"]
+    assert all("the drill's attribute is refused" in line for line in warned)

@@ -471,3 +471,20 @@ def test_every_child_is_reaped(tmp_path):
         gone.terminate()
         assert gone.wait(timeout=60) == 0
     assert gone.returncode == 0
+
+
+# --- An operator's flag left with knightd down is kept by the restart -------------------------
+
+
+def test_an_operators_flag_written_with_knightd_down_survives_the_restart_byte_for_byte(signed):
+    admitted(signed, kf.calls(3))
+    doc = control.write_pause(ENG, "operator", "operator", 4242)
+    flag = control.pause_path(ENG).read_bytes()
+    with kf.running() as daemon:
+        # The restart pauses every engagement with unfinished rows, and keeps the flag the operator left.
+        assert control.pause_path(ENG).read_bytes() == flag
+        assert daemon.holds.reason(ENG) == "operator"
+        assert sched("pause")[-1]["data"] == {"op": "pause", "client": {"kind": "operator", "pid": 4242},
+                                              "reason": "operator", "nonce": doc["nonce"]}
+    assert control.pause_path(ENG).read_bytes() == flag
+    assert [e["data"]["nonce"] for e in sched("pause")].count(doc["nonce"]) == 1
