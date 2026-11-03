@@ -516,3 +516,30 @@ def test_a_paused_engagement_does_not_keep_another_engagements_submission_waitin
         assert daemon.commit.counts(ENG)["queued"] == 2 and daemon.holds.held(ENG)
     assert sorted(starts.ids()) == sorted(found["admitted"])
     assert not set(starts.ids()) & set(held)
+
+
+# --- What the pump holds itself -------------------------------------------------------------------
+# Each failed before its change.
+
+
+def test_an_injection_pause_holds_the_engagement_so_its_next_submission_waits_for_continue(monkeypatch, signed, capsys):
+    starts = stub(monkeypatch, Starts(refused=("offscope.lab.test", "excluded.lab.test", "0x0a000001"),
+                                      blocked=("offscope.lab.test",)))
+    first = [call(target, rank=n + 1) for n, target in enumerate(
+        ["offscope.lab.test", "excluded.lab.test", "0x0a000001", "a.lab.test"])]
+    second = [call("b.lab.test", rank=1, run_id="r2"), call("c.lab.test", rank=2, run_id="r2")]
+    with kf.running() as daemon:
+        submitted(signed, first, workers=1)
+        wait_for(lambda: starts.count == 1, what="the first call")
+        later = submitted(signed, second, workers=1)["admitted"]
+        starts.release.set()
+        wait_for(finished(daemon, len(first)), what="the first submission to finish")
+        time.sleep(0.5)
+        # The dispatcher paused the run; knightd holds the engagement, so the second submission never starts.
+        assert daemon.holds.reason(ENG) == pump.INJECTION_SUSPECTED
+        assert not set(starts.ids()) & set(later)
+        assert daemon.commit.counts(ENG)["queued"] == 2
+        assert pump.INJECTION_SUSPECTED in capsys.readouterr().err
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(lambda: daemon.commit.counts(ENG)["done"] == 2, what="the second submission after continue")
+    assert starts.ids()[-2:] == later

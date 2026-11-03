@@ -69,6 +69,9 @@ FILE_REFUSED = admission.FILE_REFUSED
 SETUP_FAILED = "setup_failed"
 DISPATCH_FAILED = "dispatch_failed"
 HALTED = "halted"
+# The dispatcher paused the run as likely injection (dispatch.PAUSE_AFTER_REFUSALS), so the engagement waits for
+# the operator.
+INJECTION_SUSPECTED = "injection_suspected"
 
 
 class PumpError(Exception):
@@ -237,7 +240,7 @@ class Pump:
                 answered.add(n)
 
         self.commit.wait(sub.sub_id, None)
-        results: list[run.Result | osint.Result] | None = None
+        results: dispatch.Results | None = None
         try:
             results = dispatch.execute_many(
                 calls,
@@ -259,6 +262,11 @@ class Pump:
         self._settle(sub, ids, calls, taken - answered, results)
         if failed:
             self._hold(sub, DISPATCH_FAILED, f"submission {sub.sub_id} stopped: {failed[0]}")
+        if results is not None and results.paused is not None:
+            # The pause the dispatcher keeps for the run's ids alone holds the whole engagement here, so no other
+            # submission of it starts before the operator has read the refusals and continued.
+            self._hold(sub, INJECTION_SUSPECTED, f"submission {sub.sub_id} paused ({INJECTION_SUSPECTED}): "
+                       f"{results.paused}")
 
     def _answer(self, call_id: str, result: run.Result | osint.Result) -> None:
         """Finish the row as its result names, or put it back to queued when the dispatcher handed it back not run."""
