@@ -531,6 +531,12 @@ class SqliteQueue:
             db.execute("UPDATE meta SET value = ? WHERE key = 'epoch'", (str(epoch),))
             return epoch
 
+    def epoch(self) -> int:
+        """The last epoch taken, 0 before any; a read, so `knight status` names knightd's epoch from the file."""
+        with self._lock:
+            found = self._db.execute("SELECT value FROM meta WHERE key = 'epoch'").fetchone()
+        return int(found[0]) if found else 0
+
     def admit_seq(self, sub_id: str, seq: int) -> bool:
         if type(seq) is not int:
             raise QueueError(f"the sequence {seq!r} is not a whole number")

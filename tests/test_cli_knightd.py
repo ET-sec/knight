@@ -4,7 +4,7 @@
 refused; with no knightd holding the home's lock it starts one first, as `python -m knight.knightd` in the clean
 environment `knightd.clean_env` builds. Before it sends anything it checks that the socket's server is the process
 that holds the lock, and it says knightd hung when the lock is held and the socket stays silent. `knight status` reads
-queue.db read only, so it works with knightd down. `knight pause` writes the pause flag itself and then tells knightd
+queue.db read only, with the lock file and the pause flags, and opens no socket, so it works with knightd down. `knight pause` writes the pause flag itself and then tells knightd
 when one answers; `knight continue` needs a person at a terminal.
 
 The exit clause "`--detach` then `knight status` shows the queue" runs against a knightd in this process. No test here
@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -173,8 +174,12 @@ def test_the_cli_says_knightd_hung_when_the_lock_is_held_and_the_socket_is_silen
         took = time.monotonic() - began
         assert f"knightd hung (pid {os.getpid()}); knight halt still works" in capsys.readouterr().err
         assert intake.HUNG_SECONDS == 2 and 2 <= took < 10
+        # knight status reads the lock and asks no socket, so it names the holder at once.
+        began = time.monotonic()
         assert cli.main(["status"]) == 0
-        assert f"knightd: hung (pid {os.getpid()}); knight halt still works" in capsys.readouterr().out
+        shown = capsys.readouterr().out
+        assert f"knightd: running, pid {os.getpid()}" in shown and "hung" not in shown
+        assert time.monotonic() - began < intake.HUNG_SECONDS
     finally:
         intake.close_sockets(bound)
         held.release()
@@ -204,6 +209,28 @@ def test_status_reads_the_queue_with_knightd_down(signed, tmp_path, monkeypatch,
     assert sum(" queued " in line for line in shown.splitlines()) >= 5
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before
     assert not lock_held()
+
+
+def test_status_opens_no_socket(signed, tmp_path, monkeypatch, capsys):
+    with kf.running() as daemon:
+        assert cli.main(["pause", ENG]) == 0
+        wait_for(lambda: daemon.holds.held(ENG))
+        assert detach(signed, calls_file(tmp_path, 4)) == 0
+        capsys.readouterr()
+        tried: list[Any] = []
+
+        def refused(self: Any, *args: Any, **kwargs: Any) -> Any:
+            tried.append(args)
+            raise AssertionError(f"knight status connected to a socket: {args!r}")
+
+        monkeypatch.setattr(socket.socket, "connect", refused)
+        monkeypatch.setattr(socket.socket, "connect_ex", refused)
+        assert cli.main(["status"]) == 0
+        shown = capsys.readouterr().out
+        monkeypatch.undo()
+        assert not tried
+        assert f"knightd: running, pid {os.getpid()}, epoch {daemon.epoch}" in shown
+        assert f"{ENG}: paused (operator)" in shown and "4 queued" in shown
 
 
 @pytest.mark.parametrize("flag", [["--call", "call.json"], ["--dry-run"], ["--approval", "approval.json"],

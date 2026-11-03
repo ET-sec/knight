@@ -963,21 +963,17 @@ def _detach(args: argparse.Namespace) -> int:
     return 0
 
 
-def _knightd_state() -> tuple[str, dict[str, str]]:
-    """What `knight status` says of knightd, and the engagements a running knightd holds, each with its reason."""
-    client = _knightd_client()
+def _knightd_state(store: queuestore.SqliteQueue | None) -> str:
+    """What `knight status` says of knightd, from files alone: the pid in the lock file a process holds, and the last
+    epoch queue.db recorded. It asks no socket, so it cannot tell a knightd that answers from one that hangs."""
     try:
-        pid = client.holder()
-        if pid is None:
-            return "down", {}
-        found = client.ask(intake.CONTROL_SOCKET, {"verb": "status"})
+        pid = _knightd_client().holder()
     except intake.ClientError as exc:
-        if isinstance(exc, intake.Hung):
-            return f"hung (pid {exc.pid}); knight halt still works", {}
-        return f"not checked: {exc}", {}
-    held = found.get("paused")
-    holds = {str(k): str(v) for k, v in held.items()} if isinstance(held, dict) else {}
-    return f"running, pid {found.get('pid')}, epoch {found.get('epoch')}", holds
+        return f"not checked: {exc}"
+    if pid is None:
+        return "down"
+    epoch = store.epoch() if store is not None else 0
+    return f"running, pid {pid}, epoch {epoch}" if epoch else f"running, pid {pid}"
 
 
 def _flagged() -> list[str]:
@@ -990,39 +986,37 @@ def _flagged() -> list[str]:
     return [n for n in names if paths.safe_id(n)]
 
 
-def _pause_state(engagement: str, holds: dict[str, str]) -> str:
+def _pause_state(engagement: str) -> str:
+    """The engagement's pause flag. A hold knightd keeps only in memory (pump.py) is named in run/knightd.log."""
     try:
         flag = control.read_pause(engagement)
     except control.ControlError:
         return "paused (its flag cannot be read; knight continue clears it)"
     if flag is not None:
         return f"paused ({flag['reason']})"
-    if engagement in holds:
-        return f"held by knightd ({holds[engagement]})"
-    return "not paused"
+    return "no pause flag"
 
 
 @_knightd_errors
 def _status(args: argparse.Namespace) -> int:
     """knightd's state, then each engagement's pause, its counts by state and its waiting calls, from queue.db read
-    only, so it works with knightd down."""
+    only, the lock file and the pause flags. It opens no socket, so it works, and says the same, with knightd down."""
     if args.engagement is not None:
         control.pause_path(args.engagement)
-    state, holds = _knightd_state()
-    print(f"knightd: {t(state)}")
     path = queuestore.queue_path()
     store = queuestore.SqliteQueue(path) if path.exists() else None
     try:
+        print(f"knightd: {t(_knightd_state(store))}")
         if store is None:
             print("no queue yet: nothing has been submitted to knightd on this Knight home")
         if args.engagement is not None:
             names = [args.engagement]
         else:
-            names = sorted({*(store.unfinished_engagements() if store else []), *_flagged(), *holds})
+            names = sorted({*(store.unfinished_engagements() if store else []), *_flagged()})
             if not names and store is not None:
                 print("no engagement has a call waiting or a pause")
         for name in names:
-            print(f"{t(name)}: {t(_pause_state(name, holds))}")
+            print(f"{t(name)}: {t(_pause_state(name))}")
             if store is None:
                 continue
             print("  " + ", ".join(f"{n} {state}" for state, n in store.counts(name).items()))
@@ -2085,7 +2079,7 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile_cmd.add_argument("--json", action="store_true", help="print what was done and what was left as JSON")
     reconcile_cmd.set_defaults(func=_reconcile)
 
-    status_cmd = sub.add_parser("status", help="show whether knightd runs, each engagement's pause and its calls waiting in the queue, read from queue.db without writing it")
+    status_cmd = sub.add_parser("status", help="show whether knightd holds its lock, each engagement's pause flag and its calls waiting in the queue, read from queue.db without writing it and without asking knightd")
     status_cmd.add_argument("engagement", nargs="?")
     status_cmd.set_defaults(func=_status)
 

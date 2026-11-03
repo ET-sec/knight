@@ -23,8 +23,9 @@ A row the batch never took stays queued with its document, for the next knightd 
 hook that raises stops every worker (the dispatcher fails closed); the pump then finishes, as the dispatcher answered
 them, the rows it had leased, and holds the engagement (`dispatch_failed`) so it is not taken up again until the
 operator continues it. A scope that no longer verifies, or a batch approval or prover that cannot be had, holds the
-engagement too (`scope_invalid`, `setup_failed`), with every row left queued. These holds live in memory: knight
-status shows them, and continue lets them go as it lets a pause go.
+engagement too (`scope_invalid`, `setup_failed`), with every row left queued. These holds live in memory and are
+named in run/knightd.log; knight status, which reads only files, does not show them. Continue lets them go as it
+lets a pause go.
 
 The pump never writes queue.db or the chain itself: every row change goes through the commit service, and the
 calls write their own entries as they do under `knight run --calls`. It passes neither `allow_rootful` nor a reader,
