@@ -48,6 +48,7 @@ import os
 import re
 import secrets
 import socket
+import stat
 import sys
 import threading
 from collections.abc import Callable
@@ -55,7 +56,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from knight import audit, commitsvc, intake, paths, queuestore, tokens
+from knight import admission, audit, commitsvc, intake, paths, queuestore, tokens
 from knight.output import terminal as t
 
 PAUSE_FOLDER = "pause"
@@ -132,12 +133,19 @@ def write_pause(engagement: str, reason: str, client: str, pid: int) -> dict[str
 
 
 def _flag_bytes(path: Path) -> bytes | None:
-    """The flag's bytes as they are, None when there is no flag. A link is never followed."""
+    """The flag's bytes as they are, None when there is no flag. It is opened as admission opens a file it checks
+    (admission.OPEN_FLAGS: never through a link, never waiting on a first-in, first-out pipe (FIFO)), and read only
+    when it is a regular file of this user; anything else raises OSError, which its readers take as `flag_unreadable`."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, admission.OPEN_FLAGS)
     except FileNotFoundError:
         return None
     try:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode):
+            raise OSError(f"{path} is not a regular file")
+        if found.st_uid != os.geteuid():
+            raise OSError(f"{path} is owned by user {found.st_uid}, and knightd reads only flags of user {os.geteuid()}")
         return os.read(fd, FLAG_MAX + 1)
     finally:
         os.close(fd)

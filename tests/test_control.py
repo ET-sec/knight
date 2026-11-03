@@ -446,3 +446,49 @@ def test_a_pause_and_a_continue_on_a_chain_that_is_not_utf8_are_answered(capsys)
         assert codes(found) == ["chain_broken"] and "knight audit repair" in found["refused"][0]["reason"]
         assert control.paused(BAD) and daemon.holds.held(BAD)
         assert audit.chain_path(BAD).read_bytes() == chain
+
+
+# --- The pause flag is read only when it is a regular file of this user ---------------------------
+# Failed before its change: the flag was opened without O_NONBLOCK, so a FIFO in its place kept the poll, and the
+# continue's read of it, waiting for a writer that never came.
+
+
+def _unblock(fifo) -> None:
+    """Let a read waiting on `fifo` go: a writer that opens and closes ends it."""
+    for _ in range(50):
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            time.sleep(0.02)
+
+
+def _prompt(fn: Callable[[], Any], fifo, seconds: float = 3) -> Any:
+    out: list[Any] = []
+    worker = threading.Thread(target=lambda: out.append(fn()), daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        _unblock(fifo)
+        worker.join(5)
+        pytest.fail(f"still waiting on the FIFO after {seconds} seconds")
+    return out[0] if out else None
+
+
+def test_a_flag_that_is_a_fifo_holds_its_engagement_and_poll_continue_and_pause_answer_promptly():
+    with kf.running() as daemon:
+        fifo = control.pause_path(ENG)
+        paths.private_dir(fifo.parent)
+        os.mkfifo(fifo, 0o600)
+        try:
+            _prompt(daemon.poll, fifo)
+            assert daemon.holds.reason(ENG) == control.UNREADABLE
+            found = _prompt(lambda: ask(operator("continue", engagement=ENG, presence="terminal"), timeout=5), fifo)
+            assert codes(found) == ["flag_unreadable"] and daemon.holds.held(ENG)
+            # A pause writes a readable flag in its place, which continue then clears.
+            found = _prompt(lambda: ask(operator("pause", engagement=ENG), timeout=5), fifo)
+            assert codes(found) == [] and stat.S_ISREG(os.lstat(fifo).st_mode)
+            found = ask(operator("continue", engagement=ENG, presence="terminal"))
+            assert codes(found) == [] and not daemon.holds.held(ENG) and not control.paused(ENG)
+        finally:
+            if os.path.lexists(fifo) and stat.S_ISFIFO(os.lstat(fifo).st_mode):
+                _unblock(fifo)
