@@ -719,8 +719,10 @@ def test_429_stops_the_source_for_the_rest_of_the_run(signed, box):
 
 # One instant for the chain's entry times and for the lookups' own clock. The wait a second lookup owes is the source's
 # interval less the real time since the first, so on a loaded machine (more than a second between the two lookups)
-# the wait fell under 11 seconds and these tests failed. With time frozen it is the whole interval, every run.
+# the wait fell under 11 seconds and these tests failed. With a fixed clock the wait is exact on every run.
 AT = datetime(2026, 11, 3, 12, 0, tzinfo=UTC)
+# Five seconds on, for a second lookup: it owes the 12 second interval less those 5, which pins the subtraction.
+LATER = AT + timedelta(seconds=5)
 
 
 @pytest.fixture
@@ -734,8 +736,8 @@ def test_the_source_rate_is_kept_across_calls(signed, box, frozen):
     box.outputs = [envelope("certificates for %.example.com", b"[]"), envelope("certificates for %.example.com", b"[]")]
     go(box, call(), verified(signed), now=frozen)
     assert box.sleeps == []
-    go(box, call(run_id="r2"), verified(signed), now=frozen)
-    assert box.sleeps == [12.0]
+    go(box, call(run_id="r2"), verified(signed), now=lambda: LATER)
+    assert box.sleeps == [7.0]
 
 
 @needs_opa
@@ -1822,8 +1824,8 @@ def test_the_rate_wait_holds_across_engagements(signed, box, frozen):
     other["engagement"] = "lab-002"
     assert go(box, call(), first, now=frozen).status == "done"
     assert box.sleeps == []
-    assert go(box, {**call(), "engagement": "lab-002"}, other, now=frozen).status == "done"
-    assert box.sleeps == [12.0]
+    assert go(box, {**call(), "engagement": "lab-002"}, other, now=lambda: LATER).status == "done"
+    assert box.sleeps == [7.0]
 
 
 def test_the_lock_file_records_the_last_send_and_a_garbled_one_waits_in_full(tmp_path, monkeypatch):
