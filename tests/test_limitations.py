@@ -531,3 +531,40 @@ def test_the_callback_docs_say_what_a_letter_mode_run_holds_in_memory() -> None:
     assert "after the scope is signed and the owner's record published" in worksheet and "step 6" in worksheet
     acronyms = (ROOT / "LIMITATIONS.md").read_text().splitlines()[2]
     assert acronyms.startswith("Acronyms:") and "JavaScript Object Notation (JSON)" in acronyms
+
+
+def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
+    """What exists today names knightd and its four commands, a section says how they behave,
+    and a Known gaps row says each thing the pull request leaves open, the owner's queue at rest row among them."""
+    text = (ROOT / "LIMITATIONS.md").read_text()
+    today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+    for name in ("`knightd`", "`knight run --detach`", "`knight status`", "`knight pause`", "`knight continue`"):
+        assert name in today, name
+    for code in ("request_too_many", "rootful_not_allowed", "path_not_absolute", "shape", "needs_reader", "closed", "halted",
+                 "window_closed", "scope_invalid", "queue_cap", "config_invalid", "request_too_large", "chain_unwritten",
+                 "token_unknown", "verb_not_allowed", "presence_required", "wrong_socket", "not_built", "not_paused",
+                 "paused_again", "knightd_restart", "chain_broken", "reconcile_failed", "setup_failed",
+                 "dispatch_failed", "behind_submission"):
+        assert f"`{code}`" in today, code
+    for flag in ("`--call`", "`--dry-run`", "`--approval`", "`--allow-rootful`", "`--ledger`"):
+        assert flag in today, flag
+    assert "1,000<!--fact:queue_cap_default-->" in today and "10,000<!--fact:queue_cap_max-->" in today
+    assert "60 seconds" in today and "opens no socket" in today and "SIGKILL" in today
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "Queued call documents are plaintext at rest")
+    for phrase in ("FileVault", "Time Machine", "`tmutil addexclusion`", "secure delete", "owner-only", "`run/knightd.log`"):
+        assert phrase in effect, phrase
+    assert "pull request 2" in closed and "sealed payload store" in closed
+    for phrase, owed in (("can use the operator token", "`_knight`"),
+                         ("not yet the only writer of call entries", "pull request 2"),
+                         ("Continue after a crash takes only a typed confirmation", "passkey"),
+                         ("One submission runs at a time", "pull request 2"),
+                         ("does not purge `queue.db`", "pull request 2"),
+                         ("`knight status` reads only files", "pull request 2"),
+                         ("Nothing starts `knightd` again by itself", "launchd"),
+                         ("Admission checks only part of what a call needs", "pull request 2"),
+                         ("A refused knightd request is not recorded", "pull request 2")):
+        gap, effect, closed = _row_with(rows, phrase)
+        assert owed in closed, (phrase, closed)
+    for claim in ("group commit", "projection", "sleep and wake"):
+        assert claim not in today.lower(), claim
