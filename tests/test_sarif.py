@@ -417,14 +417,21 @@ def test_a_location_path_stops_before_a_query_fragment_path_parameter_or_loot_ha
     (f"/x/{HELD}/z", "/x/"),
     (f"/x{HELD}", "/"),
     ("/a%2Fb/c", "/a%2Fb/c"),
+    ("/a%zz", "/a%25zz"),
+    ("/a%2", "/a%252"),
+    ("/a%", "/a%25"),
+    ("/a%2fb", "/a%2Fb"),
+    ("/a[0]/b", "/a%5B0%5D/b"),
     ("/a\"<b>`{c}|d\\e^", "/a%22%3Cb%3E%60%7Bc%7D%7Cd%5Ce%5E"),
     ("x", "/x"),
 ])
 def test_each_path_stop_and_each_unsafe_character(path, shown):
     # Each cut on its own, and the encoding of a character a finding schema forbids, as a second line behind it. A percent
-    # sign the parser wrote stays, so an encoded octet is never encoded twice.
+    # sign that starts an encoded octet stays, its hex digits upper case, so the octet is never encoded twice; any other
+    # percent sign is encoded. A square bracket is a delimiter RFC 3986 keeps out of a path, so it is encoded too.
     assert sarif()._path(path) == shown
     assert set(shown) <= sarif().URI_SAFE
+    assert not re.search(r"%(?![0-9A-F]{2})", shown)
 
 
 def test_the_primary_fingerprint_is_stable_across_runs_and_engagements(home, tmp_path, keys, signed):

@@ -112,6 +112,8 @@ PATH_STOPS = "?#;"
 UNNAMED = "unnamed"
 # A reason code as the run loop and the OSINT lane write one (run.PARSER_REFUSED and the rest): a fixed identifier.
 REASON_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# A percent sign, with the two hex digits of the octet it encodes when it has them.
+PERCENT = re.compile(r"%([0-9A-Fa-f]{2})?")
 URI_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/!$&'()*+,=:@%")
 
 
@@ -159,13 +161,16 @@ def _named(sc: dict[str, Any], target: str) -> str | None:
 
 
 def _path(path: str) -> str:
-    """The path a location shows: cut before any query, fragment, path parameter or loot handle, percent encoded."""
+    """The path a location shows: cut before any query, fragment, path parameter or loot handle, percent encoded, with
+    each encoded octet in upper case hex and each percent sign that starts none encoded."""
     for stop in PATH_STOPS:
         path = path.split(stop, 1)[0]
     at = path.find("{loot:")
     if at >= 0:
         path = path[: path.rfind("/", 0, at) + 1]
     path = "".join(c if c in URI_SAFE else "".join(f"%{b:02X}" for b in c.encode()) for c in path)
+    # A percent sign that starts an encoded octet stays, its hex digits upper case; any other is itself encoded.
+    path = PERCENT.sub(lambda m: m[0].upper() if m[1] else "%25", path)
     return path if path.startswith("/") else "/" + path
 
 
