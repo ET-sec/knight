@@ -24,7 +24,9 @@ An assignment not yet handed to a worker goes back to its place when its engagem
 when a worker of its
 submission gives up (`pick_for`'s `give_up`), and when the submission's batch is over (`ended`), which also forgets
 the submission's waiting calls: they stay queued in queue.db for the next time the submission is added. A call
-handed out is counted as running until `finished` or `gave_back` names it.
+handed out is counted as running until `finished` or `gave_back` names it. A start that goes back unrun, and one not
+acted on because its record could not be written, gives its class back the share credit it paid, so a call is paid
+for once.
 
 Once `record` hands it a recorder (knightd's commit service, commitsvc.py), the scheduler records what it decides
 before it acts on it. For each start, in decide()'s order, it asks the recorder to write the tick's snapshot frame to
@@ -53,7 +55,7 @@ import time
 import tomllib
 from collections import deque
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -159,6 +161,8 @@ class Scheduler:
         self._places: dict[str, _Place] = {}
         # The calls started and not yet finished or given back: assigned, handed out or taken.
         self._running: dict[str, decide.Running] = {}
+        # What each running call started by share paid its class, given back if the call goes back unrun.
+        self._paid: dict[str, tuple[str, int]] = {}
         self._held: frozenset[str] = frozenset()
         self._parked: frozenset[str] = frozenset()
         self._credits = decide.Credits()
@@ -257,6 +261,7 @@ class Scheduler:
         with self._cond:
             self._handed(call_id)
             del self._running[call_id]
+            self._paid.pop(call_id, None)
             self._drop(call_id)
             self._tick()
 
@@ -317,8 +322,15 @@ class Scheduler:
         self._credits = decision.credits
         recorder = self._recorder
         starts = decision.starts if recorder is None else self._record(recorder, snapshot, now, decision)
+        acted = {start.call_id for start in starts}
+        for start in decision.starts:
+            if start.why == decide.SHARE and start.call_id not in acted:
+                # Not acted on, so not paid for.
+                self._refund(start.priority_class, decide._price(self._items[start.call_id]))
         for start in starts:
             item = self._items[start.call_id]
+            if start.why == decide.SHARE:
+                self._paid[start.call_id] = (start.priority_class, decide._price(item))
             sub = self._subs[self._places[start.call_id].sub_id]
             sub.waiting.remove(start.call_id)
             sub.assigned.append(start.call_id)
@@ -413,9 +425,19 @@ class Scheduler:
         self._tick()
 
     def _unassign(self, call_id: str) -> None:
-        """A started call waits again, under the item `add` built for it, so in its place."""
+        """A started call waits again, under the item `add` built for it, so in its place, and its class gets back
+        what the start paid, so the call is paid for once when it starts again."""
         del self._running[call_id]
+        paid = self._paid.pop(call_id, None)
+        if paid is not None:
+            self._refund(*paid)
         self._subs[self._places[call_id].sub_id].waiting.add(call_id)
+
+    def _refund(self, priority_class: str, price: int) -> None:
+        if priority_class == "P3":
+            self._credits = replace(self._credits, p3=self._credits.p3 + price)
+        elif priority_class == "P4":
+            self._credits = replace(self._credits, p4=self._credits.p4 + price)
 
     def _drop(self, call_id: str) -> None:
         """Forget a call that is not running, and its submission once it holds no call."""

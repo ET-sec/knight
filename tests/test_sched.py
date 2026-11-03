@@ -349,3 +349,51 @@ def test_a_parked_submission_starts_nothing_and_the_rest_of_its_engagement_goes_
     assert now(scheduler, beside) is None
     scheduler.set_held(())
     assert now(scheduler, beside) == 0
+
+
+class FailsOnce:
+    """A recorder whose first dispatch raises, as a full disk would."""
+
+    def __init__(self) -> None:
+        self.failed = False
+
+    def dispatch(self, engagement: str, start: Any, frame: Any, tick: int) -> None:
+        if not self.failed:
+            self.failed = True
+            raise OSError("the drill's first dispatch record fails")
+
+    def defer(self, engagement: str, deferral: Any, frame: Any) -> None:
+        return None
+
+
+def test_a_start_given_back_or_not_recorded_is_paid_for_once(clock):
+    # Failed before its change, as the class paid a second time when the call
+    # started again.
+    sub = submission("eng-a", workers=1)
+    once = sched.Scheduler(1, clock)
+    batch = rows(sub, [call("h1.test"), call("h2.test")], cost=30)
+    once.add(sub, batch)
+    paid = once.credits
+    # Started once: P3 earned a round of 270 and paid 30, and h2 still waits, so the class keeps the rest.
+    assert paid == Credits(p3=240, p4=0)
+    # Handed out and given back: the class gets its 30 back, and pays it again as the call starts again.
+    assert now(once, sub) == 0
+    once.gave_back(batch[0].call_id)
+    assert once.credits == paid
+    assert {r.call_id for r in once.snapshot().running} == {batch[0].call_id}
+    # Assigned and sent back by a hold, then started again.
+    once.set_held({"eng-a"})
+    assert once.credits == Credits(p3=270, p4=0)
+    once.set_held(())
+    assert once.credits == paid
+    # A start whose record could not be written is not acted on, and is not paid for.
+    unwritten = sched.Scheduler(1, clock)
+    unwritten.record(FailsOnce(), lambda engagement, why: None)
+    sub = submission("eng-a", workers=1)
+    batch = rows(sub, [call("h1.test"), call("h2.test")], cost=30)
+    unwritten.add(sub, batch)
+    assert unwritten.snapshot().running == ()
+    assert unwritten.credits == Credits(p3=270, p4=0)
+    unwritten.set_held(())
+    assert {r.call_id for r in unwritten.snapshot().running} == {batch[0].call_id}
+    assert unwritten.credits == paid
