@@ -129,6 +129,8 @@ def test_knight_verify_replays_each_distinct_request_in_three_one_send_calls(ver
     assert all(findings.problems(f) == [] for f in after.values())
     out = capsys.readouterr().out
     assert "10 reproduced, 0 not reproduced, 0 inconclusive" in out
+    # Each of the two dispatches issues its own run credential.
+    assert issued() == 2
     # A second run finds no candidate left to replay, and makes no call.
     sent.clear()
     assert verify(verified) == 0
@@ -426,11 +428,12 @@ def test_a_verdict_citing_three_entries_that_would_break_the_schema_is_never_wri
     judged = web.judge_replays(root, [bodies[e["data"]["record"]]["responses"] for e in entries])
     assert judged.result == "not_reproduced"
     before = audit.entries(ENGAGEMENT)
-    long = judged._replace(reason="x" * 600)
-    got = verifier._append(engagement, root, entries[-1], long, {}, entries)
+    # The verdict itself is valid; only the first of the three replay entries it cites carries a run id the schema refuses.
+    broken = {**entries[0], "data": {**entries[0]["data"], "run_id": "not a run id"}}
+    got = verifier._append(engagement, root, entries[-1], judged, {}, [broken, *entries[1:]])
     assert got.result == "unrecorded"
     assert got.reason.startswith(f"finding {root['id']} would break schemas/finding.schema.json with this verdict")
-    assert "longer than 512 characters" in got.reason
+    assert "not a run id" in got.reason
     assert audit.entries(ENGAGEMENT) == before
     assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "candidate"
 
@@ -452,6 +455,9 @@ def test_a_verdict_whose_replay_entries_are_missing_or_replay_another_request_is
     for cited, foreign in ((entries, entries[0]), ([others[0], entries[1], others[2]], entries[1])):
         other = verifier._append(ENGAGEMENT, f, cited[-1], judged, {}, cited)
         assert (other.result, other.reason) == ("unrecorded", f"replay entry {foreign['seq']} is a replay of another request than finding {f['id']}'s, so no verdict is written")
+    # A one-entry caller, which gives no replay entries, is held to the same check on the one entry it names.
+    alone = verifier._append(ENGAGEMENT, f, entries[0], judged, {})
+    assert (alone.result, alone.reason) == ("unrecorded", f"replay entry {entries[0]['seq']} is a replay of another request than finding {f['id']}'s, so no verdict is written")
     # A seq and record pair the chain does not hold, at any of the three places.
     f = first.findings[0]
     for n, planted in enumerate(({**entries[0], "data": {**entries[0]["data"], "record": "planted.json"}}, {**entries[1], "seq": entries[2]["seq"] + 100},
@@ -722,6 +728,8 @@ def test_a_request_the_gate_refuses_is_refused_once_and_does_not_pause_the_run(v
         assert sent == []
         assert [e["data"]["status"] for e in replay_calls()] == ["refused"] * n
         assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "injection_suspected"] == []
+        # No first call finished, so the second dispatch never starts and each run issues one credential.
+        assert issued() == n
         v = verdicts()[-1]
         d = v["data"]
         assert v["kind"] == "finding_replay_inconclusive" and d["replay_entry"] == replay_calls()[-1]["seq"] and d["replay_entries"] == [d["replay_entry"]]
