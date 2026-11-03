@@ -22,7 +22,7 @@ from opabin import needs_opa
 
 from knight import audit, cli, credential, decision, findings, parse, passkey, records, run, scope
 from knight.verify import web as verify_web
-from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, scan, verdict
+from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, scan, three, three_verdict, verdict
 from test_run import docker, home, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -216,6 +216,23 @@ def test_a_verified_finding_reaches_section_4_citing_its_replay_and_verdict_entr
     # Every other finding is still a candidate and stays out of section 4.
     others = [g["id"] for g in findings.collect(ENGAGEMENT) if g["id"] != f["id"]]
     assert others and not any(o in four for o in others)
+
+
+def test_a_finding_verified_on_three_replay_calls_cites_only_the_last_of_them(home, signed):
+    # How the report cites a three-call verdict today (LIMITATIONS, "The report cites one replay entry of three"): the
+    # verdict and the last replay entry, never the first two. Slice 6.3, commit 1, makes it cite each, and this test
+    # changes with it.
+    scan()
+    f = csp_at_root()
+    reps = three(f, "10038-positive.jsonl")
+    v = three_verdict("finding_replayed", f, reps)
+    raw = rendered(signed)
+    four = section(raw, 4)
+    seqs = cited(raw, four)
+    assert {v["seq"], reps[-1]["seq"]} <= seqs
+    assert not {r["seq"] for r in reps[:-1]} & seqs
+    shown = text_of(four.encode())
+    assert f"at audit chain entry {v['seq']}, written " in shown and f", judged on replay entry {reps[-1]['seq']}: all 3 replies" in shown
 
 
 def test_hostile_alert_text_renders_inert(home, signed):
