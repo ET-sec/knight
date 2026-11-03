@@ -29,6 +29,19 @@ live = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _threads_end_with_their_test():
+    """A halt sweeps each daemon on its own thread. A test that stalls a daemon and releases it in `finally` returned
+    while that thread still had its second pass to run, and the late pass went to whatever fake backend the next test
+    had installed: an extra kill on its knight-re fake, so that test failed only when the two ran close together
+    under load. Every thread a test starts is joined before the next test begins."""
+    before = set(threading.enumerate())
+    yield
+    for thread in set(threading.enumerate()) - before:
+        thread.join(15)
+        assert not thread.is_alive(), f"thread {thread.name} was still running 15 seconds after its test ended"
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
