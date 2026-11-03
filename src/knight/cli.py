@@ -1242,8 +1242,13 @@ def _ci(args: argparse.Namespace) -> int:
     try:
         out = ci.run(Path(args.scope), Path(args.pub), Path(args.calls), Path(args.sarif), run_id=args.run_id, fail_on=args.fail_on,
                      notes_path=Path(args.notes) if args.notes else None, diff_path=Path(args.diff) if args.diff else None)
-    except Exception as exc:
+    except ci.CiError as exc:
+        # Knight's own refusal, in fixed text. Any other exception prints its type alone: its text can carry what a
+        # lookup or a tool returned, and a job log is read by more people than the evidence.
         print(f"refuse: {t(exc)}", file=sys.stderr)
+        return ci.ERROR
+    except Exception as exc:
+        print(f"refuse: {type(exc).__name__}; the audit chain and the run records hold what happened", file=sys.stderr)
         return ci.ERROR
     if out.focus is not None:
         if out.focus.left_out:
@@ -1253,7 +1258,7 @@ def _ci(args: argparse.Namespace) -> int:
         if len(out.focus.ignored) > ci.IGNORED_SHOWN:
             print(f"ignored {len(out.focus.ignored) - ci.IGNORED_SHOWN} more diff entries that match no job's focus")
     for n, r in enumerate(out.results):
-        print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
+        print(t(ci.result_line(n, r, out.targets)))
     if out.checked is not None:
         counts = {k: sum(o.result == k for o in out.checked.outcomes) for k in ("reproduced", "not_reproduced", "inconclusive", "unrecorded")}
         print(f"verify: {counts['reproduced']} reproduced, {counts['not_reproduced']} not reproduced, {counts['inconclusive']} inconclusive, {counts['unrecorded']} unrecorded")

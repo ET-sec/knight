@@ -12,6 +12,7 @@ import copy
 import importlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -623,3 +624,36 @@ def test_no_evidence_body_reaches_sarif_or_the_log(verified, home, docker, monke
     # Outside the Knight home the job wrote the SARIF file and its folder, and nothing else.
     after = {p for p in tmp_path.rglob("*") if home not in p.parents and p != home}
     assert after - before == {out, out.parent}
+
+
+# --- the job log: no reason text from a call result and no exception text -----------------------------------------
+
+# An Internet Protocol address literal of either family, as a reason or an exception could carry one into the log.
+IP_LITERAL = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}\b")
+
+
+@needs_opa
+@pytest.mark.parametrize("case", ["lookup", "exception"])
+def test_the_job_log_carries_no_reason_or_exception_text(verified, home, docker, monkeypatch, tmp_path, capsys, case):
+    # Each result line printed the call's reasons and a refusal printed the exception's text, so
+    # a lookup that answered a cloud metadata address put that address in a job log anyone with read access sees.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    out = tmp_path / "knight.sarif"
+    if case == "lookup":
+        docker.address = b'<address addr="169.254.169.254" addrtype="ipv4"/>'
+        code = ci(verified, write_jobs(tmp_path, ZAP, NAABU), out, "--fail-on", "critical")
+        reasons = [r for e in calls() for r in e["data"].get("reasons") or []]
+        assert reasons and any("169.254.169.254" in r for r in reasons), reasons
+    else:
+        monkeypatch.setattr(ci_mode.sarif, "document", _raise(RuntimeError("the document could not reach 192.0.2.7 or 2001:db8::7")))
+        code = ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical")
+        reasons = ["the document could not reach"]
+        assert code == 1
+    shown = capsys.readouterr()
+    log = shown.out + shown.err
+    assert not IP_LITERAL.findall(log), log
+    for reason in reasons:
+        assert reason not in log, (reason, log)
+    if case == "exception":
+        assert "refuse: RuntimeError" in shown.err, shown.err

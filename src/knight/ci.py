@@ -60,6 +60,7 @@ import json
 import os
 import secrets
 import stat
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -110,6 +111,8 @@ class Outcome:
     sarif_sha256: str = ""
     focus: Focus | None = None
     shredded: bool = False
+    # The signed scope's targets, as written there: the only target a result line in the job log names.
+    targets: tuple[str, ...] = ()
 
 
 @dataclass
@@ -277,15 +280,15 @@ def load(path: Path) -> list[dict[str, Any]]:
     try:
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        raise CiError(f"the calls file {path} cannot be read: {exc}") from exc
+        raise CiError(f"the calls file {path} cannot be read ({type(exc).__name__})") from exc
     try:
         doc = json.loads(text)
         jobs = doc if isinstance(doc, list) else [doc]
     except ValueError:
         try:
             jobs = [json.loads(line) for line in text.splitlines() if line.strip()]
-        except ValueError as exc:
-            raise CiError(f"the calls file {path} is neither JSON nor JSON Lines: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise CiError(f"the calls file {path} is neither JSON nor JSON Lines (line {exc.lineno})") from exc
     if not jobs or not all(isinstance(j, dict) for j in jobs):
         raise CiError(f"the calls file {path} holds no jobs, or an entry that is not an object")
     return jobs
@@ -342,7 +345,7 @@ def read_diff(path: Path) -> list[str]:
     try:
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        raise CiError(f"the diff file {path} cannot be read: {exc}") from exc
+        raise CiError(f"the diff file {path} cannot be read ({type(exc).__name__})") from exc
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
@@ -390,8 +393,8 @@ def key_refusal(engagement: str) -> str | None:
                 "job end, so it runs in a Knight home that holds none")
     try:
         entries = audit.entries(engagement)
-    except audit.AuditError as exc:
-        return f"the audit chain of {engagement} does not verify: {exc}"
+    except audit.AuditError:
+        return f"the audit chain of {engagement} in this Knight home does not verify"
     if any(e.get("kind") in (keystore.KEY, audit.CLOSED) for e in entries):
         return (f"engagement {engagement} already has an evidence key in this Knight home, or is closed; knight ci makes "
                 "the engagement's key for the job and shreds it at job end, so it runs in a Knight home where the "
@@ -420,7 +423,7 @@ def shred(engagement: str) -> None:
             try:
                 step()
             except OSError as exc:
-                left.append(f"{name} ({exc})")
+                left.append(f"{name} ({type(exc).__name__})")
     finally:
         records.forget()
     if left:
@@ -429,17 +432,34 @@ def shred(engagement: str) -> None:
 
 
 def problems(results: list[runner.Result], paused: str | None) -> list[str]:
-    """What in a run's results makes knight ci exit 1: a halt, a pause, and every infrastructure failure."""
+    """What in a run's results makes knight ci exit 1: a halt, a pause, and every infrastructure failure.
+
+    Each line is fixed text with the failure class and a count: the calls' reasons stay in the audit chain and the
+    sealed run records, since a job log is read by more people than the evidence."""
     out = []
-    for r in results:
-        what = f"{r.call.get('tool', '?')} {r.call.get('target', '?')}"
-        if r.status == "halted":
-            out.append(f"{what} was halted")
-        elif r.failure_class in failure.INFRASTRUCTURE:
-            out.append(f"{what} was {r.status} for {r.failure_class}: {'; '.join(r.reasons)}")
+    halted = sum(r.status == "halted" for r in results)
+    if halted:
+        out.append(f"{_calls(halted)} halted")
+    infra = Counter((r.status, r.failure_class) for r in results if r.status != "halted" and r.failure_class in failure.INFRASTRUCTURE)
+    for (status, cls), n in sorted(infra.items()):
+        out.append(f"{_calls(n)} {status} for {cls}")
     if paused:
-        out.append(f"the run paused: {paused}")
+        out.append("the run paused, so no later call of it ran; the reason is in the audit chain")
     return out
+
+
+def _calls(n: int) -> str:
+    return "1 call was" if n == 1 else f"{n} calls were"
+
+
+def result_line(n: int, result: runner.Result, targets: tuple[str, ...]) -> str:
+    """One call's line in the job log: its number, status, lane and tool, the scope target as signed, its failure class
+    and its reason code. Never its reasons, which can quote what a lookup or the tool returned."""
+    call = result.call
+    target = call.get("target")
+    names = [str(call.get(k)) if isinstance(call.get(k), str) else "?" for k in ("lane", "tool")]
+    return (f"{n:>3}  {result.status:<8} {'/'.join(names)} {target if target in targets else '?'}  "
+            f"{result.failure_class or '-'} {result.reason_code or '-'}")
 
 
 def highest(doc: dict[str, Any], engagement: str, seq: int) -> str | None:
@@ -472,7 +492,7 @@ def write(path: Path, doc: dict[str, Any]) -> str:
                           f"(mode {path.parent.stat().st_mode & 0o777:o}); give a folder only you can write")
         paths.replace_private(path, raw)
     except OSError as exc:
-        raise CiError(f"cannot write the SARIF file {path}: {exc}") from exc
+        raise CiError(f"cannot write the SARIF file {path} ({type(exc).__name__})") from exc
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -491,8 +511,16 @@ def run(scope_path: Path, public_key: Path, calls_path: Path, sarif_path: Path, 
     why = artifact_refusal(sarif_path)
     if why:
         raise CiError(why)
-    preflight(scope_path, public_key)
-    verified = scope.verify(scope_path, public_key)
+    try:
+        preflight(scope_path, public_key)
+    except anchor.AnchorError as exc:
+        raise CiError("no root-owned anchor is installed, or the one installed cannot be trusted; knight ci runs only under "
+                      "an installed anchor with admin mode off (knight anchor init)") from exc
+    try:
+        verified = scope.verify(scope_path, public_key)
+    except (scope.ScopeError, anchor.AnchorError) as exc:
+        raise CiError(f"the scope {scope_path} does not verify with the public key {public_key}, or the anchor does not "
+                      "pin that key") from exc
     engagement = verified.get("engagement")
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
         raise CiError("the verified scope names no engagement")
@@ -509,7 +537,7 @@ def run(scope_path: Path, public_key: Path, calls_path: Path, sarif_path: Path, 
         try:
             keystore.create(engagement, keystore.FileCustody(), scope=verified)
         except keystore.KeystoreError as exc:
-            raise CiError(f"knight ci cannot make the job's evidence key: {exc}") from exc
+            raise CiError(f"knight ci cannot make the job's evidence key ({type(exc).__name__})") from exc
         out = _job(scope_path, public_key, sarif_path, verified, engagement, note, focus.jobs, run_id, fail_on)
     finally:
         shred(engagement)
@@ -533,7 +561,9 @@ def _job(scope_path: Path, public_key: Path, sarif_path: Path, verified: dict[st
     if not trouble:
         checked = verifier.verify(engagement, run_id + VERIFY_SUFFIX, verified, public_key, recheck=recheck, prover=prover)
         trouble += problems(checked.results, checked.paused)
-        trouble += [f"no verdict could be recorded for {o.finding}: {o.reason}" for o in checked.outcomes if o.result == "unrecorded"]
+        unrecorded = sum(o.result == "unrecorded" for o in checked.outcomes)
+        if unrecorded:
+            trouble.append(f"{unrecorded} finding verdict{'s' if unrecorded != 1 else ''} could not be recorded")
     if audit.halted(engagement):
         trouble.append(f"engagement {engagement} is halted")
     model = report.build(engagement, verified, None, note)
@@ -546,4 +576,5 @@ def _job(scope_path: Path, public_key: Path, sarif_path: Path, verified: dict[st
         code = REACHED
     else:
         code = CLEAN
-    return Outcome(code, engagement, run_id, list(results), checked, trouble, top, dict(model.head), sha256)
+    targets = tuple(t for t in verified.get("targets") or [] if isinstance(t, str))
+    return Outcome(code, engagement, run_id, list(results), checked, trouble, top, dict(model.head), sha256, targets=targets)
