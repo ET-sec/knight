@@ -14,13 +14,15 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import stat
+import time
 
 import pytest
 from opabin import needs_opa
 
 import anchorfix
-from knight import anchor, audit, binding, ci as ci_mode, cli, findings, paths, report, run, scope, tools
+from knight import anchor, audit, binding, ci as ci_mode, cli, findings, paths, records, report, run, scope, tools
 from test_report import NOTES
 from test_run import ZAP_JUICE_SHOP, docker, home, verified  # noqa: F401 - fixtures
 from test_sarif import metadata_only, validator
@@ -72,9 +74,10 @@ def test_knight_ci_exits_2_when_a_finding_reaches_fail_on(verified, home, docker
     answer(docker, monkeypatch, OPEN)
     out = tmp_path / "out" / "knight.sarif"
     out.parent.mkdir(mode=0o700)
+    held = at_job_end(monkeypatch, lambda: findings.collect(ENGAGEMENT))
     assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "medium") == 2
     # The ten medium findings the replay reproduced are verified, and the SARIF file holds them as fail results.
-    verified_now = [f for f in findings.collect(ENGAGEMENT) if f["status"] == "verified"]
+    verified_now = [f for f in held["value"] if f["status"] == "verified"]
     assert len(verified_now) == 10 and {f["severity"]["risk"] for f in verified_now} == {"medium"}
     doc = json.loads(out.read_text(encoding="utf-8"))
     assert sum(r["kind"] == "fail" for r in doc["runs"][0]["results"]) == 10
@@ -88,9 +91,10 @@ def test_knight_ci_exits_0_when_no_finding_reaches_fail_on(verified, home, docke
     scanning(docker, monkeypatch)
     answer(docker, monkeypatch, headers)
     out = tmp_path / "knight.sarif"
+    held = at_job_end(monkeypatch, lambda: findings.collect(ENGAGEMENT))
     assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", fail_on) == 0
     assert out.exists()
-    statuses = {f["status"] for f in findings.collect(ENGAGEMENT)}
+    statuses = {f["status"] for f in held["value"]}
     assert "candidate" in statuses
     if headers is CLOSED:
         assert "verified" not in statuses
@@ -101,19 +105,26 @@ def test_knight_ci_writes_a_sarif_file_that_validates(verified, home, docker, mo
     scanning(docker, monkeypatch)
     answer(docker, monkeypatch, OPEN)
     out = tmp_path / "knight.sarif"
+    sarif = importlib.import_module("knight.sarif")
+
+    def read():
+        # At job end the SARIF file is written; the findings and the model are read before the key is shredded.
+        head = json.loads(out.read_text(encoding="utf-8"))["runs"][0]["properties"]["head"]
+        model = report.build(ENGAGEMENT, verified[0], head["seq"], report.load_notes(NOTES))
+        return findings.collect(ENGAGEMENT), sarif.document(model, verified[0])
+
+    held = at_job_end(monkeypatch, read)
     assert ci(verified, write_jobs(tmp_path, ZAP, NAABU), out, "--notes", str(NOTES)) == 0
     assert stat.S_IMODE(os.stat(out).st_mode) == 0o600
     doc = json.loads(out.read_text(encoding="utf-8"))
     errors = sorted(validator().iter_errors(doc), key=lambda e: list(e.path))
     assert not errors, errors[0].message
-    found = findings.collect(ENGAGEMENT)
+    found, again = held["value"]
     metadata_only(doc, found, scope.verify(verified[3], verified[2])["targets"])
     # The file is the document `knight report sarif` makes of the same model, pinned at the chain's head: CI appends
     # nothing after it writes.
     head = doc["runs"][0]["properties"]["head"]
     assert head["seq"] == audit.entries(ENGAGEMENT)[-1]["seq"]
-    sarif = importlib.import_module("knight.sarif")
-    again = sarif.document(report.build(ENGAGEMENT, verified[0], head["seq"], report.load_notes(NOTES)), verified[0])
     assert doc == again
 
 
@@ -169,6 +180,9 @@ def test_knight_ci_takes_targets_only_from_the_signed_scope(verified, home, dock
 def test_knight_report_sarif_writes_the_document_owner_only(verified, home, docker, monkeypatch, tmp_path, capsys):
     scanning(docker, monkeypatch)
     answer(docker, monkeypatch, OPEN)
+    # knight report sarif reads the chain's sealed records after the job, so this test keeps the job's evidence key;
+    # test_the_ephemeral_evidence_key_is_shredded_at_job_end checks that knight ci shreds it.
+    monkeypatch.setattr(ci_mode, "shred", lambda engagement: None)
     assert ci(verified, write_jobs(tmp_path, ZAP), tmp_path / "ci.sarif", "--fail-on", "critical") == 0
     seq = audit.entries(ENGAGEMENT)[-1]["seq"]
     out = tmp_path / "report.sarif"
@@ -405,3 +419,170 @@ def test_the_event_checks_do_not_apply_outside_github_actions_and_pass_a_same_re
         github(monkeypatch, tmp_path, "pull_request", pull_request("someone/app", "someone/app", head_fork=True, base_fork=True))
     assert ci(verified, jobs, out, "--fail-on", "critical") == 0
     assert calls() and out.exists()
+
+
+# --- the pull request diff narrows focus only; evidence rides an ephemeral key shredded at job end -----------------
+
+
+def write_diff(tmp_path, *changed):
+    """The changed paths of a pull request, one per line, as `git diff --name-only` writes them."""
+    path = tmp_path / "changed.txt"
+    path.write_text("".join(f"{c}\n" for c in changed), encoding="utf-8")
+    return path
+
+
+def scan_tools():
+    """The tools of the calls the jobs made, the replays of the verify run left out."""
+    return {e["data"]["tool"] for e in calls() if e["data"]["run_id"] == "c1"}
+
+
+def job_key(home):
+    """Every file that holds the job's evidence key: the key encryption key, and the engagement's wrapped root and card."""
+    keys = records.keys_dir(ENGAGEMENT)
+    assert home in keys.parents
+    return {"kek": home / "kek.file", "root": keys / "root.wrapped", "card": keys / "writer.json"}
+
+
+def at_job_end(monkeypatch, read):
+    """Call `read` at job end, just before knight ci shreds the job's evidence key, since the engagement's sealed
+    evidence opens nowhere after it; the dict returned holds what `read` gave under "value"."""
+    held = {}
+    shred = getattr(ci_mode, "shred", None)
+
+    def spy(*args, **kwargs):
+        held["value"] = read()
+        return shred(*args, **kwargs)
+
+    monkeypatch.setattr(ci_mode, "shred", spy, raising=False)
+    return held
+
+
+@needs_opa
+def test_a_diff_target_not_in_the_signed_scope_is_never_scanned(verified, home, docker, monkeypatch, tmp_path, capsys):
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    out = tmp_path / "knight.sarif"
+    off = ["offscope.lab.test", "http://offscope.lab.test:3000/login", "203.0.113.9", "../../etc/passwd"]
+    diff = write_diff(tmp_path, *off, "frontend/src/app.ts")
+    jobs = write_jobs(tmp_path, {**ZAP, "focus": ["frontend/*"]}, NAABU)
+    assert ci(verified, jobs, out, "--diff", str(diff), "--fail-on", "critical") == 0
+    # The diff is read as changed paths only: no target, host or address in it reaches a call or a container.
+    assert {e["data"]["target"] for e in calls()} == {TARGET}
+    for cmd in docker.calls:
+        assert not any(word in arg for word in ("offscope", "203.0.113.9", "passwd") for arg in cmd), cmd
+    # The run names each diff entry it ignored, and the SARIF file holds none of them.
+    shown = capsys.readouterr()
+    for entry in off:
+        assert f"ignored diff entry {entry!r}" in shown.out, shown.out
+    text = out.read_text(encoding="utf-8")
+    assert not any(word in text for word in ("offscope", "203.0.113.9", "passwd"))
+
+
+@needs_opa
+@pytest.mark.parametrize(("changed", "focus", "ran"), [
+    (["frontend/src/app.ts"], {"zap": ["frontend/*"], "naabu": ["infra/*"]}, {"zap"}),
+    (["infra/main.tf"], {"zap": ["frontend/*"], "naabu": ["infra/*"]}, {"naabu"}),
+    (["infra/main.tf", "frontend/x.ts"], {"zap": ["frontend/*"], "naabu": ["infra/*"]}, {"zap", "naabu"}),
+    (["docs/readme.md"], {"zap": ["frontend/*"], "naabu": ["infra/*"]}, set()),
+    (["infra/main.tf"], {"zap": ["frontend/*"]}, {"naabu"}),
+    ([], {"zap": ["frontend/*"], "naabu": ["infra/*"]}, {"zap", "naabu"}),
+    (None, {"zap": ["frontend/*"], "naabu": ["infra/*"]}, {"zap", "naabu"}),
+], ids=["one-route", "the-other-route", "both-routes", "no-route", "a-job-without-focus-runs", "empty-diff", "no-diff"])
+def test_the_diff_can_narrow_focus_to_a_scope_route(verified, home, docker, monkeypatch, tmp_path, capsys, changed, focus, ran):
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    out = tmp_path / "knight.sarif"
+    jobs = [{**job, "focus": focus[job["tool"]]} if job["tool"] in focus else job for job in (ZAP, NAABU)]
+    extra = [] if changed is None else ["--diff", str(write_diff(tmp_path, *changed))]
+    assert ci(verified, write_jobs(tmp_path, *jobs), out, *extra, "--fail-on", "critical") == 0
+    # The diff only leaves jobs out of the run; an empty diff or none leaves the run whole.
+    assert scan_tools() == ran
+    assert out.exists()
+    left = 2 - len(ran)
+    shown = capsys.readouterr().out
+    assert (f"the diff left {left} of 2 jobs out" in shown) == bool(left), shown
+
+
+def _sigterm(*args, **kwargs):
+    # knight ci's command takes SIGTERM as Ctrl+C (cli._unwind_on_signals); never send it to a process without that.
+    assert signal.getsignal(signal.SIGTERM) is cli._interrupt
+    os.kill(os.getpid(), signal.SIGTERM)
+    for _ in range(200):
+        time.sleep(0.01)
+    raise AssertionError("SIGTERM did not unwind knight ci")
+
+
+def _raise(exc):
+    def raiser(*args, **kwargs):
+        raise exc
+
+    return raiser
+
+
+# How each job ends, and what knight ci gives back: an exit code, or the interrupt that unwinds it.
+ENDINGS = {
+    "clean": ("critical", None, 0),
+    "finding-reached": ("medium", None, 2),
+    "infrastructure-error": ("critical", "unbuildable", 1),
+    "exception": ("critical", ("sarif", "document", RuntimeError("the document could not be made")), 1),
+    "ctrl-c": ("critical", ("verifier", "verify", KeyboardInterrupt()), KeyboardInterrupt),
+    "sigterm": ("critical", ("verifier", "verify", "sigterm"), KeyboardInterrupt),
+}
+
+
+@needs_opa
+@pytest.mark.parametrize("ending", sorted(ENDINGS))
+def test_the_ephemeral_evidence_key_is_shredded_at_job_end(verified, home, docker, monkeypatch, tmp_path, ending):
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    fail_on, fault, expected = ENDINGS[ending]
+    if fault == "unbuildable":
+        monkeypatch.setattr(run.images, "ensure", _raise(run.images.ImageError("cannot build zap")))
+    elif fault is not None:
+        module, name, exc = fault
+        monkeypatch.setattr(getattr(ci_mode, module), name, _sigterm if exc == "sigterm" else _raise(exc))
+    held = at_job_end(monkeypatch, lambda: {name: path.exists() for name, path in job_key(home).items()})
+    out = tmp_path / "knight.sarif"
+    if isinstance(expected, int):
+        assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", fail_on) == expected
+    else:
+        with pytest.raises(expected):
+            ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", fail_on)
+    # Gone from the disk and from the process: nothing left opens the engagement's sealed evidence.
+    assert not any(path.exists() for path in job_key(home).values()), [str(p) for p in job_key(home).values() if p.exists()]
+    with pytest.raises(records.RecordError, match="evidence key for lab-001 is unavailable"):
+        records.open(ENGAGEMENT).unlock()
+    # knight ci made the key for the job: every file of it was there until the job ended.
+    assert held["value"] == {"kek": True, "root": True, "card": True}
+    # The next job makes a key of its own: nothing this one left is refused as a readable key.
+    assert ci_mode.readable_keys(verified[3], verified[2]) == []
+
+
+@needs_opa
+def test_no_evidence_body_reaches_sarif_or_the_log(verified, home, docker, monkeypatch, tmp_path, capsys):
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    jobs = write_jobs(tmp_path, ZAP, NAABU)
+    # The SARIF file is what a job uploads, so it never sits in the Knight home, where the sealed store is.
+    home.mkdir(parents=True, exist_ok=True)
+    assert ci(verified, jobs, home / "knight.sarif", "--fail-on", "critical") == 1
+    refused(capsys, docker, home / "knight.sarif", "inside the Knight home")
+    before = {p for p in tmp_path.rglob("*") if home not in p.parents and p != home}
+    held = at_job_end(monkeypatch, lambda: findings.collect(ENGAGEMENT))
+    out = tmp_path / "out" / "knight.sarif"
+    assert ci(verified, jobs, out, "--fail-on", "critical") == 0
+    found = held["value"]
+    assert found and any(f.get("evidence_excerpt") for f in found)
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    metadata_only(doc, found, scope.verify(verified[3], verified[2])["targets"])
+    # The job log holds no scanner text either: no title, evidence excerpt or attack of any finding.
+    shown = capsys.readouterr()
+    log = shown.out + shown.err
+    for f in found:
+        for name in ("title", "evidence_excerpt", "attack"):
+            value = f.get(name)
+            if isinstance(value, str) and len(value) >= 4:
+                assert value not in log, (f["id"], name)
+    # Outside the Knight home the job wrote the SARIF file and its folder, and nothing else.
+    after = {p for p in tmp_path.rglob("*") if home not in p.parents and p != home}
+    assert after - before == {out, out.parent}

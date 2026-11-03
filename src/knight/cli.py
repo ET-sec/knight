@@ -1241,10 +1241,17 @@ def _ci(args: argparse.Namespace) -> int:
     # Every error is exit 1, whatever raised it: 2 is kept for a finding at or above --fail-on.
     try:
         out = ci.run(Path(args.scope), Path(args.pub), Path(args.calls), Path(args.sarif), run_id=args.run_id, fail_on=args.fail_on,
-                     notes_path=Path(args.notes) if args.notes else None)
+                     notes_path=Path(args.notes) if args.notes else None, diff_path=Path(args.diff) if args.diff else None)
     except Exception as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return ci.ERROR
+    if out.focus is not None:
+        if out.focus.left_out:
+            print(f"the diff left {len(out.focus.left_out)} of {out.focus.total} jobs out (job {', '.join(str(n) for n in out.focus.left_out)}): no changed path matches their focus")
+        for entry in out.focus.ignored[:ci.IGNORED_SHOWN]:
+            print(f"ignored diff entry {t(repr(entry))}: it matches no job's focus; a diff entry is a changed path, never a target")
+        if len(out.focus.ignored) > ci.IGNORED_SHOWN:
+            print(f"ignored {len(out.focus.ignored) - ci.IGNORED_SHOWN} more diff entries that match no job's focus")
     for n, r in enumerate(out.results):
         print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
     if out.checked is not None:
@@ -1254,6 +1261,8 @@ def _ci(args: argparse.Namespace) -> int:
         print(f"problem: {t(problem)}", file=sys.stderr)
     print(f"wrote SARIF at audit chain entry {out.head['seq']} to {t(args.sarif)}, SHA-256 {out.sarif_sha256}")
     print(f"highest verified finding: {out.highest or 'none'}; fail on {args.fail_on}; exit {out.code}")
+    if out.shredded:
+        print("shredded the job's evidence key: what the job sealed opens nowhere now")
     return out.code
 
 
@@ -1761,11 +1770,13 @@ def build_parser() -> argparse.ArgumentParser:
                             "as SARIF, and exit 2 when a verified finding is at or above --fail-on, 1 on any error, else 0")
     ci_cmd.add_argument("--scope", required=True, help="the offline-signed scope; every job's target is one of its targets")
     ci_cmd.add_argument("--pub", required=True, help="the operator's public key, the one the anchor pins")
-    ci_cmd.add_argument("--calls", required=True, help="JSON array or JSON Lines file of jobs: lane, tool, profile, target, inputs")
+    ci_cmd.add_argument("--calls", required=True, help="JSON array or JSON Lines file of jobs: lane, tool, profile, target, inputs, and an optional focus")
     ci_cmd.add_argument("--sarif", required=True, metavar="FILE", help="the SARIF file to write, in a folder only you can write")
     ci_cmd.add_argument("--fail-on", choices=ci.FAIL_ON, default=ci.DEFAULT_FAIL_ON, help=f"the lowest ZAP risk of a verified finding that exits 2 (default {ci.DEFAULT_FAIL_ON})")
     ci_cmd.add_argument("--run-id", help="the run id the calls are made under; the replays take it with .verify appended (default ci- and 12 random hexadecimal digits)")
     ci_cmd.add_argument("--notes", help="a tester's notes file to build the report model with (default: knight ci's own; the SARIF file holds none of it)")
+    ci_cmd.add_argument("--diff", metavar="FILE", help="the pull request's changed paths, one per line, as git diff --name-only writes them; "
+                        "a job whose focus patterns match none is left out, and nothing in the file adds a target (default: every job runs)")
     _passphrase_option(ci_cmd)
     ci_cmd.set_defaults(func=_ci)
 

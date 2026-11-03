@@ -2,8 +2,11 @@
 replayed by `knight verify`, the report model written as a Static Analysis Results Interchange Format (SARIF) file,
 and an exit code a continuous integration (CI) job can read.
 
-`run` takes the scope file, the public key the anchor pins, a calls file of jobs, and the SARIF path. In order:
+`run` takes the scope file, the public key the anchor pins, a calls file of jobs, the SARIF path, and the pull request
+diff when there is one. In order:
 
+0. `artifact_refusal` refuses a SARIF path inside the Knight home: a job uploads the SARIF file, and the home holds the
+   sealed store and the audit chain.
 1. `preflight` refuses to start, before the scope is read and so before any call, in this order: when no anchor is
    installed or its admin mode is on (`Anchor.admin`, read from the root-owned anchor alone, never the environment);
    when this user can read a private key Knight signs with or opens evidence with (`readable_keys`); and inside a
@@ -12,8 +15,19 @@ and an exit code a continuous integration (CI) job can read.
 3. `check` reads every job before any call. A job names a lane, a tool, its catalog profile, a target and inputs
    (`JOB_KEYS`), nothing else: no approval, no plan rank or hash, no engagement or run id, which `run` fills from the
    verified scope and its options. Its target is one of the scope's `targets` entries, as written there. Its class is
-   recon or scan (`CLASSES`) with no never-auto effect, outside the osint lane. One job that fails any of these
-   refuses the whole run: no call is made and no file is written.
+   recon or scan (`CLASSES`) with no never-auto effect, outside the osint lane. A job may also name `focus`, the
+   repository paths it covers. One job that fails any of these refuses the whole run: no call is made and no file is
+   written.
+   `narrow` then reads the pull request diff (`read_diff`), the file of changed paths `git diff --name-only` writes,
+   which a GitHub Actions job makes from its own checkout with no network: the event payload holds no list of files.
+   The diff can only leave jobs out. A job with a focus runs when a changed path matches one of its patterns; a job
+   with none always runs; an empty diff, or none, leaves the run whole. A diff entry is only ever compared with focus
+   patterns, never read as a target, host or address, so a target the signed scope does not hold is never scanned;
+   each entry that selects no job is ignored, and the run names it.
+   `key_refusal` refuses a Knight home that holds a key encryption key or an evidence key for the engagement, so the
+   job's key is its own; then `keystore.create` makes the engagement's evidence key under file custody
+   (keystore.FileCustody), whatever knight.toml names: the key encryption key `$KNIGHT_HOME/kek.file`, the wrapped
+   root and the writer card. Everything the run seals is sealed to it.
 4. `dispatch.execute_many` runs the calls with no approval, no batch and no ledger, the path `knight run --calls`
    takes. The gate passes a recon or scan call with no approval when it carries no never-auto effect, so the run
    holds no approval path.
@@ -22,6 +36,12 @@ and an exit code a continuous integration (CI) job can read.
 6. `report.build` makes the model at the chain's head and `sarif.document` the SARIF document, which `write` keeps
    owner-only. No chain entry is appended after the head the document names; `knight report sarif` writes through
    `write` too.
+7. `shred` deletes the job's evidence key when the job ends, on every path out of `run` once the key is to be made:
+   a clean exit, exit 2, an error, an exception, and an interrupt. The `knight` command makes SIGTERM and SIGHUP
+   unwind as Ctrl+C does (cli._unwind_on_signals), so those end here too; a SIGKILL or a power loss does not. It
+   deletes the key encryption key, the wrapped root (Custody.destroy, as knight engagement close shreds a key) and
+   the writer card, and drops every key the process holds (records.forget). What was sealed opens nowhere after it,
+   so the job's evidence never leaves the job; the SARIF file and the job log carry metadata and hashes only.
 
 The exit code: `ERROR` (1) on any problem, `REACHED` (2) when a verified finding's ZAP risk is at or above
 `--fail-on`, else `CLEAN` (0). A problem is an error before the run, a halted call, a paused run, a call refused or
@@ -33,12 +53,13 @@ finding and the tester's own severity do not.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
 import secrets
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -52,7 +73,12 @@ DEFAULT_FAIL_ON = "high"
 CLEAN, ERROR, REACHED = 0, 1, 2
 # The classes a job may have; verify calls run only through the verifier, which builds them from the chain.
 CLASSES = ("recon", "scan")
-JOB_KEYS = frozenset({"lane", "tool", "profile", "target", "inputs"})
+# The job key that names the repository paths a job covers, as fnmatch patterns (`*` matches a slash too), which a pull
+# request diff reads to leave the job out. knight ci reads it and never hands it to the call.
+FOCUS = "focus"
+JOB_KEYS = frozenset({"lane", "tool", "profile", "target", "inputs", FOCUS})
+# How many ignored diff entries the job log names one by one; the rest are counted.
+IGNORED_SHOWN = 20
 VERIFY_SUFFIX = ".verify"
 # The notes the model is built with when no notes file is given. The SARIF document reads none of them.
 NOTES: dict[str, Any] = {
@@ -81,6 +107,19 @@ class Outcome:
     highest: str | None
     head: dict[str, Any] = field(default_factory=dict)
     sarif_sha256: str = ""
+    focus: Focus | None = None
+    shredded: bool = False
+
+
+@dataclass
+class Focus:
+    """What the pull request diff did to the run: the jobs left to run, the numbers (from 1) of those it left out, and
+    the diff entries that select no job, which are ignored."""
+
+    jobs: list[dict[str, Any]]
+    total: int
+    left_out: list[int]
+    ignored: list[str]
 
 
 # The header of the unencrypted PKCS #8 PEM private key that scope.generate_key writes and scope._private_key loads,
@@ -256,6 +295,10 @@ def check(jobs: list[dict[str, Any]], verified_scope: dict[str, Any]) -> list[st
             wrong.append(f"job {n} carries {', '.join(repr(k) for k in extra)}; a job names only {', '.join(sorted(JOB_KEYS))}, "
                          "and knight ci takes no approval or plan and fills the engagement and run id itself")
             continue
+        focus = job.get(FOCUS)
+        if FOCUS in job and (not isinstance(focus, list) or not focus or not all(isinstance(p, str) and p for p in focus)):
+            wrong.append(f"job {n} names focus {focus!r}; a focus is a list of repository path patterns, none empty")
+            continue
         target = job.get("target")
         if not isinstance(target, str) or target not in targets:
             wrong.append(f"job {n} names target {target!r}; knight ci runs only against the signed scope's targets, as written there")
@@ -283,8 +326,99 @@ def check(jobs: list[dict[str, Any]], verified_scope: dict[str, Any]) -> list[st
 
 
 def calls(jobs: list[dict[str, Any]], engagement: str, run_id: str) -> list[dict[str, Any]]:
-    """Each job as a call under the verified scope's engagement and the run id."""
-    return [{**job, "engagement": engagement, "run_id": run_id} for job in jobs]
+    """Each job as a call under the verified scope's engagement and the run id, its focus left with knight ci."""
+    return [{**{k: v for k, v in job.items() if k != FOCUS}, "engagement": engagement, "run_id": run_id} for job in jobs]
+
+
+def read_diff(path: Path) -> list[str]:
+    """The changed paths of the pull request diff file, one per line, blank lines skipped; CiError when it cannot be read."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CiError(f"the diff file {path} cannot be read: {exc}") from exc
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def narrow(jobs: list[dict[str, Any]], changed: list[str]) -> Focus:
+    """The jobs the diff's changed paths leave to run (module docstring, step 3); every job when `changed` is empty.
+
+    Only jobs are left out: a changed path is matched against the focus patterns of jobs `check` passed, and never
+    read as a target, so nothing in the diff can add a target or a call."""
+    if not changed:
+        return Focus(list(jobs), len(jobs), [], [])
+    kept, left_out, used = [], [], set()
+    for n, job in enumerate(jobs, 1):
+        patterns = job.get(FOCUS)
+        if patterns is None:
+            kept.append(job)
+            continue
+        hits = {c for c in changed if any(fnmatch.fnmatchcase(c, p) for p in patterns)}
+        if hits:
+            kept.append(job)
+            used |= hits
+        else:
+            left_out.append(n)
+    return Focus(kept, len(jobs), left_out, [c for c in changed if c not in used])
+
+
+def artifact_refusal(sarif_path: Path) -> str | None:
+    """Why knight ci will not write the SARIF file at `sarif_path`: it lies in the Knight home, beside the sealed store."""
+    home = records.home().resolve()
+    folder = Path(sarif_path).resolve().parent
+    if folder == home or home in folder.parents:
+        return (f"the SARIF file {sarif_path} is inside the Knight home {home}, which holds the sealed store and the audit "
+                "chain; a job uploads the SARIF file, so write it to a folder outside the home")
+    return None
+
+
+def key_refusal(engagement: str) -> str | None:
+    """Why knight ci cannot make the job's own evidence key in this Knight home; None when it can.
+
+    A key encryption key at keystore.FileCustody.path, readable or not, and an evidence key or a close the engagement's
+    chain names, each belong to someone else, and `shred` would delete the first or leave the second, so knight ci
+    runs only in a home that holds neither: a new folder for KNIGHT_HOME in each job."""
+    kek = keystore.FileCustody.path()
+    if os.path.lexists(kek):
+        return (f"a key encryption key is already at {kek}; knight ci makes a key of its own for each job and shreds it at "
+                "job end, so it runs in a Knight home that holds none")
+    try:
+        entries = audit.entries(engagement)
+    except audit.AuditError as exc:
+        return f"the audit chain of {engagement} does not verify: {exc}"
+    if any(e.get("kind") in (keystore.KEY, audit.CLOSED) for e in entries):
+        return (f"engagement {engagement} already has an evidence key in this Knight home, or is closed; knight ci makes "
+                "the engagement's key for the job and shreds it at job end, so it runs in a Knight home where the "
+                "engagement has no key: a new folder for KNIGHT_HOME in each job")
+    return None
+
+
+def _remove(path: Path) -> None:
+    path.unlink(missing_ok=True)
+    if path.parent.is_dir():
+        paths.fsync_dir(path.parent)
+
+
+def shred(engagement: str) -> None:
+    """Delete the job's evidence key (module docstring, step 7), every step tried; CiError naming what is left.
+
+    The key encryption key goes first, since no wrapped root opens without it; then the wrapped root, through
+    Custody.destroy as knight engagement close deletes it; then the writer card. Every key the process holds is dropped
+    whatever happened on the disk."""
+    steps: tuple[tuple[str, Callable[[], None]], ...] = (("the key encryption key", lambda: _remove(keystore.FileCustody.path())),
+             ("the wrapped root", lambda: keystore.FileCustody().destroy(engagement)),
+             ("the writer card", lambda: _remove(records.keys_dir(engagement) / keystore.CARD)))
+    left = []
+    try:
+        for name, step in steps:
+            try:
+                step()
+            except OSError as exc:
+                left.append(f"{name} ({exc})")
+    finally:
+        records.forget()
+    if left:
+        raise CiError(f"the job's evidence key was not shredded: {'; '.join(left)} could not be deleted; delete "
+                      f"{keystore.FileCustody.path()} and {records.keys_dir(engagement)} by hand")
 
 
 def problems(results: list[runner.Result], paused: str | None) -> list[str]:
@@ -340,13 +474,16 @@ def new_run_id() -> str:
 
 
 def run(scope_path: Path, public_key: Path, calls_path: Path, sarif_path: Path, *, run_id: str | None = None,
-        fail_on: str = DEFAULT_FAIL_ON, notes_path: Path | None = None) -> Outcome:
+        fail_on: str = DEFAULT_FAIL_ON, notes_path: Path | None = None, diff_path: Path | None = None) -> Outcome:
     """One knight ci run (module docstring). Raises on any refusal before a call, or any error after one."""
     if fail_on not in RANK:
         raise CiError(f"--fail-on {fail_on!r} is not one of {', '.join(FAIL_ON)}")
     run_id = new_run_id() if run_id is None else run_id
     if not paths.safe_id(run_id) or not paths.safe_id(run_id + VERIFY_SUFFIX):
         raise CiError(f"run id {run_id!r} must be 1 to {128 - len(VERIFY_SUFFIX)} letters, digits, dots, dashes or underscores")
+    why = artifact_refusal(sarif_path)
+    if why:
+        raise CiError(why)
     preflight(scope_path, public_key)
     verified = scope.verify(scope_path, public_key)
     engagement = verified.get("engagement")
@@ -357,6 +494,25 @@ def run(scope_path: Path, public_key: Path, calls_path: Path, sarif_path: Path, 
     wrong = check(jobs, verified)
     if wrong:
         raise CiError("; ".join(wrong))
+    focus = narrow(jobs, read_diff(diff_path) if diff_path is not None else [])
+    why = key_refusal(engagement)
+    if why:
+        raise CiError(why)
+    try:
+        try:
+            keystore.create(engagement, keystore.FileCustody(), scope=verified)
+        except keystore.KeystoreError as exc:
+            raise CiError(f"knight ci cannot make the job's evidence key: {exc}") from exc
+        out = _job(scope_path, public_key, sarif_path, verified, engagement, note, focus.jobs, run_id, fail_on)
+    finally:
+        shred(engagement)
+    out.focus, out.shredded = focus, True
+    return out
+
+
+def _job(scope_path: Path, public_key: Path, sarif_path: Path, verified: dict[str, Any], engagement: str,
+         note: report.Notes, jobs: list[dict[str, Any]], run_id: str, fail_on: str) -> Outcome:
+    """The run section of `run`, under the job's evidence key: the calls, the replays, the SARIF file and the exit code."""
     # One prover for the run and the replays, as knight run --calls and knight verify each keep one.
     prover = authorize.Prover(scope_path, public_key=public_key)
 
