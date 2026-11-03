@@ -1,0 +1,258 @@
+"""The contract every `queuestore.QueueStore` keeps, written once and run against each store.
+
+tests/test_queuestore.py runs this suite against `queuestore.SqliteQueue`, the store knightd uses, and against
+tests/memqueue.py `MemQueue`, an in-memory reference with no file under it. A subclass names its store in `make`, which
+gives a new, empty store each time a test asks. A test here says what any store must do; what only the file does
+(pragmas, modes, a reader, a crash) stays in tests/test_queuestore.py.
+"""
+
+from __future__ import annotations
+
+import secrets
+from dataclasses import replace
+from typing import Any
+
+import pytest
+
+from knight import queuestore
+from knight.queuestore import FINAL, MOVES, STATES, QueueError, Row, Submission
+
+ENGAGEMENT = "eng-a"
+OTHER = "eng-b"
+
+
+def submission(engagement: str = ENGAGEMENT, sub_id: str | None = None) -> Submission:
+    """A submission as admission records it, with paths a client sent and a fresh id."""
+    return Submission(sub_id=sub_id or secrets.token_hex(8), engagement=engagement, run_ids=("r1",),
+                      scope_path="/scope.yaml", pub_path="/scope.pub", batch_path=None, workers=4, per_target=1,
+                      client_kind="operator", payload_sha256="0" * 64, admitted_at="2026-11-03T00:00:00+00:00")
+
+
+def rows(sub: Submission, count: int, **more: Any) -> list[Row]:
+    """`count` new rows for `sub`, one per call, each with its own id and its index as its payload."""
+    return [Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1",
+                lane="recon", tool="nmap", rank=i + 1, payload=f'{{"idx": {i}}}'.encode(), **more) for i in range(count)]
+
+
+class QueueContract:
+    """The shared suite; a subclass defines `make`."""
+
+    def make(self) -> queuestore.QueueStore:
+        raise NotImplementedError
+
+    def admitted(self, store: queuestore.QueueStore, count: int, engagement: str = ENGAGEMENT) -> tuple[Submission, list[Row]]:
+        sub = submission(engagement)
+        new = rows(sub, count)
+        assert store.enqueue(sub, new, cap=10_000) == count
+        return sub, new
+
+    def state(self, store: queuestore.QueueStore, call_id: str) -> Row:
+        (row,) = [r for r in store.rows() if r.call_id == call_id]
+        return row
+
+    def to_state(self, store: queuestore.QueueStore, call_id: str, state: str, epoch: int = 1) -> None:
+        """Move a queued row to `state` by the moves the store allows."""
+        if state == "queued":
+            return
+        assert store.lease(call_id, epoch)
+        if state == "leased":
+            return
+        if state == "started":
+            assert store.transition(call_id, "started")
+            return
+        assert store.transition(call_id, state)
+
+    def test_enqueue_past_the_cap_refuses_whole_and_stores_nothing(self) -> None:
+        store = self.make()
+        sub = submission()
+        assert store.enqueue(sub, rows(sub, 6), cap=5) is None
+        assert store.rows() == [] and store.submission(sub.sub_id) is None
+        assert store.counts(ENGAGEMENT) == dict.fromkeys(STATES, 0)
+        # The same count that fits is kept whole.
+        assert store.enqueue(sub, rows(sub, 5), cap=5) == 5
+        assert store.counts(ENGAGEMENT)["queued"] == 5
+
+    def test_enqueue_under_the_cap_keeps_every_row_in_order(self) -> None:
+        store = self.make()
+        sub = submission()
+        # More than two of SqliteQueue's chunks, so the order holds across them.
+        new = rows(sub, 1_200)
+        assert store.enqueue(sub, new, cap=1_500) == 1_200
+        kept = store.rows()
+        assert [r.call_id for r in kept] == [r.call_id for r in new]
+        assert [r.idx for r in kept] == list(range(1_200))
+        assert all(r.state == "queued" and r.payload == n.payload and r.rank == n.rank and r.lease_count == 0
+                   and r.epoch is None and r.updated_at for r, n in zip(kept, new, strict=True))
+        assert [r.call_id for r in store.next_queued(sub.sub_id, 10)] == [r.call_id for r in new[:10]]
+        assert store.submission(sub.sub_id) == sub
+        # A second submission comes after the first.
+        later, more = self.admitted(store, 3)
+        assert [r.call_id for r in store.rows()][-3:] == [r.call_id for r in more]
+        assert [r.call_id for r in store.next_queued(later.sub_id, 10)] == [r.call_id for r in more]
+
+    def test_the_cap_counts_every_unfinished_row_of_the_engagement_and_no_other(self) -> None:
+        store = self.make()
+        sub, first = self.admitted(store, 3 + len(FINAL))
+        # One row leased, one started, one queued, and one in each final state: three unfinished.
+        self.to_state(store, first[0].call_id, "leased")
+        self.to_state(store, first[1].call_id, "started")
+        for row, final in zip(first[3:], sorted(FINAL), strict=True):
+            self.to_state(store, row.call_id, final)
+        # Another engagement's rows never count against this one.
+        self.admitted(store, 50, engagement=OTHER)
+        two = submission()
+        assert store.enqueue(two, rows(two, 3), cap=5) is None
+        assert store.enqueue(two, rows(two, 2), cap=5) == 2
+        one = submission()
+        assert store.enqueue(one, rows(one, 1), cap=5) is None
+        assert store.counts(ENGAGEMENT)["queued"] == 3
+        # The other engagement is held to its own count.
+        three = submission(OTHER)
+        assert store.enqueue(three, rows(three, 1), cap=50) is None
+        assert store.enqueue(three, rows(three, 1), cap=51) == 1
+
+    def test_one_row_per_call_id(self) -> None:
+        store = self.make()
+        sub, first = self.admitted(store, 2)
+        # A call id another submission holds.
+        again = submission()
+        taken = rows(again, 2)
+        taken[1] = replace(taken[1], call_id=first[0].call_id)
+        with pytest.raises(QueueError, match="call id"):
+            store.enqueue(again, taken, cap=100)
+        # A call id twice in one submission.
+        twice = rows(again, 2)
+        twice[1] = replace(twice[1], call_id=twice[0].call_id)
+        with pytest.raises(QueueError, match="call id"):
+            store.enqueue(again, twice, cap=100)
+        # A call id that is not 32 lowercase hex characters.
+        for bad in ("A" * 32, "a" * 31, "g" * 32):
+            odd = rows(again, 1)
+            odd[0] = replace(odd[0], call_id=bad)
+            with pytest.raises(QueueError, match="call id"):
+                store.enqueue(again, odd, cap=100)
+        # The same submission twice.
+        with pytest.raises(QueueError, match="submission"):
+            store.enqueue(sub, rows(sub, 1), cap=100)
+        # Nothing of a refused submission was kept, and the first is whole.
+        assert store.submission(again.sub_id) is None
+        assert [r.call_id for r in store.rows()] == [r.call_id for r in first]
+
+    def test_lease_moves_only_a_queued_row(self) -> None:
+        store = self.make()
+        _, new = self.admitted(store, 4)
+        assert store.lease(new[0].call_id, 7)
+        row = self.state(store, new[0].call_id)
+        assert (row.state, row.epoch, row.lease_count) == ("leased", 7, 1)
+        assert not store.lease(new[0].call_id, 8)
+        assert self.state(store, new[0].call_id).epoch == 7
+        self.to_state(store, new[1].call_id, "started")
+        self.to_state(store, new[2].call_id, "done")
+        for call_id in (new[1].call_id, new[2].call_id, secrets.token_hex(16)):
+            assert not store.lease(call_id, 9)
+        assert self.state(store, new[1].call_id).state == "started"
+        assert self.state(store, new[2].call_id).state == "done"
+
+    def test_a_move_outside_moves_is_refused(self) -> None:
+        store = self.make()
+        _, new = self.admitted(store, 3)
+        queued, leased, started = (r.call_id for r in new)
+        self.to_state(store, leased, "leased")
+        self.to_state(store, started, "started")
+        for call_id, now in ((queued, "queued"), (leased, "leased"), (started, "started")):
+            for to in STATES:
+                if to == "leased" or to in MOVES.get(now, frozenset()):
+                    continue
+                assert not store.transition(call_id, to), (now, to)
+                assert self.state(store, call_id).state == now
+        with pytest.raises(QueueError, match="lease"):
+            store.transition(queued, "leased")
+        with pytest.raises(QueueError, match="state"):
+            store.transition(queued, "lost")
+        with pytest.raises(QueueError, match="field"):
+            store.transition(leased, "started", target="203.0.113.5")
+        assert not store.transition(secrets.token_hex(16), "done")
+        # Each move MOVES allows is taken.
+        assert store.transition(leased, "queued")
+        assert self.state(store, leased).state == "queued"
+        assert store.transition(started, "failed", outcome_seq=12, wait_reason=None)
+        assert self.state(store, started).outcome_seq == 12
+
+    def test_a_final_state_never_changes(self) -> None:
+        store = self.make()
+        _, new = self.admitted(store, len(FINAL))
+        for row, final in zip(new, sorted(FINAL), strict=True):
+            self.to_state(store, row.call_id, final)
+            for to in STATES:
+                if to != "leased":
+                    assert not store.transition(row.call_id, to)
+            assert not store.lease(row.call_id, 2)
+        assert store.requeue_older(10**6) == []
+        assert {r.call_id: r.state for r in store.rows()} == {r.call_id: f for r, f in zip(new, sorted(FINAL), strict=True)}
+
+    def test_a_final_row_keeps_no_payload(self) -> None:
+        store = self.make()
+        _, new = self.admitted(store, len(FINAL) + 3)
+        unfinished = {new[0].call_id: "queued", new[1].call_id: "leased", new[2].call_id: "started"}
+        for call_id, state in unfinished.items():
+            self.to_state(store, call_id, state)
+        for row, final in zip(new[3:], sorted(FINAL), strict=True):
+            self.to_state(store, row.call_id, final)
+        for row, kept in zip(new, store.rows(), strict=True):
+            if kept.call_id in unfinished:
+                assert kept.payload == row.payload and kept.state == unfinished[kept.call_id]
+            else:
+                assert kept.state in FINAL and kept.payload is None
+
+    def test_requeue_older_returns_leased_rows_of_an_older_epoch_and_leaves_started_rows(self) -> None:
+        store = self.make()
+        _, new = self.admitted(store, 5)
+        old_a, old_b, current, started, queued = (r.call_id for r in new)
+        assert store.lease(old_a, 1) and store.lease(old_b, 1) and store.lease(current, 2)
+        self.to_state(store, started, "started", epoch=1)
+        assert store.requeue_older(2) == [old_a, old_b]
+        for call_id in (old_a, old_b):
+            row = self.state(store, call_id)
+            assert (row.state, row.epoch, row.lease_count) == ("queued", None, 1)
+            assert row.payload is not None
+        assert self.state(store, current).state == "leased"
+        assert self.state(store, started).state == "started"
+        assert self.state(store, queued).state == "queued"
+        assert store.requeue_older(2) == []
+        # A row leased again counts its second lease.
+        assert store.lease(old_a, 2)
+        assert self.state(store, old_a).lease_count == 2
+
+    def test_counts_and_rows_by_engagement_and_state(self) -> None:
+        store = self.make()
+        assert store.unfinished_engagements() == []
+        _, a = self.admitted(store, 4)
+        _, b = self.admitted(store, 2, engagement=OTHER)
+        self.to_state(store, a[0].call_id, "leased")
+        self.to_state(store, a[1].call_id, "done")
+        self.to_state(store, b[0].call_id, "refused")
+        self.to_state(store, b[1].call_id, "abandoned")
+        assert store.counts(ENGAGEMENT) == {**dict.fromkeys(STATES, 0), "queued": 2, "leased": 1, "done": 1}
+        assert store.counts(OTHER) == {**dict.fromkeys(STATES, 0), "refused": 1, "abandoned": 1}
+        assert store.counts("eng-none") == dict.fromkeys(STATES, 0)
+        assert [r.call_id for r in store.rows(engagement=ENGAGEMENT)] == [r.call_id for r in a]
+        assert [r.call_id for r in store.rows(states=["queued"])] == [a[2].call_id, a[3].call_id]
+        assert [r.call_id for r in store.rows(engagement=OTHER, states=["refused", "abandoned"])] == [r.call_id for r in b]
+        assert store.rows(engagement=OTHER, states=["queued"]) == []
+        with pytest.raises(QueueError, match="state"):
+            store.rows(states=["lost"])
+        assert store.unfinished_engagements() == [ENGAGEMENT]
+        self.to_state(store, a[2].call_id, "halted")
+        self.to_state(store, a[3].call_id, "failed")
+        assert store.transition(a[0].call_id, "done")
+        assert store.unfinished_engagements() == []
+
+    def test_the_epoch_counts_up_and_an_admit_seq_is_set_once(self) -> None:
+        store = self.make()
+        assert [store.bump_epoch() for _ in range(3)] == [1, 2, 3]
+        sub, _ = self.admitted(store, 1)
+        assert store.submission(sub.sub_id).admit_seq is None  # type: ignore[union-attr]
+        assert store.admit_seq(sub.sub_id, 41)
+        assert not store.admit_seq(sub.sub_id, 42)
+        assert not store.admit_seq("no-such-submission", 1)
+        assert store.submission(sub.sub_id).admit_seq == 41  # type: ignore[union-attr]

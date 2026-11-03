@@ -1,0 +1,530 @@
+"""The queue admitted calls wait in until knightd runs them: one SQLite file per Knight home, behind `QueueStore`.
+
+`QueueStore` is the interface; `SqliteQueue` is the store knightd uses, and tests/memqueue.py holds an in-memory
+reference. tests/queue_contract.py is one suite both must pass, so what the interface promises is written once.
+
+What every store keeps:
+
+- A submission goes in whole or not at all. `enqueue` counts the engagement's unfinished rows (queued, leased or
+  started) and refuses, storing nothing, when those plus the new rows would pass the cap; the count and the insert
+  are one transaction, so two submissions cannot pass the cap together.
+- One row per call id, 32 lowercase hexadecimal characters, which only the caller that mints it chooses.
+- A row moves only by `MOVES`: queued to leased (only through `lease`, which stamps the epoch and counts the lease),
+  leased back to queued, to started or to any final state, and started to any final state. A final state (done,
+  failed, halted, refused, abandoned) never changes, and the move to it drops the call document in the same step.
+- `requeue_older(epoch)` returns the leased rows of an older epoch to queued, keeping their lease count; a started
+  row is left as it is, since its call may have reached its commit.
+
+The file, `$KNIGHT_HOME/queue/queue.db`, is owner-only in an owner-only folder. The writer, which only knightd's
+commit service opens, sets write-ahead logging (WAL), full synchronous writes with the drive's cache flushed, secure
+delete and foreign keys, and refuses to open when SQLite reads any of them back otherwise. Every other open is read
+only (`mode=ro`), and its write methods raise before SQLite is asked. A file whose schema version this code does not
+know refuses to open. Until the sealed payload store, the rows hold call documents in plaintext, so the writer asks
+Time Machine to leave the folder and the file out of backups each time it opens (`tmutil addexclusion`, or the
+backup exclusion attribute when tmutil cannot); what it could not exclude is in `not_excluded` for the caller.
+
+This module never writes the audit chain and never imports audit.py; the commit service records what the queue did.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import plistlib
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Protocol
+
+from knight import paths
+
+SCHEMA = "1"
+STATES = ("queued", "leased", "started", "done", "failed", "halted", "refused", "abandoned")
+FINAL = frozenset({"done", "failed", "halted", "refused", "abandoned"})
+UNFINISHED = tuple(s for s in STATES if s not in FINAL)
+MOVES: dict[str, frozenset[str]] = {
+    "queued": frozenset({"leased"}),
+    "leased": frozenset({"queued", "started"}) | FINAL,
+    "started": FINAL,
+}
+# The fields a move may set beside the state.
+MOVE_FIELDS = ("wait_reason", "outcome_seq")
+CALL_ID = re.compile(r"[0-9a-f]{32}")
+# Rows go in this many at a time, all inside the submission's one transaction.
+CHUNK = 500
+
+# Each pragma the writer sets, the value it sets and the value SQLite must read back.
+PRAGMAS: tuple[tuple[str, str, str], ...] = (
+    ("busy_timeout", "5000", "5000"),
+    ("journal_mode", "WAL", "wal"),
+    ("synchronous", "FULL", "2"),
+    ("fullfsync", "ON", "1"),
+    ("checkpoint_fullfsync", "ON", "1"),
+    ("secure_delete", "ON", "1"),
+    ("foreign_keys", "ON", "1"),
+)
+
+# Time Machine's command line; None where there is no Time Machine. Tests point it at None or at a fake.
+TMUTIL: str | None = "/usr/bin/tmutil" if sys.platform == "darwin" else None
+# The extended attribute Time Machine reads as "leave this out", and the value tmutil itself writes.
+EXCLUDE_ATTRIBUTE = "com.apple.metadata:com_apple_backup_excludeItem"
+EXCLUDE_VALUE = plistlib.dumps("com.apple.backupd", fmt=plistlib.FMT_BINARY)
+# macOS setxattr's option that sets the attribute on a link itself, never on what it points to.
+XATTR_NOFOLLOW = 0x0001
+
+
+class QueueError(Exception):
+    """The queue refused a request or could not be opened as it must be."""
+
+
+@dataclass(frozen=True)
+class Submission:
+    """One admitted request: what the pump needs to run its calls again, and who sent it."""
+
+    sub_id: str
+    engagement: str
+    run_ids: tuple[str, ...]
+    scope_path: str
+    pub_path: str
+    batch_path: str | None
+    workers: int
+    per_target: int
+    client_kind: str
+    payload_sha256: str
+    admitted_at: str
+    admit_seq: int | None = None
+
+
+@dataclass(frozen=True)
+class Row:
+    """One call in the queue. A new row is queued, unleased and has its call document as `payload`."""
+
+    call_id: str
+    sub_id: str
+    idx: int
+    engagement: str
+    run_id: str
+    lane: str
+    tool: str
+    rank: int | None
+    payload: bytes | None
+    state: str = "queued"
+    wait_reason: str | None = None
+    epoch: int | None = None
+    lease_count: int = 0
+    outcome_seq: int | None = None
+    updated_at: str = ""
+
+
+COLUMNS = ("call_id", "sub_id", "idx", "engagement", "run_id", "lane", "tool", "rank", "payload", "state", "wait_reason",
+           "epoch", "lease_count", "outcome_seq", "updated_at")
+SUB_COLUMNS = ("sub_id", "engagement", "run_ids", "scope_path", "pub_path", "batch_path", "workers", "per_target",
+               "client_kind", "payload_sha256", "admitted_at", "admit_seq")
+
+
+class QueueStore(Protocol):
+    def enqueue(self, submission: Submission, rows: Sequence[Row], cap: int) -> int | None:
+        """Store `submission` and every one of `rows`, returning how many; None, storing nothing, past `cap`."""
+        ...
+
+    def next_queued(self, sub_id: str, limit: int) -> list[Row]:
+        """Up to `limit` queued rows of the submission, by index."""
+        ...
+
+    def lease(self, call_id: str, epoch: int) -> bool:
+        """Move a queued row to leased under `epoch`, counting the lease; False for any other row."""
+        ...
+
+    def transition(self, call_id: str, to_state: str, **fields: object) -> bool:
+        """Move a row to `to_state` when `MOVES` allows it, setting `fields`; False otherwise."""
+        ...
+
+    def requeue_older(self, epoch: int) -> list[str]:
+        """Return each leased row of an epoch before `epoch` to queued; their call ids, in queue order."""
+        ...
+
+    def rows(self, engagement: str | None = None, states: Iterable[str] | None = None) -> list[Row]:
+        """Rows in the order their submissions were admitted, each submission's by index."""
+        ...
+
+    def counts(self, engagement: str) -> dict[str, int]:
+        """The engagement's rows counted by state, every state named."""
+        ...
+
+    def unfinished_engagements(self) -> list[str]:
+        """The engagements with a queued, leased or started row, sorted."""
+        ...
+
+    def bump_epoch(self) -> int:
+        """Take the next epoch and return it."""
+        ...
+
+    def admit_seq(self, sub_id: str, seq: int) -> bool:
+        """Record the chain sequence of the submission's admit entry, once; False when it has one or is unknown."""
+        ...
+
+    def submission(self, sub_id: str) -> Submission | None:
+        """The stored submission, or None."""
+        ...
+
+
+def queue_path() -> Path:
+    """Where the Knight home keeps its queue."""
+    return paths.home() / "queue" / "queue.db"
+
+
+def now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def check_new(submission: Submission, rows: Sequence[Row]) -> None:
+    """Raise QueueError unless `rows` are new rows of `submission`: each queued and unleased, with its own valid call id
+    and index, and holding its call document."""
+    if not (isinstance(submission.sub_id, str) and paths.safe_id(submission.sub_id)):
+        raise QueueError(f"submission id {submission.sub_id!r} cannot name a submission")
+    if not (isinstance(submission.engagement, str) and paths.safe_id(submission.engagement)):
+        raise QueueError(f"engagement {submission.engagement!r} cannot name an engagement")
+    if not rows:
+        raise QueueError(f"submission {submission.sub_id} holds no call")
+    ids: set[str] = set()
+    indexes: set[int] = set()
+    for n, row in enumerate(rows):
+        if not (isinstance(row.call_id, str) and CALL_ID.fullmatch(row.call_id)):
+            raise QueueError(f"row {n}: call id {row.call_id!r} is not 32 lowercase hexadecimal characters")
+        if row.call_id in ids:
+            raise QueueError(f"row {n}: call id {row.call_id} appears twice in submission {submission.sub_id}")
+        ids.add(row.call_id)
+        if type(row.idx) is not int or row.idx in indexes:
+            raise QueueError(f"row {n}: index {row.idx!r} is not a whole number of its own")
+        indexes.add(row.idx)
+        if row.sub_id != submission.sub_id or row.engagement != submission.engagement:
+            raise QueueError(f"row {n} names submission {row.sub_id} of {row.engagement}, and it is in "
+                             f"{submission.sub_id} of {submission.engagement}")
+        if (row.state, row.epoch, row.lease_count, row.outcome_seq) != ("queued", None, 0, None):
+            raise QueueError(f"row {n} is not a new row: it is {row.state} with lease count {row.lease_count}")
+        if not isinstance(row.payload, bytes):
+            raise QueueError(f"row {n} holds no call document")
+
+
+def check_move(to_state: str, fields: dict[str, object]) -> dict[str, object]:
+    """The fields a move to `to_state` sets, checked; raise QueueError for a state or field no move takes."""
+    if to_state not in STATES:
+        raise QueueError(f"unknown state {to_state!r}")
+    if to_state == "leased":
+        raise QueueError("a row is leased only through lease(), which stamps its epoch")
+    unknown = sorted(set(fields) - set(MOVE_FIELDS))
+    if unknown:
+        raise QueueError(f"a move sets no field {', '.join(unknown)}; it sets {', '.join(MOVE_FIELDS)}")
+    if not isinstance(fields.get("wait_reason"), (str, type(None))):
+        raise QueueError("the field wait_reason is a string or None")
+    seq = fields.get("outcome_seq")
+    if seq is not None and type(seq) is not int:
+        raise QueueError("the field outcome_seq is a whole number or None")
+    return dict(fields)
+
+
+def check_states(states: Iterable[str] | None) -> frozenset[str] | None:
+    if states is None:
+        return None
+    wanted = frozenset(states)
+    unknown = sorted(wanted - set(STATES))
+    if unknown:
+        raise QueueError(f"unknown state {', '.join(map(repr, unknown))}")
+    return wanted
+
+
+def _setxattr(path: str, name: str, value: bytes) -> None:
+    """Set extended attribute `name` on `path` itself through macOS's setxattr, or raise OSError."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    call = libc.setxattr
+    call.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+    call.restype = ctypes.c_int
+    if call(os.fsencode(path), name.encode(), value, len(value), 0, XATTR_NOFOLLOW) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), path)
+
+
+def exclude_from_backups(targets: Sequence[Path]) -> list[str]:
+    """Keep each of `targets` out of Time Machine; for each one neither tmutil nor the attribute could exclude, why not.
+
+    `tmutil addexclusion` first, then, when tmutil cannot run or refuses, the backup exclusion attribute Time Machine
+    reads. An exclusion that already holds is set again, which both accept. Where there is no Time Machine (`TMUTIL`
+    None) nothing is done.
+    """
+    if TMUTIL is None:
+        return []
+    missed: list[str] = []
+    for path in targets:
+        try:
+            done = subprocess.run([TMUTIL, "addexclusion", str(path)], capture_output=True, text=True, timeout=30, check=False)
+            why = None if done.returncode == 0 else f"tmutil exited {done.returncode}: {done.stderr.strip()[:200]}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            why = f"tmutil: {exc}"
+        if why is None:
+            continue
+        try:
+            _setxattr(str(path), EXCLUDE_ATTRIBUTE, EXCLUDE_VALUE)
+        except OSError as exc:
+            missed.append(f"{path}: {why}; the backup exclusion attribute: {exc}")
+    return missed
+
+
+def _owner_only(path: Path, kind: str) -> os.stat_result:
+    """lstat `path` and raise QueueError unless it is a `kind` ("folder" or "file") this user owns that no one else can reach."""
+    found = os.lstat(path)
+    right = stat.S_ISDIR(found.st_mode) if kind == "folder" else stat.S_ISREG(found.st_mode)
+    if not right or found.st_uid != os.geteuid() or found.st_mode & 0o077:
+        raise QueueError(f"the queue {kind} {path} must be a {kind} this user owns, owner-only; it has mode "
+                         f"{stat.filemode(found.st_mode)} and owner uid {found.st_uid}")
+    return found
+
+
+def _schema_sql() -> list[str]:
+    states = ", ".join(f"'{s}'" for s in STATES)
+    return [
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        "CREATE TABLE submissions (sub_id TEXT PRIMARY KEY, engagement TEXT NOT NULL, run_ids TEXT NOT NULL, "
+        "scope_path TEXT NOT NULL, pub_path TEXT NOT NULL, batch_path TEXT, workers INTEGER NOT NULL, "
+        "per_target INTEGER NOT NULL, client_kind TEXT NOT NULL, payload_sha256 TEXT NOT NULL, admitted_at TEXT NOT NULL, "
+        "admit_seq INTEGER)",
+        "CREATE TABLE calls (call_id TEXT PRIMARY KEY CHECK (length(call_id) = 32), sub_id TEXT NOT NULL REFERENCES "
+        "submissions, idx INTEGER NOT NULL, engagement TEXT NOT NULL, run_id TEXT NOT NULL, lane TEXT NOT NULL, "
+        f"tool TEXT NOT NULL, rank INTEGER, state TEXT NOT NULL CHECK (state IN ({states})), wait_reason TEXT, "
+        "epoch INTEGER, lease_count INTEGER NOT NULL DEFAULT 0, payload BLOB, outcome_seq INTEGER, "
+        "updated_at TEXT NOT NULL, UNIQUE (sub_id, idx))",
+        "CREATE INDEX calls_engagement_state ON calls (engagement, state)",
+        f"INSERT INTO meta (key, value) VALUES ('schema', '{SCHEMA}'), ('epoch', '0')",
+    ]
+
+
+def _marks(count: int) -> str:
+    return ", ".join("?" * count)
+
+
+class SqliteQueue:
+    """The queue in one SQLite file. `writer=True` opens it to write, creating it; anything else opens it read only."""
+
+    def __init__(self, path: Path, writer: bool = False) -> None:
+        self.path = Path(path)
+        self.writer = writer
+        # What Time Machine could not be told to leave out, one reason each; the caller says so where it records.
+        self.not_excluded: list[str] = []
+        self._lock = threading.Lock()
+        self._db = self._open_writer() if writer else self._open_reader()
+        try:
+            self._schema()
+        except BaseException:
+            self._db.close()
+            raise
+
+    def _open_writer(self) -> sqlite3.Connection:
+        folder = paths.private_dir(self.path.parent)
+        _owner_only(folder, "folder")
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        except OSError as exc:
+            raise QueueError(f"cannot open the queue file {self.path}: {exc}") from exc
+        os.close(fd)
+        _owner_only(self.path, "file")
+        self.not_excluded = exclude_from_backups([folder, self.path])
+        try:
+            db = sqlite3.connect(str(self.path), isolation_level=None, check_same_thread=False)
+        except sqlite3.Error as exc:
+            raise QueueError(f"cannot open the queue file {self.path}: {exc}") from exc
+        try:
+            for name, value, expected in PRAGMAS:
+                db.execute(f"PRAGMA {name} = {value}")
+                got = db.execute(f"PRAGMA {name}").fetchone()
+                if got is None or str(got[0]).lower() != expected:
+                    raise QueueError(f"the queue file {self.path} kept {name} as {got[0] if got else None!r}, and it must "
+                                     f"be {expected}; it is not opened")
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    def _open_reader(self) -> sqlite3.Connection:
+        if not self.path.is_file():
+            raise QueueError(f"there is no queue at {self.path}")
+        try:
+            db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, isolation_level=None,
+                                 check_same_thread=False)
+            db.execute("PRAGMA busy_timeout = 5000")
+            db.execute("PRAGMA query_only = ON")
+        except sqlite3.Error as exc:
+            raise QueueError(f"cannot read the queue file {self.path}: {exc}") from exc
+        return db
+
+    def _schema(self) -> None:
+        """Create the tables in a new file; refuse a file whose schema version is not this code's."""
+        db = self._db
+        with self._lock:
+            if self.writer:
+                db.execute("BEGIN IMMEDIATE")
+            try:
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+                if not tables and self.writer:
+                    for sql in _schema_sql():
+                        db.execute(sql)
+                elif "meta" not in tables:
+                    raise QueueError(f"{self.path} is not a Knight queue: it has no meta table")
+                else:
+                    found = db.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
+                    version = found[0] if found else None
+                    if version != SCHEMA:
+                        raise QueueError(f"{self.path} has schema version {version!r}, and this Knight reads version "
+                                         f"{SCHEMA!r}; it is not opened")
+                if self.writer:
+                    db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    def _writable(self) -> None:
+        if not self.writer:
+            raise QueueError(f"the queue at {self.path} is open read only; only knightd's commit service writes it")
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        """One write transaction under the store's lock: committed when the block ends, rolled back when it raises."""
+        self._writable()
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._db
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            self._db.execute("COMMIT")
+
+    def _insert_chunk(self, chunk: Sequence[Row]) -> None:
+        self._db.executemany(f"INSERT INTO calls ({', '.join(COLUMNS)}) VALUES ({_marks(len(COLUMNS))})",
+                             [tuple(getattr(r, c) for c in COLUMNS) for r in chunk])
+
+    def enqueue(self, submission: Submission, rows: Sequence[Row], cap: int) -> int | None:
+        self._writable()
+        if type(cap) is not int or cap < 0:
+            raise QueueError(f"the cap {cap!r} is not a whole number")
+        check_new(submission, rows)
+        stamped = [replace(r, updated_at=now()) for r in rows]
+        with self._write() as db:
+            if db.execute("SELECT 1 FROM submissions WHERE sub_id = ?", (submission.sub_id,)).fetchone():
+                raise QueueError(f"submission {submission.sub_id} is already in the queue")
+            (unfinished,) = db.execute(f"SELECT count(*) FROM calls WHERE engagement = ? AND state IN ({_marks(len(UNFINISHED))})",
+                                       (submission.engagement, *UNFINISHED)).fetchone()
+            if unfinished + len(rows) > cap:
+                return None
+            sub = replace(submission, admit_seq=None)
+            values = [json.dumps(list(v)) if c == "run_ids" else v for c, v in ((c, getattr(sub, c)) for c in SUB_COLUMNS)]
+            db.execute(f"INSERT INTO submissions ({', '.join(SUB_COLUMNS)}) VALUES ({_marks(len(SUB_COLUMNS))})", values)
+            try:
+                for start in range(0, len(stamped), CHUNK):
+                    self._insert_chunk(stamped[start:start + CHUNK])
+            except sqlite3.IntegrityError as exc:
+                raise QueueError(f"a call id of submission {submission.sub_id} is already in the queue: {exc}") from exc
+        return len(rows)
+
+    def next_queued(self, sub_id: str, limit: int) -> list[Row]:
+        with self._lock:
+            found = self._db.execute(f"SELECT {', '.join(COLUMNS)} FROM calls WHERE sub_id = ? AND state = 'queued' "
+                                     "ORDER BY idx LIMIT ?", (sub_id, max(limit, 0)))
+            return [Row(*r) for r in found]
+
+    def lease(self, call_id: str, epoch: int) -> bool:
+        if type(epoch) is not int:
+            raise QueueError(f"the epoch {epoch!r} is not a whole number")
+        with self._write() as db:
+            done = db.execute("UPDATE calls SET state = 'leased', epoch = ?, lease_count = lease_count + 1, updated_at = ? "
+                              "WHERE call_id = ? AND state = 'queued'", (epoch, now(), call_id))
+            return done.rowcount == 1
+
+    def transition(self, call_id: str, to_state: str, **fields: object) -> bool:
+        self._writable()
+        changes = check_move(to_state, fields)
+        froms = [s for s, moves in MOVES.items() if to_state in moves]
+        sets = ["state = ?", "updated_at = ?", *(f"{k} = ?" for k in changes)]
+        if to_state == "queued":
+            sets.append("epoch = NULL")
+        if to_state in FINAL:
+            sets.append("payload = NULL")
+        with self._write() as db:
+            done = db.execute(f"UPDATE calls SET {', '.join(sets)} WHERE call_id = ? AND state IN ({_marks(len(froms))})",
+                              (to_state, now(), *changes.values(), call_id, *froms))
+            return done.rowcount == 1
+
+    def requeue_older(self, epoch: int) -> list[str]:
+        if type(epoch) is not int:
+            raise QueueError(f"the epoch {epoch!r} is not a whole number")
+        with self._write() as db:
+            moved = [r[0] for r in db.execute("SELECT c.call_id FROM calls c JOIN submissions s ON s.sub_id = c.sub_id "
+                                              "WHERE c.state = 'leased' AND c.epoch < ? ORDER BY s.rowid, c.idx", (epoch,))]
+            db.execute("UPDATE calls SET state = 'queued', epoch = NULL, updated_at = ? WHERE state = 'leased' AND epoch < ?",
+                       (now(), epoch))
+            return moved
+
+    def rows(self, engagement: str | None = None, states: Iterable[str] | None = None) -> list[Row]:
+        wanted = check_states(states)
+        where: list[str] = []
+        args: list[object] = []
+        if engagement is not None:
+            where.append("c.engagement = ?")
+            args.append(engagement)
+        if wanted is not None:
+            where.append(f"c.state IN ({_marks(len(wanted))})")
+            args.extend(sorted(wanted))
+        clause = f"WHERE {' AND '.join(where)} " if where else ""
+        with self._lock:
+            found = self._db.execute(f"SELECT {', '.join('c.' + c for c in COLUMNS)} FROM calls c JOIN submissions s "
+                                     f"ON s.sub_id = c.sub_id {clause}ORDER BY s.rowid, c.idx", args)
+            return [Row(*r) for r in found]
+
+    def counts(self, engagement: str) -> dict[str, int]:
+        found = dict.fromkeys(STATES, 0)
+        with self._lock:
+            for state, count in self._db.execute("SELECT state, count(*) FROM calls WHERE engagement = ? GROUP BY state",
+                                                 (engagement,)):
+                found[state] = count
+        return found
+
+    def unfinished_engagements(self) -> list[str]:
+        with self._lock:
+            found = self._db.execute(f"SELECT DISTINCT engagement FROM calls WHERE state IN ({_marks(len(UNFINISHED))}) "
+                                     "ORDER BY engagement", UNFINISHED)
+            return [r[0] for r in found]
+
+    def bump_epoch(self) -> int:
+        with self._write() as db:
+            (value,) = db.execute("SELECT value FROM meta WHERE key = 'epoch'").fetchone()
+            epoch = int(value) + 1
+            db.execute("UPDATE meta SET value = ? WHERE key = 'epoch'", (str(epoch),))
+            return epoch
+
+    def admit_seq(self, sub_id: str, seq: int) -> bool:
+        if type(seq) is not int:
+            raise QueueError(f"the sequence {seq!r} is not a whole number")
+        with self._write() as db:
+            done = db.execute("UPDATE submissions SET admit_seq = ? WHERE sub_id = ? AND admit_seq IS NULL", (seq, sub_id))
+            return done.rowcount == 1
+
+    def submission(self, sub_id: str) -> Submission | None:
+        with self._lock:
+            found = self._db.execute(f"SELECT {', '.join(SUB_COLUMNS)} FROM submissions WHERE sub_id = ?", (sub_id,)).fetchone()
+        if found is None:
+            return None
+        values = dict(zip(SUB_COLUMNS, found, strict=True))
+        values["run_ids"] = tuple(json.loads(values["run_ids"]))
+        return Submission(**values)
