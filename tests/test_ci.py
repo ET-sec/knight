@@ -438,6 +438,7 @@ def _encodings(private):
         "pkcs8-pem": key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()),
         "pkcs8-pem-encrypted": key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, enc),
         "pkcs8-der": key.private_bytes(ser.Encoding.DER, ser.PrivateFormat.PKCS8, ser.NoEncryption()),
+        "pkcs8-der-encrypted": key.private_bytes(ser.Encoding.DER, ser.PrivateFormat.PKCS8, enc),
         "openssh": key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.OpenSSH, ser.NoEncryption()),
         "raw": key.private_bytes(ser.Encoding.Raw, ser.PrivateFormat.Raw, ser.NoEncryption()),
         "ec-traditional-pem": ec.generate_private_key(ec.SECP256R1()).private_bytes(ser.Encoding.PEM, ser.PrivateFormat.TraditionalOpenSSL, ser.NoEncryption()),
@@ -445,7 +446,8 @@ def _encodings(private):
 
 
 @needs_opa
-@pytest.mark.parametrize("encoding", ["pkcs8-pem", "pkcs8-pem-encrypted", "pkcs8-der", "openssh", "raw", "ec-traditional-pem"])
+@pytest.mark.parametrize("encoding", ["pkcs8-pem", "pkcs8-pem-encrypted", "pkcs8-der", "pkcs8-der-encrypted", "openssh", "raw",
+                                      "ec-traditional-pem"])
 def test_ci_refuses_a_private_key_in_any_encoding(verified, home, docker, monkeypatch, tmp_path, capsys, encoding):
     # Only the unencrypted PKCS #8 PEM header was looked for, so the same key kept encrypted, as
     # OpenSSH writes it, as DER or as its 32 raw bytes, under any name beside the public key, passed.

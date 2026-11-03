@@ -194,8 +194,8 @@ def _head(path: Path) -> tuple[bytes, bool] | None:
 
 def _private_key(path: Path, pinned: frozenset[str]) -> bool:
     """Whether `path` holds a private key this user can read (`readable_keys`): a PEM private key header in its first
-    KEY_HEAD_BYTES, or, in a file no larger, a DER or OpenSSH private key that loads with no password, or 32 raw bytes
-    that derive a public key in `pinned`.
+    KEY_HEAD_BYTES, or, in a file no larger, a DER private key that loads or asks for a password, an OpenSSH private key
+    that loads with no password, or 32 raw bytes that derive a public key in `pinned`.
 
     A key is loaded here only to tell what the file holds; nothing is signed with it."""
     read = _head(path)
@@ -206,11 +206,20 @@ def _private_key(path: Path, pinned: frozenset[str]) -> bool:
         return True
     if not whole:
         return False
-    for load in (serialization.load_der_private_key, serialization.load_ssh_private_key):
-        try:
-            load(raw, None)
-        except (ValueError, TypeError, UnsupportedAlgorithm):
-            continue
+    try:
+        serialization.load_der_private_key(raw, None)
+    except TypeError:
+        # The DER parsed as an encrypted private key and asks for the password: a key all the same.
+        return True
+    except (ValueError, UnsupportedAlgorithm):
+        pass
+    else:
+        return True
+    try:
+        serialization.load_ssh_private_key(raw, None)
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        pass
+    else:
         return True
     if len(raw) == RAW_ED25519_BYTES and pinned:
         derived = Ed25519PrivateKey.from_private_bytes(raw).public_key()
@@ -231,7 +240,7 @@ def readable_keys(scope_path: Path, public_key: Path, pinned: tuple[str, ...] = 
 
     Checked: every file directly in the scope file's folder, the public key's folder and the Knight home that holds a
     private key (`_private_key`), which finds the private half `knight scope keygen` writes beside the public key
-    under any name and in any encoding: PEM, encrypted or not, DER, OpenSSH, or the 32 raw bytes of an Ed25519 key
+    under any name and in any encoding: PEM, encrypted or not, DER, encrypted or not, OpenSSH, or the 32 raw bytes of an Ed25519 key
     whose public key is one the anchor pins (`pinned`) or the one in `public_key`; the home's file custody key
     encryption key (keystore.FileCustody.path), which unwraps every engagement root kept under file custody and so
     opens its evidence; and each `raw.key` of the plaintext layout before sealing (records.plaintext_raw_keys), which
