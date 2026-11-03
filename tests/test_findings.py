@@ -1118,6 +1118,227 @@ def test_a_tester_rejection_of_a_verified_finding_keeps_its_replays(tmp_path, ho
     assert findings.problems(got) == []
 
 
+def test_a_chain_with_a_one_entry_verdict_still_lists(home):
+    # Pinned: a verdict written before replay_entries, naming one replay call of three sends, lists as it did.
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-positive.jsonl")
+    v = verdict("finding_replayed", f, rep)
+    assert "replay_entries" not in v["data"]
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and got["reproduce"]["replays"] == one_replay(rep) and findings.problems(got) == []
+
+
+# --- a verdict on three one-send replay calls -------------------------------------------------
+
+def replay_one(finding, fixture, line, run_id, ordinal, status="done", sends=1, **replay_of):
+    """A one-send replay call of the finding's request whose record holds line `line` of a fixture as its one reply; its chain entry.
+
+    The call's inputs carry `sends` and `ordinal`, as knight verify gives each of the three calls of one request."""
+    loc, sha256 = finding["location"], request_of(finding)["request_sha256"]
+    reply = {**json.loads((REPLIES / fixture).read_text().splitlines()[line]), "send": 1, "request_sha256": sha256}
+    out = json.dumps(reply).encode() + b"\n"
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, out)
+    named = {"finding": finding["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256, **replay_of}
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "replay", "profile": "request", "target": SCAN["target"],
+            "inputs": {"finding": finding["id"], "scheme": loc["scheme"], "port": loc["port"], "sends": sends, "ordinal": ordinal},
+            "resolved_address": APPROVED, "replay_of": named}
+    responses = [{"target": SCAN["target"], **r} for r in parse.replay_v1(out)] if status == "done" else None
+    run.write_record(run.Result(status, call, evidence_sha256=ev, responses=responses), {})
+    return last_call()
+
+
+def three(finding, fixture, run="v"):
+    """Three one-send replay calls of the finding's request, one reply of the fixture each, ordinals 1 to 3."""
+    return [replay_one(finding, fixture, n, f"{run}{n + 1}", n + 1) for n in range(3)]
+
+
+def three_verdict(kind, finding, reps, **change):
+    """The verdict entry knight verify appends for a finding judged on replay calls: replay_entries in chain order, replay_entry the last."""
+    reader = records.open(ENGAGEMENT)
+    got = web.judge_replays(finding, [reader.read_record(r["data"]).get("responses") or [] for r in reps])
+    last = reps[-1]["data"]
+    entry = {
+        "finding": finding["id"],
+        "replay_entry": reps[-1]["seq"],
+        "replay_entries": [r["seq"] for r in reps],
+        "run_id": last["run_id"],
+        "record": last["record"],
+        "record_sha256": last["record_sha256"],
+        "evidence_sha256": last["evidence_sha256"],
+        "request": request_of(finding),
+        "criteria": got.criteria,
+        "met": got.met,
+        "result": got.result,
+        "reason": got.reason,
+        "table_sha256": web.table().sha256,
+        "by": dict(VERIFIER),
+    }
+    return audit.append(ENGAGEMENT, kind, {**entry, **change})
+
+
+def replays_of(reps):
+    return [{"chain_seq": r["seq"], "run_id": r["data"]["run_id"], "evidence_sha256": r["data"]["evidence_sha256"], "sends": 1} for r in reps]
+
+
+def test_a_three_entry_verdict_lists_as_verified_with_its_three_replays(home):
+    # Exit criterion 6.2, first clause, reader half: verified 3 of 3 by replay with three chain entries.
+    scan()
+    f = csp_at_root()
+    reps = three(f, "10038-positive.jsonl")
+    v = three_verdict("finding_replayed", f, reps)
+    assert v["data"]["result"] == "reproduced"
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and findings.problems(got) == []
+    r = got["reproduce"]
+    assert r["replays"] == replays_of(reps) and [e["sends"] for e in r["replays"]] == [1, 1, 1]
+    assert (r["chain_seq"], r["run_id"], r["evidence_sha256"]) == (reps[-1]["seq"], "v3", reps[-1]["data"]["evidence_sha256"])
+    assert got["verification"]["chain_seq"] == v["seq"] and got["verification"]["evidence_sha256"] == r["evidence_sha256"]
+    assert [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]] == [*(x["seq"] for x in reps), v["seq"]]
+
+
+def test_the_three_entry_drop_cites_all_three_entries_and_the_last_ones_evidence(home):
+    scan()
+    f = csp_at_root()
+    reps = three(f, "10038-negative.jsonl")
+    v = three_verdict("finding_dropped", f, reps)
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]["result"]) == ("dropped", "not_reproduced") and findings.problems(got) == []
+    assert got["reproduce"]["replays"] == replays_of(reps) and got["reproduce"]["chain_seq"] == reps[-1]["seq"]
+    assert got["verification"]["evidence_sha256"] == reps[-1]["data"]["evidence_sha256"] == v["data"]["evidence_sha256"]
+    assert "content-security-policy" in got["verification"]["reason"]
+
+
+def test_staleness_is_held_to_the_first_of_the_three_entries(home):
+    # A scan that reports the finding again between the first and second replay: the verdict speaks for an earlier target.
+    scan()
+    f = csp_at_root()
+    first = replay_one(f, "10038-positive.jsonl", 0, "v1", 1)
+    scan("z2")
+    reps = [first, replay_one(f, "10038-positive.jsonl", 1, "v2", 2), replay_one(f, "10038-positive.jsonl", 2, "v3", 3)]
+    v = three_verdict("finding_replayed", f, reps)
+    got = by_id(f["id"])
+    assert got["status"] == "candidate" and got["reproduce"] == {} and got["verification"] is None and len(got["sources"]) == 2
+    assert v["seq"] in [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]]
+
+
+@pytest.mark.parametrize("case", ["repeated", "descending", "four entries", "none", "not a list", "a boolean", "replay_entry not the last",
+                                  "an entry after the verdict", "another request"])
+def test_a_verdict_citing_a_repeated_descending_extra_or_foreign_entry_is_refused(home, case):
+    scan()
+    f = csp_at_root()
+    (other,) = [g for g in findings.collect(ENGAGEMENT) if g["location"]["path"] == "/ftp" and g["standards"]["zap_plugin_id"] == 10038]
+    foreign = replay_one(other, "10038-positive.jsonl", 0, "w1", 1)
+    reps = three(f, "10038-positive.jsonl")
+    a, b, c = (r["seq"] for r in reps)
+    shape = "which are not one to three entries before it in ascending chain order"
+    if case == "repeated":
+        three_verdict("finding_replayed", f, reps, replay_entries=[a, a, c])
+        line = f"names replay entries [{a}, {a}, {c}], {shape}"
+    elif case == "descending":
+        three_verdict("finding_replayed", f, reps, replay_entries=[b, a, c])
+        line = f"names replay entries [{b}, {a}, {c}], {shape}"
+    elif case == "four entries":
+        fourth = replay_one(f, "10038-positive.jsonl", 0, "v4", 1)
+        three_verdict("finding_replayed", f, [*reps, fourth], result="reproduced")
+        line = f"names replay entries [{a}, {b}, {c}, {fourth['seq']}], {shape}"
+    elif case == "none":
+        three_verdict("finding_replayed", f, reps, replay_entries=[])
+        line = f"names replay entries [], {shape}"
+    elif case == "not a list":
+        three_verdict("finding_replayed", f, reps, replay_entries=c)
+        line = f"names replay entries {c}, {shape}"
+    elif case == "a boolean":
+        # True equals 1, an entry before the others, so only its type tells it from a sequence number.
+        three_verdict("finding_replayed", f, reps, replay_entries=[True, b, c])
+        line = f"names replay entries [True, {b}, {c}], {shape}"
+    elif case == "replay_entry not the last":
+        three_verdict("finding_replayed", f, reps, replay_entry=b)
+        line = f"names replay entry {b}, which is not the last of its replay entries [{a}, {b}, {c}]"
+    elif case == "an entry after the verdict":
+        v = three_verdict("finding_replayed", f, reps, replay_entries=[b, c, c + 2], replay_entry=c + 2)
+        replay_one(f, "10038-positive.jsonl", 0, "v4", 1)
+        assert v["seq"] == c + 1
+        line = f"names replay entries [{b}, {c}, {c + 2}], {shape}"
+    else:
+        # The first entry is a replay of another finding's request; the last, which replay_entry names, is this finding's.
+        three_verdict("finding_replayed", f, [foreign, *reps[1:]])
+        line = f"cites replay entry {foreign['seq']}, a replay of another request"
+    with pytest.raises(findings.FindingError) as got:
+        findings.collect(ENGAGEMENT)
+    assert f"a finding_replayed verdict for finding {f['id']}," in str(got.value) and line in str(got.value), str(got.value)
+
+
+def test_a_call_whose_sends_do_not_match_its_replies_is_refused(home):
+    scan()
+    f = csp_at_root()
+    # One reply under a call that asked for two sends: the record does not hold what the call sent.
+    reps = [replay_one(f, "10038-positive.jsonl", 0, "v1", 1, sends=2), *(replay_one(f, "10038-positive.jsonl", n, f"v{n + 1}", n + 1) for n in (1, 2))]
+    three_verdict("finding_replayed", f, reps)
+    with pytest.raises(findings.FindingError, match=f"cites replay entry {reps[0]['seq']}, whose call asked for 2 sends and whose record holds 1 reply"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_call_with_no_sends_input_counts_three(home):
+    scan()
+    f = csp_at_root()
+    # A three-send call cited through replay_entries is judged as one call of three, its sends read as the default.
+    rep = replay(f, "10038-positive.jsonl")
+    assert "sends" not in records.open(ENGAGEMENT).read_record(rep["data"])["call"]["inputs"]
+    v = three_verdict("finding_replayed", f, [rep])
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and got["reproduce"]["replays"] == one_replay(rep) and v["data"]["replay_entries"] == [rep["seq"]]
+
+
+def test_an_inconclusive_verdict_on_one_failed_call_of_three_moves_nothing(home):
+    scan()
+    f = csp_at_root()
+    one, failed, three_ = (replay_one(f, "10038-positive.jsonl", 0, "v1", 1), replay_one(f, "error.jsonl", 1, "v2", 2, status="failed"),
+                           replay_one(f, "10038-positive.jsonl", 2, "v3", 3))
+    v = three_verdict("finding_replay_inconclusive", f, [one, failed, three_], replay_entry=failed["seq"], result="inconclusive",
+                      reason="replay call 2 of 3 failed, so it gave no replies to judge: tool", failure="tool")
+    got = by_id(f["id"])
+    assert got["status"] == "candidate" and got["reproduce"] == {} and got["verification"] is None
+    assert v["seq"] in [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]]
+    # The same entries under a verdict that moves the finding are refused: a call that did not finish gives no credit.
+    three_verdict("finding_replayed", f, [one, failed, three_], result="reproduced")
+    with pytest.raises(findings.FindingError, match=f"cites entry {failed['seq']}, which is not a done replay call"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_an_inconclusive_verdict_naming_a_done_call_as_the_one_that_did_not_finish_is_refused(home):
+    scan()
+    f = csp_at_root()
+    one, failed, last = (replay_one(f, "10038-positive.jsonl", 0, "v1", 1), replay_one(f, "error.jsonl", 1, "v2", 2, status="failed"),
+                         replay_one(f, "10038-positive.jsonl", 2, "v3", 3))
+    three_verdict("finding_replay_inconclusive", f, [one, failed, last], replay_entry=one["seq"], result="inconclusive", reason="x")
+    with pytest.raises(findings.FindingError, match=f"names replay entry {one['seq']}, which is not a call among its replay entries that did not finish"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_an_inconclusive_verdict_whose_first_call_never_reached_the_chain_moves_nothing(home):
+    # A halt before the first call started: replay_entry is None and replay_entries holds only the calls that reached the chain.
+    scan()
+    f = csp_at_root()
+    later = [replay_one(f, "error.jsonl", n, f"v{n + 1}", n + 1, status="halted") for n in (1, 2)]
+    three_verdict("finding_replay_inconclusive", f, later, replay_entry=None, result="inconclusive", reason="x", run_id=None, record=None,
+                  record_sha256=None, evidence_sha256=None)
+    assert by_id(f["id"])["status"] == "candidate"
+
+
+def test_a_tester_rejection_of_a_verified_finding_keeps_its_three_replays(tmp_path, home, keys):
+    path = signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    reps = three(f, "10038-positive.jsonl")
+    three_verdict("finding_replayed", f, reps)
+    entry = findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]["result"], got["verification"]["chain_seq"]) == ("dropped", "rejected", entry["seq"])
+    assert got["reproduce"]["replays"] == replays_of(reps) and findings.problems(got) == []
+
+
 def test_sarif_fingerprints_of_a_finding_2_equal_those_of_its_finding_1_fixture(tmp_path, home, keys):
     # Pinned: the fingerprints hash the rule and the place, never the schema id, so a finding keeps them across the change.
     ids = four_kinds(tmp_path, keys)
