@@ -126,6 +126,39 @@ LOOT_HANDLE = re.compile(r"L-[0-9a-f]{12}")
 # The folder of an engagement's sealed plan files, and the kind a sealed plan names in its header (decision.PLAN).
 PLANS, PLAN = "plans", "plan"
 
+# How deep a record's JSON may nest before the reader refuses it. A real record is a handful deep; this cap
+# only stops a crafted blob built to exhaust a parser. The refusal must not depend on the interpreter: CPython
+# 3.12's json raises RecursionError on very deep nesting, but 3.14's parser does not, so the cap is enforced here.
+MAX_JSON_DEPTH = 100
+
+
+def _loads(raw: bytes | str) -> Any:
+    """json.loads, but a document nested deeper than MAX_JSON_DEPTH is refused with a ValueError before parsing,
+    so over-deep records are refused the same way on every interpreter. Every caller already turns a ValueError
+    into a RecordError that reads 'is not a JSON document', so the cap needs no new handling at the call sites."""
+    depth = 0
+    in_str = False
+    escaped = False
+    for unit in raw:
+        code = unit if isinstance(unit, int) else ord(unit)
+        if in_str:
+            if escaped:
+                escaped = False
+            elif code == 0x5C:  # backslash
+                escaped = True
+            elif code == 0x22:  # closing quote
+                in_str = False
+            continue
+        if code == 0x22:  # opening quote
+            in_str = True
+        elif code in (0x5B, 0x7B):  # [ or {
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError(f"JSON nests deeper than {MAX_JSON_DEPTH} levels")
+        elif code in (0x5D, 0x7D):  # ] or }
+            depth -= 1
+    return json.loads(raw)
+
 
 class RecordError(Exception):
     """A record or its evidence cannot be read from what the audit chain vouches for."""
@@ -665,7 +698,7 @@ def read_plan(path: str | Path) -> Any:
     if raw is None:
         raise RecordError(f"{path} does not open: it was changed, or is not the plan the chain names")
     try:
-        return json.loads(raw)
+        return _loads(raw)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise RecordError(f"cannot read plan {path}: {exc}") from exc
 
@@ -867,7 +900,7 @@ class Reader:
             raise RecordError(f"record {name} does not match the hash in the audit chain; it was changed after the call, "
                               f"or it was not sealed for this engagement ({exc})") from exc
         try:
-            body = json.loads(raw)
+            body = _loads(raw)
         except (ValueError, RecursionError) as exc:
             raise RecordError(f"record {name} is not a JSON document") from exc
         if not isinstance(body, dict):
@@ -946,7 +979,7 @@ class Reader:
             if data.get("evidence_sha256") != digest:
                 raise RecordError(f"record {name} does not match its audit chain entry: entry {seq} names evidence that is not the record")
             try:
-                body = json.loads(raw)
+                body = _loads(raw)
             except (ValueError, RecursionError) as exc:
                 raise RecordError(f"record {name} named by audit entry {seq} is not a JSON document") from exc
             if not isinstance(body, dict):
@@ -987,7 +1020,7 @@ class Reader:
         except OSError as exc:
             raise RecordError(f"the detail {digest} of query {data.get('question')!r} is missing") from exc
         try:
-            body = json.loads(self._open(blob, EVIDENCE, digest))
+            body = _loads(self._open(blob, EVIDENCE, digest))
         except evidence.EvidenceError as exc:
             raise RecordError(f"the detail {digest} does not match its hash, or was not sealed for this engagement ({exc})") from exc
         except (ValueError, RecursionError) as exc:
@@ -1059,7 +1092,7 @@ def _stderr(record: Plaintext) -> str | None:
     if hashlib.sha256(raw).hexdigest() != record.sha256:
         return None
     try:
-        body = json.loads(raw)
+        body = _loads(raw)
     except (ValueError, RecursionError):
         return None
     digest = body.get("stderr_sha256") if isinstance(body, dict) else None
@@ -1194,7 +1227,7 @@ def seal_plaintext(engagement: str, card: keystore.WriterCard, item: Plaintext) 
                           "written, so it is not sealed, and nothing is deleted")
     if item.kind == LOOT:
         try:
-            body = json.loads(data)
+            body = _loads(data)
         except (ValueError, RecursionError) as exc:
             raise RecordError(f"loot file {item.path} is not a JSON document") from exc
         if not isinstance(body, dict) or body.get("handle") != item.name:
