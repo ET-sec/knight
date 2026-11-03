@@ -16,6 +16,9 @@
 # audit chain vouches for (findings.request) and fills the method, the path
 # and the Host header through the replay slots, which only it fills. The Host
 # header is the call's target, with :port when the port is not the scheme's.
+# The tool also takes the call's target as written ({target}) and refuses a
+# Host header that names neither it, as the gate spells it, nor the approved
+# address.
 # The call's chain entry carries replay_of: the finding, the tool and profile
 # that found it, and the SHA-256 of the request built for it.
 id: replay.request
@@ -37,8 +40,8 @@ inputs:
   scheme: {type: enum, values: [http, https], default: http}
   port: {type: port}
 argv_by_profile:
-  http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "3", --gap, "1"]
-  https: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --scheme, https, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "3", --gap, "1"]
+  http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "3", --gap, "1"]
+  https: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "3", --gap, "1"]
 forbidden_flags: []
 capabilities: []
 # Three sends of at most 20 seconds each and two one-second gaps fit well inside this.

@@ -3,9 +3,12 @@
 
 One run resends one request a scanner observed, a GET or a HEAD, to the one
 address and port the gate approved, --sends times (the profile fixes three),
---gap seconds apart, and prints what came back. The verifier judges the
-replies against a fixed table of criteria per scanner rule; nothing here
-judges anything.
+--gap seconds apart, and prints what came back. One request may also be
+replayed as several runs of one send each: --ordinal says which of them this
+run is, and a run whose ordinal is above 1 waits --gap seconds before its
+first send, so the sends stay spaced as one run spaces them. The verifier
+judges the replies against a fixed table of criteria per scanner rule;
+nothing here judges anything.
 
 What it sends is fixed and fully known, so the harness can hash it before the
 run: the request line, then exactly these headers in this order and nothing
@@ -17,7 +20,10 @@ else, no cookie and no body:
     Connection: close
 
 The Host header comes from --host-header, which the harness builds from the
-approved target name or address, never from the scanner's report. The path
+approved target name or address, never from the scanner's report. The tool
+checks it too: the header's host, without the brackets of an IPv6 address,
+must be --target as the gate spells it (lower case, one trailing dot removed,
+an address written canonically) or --address, or the run is refused. The path
 must be in origin form: exactly one leading slash, every character printable
 ASCII (0x21 to 0x7e), and no backslash or #, so it can never name another
 host. Anything out of form is refused with exit 2 before any connection. It
@@ -58,7 +64,7 @@ USER_AGENT = "knight-replay (authorized security test)"
 MAX_BODY = 1024 * 1024  # bytes kept from one reply; a longer reply is cut there and marked body_truncated
 DEADLINE_SECONDS = 20  # one send, however slowly the target answers; the profile gives the container 120
 SOCKET_SECONDS = 10  # one socket operation
-MAX_SENDS = 3
+MAX_SENDS = 3  # also the highest --ordinal, since one request is at most this many one-send runs
 MAX_GAP = 10
 MAX_PATH = 1024  # the longest path and query the ZAP parser keeps
 # Origin form: one leading slash and no second, printable ASCII only, no backslash (some servers read it as a slash)
@@ -154,16 +160,30 @@ def send(n: int, a: argparse.Namespace, context: ssl.SSLContext | None) -> dict:
     return out
 
 
+def gate_spelling(target: str) -> str:
+    """A target as the gate spells it, as the harness's records.canonical_target does: lower case, one trailing dot
+    removed, an IP address canonical and an IPv4-mapped IPv6 address read as its IPv4 address."""
+    name = target.lower()
+    name = name[:-1] if name.endswith(".") else name
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        return name
+    return (getattr(ip, "ipv4_mapped", None) or ip).compressed
+
+
 def arguments(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="replay.py")
     ap.add_argument("--address", required=True)
     ap.add_argument("--host-header", required=True)
+    ap.add_argument("--target", required=True)
     ap.add_argument("--scheme", required=True, choices=("http", "https"))
     ap.add_argument("--port", required=True, type=int)
     ap.add_argument("--method", required=True, choices=("GET", "HEAD"))
     ap.add_argument("--path", required=True)
     ap.add_argument("--sends", required=True, type=int)
     ap.add_argument("--gap", required=True, type=float)
+    ap.add_argument("--ordinal", type=int, default=1)
     a = ap.parse_args(argv)
     try:
         ip = ipaddress.ip_address(a.address)
@@ -179,6 +199,8 @@ def arguments(argv: list[str]) -> argparse.Namespace:
         ap.error(f"--sends must be from 1 to {MAX_SENDS}")
     if not 0 <= a.gap <= MAX_GAP:
         ap.error(f"--gap must be from 0 to {MAX_GAP} seconds")
+    if not 1 <= a.ordinal <= MAX_SENDS:
+        ap.error(f"--ordinal must be from 1 to {MAX_SENDS}")
     m = HOST_HEADER.fullmatch(a.host_header)
     if m is None:
         ap.error("--host-header must be a lower-case name or an IP address, with :port when the port is not the scheme's")
@@ -203,6 +225,10 @@ def arguments(argv: list[str]) -> argparse.Namespace:
         else:
             if str(v4) != host:
                 ap.error(f"--host-header must write the address as {v4}")
+    # The header names the approved target or the approved address and nothing else, whatever the port.
+    bare = host[1:-1] if host.startswith("[") else host
+    if bare not in (gate_spelling(a.target), a.address):
+        ap.error("--host-header must name the approved target, --target as the gate spells it, or --address")
     return a
 
 
@@ -210,7 +236,8 @@ def main(argv: list[str]) -> int:
     a = arguments(argv)
     context = tls_context() if a.scheme == "https" else None
     for n in range(1, a.sends + 1):
-        if n > 1:
+        # A later run of a request split into one-send runs waits the gap before its first send too.
+        if n > 1 or a.ordinal > 1:
             time.sleep(a.gap)
         print(json.dumps(send(n, a, context)), flush=True)
     return 0

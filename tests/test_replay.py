@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -26,7 +27,7 @@ import yaml
 from opabin import needs_opa
 
 import sealed
-from knight import findings, profile
+from knight import findings, profile, records
 from knight.verify import web
 from knight import run as loop  # run() below starts the tool as a process
 from test_run import FakeDocker, docker, home, only_docker, verified, zap_findings  # noqa: F401 - fixtures
@@ -105,9 +106,11 @@ def target():
         t.close()
 
 
-def args(port: int, path: str = "/", method: str = "GET", host: str | None = None, sends: int = 3) -> list[str]:
-    return ["--address", "127.0.0.1", "--host-header", host or f"juice-shop.lab.test:{port}", "--scheme", "http", "--port", str(port),
-            "--method", method, "--path", path, "--sends", str(sends), "--gap", "0"]
+def args(port: int, path: str = "/", method: str = "GET", host: str | None = None, sends: int = 3, target: str = "juice-shop.lab.test",
+         ordinal: int | str | None = None) -> list[str]:
+    argv = ["--address", "127.0.0.1", "--host-header", host or f"juice-shop.lab.test:{port}", "--target", target, "--scheme", "http",
+            "--port", str(port), "--method", method, "--path", path, "--sends", str(sends), "--gap", "0"]
+    return argv if ordinal is None else [*argv, "--ordinal", str(ordinal)]
 
 
 def run(argv: list[str]) -> subprocess.CompletedProcess:
@@ -172,6 +175,65 @@ def test_arguments_out_of_form_are_refused_before_any_connection(target, change)
     proc = run(argv)
     assert proc.returncode == 2 and proc.stdout == b"" and b"usage: replay.py" in proc.stderr
     assert t.connections == 0
+
+
+@pytest.mark.parametrize(("host", "sends"), [
+    ("juice-shop.lab.test:{port}", True),  # the target's own name
+    ("127.0.0.1:{port}", True),  # the approved address
+    ("evil.test:{port}", False),  # another name on the right port
+    ("127.0.0.2:{port}", False),  # another address on the right port
+    ("[2001:db8::1]:{port}", False),  # another address, an IPv6 one
+    ("juice-shop.lab.tes:{port}", False),  # a name the target only starts with
+    ("juice-shop.lab.testing:{port}", False),  # a name that only starts like the target
+    ("juice-shop.lab.test.evil.test:{port}", False),  # the target followed by another label
+])
+def test_a_host_header_that_is_not_the_approved_target_is_refused(target, host, sends):
+    t = target({"/": OK})
+    proc = run(args(t.port, host=host.format(port=t.port), sends=1))
+    if sends:
+        assert proc.returncode == 0, proc.stderr
+        assert t.connections == 1 and len(proc.stdout.splitlines()) == 1
+    else:
+        # A form error like every other: exit 2, nothing on stdout, and no connection.
+        assert proc.returncode == 2 and proc.stdout == b"" and b"usage: replay.py" in proc.stderr
+        assert b"the approved target" in proc.stderr
+        assert t.connections == 0
+
+
+@pytest.mark.parametrize("given", ["Juice-Shop.Lab.Test.", "juice-shop.lab.test", "2001:DB8:0::1", "::ffff:127.0.0.9", "127.0.0.9"])
+def test_the_target_flag_is_required_and_matches_after_lower_casing(target, given):
+    t = target({"/": OK})
+    argv = args(t.port, sends=1)
+    del argv[argv.index("--target"):argv.index("--target") + 2]
+    proc = run(argv)
+    assert proc.returncode == 2 and proc.stdout == b"" and b"--target" in proc.stderr and t.connections == 0
+    # The slot holds the call's target as written, and the harness builds the header from the gate's spelling of it
+    # (findings.request), so the tool takes every header the harness builds for that target.
+    header = findings.host_header(records.canonical_target(given), "http", t.port)
+    proc = run(args(t.port, host=header, target=given, sends=1))
+    assert proc.returncode == 0, proc.stderr
+    assert t.requests == [findings.request_bytes("GET", "/", header)[0]]
+
+
+@pytest.mark.parametrize("ordinal", [1, 2, 3])
+def test_a_later_replay_waits_the_gap_before_its_one_send(target, monkeypatch, capsys, ordinal):
+    r = replay_module()
+    t = target({"/": OK})
+    slept: list[tuple[float, int]] = []
+    # The module's own clock: each sleep notes how many requests had arrived when it began.
+    monkeypatch.setattr(r, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=lambda s: slept.append((s, len(t.requests)))))
+    argv = args(t.port, sends=1, ordinal=ordinal)
+    argv[argv.index("--gap") + 1] = "1"
+    assert r.main(argv) == 0
+    assert slept == ([] if ordinal == 1 else [(1.0, 0)])
+    assert len(t.requests) == 1
+    (line,) = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    # Nothing new is printed: the line is send 1 of this call, whatever its ordinal.
+    assert line["send"] == 1 and set(line) == {"send", "request_sha256", "status", "headers", "body_b64", "body_truncated", "started"}
+    for bad in ("0", "4", "two"):
+        proc = run(args(t.port, sends=1, ordinal=bad))
+        assert proc.returncode == 2 and proc.stdout == b"" and b"--ordinal" in proc.stderr
+    assert len(t.requests) == 1
 
 
 @pytest.mark.parametrize("how", ["drip", "silent"])
@@ -345,6 +407,27 @@ def test_a_replay_runs_through_the_loop_and_its_record_keeps_only_listed_header_
     record = json.loads(text)
     assert [r["send"] for r in record["responses"]] == [1, 2, 3] and "KNIGHTCANARYREPLAY0001" not in text
     assert record["responses"][0]["headers"] == [["set-cookie", None], ["x-content-type-options", "nosniff"]]
+
+
+@needs_opa
+def test_the_replay_profile_hands_the_tool_the_calls_target(verified, home, docker, monkeypatch):
+    prof = profile.load("web", "replay", catalog_profile="request")
+    finding = "F-" + "0" * 24
+    for scheme in ("http", "https"):
+        argv = prof.argv({"finding": finding, "scheme": scheme, "port": 3000}, {"target": "Juice-Shop.Lab.Test."})
+        assert argv[argv.index("--target") + 1] == "Juice-Shop.Lab.Test."
+    # Through the loop, a call whose target is written with capitals and a trailing dot hands the tool that target as
+    # written and the Host header the harness built from the gate's spelling of it, and the tool takes the pair.
+    (root,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/" and f["standards"]["zap_plugin_id"] == 10038]
+    _, sha256 = findings.request_bytes("GET", "/", "juice-shop.lab.test:3000")
+    docker.stdout = printed(sha256, ["X-Content-Type-Options", "nosniff"])
+    call = {**CALL, "target": "Juice-Shop.Lab.Test.", "inputs": {"finding": root["id"], "scheme": "http", "port": 3000}}
+    result = loop.execute(call, verified[0], verified[2], reader=loop.replay_reader([call], call["engagement"]))
+    assert result.status == "done", result.reasons
+    tail = docker.calls[-1][docker.calls[-1].index("knight-replay:test") + 1:]
+    assert tail[tail.index("--target") + 1] == "Juice-Shop.Lab.Test." and tail[tail.index("--host-header") + 1] == "juice-shop.lab.test:3000"
+    parsed = replay_module().arguments(tail[tail.index("--address"):])
+    assert (parsed.target, parsed.host_header, parsed.ordinal) == ("Juice-Shop.Lab.Test.", "juice-shop.lab.test:3000", 1)
 
 
 def test_a_send_whose_request_hash_differs_from_the_built_one_is_named():
