@@ -17,7 +17,7 @@ import pytest
 
 import dockerargv
 from knight import daemons, images, paths, supply
-from test_supply_lock import copy_repo, edit_lock, lock
+from test_supply_lock import copy_repo, edit_lock, lock, replace
 
 # What the stand-in fetch keeps for nmap's tarball; the copied checkout's nmap lock names its SHA-256.
 BODY = b"nmap source tarball, a stand-in\n"
@@ -135,31 +135,77 @@ def test_a_consented_install_records_each_image_id_in_the_manifest(repo, store):
     daemon = daemons.lanes()
     found = install(repo)
     assert list(found) == list(FOLDERS)
-    assert found["nmap"]["status"] == found["naabu"]["status"] == "installed"
-    # ZAP and Scrapling pin no identity yet: each fails alone with the screen's reason, and nothing of theirs is built.
-    for tool in ("zap", "scrapling"):
-        assert (found[tool]["status"], found[tool]["stage"]) == ("failed", "fetch"), found[tool]
-        assert f"Knight pins no identity for {tool}'s upstream" in found[tool]["reason"]
-    assert sorted(store.built()) == sorted(f"knight-{f}:{context_of(repo, f)[:16]}" for f in ("nmap", "naabu"))
+    assert {tool: r["status"] for tool, r in found.items()} == dict.fromkeys(FOLDERS, "installed")
+    assert sorted(store.built()) == sorted(f"knight-{f}:{context_of(repo, f)[:16]}" for f in FOLDERS.values())
     rows = supply.manifest()
-    assert set(rows) == {"nmap", "naabu"}
-    for tool in ("nmap", "naabu"):
-        row, entry = rows[tool], lock(repo, FOLDERS[tool])
-        context = context_of(repo, FOLDERS[tool])
+    assert set(rows) == set(FOLDERS)
+    for tool, folder in FOLDERS.items():
+        row, entry = rows[tool], lock(repo, folder)
+        context = context_of(repo, folder)
         assert (row.tool, row.version, row.lock_entry_sha256) == (tool, entry["version"], supply.lock_sha256(entry))
-        assert (row.context_sha256, row.tag) == (context, f"knight-{FOLDERS[tool]}:{context[:16]}")
+        assert (row.context_sha256, row.tag) == (context, f"knight-{folder}:{context[:16]}")
         assert row.image_id == store.images[row.tag][1]
         assert row.docker == {"name": daemon.name, "host": daemon.host}
         # The folder hashed through the machine lock now written is the context the manifest names, as a run reads it.
-        assert images.source_sha256(FOLDERS[tool], repo, lock=supply.effective_lock(FOLDERS[tool], repo)) == context
-    assert supply.machine_lock() == {"nmap": lock(repo, "nmap"), "naabu": lock(repo, "naabu")}
+        assert images.source_sha256(folder, repo, lock=supply.effective_lock(folder, repo)) == context
+    assert supply.machine_lock() == {tool: lock(repo, folder) for tool, folder in FOLDERS.items()}
     entries = install_entries()
-    assert [(e["kind"], e["data"]["tool"]) for e in entries] == [
-        (supply.INSTALLED, "nmap"), (supply.INSTALLED, "naabu"), (supply.INSTALL_FAILED, "zap"), (supply.INSTALL_FAILED, "scrapling")]
-    for e in entries[:2]:
-        assert set(e["data"]) == ROW_KEYS and e["data"] == rows[e["data"]["tool"]].as_dict()
-    for e in entries[2:]:
-        assert set(e["data"]) == FAILED_KEYS and e["data"]["stage"] == "fetch"
+    assert [(e["kind"], e["data"]["tool"]) for e in entries] == [(supply.INSTALLED, tool) for tool in FOLDERS]
+    # ZAP and Scrapling pin no signer identity, and install as the tools exempt by name (default D-A):
+    # their tools chain entries say so, and the others' carry the manifest row alone.
+    for e in entries:
+        tool = e["data"]["tool"]
+        if tool in ("zap", "scrapling"):
+            assert e["data"] == rows[tool].as_dict() | {"exempt": supply.EXEMPT_BY_NAME}, e["data"]
+        else:
+            assert set(e["data"]) == ROW_KEYS and e["data"] == rows[tool].as_dict()
+    assert supply.EXEMPT_BY_NAME == "no signer identity, exempt by name"
+
+
+def test_only_the_tools_exempt_by_name_install_without_a_signer_identity(repo, store, monkeypatch):
+    # The exemption is the list itself, the daily scan's: take Scrapling off it and
+    # it refuses at the fetch stage, not installable, with the screen's reason, fetching and building nothing, while
+    # ZAP, still on the list, installs with no identity. A listed tool that has an identity, nmap here, is fetched and
+    # verified like any other, and its entry says nothing of an exemption.
+    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling"})
+    monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap", "nmap"}))
+    found = install(repo)
+    assert found["zap"]["status"] == found["nmap"]["status"] == "installed", found
+    assert dict(store.contexts)[supply.manifest()["nmap"].tag][f"artifacts/{TARBALL}"] == BODY
+    assert "exempt" not in [e for e in install_entries() if e["data"]["tool"] == "nmap"][-1]["data"]
+    off = found["scrapling"]
+    assert (off["status"], off["stage"], off["not_installable"]) == ("failed", "fetch", True), off
+    assert "Knight pins no identity for scrapling's upstream" in off["reason"]
+    assert not [t for t in store.built() if t.startswith("knight-crawler:")]
+    assert "scrapling" not in supply.manifest() and "scrapling" not in supply.machine_lock()
+
+
+@pytest.mark.parametrize("tool", ["zap", "scrapling"])
+def test_a_tool_exempt_by_name_whose_lock_disagrees_with_its_folder_refuses(repo, store, monkeypatch, tool):
+    # With no signer to check, the install holds the consented lock to the pins its
+    # build folder builds from (supply.pin_problems): ZAP's base image digest in its Dockerfile, Scrapling's hash in
+    # requirements.txt. The screen already refuses a lock that disagrees when it is shown; here the folder moves once
+    # the consent is checked, as it can while nmap builds for minutes, so the lock names another digest or hash than
+    # the folder. That tool fails at the verify stage and builds nothing; the others install.
+    folder = FOLDERS[tool]
+    pinned = {"zap": ("Dockerfile", "030d3df57735dacbb83464854758e674dd9ad01d79d12a129a8e58b1fd384238"),
+              "scrapling": ("requirements.txt", "ae66bde9f63afb793ad6f93bd76b451e29f1631347465a553c4e7765c0ecc1f2")}
+    name, digest = pinned[tool]
+    real = supply.consented
+
+    def then_moved(entry, root=None):
+        held = real(entry, root)
+        replace(repo / folder / name, digest, "0" * 64)
+        return held
+
+    monkeypatch.setattr(supply, "consented", then_moved)
+    found = install(repo)
+    refused = found[tool]
+    assert (refused["status"], refused["stage"], refused["not_installable"]) == ("failed", "verify", False), refused
+    assert f"{folder}/{supply.LOCK}" in refused["reason"], refused["reason"]
+    assert not [t for t in store.built() if t.startswith(f"knight-{folder}:")]
+    assert tool not in supply.manifest() and tool not in supply.machine_lock()
+    assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - {tool}
 
 
 def test_the_build_context_holds_only_artifacts_that_rehash_to_the_lock(repo, store, monkeypatch):
@@ -231,7 +277,7 @@ def test_the_manifest_is_owner_only_under_the_pinned_home(repo, store):
     path = supply.manifest_path()
     assert path.stat().st_mode & 0o777 == 0o600 and path.parent.stat().st_mode & 0o777 == 0o700
     good = path.read_bytes()
-    assert set(json.loads(good)) == {"nmap", "naabu"}
+    assert set(json.loads(good)) == set(FOLDERS)
     path.chmod(0o644)
     with pytest.raises(supply.ManifestError, match="is not owner-only"):
         supply.manifest()
@@ -300,5 +346,5 @@ def test_manifest_and_machine_lock_move_together_or_not_at_all(repo, store, monk
         assert rows["nmap"].lock_entry_sha256 == supply.lock_sha256(locked["nmap"])
     # The next install settles what the dead one left and installs the rest.
     install(repo)
-    assert set(supply.manifest()) == set(supply.machine_lock()) == {"nmap", "naabu"}
+    assert set(supply.manifest()) == set(supply.machine_lock()) == set(FOLDERS)
     assert not (supply.machine_lock_path().parent / "install.json").exists()

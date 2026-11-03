@@ -19,8 +19,9 @@ python scripts/tool_freshness.py scan --grype ./grype --out freshness
     staged first (src/knight/supply.py stage): a temporary copy with each
     artifact its lock names fetched from the official source and kept only
     once it verifies against the pinned trust root. Only ZAP and the Scrapling
-    crawler (NO_IDENTITY_EXEMPT) build with no pinned signer identity, from
-    the checkout folder, once their lock agrees with its pins. A folder whose
+    crawler (supply.NO_IDENTITY_EXEMPT, the list knight tools install takes them
+    under) build with no pinned signer identity, from the checkout folder, once
+    their lock agrees with its pins. A folder whose
     artifacts do not verify, or whose tool pins no identity and is not on that
     list, is not built; its row and the errors say the fetch was refused, and
     the run fails. Writes freshness/report.json and
@@ -442,17 +443,15 @@ def build_tag(folder: str, file: str) -> str:
     return f"knight-freshness/{slug}:check"
 
 
-# The tools the daily scan builds with no pinned signer identity, named as config/supply/trust.yaml names them: ZAP and
-# the Scrapling crawler. Spike P3 has not confirmed what their upstreams sign. Until it does, each builds from its
-# checkout folder, whose image digest (ZAP) or wheel hashes (Scrapling) its lock pins, once the lock agrees with those
-# pins. Any other tool with no identity is refused and fails the run, and a listed tool that has an identity is staged
-# and verified like any other. Spike P3's plan removes this list.
-NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling"})
+# The tools the daily scan builds with no pinned signer identity are supply.NO_IDENTITY_EXEMPT, the list knight tools
+# install takes them under: ZAP and the Scrapling crawler. Each builds from its checkout folder, whose image digest
+# (ZAP) or wheel hashes (Scrapling) its lock pins, once the lock agrees with those pins. Any other tool with no identity
+# is refused and fails the run, and a listed tool that has an identity is staged and verified like any other.
 
 
 class FetchRefused(RuntimeError):
     """A locked folder the scan refused: its artifacts did not verify, its tool pins no identity and is not on
-    NO_IDENTITY_EXEMPT, or its lock disagrees with its folder's pins. It is reported and never built."""
+    supply.NO_IDENTITY_EXEMPT, or its lock disagrees with its folder's pins. It is reported and never built."""
 
 
 def _supply():
@@ -468,8 +467,8 @@ def build_image(folder: str, file: str, docker: str) -> str:
     """Build `file` with `folder` as its context, the way CI and the lab build it. Returns the local tag.
 
     A folder that holds a tool.lock builds from the context supply.stage makes in a temporary folder: a copy of the
-    folder with each artifact its committed lock names, fetched and verified. A tool in NO_IDENTITY_EXEMPT whose trust
-    row pins no identity builds from the checkout folder once its lock agrees with the folder's pins. When the lock
+    folder with each artifact its committed lock names, fetched and verified. A tool supply.exempt names (no identity,
+    on supply.NO_IDENTITY_EXEMPT) builds from the checkout folder once its lock agrees with the folder's pins. When the lock
     cannot be read, a tool off that list pins no identity, or the fetch refuses, nothing is built and FetchRefused says
     why."""
     tag = build_tag(folder, file)
@@ -483,9 +482,9 @@ def build_image(folder: str, file: str, docker: str) -> str:
     except (supply.LockError, supply.TrustRootError) as exc:
         raise FetchRefused(str(exc)) from exc
     if row is not None and not row.identity:
-        if entry["tool"] not in NO_IDENTITY_EXEMPT:
+        if not supply.exempt(row):
             raise FetchRefused(f"{row.tool}: the trust row pins no identity, and {row.tool} is not one of the tools the "
-                               f"daily scan builds without one ({', '.join(sorted(NO_IDENTITY_EXEMPT))})")
+                               f"daily scan builds without one ({', '.join(sorted(supply.NO_IDENTITY_EXEMPT))})")
         found = supply.pin_problems(ROOT / folder, entry, row)
         if found:
             raise FetchRefused("; ".join(found))

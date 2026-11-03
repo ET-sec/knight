@@ -609,7 +609,8 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
 
     A missing gpgv, a manifest Knight cannot read and an id that moved fail: an install cannot check nmap's signature,
     and an image under an installed tag is not the one built. A tool not installed is a warning, as is a daemon that
-    does not answer; a tool whose trust row pins no identity is named as not installable yet.
+    does not answer; a tool whose trust row pins no identity and that is not exempt by name (supply.exempt) is named
+    as not installable yet.
     """
     failing, warning, notes = [], [], []
     if shutil.which("gpgv") is None:

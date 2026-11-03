@@ -146,7 +146,7 @@ The tests check the document against the official SARIF 2.1.0<!--fact:sarif_vers
 
 ## Not built yet
 
-- `knight ci` runs a third-party tool only once `knight tools install --accept-lock` has installed it in the job's Knight home. ZAP's trust row pins no identity yet, so ZAP cannot be installed and every ZAP job refuses as `tool_not_installed`.
+- `knight ci` runs a third-party tool only once `knight tools install --accept-lock` has installed it in the job's Knight home. ZAP's trust row pins no identity yet, so ZAP installs exempt by name, held to the image digest its build folder pins ([LIMITATIONS.md](../LIMITATIONS.md)); until the job's install has run, a ZAP job refuses as `tool_not_installed`.
 - SARIF for logged-in logic findings, with logical locations for endpoint-only findings, waits for GA-306. Today every finding result comes from ZAP's baseline scan.
 - A verdict resting on more than one replay entry waits for slice 6.2. Today each finding result cites the one replay its verdict names.
 - A dropped finding as a SARIF `pass` result, and a CWE taxonomy object in the document, are not built.

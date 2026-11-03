@@ -1,8 +1,9 @@
 """GA-305a exit clauses 1 to 3 on a clean Ubuntu runner: knight tools install shows the consent screen, installs every
-debut tool it can verify on consent, and a scout call then runs on the installed nmap image against the bundled lab.
+debut tool on consent, and a scout call then runs on the installed nmap image against the bundled lab.
 
 This is the only test that fetches a tool for real: nmap's tarball and its signature from nmap.org, naabu's module
-through the Go module proxy and checksum database, and, through the image builds, the bases pinned by digest. It runs
+through the Go module proxy and checksum database, and, through the image builds, the bases pinned by digest and
+Scrapling's wheels by hash. It runs
 with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstation by an agent.
 
 1. `knight tools install` with no terminal and no `--accept-lock` is the dry run: it prints the consent screen, records
@@ -13,8 +14,9 @@ with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstatio
    `tool_consent` entry with "how": "flag", then one entry per tool in the tools chain. nmap (OpenPGP signature
    checked with gpgv against the pinned key) and naabu (Go checksum database) are fetched, verified, built and written
    to the manifest with the id the Docker daemon gives each image. ZAP and Scrapling have no pinned signer identity
-   yet (spike P3), so the install refuses both at the fetch stage, as the screen already says, and records a
-   `tool_install_failed` entry for each; the command still exits 0.
+   yet (spike P3) and install exempt by name (supply.NO_IDENTITY_EXEMPT): each lock is held to its build folder's
+   pins, the build pulls ZAP's base by digest and installs Scrapling's wheels by hash, and each `tool_installed` entry
+   says "exempt". The command exits 0.
 3. A scout call (nmap) against the bundled lab, under an engagement of the test's own, runs on the installed image, and
    its chain holds a `tool_set` entry naming the lock hash before the call starts.
 
@@ -54,8 +56,8 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("naabu", "naabu", "MIT", "https://github.com/projectdiscovery/naabu"),
          ("zap", "zap", "Apache-2.0", "https://github.com/zaproxy/zaproxy"),
          ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"))
-# The tools this install can verify, and the ones it refuses because Knight pins no identity for their upstream.
-VERIFIED, UNSIGNED = ("nmap", "naabu"), ("zap", "scrapling")
+# The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
+VERIFIED, EXEMPT = ("nmap", "naabu"), ("zap", "scrapling")
 LOCK_HASH = re.compile(r"^Lock hash: ([0-9a-f]{64})$", re.MULTILINE)
 
 
@@ -105,16 +107,14 @@ def test_a_clean_runner_installs_every_debut_tool_on_consent_and_a_scout_call_ru
     assert [t["tool"] for t in consent["data"]["tools"]] == [tool for tool, *_ in SHOWN]
     results = {e["data"]["tool"]: e for e in chain[1:]}
     assert len(chain) == 1 + len(SHOWN) and set(results) == {tool for tool, *_ in SHOWN}, chain
-    for tool in VERIFIED:
+    for tool in (*VERIFIED, *EXEMPT):
         assert results[tool]["kind"] == supply.INSTALLED, results[tool]
-    for tool in UNSIGNED:
-        assert results[tool]["kind"] == supply.INSTALL_FAILED, results[tool]
-        assert results[tool]["data"]["stage"] == "fetch" and "pins no identity" in results[tool]["data"]["reason"]
     installed = supply.manifest()
-    assert set(installed) == set(VERIFIED)
-    for tool in VERIFIED:
+    assert set(installed) == {*VERIFIED, *EXEMPT}
+    for tool in (*VERIFIED, *EXEMPT):
         row = installed[tool]
-        assert results[tool]["data"] == row.as_dict()
+        extra = {"exempt": supply.EXEMPT_BY_NAME} if tool in EXEMPT else {}
+        assert results[tool]["data"] == row.as_dict() | extra
         # The id the daemon gives the tag now, read with a docker command of the test's own, is the manifest's.
         seen = livelab.docker("image", "inspect", "--format", "{{.Id}}", row.tag)
         assert seen.returncode == 0 and seen.stdout.strip() == row.image_id, (row.tag, seen.stderr)
@@ -137,5 +137,5 @@ def test_a_clean_runner_installs_every_debut_tool_on_consent_and_a_scout_call_ru
     assert any(a["port"] == 3000 and a["state"] == "open" for a in run.assets(eng, "installed"))
     with capsys.disabled():
         print(f"\nGA-305a exit: lock {lock_hash[:12]}; installed {', '.join(f'{t} {installed[t].version}' for t in VERIFIED)}; "
-              f"refused {', '.join(UNSIGNED)} (no pinned identity); scout call done with tool_set at seq "
+              f"installed exempt by name {', '.join(EXEMPT)}; scout call done with tool_set at seq "
               f"{entries[kinds.index(supply.TOOL_SET)]['seq']}")

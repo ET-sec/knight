@@ -775,11 +775,14 @@ def unsigned_repo(tmp_path, monkeypatch, tool, edit=None):
 
 
 def test_the_exemption_list_holds_exactly_zap_and_the_scrapling_crawler():
-    assert tf.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling"})
+    # One list for the daily scan and knight tools install (default D-A): supply's, which the scan
+    # reads, with no copy of its own.
+    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling"})
+    assert not hasattr(tf, "NO_IDENTITY_EXEMPT")
     # The names are the trust table's, and each names the tool a build folder answers to.
     rows = {row.tool: row for row in supply.trust_rows(REPO)}
-    assert tf.NO_IDENTITY_EXEMPT <= set(rows)
-    assert {folder: tool for folder, tool in supply.locked_folders(REPO).items() if tool in tf.NO_IDENTITY_EXEMPT} == \
+    assert supply.NO_IDENTITY_EXEMPT <= set(rows)
+    assert {folder: tool for folder, tool in supply.locked_folders(REPO).items() if tool in supply.NO_IDENTITY_EXEMPT} == \
         {"zap": "zap", "crawler": "scrapling"}
 
 

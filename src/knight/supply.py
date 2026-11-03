@@ -73,6 +73,15 @@ NEEDS_SECOND_SOURCE = frozenset({"registry_digest", "pypi_hash", "sigstore", "no
 KEYED = frozenset({"openpgp"})
 # Kinds whose identity is empty: the lock's own hashes are what Knight checks.
 NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
+# The tools knight tools install and the daily scan (scripts/tool_freshness.py) take with no pinned signer identity,
+# named as config/supply/trust.yaml names them: ZAP and the Scrapling crawler. Spike P3 has not confirmed what their
+# upstreams sign. Until it does, each installs from its build folder once the consented lock agrees with the pins the
+# folder builds from (`pin_problems`): ZAP's base image digest, which the Docker build pulls by, and Scrapling's wheel
+# hashes, which pip checks. Any other tool with no identity is refused, and a listed tool that has an identity is
+# fetched and verified like any other (`exempt`). Spike P3's plan removes this list. That is the default until then.
+NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling"})
+# What the tools chain's tool_installed entry for such a tool says, under "exempt".
+EXEMPT_BY_NAME = "no signer identity, exempt by name"
 ROW_KEYS = ("tool", "kind", "identity", "key_file", "file_sha256", "hosts", "second_source", "cooldown_days")
 # The judge's names, refused as a row however they are written.
 JUDGE = frozenset({"opa", "open-policy-agent", "openpolicyagent"})
@@ -1407,6 +1416,9 @@ def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, An
     refusal = unfetchable(row)
     if refusal is not None:
         lines.append(f"  Not installed yet: {refusal}")
+    elif exempt(row):
+        lines.append(f"  No signer identity: {tool} installs exempt by name until spike P3 pins one; the install checks "
+                     "this lock against the pins its build folder builds from")
     lines.append(f"  Build folder: {entry['folder']}/ (Knight builds the image on this machine and never ships the "
                  "tool)")
     for artifact in entry["artifacts"]:
@@ -1428,8 +1440,17 @@ def _signs(row: TrustRow) -> str:
     return f"nothing Knight checks; Knight checks the hash in the lock ({PINNED_BY_HASH[row.kind]})"
 
 
+def exempt(row: TrustRow) -> bool:
+    """Whether the install takes `row`'s tool with no signer identity: its row pins none, and NO_IDENTITY_EXEMPT names
+    it."""
+    return not row.identity and row.tool in NO_IDENTITY_EXEMPT
+
+
 def unfetchable(row: TrustRow) -> str | None:
-    """Why the install refuses a tool whatever its lock says, as the verified fetch refuses it, or None."""
+    """Why the install refuses a tool whatever its lock says, as the verified fetch refuses it, or None. A tool exempt
+    by name (`exempt`) is checked against its folder's pins instead, and is not refused here."""
+    if exempt(row):
+        return None
     if not row.identity:
         return (f"Knight pins no identity for {row.tool}'s upstream, so this install refuses {row.tool} and fetches "
                 "nothing for it")
@@ -1654,8 +1675,10 @@ def _live_credentials(entries: list[dict[str, Any]], now: datetime.datetime) -> 
 # lock's artifacts (`fetch`), builds the image from a private copy of the build folder whose tool.lock is the committed
 # entry and which holds each verified artifact, re-hashed against the lock as it is copied (images.ready with
 # `artifacts`), reads the image id the daemon gives it, and then writes the tool's manifest row and machine lock row
-# together. A tool whose trust row pins no identity, or whose kind has no verifier, fails before anything is fetched
-# for it, with the reason the consent screen gave. Every success appends `tool_installed`, carrying the manifest row,
+# together. A tool exempt by name (`exempt`: no identity, on NO_IDENTITY_EXEMPT) fetches nothing on the host: its lock
+# is held to its folder's pins (`pin_problems`) and the build pulls what they name; its tool_installed entry says
+# "exempt": EXEMPT_BY_NAME. Any other tool whose trust row pins no identity, or whose kind has no verifier, fails
+# before anything is fetched for it, with the reason the consent screen gave. Every success appends `tool_installed`, carrying the manifest row,
 # and every failure `tool_install_failed` naming the stage, to the tools chain. A failed tool fails alone: its manifest
 # row, its machine lock row and its image stay as they were, and the next tool is installed. Nothing is ever removed:
 # the previous image of a tool stays on the daemon beside the new one.
@@ -1870,12 +1893,20 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
     if lock_sha256(lock_entry) != listed["lock_entry_sha256"]:
         return failed("fetch", f"{name}/{LOCK} moved after the consent, so nothing is fetched; run knight tools "
                       "install again to read the new screen")
-    try:
-        fetched = fetch(lock_entry, row, today=today)
-    except VerifyError as exc:
-        return failed("verify", str(exc))
-    except FetchError as exc:
-        return failed("fetch", str(exc))
+    fetched: dict[str, Path] = {}
+    if exempt(row):
+        # No signer to check: the consented lock must name what the folder builds from, which the build then pulls
+        # by digest or installs by hash. Nothing is fetched on the host.
+        found = pin_problems(repo / name, lock_entry, row)
+        if found:
+            return failed("verify", "; ".join(found))
+    else:
+        try:
+            fetched = fetch(lock_entry, row, today=today)
+        except VerifyError as exc:
+            return failed("verify", str(exc))
+        except FetchError as exc:
+            return failed("fetch", str(exc))
     lock = canonical_lock_bytes(lock_entry)
     try:
         context = images.source_sha256(name, repo, lock=lock)
@@ -1898,7 +1929,7 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
         made = held
     if held != made or machine_lock().get(tool) != lock_entry:
         _record(tool, made, lock_entry)
-    _tools_append(INSTALLED, made.as_dict())
+    _tools_append(INSTALLED, made.as_dict() | ({"exempt": EXEMPT_BY_NAME} if exempt(row) else {}))
     return {"status": "installed", **made.as_dict()}
 
 

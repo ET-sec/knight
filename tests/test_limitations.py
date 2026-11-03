@@ -651,9 +651,11 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     # The lock sits in the build folder, so the folder hash a call binds covers it (launch plan D3, option A).
     gap, effect, closed = _row_with(rows, "before a build")
     assert "`tool.lock`" in effect and "machine lock" in effect and "`knight tools install`" in effect
-    gap, effect, closed = _row_with(rows, "cannot be installed yet")
+    gap, effect, closed = _row_with(rows, "install with no signer identity")
     assert "ZAP" in gap and "crawler" in gap
-    assert "pin no identity" in effect and "`tool_not_installed`" in effect and "`knight ci`" in effect
+    for named in ("pin no identity", "`NO_IDENTITY_EXEMPT`", "digest", "wheel hashes", "exempt by name",
+                  "refused at the fetch stage"):
+        assert named in effect, named
     assert "Spike P3" in closed
     gap, effect, closed = _row_with(rows, "signs nothing")
     assert "SHA-256 the lock records" in effect and "digest" in effect and "Docker" in effect

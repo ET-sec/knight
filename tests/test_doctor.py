@@ -888,16 +888,17 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     row = doctor.tools_installed(repo, daemon)
     assert (row.name, row.status) == ("tools", doctor.FAIL), row
     assert "gpgv is not on PATH" in row.detail
-    assert "not installed: nmap, naabu; run knight tools install" in row.detail
-    # ZAP and Scrapling pin no identity yet, so the row names them and asks nothing of them.
-    assert "not installable yet: zap, scrapling" in row.detail
-    # gpgv found, and nmap and naabu installed with the ids the daemon still holds.
+    # ZAP and Scrapling pin no identity and install as the tools exempt by name (default D-A), so
+    # the row wants all four.
+    assert "not installed: nmap, naabu, zap, scrapling; run knight tools install" in row.detail
+    assert "not installable yet" not in row.detail
+    # gpgv found, and each tool installed with the id the daemon still holds.
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
     rows = {}
-    for tool in ("nmap", "naabu"):
-        entry = lock(repo, tool)
-        context = images.source_sha256(tool, repo, lock=supply.canonical_lock_bytes(entry))
-        tag = f"knight-{tool}:{context[:16]}"
+    for folder, tool in supply.locked_folders(repo).items():
+        entry = lock(repo, folder)
+        context = images.source_sha256(folder, repo, lock=supply.canonical_lock_bytes(entry))
+        tag = f"knight-{folder}:{context[:16]}"
         held[tag] = "sha256:" + hashlib.sha256(tool.encode()).hexdigest()
         rows[tool] = {"tool": tool, "version": entry["version"], "lock_entry_sha256": supply.lock_sha256(entry),
                       "context_sha256": context, "tag": tag, "image_id": held[tag],
@@ -906,7 +907,12 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     paths.replace_private(supply.manifest_path(), json.dumps(rows).encode())
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.OK, row
-    assert "nmap, naabu installed" in row.detail and "not installable yet: zap, scrapling" in row.detail
+    assert "nmap, naabu, zap, scrapling installed" in row.detail and "not installable yet" not in row.detail
+    # A tool with no identity that is off the exempt list is named as not installable yet, and asked nothing of.
+    with monkeypatch.context() as off:
+        off.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap"}))
+        row = doctor.tools_installed(repo, daemon)
+    assert "nmap, naabu, zap installed" in row.detail and "not installable yet: scrapling" in row.detail, row
     # The daemon now gives nmap's tag another id: the image under it is not the one installed.
     held[rows["nmap"]["tag"]] = "sha256:" + "f" * 64
     row = doctor.tools_installed(repo, daemon)
