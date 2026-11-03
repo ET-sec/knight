@@ -357,6 +357,44 @@ def test_the_replay_profile_is_one_port_verify_class_and_built_from_replay():
             prof.values({"finding": bad, "scheme": "http", "port": 3000})
 
 
+FINDING = "F-" + "0" * 24
+
+
+def test_the_replay_profile_takes_a_send_count_and_an_ordinal():
+    prof = profile.load("web", "replay", catalog_profile="request")
+    for scheme in ("http", "https"):
+        base = {"finding": FINDING, "scheme": scheme, "port": 3000}
+        argv = prof.argv(base, {"target": "juice-shop.lab.test"})
+        assert argv[argv.index("--sends") + 1] == "3" and argv[argv.index("--ordinal") + 1] == "1"
+        argv = prof.argv({**base, "sends": 1, "ordinal": 2}, {"target": "juice-shop.lab.test"})
+        assert argv[argv.index("--sends") + 1] == "1" and argv[argv.index("--ordinal") + 1] == "2"
+        # The gap between sends and before a later replay's one send stays one second.
+        assert argv[argv.index("--gap") + 1] == "1"
+        for bad in ({"sends": 4}, {"sends": 0}, {"ordinal": 0}, {"ordinal": 4}, {"sends": "1"}, {"ordinal": True}):
+            with pytest.raises(profile.ProfileError, match="is not a whole number from 1 to 3"):
+                prof.argv({**base, **bad}, {"target": "juice-shop.lab.test"})
+
+
+def test_two_ordinals_give_two_argument_vectors_that_differ_only_in_the_ordinal():
+    prof = profile.load("web", "replay", catalog_profile="request")
+    slots = {"target": "juice-shop.lab.test", "replay.host_header": "juice-shop.lab.test:3000", "replay.method": "GET", "replay.path": "/"}
+    made = [prof.argv({"finding": FINDING, "scheme": "http", "port": 3000, "sends": 1, "ordinal": n}, slots) for n in (1, 2, 3)]
+    at = made[0].index("--ordinal") + 1
+    assert [a[at] for a in made] == ["1", "2", "3"]
+    assert all(len(a) == len(made[0]) and a[:at] + a[at + 1:] == made[0][:at] + made[0][at + 1:] for a in made)
+    # The argument hash binds the ordinal, so the three calls of one request are three distinct jobs.
+    assert len({profile.args_sha256(a) for a in made}) == 3
+
+
+def test_the_default_argv_still_sends_the_three_the_judge_needs():
+    prof = profile.load("web", "replay", catalog_profile="request")
+    assert prof.data["inputs"]["sends"]["default"] == web.SENDS and prof.data["inputs"]["ordinal"]["default"] == 1
+    for template in prof.data["argv_by_profile"].values():
+        assert template[template.index("--sends") + 1] == "{inputs.sends}" and template[template.index("--ordinal") + 1] == "{inputs.ordinal}"
+    argv = prof.argv({"finding": FINDING, "scheme": "http", "port": 3000}, {"target": "juice-shop.lab.test"})
+    assert argv[argv.index("--sends") + 1] == str(web.SENDS)
+
+
 @pytest.mark.parametrize(("change", "message"), [
     (lambda d: d["inputs"].update(other={"type": "finding"}), "at most one finding input"),
     (lambda d: d.pop("egress_port"), "at most one finding input"),

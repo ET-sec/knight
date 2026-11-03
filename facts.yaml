@@ -322,7 +322,8 @@ facts:
       - {python: src/knight/parse.py, name: REPLAY_SENDS}
       - {yaml: profiles/web/replay.request.yaml, path: estimate.requests_at_least.http}
       - {yaml: profiles/web/replay.request.yaml, path: estimate.requests_at_least.https}
-      - {file: profiles/web/replay.request.yaml, regex: '--sends, "(\d+)"'}
+      - {yaml: profiles/web/replay.request.yaml, path: inputs.sends.default}
+      - {yaml: profiles/web/replay.request.yaml, path: inputs.sends.max}
     untagged:
       - '\b(\w+) replies that all'
       - 'resends? [^.|]{0,80}?\b(two|three|four|five|\d+) times'

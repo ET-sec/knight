@@ -1,4 +1,4 @@
-# Replay profile for the web lane: resend one GET or HEAD request three
+# Replay profile for the web lane: resend one GET or HEAD request up to three
 # times, one second apart, to one port of the target, and print what came
 # back, so the verifier can judge a scanner's finding with a second tool.
 # Field reference: docs/tools/web.md.
@@ -39,9 +39,14 @@ inputs:
   finding: {type: finding}
   scheme: {type: enum, values: [http, https], default: http}
   port: {type: port}
+  # How many times this call sends the request, and which of a request's replays it is. A call with no new
+  # input sends three times as ordinal 1. A request replayed as three one-send calls gives them ordinals 1 to 3:
+  # a call above 1 waits the gap before its one send, and the ordinal makes each call's arguments its own.
+  sends: {type: int, min: 1, max: 3, default: 3}
+  ordinal: {type: int, min: 1, max: 3, default: 1}
 argv_by_profile:
-  http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "3", --gap, "1"]
-  https: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "3", --gap, "1"]
+  http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "1"]
+  https: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "1"]
 forbidden_flags: []
 capabilities: []
 # Three sends of at most 20 seconds each and two one-second gaps fit well inside this.
