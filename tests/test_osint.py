@@ -37,6 +37,8 @@ import sealed
 from knight import audit, cli, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, keystore, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope
 from knight.schema import check_scope
 
+pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
+
 ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "tests" / "fixtures" / "osint"
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"

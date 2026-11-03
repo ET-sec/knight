@@ -20,6 +20,8 @@ import conftest
 import sealed
 from knight import audit, decision, evidence, keystore, paths, records
 
+pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
+
 ENGAGEMENT = "keystore-unit-001"
 OTHER = "keystore-unit-002"
 CANARY = b"KNIGHTCANARY21KEYSTORE"

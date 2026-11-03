@@ -102,6 +102,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -165,6 +166,24 @@ def _unstubbed(module, name, what="a Docker daemon", hint="stub it, ask for idle
         pytest.fail(f"a test reached for {what} through {module}.{name}{args!r}; {hint.format(name=name)}")
 
     return refuse
+
+
+@pytest.fixture
+def threads_end_with_their_test():
+    """Every thread a test starts is joined before the next test begins. A test that stalls a worker (a daemon sweep,
+    a lookup) and releases it in `finally` used to return while that thread still had work to do, and the late work
+    landed in whatever fakes the next test had installed: test_audit's identity-timeout test failed that way only when
+    it ran right after the stalled-daemon test. A test file opts in with
+    `pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")`; the fixture tears down before monkeypatch,
+    so a late thread still meets the finishing test's fakes. Every thread is joined before any is reported, so one
+    hung thread cannot leave another free to run into the next test."""
+    before = set(threading.enumerate())
+    yield
+    started = set(threading.enumerate()) - before
+    for thread in started:
+        thread.join(15)
+    left = sorted(thread.name for thread in started if thread.is_alive())
+    assert not left, f"threads still running 15 seconds after their test ended: {', '.join(left)}"
 
 
 @pytest.fixture(autouse=True)

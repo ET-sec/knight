@@ -13,6 +13,8 @@ import livelab
 import sealed
 from knight import audit, cli, container, dispatch, osint, run, scope
 
+pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
+
 ROOT = Path(__file__).resolve().parents[1]
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
