@@ -3,8 +3,8 @@
 `Pump` is one thread, `knightd-pump`, that takes up every submission whose engagement is not held, whose `sched`
 admit entry is in the chain and whose batch is not already running, the oldest first, and runs each on a thread of
 its own, so the submissions knightd has admitted run side by side. Every new row is admitted waiting
-`behind_submission` (queuestore.BEHIND_SUBMISSION); the pump clears that on a submission's rows once its thread has
-handed them to the scheduler.
+`behind_submission` (queuestore.BEHIND_SUBMISSION); the pump clears that on a submission's rows as its thread hands
+them to the scheduler, which from then on records why each waits.
 
 One scheduler (sched.py) serves every batch. Each submission's thread adds its queued rows to it, and each worker of
 its batch asks it, through the dispatcher's `pick` hook, which call of the submission it may take next. The
@@ -13,6 +13,10 @@ call whose target's slot is busy waits in the scheduler, in its place, while its
 may start. A call the scheduler assigned while its engagement became held goes back to the scheduler unleased
 (`gave_back`) and stays queued. The pump tells the scheduler which engagements are held whenever it reads or sets a
 hold, and knightd's poll does too, so the scheduler assigns no call of a held engagement.
+
+The pump hands the scheduler the commit service to record each decision with (`Scheduler.record`). A decision whose
+record cannot be written starts nothing: the scheduler holds the engagement at once and the pump holds it
+`sched_unwritten`, names it in run/knightd.log, and lets it go on knight continue as it lets a pause go.
 
 For a submission the pump does what `knight run --calls` does before its batch: it checks the files again as admission
 does (`admission.files_problem`), then verifies the scope again from the path stored at admission, read only, as each
@@ -78,6 +82,7 @@ since admission refuses both.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import threading
@@ -104,6 +109,8 @@ HALTED = "halted"
 # The dispatcher paused the run as likely injection (dispatch.PAUSE_AFTER_REFUSALS), so the engagement waits for
 # the operator.
 INJECTION_SUSPECTED = "injection_suspected"
+# A decision of the scheduler's could not be recorded, so nothing of the engagement starts (sched.py).
+SCHED_UNWRITTEN = "sched_unwritten"
 
 
 class PumpError(Exception):
@@ -119,6 +126,8 @@ class Pump:
         self.commit = commit
         self.holds = holds
         self.sched = scheduler if scheduler is not None else sched.Scheduler(dispatch.MAX_WORKERS)
+        if commit is not None:
+            self.sched.record(commit, self._unwritten)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         # The thread of each submission whose batch runs now, oldest taken up first.
@@ -147,6 +156,14 @@ class Pump:
 
     def _warn(self, why: str) -> None:
         print(f"knightd: warning: {t(why)}", file=sys.stderr)
+
+    def _unwritten(self, engagement: str, why: str) -> None:
+        """The scheduler could not record a decision of `engagement`'s: hold it and say so. Called under the
+        scheduler's lock, which already holds the engagement, so this never calls the scheduler."""
+        if self.holds.reason(engagement) is None:
+            self.holds.hold(engagement, SCHED_UNWRITTEN)
+        self._warn(f"{why}; engagement {engagement} is held ({SCHED_UNWRITTEN}), its calls stay queued, and knight "
+                   "continue takes it up again")
 
     def sync_held(self) -> None:
         """Tell the scheduler which engagements are held now, so it assigns no call of one."""
@@ -291,8 +308,10 @@ class Pump:
         # The calls the scheduler handed to this batch's workers, and those whose slot this batch has freed since.
         handed: set[int] = set()
         freed: set[int] = set()
+        # The scheduler records why each call waits from here on, starting from rows that name no reason.
+        self.commit.wait(sub.sub_id, None)
         try:
-            self.sched.add(sub, rows)
+            self.sched.add(sub, [dataclasses.replace(r, wait_reason=None) for r in rows])
         except sched.SchedError as exc:
             self._hold(sub, SETUP_FAILED, f"submission {sub.sub_id} cannot start: {exc}")
             return
@@ -381,7 +400,6 @@ class Pump:
 
         results: dispatch.Results | None = None
         try:
-            self.commit.wait(sub.sub_id, None)
             try:
                 results = dispatch.execute_many(
                     calls,

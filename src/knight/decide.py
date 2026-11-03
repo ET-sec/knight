@@ -43,6 +43,11 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 
+# The version of the rule below. Each recorded dispatch carries it (commitsvc.py), and knight sched replay refuses a
+# record made under a version this module does not hold. Any change to what decide() returns for some snapshot takes
+# a new version.
+DECIDE_RULES = "1"
+
 # The priority classes, highest first. queuestore.PRIORITY_CLASSES holds the same four.
 CLASSES = ("P1", "P2", "P3", "P4")
 _CLASS_NUMBER = {name: number for number, name in enumerate(CLASSES)}

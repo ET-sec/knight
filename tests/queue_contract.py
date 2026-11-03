@@ -295,6 +295,24 @@ class QueueContract:
         with pytest.raises(QueueError):
             store.wait(other.sub_id, 7)  # type: ignore[arg-type]
 
+    def test_set_wait_names_a_queued_rows_reason_and_refuses_any_other_row(self) -> None:
+        # A deferral the scheduler records names why that one call waits, in its row.
+        store = self.make()
+        sub, new = self.admitted(store, 3)
+        self.to_state(store, new[1].call_id, "leased")
+        self.to_state(store, new[2].call_id, "done")
+        assert store.set_wait(new[0].call_id, "target_slot_busy") is True
+        assert [self.state(store, r.call_id).wait_reason for r in new] == ["target_slot_busy", None, None]
+        assert self.state(store, new[0].call_id).state == "queued"
+        assert store.set_wait(new[1].call_id, "capacity") is False
+        assert store.set_wait(new[2].call_id, "capacity") is False
+        assert store.set_wait("no-such-call", "capacity") is False
+        assert [self.state(store, r.call_id).wait_reason for r in new[1:]] == [None, None]
+        assert store.set_wait(new[0].call_id, None) is True
+        assert self.state(store, new[0].call_id).wait_reason is None
+        with pytest.raises(QueueError):
+            store.set_wait(new[0].call_id, 7)  # type: ignore[arg-type]
+
     def test_a_new_row_carries_its_class_and_cost_and_keeps_them_through_every_move(self) -> None:
         # Admission sets each row's priority class and expected seconds, and no move changes them.
         store = self.make()

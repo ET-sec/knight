@@ -130,6 +130,15 @@ class MemQueue:
                 self._calls[row.call_id] = replace(row, wait_reason=reason, updated_at=now)
             return len(mine)
 
+    def set_wait(self, call_id: str, reason: str | None) -> bool:
+        queuestore.check_move("queued", {"wait_reason": reason})
+        with self._lock:
+            row = self._calls.get(call_id)
+            if row is None or row.state != "queued":
+                return False
+            self._calls[call_id] = replace(row, wait_reason=reason, updated_at=queuestore.now())
+            return True
+
     def queued_submissions(self) -> list[str]:
         with self._lock:
             waiting = {r.sub_id for r in self._calls.values() if r.state == "queued"}

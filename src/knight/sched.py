@@ -21,9 +21,23 @@ submission gives up (`pick_for`'s `give_up`), and when the submission's batch is
 the submission's waiting calls: they stay queued in queue.db for the next time the submission is added. A call
 handed out is counted as running until `finished` or `gave_back` names it.
 
-The scheduler has one lock and one condition, starts no thread of its own (the workers that ask it drive it) and
-writes nothing: not the chain, not queue.db, not a file. `slots` is `[scheduler] slots` in knight.toml
-(`configured_slots`).
+Once `record` hands it a recorder (knightd's commit service, commitsvc.py), the scheduler records what it decides
+before it acts on it. For each start, in decide()'s order, it asks the recorder to write the tick's snapshot frame to
+the journal (schedjournal.py) and a `sched` dispatch entry naming it, and only once that is done assigns the call, so
+no worker is handed a call whose decision is not in the chain. A start that cannot be recorded is not acted on: the
+call keeps waiting in its place, its engagement is held at once, nothing more of it is recorded or started on that
+tick (a start of it recorded earlier on the tick goes back to its place, as a hold sends it), and `on_unwritten` is
+told, which holds it `sched_unwritten` and names it in run/knightd.log (pump.py). It stays
+held, and nothing of it is recorded, until the held set handed to `set_held` lets it go.
+A deferral is recorded only when a call's reason differs from the reason last recorded for it, which starts as its
+row's `wait_reason`, and the recorder sets that row's `wait_reason` after it writes the entry, and clears it
+after it writes a dispatch. Each entry is one chain
+append, so a tick records the deferrals of the first `DEFER_WINDOW` waiting calls in decide()'s order, those nearest
+to starting, and no more: the reason of a call further back is recorded once it comes that near.
+
+The scheduler has one lock and one condition and starts no thread of its own (the workers that ask it drive it). It
+writes nothing itself: not the chain, not queue.db, not a file; the recorder does, on its own thread, while the
+scheduler waits under its lock. `slots` is `[scheduler] slots` in knight.toml (`configured_slots`).
 """
 
 from __future__ import annotations
@@ -36,9 +50,9 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
-from knight import decide, dispatch, paths
+from knight import decide, dispatch, paths, schedjournal
 from knight.queuestore import Row, Submission
 
 # How often a worker waiting in `pick_for` asks its `give_up` again.
@@ -46,10 +60,20 @@ HOLD_SECONDS: float = 0.1
 # How often, on the scheduler's clock, a waiting worker runs a tick while any call waits.
 CLOCK_SECONDS: float = 1
 SCHEDULER_KEYS = ("slots",)
+# How many of a tick's deferrals, first in decide()'s order, may be recorded on that tick.
+DEFER_WINDOW = 16
 
 
 class SchedError(Exception):
     pass
+
+
+class Recorder(Protocol):
+    """What records the scheduler's decisions: knightd's commit service. Each raises when it cannot record."""
+
+    def dispatch(self, engagement: str, start: decide.Start, frame: schedjournal.Frame, tick: int) -> object: ...
+
+    def defer(self, engagement: str, deferral: decide.Defer, frame: schedjournal.Frame) -> object: ...
 
 
 def config_path() -> Path:
@@ -97,7 +121,8 @@ class _Place:
 
 class _Sub:
     """One added submission: its engagement, its ordinal, its calls still held, and its assignments not yet handed
-    out, in the order decide() started them."""
+    out, in the order decide() started them. `items` holds the item of each row `add` was given, in row order, and
+    `block` its journal block once a frame needs it."""
 
     def __init__(self, sub: Submission, ordinal: int) -> None:
         self.engagement = sub.engagement
@@ -105,6 +130,8 @@ class _Sub:
         self.calls: set[str] = set()
         self.waiting: set[str] = set()
         self.assigned: deque[str] = deque()
+        self.items: list[decide.Item] = []
+        self.block: schedjournal.Block | None = None
 
 
 class Scheduler:
@@ -131,6 +158,22 @@ class Scheduler:
         self._credits = decide.Credits()
         self._last: decide.Decision | None = None
         self._ticked = clock()
+        self._ticks = 0
+        # What records each decision before it is acted on, and what is told of one that could not be recorded.
+        self._recorder: Recorder | None = None
+        self._on_unwritten: Callable[[str, str], None] | None = None
+        # The engagements held because a record of theirs could not be written; nothing of them is recorded.
+        self._unwritten: set[str] = set()
+        # The reason last recorded for each waiting call, or its row's wait_reason.
+        self._reasons: dict[str, str | None] = {}
+
+    def record(self, recorder: Recorder, on_unwritten: Callable[[str, str], None]) -> None:
+        """Record every decision through `recorder` before acting on it; `on_unwritten(engagement, why)` is told of
+        each engagement held because a record could not be written. It is called under the scheduler's lock, so it
+        may not call the scheduler."""
+        with self._cond:
+            self._recorder = recorder
+            self._on_unwritten = on_unwritten
 
     def add(self, sub: Submission, rows: Iterable[Row]) -> None:
         """Hold `sub`'s waiting `rows`, in the order its batch is given them, and tick."""
@@ -152,6 +195,8 @@ class Scheduler:
                     priority_class=row.priority_class, rank=dispatch._rank(doc), enq=self._enq, key=key,
                     cost=row.cost, per_target=sub.per_target, workers=sub.workers)
                 self._enq += 1
+                held.items.append(self._items[row.call_id])
+                self._reasons[row.call_id] = row.wait_reason
                 self._places[row.call_id] = _Place(sub.sub_id, index)
                 held.calls.add(row.call_id)
                 held.waiting.add(row.call_id)
@@ -215,12 +260,14 @@ class Scheduler:
             self._tick()
 
     def set_held(self, engagements: Iterable[str]) -> None:
-        """The engagements that may start nothing. Their assignments not yet handed out go back to their places."""
+        """The engagements that may start nothing. Their assignments not yet handed out go back to their places. An
+        engagement held because a record could not be written stays so until `engagements` leaves it out."""
         held = frozenset(engagements)
         with self._cond:
             if held == self._held:
                 return
             self._held = held
+            self._unwritten &= held
             for sub in self._subs.values():
                 if sub.engagement in held:
                     while sub.assigned:
@@ -253,10 +300,14 @@ class Scheduler:
     def _tick(self) -> None:
         now = self.clock()
         self._ticked = now
-        decision = decide.decide(self._snapshot(), now)
+        self._ticks += 1
+        snapshot = self._snapshot()
+        decision = decide.decide(snapshot, now)
         self._last = decision
         self._credits = decision.credits
-        for start in decision.starts:
+        recorder = self._recorder
+        starts = decision.starts if recorder is None else self._record(recorder, snapshot, now, decision)
+        for start in starts:
             item = self._items[start.call_id]
             sub = self._subs[self._places[start.call_id].sub_id]
             sub.waiting.remove(start.call_id)
@@ -264,8 +315,75 @@ class Scheduler:
             self._running[start.call_id] = decide.Running(
                 call_id=item.call_id, submission=item.submission, key=item.key, per_target=item.per_target,
                 ends_at=now + item.cost)
-        if decision.starts:
+        if starts:
             self._cond.notify_all()
+
+    def _record(self, recorder: Recorder, snapshot: decide.Snapshot, now: float,
+                decision: decide.Decision) -> tuple[decide.Start, ...]:
+        """Record the tick's starts and its changed deferrals (module docstring); return the starts recorded."""
+        built: list[schedjournal.Frame] = []
+
+        def frame() -> schedjournal.Frame:
+            if not built:
+                built.append(self._frame(snapshot, now))
+            return built[0]
+
+        started: list[decide.Start] = []
+        for start in decision.starts:
+            engagement = self._engagement_of(start.call_id)
+            if engagement in self._unwritten:
+                continue
+            try:
+                recorder.dispatch(engagement, start, frame(), self._ticks)
+            except Exception as exc:  # noqa: BLE001 - whatever stops the record stops the start
+                self._not_written(engagement, f"the dispatch record of call {start.call_id} could not be written "
+                                              f"({type(exc).__name__}: {exc}), so the call was not started")
+                continue
+            # The recorder cleared the row's reason; a call that waits again has its reason recorded afresh.
+            self._reasons[start.call_id] = None
+            started.append(start)
+        for deferral in decision.defers[:DEFER_WINDOW]:
+            if self._reasons.get(deferral.call_id) == deferral.reason:
+                continue
+            engagement = self._engagement_of(deferral.call_id)
+            if engagement in self._unwritten:
+                continue
+            try:
+                recorder.defer(engagement, deferral, frame())
+            except Exception as exc:  # noqa: BLE001 - a deferral not recorded holds its engagement as a start does
+                self._not_written(engagement, f"the deferral record of call {deferral.call_id} could not be written "
+                                              f"({type(exc).__name__}: {exc})")
+                continue
+            self._reasons[deferral.call_id] = deferral.reason
+        return tuple(s for s in started if self._engagement_of(s.call_id) not in self._unwritten)
+
+    def _not_written(self, engagement: str, why: str) -> None:
+        """Hold `engagement` at once, as `set_held` holds one, record nothing more of it, and say why."""
+        self._unwritten.add(engagement)
+        self._held = self._held | {engagement}
+        for sub in self._subs.values():
+            if sub.engagement == engagement:
+                while sub.assigned:
+                    self._unassign(sub.assigned.popleft())
+        if self._on_unwritten is not None:
+            self._on_unwritten(engagement, why)
+
+    def _engagement_of(self, call_id: str) -> str:
+        return self._subs[self._places[call_id].sub_id].engagement
+
+    def _frame(self, snapshot: decide.Snapshot, now: float) -> schedjournal.Frame:
+        """The journal frame of `snapshot`: each submission's block and the bitmap of its waiting calls."""
+        waiting: dict[str, list[int]] = {}
+        for item in snapshot.items:
+            place = self._places[item.call_id]
+            waiting.setdefault(place.sub_id, []).append(place.index)
+        parts: list[tuple[schedjournal.Block, str]] = []
+        for sub_id in sorted(waiting, key=lambda s: self._subs[s].ordinal):
+            sub = self._subs[sub_id]
+            if sub.block is None:
+                sub.block = schedjournal.make_block(sub.items)
+            parts.append((sub.block, schedjournal.bitmap(len(sub.items), waiting[sub_id])))
+        return schedjournal.make_frame(snapshot, now, parts)
 
     def _hand_out(self, sub_id: str) -> tuple[int | None, bool]:
         """The place of `sub_id`'s next assignment, taken off its list, and whether it has a call waiting."""
@@ -293,6 +411,7 @@ class Scheduler:
         """Forget a call that is not running, and its submission once it holds no call."""
         sub_id = self._places.pop(call_id).sub_id
         del self._items[call_id]
+        self._reasons.pop(call_id, None)
         sub = self._subs[sub_id]
         sub.calls.discard(call_id)
         sub.waiting.discard(call_id)

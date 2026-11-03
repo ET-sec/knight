@@ -349,7 +349,9 @@ def test_knightd_warns_naming_both_paths_when_neither_tmutil_nor_the_attribute_e
     assert knightd.main([]) == 0
     warned = [line for line in capsys.readouterr().err.splitlines() if line.startswith("warning: ")]
     queue = queuestore.queue_path()
-    assert [line.split(": tmutil: ", 1)[0] for line in warned] == [f"warning: {queue.parent}", f"warning: {queue}"]
+    # The scheduler's journal beside queue.db is excluded by the same call, and named too.
+    assert [line.split(": tmutil: ", 1)[0] for line in warned] == [f"warning: {queue.parent}", f"warning: {queue}",
+                                                                    f"warning: {queue.parent / 'sched'}"]
     assert all("the drill's attribute is refused" in line for line in warned)
 
 

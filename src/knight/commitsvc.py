@@ -29,6 +29,14 @@ the final state its outcome in the chain names; `recover_admit` records the admi
 were written and whose `admit_seq` never was, writing that entry first, marked `"recovered": true`, when the chain
 holds none for it. `requeue` and `recover_admit` write their entry before they change a row, so a knightd that dies
 between the two leaves rows that the next restart settles in the same way.
+
+The scheduler (sched.py) records each decision through two more requests before it acts on it. `dispatch` writes the
+tick's snapshot frame to the journal (schedjournal.py), flushed, then appends one `sched` dispatch entry naming the
+started call, its class, the rule that chose it, the runner-up, the frame's hash, the tick and the rules version
+(`decide.DECIDE_RULES`), then clears the row's `wait_reason`, since the call waits no more. `defer` writes the frame, appends one `sched` defer entry naming the call, its reason and the
+frame, then sets the row's `wait_reason` to that reason (`set_wait`). Either raises when the frame or the entry cannot
+be written, and the scheduler then starts nothing of that engagement. The service opens the journal at start, on its
+thread, and is its only writer; what Time Machine could not be told to leave out of it joins `not_excluded`.
 """
 
 from __future__ import annotations
@@ -44,7 +52,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
-from knight import audit, failure, paths, queuestore
+from knight import audit, decide, failure, paths, queuestore, schedjournal
 from knight.queuestore import QueueStore, Row, Submission
 
 SCHED = "sched"
@@ -109,6 +117,18 @@ def check_reason(reason: Any) -> str:
     return reason
 
 
+def _call_id(call_id: Any) -> str:
+    if not (isinstance(call_id, str) and queuestore.CALL_ID.fullmatch(call_id)):
+        raise CommitError("a call id is 32 lowercase hexadecimal characters")
+    return call_id
+
+
+def _frame_sha(frame: schedjournal.Frame) -> str:
+    if not (isinstance(frame.sha, str) and SHA256.fullmatch(frame.sha)):
+        raise CommitError("a frame's hash is 64 lowercase hexadecimal characters")
+    return frame.sha
+
+
 def check_sched(data: dict[str, Any]) -> dict[str, Any]:
     """Raise CommitError unless `data` can be a sched entry: a known client, no list or mapping but the client, and
     small enough that the whole entry stays under 16 KiB. A field is a string, a whole number, true or false, or None."""
@@ -129,9 +149,12 @@ class CommitService:
     """One thread that owns the queue store and knightd's chain entries. `store` opens the store, on that thread."""
 
     def __init__(self, store: Callable[[], QueueStore] = open_queue,
-                 clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+                 clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+                 journal: Callable[[], schedjournal.Journal] = schedjournal.Journal) -> None:
         self._open = store
         self._clock = clock
+        self._open_journal = journal
+        self._journal: schedjournal.Journal | None = None
         self._requests: queue.Queue[tuple[Callable[[], Any], Future[Any]] | None] = queue.Queue()
         self._state = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -204,9 +227,15 @@ class CommitService:
 
     def _begin(self) -> int:
         self._store = self._open()
-        self.not_excluded = list(getattr(self._store, "not_excluded", []))
+        self._journal = self._open_journal()
+        self.not_excluded = list(getattr(self._store, "not_excluded", [])) + list(self._journal.not_excluded)
         self.epoch = self._store.bump_epoch()
         return self.epoch
+
+    def _journaled(self) -> schedjournal.Journal:
+        if self._journal is None:
+            raise CommitError("the commit service holds no scheduler journal")
+        return self._journal
 
     def _dropped(self, moved: bool) -> bool:
         """After a write that dropped call documents (a move to a final state, or rows taken back), cut the queue's
@@ -291,6 +320,46 @@ class CommitService:
         """Move a leased call back to queued, keeping its call document and its lease count: a call the pump took and
         the dispatcher handed back before it started (dispatch.HeldBack). No chain entry, since nothing of it ran."""
         return self._call(lambda: self._held().transition(call_id, "queued"))
+
+    # What the scheduler asks (sched.py), before it acts on a decision.
+
+    def dispatch(self, engagement: str, start: decide.Start, frame: schedjournal.Frame, tick: int) -> dict[str, Any]:
+        """Write `frame` to the journal, append one sched dispatch entry for `start` naming it, then clear the row's
+        wait_reason; return the entry."""
+        if start.priority_class not in decide.CLASSES or start.why not in (decide.CLASS_RANK, decide.SHARE):
+            raise CommitError(f"a dispatch is of a class {', '.join(decide.CLASSES)}, chosen by "
+                              f"{decide.CLASS_RANK} or {decide.SHARE}, and this one is not")
+        if start.runner_up is not None:
+            _call_id(start.runner_up)
+        if type(tick) is not int or tick < 0:
+            raise CommitError(f"the tick {tick!r} is not a whole number")
+        data = check_sched({"op": "dispatch", "call_id": _call_id(start.call_id), "class": start.priority_class,
+                            "why": start.why, "runner_up": start.runner_up, "frame": _frame_sha(frame), "tick": tick,
+                            "rules": decide.DECIDE_RULES, "client": self._me()})
+
+        def write() -> dict[str, Any]:
+            self._journaled().write(frame)
+            entry = self._append(engagement, data)
+            self._held().set_wait(start.call_id, None)
+            return entry
+
+        return self._call(write)
+
+    def defer(self, engagement: str, deferral: decide.Defer, frame: schedjournal.Frame) -> dict[str, Any]:
+        """Write `frame` to the journal, append one sched defer entry for `deferral` naming it, then set the row's
+        wait_reason to its reason; return the entry."""
+        if deferral.reason not in decide.REASONS:
+            raise CommitError(f"a deferral's reason is one of {', '.join(decide.REASONS)}, and this one is not")
+        data = check_sched({"op": "defer", "call_id": _call_id(deferral.call_id), "reason": deferral.reason,
+                            "frame": _frame_sha(frame), "client": self._me()})
+
+        def write() -> dict[str, Any]:
+            self._journaled().write(frame)
+            entry = self._append(engagement, data)
+            self._held().set_wait(deferral.call_id, deferral.reason)
+            return entry
+
+        return self._call(write)
 
     # What a restart asks (knightd.py), before the pump starts.
 

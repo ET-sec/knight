@@ -110,3 +110,17 @@ def test_queuestore_itself_opening_the_queue_to_write_fails(tmp_path):
                                      "SqliteQueue(p)\nSqliteQueue(p, writer=True)\n"),
     }
     assert checked(tmp_path, files) == [f"src/knight/queuestore.py:7: {QUEUE}"]
+
+
+def test_the_scheduler_journal_is_a_knightd_module_and_a_security_module(tmp_path):
+    # schedjournal.py holds the frames replay reads, so it may neither write the chain nor open the
+    # queue's SQLite file, and mypy holds it to strict typing.
+    files = {
+        "src/knight/schedjournal.py": ('import sqlite3\nfrom knight import audit\n\naudit.append("e", "sched", {})\n'
+                                       'sqlite3.connect("queue.db")\naudit.entries("e")\n'),
+    }
+    assert checked(tmp_path, files) == [
+        f"src/knight/schedjournal.py:4: {WRITE.format(what='reaches audit.append')}",
+        f"src/knight/schedjournal.py:5: {WRITE.format(what='reaches sqlite3.connect')}",
+    ]
+    assert "src/knight/schedjournal.py" in load().SECURITY_MODULES

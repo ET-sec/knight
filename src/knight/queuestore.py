@@ -16,6 +16,7 @@ What every store keeps:
   row is left as it is, since its call may have reached its commit.
 - `wait(sub_id, reason)` names why the submission's queued rows wait, such as `behind_submission` while the pump runs
   another one, and `queued_submissions()` lists the submissions with a queued row, oldest admitted first.
+  `set_wait(call_id, reason)` names why one queued row waits: the reason the scheduler last recorded for it.
 - `withdraw(sub_id)` takes a submission back whole, rows and all, only while its admit entry is unrecorded and every
   row is still queued: the commit service's undo when that entry cannot be written.
 - Each row carries its priority class (`PRIORITY_CLASSES`, P1 to P4) and its expected seconds (`cost`), which
@@ -221,6 +222,10 @@ class QueueStore(Protocol):
 
     def wait(self, sub_id: str, reason: str | None) -> int:
         """Set why every queued row of the submission waits, or clear it with None; return how many rows."""
+        ...
+
+    def set_wait(self, call_id: str, reason: str | None) -> bool:
+        """Set why one queued row waits, or clear it with None; False for a row that is not queued or not there."""
         ...
 
     def queued_submissions(self) -> list[str]:
@@ -630,6 +635,13 @@ class SqliteQueue:
             done = db.execute("UPDATE calls SET wait_reason = ?, updated_at = ? WHERE sub_id = ? AND state = 'queued'",
                               (reason, now(), sub_id))
             return done.rowcount
+
+    def set_wait(self, call_id: str, reason: str | None) -> bool:
+        check_move("queued", {"wait_reason": reason})
+        with self._write() as db:
+            done = db.execute("UPDATE calls SET wait_reason = ?, updated_at = ? WHERE call_id = ? AND state = 'queued'",
+                              (reason, now(), call_id))
+            return done.rowcount == 1
 
     def queued_submissions(self) -> list[str]:
         with self._lock:
