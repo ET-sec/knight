@@ -206,6 +206,41 @@ def test_the_coverage_gaps_become_coverage_results_from_chain_entries(home, sign
     assert [r["kind"] for r in finding_results(doc)] == ["fail", "open"] and of(doc, f)["kind"] == "fail"
 
 
+def test_distinct_coverage_gaps_get_distinct_primary_fingerprints(home, signed):
+    # The primary fingerprint of a coverage result held its rule, the scope entry and the names on its
+    # line, so two refusals that differed only in their reasons, or two on different targets the scope does not name,
+    # shared one. It now adds the line's status text, the failure class and the SHA-256 of the reasons and of the raw
+    # target, so each gap is its own; the same gap keeps its fingerprint as more calls join it.
+    def refused():
+        doc = document(signed)
+        return {(r["properties"]["chain_entries"][0]["seq"]): r["partialFingerprints"] for r in coverage_results(doc)
+                if r["ruleId"] == "knight/coverage/refused"}
+
+    first = refused_call(reasons=("the first reason",), run_id="r1")
+    second = refused_call(reasons=("the second reason",), run_id="r2")
+    away = refused_call(target="offscope.lab.test", reasons=("not in scope",), run_id="r3")
+    other = refused_call(target="elsewhere.lab.test", reasons=("not in scope",), run_id="r4")
+    prints = refused()
+    assert set(prints) == {first["seq"], second["seq"], away["seq"], other["seq"]}
+    primaries = [p["knight/primary/v1"] for p in prints.values()]
+    assert len(set(primaries)) == 4 and all(SHA.fullmatch(p) for p in primaries)
+    # The class fingerprint still groups by rule and scope entry alone.
+    assert prints[first["seq"]]["knight/class/v1"] == prints[second["seq"]]["knight/class/v1"]
+    assert prints[away["seq"]]["knight/class/v1"] == prints[other["seq"]]["knight/class/v1"]
+    # The same line twice gives the same fingerprints, and a later call with the same reasons joins the line and keeps them.
+    assert refused() == prints
+    refused_call(reasons=("the first reason",), run_id="r5")
+    again = refused()
+    assert again[first["seq"]] == prints[first["seq"]]
+    # A refusal with another failure class on the same target and reasons is another gap.
+    classed = refused_call(reasons=("the first reason",), run_id="r6", failure_class="target_caused")
+    assert refused()[classed["seq"]]["knight/primary/v1"] not in primaries
+    # Each value is a hash: no reason text or off-scope target reaches the document.
+    text = json.dumps(document(signed))
+    for word in ("the first reason", "the second reason", "not in scope", "offscope.lab.test", "elsewhere.lab.test"):
+        assert word not in text, word
+
+
 def hostile_mix(signed):
     """A verified finding whose scan carried hostile text, an inconclusive candidate, session values, a refused call whose
     reasons carry the approved address, a path and a loot handle, and a stopped lane on a decoy. Returns the verified

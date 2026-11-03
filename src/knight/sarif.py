@@ -35,9 +35,13 @@ reference and the place (target, scheme, port, method, path, parameter name),
 which is the finding id's key with the engagement left out, so the same
 weakness at the same place matches across runs and engagements; and
 `knight/class/v1` over the rule id and the place without the parameter, for
-grouping. A coverage result's fingerprints cover its rule, the scope target it
-names (none when the scope names none) and the Knight names on its line (lane,
-tool, profile, failure class), never free text.
+grouping. A coverage result's primary fingerprint covers its rule, the scope
+target it names (none when the scope names none), the Knight names on its line
+(lane, tool, profile, failure class), the line's status text, and the SHA-256
+of its reasons and of the raw target or subject, so two gaps that differ only
+in a reason or in a target the scope does not name stay apart; free text
+reaches it only as a hash. Its class fingerprint covers the rule and the scope
+target.
 
 What a result never holds: an evidence excerpt, an attack, a title, a gate or
 failure reason, a verdict reason, a loot handle, a secret, or a host, address
@@ -206,6 +210,19 @@ def _finding_result(sc: dict[str, Any], finding: dict[str, Any], kind: str, verd
     return out
 
 
+def _text_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _after(parts: tuple[report.Part, ...], word: str) -> str | None:
+    """The value right after the fixed text `word` on a line, None when the line holds no such value."""
+    for at, part in enumerate(parts[:-1]):
+        nxt = parts[at + 1]
+        if part == word and isinstance(nxt, report.Value):
+            return nxt.text
+    return None
+
+
 def _coverage_rule(name: str) -> dict[str, Any]:
     return {"id": f"knight/coverage/{name}", "name": "".join(w.title() for w in name.split("_")), "shortDescription": {"text": COVERAGE_TEXT[name]}}
 
@@ -236,7 +253,15 @@ def _coverage(sc: dict[str, Any], line: report.Line) -> dict[str, Any] | None:
     out: dict[str, Any] = {"ruleId": rule, "kind": kind, "level": "none", "message": {"text": COVERAGE_TEXT[name]}}
     if entry is not None:
         out["locations"] = [{"logicalLocations": [{"fullyQualifiedName": entry, "kind": "resource"}]}]
-    out["partialFingerprints"] = {PRIMARY: _sha256({"rule": rule, "target": entry, "names": labels}), CLASS: _sha256({"rule": rule, "target": entry})}
+    # The primary fingerprint tells apart two gaps that differ only in their status, failure class, reasons or a target the
+    # scope does not name. The reasons and the raw target or subject go in as SHA-256 values, so no free text and no
+    # unnamed host reaches the document; the status text drops the chain entry a planner line cites, which moves per run.
+    gap = {
+        "rule": rule, "target": entry, "names": labels, "status": first.split(" at audit chain entry ", 1)[0], "class": _after(line.parts, "class "),
+        "reasons": [_text_sha256(p.text) for p in line.parts if isinstance(p, report.Value) and p.kind == "text"],
+        "place": _text_sha256(hosts[0]) if hosts else None,
+    }
+    out["partialFingerprints"] = {PRIMARY: _sha256(gap), CLASS: _sha256({"rule": rule, "target": entry})}
     out["properties"] = {"chain_entries": [{"seq": seq, "hash": sha} for seq, sha in line.claim.entries], "sha256": list(line.claim.sha256)}
     return out
 
