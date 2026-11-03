@@ -67,6 +67,10 @@ REAL_LAB_SUBNETS = container.Docker.lab_subnets
 REAL_IMAGE_ID = run.images.image_id
 
 
+# The docker fixture's name for the image of a build folder, as its images.ensure gives it.
+TEST_TAG = "knight-{folder}:test"
+
+
 def only_docker(name):
     return "/usr/bin/docker" if name == "docker" else REAL_WHICH(name)
 NMAP_XML = (
@@ -173,6 +177,8 @@ def docker(monkeypatch):
         return fakebackend.fake_image_id(wanted)
 
     monkeypatch.setattr(run.images, "image_id", image_id)
+    # Every third-party tool installed on this daemon: the manifest holds the id it gives each tool's image.
+    fakebackend.installed(tag=TEST_TAG)
 
     # The lab's subnets, as the call's daemon would report them for a lab address, each with no gateway reported, so
     # the gateway check takes the subnet's first address (run.lab_gateway_refusal); and knight-egress with no label.
@@ -297,12 +303,16 @@ def test_path_tricks_in_lane_or_tool_are_refused():
 
 
 def test_dry_run_prints_the_hash_and_runs_nothing(verified, home, docker):
+    # The home holds only the manifest knight tools install wrote (the docker fixture), and a dry run adds nothing.
+    from knight import supply
+
+    assert sorted(home.rglob("*")) == [supply.manifest_path().parent, supply.manifest_path()]
     result = run.execute(dict(SCAN), verified[0], verified[2], dry_run=True)
     assert result.status == "dry_run"
     assert result.call["args_sha256"] == profile.args_sha256(result.argv)
     assert result.argv[-1] == "{resolved_ip}"
     assert docker.calls == []
-    assert not home.exists()
+    assert sorted(home.rglob("*")) == [supply.manifest_path().parent, supply.manifest_path()]
 
 
 @needs_opa
@@ -1332,6 +1342,7 @@ def test_a_hung_tool_is_killed(verified, home, monkeypatch):
     monkeypatch.setattr(run.guard, "start", lambda *a, **k: a[2])
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     monkeypatch.setattr(run.images, "image_id", lambda wanted, **_: fakebackend.fake_image_id(wanted))
+    fakebackend.installed(tag=TEST_TAG)
     stopped = []
     monkeypatch.setattr(run.guard, "stop", lambda name, **_: stopped.append(name))
     killed = []
@@ -2843,6 +2854,7 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
 
     box = Recorder()
     monkeypatch.setattr(container, "backend", lambda: box)
+    fakebackend.installed(tag="img-{folder}")
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
     # Both specs name the call they run for, as its run record does.
@@ -3416,11 +3428,16 @@ def test_a_call_with_no_name_lookup_records_no_lookup_image_id(verified, home, d
 @pytest.mark.parametrize("lacked", list(ID_KEYS))
 def test_an_image_the_daemon_lacks_is_recorded_as_null(verified, home, monkeypatch, lacked):
     # Map section 8 item 14: an image the daemon gives no id before the run, as for a digest pinned image it has not
-    # pulled, is recorded as null, never as a string, and only under its own key; the call still runs.
+    # pulled, is recorded as null, never as a string, and only under its own key. The guard's image needs no install,
+    # so that call still runs; a third-party tool's image with no id is not the one knight tools install recorded, so
+    # that call refuses (GA-305a), and its record holds the null all the same.
     fake = _naabu_on_fake(monkeypatch)
     fake.image_ids = {lacked: None}
     result = run.execute(dict(SCAN, tool="naabu"), verified[0], verified[2])
-    assert result.status == "done", result.reasons
+    if lacked == GUARD_IMAGE:
+        assert result.status == "done", result.reasons
+    else:
+        assert result.status == "refused" and result.reasons[0].startswith("image_id_moved: "), result.reasons
     record = json.loads(sealed.text(result.record))
     for name, key in ID_KEYS.items():
         assert record[key] == (None if name == lacked else fakebackend.fake_image_id(name)), key
@@ -4965,6 +4982,7 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
 
     box = Recorder()
     monkeypatch.setattr(container, "backend", lambda daemon=None: box)
+    fakebackend.installed(tag="img-{folder}")
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
     assert result.status == "done", result.reasons
     call_id = json.loads(sealed.text(result.record))["call_id"]
@@ -6194,3 +6212,115 @@ def test_a_call_with_no_writer_card_is_refused_infra_fatal_before_any_entry(veri
     run.execute(dict(SCAN, tool="no-such-tool"), verified[0], verified[2])
     run.execute(dict(SCAN, tool="no-such-tool"), verified[0], verified[2])
     assert [e["kind"] for e in audit.read("lab-001")] == ["evidence_key", "call", "call"]
+
+
+# --- A call to a third-party tool runs only on the image the manifest recorded at install ------------------
+# Each test below failed before run._execute held the daemon's id for the call's images against the manifest
+# (supply.installed_refusal). The docker fixture and fakebackend.install write a row for every third-party tool.
+
+
+@needs_opa
+def test_a_call_whose_daemon_reports_another_image_id_refuses_with_image_id_moved(verified, home, docker, monkeypatch):
+    # nmap was installed, and the daemon now gives knight-nmap:test another id, as after the image was rebuilt or
+    # retagged outside knight tools install. The call refuses as policy, naming both ids, and its record keeps the id
+    # the daemon gave, before the claim and before any container. With the manifest holding that id, the call runs.
+    moved = "sha256:" + "a" * 64
+
+    def image_id(wanted, *, daemon):
+        docker.inspected.append((wanted, len(docker.calls)))
+        return moved if wanted == "knight-nmap:test" else fakebackend.fake_image_id(wanted)
+
+    monkeypatch.setattr(run.images, "image_id", image_id)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+    (why,) = result.reasons
+    assert why.startswith("image_id_moved: ") and "build folder nmap" in why, why
+    assert moved in why and fakebackend.fake_image_id("knight-nmap:test") in why and "knight tools install" in why, why
+    assert _claims() == [] and docker.calls == [] and docker.guard_events == []
+    assert json.loads(sealed.text(result.record))["image_id"] == moved
+    assert _calls()[-1]["status"] == "refused" and _calls()[-1]["failure_class"] == failure.POLICY
+    fakebackend.installed("nmap", image_id=moved)
+    ran = run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2])
+    assert ran.status == "done", ran.reasons
+
+
+@needs_opa
+@pytest.mark.parametrize("call", [SCAN, dict(SCAN, tool="naabu"), ZAP_SCAN], ids=["nmap", "naabu", "zap"])
+def test_a_call_to_an_uninstalled_third_party_tool_refuses_naming_knight_tools_install(verified, home, docker, monkeypatch, call):
+    # A build folder that carries a tool.lock is built only by knight tools install, which records the image in the
+    # manifest. With no row for the context the call's exec_sha256 is bound to, the call refuses as policy and names
+    # the command, before the claim and before any container.
+    fakebackend.uninstalled(call["tool"])
+    result = run.execute(dict(call), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+    (why,) = result.reasons
+    assert why.startswith("tool_not_installed: ") and f"build folder {call['tool']}" in why and "run knight tools install" in why, why
+    assert _claims() == [] and docker.calls == [] and docker.guard_events == []
+    assert _calls()[-1]["status"] == "refused" and _calls()[-1]["failure_class"] == failure.POLICY
+
+
+@needs_opa
+def test_a_lab_name_lookup_checks_the_resolver_image_against_the_manifest(verified, home, monkeypatch):
+    # naabu looks a lab name up in nmap's image (binding.RESOLVER), so that image is held against the manifest as
+    # naabu's own is: not installed, or given another id, the call refuses before any container. A lab address needs
+    # no lookup, so nmap's image is neither readied nor checked.
+    fake = _naabu_on_fake(monkeypatch, subnets=["172.18.0.0/16"])
+    fakebackend.uninstalled("nmap")
+    missing = run.execute(dict(SCAN, tool="naabu", run_id="n1"), verified[0], verified[2])
+    assert missing.status == "refused" and missing.failure_class == failure.POLICY, (missing.status, missing.reasons)
+    (why,) = missing.reasons
+    assert why.startswith("tool_not_installed: ") and "build folder nmap" in why, why
+    fakebackend.installed("nmap", image_id="sha256:" + "b" * 64)
+    moved = run.execute(dict(SCAN, tool="naabu", run_id="n2"), verified[0], verified[2])
+    assert moved.status == "refused" and moved.failure_class == failure.POLICY, (moved.status, moved.reasons)
+    (why,) = moved.reasons
+    assert why.startswith("image_id_moved: ") and "build folder nmap" in why and fakebackend.fake_image_id(LOOKUP_IMAGE) in why, why
+    assert fake.runs == [] and fake.events == [] and _claims() == []
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    direct = run.execute(dict(SCAN, tool="naabu", run_id="n3", target="172.18.0.2"), verified[0], verified[2])
+    assert direct.status == "done", direct.reasons
+    fakebackend.installed("nmap")
+    named = run.execute(dict(SCAN, tool="naabu", run_id="n4"), verified[0], verified[2])
+    assert named.status == "done", named.reasons
+
+
+@needs_opa
+def test_in_house_images_still_build_on_demand(verified, home, docker, monkeypatch):
+    # replay's folder carries no tool.lock: its image is readied at the call through images.ensure, as before, with
+    # no manifest row, beside nmap's lookup image, which the manifest holds. guard, osint and replay need no row; a
+    # third-party folder does.
+    from knight import images, supply
+
+    (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
+    ensured = []
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: ensured.append(folder) or f"knight-{folder}:test")
+    docker.stdout = replies(findings.request_bytes("GET", "/ftp", "juice-shop.lab.test:3000")[1])
+    result = replay(verified, docker, ftp["id"])
+    assert result.status == "done", result.reasons
+    assert ensured == ["replay", "nmap"] and not [r for r in supply.manifest().values() if r.tag.startswith("knight-replay:")]
+    for folder in ("guard", "osint", "replay"):
+        assert supply.installed_refusal(images.build_ref(folder, images.source_sha256(folder)), None) is None, folder
+    fakebackend.uninstalled("scrapling")
+    crawler = supply.installed_refusal(images.build_ref("crawler", images.source_sha256("crawler")), None)
+    assert crawler is not None and crawler.startswith("tool_not_installed: "), crawler
+
+
+@needs_opa
+def test_the_refusal_comes_before_any_claim_or_spend(verified, home, docker, monkeypatch):
+    # The plan's rank 1, a naabu sweep, approved: with naabu not installed it refuses before its plan rank is claimed
+    # or its approval's nonce spent, in the chain or the ledger, and before any container. Once naabu is installed,
+    # the same planned call and approval run, and claim and spend once.
+    fakebackend.uninstalled("naabu")
+    _, call = _planned_sweep(verified, monkeypatch)
+    signed = _approve(verified, dict(SCAN, tool="naabu"))
+    refused = run.execute(dict(call), verified[0], verified[2], approval_doc=signed)
+    assert refused.status == "refused" and refused.failure_class == failure.POLICY, (refused.status, refused.reasons)
+    assert refused.reasons[0].startswith("tool_not_installed: ") and "build folder naabu" in refused.reasons[0], refused.reasons
+    assert _claims() == [] and _spends() == [] and docker.calls == [] and docker.guard_events == []
+    ledger = approval.Ledger(approval.default_ledger())
+    assert not ledger.is_spent(signed["nonce"])
+    ledger.close()
+    fakebackend.installed("naabu", tag=TEST_TAG)
+    ran = run.execute(dict(call), verified[0], verified[2], approval_doc=signed)
+    assert ran.status == "done", ran.reasons
+    assert len(_claims()) == len(_spends()) == 1

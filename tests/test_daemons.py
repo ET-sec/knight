@@ -29,7 +29,8 @@ import pytest
 from opabin import needs_opa
 
 import dockerargv
-from knight import audit, cli, confine, container, daemons, doctor, images, lab, osint, run, scope, tools
+import fakebackend
+from knight import audit, cli, confine, container, daemons, doctor, images, lab, osint, run, scope, supply, tools
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -74,6 +75,8 @@ class FakeDaemon:
     def __init__(self) -> None:
         self.calls: list[tuple[list[str], dict | None]] = []
         self.probed: set[str] = set()
+        # The id of each image knight tools install built, by tag, as its manifest row holds it.
+        self.ids: dict[str, str] = {}
 
     def run(self, cmd, **kwargs):
         if Path(str(cmd[0])).name != "docker":
@@ -84,6 +87,9 @@ class FakeDaemon:
         if args == ["network", "inspect", "knight-lab", "--format", "{{.Internal}}"]:
             # The lab network is internal, which a name lookup's guard asks before it starts.
             out = "true\n"
+        elif args[:4] == ["image", "inspect", "--format", "{{.Id}}"] and args[-1] in self.ids:
+            # An installed third-party image answers with its id, which a call holds against the manifest (GA-305a).
+            out = self.ids[args[-1]] + "\n"
         elif args[:2] in (["image", "inspect"], ["network", "inspect"]):
             # No image and no egress network yet, so each is built or created. For an image Docker says so in its
             # own words, which images.image_id reads as no id rather than as a daemon that failed.
@@ -147,6 +153,9 @@ def drive(monkeypatch, verified) -> FakeDaemon:
     real_identity, real_stop_containers and real_drop_all).
     """
     fake = FakeDaemon()
+    # nmap installed through knight tools install: the daemon gives its image the id the manifest recorded.
+    fakebackend.installed("nmap")
+    fake.ids = {row.tag: row.image_id for row in supply.manifest().values()}
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name, *a, **k))
     monkeypatch.setattr(subprocess, "run", fake.run)
     monkeypatch.setattr(subprocess, "Popen", fake.popen)

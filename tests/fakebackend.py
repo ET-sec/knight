@@ -47,6 +47,7 @@ stdout of a scripted tool that writes its members in frames (frames.py).
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import ipaddress
@@ -63,7 +64,7 @@ from typing import Any
 
 import pytest
 
-from knight import container, daemons, frames, guard, images, lab, profile
+from knight import container, daemons, frames, guard, images, lab, paths, profile, supply
 
 REAL_WHICH = shutil.which
 
@@ -113,6 +114,50 @@ Answer = Callable[[Run], "bytes | tuple[int, bytes, bytes]"]
 def fake_image_id(wanted: str) -> str:
     """The id the fake daemon gives the image `wanted` by default: the same for the same name, so a run is repeatable."""
     return "sha256:" + hashlib.sha256(wanted.encode()).hexdigest()
+
+
+# The fake's own name for the image of a build folder, as FakeBackend.image gives it.
+FAKE_TAG = "knight-{folder}:fake"
+# When a test's manifest rows say each tool was built.
+INSTALLED_AT = "2026-11-03T00:00:00+00:00"
+
+
+@functools.cache
+def third_party_folders() -> tuple[str, ...]:
+    """Every build folder that carries a tool.lock in the checkout (supply.locked_folders), read once."""
+    return tuple(sorted(supply.locked_folders()))
+
+
+def installed(*folders: str, tag: str = FAKE_TAG, image_id: str | None = None) -> None:
+    """Write the manifest row knight tools install writes for each of `folders`, every third-party build folder when
+    none is named, as if the fake daemon held the installed image: bound to the folder's hash now in the repository
+    the images are read from, and holding `image_id`, or the id `fake_image_id` makes from `tag` with the folder in it.
+    A folder that repository does not hold is left out, and other tools' rows stay."""
+    rows = {tool: row.as_dict() for tool, row in supply.manifest().items()}
+    for folder in folders or third_party_folders():
+        try:
+            entry = supply.read_lock(folder, images.repo_root())
+            context = images.source_sha256(folder, lock=supply.effective_lock(folder))
+        except (images.ImageError, supply.LockError):
+            continue
+        rows[entry["tool"]] = {
+            "tool": entry["tool"], "version": entry["version"], "lock_entry_sha256": supply.lock_sha256(entry),
+            "context_sha256": context, "tag": f"knight-{folder}:{context[:16]}",
+            "image_id": image_id or fake_image_id(tag.format(folder=folder)),
+            "daemon": {"name": "test", "host": "unix:///knight-test/docker.sock"}, "built": INSTALLED_AT,
+        }
+    _write_manifest(rows)
+
+
+def uninstalled(*tools: str) -> None:
+    """Remove the manifest rows of `tools`, every row when none is named, as if knight tools install never built them."""
+    rows = {tool: row.as_dict() for tool, row in supply.manifest().items() if tools and tool not in tools}
+    _write_manifest(rows)
+
+
+def _write_manifest(rows: dict[str, Any]) -> None:
+    paths.private_dir(supply.manifest_path().parent)
+    paths.replace_private(supply.manifest_path(), supply.canonical_lock_bytes(rows))
 
 
 def framed(members: list[tuple[str, bytes]], status: int = 0, caps: dict[str, int] | None = None) -> bytes:
@@ -486,7 +531,11 @@ def install(monkeypatch: pytest.MonkeyPatch, fake: FakeBackend, *more: FakeBacke
     `fake` answers for a call's own backend and for its daemon's socket; each of `more` answers for its own
     socket, so a halt that sweeps several daemons reaches each. A socket no fake stands for answers as a daemon
     that is down.
+
+    The test's Knight home then holds a manifest row for every third-party tool, holding the id `fake` gives its
+    image (`installed`), as after knight tools install; a test of a tool not installed removes rows (`uninstalled`).
     """
+    installed()
     by_host = {f.daemon.host: f for f in (fake, *more)}
 
     def backend(daemon: daemons.Daemon | None = None) -> FakeBackend:

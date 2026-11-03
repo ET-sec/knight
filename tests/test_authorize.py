@@ -2433,6 +2433,8 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     # Each image's id, as the daemon would give it before the run, made from its name as the fake backend's is.
     monkeypatch.setattr(run.images, "image_id", lambda wanted, **_: fakebackend.fake_image_id(wanted))
+    # Every third-party tool installed on this daemon: the manifest holds the id it gives each tool's image (GA-305a).
+    fakebackend.installed(tag="knight-{folder}:test")
     monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout, **_: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
     monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: [run.ipaddress.ip_network("172.18.0.0/16")])
     # The real gate and a batch's credential check the window, so they run at the time every World starts at.

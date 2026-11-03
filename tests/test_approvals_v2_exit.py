@@ -29,6 +29,7 @@ import re
 import shutil
 from pathlib import Path
 
+import fakebackend
 import pytest
 import sealed
 import yaml
@@ -37,7 +38,7 @@ from opabin import needs_opa
 from knight import approval, audit, binding, cli, credential, decision, dispatch, failure, plan, profile, run, scope
 from test_binding import read_from
 from test_decision import planned
-from test_run import CHECK, EXAMPLE, SCAN, check_profile, docker, home, verified  # noqa: F401 - fixtures
+from test_run import CHECK, EXAMPLE, SCAN, TEST_TAG, check_profile, docker, home, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 FORGED = {"exec_sha256": "f" * 64, "isolation": "none", "network_mode": "host", "effective_class": "free", "artifact_proofs": [{"sha256": "0" * 64}]}
@@ -296,7 +297,9 @@ def test_a_per_call_approval_signed_before_a_lock_edit_refuses(tmp_path, verifie
     assert refused.call["args_sha256"] == signed["args_sha256"] and refused.call["exec_sha256"] != signed["exec_sha256"]
     assert docker.calls == []
     assert approval.spent_at(audit.entries("lab-001"), signed["nonce"]) is None
-    # The control: an approval signed over the edited lock runs the same call.
+    # The control: once knight tools install has built the edited lock (GA-305a), an approval signed over it runs
+    # the same call.
+    fakebackend.installed("nmap", tag=TEST_TAG)
     again = approval.sign(run.execute(dict(CHECK, run_id="s2"), verified[0], verified[2], dry_run=True).call, "operator-1", verified[1])
     ran = run.execute(dict(CHECK, run_id="s2"), verified[0], verified[2], approval_doc=again)
     assert ran.status == "done", ran.reasons

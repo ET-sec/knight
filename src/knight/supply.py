@@ -1884,3 +1884,48 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
         _record(tool, made, lock_entry)
     _tools_append(INSTALLED, made.as_dict())
     return {"status": "installed", **made.as_dict()}
+
+
+# --- the run-time check --------------------------------------------------------------------------------------------
+#
+# A call to a third-party tool runs only on the image knight tools install built and recorded. run._execute reads the
+# id the Docker daemon gives each image the call readied, and before any claim or spend it asks `installed_refusal`
+# for the tool's image and, for a lab name lookup, the resolver's. An image built from a folder with no tool.lock
+# (guard, osint, replay) is Knight's own, built on demand, and is not held against the manifest. Nothing here runs an
+# image or names one by id: the containers still run by tag (GA-032).
+
+NOT_INSTALLED = "tool_not_installed"
+ID_MOVED = "image_id_moved"
+BUILD_REF = re.compile(r"build:(?P<folder>[a-z0-9_-]+)@(?P<context>[0-9a-f]{64})")
+
+
+def installed_refusal(bound: str, image_id: str | None, root: Path | None = None) -> str | None:
+    """Why a call must not run on the image `bound` names (as exec_sha256 names it, `build:<folder>@<context>`), given
+    `image_id`, the id the daemon gives that image now; None when the call may run.
+
+    None for a pinned image and for a folder with no tool.lock. For a folder that carries one, the reason starts with
+    NOT_INSTALLED when the manifest holds no row for the folder at that context, or cannot be read, and with ID_MOVED
+    when the row's image id is not `image_id`; both name knight tools install."""
+    found = BUILD_REF.fullmatch(bound)
+    if found is None:
+        return None
+    folder, context = found.group("folder"), found.group("context")
+    committed = _repo(root) / folder / LOCK
+    if not (committed.is_symlink() or committed.exists()):
+        return None
+    shown = f"build folder {folder} at {context[:12]}"
+    try:
+        rows = manifest()
+    except ManifestError as exc:
+        return f"{NOT_INSTALLED}: {shown} cannot be checked against the manifest: {exc}; nothing was run"
+    tag = f"knight-{folder}:{context[:16]}"
+    row = next((r for r in rows.values() if r.context_sha256 == context and r.tag == tag), None)
+    if row is None:
+        return (f"{NOT_INSTALLED}: {shown} has no row in the manifest {manifest_path()}, so this third-party tool was "
+                "not installed at this version; nothing was run, so run knight tools install")
+    if row.image_id != image_id:
+        given = "no image" if image_id is None else f"the id {image_id}"
+        return (f"{ID_MOVED}: the Docker daemon gives {shown} {given}, and the manifest {manifest_path()} recorded "
+                f"{row.image_id} when {row.tool} {row.version} was installed; nothing was run, so run knight tools "
+                "install to build it again")
+    return None

@@ -86,6 +86,8 @@ def docker(monkeypatch):
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     # Each image's id, as the daemon would give it before the run, made from its name as the fake backend's is.
     monkeypatch.setattr(run.images, "image_id", lambda wanted, **_: fakebackend.fake_image_id(wanted))
+    # Every third-party tool installed on this daemon: the manifest holds the id it gives each tool's image (GA-305a).
+    fakebackend.installed(tag="knight-{folder}:test")
 
     return seen
 

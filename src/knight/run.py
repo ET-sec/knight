@@ -200,7 +200,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, evidence, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools, keystore, frames, sandbox
+from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, evidence, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -1384,6 +1384,15 @@ def _execute(
         if resolve_image:
             extra["resolve_image"] = resolve_image
         extra.update(image_ids)
+        # A third-party tool runs only on the image knight tools install recorded: the id the daemon gives the tool's
+        # image, and the resolver's for a lab name lookup, is held against the manifest before any claim or spend, so
+        # a tool never installed, or an image rebuilt or retagged since, refuses here. An image built from a folder
+        # with no tool.lock passes, and nothing runs by id (GA-032).
+        not_installed = supply.installed_refusal(bound["image"], image_ids["image_id"])
+        if not_installed is None and resolve_image and bound["resolver"] is not None:
+            not_installed = supply.installed_refusal(bound["resolver"]["image"], image_ids["resolve_image_id"])
+        if not_installed is not None:
+            return refuse([not_installed], failure.POLICY)
         # The call's budget before its commit starts now, the builds done: every step from here to the commit waits
         # for the smaller of its own limit and what is left (commit.Deadline). The hard deadline counts from the
         # budget's end, the latest the commit can land, so it is known before the first container and labels them all.

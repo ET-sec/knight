@@ -11,6 +11,7 @@ import yaml
 from opabin import needs_opa
 
 import dockerargv
+import fakebackend
 import sealed
 from knight import approval, audit, binding, cli, daemons, images, parse, profile, run, tools, records
 from knight.gate import repo_root
@@ -271,6 +272,9 @@ def test_output_of_exactly_the_input_cap_is_read():
 def test_the_image_is_built_once_per_call_and_a_refusal_names_the_build(verified, home, docker, monkeypatch):
     calls = []
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: calls.append(folder) or f"knight-{folder}:{len(calls)}")
+    # The manifest holds the id the daemon gives each image under the tag it is readied as (GA-305a).
+    fakebackend.installed("crawler", tag="knight-{folder}:1")
+    fakebackend.installed("nmap", tag="knight-{folder}:2")
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "done", result.reasons
@@ -387,6 +391,7 @@ def test_a_failing_build_refuses_after_the_gate_and_before_any_claim_or_spend(ve
 def test_the_image_is_built_only_after_the_gate_says_yes(verified, home, docker, allow_all, monkeypatch):
     order = []
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: order.append(f"build {folder}") or f"knight-{folder}:x")
+    fakebackend.installed(tag="knight-{folder}:x")
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: order.append("gate") or run.gate.Decision(True, []))
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
@@ -415,6 +420,7 @@ def test_a_failing_resolver_build_refuses_before_any_claim_or_container(verified
 def test_a_call_to_an_address_builds_no_resolver(verified, home, docker, allow_all, monkeypatch):
     built = []
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: built.append(folder) or f"knight-{folder}:x")
+    fakebackend.installed(tag="knight-{folder}:x")
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL, target="172.18.0.2"), verified[0], verified[2])
     assert result.status == "done", result.reasons
@@ -449,6 +455,7 @@ def test_the_lookup_runs_the_resolver_profile_the_hash_covers(verified, home, do
 
     monkeypatch.setattr(run.gate, "ask", ask_then_edit)
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:x")
+    fakebackend.installed(tag="knight-{folder}:x")
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "done", result.reasons
@@ -463,6 +470,8 @@ def test_a_halt_during_the_build_stops_the_tool_before_the_guard_starts(verified
         return "knight-crawler:x"
 
     monkeypatch.setattr(run.images, "ensure", build_then_halt)
+    # Each image is readied as knight-crawler:x, and the manifest holds the id the daemon gives it (GA-305a).
+    fakebackend.installed(tag="knight-crawler:x")
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "refused"
@@ -473,6 +482,7 @@ def test_a_halt_during_the_build_stops_the_tool_before_the_guard_starts(verified
 def test_a_lane_stop_during_the_build_stops_the_tool_before_the_guard_starts(verified, home, docker, allow_all, monkeypatch):
     stopped = []
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: stopped.append("lane web stopped: drill") or "knight-crawler:x")
+    fakebackend.installed(tag="knight-crawler:x")
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2], lane_stopped=lambda: stopped[0] if stopped else None)
     assert result.status == "refused" and result.reasons == ["lane web stopped: drill"]
@@ -528,6 +538,7 @@ def test_an_out_of_scope_call_never_builds_an_image(verified, home, docker, monk
 
 def test_a_halt_while_the_guard_starts_stops_the_tool(verified, home, docker, allow_all, monkeypatch):
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: "knight-crawler:x")
+    fakebackend.installed(tag="knight-crawler:x")
     stopped = []
     monkeypatch.setattr(run.guard, "start", lambda *a, **k: audit.halt("lab-001", "drill", "tester") or a[2])
     monkeypatch.setattr(run.guard, "stop", lambda name, **_: stopped.append(name))
@@ -540,6 +551,7 @@ def test_a_halt_while_the_guard_starts_stops_the_tool(verified, home, docker, al
 @needs_opa
 def test_a_killed_tool_names_the_likely_cause(verified, home, docker, monkeypatch):
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: "knight-crawler:x")
+    fakebackend.installed(tag="knight-crawler:x")
     docker.returncode = 137
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "failed"
