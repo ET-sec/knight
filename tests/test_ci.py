@@ -72,9 +72,14 @@ def calls():
 
 
 @needs_opa
-def test_knight_ci_exits_2_when_a_finding_reaches_fail_on(verified, home, docker, monkeypatch, tmp_path):
+@pytest.mark.parametrize("pinned", [False, True], ids=["no-anchor", "anchor-pins-the-key"])
+def test_knight_ci_exits_2_when_a_finding_reaches_fail_on(verified, home, docker, monkeypatch, tmp_path, pinned):
     scanning(docker, monkeypatch)
     answer(docker, monkeypatch, OPEN)
+    if pinned:
+        # As a runner holds it: a root-owned anchor with admin mode off that pins the --pub key, through the scan, the
+        # replays and the SARIF file.
+        install_anchor(tmp_path, monkeypatch, verified[2], admin=False)
     out = tmp_path / "out" / "knight.sarif"
     out.parent.mkdir(mode=0o700)
     held = at_job_end(monkeypatch, lambda: findings.collect(ENGAGEMENT))
@@ -261,6 +266,28 @@ def test_ci_refuses_a_sarif_path_anywhere_in_the_knight_home(verified, home, doc
     refused(capsys, docker, out, "inside the Knight home")
 
 
+@needs_opa
+@pytest.mark.parametrize("arm", ["resolved", "given"])
+def test_ci_refuses_a_sarif_path_a_link_or_a_dot_dot_puts_in_the_knight_home(verified, home, docker, monkeypatch, tmp_path, capsys, arm):
+    # Each folder is checked as written and with links followed. A link outside the home to a folder in it, then `..`,
+    # lands in the home only once the link is followed; a link in the home to a folder outside lies in the home only as
+    # written.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    (home / "sub").mkdir(parents=True, exist_ok=True)
+    if arm == "resolved":
+        (tmp_path / "tmp").mkdir()
+        (tmp_path / "tmp" / "link").symlink_to(home / "sub")
+        out = tmp_path / "tmp" / "link" / ".." / "x.sarif"
+    else:
+        (tmp_path / "outside").mkdir()
+        (home / "link").symlink_to(tmp_path / "outside")
+        out = home / "link" / "x.sarif"
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, "inside the Knight home")
+    assert not (home / "x.sarif").exists() and not (tmp_path / "outside" / "x.sarif").exists()
+
+
 def test_ci_write_refuses_a_folder_another_user_owns(home, monkeypatch, tmp_path):
     # Write refused a folder others can write, but not one another user owns, who can swap the
     # file under it whatever the mode says.
@@ -413,6 +440,29 @@ def test_ci_refuses_a_readable_private_key_on_the_runner(verified, home, docker,
     assert calls() and out.exists()
 
 
+@needs_opa
+def test_ci_refuses_the_raw_bytes_of_a_second_key_the_anchor_pins(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # The raw form is refused when it derives any key the anchor pins, as well as the one in --pub: a second operator's
+    # key, kept as its 32 raw bytes in the home, signs a scope the anchor accepts.
+    from cryptography.hazmat.primitives import serialization as ser
+
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    (tmp_path / "second").mkdir()
+    second = _operator_key(tmp_path / "second" / "op2.key")
+    found = anchor.Anchor(path=anchor.REAL_PATH, state=paths.home(), admin=False,
+                          operator_keys=(anchor.fingerprint_file(verified[2]), anchor.fingerprint_file(second.with_name("op2.key.pub"))))
+    anchorfix.install(tmp_path, monkeypatch, anchor.render(found))
+    home.mkdir(parents=True, exist_ok=True)
+    raw = home / "second.bin"
+    raw.write_bytes(ser.load_pem_private_key(second.read_bytes(), None).private_bytes(ser.Encoding.Raw, ser.PrivateFormat.Raw, ser.NoEncryption()))
+    raw.chmod(0o600)
+    second.unlink()
+    jobs, out = write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif"
+    assert ci(verified, jobs, out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, f"a private key this user can read: {raw}")
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file of mode 000")
 def test_a_public_key_and_a_private_key_this_user_cannot_read_are_no_refusal(verified, home, tmp_path):
     # The public key is what the runner holds; a private key file this user cannot open is no key it holds.
@@ -511,8 +561,13 @@ FORKS = {
     "head-repository-gone": (pull_request(None), "a fork"),
     "review-comment": (pull_request("someone/app"), "a fork"),
     "workflow-run": ({"workflow_run": {"head_repository": {"full_name": "someone/app", "fork": True}}, "repository": {"full_name": "example/app", "fork": False}}, "a fork"),
+    # A workflow_run whose payload holds no workflow run cannot show it is no fork's.
+    "workflow-run-without-a-run": ({"repository": {"full_name": "example/app", "fork": False}}, "a workflow run for a fork"),
+    # Another allowed event whose payload carries a fork's workflow run is checked as a workflow_run is.
+    "push-carrying-a-fork-run": ({"workflow_run": {"head_repository": {"full_name": "someone/app", "fork": True}}, "repository": {"full_name": "example/app", "fork": False}}, "a workflow run for a fork"),
 }
-EVENT_NAMES = {"review-comment": "pull_request_review_comment", "workflow-run": "workflow_run"}
+EVENT_NAMES = {"review-comment": "pull_request_review_comment", "workflow-run": "workflow_run", "workflow-run-without-a-run": "workflow_run",
+               "push-carrying-a-fork-run": "push"}
 
 
 SAME_REPOSITORY = {"repository": {"full_name": "example/app", "fork": False}}
@@ -568,7 +623,8 @@ def test_ci_refuses_an_event_payload_it_cannot_read(verified, home, docker, monk
     if case == "no-path":
         monkeypatch.delenv("GITHUB_EVENT_PATH")
     assert ci(verified, jobs, out, "--fail-on", "critical") == 1
-    refused(capsys, docker, out, "GitHub Actions event")
+    # An empty name is refused as empty, ahead of the allowlist.
+    refused(capsys, docker, out, "GITHUB_EVENT_NAME is empty" if case == "empty-name" else "GitHub Actions event")
 
 
 ALLOWED_EVENTS = {
@@ -704,6 +760,16 @@ def test_the_diff_reads_the_paths_git_quotes_and_a_nul_separated_file(verified, 
     shown = capsys.readouterr().out
     assert "ignored diff entry 'frontend/" not in shown, shown
     assert ci_mode.read_diff(diff)[-1] == ('frontend/caf\u00e9 "menu".ts' if form == "quoted" else "frontend/caf\u00e9\nmenu.ts")
+
+
+@pytest.mark.parametrize("line", ['"a\\12"', '"a\\+12b"', '"a\\1_2b"', '"a\\ 12b"', '"a\\"', '"a\\q"', '"a\\303"'])
+def test_a_quoted_diff_line_outside_git_s_c_quoting_is_refused(tmp_path, line):
+    # Three octal digits after a backslash, or one of git's one-letter escapes, and the bytes UTF-8; anything else in a
+    # quoted line refuses the diff file, so no path is read in a form git never writes.
+    diff = tmp_path / "changed.txt"
+    diff.write_text(line + "\n", encoding="utf-8")
+    with pytest.raises(ci_mode.CiError, match="not in git's C quoting"):
+        ci_mode.read_diff(diff)
 
 
 def _sigterm(*args, **kwargs):
@@ -851,6 +917,15 @@ def _halt_file(engagement, checked):
     path.write_text(json.dumps({"engagement": engagement, "reason": "test"}), encoding="utf-8")
 
 
+def _halted(real):
+    def execute_many(*args, **kwargs):
+        results = real(*args, **kwargs)
+        results[0].status = "halted"
+        return results
+
+    return execute_many
+
+
 def _unrecorded(engagement, checked):
     checked.outcomes[0].result = "unrecorded"
 
@@ -864,6 +939,7 @@ def _no_replay_image(folder, root=None, **_):
 # Each fault, how the test brings it about, and the problem line it gives on stderr.
 FAULTS = {
     "halt": (lambda m: m.setattr(ci_mode.verifier, "verify", _after_verify(ci_mode.verifier.verify, _halt_file)), "is halted"),
+    "halted-call": (lambda m: m.setattr(ci_mode.dispatch, "execute_many", _halted(ci_mode.dispatch.execute_many)), "1 call was halted"),
     "pause": (lambda m: m.setattr(ci_mode.dispatch, "execute_many", _paused(ci_mode.dispatch.execute_many)), "the run paused"),
     "replay-infrastructure": (lambda m: m.setattr(run.images, "ensure", _no_replay_image), "refused for infra_fatal"),
     "unrecorded-verdict": (lambda m: m.setattr(ci_mode.verifier, "verify", _after_verify(ci_mode.verifier.verify, _unrecorded)), "could not be recorded"),
@@ -882,6 +958,9 @@ def test_an_error_exits_1_over_a_finding_that_reaches_fail_on(verified, home, do
     assert ci(verified, write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif", "--fail-on", "medium") == 1
     err = capsys.readouterr().err
     assert "problem: " in err and problem in err, err
+    # Trouble in the run's own calls skips the replays: no call of the verify run is made.
+    replayed = [e for e in calls() if e["data"]["run_id"] == "c1" + ci_mode.VERIFY_SUFFIX]
+    assert (replayed == []) == (fault in ("pause", "halted-call")), [e["data"]["run_id"] for e in calls()]
 
 
 @needs_opa
@@ -941,6 +1020,24 @@ def test_ci_refuses_a_home_where_the_engagement_already_has_a_key(verified, home
     assert root.read_bytes() == before
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file of mode 000")
+@needs_opa
+def test_ci_refuses_a_home_that_holds_a_key_encryption_key_it_cannot_read(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # The private key check passes a file this user cannot read, but a key encryption key in the home is someone
+    # else's however it is kept, and the job's shred would delete it: refused before any call, and left in place.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    kek = _secret(home / "kek.file")
+    kek.chmod(0)
+    out = tmp_path / "knight.sarif"
+    try:
+        assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+        refused(capsys, docker, out, f"a key encryption key is already at {kek}")
+        assert kek.exists()
+    finally:
+        kek.chmod(0o600)
+
+
 def _zap_high():
     """The Juice Shop baseline report with the cross-domain alert raised to ZAP's high risk."""
     doc = json.loads(ZAP_JUICE_SHOP.read_text(encoding="utf-8"))
@@ -992,8 +1089,15 @@ def test_one_run_writes_a_fail_an_inconclusive_and_a_refused_result_that_validat
 
     monkeypatch.setattr(run.subprocess, "run", fake)
     out = tmp_path / "knight.sarif"
+    held = at_job_end(monkeypatch, lambda: findings.collect(ENGAGEMENT))
     assert ci(verified, write_jobs(tmp_path, ZAP, NAABU), out, "--fail-on", "critical") == 0
-    doc = json.loads(out.read_text(encoding="utf-8"))
+    text = out.read_text(encoding="utf-8")
+    doc = json.loads(text)
+    # The refused call's reasons name the metadata address; the file holds no address and nothing the scope did not name.
+    reasons = [r for e in calls() for r in e["data"].get("reasons") or []]
+    assert any("169.254.169.254" in r for r in reasons), reasons
+    metadata_only(doc, held["value"], verified[0]["targets"])
+    assert not IP_LITERAL.findall(text), IP_LITERAL.findall(text)
     errors = sorted(validator().iter_errors(doc), key=lambda e: list(e.path))
     assert not errors, errors[0].message
     results = doc["runs"][0]["results"]
