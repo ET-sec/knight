@@ -7,20 +7,24 @@ What this module holds so far:
 - The lock (`lock`): `flock(LOCK_EX | LOCK_NB)` on `run/knightd.pid`, held for the process's whole life, with the
   pid and the process's start time written in after the lock is taken. A second knightd on the same home exits 2
   naming the pid in the file. The kernel drops the lock when the process ends, however it ends.
-- Its sockets (intake.py): `run/knightd.sock`, where calls are submitted, and `run/control.sock`, served from a
-  later commit. Both are bound owner-only on the main thread once the lock is held and before any thread starts.
+- Its sockets (intake.py): `run/knightd.sock`, where calls are submitted, and `run/control.sock`, where an
+  engagement is paused and continued (control.py). Both are bound owner-only on the main thread once the lock is held
+  and before any thread starts, and each is served on threads of its own.
 - The commit service (commitsvc.py), started once the sockets are bound. It opens the queue, takes a new epoch and is
   the only writer of queue.db and of the chain entries knightd writes.
-- The epoch's tokens (tokens.py): the operator's is written to `run/operator.token` once the epoch is known. Then
-  the intake starts taking submissions, which admission.py admits or refuses whole.
+- The epoch's tokens (tokens.py): the operator's is written to `run/operator.token` once the epoch is known.
+- The pauses (control.py): before either socket is served, every pause flag in `$KNIGHT_HOME/pause` holds its
+  engagement and is recorded once; `Daemon.serve` reads the folder again every `POLL_SECONDS`, so a flag written
+  beside a running knightd holds within that. Then the control socket and the intake start, and the intake takes
+  submissions, which admission.py admits or refuses whole.
 - The environment a knightd is started with (`clean_env`): built from nothing in the caller's environment, so a
   variable an agent planted there never reaches it (decision B10). knightd itself reads only KNIGHT_HOME, through
   `paths.home`.
 - Its life (`Daemon.serve`): a SIGTERM, SIGHUP or SIGINT asks it to stop, and it exits 0 with its queue as it was;
   a second signal exits at once. With no unfinished call and no open connection for `IDLE_SECONDS` it exits 0. The
-  lock goes with it either way, and so do its sockets and its token file. The pump and the control socket of later
-  commits hold the engagements and let the running calls finish before that exit; this commit starts no call, so
-  there is nothing to wait for yet.
+  lock goes with it either way, and so do its sockets and its token file. The pump of a later commit holds the
+  engagements and lets the running calls finish before that exit; nothing starts a call yet, so there is nothing to
+  wait for.
 
 `main` checks the edition first, as `knight` does, then the home (strictly, against the anchor), then the run
 folder, the lock and the sockets, and only then opens the queue. Every refusal prints one `refuse:` line and exits 2.
@@ -47,7 +51,7 @@ from types import FrameType
 from typing import Any
 
 import knight
-from knight import anchor, audit, commitsvc, intake, passkey, paths, queuestore, tokens
+from knight import anchor, audit, commitsvc, control, intake, passkey, paths, queuestore, tokens
 from knight.output import terminal as t
 
 IDLE_SECONDS: float = 60
@@ -243,19 +247,27 @@ class Daemon:
     """A started knightd: its lock, its sockets, its commit service, its tokens and what stops it."""
 
     def __init__(self, held: Lock, commit: commitsvc.CommitService, stop: Stop, held_tokens: tokens.Tokens,
-                 server: intake.Intake, control: tuple[socket.socket, Path]) -> None:
+                 server: intake.Intake, steer: control.Control) -> None:
         self.held = held
         self.commit = commit
         self.stop = stop
         self.tokens = held_tokens
         self.intake = server
-        # Bound and listening; its server comes in a later commit.
-        self.control = control
+        self.control = steer
+
+    @property
+    def holds(self) -> control.Holds:
+        """The engagements this knightd holds, each with its reason."""
+        return self.control.holds
 
     @property
     def connections(self) -> int:
-        """Open client connections; knightd is idle only at 0."""
-        return self.intake.active
+        """Open client connections, on either socket; knightd is idle only at 0."""
+        return self.intake.active + self.control.active
+
+    def poll(self) -> None:
+        """Hold each engagement a pause flag names and record each flag's pause once (control.py)."""
+        self.control.poll()
 
     @property
     def epoch(self) -> int:
@@ -272,6 +284,7 @@ class Daemon:
         """Wait until a signal asks knightd to stop or it has been idle `IDLE_SECONDS`; return the exit status, 0."""
         idle_since = time.monotonic()
         while not self.stopping.wait(POLL_SECONDS):
+            self.poll()
             if self.connections or self.commit.unfinished_engagements():
                 idle_since = time.monotonic()
             elif time.monotonic() - idle_since >= IDLE_SECONDS:
@@ -282,13 +295,15 @@ class Daemon:
         return 0
 
     def close(self) -> None:
-        """Stop taking connections and close the sockets, stop the commit service, take the token file away, then
-        let the lock go."""
+        """Stop taking connections on either socket, let each open one end and close the sockets, stop the commit
+        service, take the token file away, then let the lock go."""
         try:
             try:
-                self.intake.stop()
+                try:
+                    self.intake.stop()
+                finally:
+                    self.control.stop()
             finally:
-                intake.close_sockets([self.control])
                 try:
                     self.commit.stop()
                 finally:
@@ -299,12 +314,15 @@ class Daemon:
 
 def start(stop: Stop | None = None) -> Daemon:
     """Check the run folder, take the lock, bind the sockets, start the commit service, which takes a new epoch, write
-    the epoch's operator token and start taking submissions."""
+    the epoch's operator token, hold every engagement a pause flag names, then serve the control socket and start
+    taking submissions."""
     folder = run_dir()
     held = lock(folder)
     bound: list[tuple[socket.socket, Path]] = []
     commit: commitsvc.CommitService | None = None
     held_tokens: tokens.Tokens | None = None
+    steer: control.Control | None = None
+    server: intake.Intake | None = None
     try:
         # The sockets come before any thread: bind_sockets sets the umask, which every thread shares.
         places = [folder / intake.INTAKE_SOCKET, folder / intake.CONTROL_SOCKET]
@@ -312,10 +330,16 @@ def start(stop: Stop | None = None) -> Daemon:
         commit = commitsvc.CommitService()
         commit.start()
         held_tokens = tokens.Tokens(commit.epoch, folder)
+        steer = control.Control(bound[1][0], bound[1][1], held_tokens, commit, control.Holds())
+        steer.poll()
+        steer.start()
         server = intake.Intake(bound[0][0], bound[0][1], held_tokens, commit)
         server.start()
     except BaseException:
         try:
+            for started in (server, steer):
+                if started is not None:
+                    started.stop()
             intake.close_sockets(bound)
             if commit is not None:
                 commit.stop()
@@ -324,7 +348,7 @@ def start(stop: Stop | None = None) -> Daemon:
         finally:
             held.release()
         raise
-    return Daemon(held, commit, stop or Stop(), held_tokens, server, bound[1])
+    return Daemon(held, commit, stop or Stop(), held_tokens, server, steer)
 
 
 def _take_signals(stop: Stop) -> dict[int, Any]:
@@ -349,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"warning: {t(why)}", file=sys.stderr)
         return daemon.serve()
     except (KnightdError, anchor.AnchorError, passkey.PasskeyError, commitsvc.CommitError, queuestore.QueueError,
-            audit.AuditError, intake.IntakeError, tokens.TokenError, OSError) as exc:
+            audit.AuditError, intake.IntakeError, tokens.TokenError, control.ControlError, OSError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
     finally:

@@ -1353,6 +1353,7 @@ SECURITY_MODULES = (
     "src/knight/tokens.py",
     "src/knight/intake.py",
     "src/knight/admission.py",
+    "src/knight/control.py",
 )
 
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.

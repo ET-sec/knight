@@ -1,7 +1,7 @@
 """knightd's sockets and its intake: where a client submits calls, and who may.
 
 knightd listens on two Unix sockets in its run folder: `run/knightd.sock`, the intake, where calls are submitted, and
-`run/control.sock`, which pauses and continues an engagement from a later commit. `bind_sockets` binds them under
+`run/control.sock`, which pauses and continues an engagement (control.py). `bind_sockets` binds them under
 `os.umask(0o177)`, so each is created owner-only, then checks each is a socket this user owns at mode 0600. knightd
 binds them on its main thread before any other thread of its starts, since the umask belongs to the whole process. A
 socket path takes at most `SOCKET_PATH_MAX` bytes on macOS, and a longer one refuses to start, naming the limit.
@@ -27,7 +27,7 @@ import stat
 import struct
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -155,7 +155,11 @@ def write_frame(conn: socket.socket, doc: dict[str, Any]) -> None:
 
 
 class Intake:
-    """The intake socket's server: one thread accepting, one per open connection, at most MAX_CONNECTIONS of those."""
+    """The intake socket's server: one thread accepting, one per open connection, at most MAX_CONNECTIONS of those.
+
+    control.py's server is one of these with its own threads, its own slots and its own answers (`respond`)."""
+
+    thread_name = THREAD
 
     def __init__(self, listener: socket.socket, path: Path, held: tokens.Tokens, commit: CommitService) -> None:
         self.listener = listener
@@ -176,7 +180,7 @@ class Intake:
 
     def start(self) -> None:
         self.listener.settimeout(POLL_SECONDS)
-        self._thread = threading.Thread(target=self._accept, name=THREAD)
+        self._thread = threading.Thread(target=self._accept, name=self.thread_name)
         self._thread.start()
 
     def stop(self) -> None:
@@ -199,41 +203,56 @@ class Intake:
             except (TimeoutError, OSError):
                 self._slots.release()
                 continue
-            thread = threading.Thread(target=self._serve, args=(conn,), name=f"{THREAD}-connection")
+            thread = threading.Thread(target=self._serve, args=(conn,), name=f"{self.thread_name}-connection")
             with self._lock:
                 self._open.add(thread)
             thread.start()
 
     def _serve(self, conn: socket.socket) -> None:
+        then: Callable[[], None] | None = None
         try:
-            conn.settimeout(POLL_SECONDS)
-            write_frame(conn, self.handle(conn))
-        except (IntakeError, OSError):
-            # The client went, or took too long; there is no one to answer.
-            pass
+            try:
+                conn.settimeout(POLL_SECONDS)
+                answer, then = self.respond(conn)
+                write_frame(conn, answer)
+            except (IntakeError, OSError):
+                # The client went, or took too long; there is no one to answer.
+                pass
+            finally:
+                conn.close()
+            # What the request still has to do once it is answered, such as a pause's chain entry. The connection
+            # counts as open until it is done, so stopping knightd waits for it.
+            if then is not None:
+                then()
         finally:
-            conn.close()
             with self._lock:
                 self._open.discard(threading.current_thread())
             self._slots.release()
 
-    def handle(self, conn: socket.socket) -> dict[str, Any]:
-        """The answer to the one request on `conn`, in the order: peer, frame, token, verb, presence, then admission."""
+    def respond(self, conn: socket.socket) -> tuple[dict[str, Any], Callable[[], None] | None]:
+        """The answer to the one request on `conn`, and what to do once it is sent; the intake has nothing more to do."""
+        return self.handle(conn), None
+
+    def read_request(self, conn: socket.socket) -> tuple[str, int, dict[str, Any]]:
+        """The client's kind, its pid and its request, read in the order: peer, frame, token, verb, presence; raise
+        tokens.Refused at the first that fails, and IntakeError when the client stops sending."""
         try:
             uid, pid = tokens.peer(conn)
         except (tokens.TokenError, OSError) as exc:
-            return refusal("peer", f"the connection's peer could not be read: {exc}")
+            raise tokens.Refused("peer", f"the connection's peer could not be read: {exc}") from None
         if uid != os.geteuid():
-            return refusal("peer", f"the connection comes from user id {uid}, and knightd takes connections only from "
-                           f"user id {os.geteuid()}")
-        try:
-            request = read_frame(conn, self._stop)
-        except tokens.Refused as exc:
-            return refusal(exc.code, exc.reason)
+            raise tokens.Refused("peer", f"the connection comes from user id {uid}, and knightd takes connections only "
+                                 f"from user id {os.geteuid()}")
+        request = read_frame(conn, self._stop)
         if not isinstance(request, dict):
-            return refusal("bad_request", "a request is a JSON object")
+            raise tokens.Refused("bad_request", "a request is a JSON object")
+        kind = self.tokens.check(request.get("token"), request.get("verb"), request.get("presence"))
+        return kind, pid, request
+
+    def handle(self, conn: socket.socket) -> dict[str, Any]:
+        """The answer to the one request on `conn`: the request read (`read_request`), then admission."""
         try:
-            kind = self.tokens.check(request.get("token"), request.get("verb"), request.get("presence"))
+            kind, pid, request = self.read_request(conn)
         except tokens.Refused as exc:
             return refusal(exc.code, exc.reason)
         if request["verb"] != "submit":

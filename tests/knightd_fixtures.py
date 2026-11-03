@@ -59,6 +59,10 @@ def intake_path() -> Path:
     return paths.home() / "run" / "knightd.sock"
 
 
+def control_path() -> Path:
+    return paths.home() / "run" / "control.sock"
+
+
 def operator_token() -> str:
     return (paths.home() / "run" / "operator.token").read_text(encoding="ascii").strip()
 
@@ -96,9 +100,9 @@ def connected(path: Path | None = None, timeout: float = 30) -> Iterator[socket.
         sock.close()
 
 
-def ask(request: Any, path: Path | None = None) -> dict[str, Any]:
+def ask(request: Any, path: Path | None = None, timeout: float = 30) -> dict[str, Any]:
     """Send one request to knightd and return its answer."""
-    with connected(path) as sock:
+    with connected(path, timeout) as sock:
         sock.sendall(frame(request))
         return answer(sock)
 

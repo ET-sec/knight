@@ -1,0 +1,271 @@
+"""knightd's control socket: pause and continue an engagement through flag files.
+
+A pause is a flag file, `$KNIGHT_HOME/pause/<engagement>.json`, written whole and owner-only, so it holds with knightd
+down. On `run/control.sock` an operator's pause writes the flag (or keeps the one already there), holds the
+engagement in knightd's memory and answers, and only then hands its `sched` pause entry to the commit service. knightd
+polls the pause folder, so a flag written while it was down, or beside it, holds its engagement and is recorded once,
+by its nonce. Continue takes the operator's token and presence at the terminal, refuses while the engagement's chain
+does not verify or while it is halted, and then records the continue, clears the flag and lets the engagement go.
+
+The exit clause "the loop's token cannot escalate, continue or retry" goes over the real control socket. Every knightd
+here runs in this process under a short home and is stopped in its test; every client socket is closed before its
+test returns.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import struct
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+import knightd_fixtures as kf
+from knight import audit, control, knightd, paths
+from knightd_fixtures import short_home  # noqa: F401 - a fixture
+
+pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
+
+ENG = kf.ENGAGEMENT
+
+
+def ask(request: dict[str, Any], timeout: float = 10) -> dict[str, Any]:
+    return kf.ask(request, kf.control_path(), timeout)
+
+
+def operator(verb: str, **more: Any) -> dict[str, Any]:
+    return {"verb": verb, "token": kf.operator_token(), **more}
+
+
+def codes(answer: dict[str, Any]) -> list[str]:
+    return [r["reason_code"] for r in answer["refused"]]
+
+
+def scheds(engagement: str = ENG) -> list[dict[str, Any]]:
+    return [e["data"] for e in audit.entries(engagement) if e["kind"] == "sched"]
+
+
+def wait_for(done: Callable[[], bool], seconds: float = 10) -> None:
+    deadline = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < deadline, "waited too long"
+        time.sleep(0.01)
+
+
+def paused_by_operator() -> dict[str, Any]:
+    """Pause ENG over the control socket and wait for its entry; return the flag."""
+    found = ask(operator("pause", engagement=ENG))
+    assert codes(found) == [] and found["paused"] is True
+    wait_for(lambda: len(scheds()) == 1)
+    flag = control.read_pause(ENG)
+    assert flag is not None
+    return flag
+
+
+def test_the_loop_token_cannot_escalate_continue_or_retry():
+    with kf.running() as daemon:
+        paused_by_operator()
+        flag = control.pause_path(ENG).read_bytes()
+        chain = audit.read(ENG)
+        loop = daemon.tokens.issue("loop")
+        for verb in ("continue", "escalate", "dlq_retry"):
+            # Presence given, so the refusal is the verb's alone.
+            found = ask({"verb": verb, "token": loop, "engagement": ENG, "presence": "terminal"})
+            assert codes(found) == ["verb_not_allowed"], verb
+            assert found["refused"][0]["index"] is None
+        assert control.pause_path(ENG).read_bytes() == flag
+        assert daemon.holds.held(ENG)
+        # The loop may read status; nothing it asks writes.
+        assert codes(ask({"verb": "status", "token": loop})) == []
+        assert audit.read(ENG) == chain
+    # Once knightd and every connection of it have ended, still nothing was cleared or written.
+    assert control.pause_path(ENG).read_bytes() == flag
+    assert audit.read(ENG) == chain
+
+
+def test_pause_answers_within_one_second_while_a_5000_call_request_is_being_read(tmp_path):
+    signed = kf.signed_scope(tmp_path)
+    with kf.running() as daemon:
+        body = json.dumps(kf.submit(signed, kf.calls(5000), kf.operator_token())).encode("utf-8")
+        with kf.connected() as held:
+            # Half the frame: the intake waits for the rest while the pause is asked.
+            held.sendall(struct.pack(">I", len(body)) + body[: len(body) // 2])
+            wait_for(lambda: daemon.intake.active == 1)
+            began = time.monotonic()
+            found = ask(operator("pause", engagement=ENG), timeout=5)
+            took = time.monotonic() - began
+            assert daemon.intake.active == 1
+        assert codes(found) == [] and found["paused"] is True and found["engagement"] == ENG
+        assert took < 1, f"the pause took {took:.3f} seconds to answer"
+        assert control.paused(ENG) and daemon.holds.held(ENG)
+        wait_for(lambda: len(scheds()) == 1)
+    flag = control.read_pause(ENG)
+    assert flag is not None
+    assert scheds() == [{"op": "pause", "client": {"kind": "operator", "pid": os.getpid()}, "reason": "operator",
+                         "nonce": flag["nonce"]}]
+
+
+def test_pause_writes_its_flag_with_knightd_down():
+    assert not (paths.home() / "run" / "knightd.pid").exists()
+    doc = control.write_pause(ENG, "operator", "operator", os.getpid())
+    path = control.pause_path(ENG)
+    assert path == paths.home() / "pause" / f"{ENG}.json"
+    assert json.loads(path.read_text(encoding="utf-8")) == doc == control.read_pause(ENG)
+    assert set(doc) == {"reason", "client", "pid", "time", "nonce"}
+    assert (doc["reason"], doc["client"], doc["pid"]) == ("operator", "operator", os.getpid())
+    assert re.fullmatch(r"[0-9a-f]{32}", doc["nonce"])
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert control.paused(ENG)
+    # With knightd down nothing is recorded yet: knightd records the flag when it next starts.
+    assert not audit.chain_path(ENG).exists()
+    # The id is checked as a chain's is: a name that cannot be a file, or one that differs only by case.
+    for bad in ("../lab-001", "lab 001", ""):
+        with pytest.raises(control.ControlError):
+            control.pause_path(bad)
+    with pytest.raises(control.ControlError, match="case"):
+        control.write_pause(ENG.upper(), "operator", "operator", os.getpid())
+    with pytest.raises(control.ControlError, match="reason"):
+        control.write_pause("lab-002", "Not A Code", "operator", os.getpid())
+    assert control.clear_pause(ENG) is True and not control.paused(ENG) and control.read_pause(ENG) is None
+    assert control.clear_pause(ENG) is False
+
+
+def test_a_flag_written_while_knightd_was_down_is_recorded_once():
+    doc = control.write_pause(ENG, "operator", "operator", 4242)
+    with kf.running() as daemon:
+        # Held from the start, before any poll of the running daemon.
+        assert daemon.holds.held(ENG) and daemon.holds.reason(ENG) == "operator"
+        for _ in range(3):
+            daemon.poll()
+        # A pause asked while the flag is there keeps that flag and records nothing new.
+        assert codes(ask(operator("pause", engagement=ENG))) == []
+    assert control.read_pause(ENG) == doc
+    entries = audit.entries(ENG)
+    assert [e["kind"] for e in entries] == ["knightd_start", "sched"]
+    first = scheds()
+    assert first == [{"op": "pause", "client": {"kind": "operator", "pid": 4242}, "reason": "operator",
+                      "nonce": doc["nonce"]}]
+    # A knightd started again holds the engagement and finds the nonce already in the chain.
+    with kf.running() as again:
+        assert again.holds.held(ENG)
+        again.poll()
+    assert audit.entries(ENG) == entries
+
+
+def test_a_flag_written_beside_a_running_knightd_holds_its_engagement_at_the_next_poll(monkeypatch):
+    monkeypatch.setattr(knightd, "POLL_SECONDS", 0.05)
+    with kf.running() as daemon:
+        serving = threading.Thread(target=daemon.serve, name="knightd-serve-test")
+        serving.start()
+        try:
+            assert not daemon.holds.held(ENG)
+            doc = control.write_pause(ENG, "operator", "operator", 4242)
+            wait_for(lambda: daemon.holds.held(ENG), seconds=2)
+            wait_for(lambda: len(scheds()) == 1)
+        finally:
+            daemon.stopping.set()
+            serving.join(10)
+    assert scheds()[0]["nonce"] == doc["nonce"]
+
+
+def test_a_flag_that_cannot_be_read_still_holds_its_engagement(capsys):
+    path = control.pause_path(ENG)
+    paths.private_dir(path.parent)
+    path.write_text("{not json", encoding="utf-8")
+    with kf.running() as daemon:
+        assert daemon.holds.held(ENG)
+        daemon.poll()
+        # Continue clears it like any flag, once the operator is at the terminal.
+        found = ask(operator("continue", engagement=ENG, presence="terminal"))
+        assert codes(found) == [] and not daemon.holds.held(ENG) and not path.exists()
+    assert "cannot be read" in capsys.readouterr().err
+    assert [d["op"] for d in scheds()] == ["continue"]
+
+
+def test_continue_needs_the_operator_token_and_terminal_presence():
+    with kf.running() as daemon:
+        paused_by_operator()
+        loop = daemon.tokens.issue("loop")
+        assert codes(ask({"verb": "continue", "engagement": ENG, "presence": "terminal"})) == ["verb_not_allowed"]
+        assert codes(ask({"verb": "continue", "token": loop, "engagement": ENG, "presence": "terminal"})) == ["verb_not_allowed"]
+        assert codes(ask(operator("continue", engagement=ENG))) == ["presence_required"]
+        assert codes(ask(operator("continue", engagement=ENG, presence="passkey"))) == ["presence_required"]
+        assert control.paused(ENG) and daemon.holds.held(ENG) and len(scheds()) == 1
+        found = ask(operator("continue", engagement=ENG, presence="terminal"))
+        assert codes(found) == [] and found["paused"] is False and found["engagement"] == ENG
+        assert not control.paused(ENG) and not daemon.holds.held(ENG)
+        assert scheds()[1] == {"op": "continue", "client": {"kind": "operator", "pid": os.getpid()}, "presence": "terminal"}
+        # Nothing is left to continue, and nothing more is written.
+        assert codes(ask(operator("continue", engagement=ENG, presence="terminal"))) == ["not_paused"]
+        assert len(scheds()) == 2
+        # A halt stays until knight resume: continue leaves a halted engagement paused and its halt file in place.
+        again = ask(operator("pause", engagement=ENG))
+        assert codes(again) == []
+        wait_for(lambda: len(scheds()) == 3)
+        halt = audit.halt_path(ENG)
+        paths.private_dir(halt.parent)
+        halt.write_text(json.dumps({"engagement": ENG, "halted": True}), encoding="utf-8")
+        found = ask(operator("continue", engagement=ENG, presence="terminal"))
+        assert codes(found) == ["halted"] and "knight resume" in found["refused"][0]["reason"]
+        assert halt.exists() and control.paused(ENG) and daemon.holds.held(ENG) and len(scheds()) == 3
+
+
+def test_continue_refuses_while_the_chain_does_not_verify():
+    with kf.running() as daemon:
+        paused_by_operator()
+        path = audit.chain_path(ENG)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        first = json.loads(lines[0])
+        first["data"]["pid"] = first["data"]["pid"] + 1
+        lines[0] = json.dumps(first)
+        broken = "\n".join(lines) + "\n"
+        path.write_text(broken, encoding="utf-8")
+        found = ask(operator("continue", engagement=ENG, presence="terminal"))
+        assert codes(found) == ["chain_broken"] and "knight audit repair" in found["refused"][0]["reason"]
+        assert control.paused(ENG) and daemon.holds.held(ENG)
+        assert path.read_text(encoding="utf-8") == broken
+
+
+def test_escalate_and_dlq_retry_answer_not_built_to_the_operator():
+    with kf.running() as daemon:
+        paused_by_operator()
+        chain = audit.read(ENG)
+        for verb in ("escalate", "dlq_retry"):
+            assert codes(ask(operator(verb, engagement=ENG, presence="terminal"))) == ["not_built"], verb
+            assert codes(ask(operator(verb, engagement=ENG))) == ["presence_required"], verb
+        assert codes(ask(operator("cancel", engagement=ENG))) == ["not_built"]
+        assert control.paused(ENG) and daemon.holds.held(ENG)
+        assert audit.read(ENG) == chain
+
+
+def test_a_viewer_reads_status_and_nothing_else():
+    with kf.running() as daemon:
+        paused_by_operator()
+        chain = audit.read(ENG)
+        found = ask({"verb": "status"})
+        assert codes(found) == []
+        assert found["paused"] == {ENG: "operator"} and found["pid"] == os.getpid() and found["epoch"] == daemon.epoch
+        for verb in ("pause", "continue", "submit", "escalate", "dlq_retry", "cancel", "plan"):
+            asked = ask({"verb": verb, "engagement": "lab-002", "presence": "terminal"})
+            assert codes(asked) == ["verb_not_allowed"], verb
+        assert not control.paused("lab-002") and not daemon.holds.held("lab-002")
+        assert control.paused(ENG) and daemon.holds.held(ENG)
+        assert audit.read(ENG) == chain and not audit.chain_path("lab-002").exists()
+
+
+def test_each_socket_takes_only_its_own_verbs(tmp_path):
+    signed = kf.signed_scope(tmp_path)
+    with kf.running():
+        found = ask(kf.submit(signed, kf.calls(2), kf.operator_token()))
+        assert codes(found) == ["wrong_socket"]
+        assert codes(kf.ask(operator("pause", engagement=ENG))) == ["wrong_socket"]
+        assert not control.paused(ENG)
+        assert codes(ask({"verb": "pause", "token": kf.operator_token(), "engagement": "../x"})) == ["bad_request"]
+        assert codes(ask(operator("pause", engagement=ENG, reason="Not A Code"))) == ["bad_request"]
+        assert not control.paused(ENG)
