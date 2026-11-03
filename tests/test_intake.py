@@ -11,6 +11,7 @@ before its test returns.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import socket
 import stat
@@ -158,3 +159,96 @@ def test_a_viewer_or_an_unknown_token_cannot_submit(tmp_path):
         assert sub is not None and sub.client_kind == "loop"
     finally:
         reader.close()
+
+
+class Watched:
+    """intake's fcntl module, trying after each of its calls whether the lock file can still be locked whole without
+    waiting, as a starting knightd locks it."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.calls: list[str] = []
+        self.free: list[bool] = []
+
+    def __getattr__(self, name: str):
+        return getattr(fcntl, name)
+
+    def probe(self) -> None:
+        fd = os.open(self.path, os.O_RDONLY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.free.append(False)
+            else:
+                self.free.append(True)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def flock(self, fd: int, operation: int) -> None:
+        fcntl.flock(fd, operation)
+        self.calls.append("flock")
+        self.probe()
+
+    def fcntl(self, fd: int, cmd: int, arg: object = 0) -> object:
+        found = fcntl.fcntl(fd, cmd, arg)
+        self.calls.append("fcntl")
+        self.probe()
+        return found
+
+
+def lock_file() -> Path:
+    folder = paths.home() / "run"
+    paths.private_dir(folder)
+    path = folder / intake.PID_FILE
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.pwrite(fd, b'{"pid": 4242, "started": null}', 0)
+    finally:
+        os.close(fd)
+    return path
+
+
+@pytest.mark.usefixtures("short_home")
+def test_the_client_asks_who_holds_the_lock_without_taking_it(monkeypatch):
+    path = lock_file()
+    watched = Watched(path)
+    monkeypatch.setattr(intake, "fcntl", watched)
+    assert intake.Client(path.parent).holder() is None
+    watched.probe()
+    assert watched.free and all(watched.free)
+    assert "flock" not in watched.calls
+
+
+@pytest.mark.usefixtures("short_home")
+def test_the_client_names_the_pid_of_a_held_lock(monkeypatch):
+    path = lock_file()
+    held = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert intake.Client(path.parent).holder() == 4242
+    finally:
+        os.close(held)
+    assert intake.Client(path.parent).holder() is None
+
+
+def test_proc_locks_names_an_flock_on_the_file_and_no_other_lock():
+    dev, ino = os.makedev(0xFD, 0x01), 131074
+    key = "fd:01:131074"
+    assert intake.flock_held(f"1: FLOCK  ADVISORY  WRITE 1234 {key} 0 EOF\n", dev, ino)
+    assert not intake.flock_held(f"1: POSIX  ADVISORY  WRITE 1234 {key} 0 EOF\n", dev, ino)
+    assert not intake.flock_held(f"1: -> FLOCK  ADVISORY  WRITE 1234 {key} 0 EOF\n", dev, ino)
+    assert not intake.flock_held("1: FLOCK  ADVISORY  WRITE 1234 fd:01:131075 0 EOF\n", dev, ino)
+    assert not intake.flock_held("1: FLOCK  ADVISORY  WRITE 1234 fd:02:131074 0 EOF\n", dev, ino)
+    assert not intake.flock_held("", dev, ino)
+
+
+@pytest.mark.usefixtures("short_home")
+def test_a_stopping_knightd_refuses_a_submission(tmp_path):
+    signed = kf.signed_scope(tmp_path)
+    with kf.running() as daemon:
+        daemon.stopping.set()
+        found = kf.ask(kf.submit(signed, kf.calls(2), kf.operator_token()))
+        assert refused(found) == ["stopping"] and found["admitted"] == []
+        assert daemon.commit.unfinished_engagements() == []

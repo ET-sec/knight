@@ -14,12 +14,17 @@ Then the token, the verb and presence go through `Tokens.check`, and only `submi
 client may ask is refused `wrong_socket`. A submission goes to `admission.submit`, which refuses more than 10,000
 calls before it checks one.
 
+Once knightd is stopping (`stopping`, its stop event), a submission is refused `stopping` before it is read further,
+so no call is admitted that the stopping pump would leave behind. Each accepted connection is counted (`accepted`),
+so knightd's idle clock starts again at a client served whole between two of its polls.
+
 Every answer has the same three fields as admission's: `{"admitted": [...], "sub_id": ..., "refused": [...]}`; a
 refusal the intake makes itself has `index` None.
 
 `Client` is the other end, for the `knight` command. It finds knightd by its lock: `run/knightd.pid` locked by a
-process means knightd runs, and the file names its pid. It asks for that lock shared and without waiting, and lets it
-go at once, so it never holds a lock knightd wants for longer than that one call. On each connection it reads the
+process means knightd runs, and the file names its pid. It asks who holds that lock without taking it (`locked`):
+`fcntl` F_GETLK on macOS, which sees a `flock` lock, and the kernel's lock table, `/proc/locks`, on Linux, where it
+does not. So a client never holds a lock a starting knightd wants. On each connection it reads the
 server's peer first (`tokens.peer`), and sends nothing, the operator token least of all, unless the server is this
 user and the very process the lock file names. When the lock is held and a socket takes no connection or gives no
 answer for `HUNG_SECONDS`, it says knightd hung, since `knight halt` still works without knightd. It reads the
@@ -34,6 +39,7 @@ import os
 import socket
 import stat
 import struct
+import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -56,6 +62,9 @@ POLL_SECONDS: float = 0.25
 THREAD = "knightd-intake"
 # knightd's lock file in the run folder (knightd.py `PID_FILE`), which a client reads to find it.
 PID_FILE = "knightd.pid"
+# macOS's struct flock: l_start, l_len (off_t), l_pid (pid_t), l_type, l_whence (short).
+DARWIN_FLOCK = struct.Struct("qqihh")
+PROC_LOCKS = Path("/proc/locks")
 # How long a client waits for knightd to take its connection and answer, before it says knightd hung.
 HUNG_SECONDS: float = 2
 # How long a client waits for the answer to a submission, which admission checks call by call before it answers.
@@ -178,11 +187,16 @@ class Intake:
 
     thread_name = THREAD
 
-    def __init__(self, listener: socket.socket, path: Path, held: tokens.Tokens, commit: CommitService) -> None:
+    def __init__(self, listener: socket.socket, path: Path, held: tokens.Tokens, commit: CommitService,
+                 stopping: threading.Event | None = None) -> None:
         self.listener = listener
         self.path = path
         self.tokens = held
         self.commit = commit
+        # knightd's stop event: once it is set, no submission is taken.
+        self.stopping = stopping or threading.Event()
+        # Connections accepted so far; knightd reads it to tell a client came and went between two polls.
+        self.accepted = 0
         self._stop = threading.Event()
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self._lock = threading.Lock()
@@ -223,6 +237,7 @@ class Intake:
             thread = threading.Thread(target=self._serve, args=(conn,), name=f"{self.thread_name}-connection")
             with self._lock:
                 self._open.add(thread)
+                self.accepted += 1
             thread.start()
 
     def _serve(self, conn: socket.socket) -> None:
@@ -275,6 +290,8 @@ class Intake:
         if request["verb"] != "submit":
             return refusal("wrong_socket", f"{request['verb']} is asked on {CONTROL_SOCKET}; {INTAKE_SOCKET} takes "
                            "submissions only")
+        if self.stopping.is_set():
+            return refusal("stopping", "knightd is stopping and takes no submission; submit again once it is started")
         submission = {key: value for key, value in request.items() if key not in ENVELOPE}
         try:
             return admission.submit(submission, {"kind": kind, "pid": pid}, self.commit)
@@ -292,6 +309,28 @@ class Hung(ClientError):
     def __init__(self, pid: int) -> None:
         self.pid = pid
         super().__init__(f"knightd hung (pid {pid}); knight halt still works")
+
+
+def flock_held(table: str, dev: int, ino: int) -> bool:
+    """Whether the kernel's lock table (`/proc/locks`, Linux) holds an `flock` lock on the file at (`dev`, `ino`). A
+    line with `->` is a process waiting for a lock, which holds none."""
+    key = f"{os.major(dev):02x}:{os.minor(dev):02x}:{ino}"
+    for line in table.splitlines():
+        fields = line.split()
+        if "->" not in fields and len(fields) >= 6 and fields[1] == "FLOCK" and fields[5] == key:
+            return True
+    return False
+
+
+def locked(fd: int, found: os.stat_result) -> bool:
+    """Whether a process holds an `flock` lock on the open file `fd`, asked without taking a lock."""
+    if sys.platform == "darwin":
+        asked = DARWIN_FLOCK.pack(0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        answer = fcntl.fcntl(fd, fcntl.F_GETLK, asked)
+        return bool(DARWIN_FLOCK.unpack(answer)[3] != fcntl.F_UNLCK)
+    if sys.platform.startswith("linux"):
+        return flock_held(PROC_LOCKS.read_text(encoding="ascii", errors="replace"), found.st_dev, found.st_ino)
+    raise ClientError(f"knightd's lock cannot be read on {sys.platform}; Knight runs on macOS and Linux")
 
 
 def _named_pid(raw: bytes) -> int | None:
@@ -338,14 +377,15 @@ class Client:
             if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid():
                 raise ClientError(f"{path} is not a file this user owns")
             try:
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                pid = _named_pid(os.pread(fd, 4096, 0))
-                if pid is None:
-                    raise ClientError(f"knightd holds its lock {path} and has not named its pid there yet") from None
-                return pid
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return None
+                held = locked(fd, found)
+            except OSError as exc:
+                raise ClientError(f"cannot read who holds knightd's lock {path}: {exc}") from exc
+            if not held:
+                return None
+            pid = _named_pid(os.pread(fd, 4096, 0))
+            if pid is None:
+                raise ClientError(f"knightd holds its lock {path} and has not named its pid there yet")
+            return pid
         finally:
             os.close(fd)
 

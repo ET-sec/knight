@@ -28,6 +28,7 @@ from pathlib import Path
 import pytest
 
 import knight
+import knightd_fixtures as kf
 from knight import audit, commitsvc, knightd, paths, queuestore
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
@@ -281,3 +282,38 @@ def test_the_process_start_time_of_a_process_that_is_gone_is_none():
     child.wait(timeout=60)
     assert knightd.process_started(child.pid) is None
     assert knightd.process_started(os.getpid()) == knightd.process_started(os.getpid())
+
+
+def test_a_connection_between_two_polls_keeps_knightd_from_idling_out(monkeypatch, capsys):
+    """A client served whole between two polls leaves no open connection at either; its accept alone counts. The
+    clock is the test's, so the order is fixed: the request lands past the idle time, and knightd stays."""
+    clock = [0.0]
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 10)
+    monkeypatch.setattr(knightd, "POLL_SECONDS", 0.01)
+    daemon = knightd.start()
+    try:
+        monkeypatch.setattr(knightd, "time", type("Clock", (), {"monotonic": staticmethod(lambda: clock[0])}))
+        ticks: list[float] = []
+
+        def poll() -> None:
+            ticks.append(clock[0])
+            if len(ticks) == 1:
+                clock[0] = 12.0
+                found = kf.ask({"verb": "status", "token": kf.operator_token()}, kf.control_path())
+                assert found["refused"] == []
+                deadline = time.perf_counter() + 10
+                while daemon.connections:
+                    assert time.perf_counter() < deadline
+                    time.sleep(0.01)
+            elif len(ticks) == 2:
+                clock[0] = 21.0
+            else:
+                daemon.stopping.set()
+
+        monkeypatch.setattr(daemon, "poll", poll)
+        assert daemon.serve() == 0
+    finally:
+        daemon.close()
+    assert len(ticks) == 3
+    err = capsys.readouterr().err
+    assert "idle" not in err and "a signal asked it to stop" in err

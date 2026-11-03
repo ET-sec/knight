@@ -312,14 +312,25 @@ class Daemon:
     def signalled(self, signum: int, frame: FrameType | None) -> None:
         self.stop.signalled(signum, frame)
 
+    @property
+    def accepted(self) -> int:
+        """Connections accepted so far, on either socket."""
+        return self.intake.accepted + self.control.accepted
+
     def serve(self) -> int:
-        """Wait until a signal asks knightd to stop or it has been idle `IDLE_SECONDS`; return the exit status, 0."""
+        """Wait until a signal asks knightd to stop or it has been idle `IDLE_SECONDS`; return the exit status, 0. A
+        connection accepted since the last poll counts as one open then, so a client served whole between two polls
+        starts the idle time again. Once idle, the stop event is set, so no submission is taken while it closes."""
         idle_since = time.monotonic()
+        seen = self.accepted
         while not self.stopping.wait(POLL_SECONDS):
             self.poll()
-            if self.connections or self.commit.unfinished_engagements():
+            accepted = self.accepted
+            came, seen = accepted != seen, accepted
+            if self.connections or came or self.commit.unfinished_engagements():
                 idle_since = time.monotonic()
             elif time.monotonic() - idle_since >= IDLE_SECONDS:
+                self.stopping.set()
                 print(f"knightd: idle for {IDLE_SECONDS:g} seconds, with no unfinished call and no connection; "
                       "it exits", file=sys.stderr)
                 return 0
@@ -329,7 +340,8 @@ class Daemon:
     def close(self) -> None:
         """Stop the pump, which lets each running call finish and be recorded, stop taking connections on either
         socket, let each open one end and close the sockets, stop the commit service, take the token file away, then
-        let the lock go."""
+        let the lock go. The stop event is set first, so no submission is taken from here on."""
+        self.stopping.set()
         try:
             try:
                 try:
@@ -482,6 +494,7 @@ def start(stop: Stop | None = None) -> Daemon:
     """Check the run folder, take the lock, bind the sockets, start the commit service, which takes a new epoch,
     settle and pause what a dead knightd left (`recover`), write the epoch's operator token, hold every engagement a
     pause flag names, serve the control socket, start taking submissions, then start the pump."""
+    stop = stop or Stop()
     folder = run_dir()
     held = lock(folder)
     bound: list[tuple[socket.socket, Path]] = []
@@ -508,7 +521,7 @@ def start(stop: Stop | None = None) -> Daemon:
                                 unrecovered=unrecovered)
         steer.poll()
         steer.start()
-        server = intake.Intake(bound[0][0], bound[0][1], held_tokens, commit)
+        server = intake.Intake(bound[0][0], bound[0][1], held_tokens, commit, stop.event)
         server.start()
         runner = pump.Pump(commit, steer.holds)
         runner.start()
@@ -527,7 +540,7 @@ def start(stop: Stop | None = None) -> Daemon:
         finally:
             held.release()
         raise
-    return Daemon(held, commit, stop or Stop(), held_tokens, server, steer, runner)
+    return Daemon(held, commit, stop, held_tokens, server, steer, runner)
 
 
 def _take_signals(stop: Stop) -> dict[int, Any]:
