@@ -35,6 +35,7 @@ Acronyms: Open Policy Agent (OPA), OpenPGP (the Open Pretty Good Privacy standar
 from __future__ import annotations
 
 import base64
+import contextlib
 import binascii
 import datetime
 import errno
@@ -1698,6 +1699,11 @@ def _live_credentials(entries: list[dict[str, Any]], now: datetime.datetime) -> 
 # row, its machine lock row and its image stay as they were, and the next tool is installed. Nothing is ever removed:
 # the previous image of a tool stays on the daemon beside the new one.
 #
+# An install holds INSTALL_LOCK alone (exclusive) from before its consent check to its last record, every build
+# included, and each call (run.execute) holds it shared for its whole run (`call_hold`): a call waits while an install
+# runs, and an install refuses while a call runs, as it refuses open work and a live run credential (`in_use`), which
+# it checks again under the lock after the consent.
+#
 # The manifest and the machine lock move together through an install record, `install_record_path`: the new contents
 # of both are written to it first, then each file is replaced, then the record is removed. A reader that finds the
 # record reads both from it (`manifest`, `machine_lock`), so an install cut off at any point leaves the two as they
@@ -1854,8 +1860,9 @@ def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
 
     A result is the manifest row with "status": "installed", or the tool, version, stage (one of STAGES) and reason
     with "status": "failed" and "not_installable": True when the consent screen already said the install refuses it.
-    Raises ConsentError, having installed nothing, when another install is running, `consented` refuses `entry`, a
-    tool may be in use (`in_use`), or the checkout's trust table or catalog cannot be read.
+    Raises ConsentError, having installed nothing, when another install or a call is running (`call_hold`),
+    `consented` refuses `entry`, a tool may be in use (`in_use`), or the checkout's trust table or catalog cannot be
+    read.
     """
     from knight import paths
 
@@ -1865,8 +1872,8 @@ def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ConsentError("another knight tools install is running, so this one installs nothing; wait for it "
-                               "to finish") from exc
+            raise ConsentError("another knight tools install or a call is running, so this one installs nothing; "
+                               "wait for it to finish") from exc
         _settle()
         consented(entry, root)
         busy = in_use()
@@ -1879,6 +1886,22 @@ def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
         except (TrustRootError, LockError) as exc:
             raise ConsentError(f"the checkout's tools cannot be read, so nothing is installed: {exc}") from exc
         return [_install_one(tool, folder_of, rows, repo, docker, today) for tool in entry["data"]["tools"]]
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def call_hold() -> Iterator[None]:
+    """Hold INSTALL_LOCK shared for a call's whole run (run.execute): wait first while knight tools install holds it, so
+    a call never reads a manifest an install is about to replace or runs an image it is building, and keep any install
+    from starting until the call returns."""
+    from knight import paths
+
+    folder = paths.private_dir(machine_lock_path().parent)
+    fd = os.open(folder / INSTALL_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
     finally:
         os.close(fd)
 

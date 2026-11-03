@@ -6453,3 +6453,30 @@ def test_the_refusal_comes_before_any_claim_or_spend(verified, home, docker, mon
     ran = run.execute(dict(call), verified[0], verified[2], approval_doc=signed)
     assert ran.status == "done", ran.reasons
     assert len(_claims()) == len(_spends()) == 1
+
+
+@needs_opa
+def test_a_call_waits_while_knight_tools_install_runs(verified, home, docker):
+    # knight tools install holds supply.INSTALL_LOCK across every build; a call takes it shared
+    # for its whole run, so it waits for the install to finish before it reads the manifest or claims anything, and
+    # an install never starts while a call runs.
+    import fcntl
+
+    folder = run.paths.private_dir(run.supply.machine_lock_path().parent)
+    fd = os.open(folder / run.supply.INSTALL_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    seen = []
+
+    def finish_install():
+        seen.append((_claims(), list(docker.calls)))
+        os.close(fd)
+
+    timer = threading.Timer(1.0, finish_install)
+    timer.start()
+    try:
+        result = run.execute(dict(SCAN), verified[0], verified[2])
+    finally:
+        timer.join()
+    assert seen == [([], [])]
+    assert result.status == "done", result.reasons
+

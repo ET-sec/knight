@@ -982,7 +982,9 @@ def execute(
     # containers' names and labels all name it, and a call refused before its commit names one too. The call's lease
     # (reconcile.lease) is held from here until the call returns, so knight reconcile leaves the call alone while this
     # process lives and may settle it once the process has died. A dry run, which writes nothing, takes no lease, and
-    # neither does a call whose engagement cannot name a folder, which _execute refuses before any entry.
+    # neither does a call whose engagement cannot name a folder, which _execute refuses before any entry. Any other call
+    # holds the install lock shared for its whole run (supply.call_hold): it waits while knight tools install runs, and
+    # no install starts until it returns.
     if call_id is None:
         call_id = secrets.token_hex(16)
     elif not isinstance(call_id, str) or not re.fullmatch(r"[0-9a-f]{32}", call_id):
@@ -990,7 +992,7 @@ def execute(
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if dry_run or not isinstance(engagement, str) or not paths.safe_id(engagement):
         return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id)
-    with reconcile.lease(engagement, call_id):
+    with supply.call_hold(), reconcile.lease(engagement, call_id):
         return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id)
 
 

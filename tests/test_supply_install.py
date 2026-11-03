@@ -365,3 +365,44 @@ def test_manifest_and_machine_lock_move_together_or_not_at_all(repo, store, monk
     install(repo)
     assert set(supply.manifest()) == set(supply.machine_lock()) == set(FOLDERS)
     assert not (supply.machine_lock_path().parent / "install.json").exists()
+
+
+# --- an install and the calls around it -------------------------------------------------------
+
+
+def _hold_install_lock(how: int) -> int:
+    import fcntl
+
+    folder = paths.private_dir(supply.machine_lock_path().parent)
+    fd = os.open(folder / supply.INSTALL_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, how | fcntl.LOCK_NB)
+    return fd
+
+
+def test_work_that_opens_after_the_consent_refuses_the_install(repo, store):
+    # The consent is given, then a call starts in an engagement before the install takes its lock: the install
+    # checks in_use again under the lock and installs nothing.
+    given = consent(repo)
+    daemon = {"name": "lanes", "host": "unix:///tmp/test.sock", "id": "test-daemon"}
+    from knight import audit
+
+    audit.append("eng-open", "call_started", {"run_id": "r1", "daemon": daemon})
+    with pytest.raises(supply.ConsentError, match="a tool may be in use.*engagement eng-open has open work"):
+        supply.install(given, repo, docker=daemons.lanes())
+    assert store.built() == [] and supply.manifest() == {} and install_entries() == []
+
+
+@pytest.mark.parametrize("held_by", ["install", "call"])
+def test_an_install_refuses_while_another_install_or_a_call_holds_the_install_lock(repo, store, held_by):
+    import fcntl
+
+    given = consent(repo)
+    fd = _hold_install_lock(fcntl.LOCK_EX if held_by == "install" else fcntl.LOCK_SH)
+    try:
+        with pytest.raises(supply.ConsentError, match="another knight tools install or a call is running"):
+            supply.install(given, repo, docker=daemons.lanes())
+    finally:
+        os.close(fd)
+    assert store.built() == [] and supply.manifest() == {} and install_entries() == []
+    # Once it is let go, the same consent installs.
+    assert {r["status"] for r in supply.install(given, repo, docker=daemons.lanes())} == {"installed"}
