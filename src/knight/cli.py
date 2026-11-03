@@ -17,12 +17,17 @@ with `knight reconcile`, reading the audit chain with `knight
 audit verify`, `show`, `decisions` and `attempts`, and the osint lane's
 passive lookups with `knight osint run`, `list` and `queries`. Only `knight
 run`, `knight verify` and `knight osint run` start a container.
+
+`knight run --detach` hands a calls file to knightd, the daemon of this Knight home, starting it when none runs;
+`knight status` reads the queue knightd keeps, read only, and `knight pause` and `knight continue` steer an
+engagement's place in it.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import functools
 import hashlib
 import ipaddress
 import json
@@ -30,8 +35,12 @@ import os
 import secrets
 import shlex
 import signal
+import stat
+import subprocess
 import sys
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +48,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, paths, plan, profile, ranges, reconcile, records, report, run, sarif, scope, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, control, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, intake, knightd, lab, notes, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, scope, tokens, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -553,6 +562,8 @@ def _load_calls(path: Path) -> list[dict]:
 
 
 def _run(args: argparse.Namespace) -> int:
+    if getattr(args, "detach", False):
+        return _detach(args)
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if args.calls and (args.call or args.dry_run or args.approval):
         raise run.RunError("--calls runs a batch; --call, --approval and --dry-run are for one call")
@@ -831,6 +842,264 @@ def _reconcile(args: argparse.Namespace) -> int:
             print(f"nothing to settle in {args.engagement}: no open call whose process has ended, and no orphaned container")
     # Exit 1 says something is still open or unconfirmed: a live call, a daemon that did not answer, an old start.
     return 1 if report["left"] else 0
+
+
+# What `knight run --detach` refuses: each is for a call run in the foreground. knightd keeps no ledger of its own.
+DETACH_REFUSES = (("call", "--call"), ("dry_run", "--dry-run"), ("approval", "--approval"),
+                  ("allow_rootful", "--allow-rootful"), ("ledger", "--ledger"))
+# Where a knightd the command starts writes what it prints, in its run folder.
+KNIGHTD_LOG = "knightd.log"
+# How long the command waits for a knightd it started to answer.
+KNIGHTD_START_SECONDS: float = 5
+# How many of an engagement's waiting calls `knight status` lists.
+STATUS_ROWS = 50
+
+
+def _knightd_errors(func: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
+    """Print a knightd command's refusal as `main` prints the others, and exit 2."""
+
+    @functools.wraps(func)
+    def refused(args: argparse.Namespace) -> int:
+        try:
+            return func(args)
+        except (intake.ClientError, knightd.KnightdError, control.ControlError, queuestore.QueueError, tokens.TokenError,
+                OSError) as exc:
+            print(f"refuse: {t(exc)}", file=sys.stderr)
+            return 2
+
+    return refused
+
+
+def _knightd_client(folder: Path | None = None) -> intake.Client:
+    return intake.Client(folder or paths.home() / "run")
+
+
+def _start_knightd() -> int:
+    """The pid of the knightd of this Knight home, once it answers; when none holds the lock, one is started first:
+    `python -m knight.knightd` in the environment `knightd.clean_env` builds, in a session of its own, reading
+    /dev/null and writing to `run/knightd.log`."""
+    client = _knightd_client(knightd.run_dir())
+    pid = client.holder()
+    if pid is not None:
+        return pid
+    folder = client.folder
+    log = folder / KNIGHTD_LOG
+    fd = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid():
+            raise knightd.KnightdError(f"{log} is not a file this user owns")
+        os.fchmod(fd, 0o600)
+        started = subprocess.Popen([sys.executable, "-m", "knight.knightd"], env=knightd.clean_env(paths.home()),
+                                   cwd=str(folder), stdin=subprocess.DEVNULL, stdout=fd, stderr=fd,
+                                   start_new_session=True)
+    finally:
+        os.close(fd)
+    deadline = time.monotonic() + KNIGHTD_START_SECONDS
+    while True:
+        try:
+            pid = client.holder()
+        except intake.ClientError:
+            pid = None
+        if pid is not None and all((folder / name).is_socket() for name in (intake.INTAKE_SOCKET, intake.CONTROL_SOCKET)):
+            left = deadline - time.monotonic()
+            try:
+                client.ask(intake.CONTROL_SOCKET, {"verb": "status"}, seconds=max(left, intake.HUNG_SECONDS))
+            except intake.Hung:
+                raise intake.ClientError(f"knightd (pid {pid}) did not answer within {KNIGHTD_START_SECONDS:g} seconds "
+                                         f"of its start; {log} says why, and knight halt still works") from None
+            return pid
+        code = started.poll()
+        if code is not None and pid is None:
+            raise intake.ClientError(f"knightd exited with status {code} before it answered; {log} says why")
+        if time.monotonic() >= deadline:
+            raise intake.ClientError(f"knightd (pid {started.pid}) did not open its sockets within "
+                                     f"{KNIGHTD_START_SECONDS:g} seconds; {log} says why")
+        time.sleep(intake.RETRY_SECONDS)
+
+
+def _refusals(answer: dict[str, Any]) -> list[str]:
+    """Each refusal in knightd's answer as one line naming its reason code."""
+    found = answer.get("refused")
+    lines = []
+    for r in found if isinstance(found, list) else []:
+        if isinstance(r, dict):
+            where = f" (call {r['index']})" if type(r.get("index")) is int else ""
+            lines.append(f"{t(str(r.get('reason_code')))}{where}: {t(str(r.get('reason')))}")
+    return lines
+
+
+@_knightd_errors
+def _detach(args: argparse.Namespace) -> int:
+    """Hand the calls file to knightd, starting it when none runs; exit 0 when it is admitted whole, 2 when refused."""
+    given = [flag for attr, flag in DETACH_REFUSES if getattr(args, attr)]
+    if given:
+        raise run.RunError(f"--detach hands a calls file to knightd, and {', '.join(given)} "
+                           f"{'is' if len(given) == 1 else 'are'} for knight run in the foreground")
+    if not args.calls:
+        raise run.RunError("--detach takes a calls file through --calls")
+    calls = _load_calls(Path(args.calls))
+    request: dict[str, Any] = {"verb": "submit", "scope": os.path.abspath(args.scope), "pub": os.path.abspath(args.pub),
+                               "calls": calls, "workers": args.workers, "per_target": args.per_target}
+    if args.batch:
+        request["batch"] = os.path.abspath(args.batch)
+    pid = _start_knightd()
+    client = _knightd_client()
+    # The control socket answers at once whatever the intake is reading, so a silence there is a hung knightd.
+    client.ask(intake.CONTROL_SOCKET, {"verb": "status"})
+    answer = client.ask(intake.INTAKE_SOCKET, request, operator=True, seconds=intake.SUBMIT_SECONDS)
+    refused = _refusals(answer)
+    admitted = answer.get("admitted")
+    if refused or not isinstance(admitted, list) or not admitted:
+        print(f"knightd (pid {pid}) refused the submission whole; no call of it is queued", file=sys.stderr)
+        for line in refused:
+            print(f"  - {line}", file=sys.stderr)
+        return 2
+    run_ids = sorted({c["run_id"] for c in calls if isinstance(c.get("run_id"), str)})
+    engagement = str(calls[0].get("engagement"))
+    print(f"submitted {t(str(answer.get('sub_id')))} to knightd (pid {pid})")
+    print(f"run ids: {', '.join(t(r) for r in run_ids)}")
+    print(f"admitted {len(admitted)} calls of {len(calls)}, queued; knight status {t(engagement)} shows them")
+    return 0
+
+
+def _knightd_state() -> tuple[str, dict[str, str]]:
+    """What `knight status` says of knightd, and the engagements a running knightd holds, each with its reason."""
+    client = _knightd_client()
+    try:
+        pid = client.holder()
+        if pid is None:
+            return "down", {}
+        found = client.ask(intake.CONTROL_SOCKET, {"verb": "status"})
+    except intake.ClientError as exc:
+        if isinstance(exc, intake.Hung):
+            return f"hung (pid {exc.pid}); knight halt still works", {}
+        return f"not checked: {exc}", {}
+    held = found.get("paused")
+    holds = {str(k): str(v) for k, v in held.items()} if isinstance(held, dict) else {}
+    return f"running, pid {found.get('pid')}, epoch {found.get('epoch')}", holds
+
+
+def _flagged() -> list[str]:
+    """The engagements a pause flag names."""
+    folder = control.pause_folder()
+    if not folder.is_dir():
+        return []
+    names = (e.name[: -len(control.SUFFIX)] for e in folder.iterdir()
+             if e.name.endswith(control.SUFFIX) and not e.name.startswith("."))
+    return [n for n in names if paths.safe_id(n)]
+
+
+def _pause_state(engagement: str, holds: dict[str, str]) -> str:
+    try:
+        flag = control.read_pause(engagement)
+    except control.ControlError:
+        return "paused (its flag cannot be read; knight continue clears it)"
+    if flag is not None:
+        return f"paused ({flag['reason']})"
+    if engagement in holds:
+        return f"held by knightd ({holds[engagement]})"
+    return "not paused"
+
+
+@_knightd_errors
+def _status(args: argparse.Namespace) -> int:
+    """knightd's state, then each engagement's pause, its counts by state and its waiting calls, from queue.db read
+    only, so it works with knightd down."""
+    if args.engagement is not None:
+        control.pause_path(args.engagement)
+    state, holds = _knightd_state()
+    print(f"knightd: {t(state)}")
+    path = queuestore.queue_path()
+    store = queuestore.SqliteQueue(path) if path.exists() else None
+    try:
+        if store is None:
+            print("no queue yet: nothing has been submitted to knightd on this Knight home")
+        if args.engagement is not None:
+            names = [args.engagement]
+        else:
+            names = sorted({*(store.unfinished_engagements() if store else []), *_flagged(), *holds})
+            if not names and store is not None:
+                print("no engagement has a call waiting or a pause")
+        for name in names:
+            print(f"{t(name)}: {t(_pause_state(name, holds))}")
+            if store is None:
+                continue
+            print("  " + ", ".join(f"{n} {state}" for state, n in store.counts(name).items()))
+            rows = store.rows(name, queuestore.UNFINISHED)
+            if rows:
+                print(f"  {'call':<8}  {'rank':>5}  {'lane':<8}  {'tool':<12}  {'state':<8}  wait")
+            for row in rows[:STATUS_ROWS]:
+                rank = "-" if row.rank is None else str(row.rank)
+                print(f"  {t(row.call_id[:8]):<8}  {rank:>5}  {t(row.lane):<8}  {t(row.tool):<12}  {t(row.state):<8}  "
+                      f"{t(row.wait_reason or '-')}")
+            if len(rows) > STATUS_ROWS:
+                print(f"  and {len(rows) - STATUS_ROWS} more waiting calls")
+    finally:
+        if store is not None:
+            store.close()
+    return 0
+
+
+@_knightd_errors
+def _pause(args: argparse.Namespace) -> int:
+    """Write the engagement's pause flag, which holds it whether knightd runs or not, then tell knightd when it runs."""
+    engagement = args.engagement
+    try:
+        flag = control.read_pause(engagement)
+    except control.ControlError:
+        # A flag that cannot be read is written over with one that can, and stays a pause either way.
+        flag = None
+    if flag is None:
+        flag = control.write_pause(engagement, control.DEFAULT_REASON, "operator", os.getpid())
+        print(f"paused {t(engagement)}: its flag is written")
+    else:
+        print(f"{t(engagement)} was paused already ({t(flag['reason'])}); its flag is kept")
+    client = _knightd_client()
+    try:
+        pid = client.holder()
+        if pid is None:
+            print(f"knightd is not running; the flag holds {t(engagement)}, and knightd records the pause when it starts")
+            return 0
+        answer = client.ask(intake.CONTROL_SOCKET, {"verb": "pause", "engagement": engagement}, operator=True)
+    except intake.ClientError as exc:
+        print(f"warning: knightd was not told ({t(exc)}); the flag holds {t(engagement)} once knightd reads it",
+              file=sys.stderr)
+        return 1
+    refused = _refusals(answer)
+    if refused:
+        print(f"warning: knightd (pid {pid}) was not told; the flag holds {t(engagement)} once knightd reads it",
+              file=sys.stderr)
+        for line in refused:
+            print(f"  - {line}", file=sys.stderr)
+        return 1
+    print(f"knightd (pid {pid}) holds {t(engagement)}: no new call of it starts, and running ones finish")
+    return 0
+
+
+@_knightd_errors
+def _continue(args: argparse.Namespace) -> int:
+    """Let knightd start a paused engagement's calls again, once a person at the terminal confirms it."""
+    engagement = args.engagement
+    control.pause_path(engagement)
+    if not _at_a_terminal():
+        print("refuse: knight continue lets queued calls start again, so it needs you at a terminal: run it where "
+              "standard input and standard output are one", file=sys.stderr)
+        return 2
+    if not _confirm(f"Let knightd start the queued calls of {t(engagement)} again?"):
+        print(f"not continued; {t(engagement)} stays paused")
+        return 1
+    _start_knightd()
+    answer = _knightd_client().ask(intake.CONTROL_SOCKET, {"verb": "continue", "engagement": engagement,
+                                                           "presence": tokens.TERMINAL}, operator=True)
+    refused = _refusals(answer)
+    if refused:
+        print(f"refuse: {t(engagement)} stays paused", file=sys.stderr)
+        for line in refused:
+            print(f"  - {line}", file=sys.stderr)
+        return 2
+    print(f"continued {t(engagement)}: knightd starts its queued calls again")
+    return 0
 
 
 def _resume(args: argparse.Namespace) -> int:
@@ -1673,6 +1942,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
     run_cmd.add_argument("--allow-rootful", action="store_true", help="run exploit or capture work on a rootful runtime; recorded in the run record")
     run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and exec_sha256 and the command, run nothing")
+    run_cmd.add_argument("--detach", action="store_true", help="hand the --calls file to knightd, starting it when none runs, and return once its calls are queued; knight status shows them")
     _passphrase_option(run_cmd)
     run_cmd.set_defaults(func=_run)
 
@@ -1814,6 +2084,18 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile_cmd.add_argument("engagement")
     reconcile_cmd.add_argument("--json", action="store_true", help="print what was done and what was left as JSON")
     reconcile_cmd.set_defaults(func=_reconcile)
+
+    status_cmd = sub.add_parser("status", help="show whether knightd runs, each engagement's pause and its calls waiting in the queue, read from queue.db without writing it")
+    status_cmd.add_argument("engagement", nargs="?")
+    status_cmd.set_defaults(func=_status)
+
+    pause_cmd = sub.add_parser("pause", help="pause an engagement: knightd starts no new call of it and lets running ones finish; works with knightd down")
+    pause_cmd.add_argument("engagement")
+    pause_cmd.set_defaults(func=_pause)
+
+    continue_cmd = sub.add_parser("continue", help="let knightd start a paused engagement's queued calls again, starting knightd when none runs; needs you at a terminal, and never lifts a halt")
+    continue_cmd.add_argument("engagement")
+    continue_cmd.set_defaults(func=_continue)
 
     resume_cmd = sub.add_parser("resume", help="lift a halt; needs the operator's key, and a passkey when the scope lists approvers")
     resume_cmd.add_argument("engagement")

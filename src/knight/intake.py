@@ -16,10 +16,19 @@ calls before it checks one.
 
 Every answer has the same three fields as admission's: `{"admitted": [...], "sub_id": ..., "refused": [...]}`; a
 refusal the intake makes itself has `index` None.
+
+`Client` is the other end, for the `knight` command. It finds knightd by its lock: `run/knightd.pid` locked by a
+process means knightd runs, and the file names its pid. It asks for that lock shared and without waiting, and lets it
+go at once, so it never holds a lock knightd wants for longer than that one call. On each connection it reads the
+server's peer first (`tokens.peer`), and sends nothing, the operator token least of all, unless the server is this
+user and the very process the lock file names. When the lock is held and a socket takes no connection or gives no
+answer for `HUNG_SECONDS`, it says knightd hung, since `knight halt` still works without knightd. It reads the
+operator token only from `run/operator.token`, and only once the server is checked.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import socket
@@ -31,7 +40,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from knight import admission, tokens
+from knight import admission, paths, tokens
 from knight.commitsvc import CommitService
 
 INTAKE_SOCKET = "knightd.sock"
@@ -45,6 +54,14 @@ HEADER = struct.Struct(">I")
 READ_SECONDS: float = 30
 POLL_SECONDS: float = 0.25
 THREAD = "knightd-intake"
+# knightd's lock file in the run folder (knightd.py `PID_FILE`), which a client reads to find it.
+PID_FILE = "knightd.pid"
+# How long a client waits for knightd to take its connection and answer, before it says knightd hung.
+HUNG_SECONDS: float = 2
+# How long a client waits for the answer to a submission, which admission checks call by call before it answers.
+SUBMIT_SECONDS: float = 120
+# How often a client tries a socket again while knightd has not taken the connection.
+RETRY_SECONDS: float = 0.05
 # What a request carries for the intake alone; the rest is the submission.
 ENVELOPE = ("verb", "token", "presence")
 
@@ -263,3 +280,159 @@ class Intake:
             return admission.submit(submission, {"kind": kind, "pid": pid}, self.commit)
         except Exception as exc:  # noqa: BLE001 - the client is answered whatever went wrong inside knightd
             return refusal("knightd_error", f"knightd could not take the submission: {type(exc).__name__}: {exc}")
+
+
+class ClientError(Exception):
+    pass
+
+
+class Hung(ClientError):
+    """knightd holds its lock and its socket stays silent."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        super().__init__(f"knightd hung (pid {pid}); knight halt still works")
+
+
+def _named_pid(raw: bytes) -> int | None:
+    try:
+        found = json.loads(raw or b"null")
+    except ValueError:
+        return None
+    pid = found.get("pid") if isinstance(found, dict) else None
+    return pid if type(pid) is int and pid > 0 else None
+
+
+class Client:
+    """A client of the knightd of one run folder: it finds knightd by its lock, checks that each socket's server is
+    the lock holder, sends one request and reads the answer."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = Path(folder)
+
+    def _folder_ready(self) -> bool:
+        """False when there is no run folder yet; ClientError when it is not a folder this user alone can write."""
+        try:
+            found = os.lstat(self.folder)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid() or paths.shared(self.folder):
+            raise ClientError(f"{self.folder} is not a folder only this user can write, so no knightd found there is "
+                              "trusted")
+        return True
+
+    def holder(self) -> int | None:
+        """The pid of the knightd that holds this run folder's lock; None when no process holds it. ClientError when
+        the lock file is not one this user owns, or its holder has not written its pid yet."""
+        if not self._folder_ready():
+            return None
+        path = self.folder / PID_FILE
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ClientError(f"cannot open knightd's lock file {path}: {exc}") from exc
+        try:
+            found = os.fstat(fd)
+            if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid():
+                raise ClientError(f"{path} is not a file this user owns")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pid = _named_pid(os.pread(fd, 4096, 0))
+                if pid is None:
+                    raise ClientError(f"knightd holds its lock {path} and has not named its pid there yet") from None
+                return pid
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return None
+        finally:
+            os.close(fd)
+
+    def operator_token(self) -> str:
+        """This epoch's operator token, from `run/operator.token`, owner-only."""
+        path = self.folder / tokens.TOKEN_FILE
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            raise ClientError(f"cannot read the operator token {path}: {exc}") from exc
+        try:
+            found = os.fstat(fd)
+            if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid() or stat.S_IMODE(found.st_mode) & 0o077:
+                raise ClientError(f"{path} is not a file only this user can read, so its token is not used")
+            raw = os.read(fd, 4 * tokens.TOKEN_BYTES).decode("ascii", "replace").strip()
+        finally:
+            os.close(fd)
+        if len(raw) != 2 * tokens.TOKEN_BYTES or any(c not in "0123456789abcdef" for c in raw):
+            raise ClientError(f"{path} does not hold an operator token")
+        return raw
+
+    def _connect(self, path: Path, pid: int) -> socket.socket:
+        deadline = time.monotonic() + HUNG_SECONDS
+        while True:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(max(deadline - time.monotonic(), RETRY_SECONDS))
+                sock.connect(str(path))
+                return sock
+            except OSError:
+                sock.close()
+                if time.monotonic() >= deadline:
+                    raise Hung(pid) from None
+            time.sleep(RETRY_SECONDS)
+
+    def _receive(self, sock: socket.socket, size: int, deadline: float, pid: int) -> bytes:
+        got = bytearray()
+        while len(got) < size:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise Hung(pid)
+            sock.settimeout(left)
+            try:
+                chunk = sock.recv(min(size - len(got), 1 << 20))
+            except TimeoutError:
+                raise Hung(pid) from None
+            if not chunk:
+                raise ClientError(f"knightd (pid {pid}) closed the connection after {len(got)} of {size} bytes")
+            got += chunk
+        return bytes(got)
+
+    def ask(self, name: str, request: dict[str, Any], operator: bool = False,
+            seconds: float = HUNG_SECONDS) -> dict[str, Any]:
+        """Send `request` to the socket `name` of the knightd holding the lock and return its answer, waiting at most
+        `seconds` for it. With `operator`, the request carries the operator token, read once the server is checked."""
+        pid = self.holder()
+        if pid is None:
+            raise ClientError("knightd is not running on this Knight home")
+        path = self.folder / name
+        sock = self._connect(path, pid)
+        try:
+            try:
+                uid, peer_pid = tokens.peer(sock)
+            except (tokens.TokenError, OSError) as exc:
+                raise ClientError(f"the server on {path} could not be checked ({exc}); nothing was sent") from None
+            if uid != os.geteuid() or peer_pid != pid:
+                raise ClientError(f"the server on {path} is pid {peer_pid} of user id {uid}, and the lock file "
+                                  f"{self.folder / PID_FILE} names pid {pid} of user id {os.geteuid()}; nothing was sent")
+            sent = dict(request, token=self.operator_token()) if operator else request
+            body = json.dumps(sent, sort_keys=True).encode("utf-8")
+            if len(body) > MAX_FRAME:
+                raise ClientError(f"a request is at most {MAX_FRAME} bytes, and this one is {len(body)}; nothing was sent")
+            deadline = time.monotonic() + seconds
+            sock.settimeout(seconds)
+            try:
+                sock.sendall(HEADER.pack(len(body)) + body)
+            except TimeoutError:
+                raise Hung(pid) from None
+            (size,) = HEADER.unpack(self._receive(sock, HEADER.size, deadline, pid))
+            if size > MAX_FRAME:
+                raise ClientError(f"knightd (pid {pid}) answered with {size} bytes, past {MAX_FRAME}")
+            try:
+                answer = json.loads(self._receive(sock, size, deadline, pid))
+            except ValueError as exc:
+                raise ClientError(f"knightd (pid {pid}) answered with something other than JSON: {exc}") from None
+            if not isinstance(answer, dict):
+                raise ClientError(f"knightd (pid {pid}) answered with something other than a JSON object")
+            return answer
+        finally:
+            sock.close()
