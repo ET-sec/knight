@@ -87,7 +87,7 @@ its guard is removed, its lease goes with the process, and knight reconcile
 closes its start. Knight makes no process group of its own for the docker
 commands it runs, so a signal sent to Knight alone never reaches a tool.
 
-A caller that keeps its own queue (knightd) can hand the batch four more
+A caller that keeps its own queue (knightd) can hand the batch five more
 things, each optional, and with none of them the run goes as described
 above. `call_ids` gives each call the id it runs under, in place of the one
 its lane would mint. `hold` is asked by each worker before it takes its next
@@ -102,6 +102,17 @@ since its worker asked just before it took the call. `on_take` is told the place
 call's lane or run stop is read, and `on_result` is told each taken call's
 result once its lane stop and the pause count are done. A hook that raises
 stops every worker, as a write that fails does.
+`pick`, a scheduler's choice, is asked by each worker once `hold` says go
+on, outside the guard, and may block: it returns the place of the call to
+take next, in place of the rank order, or None to take no more calls for
+that worker, so the calls no worker took are answered as not run. A place
+outside the batch or one already taken stops every worker, as a hook that
+raises does. A picked call goes the way of any taken call: `on_take`, its
+lane and run stops, its target's slot, which stays the backstop for a
+scheduler that named a call whose slot is busy, its lane stop and `hold`
+again after a wait for that slot, the decoy stop, the pause count and
+`on_result`. So a call picked in a lane a decoy stopped is refused for the
+lane and never run.
 
 This is the solo form of the team mode design, where runners on many
 machines pull jobs from one Postgres queue ordered by priority
@@ -182,6 +193,7 @@ def execute_many(
     hold: Callable[[], bool] | None = None,
     on_take: Callable[[int], None] | None = None,
     on_result: Callable[[int, run.Result | osint.Result], None] | None = None,
+    pick: Callable[[], int | None] | None = None,
 ) -> Results:
     """Run every call in priority order; results come back in the order the calls were given.
 
@@ -192,8 +204,9 @@ def execute_many(
     same, checked before the anchor is asked, else RunError. Each call's run.execute or osint.execute gets its
     id. `hold`, `on_take` and `on_result` are the caller's hooks (module docstring); a `hold` that blocks keeps its
     worker until it returns, an interrupt included, and one asked again by a call holding its slot keeps that slot
-    until it returns. `on_result` is told of a call handed back (`HeldBack`) as of any other. With all four None the
-    run is the one it always was.
+    until it returns. `on_result` is told of a call handed back (`HeldBack`) as of any other. `pick`, when given,
+    names the place of the call each worker takes next in place of the rank order, or None to take no more (module
+    docstring). With all five None the run is the one it always was.
     """
     if not 1 <= workers <= MAX_WORKERS:
         raise run.RunError(f"workers must be 1 to {MAX_WORKERS}")
@@ -393,15 +406,40 @@ def execute_many(
         stop = interrupted or paused
         return (stop[0] if stop else stopped.get(lane)), ("run_stopped" if stop else "lane_stopped")
 
+    # The places a pick hook has named, read and written under the guard.
+    picked: set[int] = set()
+
+    def take(chosen: object) -> int:
+        """The place a pick hook named, marked taken; one outside the batch or named before kills its worker."""
+        if type(chosen) is not int or not 0 <= chosen < len(calls) or chosen in picked:
+            raise run.RunError(f"pick named {chosen!r}, which is no call of the batch left to take")
+        picked.add(chosen)
+        return chosen
+
     def pull() -> None:
         while True:
             # The caller's hold, outside the guard, since it may block; False takes no more calls.
             if hold is not None and not hold():
                 return
-            with guard:
-                if not queue or died:
+            chosen: int | None = None
+            if pick is not None:
+                with guard:
+                    if died:
+                        return
+                # The caller's pick, outside the guard too, since it may block; None takes no more calls.
+                chosen = pick()
+                if chosen is None:
                     return
-                _, n = heapq.heappop(queue)
+            with guard:
+                if pick is None:
+                    if not queue or died:
+                        return
+                    _, n = heapq.heappop(queue)
+                else:
+                    # A worker died while this one waited on the pick: the call is not taken, and is answered not run.
+                    if died:
+                        return
+                    n = take(chosen)
                 lane = str(calls[n].get("lane", ""))
                 if on_take is None:
                     why, mark = stop_for(lane)

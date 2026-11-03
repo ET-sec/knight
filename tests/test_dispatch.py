@@ -1211,3 +1211,239 @@ def test_a_call_that_waited_for_its_slot_in_a_lane_a_decoy_stopped_is_refused_la
     assert not isinstance(third, dispatch.HeldBack)
     assert third.status == "refused" and third.failure_class == failure.of({"lane_stopped": True})
     assert third.reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
+
+
+# --- A pick hook names the call each worker takes next ------------------------------------------------
+# Each failed before its change: execute_many took no `pick` argument.
+
+
+class Picks:
+    """A pick hook that names the given places in turn, then None, noting each time it is asked. A place listed in
+    `after` is named only once `ready()` holds, so a test can order what two workers take."""
+
+    def __init__(self, order, events=None, after=(), ready=lambda: True):
+        self.order = list(order)
+        self.events = events if events is not None else []
+        self.after = set(after)
+        self.ready = ready
+        self.lock = threading.Lock()
+
+    def __call__(self):
+        with self.lock:
+            self.events.append("pick")
+            n = self.order.pop(0) if self.order else None
+        if n in self.after:
+            deadline = time.monotonic() + 5
+            while not self.ready():
+                assert time.monotonic() < deadline, "the picked call was never ready"
+                time.sleep(0.01)
+        return n
+
+
+def test_a_pick_hook_names_each_call_the_batch_takes_in_its_own_order(monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+    events: list = []
+
+    def hold():
+        events.append("hold")
+        return True
+
+    calls = [ranked("a.lab.test", 0, rank=1), ranked("b.lab.test", 1, rank=2), ranked("c.lab.test", 2), ranked("d.lab.test", 3, rank=4)]
+    results = dispatch.execute_many(calls, {}, Path("x"), workers=1, hold=hold, pick=Picks([3, 0, 2, 1], events), on_take=lambda n: events.append(("take", n)))
+    # The pick's order, never the rank heap's; results keep the given order.
+    assert rec.started == ["r3", "r0", "r2", "r1"]
+    assert [r.call["run_id"] for r in results] == ["r0", "r1", "r2", "r3"]
+    assert [r.status for r in results] == ["done"] * 4
+    # Asked after the hold and before the take, and once more to end the worker.
+    assert events == [e for n in (3, 0, 2, 1) for e in ("hold", "pick", ("take", n))] + ["hold", "pick"]
+
+
+@pytest.mark.parametrize("order", [[0, 0], [4], [-1], [True]], ids=["taken", "past_the_end", "negative", "bool"])
+def test_a_pick_that_returns_a_taken_or_unknown_index_kills_the_worker_and_refuses_the_rest(monkeypatch, order):
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+    taken: list[int] = []
+    calls = [ranked("a.lab.test", 0), ranked("b.lab.test", 1), ranked("c.lab.test", 2), ranked("d.lab.test", 3)]
+    results = dispatch.execute_many(calls, {}, Path("x"), workers=1, pick=Picks(order), on_take=taken.append)
+    good = order[:-1]
+    assert rec.started == [f"r{n}" for n in good] and taken == good
+    for r in results[len(good):]:
+        assert r.status == "refused" and r.failure_class == "infra_fatal"
+        assert r.reasons == [f"not run: the dispatcher stopped (RunError: pick named {order[-1]!r}, which is no call of the batch left to take)"]
+
+
+def test_a_pick_that_returns_none_ends_that_worker_and_the_untaken_calls_are_reported_not_run(monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+    lock = threading.Lock()
+    taken: list[int] = []
+    told: list[int] = []
+
+    def on_take(n):
+        with lock:
+            taken.append(n)
+
+    def on_result(n, result):
+        with lock:
+            told.append(n)
+
+    calls = [ranked("a.lab.test", 0, rank=1), ranked("b.lab.test", 1, rank=2), ranked("c.lab.test", 2, rank=3)]
+    results = dispatch.execute_many(calls, {}, Path("x"), workers=2, pick=Picks([1]), on_take=on_take, on_result=on_result)
+    assert rec.started == ["r1"] and taken == told == [1]
+    assert [r.status for r in results] == ["refused", "done", "refused"]
+    assert results[0].reasons == results[2].reasons == ["not run: the dispatcher stopped"]
+    assert results[0].failure_class == results[2].failure_class == "infra_fatal"
+
+
+def test_a_decoy_stops_its_lane_with_a_pick_hook_given(monkeypatch, home):
+    # The decoy pin above, rerun with a pick that names the calls in rank order: the same starts, results and records.
+    rec = Recorder(decoys={"lure.lab.test"})
+    killed = []
+    monkeypatch.setattr(run, "execute", rec)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append((engagement, lane)) or ["c1"])
+    calls = [
+        ranked("lure.lab.test", 0, rank=1),
+        ranked("a.lab.test", 1, rank=2),
+        ranked("b.lab.test", 2, rank=3, lane="web"),
+        ranked("c.lab.test", 3, rank=4),
+    ]
+    taken, told = [], []
+    results = dispatch.execute_many(
+        calls, {"engagement": "lab-001"}, Path("x"), workers=1,
+        call_ids=IDS[:4], hold=lambda: True, on_take=taken.append, on_result=lambda n, r: told.append(n), pick=Picks([0, 1, 2, 3]),
+    )
+    assert rec.started == ["r0", "r2"]
+    assert [r.status for r in results] == ["refused", "refused", "done", "refused"]
+    assert results[1].reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
+    assert killed == [("lab-001", "scout")]
+    stops = [e for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert len(stops) == 1 and stops[0]["data"]["lane"] == "scout" and stops[0]["data"]["containers_killed"] == ["c1"]
+    assert taken == told == [0, 1, 2, 3]
+
+
+def test_a_call_picked_in_a_stopped_lane_is_refused_for_the_lane_and_never_run(monkeypatch, home):
+    rec = Recorder(decoys={"lure.lab.test"})
+    monkeypatch.setattr(run, "execute", rec)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    taken: list[int] = []
+    told: dict = {}
+    calls = [ranked("lure.lab.test", 0, rank=9), ranked("a.lab.test", 1, rank=1), ranked("b.lab.test", 2, rank=2, lane="web")]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1, hold=lambda: True,
+                                    on_take=taken.append, on_result=told.__setitem__, pick=Picks([0, 2, 1]))
+    # Picked after the decoy, whatever its rank: the dispatcher refuses it for the lane, as it refuses a queued call.
+    assert rec.started == ["r0", "r2"] and taken == [0, 2, 1]
+    assert not isinstance(results[1], dispatch.HeldBack)
+    assert results[1].status == "refused" and results[1].failure_class == failure.of({"lane_stopped": True})
+    assert results[1].reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
+    assert told[1] is results[1] and results[2].status == "done"
+
+
+@pytest.mark.parametrize("hooks", [False, True], ids=["no_hooks", "hooks_passing_through"])
+def test_with_no_pick_hook_the_order_of_a_run_is_unchanged(monkeypatch, home, hooks):
+    # The starts and results below were taken on the branch before the pick hook was added, from this same run.
+    rec = Recorder(decoys={"lure.lab.test"})
+    monkeypatch.setattr(run, "execute", rec)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    calls = [
+        ranked("a.lab.test", 0), ranked("b.lab.test", 1, rank=3), ranked("lure.lab.test", 2, rank=2, lane="web"),
+        ranked("c.lab.test", 3, rank=4, lane="web"), ranked("d.lab.test", 4, rank=1), ranked("e.lab.test", 5, lane="web"),
+        ranked("f.lab.test", 6, rank=2),
+    ]
+    more = dict(hold=lambda: True, on_take=lambda n: None, on_result=lambda n, r: None) if hooks else {}
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1, pick=None, **more)
+    assert rec.started == ["r4", "r2", "r6", "r1", "r0"]
+    stopped = ["lane web stopped: call 2 reached a flagged decoy (lure.lab.test)"]
+    assert [[r.status, r.reasons] for r in results] == [
+        ["done", []], ["done", []], ["refused", ['target "lure.lab.test" is flagged as a decoy, lane stops']],
+        ["refused", stopped], ["done", []], ["refused", stopped], ["done", []],
+    ]
+
+
+# A picked call that had to wait for its target's slot goes through the 2.3 round fixes as any taken call does: it
+# reads its lane stop once it holds the slot, then asks the hold again. A correct scheduler never lets this happen;
+# the target's slot is the backstop.
+
+
+def test_a_picked_call_that_waited_for_its_slot_asks_the_hold_again_and_is_handed_back_not_run(monkeypatch):
+    rec = Blocked(blocked={"a.lab.test"})
+    monkeypatch.setattr(run, "execute", rec)
+    stop = threading.Event()
+    lock = threading.Lock()
+    taken, told = [], []
+
+    def on_take(n):
+        with lock:
+            taken.append(n)
+
+    def on_result(n, result):
+        with lock:
+            told.append((n, result))
+
+    # The second call is named only once the first holds the target's slot, so it waits for that slot.
+    pick = Picks([0, 1], after={1}, ready=lambda: rec.started == ["r0"])
+    calls = [ranked("a.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)]
+    out: list[dispatch.Results] = []
+    t = threading.Thread(target=lambda: out.append(dispatch.execute_many(
+        calls, {}, Path("x"), workers=2, per_target=1, hold=lambda: not stop.is_set(), on_take=on_take, on_result=on_result, pick=pick)))
+    t.start()
+    deadline = time.monotonic() + 5
+    while len(taken) < 2:
+        assert time.monotonic() < deadline, "both calls were never taken"
+        time.sleep(0.01)
+    time.sleep(0.3)
+    stop.set()
+    rec.release.set()
+    t.join(10)
+    assert not t.is_alive()
+    assert rec.started == ["r0"]
+    results = out[0]
+    assert results[0].status == "done"
+    assert isinstance(results[1], dispatch.HeldBack) and results[1].reasons == [dispatch.HELD_BACK]
+    assert results[1].status == "refused" and results[1].failure_class == "operator"
+    assert sorted(n for n, _ in told) == [0, 1]
+    assert dict(told)[1] is results[1]
+
+
+def test_a_picked_call_that_waited_for_its_slot_in_a_lane_a_decoy_stopped_reads_the_lane_stop_before_the_hold(monkeypatch, home):
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    started: list[str] = []
+    lock = threading.Lock()
+    gates = {"lure.lab.test": threading.Event(), "x.lab.test": threading.Event()}
+
+    def execute(c, *args, **kwargs):
+        with lock:
+            started.append(c["run_id"])
+        assert gates[c["target"]].wait(10), "the test never released the call"
+        if c["target"] == "lure.lab.test":
+            return run.Result("refused", dict(c), reasons=['target "lure.lab.test" is flagged as a decoy, lane stops'], stop_lane=True, gate_refused=True)
+        return run.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", execute)
+    stop = threading.Event()
+    taken: list[int] = []
+    # The third call is named only once the first two run, so it waits for the second's slot.
+    pick = Picks([0, 1, 2], after={2}, ready=lambda: sorted(started) == ["r0", "r1"])
+    calls = [ranked("lure.lab.test", 0, rank=1), ranked("x.lab.test", 1, rank=2), ranked("x.lab.test", 2, rank=3)]
+    out: list[dispatch.Results] = []
+    t = threading.Thread(target=lambda: out.append(dispatch.execute_many(
+        calls, {"engagement": "lab-001"}, Path("x"), workers=3, per_target=1, hold=lambda: not stop.is_set(), on_take=taken.append, pick=pick)))
+    t.start()
+    deadline = time.monotonic() + 5
+    while len(taken) < 3:
+        assert time.monotonic() < deadline, "the three calls were never taken"
+        time.sleep(0.01)
+    time.sleep(0.2)
+    stop.set()
+    gates["lure.lab.test"].set()
+    while not any(e["kind"] == "lane_stopped" for e in audit.read("lab-001")):
+        assert time.monotonic() < deadline + 5, "the lane stop was never written"
+        time.sleep(0.01)
+    gates["x.lab.test"].set()
+    t.join(10)
+    assert not t.is_alive()
+    assert sorted(started) == ["r0", "r1"]
+    third = out[0][2]
+    assert not isinstance(third, dispatch.HeldBack)
+    assert third.status == "refused" and third.failure_class == failure.of({"lane_stopped": True})
+    assert third.reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
