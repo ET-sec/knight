@@ -6,12 +6,16 @@ The engagements are built with the helpers of tests/test_findings.py and tests/t
 imported inside each test, so a missing module fails each test on its own rather than the collection."""
 
 import ast
+import copy
+import hashlib
 import importlib
 import json
+import os
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import pytest
 import sealed
 import yaml
 
@@ -26,10 +30,29 @@ RULE = re.compile(r"knight/web/zap_baseline/[0-9]+")
 COVERAGE_RULE = re.compile(r"knight/coverage/[a-z_]+")
 SHA = re.compile(r"[0-9a-f]{64}")
 HELD = "{loot:cookie:L-0123456789ab}"
+# The official SARIF 2.1.0 schema (errata 01) and its license, vendored unmodified; LICENSE.txt names the source.
+SCHEMA = ROOT / "tests" / "fixtures" / "sarif" / "sarif-schema-2.1.0.json"
+SCHEMA_LICENSE = ROOT / "tests" / "fixtures" / "sarif" / "LICENSE.txt"
+SCHEMA_SHA256 = "c3b4bb2d6093897483348925aaa73af03b3e3f4bd4ca38cef26dcb4212a2682e"
 
 
 def sarif():
     return importlib.import_module("knight.sarif")
+
+
+def validator():
+    """A JSON Schema draft 4 validator over the vendored schema. jsonschema is a dev requirement; without it the test
+    skips, and under CI it fails, so CI can never pass by skipping the check."""
+    try:
+        import jsonschema
+    except ImportError:
+        message = "jsonschema is not installed: install the dev requirements, pip install --require-hashes -r requirements-dev.txt"
+        if os.environ.get("CI"):
+            pytest.fail(message)
+        pytest.skip(message)
+    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
+    jsonschema.Draft4Validator.check_schema(schema)
+    return jsonschema.Draft4Validator(schema, format_checker=jsonschema.Draft4Validator.FORMAT_CHECKER)
 
 
 def model_of(signed, at=None, engagement=ENGAGEMENT):
@@ -183,7 +206,10 @@ def test_the_coverage_gaps_become_coverage_results_from_chain_entries(home, sign
     assert [r["kind"] for r in finding_results(doc)] == ["fail", "open"] and of(doc, f)["kind"] == "fail"
 
 
-def test_a_result_carries_no_evidence_body_secret_or_address_beyond_the_scope_target(home, signed):
+def hostile_mix(signed):
+    """A verified finding whose scan carried hostile text, an inconclusive candidate, session values, a refused call whose
+    reasons carry the approved address, a path and a loot handle, and a stopped lane on a decoy. Returns the verified
+    finding, every finding the chain holds, and the document."""
     cors, hostile = hostile_scan()
     rep = replay(cors, "10098-positive.jsonl")
     verdict("finding_replayed", cors, rep)
@@ -196,8 +222,13 @@ def test_a_result_carries_no_evidence_body_secret_or_address_beyond_the_scope_ta
                                               "reasons": ["decoy.lab.test is a flagged decoy"], "containers_killed": [], "kill_error": None})
     found = findings.collect(ENGAGEMENT)
     assert {g["id"]: g["status"] for g in found}[cors["id"]] == "verified"
-    doc = document(signed)
-    assert [r["kind"] for r in finding_results(doc)] == ["fail", "open"]
+    return cors, found, document(signed)
+
+
+def metadata_only(doc, found, named):
+    """The redaction check: the document holds no scanner text of any finding in `found`, no secret, loot handle, address,
+    path or host the scope did not name, no free text from the chain, and each place it names is one of the scope's
+    targets `named`. Raises AssertionError on the first breach."""
     text = json.dumps(doc)
     # No scanner text: no title, evidence excerpt or attack of any finding, hostile or not.
     for g in found:
@@ -212,7 +243,6 @@ def test_a_result_carries_no_evidence_body_secret_or_address_beyond_the_scope_ta
                  "not in scope", "refused for the test", "example.com", "lab-001"):
         assert word.lower() not in text.lower(), word
     # Every place a result names is the scope's target and a path, with no query.
-    named = scope.verify(*signed)["targets"]
     for r in results(doc):
         for loc in r.get("locations", []):
             if "physicalLocation" in loc:
@@ -220,11 +250,17 @@ def test_a_result_carries_no_evidence_body_secret_or_address_beyond_the_scope_ta
                 assert uri.hostname in named and not uri.query and not uri.fragment and uri.path.startswith("/")
             for logical in loc.get("logicalLocations", []):
                 assert logical["fullyQualifiedName"] in named
-    assert of(doc, cors)["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "http://juice-shop.lab.test:3000/"
     # A finding result's properties are the hashes and the verdict result, nothing else.
     for r in finding_results(doc):
         assert set(r["properties"]) == {"record_sha256", "evidence_sha256", "verdict_result"}
         assert set(r) <= {"ruleId", "ruleIndex", "kind", "level", "message", "locations", "partialFingerprints", "taxa", "properties"}
+
+
+def test_a_result_carries_no_evidence_body_secret_or_address_beyond_the_scope_target(home, signed):
+    cors, found, doc = hostile_mix(signed)
+    assert [r["kind"] for r in finding_results(doc)] == ["fail", "open"]
+    metadata_only(doc, found, scope.verify(*signed)["targets"])
+    assert of(doc, cors)["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "http://juice-shop.lab.test:3000/"
 
 
 def test_the_primary_fingerprint_is_stable_across_runs_and_engagements(home, tmp_path, keys, signed):
@@ -310,3 +346,50 @@ def test_the_tool_name_is_knight_and_no_strix_name_appears(home, signed):
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0] if node.level == 0 else node.module)
     assert not imported & {"socket", "ssl", "http", "urllib", "requests", "httpx", "ftplib", "smtplib", "asyncio", "subprocess"}
+
+
+def test_the_emitted_sarif_validates_against_the_official_2_1_0_schema(home, signed):
+    check = validator()
+    cors, found, doc = hostile_mix(signed)
+    # The document carries every kind of result the writer makes, and names the schema it is checked against.
+    assert {r["kind"] for r in results(doc)} == {"fail", "open", "notApplicable"}
+    assert [r["kind"] for r in finding_results(doc)] == ["fail", "open"] and coverage_results(doc)
+    assert doc["$schema"] == check.schema["id"]
+    assert [f"{list(e.absolute_path)}: {e.message}" for e in check.iter_errors(doc)] == []
+    # The validator refuses what the schema refuses, so a pass above means something.
+    wrong_version = {**doc, "version": "2.0.0"}
+    no_message = copy.deepcopy(doc)
+    del finding_results(no_message)[0]["message"]
+    wrong_level = copy.deepcopy(doc)
+    finding_results(wrong_level)[0]["level"] = "critical"
+    for broken in (wrong_version, no_message, wrong_level):
+        assert not check.is_valid(broken)
+    # The schema allows free text and any address, so the Knight check over the validated document is what refuses an
+    # evidence body or a raw address that a valid document could carry.
+    named = scope.verify(*signed)["targets"]
+    metadata_only(doc, found, named)
+    body = copy.deepcopy(doc)
+    of(body, cors)["message"]["text"] += " " + cors["evidence_excerpt"]
+    address = copy.deepcopy(doc)
+    of(address, cors)["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] = f"http://{APPROVED}:3000/"
+    for leaked in (body, address):
+        assert check.is_valid(leaked)
+        with pytest.raises(AssertionError):
+            metadata_only(leaked, found, named)
+
+
+def test_the_vendored_schema_carries_its_license():
+    data = SCHEMA.read_bytes()
+    # The schema is the file OASIS publishes, byte for byte: its notice lets it be copied, never modified.
+    assert hashlib.sha256(data).hexdigest() == SCHEMA_SHA256
+    schema = json.loads(data)
+    assert schema["id"] == sarif().SCHEMA_URI and schema["$schema"] == "http://json-schema.org/draft-04/schema#"
+    # The license file sits beside it, names where it came from and its hash, and carries the OASIS notice in full.
+    text = SCHEMA_LICENSE.read_text(encoding="utf-8")
+    flat = " ".join(text.split())
+    assert sarif().SCHEMA_URI in flat and SCHEMA_SHA256 in flat
+    assert "Copyright © OASIS Open 2023. All Rights Reserved." in flat
+    assert ("provided that the above copyright notice and this section are included on all such copies and derivative "
+            "works. However, this document itself may not be modified in any way") in flat
+    assert "OASIS DISCLAIMS ALL WARRANTIES" in flat
+    assert "The name \"OASIS\" is a trademark of OASIS" in flat
