@@ -209,6 +209,24 @@ def test_sched_entries_name_no_target_and_stay_under_16_kib(service):
     assert len(sched()) == 4
 
 
+
+def test_a_record_on_a_closed_chain_raises_and_appends_neither_its_start_nor_its_entry(service):
+    # A chain closed before the service wrote to it: neither this epoch's knightd_start nor the pause is written.
+    audit.append(ENGAGEMENT, audit.CLOSED, {"shred": {"status": "complete"}})
+    chain = audit.chain_path(ENGAGEMENT).read_bytes()
+    with pytest.raises(audit.AuditError, match="closed"):
+        service.record(ENGAGEMENT, {"op": "pause", "client": CLIENT, "reason": "operator asked"})
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == chain
+    # A chain closed after the service announced itself on it: the next sched entry is refused.
+    other = "eng-commit-2"
+    service.record(other, {"op": "pause", "client": CLIENT, "reason": "operator asked"})
+    audit.append(other, audit.CLOSED, {"shred": {"status": "complete"}})
+    chain = audit.chain_path(other).read_bytes()
+    with pytest.raises(audit.AuditError, match="closed"):
+        service.record(other, {"op": "continue", "client": CLIENT, "presence": "terminal"})
+    assert audit.chain_path(other).read_bytes() == chain
+
+
 def test_the_service_runs_on_the_in_memory_reference_too():
     svc = CommitService(memqueue.MemQueue)
     assert svc.start() == 1
