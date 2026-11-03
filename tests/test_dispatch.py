@@ -11,7 +11,7 @@ import pytest
 import dockercli
 import livelab
 import sealed
-from knight import audit, cli, container, dispatch, osint, run, scope
+from knight import audit, cli, container, dispatch, failure, osint, run, scope
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -1162,3 +1162,52 @@ def test_a_call_that_found_its_slot_free_is_not_asked_again(monkeypatch):
     assert [r.status for r in results] == ["done", "done"]
     # Once before each take and once after the last call; never between a free slot and the start.
     assert asked == [0, 1, 2]
+
+
+# --- The lane stop is read before the hold is asked again --------------------------------
+# Failed before its change: the waiting call was handed back not run, so the caller's next batch, with the lane open,
+# ran it in the lane a decoy had stopped.
+
+
+def test_a_call_that_waited_for_its_slot_in_a_lane_a_decoy_stopped_is_refused_lane_stopped(monkeypatch, home):
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    started: list[str] = []
+    lock = threading.Lock()
+    gates = {"lure.lab.test": threading.Event(), "x.lab.test": threading.Event()}
+
+    def execute(c, *args, **kwargs):
+        with lock:
+            started.append(c["run_id"])
+        assert gates[c["target"]].wait(10), "the test never released the call"
+        if c["target"] == "lure.lab.test":
+            return run.Result("refused", dict(c), reasons=['target "lure.lab.test" is flagged as a decoy, lane stops'], stop_lane=True, gate_refused=True)
+        return run.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", execute)
+    stop = threading.Event()
+    taken: list[int] = []
+    calls = [ranked("lure.lab.test", 0, rank=1), ranked("x.lab.test", 1, rank=2), ranked("x.lab.test", 2, rank=3)]
+    out: list[dispatch.Results] = []
+    t = threading.Thread(target=lambda: out.append(dispatch.execute_many(
+        calls, {"engagement": "lab-001"}, Path("x"), workers=3, per_target=1, hold=lambda: not stop.is_set(), on_take=taken.append)))
+    t.start()
+    deadline = time.monotonic() + 5
+    while len(taken) < 3 or sorted(started) != ["r0", "r1"]:
+        assert time.monotonic() < deadline, "the three calls were never taken"
+        time.sleep(0.01)
+    # The third call waits for the second's slot. The caller holds the batch, the decoy stops the lane, the slot frees.
+    time.sleep(0.2)
+    stop.set()
+    gates["lure.lab.test"].set()
+    while not any(e["kind"] == "lane_stopped" for e in audit.read("lab-001")):
+        assert time.monotonic() < deadline + 5, "the lane stop was never written"
+        time.sleep(0.01)
+    gates["x.lab.test"].set()
+    t.join(10)
+    assert not t.is_alive()
+    assert sorted(started) == ["r0", "r1"]
+    third = out[0][2]
+    # Refused for its lane, as without a hold: a call handed back here would run later with the lane open.
+    assert not isinstance(third, dispatch.HeldBack)
+    assert third.status == "refused" and third.failure_class == failure.of({"lane_stopped": True})
+    assert third.reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]

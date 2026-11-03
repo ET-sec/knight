@@ -93,10 +93,11 @@ above. `call_ids` gives each call the id it runs under, in place of the one
 its lane would mint. `hold` is asked by each worker before it takes its next
 call: it may block while the caller holds the batch, and returns True to go
 on or False to take no more calls, so the calls left are answered as not
-run. A taken call that had to wait for its target's slot asks `hold` again
-once it holds the slot, before anything else: False hands it back not run
-(`HeldBack`, recorded nowhere), so a hold that lands while a call waits for
-its slot still stops it. A call that found its slot free is not asked again,
+run. A taken call that had to wait for its target's slot reads its lane stop
+once it holds the slot, as every call does, and is refused when a decoy
+stopped its lane; only then does it ask `hold` again: False hands it back
+not run (`HeldBack`, recorded nowhere), so a hold that lands while a call
+waits for its slot still stops it. A call that found its slot free is not asked again,
 since its worker asked just before it took the call. `on_take` is told the place of each call a worker takes, before the
 call's lane or run stop is read, and `on_result` is told each taken call's
 result once its lane stop and the pause count are done. A hook that raises
@@ -282,14 +283,15 @@ def execute_many(
         if hold is None or queued_for_slot:
             slot.acquire()
         try:
-            # The caller may have held the batch while this call waited for its slot: asked again, it may say stop,
-            # and the call is handed back not run, recorded nowhere, for the caller to put back in its queue.
-            if queued_for_slot and hold is not None and not hold():
-                return HeldBack("refused", dict(call), reasons=[HELD_BACK], failure_class=failure.OPERATOR)
             # The lane may have stopped while this call waited for its target's slot.
             waited = check()
             if waited:
                 return refused(call, waited, lane_stopped=True)
+            # The caller may have held the batch while this call waited for its slot: asked again, it may say stop,
+            # and the call is handed back not run, recorded nowhere, for the caller to put back in its queue. Asked
+            # only once the lane check passed, so a call in a lane a decoy stopped is refused for it, never handed back.
+            if queued_for_slot and hold is not None and not hold():
+                return HeldBack("refused", dict(call), reasons=[HELD_BACK], failure_class=failure.OPERATOR)
             if cred is not None:
                 try:
                     cred.check()
