@@ -883,6 +883,27 @@ def test_an_error_exits_1_over_a_finding_that_reaches_fail_on(verified, home, do
 
 
 @needs_opa
+def test_three_gate_refusals_pause_a_ci_run_and_exit_1(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # A gate refusal is coverage, but the third target_caused gate refusal in one run pauses it
+    # (dispatch.PAUSE_AFTER_REFUSALS), the dispatcher writes injection_suspected, and knight ci exits 1 whatever
+    # --fail-on reads.
+    scanning(docker, monkeypatch)
+    # Each scout lookup answers a cloud metadata address, which the gate refuses as a target's doing.
+    docker.address = b'<address addr="169.254.169.254" addrtype="ipv4"/>'
+    out = tmp_path / "knight.sarif"
+    jobs = write_jobs(tmp_path, *[NAABU] * (ci_mode.dispatch.PAUSE_AFTER_REFUSALS + 1))
+    assert ci(verified, jobs, out, "--fail-on", "critical") == 1
+    made = calls()
+    counted = [e for e in made if e["data"]["status"] == "refused" and e["data"]["failure_class"] == "target_caused"]
+    assert len(counted) >= ci_mode.dispatch.PAUSE_AFTER_REFUSALS, [e["data"] for e in made]
+    (suspected,) = [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "injection_suspected"]
+    assert suspected["threshold"] == ci_mode.dispatch.PAUSE_AFTER_REFUSALS
+    err = capsys.readouterr().err
+    assert "problem: the run paused" in err and "169.254.169.254" not in err, err
+    assert out.exists()
+
+
+@needs_opa
 @pytest.mark.parametrize("step", ["wrapped-root", "files"])
 def test_a_shred_that_fails_exits_1_and_still_drops_the_keys_in_memory(verified, home, docker, monkeypatch, tmp_path, capsys, step):
     # A key file that cannot be deleted at job end is named on stderr and exits 1; the run never
