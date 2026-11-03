@@ -137,7 +137,8 @@ def test_explain_lists_every_decision_about_a_call_with_its_reason_in_plain_word
         "waited: every slot was taken (capacity)",
         "the engagement was paused by operator: operator",
         "the engagement was taken up again by operator",
-        "started as class P3 by the share of the free slots that P3 and P4 split (share); no call waited behind it",
+        "started as class P3 by the share of the free slots that P3 and P4 split (share); no call of its engagement "
+        "waited behind it",
     ]
     assert len(lines) == len(expected)
     for line, words in zip(lines, expected, strict=True):
@@ -154,7 +155,7 @@ def test_explain_lists_every_decision_about_a_call_with_its_reason_in_plain_word
     out = capsys.readouterr().out.splitlines()
     assert out[1].endswith(f"admitted in submission {run.p2_sub} with 1 calls, sent by operator")
     assert out[-1].endswith(f"started as class P2 by its class, plan rank and enqueue order, as P1 and P2 calls go "
-                            f"first (class_rank); the next call in line, {run.p3[0]}, waited")
+                            f"first (class_rank); the next call of its engagement in line, {run.p3[0]}, waited")
 
 
 def test_replay_gives_the_same_answer_for_a_recorded_dispatch(capsys):
@@ -232,15 +233,18 @@ def test_a_frame_that_does_not_match_its_recorded_hash_is_refused(capsys):
     assert f"the block {body['waiting'][0][0]}" in err and "does not match its recorded hash" in err
 
 
-@pytest.mark.parametrize("rules", ["1", "3"], ids=["the_version_before_submission_order", "a_later_version"])
+@pytest.mark.parametrize("rules", ["1", "2", "4"], ids=["the_version_before_submission_order",
+                                                        "the_version_before_runner_ups_of_one_engagement",
+                                                        "a_later_version"])
 def test_an_unknown_rules_version_is_refused(capsys, rules):
-    # Rules 1 ordered a class by rank before submission; this knight replays rules 2 alone.
+    # Rules 1 ordered a class by rank before submission, and rules 2 named a runner-up of any engagement; this knight
+    # replays rules 3 alone.
     run = recorded_run()
     entry = dispatch_of(run.p2)
     audit.append(ENG, commitsvc.SCHED, {**entry["data"], "rules": rules})
     assert cli.main(["sched", "replay", ENG, run.p2]) == 2
     err = capsys.readouterr().err
-    assert f"rules version {rules!r}" in err and "this knight replays 2" in err
+    assert f"rules version {rules!r}" in err and "this knight replays 3" in err
 
 
 def test_explain_and_replay_write_nothing(capsys):

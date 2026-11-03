@@ -1113,7 +1113,8 @@ def _sched_words(data: dict[str, Any]) -> str:
         return f"waited: {SCHED_WAITED.get(reason, 'for a reason this knight does not know')} ({reason})"
     if op == "dispatch":
         why, runner_up = data.get("why"), data.get("runner_up")
-        behind = f"the next call in line, {runner_up}, waited" if runner_up else "no call waited behind it"
+        behind = (f"the next call of its engagement in line, {runner_up}, waited" if runner_up
+                  else "no call of its engagement waited behind it")
         return (f"started as class {data.get('class')} by {SCHED_RULE.get(why, 'a rule this knight does not know')} "
                 f"({why}); {behind}")
     if op == "pause":

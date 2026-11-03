@@ -76,7 +76,20 @@ def test_within_a_class_an_earlier_submission_goes_first_and_rank_orders_only_in
     )
     # The class still goes first; within it the submission enqueued first, and rank orders only its own calls.
     assert started(Snapshot(slots=5, items=items)) == ["c-p2", "a-rank-1", "a-rank-3", "b-rank-1", "b-unranked"]
-    assert decide.DECIDE_RULES == "2"
+
+
+def test_the_runner_up_is_a_call_of_the_same_engagement_or_none():
+    # Failed before its change, as a start's runner-up named the next waiting
+    # call whatever its engagement, so one engagement's chain named another's call.
+    items = (
+        item("a-start", rank=1, enq=0, key=0, eng=0, sub=0),
+        item("b-waits", rank=1, enq=1, key=1, eng=1, sub=1),
+        item("a-waits", rank=2, enq=2, key=2, eng=0, sub=0),
+        item("c-start", cls="P2", enq=3, key=3, eng=2, sub=2),
+    )
+    decision = decide.decide(Snapshot(slots=2, items=items), NOW)
+    assert [(s.call_id, s.runner_up) for s in decision.starts] == [("c-start", None), ("a-start", "a-waits")]
+    assert decide.DECIDE_RULES == "3"
 
 
 def test_unranked_calls_start_after_ranked_calls_in_one_class():
@@ -166,9 +179,9 @@ def test_decide_names_the_runner_up_and_each_deferral_reason():
     decision = decide.decide(snapshot, NOW)
     assert [(s.call_id, s.priority_class, s.why, s.runner_up) for s in decision.starts] == [
         ("start-1", "P2", "class_rank", "busy"),
-        # Submission 0's two P3 calls come before submission 1's within the class, so start-3 follows start-2.
-        ("start-2", "P3", "share", "held"),
-        ("start-3", "P3", "share", "held"),
+        # The runner-up is the next call of the start's own engagement that did not start: the P4 call.
+        ("start-2", "P3", "share", "slots"),
+        ("start-3", "P3", "share", "slots"),
     ]
     assert [(d.call_id, d.reason) for d in decision.defers] == [
         ("busy", "target_slot_busy"), ("held", "held"), ("workers", "submission_workers"), ("slots", "capacity")]

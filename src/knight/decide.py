@@ -36,9 +36,10 @@ waiting call is blocked earns nothing, so it banks no credit to burst with once 
 call, at the start of a tick or once its last call starts, carries no credit. The new credits come back in
 `Decision.credits` for the caller to carry to the next tick, so the rule keeps no state of its own.
 
-The starts and the deferrals are listed in that order; a call the walk skips keeps its place, and
-a call after it may start. Each start names the first later call in that order that did not start on this tick as
-its runner-up. Nothing in this release makes a P1 call, and no call changes class.
+The starts and the deferrals are listed in that order; a call the walk skips keeps its place, and a call after it may
+start. Each start names as its runner-up the first later call in that order of the same engagement that did not start
+on this tick, or none, so an engagement's record never names another's call. Nothing in this release makes a P1 call,
+and no call changes class.
 """
 
 from __future__ import annotations
@@ -49,7 +50,7 @@ from dataclasses import dataclass, field
 # The version of the rule below. Each recorded dispatch carries it (commitsvc.py), and knight sched replay refuses a
 # record made under a version this module does not hold. Any change to what decide() returns for some snapshot takes
 # a new version.
-DECIDE_RULES = "2"
+DECIDE_RULES = "3"
 
 # The priority classes, highest first. queuestore.PRIORITY_CLASSES holds the same four.
 CLASSES = ("P1", "P2", "P3", "P4")
@@ -250,6 +251,7 @@ def decide(snapshot: Snapshot, now: float) -> Decision:
         if item.call_id not in why:
             defers.append(Defer(item.call_id, blocked(item) or CAPACITY))
             continue
-        runner_up = next((later.call_id for later in ordered[n + 1:] if later.call_id not in why), None)
+        runner_up = next((later.call_id for later in ordered[n + 1:]
+                          if later.call_id not in why and later.engagement == item.engagement), None)
         starts.append(Start(item.call_id, item.priority_class, why[item.call_id], runner_up))
     return Decision(starts=tuple(starts), defers=tuple(defers), credits=Credits(p3=credit["P3"], p4=credit["P4"]))
