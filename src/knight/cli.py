@@ -1780,8 +1780,9 @@ def build_parser() -> argparse.ArgumentParser:
     ci_cmd.add_argument("--fail-on", choices=ci.FAIL_ON, default=ci.DEFAULT_FAIL_ON, help=f"the lowest ZAP risk of a verified finding that exits 2 (default {ci.DEFAULT_FAIL_ON})")
     ci_cmd.add_argument("--run-id", help="the run id the calls are made under; the replays take it with .verify appended (default ci- and 12 random hexadecimal digits)")
     ci_cmd.add_argument("--notes", help="a tester's notes file to build the report model with (default: knight ci's own; the SARIF file holds none of it)")
-    ci_cmd.add_argument("--diff", metavar="FILE", help="the pull request's changed paths, one per line, as git diff --name-only writes them; "
-                        "a job whose focus patterns match none is left out, and nothing in the file adds a target (default: every job runs)")
+    ci_cmd.add_argument("--diff", metavar="FILE", help="the pull request's changed paths, as git diff --name-only -z --no-renames writes them, or one per line with "
+                        "git's quoting; a job whose focus patterns match none is left out, and nothing in the file adds a target "
+                        "(default: every job runs)")
     _passphrase_option(ci_cmd)
     ci_cmd.set_defaults(func=_ci)
 

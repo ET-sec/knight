@@ -44,11 +44,14 @@ reaches it only as a hash. Its class fingerprint covers the rule and the scope
 target.
 
 What a result never holds: an evidence excerpt, an attack, a title, a gate or
-failure reason, a verdict reason, a loot handle, a secret, or a host, address
-or path the scope did not name. A finding result's location is its target,
-which a scope target must cover and no excluded entry or flagged decoy may,
-with its scheme, port and path; the path stops before any query, path
-parameter or loot handle. A coverage result names the scope entry that covers
+failure reason, a verdict reason, a loot handle, a secret the loot detectors
+found, or a host or address no scope target covers. A finding result's
+location is its target, which a scope target must cover and no excluded entry
+or flagged decoy may, with its scheme, port and the finding's own path as the
+crawl reported it; the path stops before any query, fragment or path
+parameter, and before the segment that holds a loot placeholder (`_path`).
+The rest of the path is kept, so a value carried in a path segment reaches
+the document. A coverage result names the scope entry that covers
 its target, and no place at all when none does. A finding result's
 properties hold the record and evidence SHA-256 it rests on and the verdict
 result; a coverage result's hold the chain entries and SHA-256 values its

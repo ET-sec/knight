@@ -51,7 +51,9 @@ diff when there is one. In order:
 The exit code: `ERROR` (1) on any problem, `REACHED` (2) when a verified finding's ZAP risk is at or above
 `--fail-on`, else `CLEAN` (0). A problem is an error before the run, a halted call, a paused run, a call refused or
 failed for an infrastructure failure class (failure.INFRASTRUCTURE), or a finding whose verdict could not be recorded;
-1 wins over 2. A call the gate refuses or a tool that fails is coverage the SARIF file reports, and no problem. Only
+1 wins over 2. A call the gate refuses or a tool that fails is coverage the SARIF file reports, and no problem, until
+the gate has refused dispatch.PAUSE_AFTER_REFUSALS calls of the run for failure class target_caused: the dispatcher
+then pauses the run as likely injection, and the pause is a problem. Only
 the findings the SARIF file holds as `fail` results count, at the risk ZAP gave them; a candidate, an inconclusive
 finding and the tester's own severity do not.
 """
