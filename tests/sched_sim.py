@@ -5,7 +5,8 @@ section 16.4) in tests/test_sched_scenarios.py.
 `decide.decide`, the function the scheduler asks, after every event of an event heap: a submission arrives, or a
 running call ends. It builds each snapshot by the scheduler's rules. An engagement, a submission and a target key are
 each numbered the first time they are seen, in the order submissions arrive and then in row order, and each call's
-enqueue number is given the same way. A call's key and rank come from `dispatch._key` and `dispatch._rank` on its call
+enqueue number is its submission's number times `sched.STRIDE` plus its index, as the scheduler gives it to
+submissions in admission order. A call's key and rank come from `dispatch._key` and `dispatch._rank` on its call
 document. The waiting calls are listed in enqueue order, and the credits each decision returns are carried to the next
 tick. A started call counts as running from the tick that starts it, expected to end at that tick plus its cost, as
 `Scheduler._tick` counts it. It ends when its duration has passed, which is its cost unless the scenario says
@@ -29,7 +30,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from knight import decide, dispatch
+from knight import decide, dispatch, sched
 from knight.decide import Item, Running, Snapshot
 
 
@@ -99,7 +100,6 @@ class Sim:
         self._engagements: dict[str, int] = {}
         self._keys: dict[str, int] = {}
         self._subs = itertools.count()
-        self._enq = 0
         self._ids = itertools.count()
         self._waiting: dict[str, Item] = {}
         self._running: dict[str, Running] = {}
@@ -114,13 +114,12 @@ class Sim:
             # The scheduler's `add`: the engagement, submission and keys numbered when first seen, then row order.
             number = self._engagements.setdefault(engagement, len(self._engagements))
             sub = next(self._subs)
-            for call_id, call in zip(ids, calls, strict=True):
+            for index, (call_id, call) in enumerate(zip(ids, calls, strict=True)):
                 doc = call.document()
                 key = self._keys.setdefault(dispatch._key(doc), len(self._keys))
                 item = Item(call_id=call_id, engagement=number, submission=sub, priority_class=call.priority_class,
-                            rank=dispatch._rank(doc), enq=self._enq, key=key, cost=call.cost, per_target=per_target,
-                            workers=workers)
-                self._enq += 1
+                            rank=dispatch._rank(doc), enq=sub * sched.STRIDE + index, key=key, cost=call.cost,
+                            per_target=per_target, workers=workers)
                 self._waiting[call_id] = item
                 self._duration[call_id] = float(call.cost if call.duration is None else call.duration)
                 self.ran[call_id] = Ran(item=item, arrived=self.now)

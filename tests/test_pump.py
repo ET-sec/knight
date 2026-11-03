@@ -1192,3 +1192,37 @@ def test_a_hold_the_scheduler_places_while_the_holds_are_read_is_not_undone_by_t
     assert holds.reason(ENG) == pump.SCHED_UNWRITTEN
     assert runner.sched.snapshot().held == frozenset({0})
     assert runner.sched.snapshot().running == () and recorder.dispatched == [""]
+
+
+class Queued:
+    """A commit service that names two queued submissions, newest admitted last, and records whatever it is asked."""
+
+    def __init__(self, sub_ids: list[str]) -> None:
+        self.sub_ids = sub_ids
+
+    def queued_submissions(self) -> list[str]:
+        return list(self.sub_ids)
+
+    def submission(self, sub_id: str) -> None:
+        return None
+
+    def dispatch(self, *args: Any) -> None:
+        return None
+
+    def defer(self, *args: Any) -> None:
+        return None
+
+
+def test_the_pump_shows_the_scheduler_the_admission_order_of_the_queued_submissions(tmp_path):
+    """The scheduler places each submission by the order it was admitted in,
+    which the pump reads from the queue on each poll, so one taken up later or again keeps its place."""
+    older = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), sub_id="a" * 32)
+    newer = dataclasses.replace(older, sub_id="b" * 32)
+    runner = pump.Pump(Queued([older.sub_id, newer.sub_id]), control.Holds(), sched.Scheduler(1))  # type: ignore[arg-type]
+    assert runner.next() is None
+    runner.sched.set_held({ENG})
+    for n, sub in enumerate((newer, older)):
+        runner.sched.add(sub, [queuestore.Row(
+            call_id=f"{n}" * 32, sub_id=sub.sub_id, idx=0, engagement=ENG, run_id="r1", lane="scout", tool="nmap",
+            rank=None, payload=json.dumps(call(f"h{n}.lab.test")).encode(), priority_class="P3", cost=0)])
+    assert {i.call_id: i.enq for i in runner.sched.snapshot().items} == {"1" * 32: 0, "0" * 32: sched.STRIDE}

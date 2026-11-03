@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from knight import dispatch, sched
+from knight import admission, dispatch, sched
 from knight.decide import Credits
 from knight.queuestore import Row, Submission
 
@@ -397,3 +397,41 @@ def test_a_start_given_back_or_not_recorded_is_paid_for_once(clock):
     unwritten.set_held(())
     assert {r.call_id for r in unwritten.snapshot().running} == {batch[0].call_id}
     assert unwritten.credits == paid
+
+
+def test_a_submission_taken_up_again_keeps_its_place_by_admission_order(clock):
+    # Failed before its change, as the submission added again took new
+    # enqueue numbers behind every call added meanwhile, and b0 started first.
+    scheduler = sched.Scheduler(1, clock)
+    blocker, a, b = submission("eng-c"), submission("eng-a"), submission("eng-b")
+    blocker_rows = rows(blocker, [call("h0.test")])
+    a_rows = rows(a, [call("h1.test")])
+    b_rows = rows(b, [call("h2.test")])
+    scheduler.add(blocker, blocker_rows)
+    assert now(scheduler, blocker) == 0
+    scheduler.took(blocker_rows[0].call_id)
+    scheduler.add(a, a_rows)
+    # a's batch ends before its call starts; b is added; a is taken up again.
+    scheduler.ended(a.sub_id)
+    scheduler.add(b, b_rows)
+    scheduler.add(a, a_rows)
+    scheduler.finished(blocker_rows[0].call_id)
+    assert now(scheduler, a) == 0
+    assert now(scheduler, b) is None
+    # A call's enqueue number is its submission's place times STRIDE plus its index in the submission.
+    assert [i.enq for i in scheduler.snapshot().items] == [2 * sched.STRIDE]
+
+
+def test_the_places_follow_the_admission_order_the_scheduler_was_shown(clock):
+    scheduler = sched.Scheduler(1, clock)
+    a, b = submission("eng-a"), submission("eng-b")
+    scheduler.seen([a.sub_id, b.sub_id])
+    scheduler.set_held({"eng-a", "eng-b"})
+    # Added in the other order: a was admitted first, so its call starts first.
+    scheduler.add(b, rows(b, [call("h2.test"), call("h3.test")]))
+    scheduler.add(a, rows(a, [call("h1.test")]))
+    assert [i.enq for i in scheduler.snapshot().items] == [0, sched.STRIDE, sched.STRIDE + 1]
+    scheduler.set_held(())
+    assert now(scheduler, a) == 0 and now(scheduler, b) is None
+    # Every index admission allows fits under the stride.
+    assert sched.STRIDE >= admission.MAX_CALLS

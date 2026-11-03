@@ -11,8 +11,12 @@ and is handed the place of an assigned call in the rows given to `add`, the plac
 its `pick` hook.
 
 The snapshot holds no target, engagement id or call document. Each engagement, submission and target key is an
-ordinal number given the first time `add` sees it, in the order submissions are added and then in row order, and each
-call's enqueue number is given the same way. A call's key and rank come from `dispatch._key` and `dispatch._rank`,
+ordinal number given the first time `add` sees it, in the order submissions are added and then in row order. A call's
+enqueue number is its submission's place times `STRIDE`, plus its index in the submission. Each submission's place
+is given the first time the scheduler sees it: in admission order, as `seen` is shown the queued submissions on each
+poll of the pump (pump.py), or when `add` is given one it has not seen. The place is kept, so a submission taken up
+again after its batch ended keeps its place among those admitted after it; the scheduler keeps one number for each
+submission it has seen. A call's key and rank come from `dispatch._key` and `dispatch._rank`,
 read from its call document, which are the dispatcher's own and the only definitions of either; a call's class and
 cost are its row's, set at admission. A call handed back keeps its enqueue number, so it keeps its place.
 
@@ -62,6 +66,9 @@ from typing import Any, Protocol
 from knight import decide, dispatch, paths, schedjournal
 from knight.queuestore import Row, Submission
 
+# A submission's place apart from the next one's in enqueue numbers: more than the calls admission takes in one
+# submission (admission.MAX_CALLS), so a call's index fits under it.
+STRIDE = 1 << 14
 # How often a worker waiting in `pick_for` asks its `give_up` again.
 HOLD_SECONDS: float = 0.1
 # How often, on the scheduler's clock, a waiting worker runs a tick while any call waits.
@@ -155,7 +162,8 @@ class Scheduler:
         self._engagements: dict[str, int] = {}
         self._keys: dict[str, int] = {}
         self._sub_ordinals = 0
-        self._enq = 0
+        # Each submission's place in admission order, kept once given (module docstring).
+        self._order: dict[str, int] = {}
         # Every call held, waiting or started, with the item `add` built for it and its place.
         self._items: dict[str, decide.Item] = {}
         self._places: dict[str, _Place] = {}
@@ -185,6 +193,12 @@ class Scheduler:
             self._recorder = recorder
             self._on_unwritten = on_unwritten
 
+    def seen(self, sub_ids: Iterable[str]) -> None:
+        """`sub_ids` were admitted in this order: give each the scheduler has not seen the next place."""
+        with self._cond:
+            for sub_id in sub_ids:
+                self._order.setdefault(sub_id, len(self._order))
+
     def add(self, sub: Submission, rows: Iterable[Row]) -> None:
         """Hold `sub`'s waiting `rows`, in the order its batch is given them, and tick."""
         rows = list(rows)
@@ -193,6 +207,9 @@ class Scheduler:
                 raise SchedError(f"submission {sub.sub_id} is already held")
             if any(r.call_id in self._items for r in rows) or len({r.call_id for r in rows}) != len(rows):
                 raise SchedError(f"submission {sub.sub_id} holds a call the scheduler already holds")
+            if any(type(r.idx) is not int or not 0 <= r.idx < STRIDE for r in rows):
+                raise SchedError(f"submission {sub.sub_id} holds a call index outside 0 to {STRIDE - 1}")
+            place = self._order.setdefault(sub.sub_id, len(self._order))
             docs = [_document(row) for row in rows]
             # Only the operator orders calls: another client's rank is treated as absent (admission.py counts it).
             rank = dispatch._rank if sub.client_kind == "operator" else (lambda doc: dispatch.UNRANKED)
@@ -204,9 +221,8 @@ class Scheduler:
                 key = self._keys.setdefault(dispatch._key(doc), len(self._keys))
                 self._items[row.call_id] = decide.Item(
                     call_id=row.call_id, engagement=engagement, submission=held.ordinal,
-                    priority_class=row.priority_class, rank=rank(doc), enq=self._enq, key=key,
+                    priority_class=row.priority_class, rank=rank(doc), enq=place * STRIDE + row.idx, key=key,
                     cost=row.cost, per_target=sub.per_target, workers=sub.workers)
-                self._enq += 1
                 held.items.append(self._items[row.call_id])
                 self._reasons[row.call_id] = row.wait_reason
                 self._places[row.call_id] = _Place(sub.sub_id, index)

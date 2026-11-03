@@ -245,7 +245,10 @@ class Pump:
         running."""
         with self._lock:
             running = set(self._batches)
-        for sub_id in self.commit.queued_submissions():
+        queued = self.commit.queued_submissions()
+        # The scheduler places each submission by admission order, so one taken up again keeps its place.
+        self.sched.seen(queued)
+        for sub_id in queued:
             if sub_id in running:
                 continue
             sub = self.commit.submission(sub_id)
