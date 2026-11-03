@@ -127,7 +127,7 @@ def test_every_dispatch_writes_one_sched_record_before_the_call_starts(service):
         assert len(written) == 1
         (entry,) = written
         assert entry["frame"] + ".frame" in journal_files()
-        assert entry["class"] == "P3" and entry["why"] == decide.SHARE and entry["rules"] == decide.DECIDE_RULES == "1"
+        assert entry["class"] == "P3" and entry["why"] == decide.SHARE and entry["rules"] == decide.DECIDE_RULES == "2"
         assert type(entry["tick"]) is int and entry["client"] == {"kind": "knightd", "pid": os.getpid()}
         scheduler.took(ids[n])
         started.append(ids[n])

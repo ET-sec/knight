@@ -480,8 +480,13 @@ def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int) -
     req: dict[str, Any] = check.request
     sub_id = secrets.token_hex(16)
     profiles: dict[tuple[Any, Any, Any], int] = {}
+    # Only the operator orders calls. A rank another client sends is treated as absent: its row holds none, the
+    # scheduler reads none from its document (sched.py), and the admit entry counts the ranks so ignored. The document
+    # keeps the rank, which a batch approval matches on.
+    operator = check.client.get("kind") == "operator"
+    ignored = 0 if operator else sum(1 for call in kept if _rank(call) is not None)
     rows = [Row(call_id=secrets.token_hex(16), sub_id=sub_id, idx=n, engagement=engagement, run_id=call["run_id"],
-                lane=call["lane"], tool=call["tool"], rank=_rank(call),
+                lane=call["lane"], tool=call["tool"], rank=_rank(call) if operator else None,
                 payload=json.dumps(call, sort_keys=True).encode("utf-8"),
                 # Every new submission waits behind the one the pump runs until the pump takes it up.
                 wait_reason=queuestore.BEHIND_SUBMISSION,
@@ -492,7 +497,7 @@ def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int) -
                      workers=req.get("workers", dispatch.DEFAULT_WORKERS),
                      per_target=req.get("per_target", dispatch.DEFAULT_PER_TARGET), client_kind=check.client["kind"],
                      payload_sha256=check.sha, admitted_at="")
-    answer = check.commit.admit(sub, rows, cap, check.client)
+    answer = check.commit.admit(sub, rows, cap, check.client, ranks_ignored=ignored)
     if not answer.admitted:
         # The commit service wrote the refusal's entry, when it could; nothing more is written here.
         refusal = Refusal(answer.reason_code or "refused", answer.reason or "the commit service refused the submission")

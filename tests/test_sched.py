@@ -8,6 +8,7 @@ waits more than one second for one.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import secrets
 import threading
@@ -293,3 +294,32 @@ def test_credits_carry_between_ticks(clock):
     # keeps 240. A tick that started from nothing would run two rounds and start P4's head first.
     assert now(scheduler, sub) == 0
     assert scheduler.snapshot().credits == Credits(p3=240, p4=30)
+
+
+def test_a_rank_a_client_that_is_not_the_operator_sent_is_treated_as_absent(clock):
+    # Failed before its change, as the loop's ranks were the items' ranks and
+    # its rank 1 started before the operator's earlier calls.
+    scheduler = sched.Scheduler(1, clock)
+    operator = submission("eng-a")
+    loop = dataclasses.replace(submission("eng-b"), client_kind="loop")
+    operator_rows = rows(operator, [call("h1.test"), call("h2.test", 9)])
+    loop_rows = rows(loop, [call("h3.test", 5), call("h4.test", 1), call("h5.test", dispatch.MAX_RANK)])
+    scheduler.set_held({"eng-a", "eng-b"})
+    scheduler.add(operator, operator_rows)
+    scheduler.add(loop, loop_rows)
+    ranks = {i.call_id: i.rank for i in scheduler.snapshot().items}
+    assert [ranks[r.call_id] for r in operator_rows] == [dispatch.UNRANKED, 9]
+    assert [ranks[r.call_id] for r in loop_rows] == [dispatch.UNRANKED] * 3
+    scheduler.set_held(())
+    # One slot: the operator's calls, queued first, start before any loop call, whatever rank the loop sent; the
+    # loop's own calls start in the order it gave them.
+    order = []
+    for _ in range(5):
+        for sub, sub_rows in ((operator, operator_rows), (loop, loop_rows)):
+            n = now(scheduler, sub)
+            if n is not None:
+                order.append(sub_rows[n].call_id)
+                scheduler.took(sub_rows[n].call_id)
+                scheduler.finished(sub_rows[n].call_id)
+                break
+    assert order == [operator_rows[1].call_id, operator_rows[0].call_id, *(r.call_id for r in loop_rows)]

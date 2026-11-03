@@ -261,9 +261,15 @@ class CommitService:
 
     # What other threads ask.
 
-    def admit(self, submission: Submission, rows: Sequence[Row], cap: int, client: dict[str, Any]) -> Answer:
-        """Insert the submission and its rows, append its admit entry, then record that entry's sequence."""
+    def admit(self, submission: Submission, rows: Sequence[Row], cap: int, client: dict[str, Any], *,
+              ranks_ignored: int = 0) -> Answer:
+        """Insert the submission and its rows, append its admit entry, then record that entry's sequence. A
+        `ranks_ignored` above 0, the ranks admission ignored as a client other than the operator sent them, goes in
+        the admit entry."""
         who = check_client(client)
+        if type(ranks_ignored) is not int or ranks_ignored < 0:
+            raise CommitError(f"the count of ranks ignored {ranks_ignored!r} is not a whole number")
+        ignored = {"ranks_ignored": ranks_ignored} if ranks_ignored else {}
 
         def admit() -> Answer:
             store = self._held()
@@ -276,7 +282,7 @@ class CommitService:
                               f"the engagement's unfinished calls and these {count} would pass its queue cap of {cap}",
                               None, entry["seq"])
             try:
-                entry = self._append(sub.engagement, {"op": "admit", "sub_id": sub.sub_id, **base})
+                entry = self._append(sub.engagement, {"op": "admit", "sub_id": sub.sub_id, **base, **ignored})
             except Exception as exc:  # noqa: BLE001 - any failure to write the entry takes the rows back
                 if not self._dropped(store.withdraw(sub.sub_id)):
                     raise CommitError(f"submission {sub.sub_id} has no admit entry and could not be taken back out of "

@@ -10,7 +10,10 @@ numbers the caller assigned in a fixed row order, since the rule needs only to t
 computes each call's rank with `dispatch._rank`, so a rank is 1 to `dispatch.MAX_RANK`, or `dispatch.UNRANKED` for a
 call with none, and unranked calls sort last by their number alone.
 
-The order of the waiting calls is their class (P1 first, then P2, P3 and P4), then plan rank, then enqueue order.
+The order of the waiting calls is their class (P1 first, then P2, P3 and P4), then their submission, the one with
+the earliest enqueued waiting call first, then plan rank, then enqueue order. A rank orders calls only inside their
+own submission, so no submission's rank moves its calls ahead of another submission's in the same class; the
+scheduler gives a rank only to a submission the operator sent (sched.py).
 A call can start when all of these hold, and a call that does not start gets the first that fails as its reason,
 read once the tick's starts are counted:
 
@@ -33,7 +36,7 @@ waiting call is blocked earns nothing, so it banks no credit to burst with once 
 call, at the start of a tick or once its last call starts, carries no credit. The new credits come back in
 `Decision.credits` for the caller to carry to the next tick, so the rule keeps no state of its own.
 
-The starts and the deferrals are listed in class, rank and enqueue order; a call the walk skips keeps its place, and
+The starts and the deferrals are listed in that order; a call the walk skips keeps its place, and
 a call after it may start. Each start names the first later call in that order that did not start on this tick as
 its runner-up. Nothing in this release makes a P1 call, and no call changes class.
 """
@@ -46,7 +49,7 @@ from dataclasses import dataclass, field
 # The version of the rule below. Each recorded dispatch carries it (commitsvc.py), and knight sched replay refuses a
 # record made under a version this module does not hold. Any change to what decide() returns for some snapshot takes
 # a new version.
-DECIDE_RULES = "1"
+DECIDE_RULES = "2"
 
 # The priority classes, highest first. queuestore.PRIORITY_CLASSES holds the same four.
 CLASSES = ("P1", "P2", "P3", "P4")
@@ -154,9 +157,15 @@ class Decision:
     credits: Credits
 
 
-def _order(item: Item) -> tuple[int, int, int, str]:
-    # The call id last breaks a tie on enqueue order, so the order never depends on how the snapshot listed its rows.
-    return _CLASS_NUMBER[item.priority_class], item.rank, item.enq, item.call_id
+def _ordered(items: tuple[Item, ...]) -> list[Item]:
+    # Class, then the submission by its earliest waiting call, then rank and enqueue order inside it. The submission's
+    # ordinal breaks a tie between two submissions and the call id one on enqueue order, so the order never depends on
+    # how the snapshot listed its rows.
+    first: dict[int, int] = {}
+    for item in items:
+        first[item.submission] = min(first.get(item.submission, item.enq), item.enq)
+    return sorted(items, key=lambda item: (_CLASS_NUMBER[item.priority_class], first[item.submission],
+                                           item.submission, item.rank, item.enq, item.call_id))
 
 
 def _price(item: Item) -> int:
@@ -201,7 +210,7 @@ def decide(snapshot: Snapshot, now: float) -> Decision:
         on_key[item.key] += 1
         in_flight += 1
 
-    ordered = sorted(snapshot.items, key=_order)
+    ordered = _ordered(snapshot.items)
     for item in ordered:
         if item.priority_class in STRICT and in_flight < snapshot.slots and blocked(item) is None:
             take(item, CLASS_RANK)

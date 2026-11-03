@@ -232,13 +232,15 @@ def test_a_frame_that_does_not_match_its_recorded_hash_is_refused(capsys):
     assert f"the block {body['waiting'][0][0]}" in err and "does not match its recorded hash" in err
 
 
-def test_an_unknown_rules_version_is_refused(capsys):
+@pytest.mark.parametrize("rules", ["1", "3"], ids=["the_version_before_submission_order", "a_later_version"])
+def test_an_unknown_rules_version_is_refused(capsys, rules):
+    # Rules 1 ordered a class by rank before submission; this knight replays rules 2 alone.
     run = recorded_run()
     entry = dispatch_of(run.p2)
-    audit.append(ENG, commitsvc.SCHED, {**entry["data"], "rules": "2"})
+    audit.append(ENG, commitsvc.SCHED, {**entry["data"], "rules": rules})
     assert cli.main(["sched", "replay", ENG, run.p2]) == 2
     err = capsys.readouterr().err
-    assert "rules version '2'" in err and f"this knight replays {decide.DECIDE_RULES}" in err
+    assert f"rules version {rules!r}" in err and "this knight replays 2" in err
 
 
 def test_explain_and_replay_write_nothing(capsys):
@@ -280,3 +282,12 @@ def test_replay_of_a_call_that_was_never_dispatched_says_so(capsys):
     # A call id that is not one is refused.
     assert cli.main(["sched", "replay", ENG, "../x"]) == 2
     assert "32 lowercase hexadecimal" in capsys.readouterr().err
+
+
+def test_explain_says_how_many_ranks_an_admit_entry_ignored():
+    # A rank a client other than the operator sent is ignored and counted.
+    client = {"kind": "loop", "pid": 4243}
+    words = cli._sched_words({"op": "admit", "sub_id": "s1", "count": 3, "client": client, "ranks_ignored": 2})
+    assert words == ("admitted in submission s1 with 3 calls, sent by loop; the 2 ranks it sent were ignored, as only "
+                     "the operator orders calls")
+    assert cli._sched_words({"op": "admit", "sub_id": "s1", "count": 3, "client": client}).endswith("sent by loop")

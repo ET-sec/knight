@@ -409,7 +409,7 @@ def test_admissions_cap_check_refuses_on_its_own_before_the_commit_service_is_as
     assert len(admission.submit(request(signed, kf.calls(6)), CLIENT, service)["admitted"]) == 6
     asked: list[int] = []
 
-    def admits_anything(sub, rows, cap, client):
+    def admits_anything(sub, rows, cap, client, *, ranks_ignored=0):
         asked.append(len(rows))
         return commitsvc.Answer(True, sub.sub_id, len(rows))
 
@@ -629,6 +629,30 @@ def test_a_loop_token_cannot_submit_interactive(service, signed):
     # interactive false raises nothing, so a loop may send it.
     found = admission.submit(request(signed, kf.calls(1), interactive=False), {"kind": "loop", "pid": 4243}, service)
     assert classes(found) == ["P3"]
+
+
+def test_a_rank_a_client_that_is_not_the_operator_sends_is_ignored_and_its_admit_entry_says_how_many(service, signed):
+    # Failed before its change, as the loop's ranks were stored and the admit
+    # entry named none ignored.
+    batch = kf.calls(3)
+    del batch[1]["rank"]
+    batch[2]["rank"] = 7
+    for kind in ("loop", "viewer"):
+        found = admission.submit(request(signed, batch), {"kind": kind, "pid": 4243}, service)
+        assert found["refused"] == []
+        rows = {r.call_id: r for r in stored()}
+        assert [rows[i].rank for i in found["admitted"]] == [None, None, None], kind
+        # The call document keeps what was sent, which a batch approval matches on; the scheduler reads no rank from
+        # it for this client (sched.py).
+        assert json.loads(rows[found["admitted"][0]].payload or b"")["rank"] == 1
+        entry = [e for e in sched() if e["op"] == "admit"][-1]
+        assert (entry["sub_id"], entry["client"]["kind"], entry["ranks_ignored"]) == (found["sub_id"], kind, 2)
+    # The operator's ranks are kept, and its admit entry names no rank ignored.
+    found = admission.submit(request(signed, batch), CLIENT, service)
+    rows = {r.call_id: r for r in stored()}
+    assert [rows[i].rank for i in found["admitted"]] == [1, None, 7]
+    entry = [e for e in sched() if e["op"] == "admit"][-1]
+    assert entry["sub_id"] == found["sub_id"] and "ranks_ignored" not in entry
 
 
 @pytest.mark.usefixtures("short_home")

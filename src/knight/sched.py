@@ -184,6 +184,8 @@ class Scheduler:
             if any(r.call_id in self._items for r in rows) or len({r.call_id for r in rows}) != len(rows):
                 raise SchedError(f"submission {sub.sub_id} holds a call the scheduler already holds")
             docs = [_document(row) for row in rows]
+            # Only the operator orders calls: another client's rank is treated as absent (admission.py counts it).
+            rank = dispatch._rank if sub.client_kind == "operator" else (lambda doc: dispatch.UNRANKED)
             engagement = self._engagements.setdefault(sub.engagement, len(self._engagements))
             held = _Sub(sub, self._sub_ordinals)
             self._sub_ordinals += 1
@@ -192,7 +194,7 @@ class Scheduler:
                 key = self._keys.setdefault(dispatch._key(doc), len(self._keys))
                 self._items[row.call_id] = decide.Item(
                     call_id=row.call_id, engagement=engagement, submission=held.ordinal,
-                    priority_class=row.priority_class, rank=dispatch._rank(doc), enq=self._enq, key=key,
+                    priority_class=row.priority_class, rank=rank(doc), enq=self._enq, key=key,
                     cost=row.cost, per_target=sub.per_target, workers=sub.workers)
                 self._enq += 1
                 held.items.append(self._items[row.call_id])

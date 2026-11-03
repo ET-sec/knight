@@ -1103,7 +1103,11 @@ def _sched_words(data: dict[str, Any]) -> str:
     if op == "admit":
         sent = data.get("submitted_by", kind)
         again = ", recorded again by knightd at a restart" if data.get("recovered") else ""
-        return f"admitted in submission {data.get('sub_id')} with {data.get('count')} calls, sent by {sent}{again}"
+        ignored = data.get("ranks_ignored")
+        unranked = (f"; the {ignored} ranks it sent were ignored, as only the operator orders calls"
+                    if type(ignored) is int and ignored > 0 else "")
+        return (f"admitted in submission {data.get('sub_id')} with {data.get('count')} calls, sent by "
+                f"{sent}{again}{unranked}")
     if op == "defer":
         reason = data.get("reason")
         return f"waited: {SCHED_WAITED.get(reason, 'for a reason this knight does not know')} ({reason})"
