@@ -17,14 +17,15 @@ What this module holds so far:
   engagement and is recorded once; `Daemon.serve` reads the folder again every `POLL_SECONDS`, so a flag written
   beside a running knightd holds within that. Then the control socket and the intake start, and the intake takes
   submissions, which admission.py admits or refuses whole.
+- The pump (pump.py), started last: one thread that runs each admitted submission in turn through
+  `dispatch.execute_many`, leasing and finishing its rows through the commit service.
 - The environment a knightd is started with (`clean_env`): built from nothing in the caller's environment, so a
   variable an agent planted there never reaches it (decision B10). knightd itself reads only KNIGHT_HOME, through
   `paths.home`.
 - Its life (`Daemon.serve`): a SIGTERM, SIGHUP or SIGINT asks it to stop, and it exits 0 with its queue as it was;
   a second signal exits at once. With no unfinished call and no open connection for `IDLE_SECONDS` it exits 0. The
-  lock goes with it either way, and so do its sockets and its token file. The pump of a later commit holds the
-  engagements and lets the running calls finish before that exit; nothing starts a call yet, so there is nothing to
-  wait for.
+  lock goes with it either way, and so do its sockets and its token file. Before that exit the pump takes no more
+  calls and lets each running one finish and be recorded; every call it never took stays queued.
 
 `main` checks the edition first, as `knight` does, then the home (strictly, against the anchor), then the run
 folder, the lock and the sockets, and only then opens the queue. Every refusal prints one `refuse:` line and exits 2.
@@ -51,7 +52,7 @@ from types import FrameType
 from typing import Any
 
 import knight
-from knight import anchor, audit, commitsvc, control, intake, passkey, paths, queuestore, tokens
+from knight import anchor, audit, commitsvc, control, intake, passkey, paths, pump, queuestore, tokens
 from knight.output import terminal as t
 
 IDLE_SECONDS: float = 60
@@ -247,13 +248,14 @@ class Daemon:
     """A started knightd: its lock, its sockets, its commit service, its tokens and what stops it."""
 
     def __init__(self, held: Lock, commit: commitsvc.CommitService, stop: Stop, held_tokens: tokens.Tokens,
-                 server: intake.Intake, steer: control.Control) -> None:
+                 server: intake.Intake, steer: control.Control, runner: pump.Pump) -> None:
         self.held = held
         self.commit = commit
         self.stop = stop
         self.tokens = held_tokens
         self.intake = server
         self.control = steer
+        self.pump = runner
 
     @property
     def holds(self) -> control.Holds:
@@ -295,12 +297,16 @@ class Daemon:
         return 0
 
     def close(self) -> None:
-        """Stop taking connections on either socket, let each open one end and close the sockets, stop the commit
-        service, take the token file away, then let the lock go."""
+        """Stop the pump, which lets each running call finish and be recorded, stop taking connections on either
+        socket, let each open one end and close the sockets, stop the commit service, take the token file away, then
+        let the lock go."""
         try:
             try:
                 try:
-                    self.intake.stop()
+                    try:
+                        self.pump.stop()
+                    finally:
+                        self.intake.stop()
                 finally:
                     self.control.stop()
             finally:
@@ -314,8 +320,8 @@ class Daemon:
 
 def start(stop: Stop | None = None) -> Daemon:
     """Check the run folder, take the lock, bind the sockets, start the commit service, which takes a new epoch, write
-    the epoch's operator token, hold every engagement a pause flag names, then serve the control socket and start
-    taking submissions."""
+    the epoch's operator token, hold every engagement a pause flag names, serve the control socket, start taking
+    submissions, then start the pump."""
     folder = run_dir()
     held = lock(folder)
     bound: list[tuple[socket.socket, Path]] = []
@@ -323,6 +329,7 @@ def start(stop: Stop | None = None) -> Daemon:
     held_tokens: tokens.Tokens | None = None
     steer: control.Control | None = None
     server: intake.Intake | None = None
+    runner: pump.Pump | None = None
     try:
         # The sockets come before any thread: bind_sockets sets the umask, which every thread shares.
         places = [folder / intake.INTAKE_SOCKET, folder / intake.CONTROL_SOCKET]
@@ -335,8 +342,12 @@ def start(stop: Stop | None = None) -> Daemon:
         steer.start()
         server = intake.Intake(bound[0][0], bound[0][1], held_tokens, commit)
         server.start()
+        runner = pump.Pump(commit, steer.holds)
+        runner.start()
     except BaseException:
         try:
+            if runner is not None:
+                runner.stop()
             for started in (server, steer):
                 if started is not None:
                     started.stop()
@@ -348,7 +359,7 @@ def start(stop: Stop | None = None) -> Daemon:
         finally:
             held.release()
         raise
-    return Daemon(held, commit, stop or Stop(), held_tokens, server, steer)
+    return Daemon(held, commit, stop or Stop(), held_tokens, server, steer, runner)
 
 
 def _take_signals(stop: Stop) -> dict[int, Any]:

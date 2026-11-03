@@ -107,6 +107,7 @@ def test_a_reader_cannot_write() -> None:
         lambda: reader.requeue_older(5),
         lambda: reader.bump_epoch(),
         lambda: reader.admit_seq(sub.sub_id, 1),
+        lambda: reader.wait(sub.sub_id, "behind_submission"),
     )
     for attempt in attempts:
         with pytest.raises(QueueError, match="read only"):

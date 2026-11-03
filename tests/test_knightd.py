@@ -268,7 +268,7 @@ def test_a_second_signal_exits_at_once(monkeypatch):
 
 def test_knightd_reads_no_variable_from_its_environment():
     """knightd takes KNIGHT_HOME through paths.home and reads nothing else from its environment (decision B10)."""
-    for name in ("knightd.py", "commitsvc.py", "tokens.py", "intake.py", "admission.py", "control.py"):
+    for name in ("knightd.py", "commitsvc.py", "tokens.py", "intake.py", "admission.py", "control.py", "pump.py"):
         tree = ast.parse((ROOT / "src" / "knight" / name).read_text(encoding="utf-8"))
         reads = [node.lineno for node in ast.walk(tree)
                  if (isinstance(node, ast.Attribute) and node.attr in ("environ", "environb", "getenv", "getenvb", "putenv"))

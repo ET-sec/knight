@@ -261,6 +261,17 @@ class CommitService:
             raise CommitError(f"a finished call is {', '.join(FINISHED)}, and this result is {status!r}")
         return self._call(lambda: self._held().transition(call_id, status, outcome_seq=outcome_seq))
 
+    def wait(self, sub_id: str, reason: str | None) -> int:
+        """Name why the submission's queued rows wait, or clear it with None (pump.py)."""
+        return self._call(lambda: self._held().wait(sub_id, reason))
+
+    def queued(self, sub_id: str, limit: int) -> list[Row]:
+        """Up to `limit` queued rows of the submission, by index."""
+        return self._call(lambda: self._held().next_queued(sub_id, limit))
+
+    def queued_submissions(self) -> list[str]:
+        return self._call(lambda: self._held().queued_submissions())
+
     def requeue_older(self) -> list[str]:
         """Return the rows an older epoch leased to queued."""
         return self._call(lambda: self._held().requeue_older(self.epoch))

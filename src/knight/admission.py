@@ -318,7 +318,9 @@ def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int) -
     sub_id = secrets.token_hex(16)
     rows = [Row(call_id=secrets.token_hex(16), sub_id=sub_id, idx=n, engagement=engagement, run_id=call["run_id"],
                 lane=call["lane"], tool=call["tool"], rank=_rank(call),
-                payload=json.dumps(call, sort_keys=True).encode("utf-8"))
+                payload=json.dumps(call, sort_keys=True).encode("utf-8"),
+                # Every new submission waits behind the one the pump runs until the pump takes it up.
+                wait_reason=queuestore.BEHIND_SUBMISSION)
             for n, call in enumerate(kept)]
     sub = Submission(sub_id=sub_id, engagement=engagement, run_ids=tuple(sorted({r.run_id for r in rows})),
                      scope_path=req["scope"], pub_path=req["pub"], batch_path=req.get("batch"),

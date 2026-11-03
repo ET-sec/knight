@@ -121,6 +121,20 @@ class MemQueue:
             del self._subs[sub_id]
             return True
 
+    def wait(self, sub_id: str, reason: str | None) -> int:
+        queuestore.check_move("queued", {"wait_reason": reason})
+        with self._lock:
+            mine = [r for r in self._calls.values() if r.sub_id == sub_id and r.state == "queued"]
+            now = queuestore.now()
+            for row in mine:
+                self._calls[row.call_id] = replace(row, wait_reason=reason, updated_at=now)
+            return len(mine)
+
+    def queued_submissions(self) -> list[str]:
+        with self._lock:
+            waiting = {r.sub_id for r in self._calls.values() if r.state == "queued"}
+            return [sub_id for sub_id in self._subs if sub_id in waiting]
+
     def _ordered(self) -> list[Row]:
         """Rows in the order their submissions were admitted, each submission's by index."""
         order = {sub_id: n for n, sub_id in enumerate(self._subs)}

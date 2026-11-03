@@ -277,3 +277,33 @@ class QueueContract:
         assert not store.withdraw(again.sub_id)
         assert not store.withdraw("no-such-submission")
         assert store.counts(ENGAGEMENT)["queued"] + store.counts(ENGAGEMENT)["leased"] == 6
+
+    def test_wait_names_why_the_queued_rows_of_a_submission_wait(self) -> None:
+        # The pump runs one submission at a time, and every other one waits behind it.
+        store = self.make()
+        sub, new = self.admitted(store, 3)
+        other, kept = self.admitted(store, 2)
+        self.to_state(store, new[0].call_id, "leased")
+        self.to_state(store, new[1].call_id, "done")
+        assert store.wait(sub.sub_id, "behind_submission") == 1
+        assert [self.state(store, r.call_id).wait_reason for r in new] == [None, None, "behind_submission"]
+        assert [self.state(store, r.call_id).wait_reason for r in kept] == [None, None]
+        assert store.wait(sub.sub_id, None) == 1
+        assert self.state(store, new[2].call_id).wait_reason is None
+        assert self.state(store, new[2].call_id).state == "queued"
+        assert store.wait("no-such-submission", "behind_submission") == 0
+        with pytest.raises(QueueError):
+            store.wait(other.sub_id, 7)  # type: ignore[arg-type]
+
+    def test_queued_submissions_are_listed_oldest_first(self) -> None:
+        store = self.make()
+        assert store.queued_submissions() == []
+        first, a = self.admitted(store, 2)
+        second, _ = self.admitted(store, 1, engagement=OTHER)
+        third, c = self.admitted(store, 1)
+        assert store.queued_submissions() == [first.sub_id, second.sub_id, third.sub_id]
+        # A submission with no queued row left is not listed, whatever its other rows are doing.
+        self.to_state(store, a[0].call_id, "leased")
+        self.to_state(store, a[1].call_id, "done")
+        self.to_state(store, c[0].call_id, "started")
+        assert store.queued_submissions() == [second.sub_id]

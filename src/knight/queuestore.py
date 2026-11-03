@@ -14,6 +14,8 @@ What every store keeps:
   failed, halted, refused, abandoned) never changes, and the move to it drops the call document in the same step.
 - `requeue_older(epoch)` returns the leased rows of an older epoch to queued, keeping their lease count; a started
   row is left as it is, since its call may have reached its commit.
+- `wait(sub_id, reason)` names why the submission's queued rows wait, such as `behind_submission` while the pump runs
+  another one, and `queued_submissions()` lists the submissions with a queued row, oldest admitted first.
 - `withdraw(sub_id)` takes a submission back whole, rows and all, only while its admit entry is unrecorded and every
   row is still queued: the commit service's undo when that entry cannot be written.
 
@@ -58,6 +60,8 @@ MOVES: dict[str, frozenset[str]] = {
     "leased": frozenset({"queued", "started"}) | FINAL,
     "started": FINAL,
 }
+# Why a queued row waits while the pump runs another submission (pump.py); admission stores each new row with it.
+BEHIND_SUBMISSION = "behind_submission"
 # The fields a move may set beside the state.
 MOVE_FIELDS = ("wait_reason", "outcome_seq")
 CALL_ID = re.compile(r"[0-9a-f]{32}")
@@ -180,6 +184,14 @@ class QueueStore(Protocol):
 
     def withdraw(self, sub_id: str) -> bool:
         """Remove the submission and its rows while its admit entry is unrecorded and every row is queued; else False."""
+        ...
+
+    def wait(self, sub_id: str, reason: str | None) -> int:
+        """Set why every queued row of the submission waits, or clear it with None; return how many rows."""
+        ...
+
+    def queued_submissions(self) -> list[str]:
+        """The submissions that hold a queued row, oldest admitted first."""
         ...
 
 
@@ -536,6 +548,19 @@ class SqliteQueue:
             db.execute("DELETE FROM calls WHERE sub_id = ?", (sub_id,))
             db.execute("DELETE FROM submissions WHERE sub_id = ?", (sub_id,))
             return True
+
+    def wait(self, sub_id: str, reason: str | None) -> int:
+        check_move("queued", {"wait_reason": reason})
+        with self._write() as db:
+            done = db.execute("UPDATE calls SET wait_reason = ?, updated_at = ? WHERE sub_id = ? AND state = 'queued'",
+                              (reason, now(), sub_id))
+            return done.rowcount
+
+    def queued_submissions(self) -> list[str]:
+        with self._lock:
+            found = self._db.execute("SELECT s.sub_id FROM submissions s WHERE EXISTS (SELECT 1 FROM calls c WHERE "
+                                     "c.sub_id = s.sub_id AND c.state = 'queued') ORDER BY s.rowid")
+            return [r[0] for r in found]
 
     def submission(self, sub_id: str) -> Submission | None:
         with self._lock:
