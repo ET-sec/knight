@@ -179,7 +179,8 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
     always rests on replays that add up to the sends a verdict needs, run in
     chain order and end at the block's own run, entry and evidence; it names the
     replay call and the request the finding was seen with, of work a replay
-    may come from. A verifier's verdict also comes after every replay entry.
+    may come from. A verifier's verdict also comes after every replay entry,
+    and every entry after each source the finding had at the verdict.
     """
     out: list[str] = []
     rep, ver, by, loc = f.get("reproduce"), f.get("verification"), f.get("found_by"), f.get("location")
@@ -217,6 +218,14 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
     seq = ver.get("chain_seq") if isinstance(ver, dict) else None
     if verdict and (type(seq) is not int or seq <= max(seqs)):
         out.append(f"finding.verification.chain_seq: {seq} is not after every replay entry; the last is {max(seqs)}")
+    if verdict and type(seq) is int:
+        # As _judged_again reads it: a replay no later than a source the finding had at its verdict is stale. A
+        # rejection keeps the block of an earlier verdict whose chain entry the document no longer holds, so only a verdict is held.
+        sources = f.get("sources")
+        earlier = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int and s["chain_seq"] < seq] if isinstance(sources, list) else []
+        stale = [n for n in seqs if earlier and n <= max(earlier)]
+        if stale:
+            out.append(f"finding.reproduce.replays: the entries at chain_seq {stale} are not after {max(earlier)}, the last source the finding had at its verdict")
     for key, want in zip(("lane", "tool", "profile"), REPLAY_CALL, strict=True):
         if rep[key] != want:
             out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the replay call's {want!r}")

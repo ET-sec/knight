@@ -677,9 +677,9 @@ def test_a_finding_1_document_that_carries_lane_or_replays_fails():
 
 def test_replays_holds_one_to_three_entries_and_nothing_extra():
     (entry,) = finding_2()["reproduce"]["replays"]
-    ones = [{**entry, "chain_seq": seq, "sends": 1} for seq in (0, 1, 2)]
+    ones = [{**entry, "chain_seq": seq, "sends": 1} for seq in (2, 3, 4)]
     for good in ([entry], ones):
-        assert findings.problems(finding_2(replays=good)) == [], good
+        assert findings.problems(last_of(finding_2(replays=good))) == [], good
     assert "finding.reproduce.replays: needs at least 1 item(s)" in findings.problems(finding_2(replays=[]))
     assert "finding.reproduce.replays: holds 4 items, at most 3 allowed" in findings.problems(finding_2(replays=[*ones, ones[-1]]))
     assert "finding.reproduce.replays[0]: unknown field 'host'" in findings.problems(finding_2(replays=[{**entry, "host": "203.0.113.7"}]))
@@ -701,21 +701,23 @@ def entries_at(*seqs, sends=1):
 
 
 def last_of(doc):
-    """Point the block's run, chain_seq and evidence at its last replay entry, as a verdict on those entries would."""
+    """Point the block's run, chain_seq and evidence at its last replay entry, and put the verdict right after the latest
+    entry, as a verdict on those entries would. The fixture's one source is at chain entry 1, so entries come after it."""
     rep = doc["reproduce"]
     rep["run_id"], rep["chain_seq"], rep["evidence_sha256"] = (rep["replays"][-1][k] for k in ("run_id", "chain_seq", "evidence_sha256"))
     doc["verification"]["evidence_sha256"] = rep["evidence_sha256"]
+    doc["verification"]["chain_seq"] = max(e["chain_seq"] for e in rep["replays"]) + 1
     return doc
 
 
 def test_replays_must_total_three_sends():
     rep = finding_1("verified")["reproduce"]
-    ones = [{"chain_seq": seq, "run_id": rep["run_id"], "evidence_sha256": rep["evidence_sha256"], "sends": 1} for seq in (0, 1, 2)]
+    ones = [{"chain_seq": seq, "run_id": rep["run_id"], "evidence_sha256": rep["evidence_sha256"], "sends": 1} for seq in (2, 3, 4)]
     for good in ([{**ones[-1], "sends": 3}], ones):
-        assert findings.problems(finding_2(replays=good)) == [], good
+        assert findings.problems(last_of(finding_2(replays=good))) == [], good
     for short in (ones[1:], [{**ones[-1], "sends": 2}]):
         total = sum(e["sends"] for e in short)
-        assert findings.problems(finding_2(replays=short)) == [f"finding.reproduce.replays: the sends add up to {total}, and a verdict needs {web.SENDS}"], short
+        assert findings.problems(last_of(finding_2(replays=short))) == [f"finding.reproduce.replays: the sends add up to {total}, and a verdict needs {web.SENDS}"], short
     # A drop by the verifier rests on the same three replies.
     assert findings.problems(finding_2("dropped", replays=[{**finding_2("dropped")["reproduce"]["replays"][0], "sends": 2}])) == [
         f"finding.reproduce.replays: the sends add up to 2, and a verdict needs {web.SENDS}"]
@@ -723,23 +725,23 @@ def test_replays_must_total_three_sends():
 
 def test_the_replay_entries_precede_the_verdict_and_the_last_is_the_blocks_chain_seq():
     order = "finding.reproduce.replays: the entries' chain_seq values {} do not each come after the one before"
-    for seqs in ((2, 1, 0), (0, 0, 2)):
+    for seqs in ((4, 3, 2), (2, 2, 4)):
         doc = last_of(finding_2(replays=entries_at(*seqs)))
         assert findings.problems(doc) == [order.format(list(seqs))], seqs
     # The verdict comes after every entry: at the last entry, or before it, it fails even when the block names an earlier one.
-    for at in (2, 1):
-        doc = last_of(finding_2(replays=entries_at(0, 1, 2)))
+    for at in (4, 3):
+        doc = last_of(finding_2(replays=entries_at(2, 3, 4)))
         doc["verification"]["chain_seq"] = at
-        assert f"finding.verification.chain_seq: {at} is not after every replay entry; the last is 2" in findings.problems(doc), at
-    doc = finding_2(replays=entries_at(0, 1, 2))
-    doc["reproduce"]["chain_seq"] = 1
-    doc["verification"]["chain_seq"] = 2
+        assert f"finding.verification.chain_seq: {at} is not after every replay entry; the last is 4" in findings.problems(doc), at
+    doc = finding_2(replays=entries_at(2, 3, 4))
+    doc["reproduce"]["chain_seq"] = 3
+    doc["verification"]["chain_seq"] = 4
     wrong = findings.problems(doc)
-    assert "finding.reproduce.chain_seq: 1 is not the last replay entry's 2" in wrong
-    assert "finding.verification.chain_seq: 2 is not after every replay entry; the last is 2" in wrong
-    doc = last_of(finding_2(replays=entries_at(0, 1, 2)))
+    assert "finding.reproduce.chain_seq: 3 is not the last replay entry's 4" in wrong
+    assert "finding.verification.chain_seq: 4 is not after every replay entry; the last is 4" in wrong
+    doc = last_of(finding_2(replays=entries_at(2, 3, 4)))
     doc["reproduce"]["evidence_sha256"] = doc["verification"]["evidence_sha256"] = doc["reproduce"]["replays"][0]["evidence_sha256"]
-    assert findings.problems(doc) == [f"finding.reproduce.evidence_sha256: {0:064x} is not the last replay entry's {2:064x}"]
+    assert findings.problems(doc) == [f"finding.reproduce.evidence_sha256: {2:064x} is not the last replay entry's {4:064x}"]
 
 
 def test_a_web_verdict_with_a_foreign_request_fails():
@@ -794,13 +796,35 @@ def test_the_blocks_run_id_is_the_last_replay_entrys():
         last = doc["reproduce"]["replays"][-1]["run_id"]
         doc["reproduce"]["run_id"] = "v9"
         assert findings.problems(doc) == [f"finding.reproduce.run_id: v9 is not the last replay entry's {last}"], kind
-    doc = last_of(finding_2(replays=entries_at(0, 1, 2)))
-    assert doc["reproduce"]["run_id"] == "v2"
-    doc["reproduce"]["replays"][-1]["run_id"] = "v1"
-    assert "finding.reproduce.run_id: v2 is not the last replay entry's v1" in findings.problems(doc)
+    doc = last_of(finding_2(replays=entries_at(2, 3, 4)))
+    assert doc["reproduce"]["run_id"] == "v4"
+    doc["reproduce"]["replays"][-1]["run_id"] = "v3"
+    assert findings.problems(doc) == ["finding.reproduce.run_id: v4 is not the last replay entry's v3"]
     doc = rejected(finding_2())
     doc["reproduce"]["replays"][0]["run_id"] = "v9"
     assert findings.problems(doc) == ["finding.reproduce.run_id: v1 is not the last replay entry's v9"]
+
+
+def test_no_replay_entry_comes_at_or_before_a_source_the_finding_had_at_its_verdict():
+    # As _judged_again reads the chain: a replay no later than a scan that reported the finding before the verdict
+    # speaks for an older state of the target, so a verdict on it moves nothing. The fixture's replay is at 2, its verdict at 3.
+    line = "finding.reproduce.replays: the entries at chain_seq {} are not after {}, the last source the finding had at its verdict"
+    for kind in ("verified", "dropped"):
+        doc = finding_2(kind)
+        at = doc["reproduce"]["chain_seq"]
+        doc["sources"].append({**doc["sources"][0], "run_id": "z2", "chain_seq": at})
+        assert findings.problems(doc) == [line.format([at], at)], kind
+        # A source reported after the verdict is a later scan seeing the finding again, and unsettles nothing.
+        doc["sources"][-1]["chain_seq"] = doc["verification"]["chain_seq"] + 1
+        assert findings.problems(doc) == [], kind
+    doc = last_of(finding_2(replays=entries_at(1, 2, 3)))
+    assert findings.problems(doc) == [line.format([1], 1)]
+    doc["sources"].append({**doc["sources"][0], "run_id": "z2", "chain_seq": 2})
+    assert findings.problems(doc) == [line.format([1, 2], 2)]
+    # A rejection is no verdict on the replay: a scan between the verdict and the rejection leaves the kept block whole.
+    doc = rejected(finding_2())
+    doc["sources"].append({**doc["sources"][0], "run_id": "z2", "chain_seq": 4})
+    assert findings.problems(doc) == []
 
 
 def test_a_three_entry_verdict_validates():
