@@ -122,6 +122,16 @@ class Pump:
                        "the halt is lifted")
         return True
 
+    def halted(self, engagement: str) -> bool:
+        """Whether `engagement` is held as `halted`, or its halt or close is on disk under a hold of another reason. A
+        halt that cannot be read counts as one."""
+        if self.holds.reason(engagement) == HALTED:
+            return True
+        try:
+            return audit.halted(engagement)
+        except Exception:  # noqa: BLE001 - a halt that cannot be read ends the batch as a halt does
+            return True
+
     def _serve(self) -> None:
         while not self._stop.is_set():
             try:
@@ -208,7 +218,9 @@ class Pump:
                 # Asked again by a call holding its target's slot: never waits, so a held call goes back to queued.
                 return not (self._stop.is_set() or self.held(sub.engagement))
             while self.held(sub.engagement):
-                if self._stop.wait(HOLD_SECONDS):
+                # A halt or a close ends the batch, and its run credential with it, so no renewal under the halt
+                # revokes that credential for good; continue takes the submission up again under a new one.
+                if self.halted(sub.engagement) or self._stop.wait(HOLD_SECONDS):
                     return False
             return not self._stop.is_set()
 

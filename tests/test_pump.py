@@ -20,13 +20,14 @@ import shutil
 import threading
 import time
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, audit, commitsvc, control, dispatch, passkey, paths, pump, queuestore, run, scope
+from knight import admission, audit, commitsvc, control, credential, dispatch, passkey, paths, pump, queuestore, run, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -577,3 +578,50 @@ def test_a_halt_lifted_while_its_submission_waits_behind_another_engagements_sti
         assert daemon.commit.counts("lab-002")["queued"] == 2
         assert _operator("continue", "lab-002", presence="terminal")["refused"] == []
         wait_for(lambda: daemon.commit.counts("lab-002")["done"] == 2, what="lab-002 after continue")
+
+
+class QuickRenewer(credential.Renewer):
+    """The run credential's renewer every 0.2 seconds, so a halt outlasts a renewal within the test."""
+
+    def __init__(self, cred: credential.RunCredential, every: timedelta = timedelta(seconds=0.2), **more: Any) -> None:
+        super().__init__(cred, every, **more)
+
+
+def test_a_halt_that_outlasts_a_renewal_ends_the_batch_and_continue_runs_the_rest_under_a_new_credential(monkeypatch,
+                                                                                                         signed):
+    monkeypatch.setattr(credential, "Renewer", QuickRenewer)
+    starts = stub(monkeypatch, Starts(blocked=("h0.lab.test",)))
+    with kf.running() as daemon:
+        admitted = submitted(signed, kf.calls(6), workers=1)["admitted"]
+        wait_for(lambda: starts.count == 1, what="the first call")
+        _halt(ENG)
+        starts.release.set()
+        wait_for(lambda: daemon.commit.counts(ENG)["done"] == 1, what="the first call to finish")
+        # Several renewals pass under the halt; each would revoke the credential of a batch still waiting.
+        time.sleep(1.0)
+        assert daemon.holds.reason(ENG) == pump.HALTED and daemon.pump.running is None
+        assert {k: v for k, v in daemon.commit.counts(ENG).items() if v} == {"done": 1, "queued": 5}
+        _resume(signed)
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(finished(daemon, 6), what="the rest after continue")
+        assert daemon.commit.counts(ENG)["done"] == 6
+    assert starts.ids() == admitted
+    issued = [e for e in audit.entries(ENG) if e["kind"] == "credential_issue"]
+    assert len(issued) == 2
+
+
+def test_a_close_while_its_submission_runs_ends_the_batch_so_another_engagements_runs(monkeypatch, signed, tmp_path):
+    starts = stub(monkeypatch, Starts(blocked=("h0.lab.test",)))
+    other = _signed_for(tmp_path / "other", "lab-002")
+    with kf.running() as daemon:
+        submitted(signed, kf.calls(4), workers=1)
+        wait_for(lambda: starts.count == 1, what="the first call")
+        marker = audit.closed_path(ENG)
+        paths.private_dir(marker.parent)
+        marker.write_text("closed\n")
+        starts.release.set()
+        wait_for(lambda: daemon.commit.counts(ENG)["done"] == 1, what="the first call to finish")
+        found = kf.ask(kf.submit(other, kf.calls(2, "lab-002"), kf.operator_token(), workers=1))
+        assert found["refused"] == []
+        wait_for(lambda: daemon.commit.counts("lab-002")["done"] == 2, seconds=10, what="lab-002's calls")
+        assert daemon.commit.counts(ENG)["queued"] == 3 and daemon.holds.reason(ENG) == pump.HALTED
