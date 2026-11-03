@@ -366,3 +366,25 @@ def test_a_batch_key_or_signature_that_is_not_a_regular_file_of_this_user_is_ref
     found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
     assert codes(found) == ["file_refused"] and str(sig) in found["refused"][0]["reason"]
     assert stored() == [] and sched() == []
+
+
+# --- Admission's own cap check, with the commit service's check out of the way ---------------
+
+
+def test_admissions_cap_check_refuses_on_its_own_before_the_commit_service_is_asked(service, signed, monkeypatch):
+    write_toml("[queue]\ncap = 10\n")
+    assert len(admission.submit(request(signed, kf.calls(6)), CLIENT, service)["admitted"]) == 6
+    asked: list[int] = []
+
+    def admits_anything(sub, rows, cap, client):
+        asked.append(len(rows))
+        return commitsvc.Answer(True, sub.sub_id, len(rows))
+
+    monkeypatch.setattr(service, "admit", admits_anything)
+    found = admission.submit(request(signed, kf.calls(5)), CLIENT, service)
+    assert codes(found) == ["queue_cap"] and found["admitted"] == []
+    assert "6 unfinished calls" in found["refused"][0]["reason"] and "cap of 10" in found["refused"][0]["reason"]
+    assert asked == []
+    # At the cap exactly, admission lets it through to the commit service.
+    assert len(admission.submit(request(signed, kf.calls(4)), CLIENT, service)["admitted"]) == 4
+    assert asked == [4]

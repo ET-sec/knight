@@ -27,7 +27,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import audit, control, intake, knightd, paths
+from knight import audit, commitsvc, control, intake, knightd, paths
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -302,3 +302,93 @@ def test_a_loop_client_reads_the_fixed_text_of_its_refusal_on_the_control_socket
         # The operator reads which socket takes what.
         found = ask(operator("submit", calls=[]))
         assert codes(found) == ["wrong_socket"] and "knightd.sock" in found["refused"][0]["reason"]
+
+
+# --- Each refusal that keeps an engagement held, and the inner checks alone -------------------
+
+
+def test_a_continue_whose_entry_cannot_be_written_is_refused_and_keeps_its_flag_and_hold(monkeypatch):
+    with kf.running() as daemon:
+        paused_by_operator()
+        flag = control.pause_path(ENG).read_bytes()
+
+        def unwritten(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
+            raise commitsvc.CommitError("the drill's chain write fails")
+
+        monkeypatch.setattr(daemon.commit, "record", unwritten)
+        found = ask(operator("continue", engagement=ENG, presence="terminal"))
+        assert codes(found) == ["chain_unwritten"] and "the drill's chain write fails" in found["refused"][0]["reason"]
+        assert control.pause_path(ENG).read_bytes() == flag
+        assert daemon.holds.held(ENG) and daemon.holds.reason(ENG) == "operator"
+        assert [d["op"] for d in scheds()] == ["pause"]
+
+
+def test_a_pause_that_lands_while_the_continue_is_recorded_keeps_the_engagement_held(monkeypatch):
+    with kf.running() as daemon:
+        paused_by_operator()
+        real = daemon.commit.record
+        landed: list[dict[str, Any]] = []
+
+        def record(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
+            if data.get("op") == "continue":
+                # Another pause writes its own flag between the continue's entry and the flag's clearing.
+                landed.append(control.write_pause(ENG, "second_look", "operator", 4242))
+            return real(engagement, data)
+
+        monkeypatch.setattr(daemon.commit, "record", record)
+        found = ask(operator("continue", engagement=ENG, presence="terminal"))
+        assert codes(found) == ["paused_again"]
+        assert len(landed) == 1 and control.read_pause(ENG) == landed[0]
+        assert daemon.holds.held(ENG)
+        assert [d["op"] for d in scheds()] == ["pause", "continue"]
+
+
+def test_a_pause_whose_flag_cannot_be_written_still_holds_the_engagement(monkeypatch):
+    with kf.running() as daemon:
+
+        def unwritable(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise OSError("the drill's disk is full")
+
+        monkeypatch.setattr(control, "write_pause", unwritable)
+        found = ask(operator("pause", engagement=ENG, reason="drill"))
+        assert codes(found) == ["flag_unwritten"] and "the drill's disk is full" in found["refused"][0]["reason"]
+        assert not control.paused(ENG)
+        assert daemon.holds.held(ENG) and daemon.holds.reason(ENG) == "drill"
+
+
+class Permissive:
+    """A Tokens that lets every request through as the kind it is told, so only Control's own checks are left."""
+
+    def __init__(self, kind: str, epoch: int) -> None:
+        self.given = kind
+        self.epoch = epoch
+
+    def check(self, token: object, verb: object, presence: object = None) -> str:
+        return self.given
+
+
+@pytest.mark.parametrize("kind", ["loop", "viewer"])
+def test_control_refuses_pause_and_continue_to_a_client_that_is_not_the_operator_on_its_own(monkeypatch, kind):
+    with kf.running() as daemon:
+        paused_by_operator()
+        flag = control.pause_path(ENG).read_bytes()
+        monkeypatch.setattr(daemon.control, "tokens", Permissive(kind, daemon.epoch))
+        for verb in ("pause", "continue"):
+            found = ask({"verb": verb, "engagement": ENG, "presence": "terminal"})
+            assert codes(found) == ["verb_not_allowed"], verb
+        found = ask({"verb": "pause", "engagement": "lab-002", "presence": "terminal"})
+        assert codes(found) == ["verb_not_allowed"]
+        assert not control.paused("lab-002") and not daemon.holds.held("lab-002")
+        assert control.pause_path(ENG).read_bytes() == flag and daemon.holds.held(ENG)
+        assert [d["op"] for d in scheds()] == ["pause"]
+
+
+def test_control_asks_for_terminal_presence_on_its_own(monkeypatch):
+    with kf.running() as daemon:
+        paused_by_operator()
+        monkeypatch.setattr(daemon.control, "tokens", Permissive("operator", daemon.epoch))
+        for presence in (None, "passkey"):
+            found = ask({"verb": "continue", "engagement": ENG, "presence": presence})
+            assert codes(found) == ["presence_required"], presence
+        assert control.paused(ENG) and daemon.holds.held(ENG)
+        assert [d["op"] for d in scheds()] == ["pause"]
