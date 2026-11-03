@@ -9,10 +9,11 @@ tests/property/test_decide_properties.py.
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from pathlib import Path
 
 from knight import decide, dispatch, queuestore
-from knight.decide import Item, Running, Snapshot
+from knight.decide import Credits, Item, Running, Snapshot
 
 UNRANKED = dispatch.UNRANKED
 NOW = 1_000.0
@@ -140,19 +141,20 @@ def test_decide_names_the_runner_up_and_each_deferral_reason():
         item("held", cls="P3", rank=2, enq=3, key=2, eng=1, sub=1),
         item("workers", cls="P3", rank=3, enq=4, key=3, eng=2, sub=2, workers=1),
         item("start-3", cls="P3", rank=4, enq=5, key=4, eng=0, sub=0),
-        item("slots", cls="P4", rank=1, enq=6, key=5, eng=0, sub=0),
+        # P4 needs two rounds for its 60 seconds; the first round already pays for P3's calls, so P4 waits.
+        item("slots", cls="P4", rank=1, enq=6, key=5, eng=0, sub=0, cost=60),
     )
     snapshot = Snapshot(slots=4, items=items, running=(running("r-1", sub=2, key=9),), held=frozenset({1}))
     decision = decide.decide(snapshot, NOW)
     assert [(s.call_id, s.priority_class, s.why, s.runner_up) for s in decision.starts] == [
         ("start-1", "P2", "class_rank", "busy"),
-        ("start-2", "P3", "class_rank", "held"),
-        ("start-3", "P3", "class_rank", "slots"),
+        ("start-2", "P3", "share", "held"),
+        ("start-3", "P3", "share", "slots"),
     ]
     assert [(d.call_id, d.reason) for d in decision.defers] == [
         ("busy", "target_slot_busy"), ("held", "held"), ("workers", "submission_workers"), ("slots", "capacity")]
-    # The credits come back as they went in.
-    assert decision.credits == snapshot.credits
+    # One round was run: P3 earned 270 and paid one slot-second for each start, and P4 earned 30.
+    assert decision.credits == Credits(p3=268, p4=30)
     # The last call in order to start has no runner-up.
     assert [s.runner_up for s in decide.decide(Snapshot(slots=4, items=items[:1]), NOW).starts] == [None]
 
@@ -183,3 +185,112 @@ def test_decide_imports_nothing_that_reads_a_clock_a_file_or_a_thread():
     assert not {name.split(".")[-1] for name in imported} & FORBIDDEN_IMPORTS
     called = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
     assert not called & FORBIDDEN_NAMES, f"decide.py names {sorted(called & FORBIDDEN_NAMES)}"
+
+
+# --- the share: P3 and P4 split what P1 and P2 leave by deficit round robin at 9 to 1 in slot-seconds -----------------
+
+
+def test_p3_and_p4_earn_credit_at_nine_to_one():
+    # One slot, and neither head can be paid for from nothing, so whole rounds run until one can: ten rounds give P3
+    # 2,700 slot-seconds, enough for its head, and P4 300.
+    snapshot = Snapshot(slots=1, items=(item("p3", cls="P3", cost=2_700, key=0),
+                                        item("p4", cls="P4", cost=3_000, enq=1, key=1)))
+    decision = decide.decide(snapshot, NOW)
+    assert started(snapshot) == ["p3"] and decision.credits == Credits(p3=0, p4=300)
+    # Twenty slots, P3 calls of 270 seconds and P4 calls of 30: each round pays for one call of each class, so the
+    # slot-seconds split 2,700 to 300.
+    items = tuple(item(f"p3-{n}", cls="P3", cost=270, enq=n, key=n, workers=20) for n in range(20)) + tuple(
+        item(f"p4-{n}", cls="P4", cost=30, enq=20 + n, key=20 + n, workers=20) for n in range(20))
+    decision = decide.decide(Snapshot(slots=20, items=items), NOW)
+    cost = {it.call_id: it.cost for it in items}
+    spent = Counter()
+    for start in decision.starts:
+        spent[start.priority_class] += cost[start.call_id]
+    assert spent == {"P3": 2_700, "P4": 300} and decision.credits == Credits(p3=0, p4=0)
+    assert (decide.P3_QUANTUM, decide.P4_QUANTUM, decide.QUANTUM_SECONDS) == (9, 1, 30)
+
+
+def test_an_idle_class_banks_no_credit():
+    # Credit carried in for a class with nothing waiting is dropped; the class that waits pays from what it had.
+    two_p3 = (item("p3-a", key=0), item("p3-b", enq=1, key=1))
+    decision = decide.decide(Snapshot(slots=1, items=two_p3, credits=Credits(p3=500, p4=500)), NOW)
+    assert [s.call_id for s in decision.starts] == ["p3-a"] and decision.credits == Credits(p3=499, p4=0)
+    # P3 running alone for many rounds earns P4 nothing.
+    long_p3 = tuple(item(f"p3-{n}", cost=3_000, enq=n, key=n) for n in range(5))
+    decision = decide.decide(Snapshot(slots=4, items=long_p3), NOW)
+    assert len(decision.starts) == 4 and decision.credits.p4 == 0
+    # A class whose last waiting call starts carries nothing to the next tick.
+    decision = decide.decide(Snapshot(slots=4, items=two_p3, credits=Credits(p3=500)), NOW)
+    assert len(decision.starts) == 2 and decision.credits == Credits(p3=0, p4=0)
+
+
+def test_a_class_that_cannot_yet_pay_for_its_head_waits_while_the_other_starts():
+    # One slot that frees after each call. P3's head costs 3,600 slot-seconds, fourteen rounds of P3's 270; each of
+    # those rounds pays for one 30-second P4 call, so P4 starts fourteen calls before P3's head, which keeps its place.
+    waiting = [item("p3-long", cls="P3", rank=1, cost=3_600, key=0), item("p3-next", cls="P3", rank=2, cost=3_600,
+                                                                          enq=99, key=99)] + [
+        item(f"p4-{n}", cls="P4", cost=30, enq=n + 1, key=n + 1) for n in range(20)]
+    credits = Credits()
+    order: list[str] = []
+    while "p3-long" not in order:
+        decision = decide.decide(Snapshot(slots=1, items=tuple(waiting), credits=credits), NOW)
+        assert len(decision.starts) == 1
+        if not order:
+            assert {d.call_id: d.reason for d in decision.defers}["p3-long"] == "capacity"
+        order.append(decision.starts[0].call_id)
+        credits = decision.credits
+        waiting = [it for it in waiting if it.call_id != order[-1]]
+    assert order == [f"p4-{n}" for n in range(14)] + ["p3-long"]
+    # P3, with a call still waiting, kept what its fourteen rounds earned past its head's cost.
+    assert credits == Credits(p3=14 * 270 - 3_600, p4=0)
+
+
+def test_p2_goes_before_both_classes_and_pays_nothing():
+    items = (item("p3", cls="P3", rank=1, key=0), item("p3-b", cls="P3", rank=2, enq=1, key=1),
+             item("p3-c", cls="P3", rank=3, enq=4, key=4), item("p4", cls="P4", rank=1, enq=2, key=2),
+             item("p2", cls="P2", cost=3_600, enq=3, key=3))
+    banked = Credits(p3=100, p4=0)
+    decision = decide.decide(Snapshot(slots=1, items=items, credits=banked), NOW)
+    assert [(s.call_id, s.why) for s in decision.starts] == [("p2", "class_rank")] and decision.credits == banked
+    # With three slots two P3 calls start after it, each paying one slot-second (a cost of 0 counts as one), and P4,
+    # which has no credit and is not yet owed a round, waits with the third.
+    decision = decide.decide(Snapshot(slots=3, items=items, credits=banked), NOW)
+    assert [(s.call_id, s.why) for s in decision.starts] == [("p2", "class_rank"), ("p3", "share"), ("p3-b", "share")]
+    assert decision.credits == Credits(p3=98, p4=0)
+    assert reasons(Snapshot(slots=3, items=items, credits=banked)) == {"p3-c": "capacity", "p4": "capacity"}
+    assert decide.SHARE == "share"
+
+
+def test_a_lone_class_uses_every_free_slot():
+    # Only P4 waits: it takes every free slot and pays for each call, running rounds of its own quantum as it goes.
+    # Four calls of 290 slot-seconds take thirty-nine rounds of 30, and 10 is left.
+    p4 = tuple(item(f"p4-{n}", cls="P4", cost=290, enq=n, key=n) for n in range(5))
+    decision = decide.decide(Snapshot(slots=4, items=p4), NOW)
+    assert [s.call_id for s in decision.starts] == [f"p4-{n}" for n in range(4)]
+    assert decision.credits == Credits(p3=0, p4=39 * 30 - 4 * 290)
+    # P3 waits too, held: P4 still takes every free slot, and the held class neither earns nor loses its credit.
+    held = item("p3-held", cls="P3", rank=1, enq=9, key=9, eng=1, sub=1)
+    decision = decide.decide(Snapshot(slots=4, items=(*p4, held), held=frozenset({1}), credits=Credits(p3=50)), NOW)
+    assert [s.call_id for s in decision.starts] == [f"p4-{n}" for n in range(4)]
+    assert {d.call_id: d.reason for d in decision.defers} == {"p3-held": "held", "p4-4": "capacity"}
+    assert decision.credits == Credits(p3=50, p4=10)
+
+
+def test_a_blocked_p4_head_does_not_stall_p3():
+    # P4's head waits on its target's slot, which a running call holds. P3 takes every free slot, and P4 earns nothing
+    # while it has no call that could start, so it cannot bank credit and burst once its target frees.
+    p4_head = item("p4-head", cls="P4", rank=1, cost=30, enq=0, key=0)
+    p3 = tuple(item(f"p3-{n}", cls="P3", rank=n + 1, cost=600, enq=n + 1, key=n + 1) for n in range(4))
+    on_key_0 = (running("on-key-0", sub=1, key=0),)
+    snapshot = Snapshot(slots=4, items=(p4_head, *p3), running=on_key_0, credits=Credits(p3=0, p4=30))
+    decision = decide.decide(snapshot, NOW)
+    assert [s.call_id for s in decision.starts] == ["p3-0", "p3-1", "p3-2"]
+    assert {d.call_id: d.reason for d in decision.defers} == {"p4-head": "target_slot_busy", "p3-3": "capacity"}
+    assert decision.credits.p4 == 30
+    # A P4 call behind the blocked head is P4's head for this tick: P4 can pay for it and P3 cannot yet pay for its
+    # 600-second head, so it takes the one free slot, and the blocked head keeps its place.
+    behind = item("p4-behind", cls="P4", rank=2, cost=30, enq=9, key=9)
+    snapshot = Snapshot(slots=2, items=(p4_head, behind, *p3), running=on_key_0, credits=Credits(p3=0, p4=30))
+    decision = decide.decide(snapshot, NOW)
+    assert [s.call_id for s in decision.starts] == ["p4-behind"]
+    assert {d.call_id: d.reason for d in decision.defers}["p4-head"] == "target_slot_busy"

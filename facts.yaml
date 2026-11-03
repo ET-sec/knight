@@ -262,6 +262,12 @@ facts:
     # The most knight.toml [queue] cap may raise it to.
     source: {python: src/knight/admission.py, name: QUEUE_CAP_MAX}
 
+  # knightd's scheduler: P3 and P4 share by deficit round robin, 9 to 1 in quantum units per round.
+  sched_p3_quantum:
+    source: {python: src/knight/decide.py, name: P3_QUANTUM}
+  sched_p4_quantum:
+    source: {python: src/knight/decide.py, name: P4_QUANTUM}
+
   # Crawler
   crawler_output_cap_mb:
     source: {python: crawler/crawl.py, name: MAX_OUTPUT, divide_by: 1048576}
