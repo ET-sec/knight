@@ -584,7 +584,7 @@
       }
     },
     "reproduce_web": {
-      "description": "The reproduce block of a knight.finding/2 web finding: the eight fields of reproduce, each held to its rule there, and replays, the replay call entries the verdict rests on. Empty while the finding is a candidate. chain_seq and evidence_sha256 are the last replay entry's.",
+      "description": "The reproduce block of a knight.finding/2 web finding: the eight fields of reproduce, each held to its rule there, and replays, the replay call entries the verdict rests on. Empty while the finding is a candidate, and when the tester of record rejected it before any replay; a finding the tester rejected after it was verified keeps the verifier's block. run_id, chain_seq and evidence_sha256 are the last replay entry's, which findings.problems() holds, as the schema cannot state it.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -613,7 +613,7 @@
           "$ref": "#/$defs/reproduce/properties/evidence_sha256"
         },
         "replays": {
-          "description": "The replay call entries, in chain order: each one's chain entry, run, stored response and the sends it carried. The sends add up to the three a verdict needs.",
+          "description": "The replay call entries, in chain order: each one's chain entry, run, stored response and the sends it carried. In a block the verifier wrote the sends add up to the three a verdict needs; findings.problems() holds that rule and the order, as the schema cannot state them.",
           "type": "array",
           "minItems": 1,
           "maxItems": 3,
