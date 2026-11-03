@@ -283,17 +283,23 @@ class CommitService:
     def _me(self) -> dict[str, Any]:
         return {"kind": KNIGHTD, "pid": os.getpid()}
 
-    def requeue(self, engagement: str, call_ids: Sequence[str]) -> tuple[dict[str, Any], list[str]]:
-        """Append one sched requeue entry for the engagement's `call_ids`, then put each leased one back to queued;
-        return the entry and the call ids moved. Rows keep their lease count and their call document."""
+    def requeue(self, engagement: str, call_ids: Sequence[str]) -> tuple[dict[str, Any] | None, list[str]]:
+        """Append one sched requeue entry counting those of the engagement's `call_ids` that are leased, then put
+        each of them back to queued; return the entry and the call ids moved. With none leased, nothing is written
+        and the entry is None. Rows keep their lease count and their call document."""
         ids = list(call_ids)
         if not ids:
             raise CommitError("a requeue names at least one call")
 
-        def requeue() -> tuple[dict[str, Any], list[str]]:
+        def requeue() -> tuple[dict[str, Any] | None, list[str]]:
             store = self._held()
-            entry = self._append(engagement, {"op": "requeue", "reason": RESTART, "count": len(ids), "client": self._me()})
-            return entry, [i for i in ids if store.transition(i, "queued")]
+            leased = {r.call_id for r in store.rows(engagement, ("leased",))}
+            moving = [i for i in dict.fromkeys(ids) if i in leased]
+            if not moving:
+                return None, []
+            entry = self._append(engagement, {"op": "requeue", "reason": RESTART, "count": len(moving),
+                                              "client": self._me()})
+            return entry, [i for i in moving if store.transition(i, "queued")]
 
         return self._call(requeue)
 

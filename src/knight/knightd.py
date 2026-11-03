@@ -400,12 +400,21 @@ def _admits(entries: list[dict[str, Any]]) -> dict[str, int]:
     return found
 
 
-def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: control.Holds) -> None:
-    """Settle what a dead knightd left of one engagement (module docstring, the restart), then pause it."""
+def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: control.Holds,
+                       pause: bool = True) -> str | None:
+    """Settle what a dead knightd left of one engagement (module docstring, the restart), then pause it. Return None
+    once it is settled, or the reason it could not be (`chain_broken`, `reconcile_failed`), with the engagement
+    paused for that reason. With `pause` False, as knight continue runs it again (control.py), it neither pauses nor
+    holds: the engagement is held already, and continue lets it go only on None."""
+
+    def failed(reason: str) -> str:
+        if pause:
+            _pause(engagement, reason, holds)
+        return reason
+
     entries = _chain(engagement)
     if entries is None:
-        _pause(engagement, CHAIN_BROKEN, holds)
-        return
+        return failed(CHAIN_BROKEN)
     rows = commit.rows(engagement, queuestore.UNFINISHED)
     starts = _starts(entries)
     if any((r.state in TAKEN and (r.epoch is None or r.epoch < commit.epoch)) or r.call_id in starts for r in rows):
@@ -414,14 +423,12 @@ def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: 
         except Exception as exc:  # noqa: BLE001 - whatever stops reconcile leaves every row as it was
             _warn(f"knight reconcile {engagement} failed ({exc}), so knightd cannot settle the calls the last knightd "
                   "left; they stay as they were and the engagement stays paused")
-            _pause(engagement, RECONCILE_FAILED, holds)
-            return
+            return failed(RECONCILE_FAILED)
         for why in report.get("left", []):
             _warn(f"reconcile of {engagement}: {why}")
         entries = _chain(engagement)
         if entries is None:
-            _pause(engagement, CHAIN_BROKEN, holds)
-            return
+            return failed(CHAIN_BROKEN)
         rows = commit.rows(engagement, queuestore.UNFINISHED)
         starts = _starts(entries)
     requeue: list[str] = []
@@ -432,8 +439,14 @@ def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: 
             status = found["data"].get("status") if found is not None else reconcile.ABANDONED
             state = status if status in queuestore.FINAL else "failed"
             commit.settle(row.call_id, state, found["seq"] if found is not None else None)
-        elif row.state in TAKEN and (row.epoch is None or row.epoch < commit.epoch):
-            requeue.append(row.call_id)
+        elif row.epoch is None or row.epoch < commit.epoch:
+            if row.state == "started":
+                # Started in the queue with no start in the chain: whether the call ran cannot be told, so it is
+                # never queued again.
+                _warn(f"call {row.call_id} of {engagement} was started with no start in the chain; it is abandoned")
+                commit.settle(row.call_id, reconcile.ABANDONED, None)
+            elif row.state == "leased":
+                requeue.append(row.call_id)
     if requeue:
         _, moved = commit.requeue(engagement, requeue)
         for call_id in sorted(set(requeue) - set(moved)):
@@ -444,13 +457,15 @@ def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: 
         sub = commit.submission(sub_id)
         if sub is not None and sub.admit_seq is None:
             commit.recover_admit(sub_id, admits.get(sub_id))
-    _pause(engagement, RESTART, holds)
+    if pause:
+        _pause(engagement, RESTART, holds)
+    return None
 
 
-def recover(commit: commitsvc.CommitService, holds: control.Holds) -> None:
-    """The restart: settle and pause each engagement with unfinished rows, before any call can start."""
-    for engagement in commit.unfinished_engagements():
-        recover_engagement(commit, engagement, holds)
+def recover(commit: commitsvc.CommitService, holds: control.Holds) -> set[str]:
+    """The restart: settle and pause each engagement with unfinished rows, before any call can start. Return the
+    engagements that could not be settled, which knight continue settles before it lets them go."""
+    return {e for e in commit.unfinished_engagements() if recover_engagement(commit, e, holds) is not None}
 
 
 def start(stop: Stop | None = None) -> Daemon:
@@ -472,9 +487,15 @@ def start(stop: Stop | None = None) -> Daemon:
         commit = commitsvc.CommitService()
         commit.start()
         holds = control.Holds()
-        recover(commit, holds)
+        unrecovered = recover(commit, holds)
         held_tokens = tokens.Tokens(commit.epoch, folder)
-        steer = control.Control(bound[1][0], bound[1][1], held_tokens, commit, holds)
+        settle = commit
+
+        def again(engagement: str) -> str | None:
+            return recover_engagement(settle, engagement, holds, pause=False)
+
+        steer = control.Control(bound[1][0], bound[1][1], held_tokens, commit, holds, recover=again,
+                                unrecovered=unrecovered)
         steer.poll()
         steer.start()
         server = intake.Intake(bound[0][0], bound[0][1], held_tokens, commit)

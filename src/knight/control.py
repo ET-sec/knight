@@ -25,7 +25,9 @@ first, then the frame, then the token, the verb and presence (`Tokens.check`). T
   then hand the entry to the commit service, so the answer never waits on the chain, the commit service or the
   intake.
 - `continue`, for the operator present at the terminal: refused while the engagement is halted (a halt is lifted by
-  `knight resume` alone) or while its chain does not verify (`knight audit repair` mends it). Otherwise the
+  `knight resume` alone) or while its chain does not verify (`knight audit repair` mends it). An engagement whose
+  restart could not settle what the last knightd left (`chain_broken`, `reconcile_failed`, knightd.py) has that
+  restart run again first, and the continue is refused with its reason while it still fails. Otherwise the
   continue is recorded first, `sched` `{"op": "continue", "client", "presence"}`, then the flag is cleared and the
   hold released, so no call starts because of a continue the chain does not hold. A pause that lands while the
   continue is being recorded keeps the engagement paused.
@@ -207,9 +209,15 @@ class Control(intake.Intake):
     thread_name = THREAD
 
     def __init__(self, listener: socket.socket, path: Path, held: tokens.Tokens, commit: commitsvc.CommitService,
-                 holds: Holds) -> None:
+                 holds: Holds, recover: Callable[[str], str | None] | None = None,
+                 unrecovered: set[str] | None = None) -> None:
         super().__init__(listener, path, held, commit)
         self.holds = holds
+        # The restart of one engagement (knightd.recover_engagement, held and not paused again): None once settled,
+        # else the reason it is not. Run by continue for each engagement in `unrecovered`, one at a time.
+        self._recover = recover
+        self.unrecovered = set(unrecovered or ())
+        self._recovering = threading.Lock()
         # This module's own lock: the flag files, the holds' changes and the nonces handled. Never held while the
         # chain is read or the commit service is asked.
         self._flags = threading.Lock()
@@ -355,6 +363,9 @@ class Control(intake.Intake):
         except audit.AuditError as exc:
             return refusal("chain_broken", f"the audit chain of {engagement} does not verify ({exc}); mend it with knight "
                            "audit repair, then continue", "continue")
+        unsettled = self.settle(engagement)
+        if unsettled is not None:
+            return unsettled
         try:
             self.commit.record(engagement, {"op": "continue", "client": client, "presence": tokens.TERMINAL})
         except (commitsvc.CommitError, audit.AuditError, queuestore.QueueError, OSError) as exc:
@@ -371,3 +382,20 @@ class Control(intake.Intake):
                                f"paused: {exc}", "continue")
             self.holds.release(engagement)
         return {"verb": "continue", "engagement": engagement, "paused": False, "refused": []}
+
+    def settle(self, engagement: str) -> dict[str, Any] | None:
+        """Run the restart again for an engagement knightd could not settle when it started; None once it is settled
+        (or never needed it), else the refusal of the continue, with the engagement still held."""
+        with self._recovering:
+            if engagement not in self.unrecovered or self._recover is None:
+                return None
+            try:
+                reason = self._recover(engagement)
+            except (commitsvc.CommitError, audit.AuditError, queuestore.QueueError, OSError) as exc:
+                return refusal("chain_unwritten", f"what the last knightd left of {engagement} could not be settled, so "
+                               f"it stays paused: {exc}", "continue")
+            if reason is not None:
+                return refusal(reason, f"what the last knightd left of {engagement} still cannot be settled "
+                               f"({reason}; run/knightd.log names why), so it stays paused", "continue")
+            self.unrecovered.discard(engagement)
+        return None

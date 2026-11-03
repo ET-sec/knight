@@ -346,6 +346,94 @@ def test_a_failed_reconcile_keeps_the_engagement_paused_with_its_rows_untouched(
     assert flag is not None and flag["reason"] == "reconcile_failed"
 
 
+def test_continue_after_a_failed_reconcile_settles_what_the_dead_knightd_left(monkeypatch, signed):
+    fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address=ADDRESS))
+    seen = Seen()
+    monkeypatch.setattr(run, "execute", seen)
+    real = reconcile.reconcile
+    tries: list[str] = []
+
+    def fails_once(engagement, clock=None):
+        tries.append(engagement)
+        if len(tries) == 1:
+            raise reconcile.ReconcileError("the drill's reconcile fails once")
+        return real(engagement, clock)
+
+    monkeypatch.setattr(reconcile, "reconcile", fails_once)
+    ids = admitted(signed, kf.calls(3))
+    with writer() as store:
+        assert store.lease(ids[0], 1) and store.lease(ids[1], 1)
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) == "reconcile_failed"
+        assert proceed()["refused"] == []
+        # Continue ran the restart again: the two rows the dead knightd leased, with no start, went back to queued.
+        assert len(tries) == 2
+        assert [e["data"]["count"] for e in sched("requeue")] == [2]
+        wait_for(lambda: counted("done") == 3, what="every call to run after continue")
+        assert daemon.commit.unfinished_engagements() == []
+    assert sorted(seen.ids) == sorted(ids)
+
+
+def test_continue_is_refused_with_the_reason_when_the_restart_fails_again(monkeypatch, signed):
+    def fails(engagement, clock=None):
+        raise reconcile.ReconcileError("the drill's reconcile fails")
+
+    monkeypatch.setattr(reconcile, "reconcile", fails)
+    ids = admitted(signed, kf.calls(3))
+    with writer() as store:
+        assert store.lease(ids[0], 1)
+    before = stored()
+    with kf.running() as daemon:
+        found = proceed()
+        assert [r["reason_code"] for r in found["refused"]] == ["reconcile_failed"]
+        assert daemon.holds.reason(ENG) == "reconcile_failed"
+        assert stored() == before
+        assert sched("continue") == [] and sched("requeue") == []
+    flag = control.read_pause(ENG)
+    assert flag is not None and flag["reason"] == "reconcile_failed"
+
+
+def test_continue_after_a_broken_chain_is_mended_records_the_missing_admit_and_runs_it(monkeypatch, signed):
+    seen = Seen()
+    monkeypatch.setattr(run, "execute", seen)
+    paths.private_dir(paths.home())
+    with writer() as store:
+        assert store.bump_epoch() == 1
+        sub = Submission(sub_id=secrets.token_hex(8), engagement=ENG, run_ids=("r1",), scope_path=str(signed[0]),
+                         pub_path=str(signed[1]), batch_path=None, workers=1, per_target=1, client_kind="operator",
+                         payload_sha256=secrets.token_hex(32), admitted_at="2026-11-03T00:00:00+00:00")
+        new = [Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=n, engagement=ENG, run_id="r1", lane="scout",
+                   tool="nmap", rank=n + 1, payload=json.dumps(c).encode()) for n, c in enumerate(kf.calls(2))]
+        assert store.enqueue(sub, new, 1000) == 2
+    # The chain reads as broken at start, and is mended (knight audit repair) before continue.
+    real = knightd._chain
+    broken = [True]
+    monkeypatch.setattr(knightd, "_chain", lambda e: None if broken[0] else real(e))
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) == "chain_broken"
+        assert daemon.commit.submission(sub.sub_id).admit_seq is None
+        broken[0] = False
+        assert proceed()["refused"] == []
+        admits = sched("admit")
+        assert [e["data"]["sub_id"] for e in admits] == [sub.sub_id] and admits[0]["data"]["recovered"] is True
+        assert daemon.commit.submission(sub.sub_id).admit_seq == admits[0]["seq"]
+        wait_for(lambda: counted("done") == 2, what="the recovered submission to run")
+    assert sorted(seen.ids) == sorted(r.call_id for r in new)
+
+
+def test_a_started_row_with_no_start_in_the_chain_is_abandoned_and_not_counted_as_requeued(monkeypatch, signed):
+    fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address=ADDRESS))
+    ids = admitted(signed, kf.calls(3))
+    with writer() as store:
+        assert store.lease(ids[0], 1) and store.transition(ids[0], "started")
+        assert store.lease(ids[1], 1)
+    with kf.running():
+        rows = stored()
+        assert (rows[ids[0]].state, rows[ids[0]].outcome_seq, rows[ids[0]].payload) == ("abandoned", None, None)
+        assert (rows[ids[1]].state, rows[ids[1]].lease_count) == ("queued", 1)
+        assert [e["data"]["count"] for e in sched("requeue")] == [1]
+
+
 def test_every_child_is_reaped(tmp_path):
     """The helper's own cleanup: a child whose test fails inside the block is killed and reaped all the same."""
     log, out = tmp_path / "held.log", tmp_path / "child.out"
