@@ -1,11 +1,15 @@
 """scripts/tool_freshness.py without the network: which tags count as newer, which scanner matches
-count, how the issue renders, and that the one tracking issue is never duplicated."""
+count, how the issue renders, that the one tracking issue is never duplicated, and that a folder with a tool lock
+is built only from a context the verified fetch staged."""
 
 import datetime as dt
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
+import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -13,6 +17,9 @@ import tarfile
 from pathlib import Path
 
 import pytest
+from test_supply_fetch import FakeHTTPS, Keys, no_network  # noqa: F401  no_network fails any test that reaches a socket
+
+from knight import supply
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -615,6 +622,158 @@ def test_the_lookups_and_the_scans_run_as_two_steps(tmp_path, monkeypatch, fakes
     assert tf.main() == 0
     r = json.loads((out / "report.json").read_text())
     assert r["errors"] == [] and r["rows"][0]["latest"] == "1.2.4" and r["rows"][0]["scanned"] is True
+
+
+# --- a locked folder is staged through the verified fetch before it builds --------------------------------
+#
+# A folder that holds a tool.lock builds from a temporary context supply.stage makes: a copy of the folder with each
+# artifact the lock names fetched from its official source and kept only once it verifies. The network is a route
+# table (test_supply_fetch.FakeHTTPS), the builder a script that copies the context it was given, and the OpenPGP
+# signatures are made with throwaway keys.
+
+STAGED_TARBALL = "https://nmap.org/dist/nmap-7.993.tar.bz2"
+STAGED_SIGNATURE = "https://nmap.org/dist/sigs/nmap-7.993.tar.bz2.asc"
+STAGED_BODY = b"a stand-in for nmap's source tarball\n" * 32
+
+
+@pytest.fixture(scope="module")
+def gpg_keys():
+    if shutil.which("gpg") is None or shutil.which("gpgv") is None or shutil.which("gpgconf") is None:
+        if os.environ.get("CI"):
+            pytest.fail("gpg, gpgv and gpgconf are needed for the staged build tests, and CI must run them")
+        pytest.skip("gpg, gpgv or gpgconf is not installed")
+    made = Keys()
+    yield made
+    made.close()
+
+
+@pytest.fixture
+def routes(monkeypatch):
+    table: dict = {}
+    made: list = []
+
+    def handler(context):
+        made.append(FakeHTTPS(table, context))
+        return made[-1]
+
+    monkeypatch.setattr(supply, "_https_handler", handler)
+    table["seen"] = made
+    return table
+
+
+def locked_repo(tmp_path, monkeypatch, keys) -> tuple[Path, bytes]:
+    """A checkout holding one locked folder, nmap, whose lock names STAGED_BODY and keys.fingerprint["a"]."""
+    root = tmp_path / "repo"
+    (root / "nmap").mkdir(parents=True)
+    (root / "nmap" / "Dockerfile").write_text("FROM scratch\nCOPY artifacts/nmap-7.993.tar.bz2 /src/nmap.tar.bz2\n")
+    entry = {"artifacts": [{"name": "nmap-7.993.tar.bz2", "sha256": hashlib.sha256(STAGED_BODY).hexdigest(),
+                            "size": None, "url": STAGED_TARBALL}],
+             "folder": "nmap", "format": supply.LOCK_FORMAT, "released": "2026-10-01", "signature": STAGED_SIGNATURE,
+             "signer": {"identity": keys.fingerprint["a"], "kind": "openpgp"}, "tier": "repo", "tool": "nmap",
+             "version": "7.993"}
+    lock = supply.canonical_lock_bytes(entry)
+    (root / "nmap" / supply.LOCK).write_bytes(lock)
+    key = keys.public["a"]
+    pinned = supply.TrustRow(tool="nmap", kind="openpgp", identity=keys.fingerprint["a"], key_file="keys/nmap.asc",
+                             file_sha256=hashlib.sha256(key).hexdigest(), key=key, hosts=("nmap.org",),
+                             second_source=(), cooldown_days=2)
+    real = supply.trust_rows
+    monkeypatch.setattr(supply, "trust_rows", lambda where=None: (pinned,) if where == root else real(where))
+    monkeypatch.setattr(tf, "ROOT", root)
+    return root, lock
+
+
+def capturing_docker(tmp_path) -> tuple[str, Path, Path]:
+    """A builder that logs its arguments and copies the context it was given, the last argument, to `seen`."""
+    log, seen = tmp_path / "docker.log", tmp_path / "context-seen"
+    docker = script(tmp_path / "docker-capture", f'echo "docker $*" >> {log}\nfor a; do last="$a"; done\n'
+                                                 f'cp -R "$last" {seen}\n')
+    return docker, log, seen
+
+
+def locked_build_rows(monkeypatch, folder="nmap"):
+    monkeypatch.setattr(tf, "find_pins", StubPins([], builds=[(folder, f"{folder}/Dockerfile")]))
+
+
+def test_a_locked_folder_is_built_from_a_staged_context_with_verified_artifacts(tmp_path, monkeypatch, gpg_keys,
+                                                                               routes, fakes):
+    root, lock = locked_repo(tmp_path, monkeypatch, gpg_keys)
+    routes[STAGED_TARBALL] = (200, {}, STAGED_BODY)
+    routes[STAGED_SIGNATURE] = (200, {}, gpg_keys.sign("a", STAGED_BODY))
+    docker, log, seen = capturing_docker(tmp_path)
+    locked_build_rows(monkeypatch)
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
+    assert r["errors"] == []
+    # The builder read a copy of the folder, not the folder: the copy holds the lock and the verified tarball.
+    assert (seen / "artifacts" / "nmap-7.993.tar.bz2").read_bytes() == STAGED_BODY
+    assert (seen / supply.LOCK).read_bytes() == lock
+    assert (seen / "Dockerfile").read_text() == (root / "nmap" / "Dockerfile").read_text()
+    [call] = log.read_text().splitlines()
+    context = call.split()[-1]
+    assert Path(context) != root / "nmap" and not Path(context).exists()  # the staged context is gone after the build
+    assert f"-f {context}/Dockerfile" in call and "-t knight-freshness/nmap-dockerfile:check" in call
+    assert not (root / "nmap" / "artifacts").exists()
+    assert [u for h in routes["seen"] for u in h.seen] == [STAGED_SIGNATURE, STAGED_TARBALL]
+    built = r["rows"][0]
+    assert (built["kind"], built["scanned"], built["not_scanned"]) == ("build", True, "")
+    # The scan keeps nothing in the Knight home: no artifact, no machine lock.
+    assert not supply.machine_lock_path().parent.exists()
+
+
+def test_a_failed_verification_is_reported_and_nothing_is_built(tmp_path, monkeypatch, gpg_keys, routes, fakes):
+    root, _ = locked_repo(tmp_path, monkeypatch, gpg_keys)
+    routes[STAGED_TARBALL] = (200, {}, STAGED_BODY)
+    routes[STAGED_SIGNATURE] = (200, {}, gpg_keys.sign("b", STAGED_BODY))  # a good signature from another key
+    docker, log, seen = capturing_docker(tmp_path)
+    locked_build_rows(monkeypatch)
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
+    assert not log.exists() and not seen.exists()
+    assert not (fakes["log"].exists() and "grype" in fakes["log"].read_text())
+    [error] = [e for e in r["errors"] if e.startswith("nmap/Dockerfile: ")]
+    assert "fetch refused, not built" in error and "does not verify against the pinned key" in error
+    built = r["rows"][0]
+    assert built["scanned"] is False and built["not_scanned"].startswith("fetch refused, not built: ")
+    assert "| nmap image, built here (nmap/Dockerfile) | n/a | n/a | n/a | not scanned: fetch refused, not built" in \
+        (tmp_path / "out" / "issue.md").read_text()
+    assert not (root / "nmap" / "artifacts").exists()
+    assert not supply.machine_lock_path().parent.exists()
+    # The issue never closes over a refusal: it is an error, so the run fails and the issue says so.
+    did, _ = sync(monkeypatch, [issue(7)], tf.vet(r))
+    assert did == "commented on #7"
+
+
+@pytest.mark.parametrize("folder", ["zap", "crawler"])
+def test_a_folder_whose_trust_row_pins_no_identity_is_reported_as_a_fetch_refusal(tmp_path, monkeypatch, routes,
+                                                                                    fakes, folder):
+    # Spike P3 has not confirmed what ZAP's and Scrapling's upstreams sign, so the verified fetch refuses them. The
+    # scan says so in the row and in its errors, and never skips the folder silently or builds it unverified.
+    locked_build_rows(monkeypatch, folder)
+    docker, log, _ = capturing_docker(tmp_path)
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
+    assert not log.exists()
+    [error] = [e for e in r["errors"] if e.startswith(f"{folder}/Dockerfile: ")]
+    assert "fetch refused, not built" in error and "pins no identity" in error
+    assert r["rows"][0]["not_scanned"].startswith("fetch refused, not built: ")
+    assert [u for h in routes["seen"] for u in h.seen] == []
+
+
+def test_a_folder_with_no_tool_lock_builds_from_the_checkout_as_before(tmp_path, monkeypatch, fakes):
+    locked_build_rows(monkeypatch, "guard")
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=fakes["docker"])
+    assert r["errors"] == []
+    [call] = [c for c in fakes["log"].read_text().splitlines() if c.startswith("docker build")]
+    assert call.endswith("-f guard/Dockerfile -t knight-freshness/guard-dockerfile:check guard")
+
+
+def test_naabu_is_staged_with_its_lock_and_nothing_fetched_on_the_host(tmp_path, monkeypatch, routes, fakes):
+    locked_build_rows(monkeypatch, "naabu")
+    docker, log, seen = capturing_docker(tmp_path)
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
+    assert r["errors"] == []
+    assert (seen / supply.LOCK).read_bytes() == (REPO / "naabu" / supply.LOCK).read_bytes()
+    assert (seen / "go.sum").read_bytes() == (REPO / "naabu" / "go.sum").read_bytes()
+    assert not (seen / "artifacts").exists()
+    assert [u for h in routes["seen"] for u in h.seen] == []
 
 
 # --- the issue job --------------------------------------------------------------------------------------

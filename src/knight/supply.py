@@ -48,7 +48,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Hashable, Iterator
+from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -929,6 +929,23 @@ def fetch(entry: dict[str, Any], row: TrustRow, *, today: datetime.date | None =
     files = _fetchable(entry, row, today or datetime.datetime.now(datetime.UTC).date())
     if not files:
         return {}
+
+    def owner_only() -> Path:
+        from knight import paths
+
+        folder = artifact_path(files[0]["sha256"]).parent
+        paths.private_dir(folder)
+        _owner_only_folder(folder)
+        return folder
+
+    return _verified(files, entry, row, owner_only, lambda artifact: artifact_path(artifact["sha256"]))
+
+
+def _verified(files: list[dict[str, Any]], entry: dict[str, Any], row: TrustRow, prepare: Callable[[], Path],
+              place: Callable[[dict[str, Any]], Path]) -> dict[str, Path]:
+    """Download `files` into temp files in the folder `prepare` makes and returns once the signature is in hand, verify
+    each, and only then give each its name, `place(artifact)`; on any refusal remove every temp file and keep nothing.
+    """
     if shutil.which("gpgv") is None:
         raise FetchError(f"{row.tool}: gpgv is not installed, so the signature on {row.tool}'s release cannot be "
                          "checked; install GnuPG's gpgv and run knight doctor")
@@ -940,9 +957,7 @@ def fetch(entry: dict[str, Any], row: TrustRow, *, today: datetime.date | None =
     except trust.TrustError as exc:
         raise FetchError(f"{row.tool}: no TLS context from the pinned certificate bundle: {exc}") from exc
     signature = _download_bytes(opener, entry["signature"], MAX_SIGNATURE, f"{row.tool}'s signature")
-    folder = artifact_path(files[0]["sha256"]).parent
-    paths.private_dir(folder)
-    _owner_only_folder(folder)
+    folder = prepare()
     temps: list[Path] = []
     try:
         for artifact in files:
@@ -952,7 +967,7 @@ def fetch(entry: dict[str, Any], row: TrustRow, *, today: datetime.date | None =
             verify_sha256(temp, artifact["sha256"], f"{row.tool} artifact {artifact['name']}")
         kept: dict[str, Path] = {}
         for artifact, temp in zip(files, temps, strict=True):
-            path = artifact_path(artifact["sha256"])
+            path = place(artifact)
             os.replace(temp, path)
             kept[artifact["name"]] = path
         paths.fsync_dir(folder)
@@ -960,6 +975,65 @@ def fetch(entry: dict[str, Any], row: TrustRow, *, today: datetime.date | None =
     finally:
         for temp in temps:
             temp.unlink(missing_ok=True)
+
+
+def stage(folder: str, lock: bytes, workdir: Path, *, root: Path | None = None,
+          today: datetime.date | None = None) -> Path:
+    """A build context for build folder `folder` at `workdir/<folder>`: a copy of the checkout's folder whose tool.lock
+    holds `lock`, with each artifact the lock names fetched and verified as `fetch` verifies it and kept in the copy as
+    `artifacts/<name>`, the path the folder's Dockerfile copies. Returns the context.
+
+    It writes in `workdir` alone, never in the Knight home or the checkout (`root`, by default the gate's root), so the
+    daily freshness scan (scripts/tool_freshness.py) builds the verified version and leaves no state behind. Raises
+    FetchError, having removed the copy, when `lock` cannot be read or names another folder, its tool has no trust
+    row, the folder cannot be copied, or `fetch` would refuse it, a row that pins no identity included.
+    """
+    shown = f"{folder}/{LOCK}"
+    if not FOLDER.fullmatch(folder):
+        raise FetchError(f"{shown}: {folder!r} is not one build folder name")
+    repo = _repo(root)
+    try:
+        entry = parse_lock(lock, shown)
+        rows = {row.tool: row for row in trust_rows(repo)}
+    except (LockError, TrustRootError) as exc:
+        raise FetchError(str(exc)) from exc
+    if entry["folder"] != folder:
+        raise FetchError(f"{shown}: names folder {entry['folder']}, and it is staged for {folder}")
+    row = rows.get(entry["tool"])
+    if row is None:
+        raise FetchError(f"{shown}: {entry['tool']} has no trust row, so nothing its lock names can be verified")
+    files = _fetchable(entry, row, today or datetime.datetime.now(datetime.UTC).date())
+    context = workdir / folder
+    if context.is_symlink() or context.exists():
+        raise FetchError(f"cannot stage {folder}: {context} already exists")
+    try:
+        # Links are copied as links, as images._build copies a folder, so a link never brings in a file outside it.
+        shutil.copytree(repo / folder, context, symlinks=True)
+        # The copied tool.lock is unlinked first, so a link planted in its place is never written through.
+        (context / LOCK).unlink(missing_ok=True)
+        with open(context / LOCK, "xb") as out:
+            out.write(lock)
+    except OSError as exc:
+        shutil.rmtree(context, ignore_errors=True)
+        raise FetchError(f"cannot copy build folder {folder} to stage it: {exc}") from exc
+    if not files:
+        return context
+    artifacts = context / ARTIFACTS
+
+    def fresh() -> Path:
+        try:
+            # A folder that already holds an artifacts folder refuses: only verified files take that path.
+            artifacts.mkdir(mode=0o700)
+        except OSError as exc:
+            raise FetchError(f"cannot stage {folder}'s artifacts in {artifacts}: {exc}") from exc
+        return artifacts
+
+    try:
+        _verified(files, entry, row, fresh, lambda artifact: artifacts / artifact["name"])
+    except BaseException:
+        shutil.rmtree(context, ignore_errors=True)
+        raise
+    return context
 
 
 def _fetchable(entry: dict[str, Any], row: TrustRow, today: datetime.date) -> list[dict[str, Any]]:

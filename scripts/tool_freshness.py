@@ -15,8 +15,13 @@ python scripts/tool_freshness.py scan --grype ./grype --out freshness
     Builds each folder with a Dockerfile and scans the image it builds, and
     each pinned image that runs as it is, with Grype for Critical and High
     vulnerabilities that have a fix. A base image is not scanned on its own:
-    the image built from it is what runs. Writes freshness/report.json and
-    freshness/issue.md.
+    the image built from it is what runs. A folder that holds a tool.lock is
+    staged first (src/knight/supply.py stage): a temporary copy with each
+    artifact its lock names fetched from the official source and kept only
+    once it verifies against the pinned trust root. A folder whose artifacts
+    do not verify, or whose trust row pins no identity, is not built; its row
+    and the errors say the fetch was refused. Writes freshness/report.json and
+    freshness/issue.md, and nothing in the Knight home.
 
 python scripts/tool_freshness.py check --grype ./grype --out freshness
     Both of the above in one go, for a local run. Without --grype nothing is
@@ -58,6 +63,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -66,6 +72,8 @@ from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# Knight's own source, for the verified fetch a locked folder is staged through. Only the scan imports it.
+SRC = Path(__file__).resolve().parent.parent / "src"
 TITLE = "Tool freshness"
 SEVERITIES = ("Critical", "High")
 PLATFORM = ("linux", "amd64")
@@ -420,17 +428,48 @@ def build_tag(folder: str, file: str) -> str:
     return f"knight-freshness/{slug}:check"
 
 
+class FetchRefused(RuntimeError):
+    """A locked folder whose artifacts the verified fetch refused. It is reported and never built."""
+
+
+def _supply():
+    """Knight's supply module. It is imported only here, so the lookups and issue steps run without Knight."""
+    if str(SRC) not in sys.path:
+        sys.path.insert(0, str(SRC))
+    from knight import supply  # noqa: PLC0415
+
+    return supply
+
+
 def build_image(folder: str, file: str, docker: str) -> str:
-    """Build `file` with `folder` as its context, the way CI and the lab build it. Returns the local tag."""
+    """Build `file` with `folder` as its context, the way CI and the lab build it. Returns the local tag.
+
+    A folder that holds a tool.lock builds from the context supply.stage makes in a temporary folder: a copy of the
+    folder with each artifact its committed lock names, fetched and verified. When the lock cannot be read or the fetch
+    refuses, nothing is built and FetchRefused says why."""
     tag = build_tag(folder, file)
+    if not ((ROOT / folder / "tool.lock").is_symlink() or (ROOT / folder / "tool.lock").exists()):
+        _docker_build(docker, file, tag, folder)
+        return tag
+    supply = _supply()
+    with tempfile.TemporaryDirectory(prefix="knight-freshness-") as work:
+        try:
+            lock = supply.canonical_lock_bytes(supply.read_lock(folder, ROOT))
+            context = supply.stage(folder, lock, Path(work), root=ROOT)
+        except (supply.LockError, supply.TrustRootError, supply.FetchError) as exc:
+            raise FetchRefused(str(exc)) from exc
+        _docker_build(docker, str(context / Path(file).relative_to(folder)), tag, str(context))
+    return tag
+
+
+def _docker_build(docker: str, file: str, tag: str, context: str) -> None:
     try:
-        run = subprocess.run([docker, "build", "-q", "-f", file, "-t", tag, folder], capture_output=True, text=True,
+        run = subprocess.run([docker, "build", "-q", "-f", file, "-t", tag, context], capture_output=True, text=True,
                              env=_no_token_env() | {"DOCKER_BUILDKIT": "1"}, timeout=BUILD_TIMEOUT, cwd=ROOT, check=False)
     except OSError as exc:
         raise RuntimeError(f"cannot run {docker}: {exc}") from exc
     if run.returncode != 0:
         raise RuntimeError(f"{docker} build exited {run.returncode}: {run.stderr.strip()[-300:]}")
-    return tag
 
 
 def fixable(report: dict) -> list[dict]:
@@ -545,6 +584,11 @@ def scan_rows(report: dict, grype: str | None, docker: str = "docker", budget: f
             if isinstance(target, dict):
                 try:
                     tag = build_image(*target["build"], docker)
+                except FetchRefused as exc:
+                    # Reported in the row and as an error, so the issue never closes over a folder left unbuilt.
+                    row["not_scanned"] = f"fetch refused, not built: {exc}"
+                    report["errors"].append(f"{row['ref']}: fetch refused, not built: {exc}")
+                    continue
                 except Exception as exc:  # noqa: BLE001 - a failed build is an error row, never a fallback to its base
                     report["errors"].append(f"{row['ref']}: build failed: {exc}")
                     continue

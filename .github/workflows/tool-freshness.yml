@@ -2,7 +2,8 @@ name: tool-freshness
 
 # Daily: find every pinned image and tool version (scripts/pins.py), compare
 # each with upstream, build each folder with a Dockerfile and scan the image it
-# builds, scan each pinned image that runs as it is, with Grype, for Critical
+# builds (a folder with a tool.lock is first staged through Knight's verified
+# fetch), scan each pinned image that runs as it is, with Grype, for Critical
 # and High vulnerabilities that have a fix, and keep one issue titled "Tool
 # freshness" current. It never changes a pin and never merges anything: a bump
 # is a pull request that the lab tests and a human review (docs/tool-freshness.md).
@@ -38,8 +39,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install --require-hashes -r scripts/requirements.txt
-        timeout-minutes: 3
+      # The scan stages each folder with a tool.lock through Knight's verified
+      # fetch (src/knight/supply.py stage), which imports Knight and so needs
+      # its dependencies; requirements-dev.txt pins them by hash.
+      - run: |
+          pip install --require-hashes -r scripts/requirements.txt
+          pip install --require-hashes -r requirements-dev.txt
+        timeout-minutes: 4
       - name: Install Grype (version and checksum pinned)
         timeout-minutes: 3
         env:
