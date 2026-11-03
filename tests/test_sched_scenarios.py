@@ -77,8 +77,8 @@ def test_s5_p4_gets_ten_percent_of_slot_seconds_within_three_points_over_an_hour
 
 
 def test_s5_the_head_of_p4_starts_within_its_bound():
-    # The design's bound (section 9.5, dated note 2026-11-03): the head of P4 starts within its expected slot-seconds
-    # over P4's share of the slots, plus the time until every slot busy then has freed once. Under deficit round robin
+    # Bound A (the owner's dated note of 2026-11-03 to section 9.5 of the system design): the head of P4 starts within
+    # its expected slot-seconds over P4's share of the slots, plus the time until every slot busy then has freed once. Under deficit round robin
     # P4 may have no credit ready when the first slot frees, so one full turn of the busy slots is the worst case. A
     # call's wait counts from the tick it became the head of P4.
     sim = s5()

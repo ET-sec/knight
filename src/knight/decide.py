@@ -29,8 +29,11 @@ charges no credit. P3 and P4 share the slots left by deficit round robin in expe
 and its head is its first call that can start, so a call blocked on its engagement, submission or target keeps its
 place and stalls neither class. While a slot is free the walk starts the head of a class whose credit pays for it and
 takes the head's cost from that credit, a cost of 0 counting as 1. When both can pay, P4 goes first: P4 holds only
-what its rounds earned, and serving it first keeps the design's bound that the head of P4 starts within its cost over
-P4's share plus the time for busy slots to free (tests/property/test_decide_properties.py). When neither can pay,
+what its rounds earned, and serving it first keeps bound A, which the owner set in a dated note of 2026-11-03 to
+section 9.5 of the system design: the head of P4 starts within its expected slot-seconds over P4's share of the slots,
+plus one full turn of the busy slots, the time until every slot busy when it became the head has freed once
+(tests/property/test_decide_properties.py). The design's first bound, which added only the time for the next slot to
+free, is not met: P4 may have no credit ready when that slot frees (LIMITATIONS.md). When neither can pay,
 whole rounds run until one can, and each round pays its quantum to each class that has a head; a class whose every
 waiting call is blocked earns nothing, so it banks no credit to burst with once it is free. A class with no waiting
 call, at the start of a tick or once its last call starts, carries no credit. The new credits come back in
