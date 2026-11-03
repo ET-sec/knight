@@ -20,6 +20,7 @@ import stat
 import time
 
 import pytest
+import yaml
 from opabin import needs_opa
 
 import anchorfix
@@ -302,6 +303,25 @@ def test_a_usage_error_exits_1(tmp_path, capsys):
     # knight ci keeps 2 for a finding at or above --fail-on, so a bad option is an error, 1.
     assert cli.main(["ci", "--scope", "s", "--pub", "p", "--calls", "c", "--sarif", str(tmp_path / "x"), "--fail-on", "severe"]) == 1
     assert "invalid choice" in capsys.readouterr().err
+
+
+@needs_opa
+def test_ci_refuses_a_letter_mode_scope_before_anything_is_made(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # A letter mode scope passed every check and then always failed, since file custody is refused
+    # for it once the job's key is to be made. It is now refused up front, before any key, call or file.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    doc = yaml.safe_load(verified[3].read_text(encoding="utf-8"))
+    doc["scope"]["authorization"] = {"mode": "letter", "letter_sha256": "a" * 64, "token": "engagementlabel0123"}
+    doc["scope"]["techniques"] = ["web/scan", "scout/recon"]
+    letter = tmp_path / "letter.yaml"
+    letter.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    scope.sign(letter, verified[1])
+    out = tmp_path / "knight.sarif"
+    assert ci((verified[0], verified[1], verified[2], letter), write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, "knight ci runs only a scope that is not in letter mode")
+    assert not (home / "kek.file").exists() and not records.keys_dir(ENGAGEMENT).exists()
+    assert audit.entries(ENGAGEMENT) == []
 
 
 # --- refusals to start: admin mode, a readable private key, a pull_request_target or fork event --------------------

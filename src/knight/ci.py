@@ -12,7 +12,9 @@ diff when there is one. In order:
    when this user can read a private key Knight signs with or opens evidence with (`readable_keys`); and inside a
    GitHub Actions job, when the event is not one it runs under (ALLOWED_EVENTS) or its payload shows a fork
    (`event_refusal`).
-2. `scope.verify` checks the scope's signature with the public key; it refuses a key the anchor does not pin.
+2. `scope.verify` checks the scope's signature with the public key; it refuses a key the anchor does not pin. A
+   letter mode scope (authorize.Prover.required) is refused next, before anything is made: the job's key is kept
+   under file custody, which keystore.create refuses for a letter mode scope.
 3. `check` reads every job before any call. A job names a lane, a tool, its catalog profile, a target and inputs
    (`JOB_KEYS`), nothing else: no approval, no plan rank or hash, no engagement or run id, which `run` fills from the
    verified scope and its options. Its target is one of the scope's `targets` entries, as written there. Its class is
@@ -651,6 +653,10 @@ def run(scope_path: Path, public_key: Path, calls_path: Path, sarif_path: Path, 
     except (scope.ScopeError, anchor.AnchorError) as exc:
         raise CiError(f"the scope {scope_path} does not verify with the public key {public_key}, or the anchor does not "
                       "pin that key") from exc
+    if authorize.Prover.required(verified):
+        # Refused before anything is made: the job's key is kept under file custody, which a letter mode scope refuses.
+        raise CiError("knight ci runs only a scope that is not in letter mode: a client's letter needs its evidence key "
+                      "under passphrase custody, and the job's own key is kept under file custody")
     engagement = verified.get("engagement")
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
         raise CiError("the verified scope names no engagement")
