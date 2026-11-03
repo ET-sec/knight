@@ -81,6 +81,8 @@ from knight.gate import repo_root
 from knight.verify import web
 
 SCHEMA_ID = "knight.finding/1"
+# The ids schemas/finding.schema.json takes, one branch each: finding/2 adds the lane and the web reproduce block's replays.
+SCHEMA_IDS = ("knight.finding/1", "knight.finding/2")
 STATUSES = ("candidate", "verified", "dropped")
 # Which record field holds scanner alerts, and the tool and parser each came from.
 ALERT_PARSERS = {"zap": "zap_json_v1"}
@@ -143,8 +145,11 @@ def problems(finding: Any) -> list[str]:
     s = finding_schema()
     out: list[str] = []
     schema.validate(finding, s, s, "finding", out)
-    # The replay must come from a second tool, never the scanner that reported the finding.
     if isinstance(finding, dict):
+        # The top level lists lane for finding/2, so the schema alone would let a finding/1 document carry one.
+        if finding.get("schema") == SCHEMA_IDS[0] and "lane" in finding:
+            out.append(f"finding.lane: a {SCHEMA_IDS[0]} document has no lane; the lane came with {SCHEMA_IDS[1]}")
+        # The replay must come from a second tool, never the scanner that reported the finding.
         rep, by = finding.get("reproduce"), finding.get("found_by")
         if isinstance(rep, dict) and isinstance(by, dict) and rep.get("tool") is not None and rep.get("tool") == by.get("tool"):
             out.append(f"finding.reproduce.tool: {rep['tool']!r} is the tool that reported the finding; the replay needs a second tool")

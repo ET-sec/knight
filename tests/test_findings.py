@@ -619,3 +619,70 @@ def test_a_chain_of_the_four_kinds_lists_with_the_fixtures_key_sets_and_ids(tmp_
         doc, got = finding_1(kind), by_id(fid)
         assert got["id"] == doc["id"] and got["status"] == FOUR_KINDS[kind], kind
         assert key_paths(got) == key_paths(doc), kind
+
+
+# --- knight.finding/2, the web branch ----------------------------------------------------
+
+def finding_2(kind="verified", replays=None):
+    """A finding/1 fixture turned into finding/2 by hand: the second id, the lane from `found_by`, and, in a block the
+    verifier wrote, `replays` (by default one entry of three sends at the replay's chain entry)."""
+    doc = finding_1(kind)
+    doc["schema"], doc["lane"] = "knight.finding/2", doc["found_by"]["lane"]
+    rep = doc["reproduce"]
+    if rep:
+        rep["replays"] = replays if replays is not None else [
+            {"chain_seq": rep["chain_seq"], "run_id": rep["run_id"], "evidence_sha256": rep["evidence_sha256"], "sends": web.SENDS}
+        ]
+    return doc
+
+
+def test_the_schema_takes_both_ids_and_a_hand_made_web_finding_2_validates():
+    doc = finding_2()
+    assert doc["lane"] == "web" and [e["sends"] for e in doc["reproduce"]["replays"]] == [3]
+    assert findings.problems(doc) == []
+    for kind in FOUR_KINDS:
+        assert findings.problems(finding_2(kind)) == [], kind
+    assert findings.SCHEMA_IDS == ("knight.finding/1", "knight.finding/2")
+    assert findings.finding_schema()["properties"]["schema"] == {"enum": list(findings.SCHEMA_IDS)}
+    # A verified finding/2 names the replay entries its verdict rests on.
+    del doc["reproduce"]["replays"]
+    assert "finding.reproduce: missing required field 'replays'" in findings.problems(doc)
+
+
+def test_a_finding_2_without_a_lane_or_with_another_lane_fails():
+    for kind in FOUR_KINDS:
+        doc = finding_2(kind)
+        del doc["lane"]
+        assert "finding: missing required field 'lane'" in findings.problems(doc), kind
+    # web is the only lane until the reverse engineering branch adds its own.
+    doc = finding_2()
+    doc["lane"] = "re"
+    assert "finding.lane: 're' is not one of ['web']" in findings.problems(doc)
+
+
+def test_a_finding_1_document_that_carries_lane_or_replays_fails():
+    for kind in FOUR_KINDS:
+        doc = finding_1(kind)
+        doc["lane"] = "web"
+        assert findings.problems(doc) == ["finding.lane: a knight.finding/1 document has no lane; the lane came with knight.finding/2"], kind
+    doc = finding_1("verified")
+    doc["reproduce"]["replays"] = finding_2()["reproduce"]["replays"]
+    assert findings.problems(doc) == ["finding.reproduce: unknown field 'replays'"]
+
+
+def test_replays_holds_one_to_three_entries_and_nothing_extra():
+    (entry,) = finding_2()["reproduce"]["replays"]
+    ones = [{**entry, "chain_seq": seq, "sends": 1} for seq in (0, 1, 2)]
+    for good in ([entry], ones):
+        assert findings.problems(finding_2(replays=good)) == [], good
+    assert "finding.reproduce.replays: needs at least 1 item(s)" in findings.problems(finding_2(replays=[]))
+    assert "finding.reproduce.replays: holds 4 items, at most 3 allowed" in findings.problems(finding_2(replays=[*ones, ones[-1]]))
+    assert "finding.reproduce.replays[0]: unknown field 'host'" in findings.problems(finding_2(replays=[{**entry, "host": "203.0.113.7"}]))
+    for key in ("chain_seq", "run_id", "evidence_sha256", "sends"):
+        lacking = {k: v for k, v in entry.items() if k != key}
+        assert f"finding.reproduce.replays[0]: missing required field '{key}'" in findings.problems(finding_2(replays=[lacking])), key
+    assert "finding.reproduce.replays[0].sends: below 1" in findings.problems(finding_2(replays=[{**entry, "sends": 0}]))
+    assert "finding.reproduce.replays[0].sends: above 3" in findings.problems(finding_2(replays=[{**entry, "sends": 4}]))
+    doc = finding_2()
+    doc["reproduce"]["replay_entries"] = [entry["chain_seq"]]
+    assert "finding.reproduce: unknown field 'replay_entries'" in findings.problems(doc)

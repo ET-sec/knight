@@ -293,3 +293,13 @@ def test_a_body_marker_is_found_missed_or_left_unjudged_when_the_body_was_cut(mo
     assert (cut.result, cut.met) == ("inconclusive", [None, None, None])
     # A marker inside a body that was cut is still found.
     assert web.judge(f, sent(f"<p>{marker}</p>".encode(), True)).result == "reproduced"
+
+
+def test_the_schema_bounds_of_replays_follow_the_sends_constant():
+    # A finding/2 web block lists the replay entries a verdict rests on, each with the sends it carried, and the sends
+    # add up to the number a verdict needs: no entry carries more than web.SENDS, and no list holds more entries.
+    schema = json.loads((ROOT / "schemas" / "finding.schema.json").read_text(encoding="utf-8"))
+    replays = schema["$defs"]["reproduce_web"]["properties"]["replays"]
+    sends = replays["items"]["properties"]["sends"]
+    assert (sends["minimum"], sends["maximum"]) == (1, web.SENDS)
+    assert (replays["minItems"], replays["maxItems"]) == (1, web.SENDS)

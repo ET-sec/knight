@@ -24,7 +24,15 @@
   "additionalProperties": false,
   "properties": {
     "schema": {
-      "const": "knight.finding/1"
+      "enum": [
+        "knight.finding/1",
+        "knight.finding/2"
+      ]
+    },
+    "lane": {
+      "enum": [
+        "web"
+      ]
     },
     "id": {
       "type": "string",
@@ -292,7 +300,7 @@
       }
     },
     "reproduce": {
-      "$ref": "#/$defs/reproduce"
+      "type": "object"
     },
     "verification": {
       "$ref": "#/$defs/verification"
@@ -391,6 +399,62 @@
                 "maxLength": 512
               }
             }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema": {
+            "const": "knight.finding/1"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "$ref": "#/$defs/reproduce"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema": {
+            "const": "knight.finding/2"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "lane"
+        ],
+        "properties": {
+          "reproduce": {
+            "$ref": "#/$defs/reproduce_web"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema": {
+            "const": "knight.finding/2"
+          },
+          "status": {
+            "const": "verified"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "required": [
+              "replays"
+            ]
           }
         }
       }
@@ -505,6 +569,72 @@
         "evidence_sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "reproduce_web": {
+      "description": "The reproduce block of a knight.finding/2 web finding: the eight fields of reproduce, each held to its rule there, and replays, the replay call entries the verdict rests on. Empty while the finding is a candidate. chain_seq and evidence_sha256 are the last replay entry's.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lane": {
+          "$ref": "#/$defs/reproduce/properties/lane"
+        },
+        "tool": {
+          "$ref": "#/$defs/reproduce/properties/tool"
+        },
+        "profile": {
+          "$ref": "#/$defs/reproduce/properties/profile"
+        },
+        "request": {
+          "$ref": "#/$defs/reproduce/properties/request"
+        },
+        "criteria": {
+          "$ref": "#/$defs/reproduce/properties/criteria"
+        },
+        "run_id": {
+          "$ref": "#/$defs/reproduce/properties/run_id"
+        },
+        "chain_seq": {
+          "$ref": "#/$defs/reproduce/properties/chain_seq"
+        },
+        "evidence_sha256": {
+          "$ref": "#/$defs/reproduce/properties/evidence_sha256"
+        },
+        "replays": {
+          "description": "The replay call entries, in chain order: each one's chain entry, run, stored response and the sends it carried. The sends add up to the three a verdict needs.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": [
+              "chain_seq",
+              "run_id",
+              "evidence_sha256",
+              "sends"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "chain_seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "run_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+              },
+              "evidence_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "sends": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3
+              }
+            }
+          }
         }
       }
     },
