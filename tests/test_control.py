@@ -410,3 +410,39 @@ def test_control_asks_for_terminal_presence_on_its_own(monkeypatch):
             assert codes(found) == ["presence_required"], presence
         assert control.paused(ENG) and daemon.holds.held(ENG)
         assert [d["op"] for d in scheds()] == ["pause"]
+
+
+# --- A chain holding a byte that is not UTF-8 --------------------------------------------------------
+# Each failed before its change: the byte raised out of the chain's read, so knightd did not start, a pause's entry
+# raised on its control thread, and a continue got no answer.
+
+BAD = "lab-009"
+
+
+def bad_chain(engagement: str = BAD) -> bytes:
+    audit.append(engagement, "note", {"text": "first"})
+    with open(audit.chain_path(engagement), "ab") as fh:
+        fh.write(b'{"kind": "\xff"}\n')
+    return audit.chain_path(engagement).read_bytes()
+
+
+def test_knightd_starts_beside_a_chain_that_is_not_utf8_and_holds_its_flag(capsys):
+    chain = bad_chain()
+    control.write_pause(BAD, "operator", "operator", 1)
+    with kf.running() as daemon:
+        assert daemon.holds.held(BAD)
+        assert ask(operator("status"))["refused"] == []
+    assert audit.chain_path(BAD).read_bytes() == chain
+    assert f"the pause of {BAD}" in capsys.readouterr().err
+
+
+def test_a_pause_and_a_continue_on_a_chain_that_is_not_utf8_are_answered(capsys):
+    with kf.running() as daemon:
+        chain = bad_chain()
+        found = ask(operator("pause", engagement=BAD))
+        assert codes(found) == [] and daemon.holds.held(BAD)
+        wait_for(lambda: f"the pause of {BAD}" in capsys.readouterr().err)
+        found = ask(operator("continue", engagement=BAD, presence="terminal"))
+        assert codes(found) == ["chain_broken"] and "knight audit repair" in found["refused"][0]["reason"]
+        assert control.paused(BAD) and daemon.holds.held(BAD)
+        assert audit.chain_path(BAD).read_bytes() == chain

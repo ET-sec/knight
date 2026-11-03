@@ -583,6 +583,12 @@ def main(argv: list[str] | None = None) -> int:
             audit.AuditError, intake.IntakeError, tokens.TokenError, control.ControlError, OSError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
+    except Exception as exc:
+        if daemon is not None:
+            raise
+        # Whatever else stops the start is one refuse line in run/knightd.log too, never a traceback.
+        print(f"refuse: knightd could not start: {type(exc).__name__}: {t(exc)}", file=sys.stderr)
+        return 2
     finally:
         if daemon is not None:
             daemon.close()

@@ -288,7 +288,11 @@ class Control(intake.Intake):
                     and e["data"].get("nonce") == nonce for e in entries):
                 return
             self.commit.record(engagement, data)
-        except (commitsvc.CommitError, audit.AuditError, queuestore.QueueError, OSError) as exc:
+        except (audit.AuditError, ValueError) as exc:
+            # A chain that does not verify, a byte in it that is not UTF-8 included, is chain_broken, as at restart.
+            self._warn(f"the pause of {engagement} (nonce {nonce}) could not be recorded: its audit chain does not "
+                       f"verify ({exc}); mend it with knight audit repair {engagement}")
+        except (commitsvc.CommitError, queuestore.QueueError, OSError) as exc:
             # The engagement stays held; the flag is recorded by the next knightd that can.
             self._warn(f"the pause of {engagement} (nonce {nonce}) could not be recorded: {exc}")
 
@@ -375,7 +379,8 @@ class Control(intake.Intake):
                 return refusal("halted", f"engagement {engagement} is halted; continue never lifts a halt, and knight "
                                "resume does", "continue")
             audit.entries(engagement)
-        except audit.AuditError as exc:
+        except (audit.AuditError, ValueError) as exc:
+            # A byte in the chain that is not UTF-8 raises a ValueError; that chain does not verify either.
             return refusal("chain_broken", f"the audit chain of {engagement} does not verify ({exc}); mend it with knight "
                            "audit repair, then continue", "continue")
         unsettled = self.settle(engagement)

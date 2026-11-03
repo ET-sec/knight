@@ -351,3 +351,15 @@ def test_knightd_warns_naming_both_paths_when_neither_tmutil_nor_the_attribute_e
     queue = queuestore.queue_path()
     assert [line.split(": tmutil: ", 1)[0] for line in warned] == [f"warning: {queue.parent}", f"warning: {queue}"]
     assert all("the drill's attribute is refused" in line for line in warned)
+
+
+def test_a_start_that_fails_on_anything_exits_2_with_one_refuse_line(monkeypatch, capsys):
+    # An error main did not name (a chain byte that is not UTF-8 raised one) left a traceback.
+    def start(stop=None):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(knightd, "start", start)
+    assert knightd.main([]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("refuse: knightd could not start") and "UnicodeDecodeError" in err
+    assert "Traceback" not in err
