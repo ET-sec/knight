@@ -686,3 +686,110 @@ def test_replays_holds_one_to_three_entries_and_nothing_extra():
     doc = finding_2()
     doc["reproduce"]["replay_entries"] = [entry["chain_seq"]]
     assert "finding.reproduce: unknown field 'replay_entries'" in findings.problems(doc)
+
+
+# --- knight.finding/2: the rules the schema cannot state -----------------------------------
+
+def entries_at(*seqs, sends=1):
+    """Replay entries at these chain entries, each with its own run and evidence, carrying `sends` sends apiece."""
+    return [{"chain_seq": seq, "run_id": f"v{seq}", "evidence_sha256": f"{seq:064x}", "sends": sends} for seq in seqs]
+
+
+def last_of(doc):
+    """Point the block's chain_seq and evidence at its last replay entry, as a verdict on those entries would."""
+    rep = doc["reproduce"]
+    rep["chain_seq"], rep["evidence_sha256"] = rep["replays"][-1]["chain_seq"], rep["replays"][-1]["evidence_sha256"]
+    doc["verification"]["evidence_sha256"] = rep["evidence_sha256"]
+    return doc
+
+
+def test_replays_must_total_three_sends():
+    rep = finding_1("verified")["reproduce"]
+    ones = [{"chain_seq": seq, "run_id": rep["run_id"], "evidence_sha256": rep["evidence_sha256"], "sends": 1} for seq in (0, 1, 2)]
+    for good in ([{**ones[-1], "sends": 3}], ones):
+        assert findings.problems(finding_2(replays=good)) == [], good
+    for short in (ones[1:], [{**ones[-1], "sends": 2}]):
+        total = sum(e["sends"] for e in short)
+        assert findings.problems(finding_2(replays=short)) == [f"finding.reproduce.replays: the sends add up to {total}, and a verdict needs {web.SENDS}"], short
+    # A drop by the verifier rests on the same three replies.
+    assert findings.problems(finding_2("dropped", replays=[{**finding_2("dropped")["reproduce"]["replays"][0], "sends": 2}])) == [
+        f"finding.reproduce.replays: the sends add up to 2, and a verdict needs {web.SENDS}"]
+
+
+def test_the_replay_entries_precede_the_verdict_and_the_last_is_the_blocks_chain_seq():
+    order = "finding.reproduce.replays: the entries' chain_seq values {} do not each come after the one before"
+    for seqs in ((2, 1, 0), (0, 0, 2)):
+        doc = last_of(finding_2(replays=entries_at(*seqs)))
+        assert findings.problems(doc) == [order.format(list(seqs))], seqs
+    # The verdict comes after every entry: at the last entry, or before it, it fails even when the block names an earlier one.
+    for at in (2, 1):
+        doc = last_of(finding_2(replays=entries_at(0, 1, 2)))
+        doc["verification"]["chain_seq"] = at
+        assert f"finding.verification.chain_seq: {at} is not after every replay entry; the last is 2" in findings.problems(doc), at
+    doc = finding_2(replays=entries_at(0, 1, 2))
+    doc["reproduce"]["chain_seq"] = 1
+    doc["verification"]["chain_seq"] = 2
+    wrong = findings.problems(doc)
+    assert "finding.reproduce.chain_seq: 1 is not the last replay entry's 2" in wrong
+    assert "finding.verification.chain_seq: 2 is not after every replay entry; the last is 2" in wrong
+    doc = last_of(finding_2(replays=entries_at(0, 1, 2)))
+    doc["reproduce"]["evidence_sha256"] = doc["verification"]["evidence_sha256"] = doc["reproduce"]["replays"][0]["evidence_sha256"]
+    assert findings.problems(doc) == [f"finding.reproduce.evidence_sha256: {0:064x} is not the last replay entry's {2:064x}"]
+
+
+def test_a_web_verdict_with_a_foreign_request_fails():
+    own = finding_2()["reproduce"]["request"]
+    for field, value, line in (
+        ("url", "http://203.0.113.7:3000/", f"finding.reproduce.request.url: 'http://203.0.113.7:3000/' is not the finding's own, {own['url']!r}"),
+        ("method", "POST", "finding.reproduce.request.method: 'POST' is not a method a replay sends (GET, HEAD)"),
+        ("request_sha256", "0" * 64, f"finding.reproduce.request.request_sha256: {'0' * 64} is not the hash of the finding's own request, {own['request_sha256']}"),
+    ):
+        doc = finding_2()
+        doc["reproduce"]["request"][field] = value
+        assert line in findings.problems(doc), field
+    # The hash is of the request the finding was seen with: a HEAD hashed as a HEAD is still another request.
+    doc = finding_2()
+    loc = doc["location"]
+    doc["reproduce"]["request"]["request_sha256"] = findings.request_bytes("HEAD", loc["path"], findings.host_header(loc["host"], loc["scheme"], loc["port"]))[1]
+    assert findings.problems(doc) == [f"finding.reproduce.request.request_sha256: {doc['reproduce']['request']['request_sha256']} is not the hash of the finding's own request, {own['request_sha256']}"]
+    # The replay call is the replay tool's, of work a replay may come from.
+    for field, value in (("lane", "network"), ("tool", "curl"), ("profile", "full")):
+        doc = finding_2()
+        doc["reproduce"][field] = value
+        assert f"finding.reproduce.{field}: {value!r} is not the replay call's {findings.REPLAY_CALL[('lane', 'tool', 'profile').index(field)]!r}" in findings.problems(doc), field
+    doc = finding_2()
+    doc["found_by"]["profile"] = "full"
+    assert findings.problems(doc) == ["finding.found_by: zap/full is not work a replay may come from"]
+
+
+def test_a_three_entry_verdict_validates():
+    doc = last_of(finding_2(replays=entries_at(10, 12, 14)))
+    doc["verification"]["chain_seq"] = 15
+    assert findings.problems(doc) == []
+    assert [e["sends"] for e in doc["reproduce"]["replays"]] == [1, 1, 1] and doc["reproduce"]["chain_seq"] == 14
+    doc = finding_2("dropped", replays=entries_at(3, 4, 5))
+    last_of(doc)["verification"]["chain_seq"] = 6
+    assert findings.problems(doc) == []
+
+
+def test_a_web_drop_with_an_empty_reproduce_block_fails_and_a_tester_rejection_of_a_candidate_does_not():
+    doc = finding_2("dropped")
+    doc["reproduce"] = {}
+    assert "finding.reproduce: empty, and only a candidate or a finding the tester rejected has no replay" in findings.problems(doc)
+    assert findings.problems(finding_2("rejected")) == [] and findings.problems(finding_2("candidate")) == []
+    # A tester rejection of a verified finding keeps the replay's block, which keeps its replays.
+    doc = finding_2()
+    doc["status"], doc["verification"] = "dropped", finding_1("rejected")["verification"]
+    assert findings.problems(doc) == []
+    del doc["reproduce"]["replays"]
+    assert findings.problems(doc) == ["finding.reproduce: a web reproduce block needs replays and every replay field; missing replays"]
+    doc = finding_2("dropped")
+    del doc["reproduce"]["replays"]
+    assert "finding.reproduce: a web reproduce block needs replays and every replay field; missing replays" in findings.problems(doc)
+
+
+def test_a_finding_2_lane_that_differs_from_found_by_fails():
+    for kind in FOUR_KINDS:
+        doc = finding_2(kind)
+        doc["found_by"]["lane"] = "network"
+        assert "finding.lane: 'web' is not the lane of found_by, 'network'" in findings.problems(doc), kind

@@ -154,6 +154,84 @@ def problems(finding: Any) -> list[str]:
         if isinstance(rep, dict) and isinstance(by, dict) and rep.get("tool") is not None and rep.get("tool") == by.get("tool"):
             out.append(f"finding.reproduce.tool: {rep['tool']!r} is the tool that reported the finding; the replay needs a second tool")
         out += _verdict_problems(rep, finding.get("verification"))
+        if finding.get("schema") == SCHEMA_IDS[1]:
+            out += _web_problems(finding)
+    return out
+
+
+def _web_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a knight.finding/2 web finding keeps that the schema cannot state, read from the document alone.
+
+    The lane is the one the finding was found in. A reproduce block is empty
+    only for a candidate and for a finding the tester rejected, and a full one
+    names its replay entries. A block the verifier wrote rests on replays that
+    add up to the sends a verdict needs, run in chain order, end at the
+    block's own entry and evidence, and come before the verdict; it names the
+    replay call and the request the finding was seen with, of work a replay
+    may come from.
+    """
+    out: list[str] = []
+    rep, ver, by, loc = f.get("reproduce"), f.get("verification"), f.get("found_by"), f.get("location")
+    by = by if isinstance(by, dict) else {}
+    if "lane" in f and isinstance(by.get("lane"), str) and f["lane"] != by["lane"]:
+        out.append(f"finding.lane: {f['lane']!r} is not the lane of found_by, {by['lane']!r}")
+    if not isinstance(rep, dict):
+        return out
+    result = ver.get("result") if isinstance(ver, dict) else None
+    if not rep:
+        if f.get("status") != "candidate" and result != "rejected":
+            out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no replay")
+        return out
+    missing = [k for k in (*REPRODUCE_FIELDS, "replays") if k not in rep]
+    if missing:
+        out.append(f"finding.reproduce: a web reproduce block needs replays and every replay field; missing {', '.join(missing)}")
+        return out
+    if result not in ("reproduced", "not_reproduced"):
+        return out
+    replays = rep["replays"]
+    if not isinstance(replays, list) or not replays or not all(isinstance(e, dict) and type(e.get("chain_seq")) is int and type(e.get("sends")) is int for e in replays):
+        # The schema names what is wrong with each entry.
+        return out
+    sends = sum(e["sends"] for e in replays)
+    if sends != web.SENDS:
+        out.append(f"finding.reproduce.replays: the sends add up to {sends}, and a verdict needs {web.SENDS}")
+    seqs = [e["chain_seq"] for e in replays]
+    if any(a >= b for a, b in zip(seqs, seqs[1:], strict=False)):
+        out.append(f"finding.reproduce.replays: the entries' chain_seq values {seqs} do not each come after the one before")
+    last = replays[-1]
+    for key in ("chain_seq", "evidence_sha256"):
+        if rep[key] != last.get(key):
+            out.append(f"finding.reproduce.{key}: {rep[key]} is not the last replay entry's {last.get(key)}")
+    seq = ver.get("chain_seq") if isinstance(ver, dict) else None
+    if type(seq) is not int or seq <= max(seqs):
+        out.append(f"finding.verification.chain_seq: {seq} is not after every replay entry; the last is {max(seqs)}")
+    for key, want in zip(("lane", "tool", "profile"), REPLAY_CALL, strict=True):
+        if rep[key] != want:
+            out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the replay call's {want!r}")
+    # Compared by equality, as a hostile document may hold a list where a name belongs.
+    if (by.get("tool"), by.get("profile")) not in list(REPLAY_SOURCES):
+        out.append(f"finding.found_by: {by.get('tool')}/{by.get('profile')} is not work a replay may come from")
+    req = rep["request"]
+    if not isinstance(req, dict):
+        return out
+    if req.get("method") not in REPLAY_METHODS:
+        out.append(f"finding.reproduce.request.method: {req.get('method')!r} is not a method a replay sends ({', '.join(REPLAY_METHODS)})")
+    loc = loc if isinstance(loc, dict) else {}
+    if not (isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int
+            and isinstance(loc.get("method"), str) and isinstance(loc.get("path"), str)):
+        return out
+    header = host_header(loc["host"], loc["scheme"], loc["port"])
+    url = f"{loc['scheme']}://{header}{loc['path']}"
+    if req.get("url") != url:
+        out.append(f"finding.reproduce.request.url: {req.get('url')!r} is not the finding's own, {url!r}")
+    sha256: str | None
+    try:
+        _, sha256 = request_bytes(loc["method"], loc["path"], header)
+    except UnicodeEncodeError:
+        # A request the replay tool could not write is no finding's own; the schema already holds the path to printable text.
+        sha256 = None
+    if req.get("request_sha256") != sha256:
+        out.append(f"finding.reproduce.request.request_sha256: {req.get('request_sha256')} is not the hash of the finding's own request, {sha256}")
     return out
 
 
