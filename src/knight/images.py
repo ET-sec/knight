@@ -32,10 +32,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -152,7 +155,8 @@ def ensure(name: str, root: Path | None = None, *, daemon: daemons.Daemon, engag
     return wanted
 
 
-def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: str | None = None, lock: bytes | None = None) -> str:
+def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: str | None = None, lock: bytes | None = None,
+          artifacts: Collection[str] = ()) -> str:
     """The image tag for this folder, building it first if `daemon` does not have it; no scan record is read.
 
     `bound` is the image as a call's exec_sha256 names it (`build_ref`). When the folder hashes to anything else now,
@@ -163,6 +167,10 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
 
     `lock`, when given, takes the place of the folder's tool.lock in the hash and in the copy Docker builds from
     (`source_sha256`); with none the folder is hashed and built as it is.
+
+    `artifacts` names the files the copy's tool.lock lists that a build needs as `artifacts/<name>`; only
+    supply.install passes them, once the verified fetch has kept each one (`_place_artifacts`). With none, nothing is
+    added to the copy.
 
     On knight-re every build is refused: `bake` is the path that will make images there, and nothing calls it yet, so
     `ensure` and `ready` make no image on knight-re until a caller is wired.
@@ -176,15 +184,17 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
     wanted = f"knight-{name}:{full[:16]}"
     env = daemon.env()
     if not _labelled(wanted, full, daemon=daemon):
-        _build(name, root, full, wanted, daemon, env, lock=lock)
+        _build(name, root, full, wanted, daemon, env, lock=lock, artifacts=artifacts)
     return wanted
 
 
-def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons.Daemon, env: dict[str, str], *, lock: bytes | None = None) -> None:
+def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons.Daemon, env: dict[str, str], *, lock: bytes | None = None,
+           artifacts: Collection[str] = ()) -> None:
     """Build `wanted` from a private copy of the folder, once the copy hashes to `full`, the hash its tag and label name.
 
     A given `lock` is written over the copy's tool.lock before the copy is hashed, so the copy Docker reads holds it,
-    and anything else that moved after the hash was taken still refuses with SourceMoved."""
+    and anything else that moved after the hash was taken still refuses with SourceMoved. Each of `artifacts` is
+    added after that check, re-hashed against the copy's tool.lock, which the folder hash covers (`_place_artifacts`)."""
     with tempfile.TemporaryDirectory(prefix="knight-build-") as tmp:
         copy = Path(tmp) / name
         try:
@@ -200,12 +210,51 @@ def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons
         copied = _tree_sha256(name, copy)
         if copied != full:
             raise SourceMoved(f"build folder {name} changed after its hash was taken: the copy Knight builds from hashes to {copied[:12]}, not {full[:12]}; nothing was built or run, so run the call again, and sign it again if it needs a signature")
+        if artifacts:
+            _place_artifacts(name, copy, artifacts)
         try:
             built = subprocess.run(daemon.argv("build", "-q", "--label", f"knight.src={copied}", "-t", wanted, str(copy)), capture_output=True, text=True, timeout=BUILD_SECONDS, check=False, env=env)
         except subprocess.TimeoutExpired as exc:
             raise ImageError(f"building {name} took longer than {BUILD_SECONDS} seconds; check network access to the base image registry, then run knight tools build") from exc
     if built.returncode != 0:
         raise ImageError(f"cannot build {name}: {built.stderr.strip()[-300:]}; run docker build on the folder for the full log")
+
+
+def _place_artifacts(name: str, copy: Path, artifacts: Collection[str]) -> None:
+    """Copy each of `artifacts` into `copy/artifacts/<name>` from where the verified fetch keeps it
+    (supply.artifact_path), hashing it as it is copied; it must hash to the SHA-256 the copy's tool.lock names for it.
+
+    Raises ImageError, and nothing is built, when the lock cannot be read or names no such file, the copy already holds
+    an artifacts folder, a kept file is missing, is not a regular file or is a link, or a hash differs."""
+    try:
+        entry = supply.parse_lock((copy / LOCK).read_bytes(), f"{name}/{LOCK}")
+    except (OSError, supply.LockError) as exc:
+        raise ImageError(f"cannot read build folder {name}'s tool.lock to add its artifacts: {exc}") from exc
+    named = {a["name"]: a["sha256"] for a in entry["artifacts"] if "sha256" in a}
+    folder = copy / supply.ARTIFACTS
+    try:
+        # Only files that re-hash to the lock take this path, so a folder that already holds one refuses.
+        folder.mkdir(mode=0o700)
+    except OSError as exc:
+        raise ImageError(f"build folder {name} cannot take its verified artifacts in {supply.ARTIFACTS}/: {exc}") from exc
+    for each in artifacts:
+        sha256 = named.get(each)
+        if sha256 is None:
+            raise ImageError(f"build folder {name}'s tool.lock names no file artifact {each!r}, so nothing was built")
+        source = supply.artifact_path(sha256)
+        digest = hashlib.sha256()
+        try:
+            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as kept, open(folder / each, "xb") as out:
+                if not stat.S_ISREG(os.fstat(kept.fileno()).st_mode):
+                    raise ImageError(f"{name}'s artifact {each} at {source} is not a regular file; run knight tools install to fetch it again")
+                while chunk := kept.read(supply.CHUNK):
+                    digest.update(chunk)
+                    out.write(chunk)
+        except OSError as exc:
+            raise ImageError(f"cannot copy {name}'s verified artifact {each} from {source}: {exc}; run knight tools install to fetch it again") from exc
+        if digest.hexdigest() != sha256:
+            raise ImageError(f"{name}'s artifact {each} at {source} hashes to {digest.hexdigest()}, and the lock names {sha256}; nothing was built, so run knight tools install to fetch and verify it again")
 
 
 def _labelled(wanted: str, full: str, *, daemon: daemons.Daemon) -> bool:

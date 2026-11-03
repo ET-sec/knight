@@ -20,8 +20,9 @@ the pins its folder builds from; the tool lock section below says how.
 
 A machine lock in the Knight home, `machine_lock_path`, can hold a row per tool that replaces the folder's committed
 lock in the context Knight hashes and builds (`effective_lock`), so exec_sha256 names the version installed on this
-machine. It is the only thing this module reads from the home, and it is never trust data: a row is held to the
-folder's committed lock, and the trust table stays the checkout's. The machine lock section below says how.
+machine. It is never trust data: a row is held to the folder's committed lock, and the trust table stays the
+checkout's. The machine lock section below says how. Beside it, the manifest (`manifest_path`) keeps the image id
+`install` built for each tool, and the two move together; the install section at the end says how.
 
 This module imports only the standard library and PyYAML at load time, so the repository checker, which runs without
 Knight's dependencies, reads the table through it.
@@ -53,9 +54,12 @@ import urllib.request
 from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
+
+if TYPE_CHECKING:
+    from knight.daemons import Daemon
 
 FORMAT = "knight-trust/1"
 TABLE = "trust.yaml"
@@ -765,35 +769,47 @@ def machine_lock_path() -> Path:
 def machine_lock() -> dict[str, dict[str, Any]]:
     """Each row of the machine lock, by tool; empty when there is no machine lock.
 
+    While an install that was cut off between its writes has left its record (`install_record_path`), the rows are
+    the record's, the ones that install was writing, so the machine lock and the manifest are read as one.
+
     Raises MachineLockError, naming the file, when it is a symbolic link or not a regular file, when it or its folder
     is not the user's own and owner-only, or when it is not a JSON object of tool to `knight-tool-lock/1` entry, each
     listed under the tool it names.
     """
+    pending = _pending()
+    if pending is not None:
+        return pending[1]
     path = machine_lock_path()
+    doc = _read_private(path, "the machine lock", MachineLockError)
+    return {} if doc is None else _machine_rows(path, doc)
+
+
+def _read_private(path: Path, what: str, error: type[LockError]) -> object:
+    """The JSON document in the owner-only file `path`, or None when there is none; `what` names it in each refusal,
+    raised as `error`: a link, not a regular file, not the user's own and owner-only, in a folder others can write,
+    over MAX_MACHINE_LOCK bytes, or not JSON with each key once."""
     try:
         info = os.lstat(path)
     except FileNotFoundError:
-        return {}
+        return None
     except OSError as exc:
-        raise MachineLockError(f"the machine lock {path} cannot be read: {exc}") from exc
+        raise error(f"{what} {path} cannot be read: {exc}") from exc
     if stat.S_ISLNK(info.st_mode):
-        raise MachineLockError(f"the machine lock {path} is a symbolic link; it must be a regular file Knight wrote, "
-                               "so remove it and run knight tools install")
-    _private_folder(path)
+        raise error(f"{what} {path} is a symbolic link; it must be a regular file Knight wrote, "
+                    "so remove it and run knight tools install")
+    _private_folder(path, what, error)
     try:
         # No link is followed and a pipe never blocks the read.
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
-        raise MachineLockError(f"the machine lock {path} cannot be read: {exc}") from exc
+        raise error(f"{what} {path} cannot be read: {exc}") from exc
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise MachineLockError(f"the machine lock {path} is not a regular file; remove it and run knight tools "
-                                   "install")
+            raise error(f"{what} {path} is not a regular file; remove it and run knight tools install")
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise MachineLockError(f"the machine lock {path} is not owner-only (mode {stat.S_IMODE(info.st_mode):o}): "
-                                   "another user could change the version Knight builds, so remove it and run knight "
-                                   "tools install")
+            raise error(f"{what} {path} is not owner-only (mode {stat.S_IMODE(info.st_mode):o}): another user could "
+                        "change what Knight builds or runs, so remove it and run knight tools install")
         data = b""
         while len(data) <= MAX_MACHINE_LOCK:
             chunk = os.read(fd, MAX_MACHINE_LOCK + 1 - len(data))
@@ -801,28 +817,27 @@ def machine_lock() -> dict[str, dict[str, Any]]:
                 break
             data += chunk
     except OSError as exc:
-        raise MachineLockError(f"the machine lock {path} cannot be read: {exc}") from exc
+        raise error(f"{what} {path} cannot be read: {exc}") from exc
     finally:
         os.close(fd)
     if len(data) > MAX_MACHINE_LOCK:
-        raise MachineLockError(f"the machine lock {path} is over {MAX_MACHINE_LOCK} bytes")
+        raise error(f"{what} {path} is over {MAX_MACHINE_LOCK} bytes")
     try:
-        doc = json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
     except (UnicodeDecodeError, ValueError) as exc:
-        raise MachineLockError(f"the machine lock {path} is not JSON: {exc}") from exc
-    return _machine_rows(path, doc)
+        raise error(f"{what} {path} is not JSON: {exc}") from exc
 
 
-def _private_folder(path: Path) -> None:
-    """Refuse a machine lock whose folder is a link, or not the user's own and closed to other users' writes."""
+def _private_folder(path: Path, what: str, error: type[LockError]) -> None:
+    """Refuse a file whose folder is a link, or not the user's own and closed to other users' writes."""
     folder = path.parent
     try:
         info = os.lstat(folder)
     except OSError as exc:
-        raise MachineLockError(f"the machine lock {path} cannot be read: {exc}") from exc
+        raise error(f"{what} {path} cannot be read: {exc}") from exc
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-        raise MachineLockError(f"the machine lock {path} sits in {folder}, which is a link, not the user's own, or "
-                               "writable by other users, so another user could replace it; make the folder owner-only")
+        raise error(f"{what} {path} sits in {folder}, which is a link, not the user's own, or "
+                    "writable by other users, so another user could replace it; make the folder owner-only")
 
 
 def _machine_rows(path: Path | str, doc: object) -> dict[str, dict[str, Any]]:
@@ -917,6 +932,10 @@ class FetchError(Exception):
     """An artifact was not fetched, or did not verify, so nothing was kept."""
 
 
+class VerifyError(FetchError):
+    """An artifact was fetched and did not verify, or could not be checked, so nothing was kept."""
+
+
 def artifact_path(sha256: str) -> Path:
     """`<Knight home>/tools/artifacts/<sha256>`: where a verified artifact is kept, named by its SHA-256."""
     if not SHA256.fullmatch(sha256):
@@ -954,7 +973,7 @@ def _verified(files: list[dict[str, Any]], entry: dict[str, Any], row: TrustRow,
     each, and only then give each its name, `place(artifact)`; on any refusal remove every temp file and keep nothing.
     """
     if shutil.which("gpgv") is None:
-        raise FetchError(f"{row.tool}: gpgv is not installed, so the signature on {row.tool}'s release cannot be "
+        raise VerifyError(f"{row.tool}: gpgv is not installed, so the signature on {row.tool}'s release cannot be "
                          "checked; install GnuPG's gpgv and run knight doctor")
     # Imported here: the repository checker loads this module without the package's dependencies.
     from knight import paths, trust
@@ -1204,7 +1223,7 @@ def verify_sha256(path: Path, sha256: str, what: str) -> None:
             digest.update(chunk)
     got = digest.hexdigest()
     if got != sha256:
-        raise FetchError(f"{what}: SHA-256 is {got}, and the lock names {sha256}")
+        raise VerifyError(f"{what}: SHA-256 is {got}, and the lock names {sha256}")
 
 
 def verify_openpgp(signature: bytes, path: Path, row: TrustRow) -> None:
@@ -1216,7 +1235,7 @@ def verify_openpgp(signature: bytes, path: Path, row: TrustRow) -> None:
     """
     gpgv = shutil.which("gpgv")
     if gpgv is None:
-        raise FetchError(f"{row.tool}: gpgv is not installed, so the signature cannot be checked; install GnuPG's gpgv "
+        raise VerifyError(f"{row.tool}: gpgv is not installed, so the signature cannot be checked; install GnuPG's gpgv "
                          "and run knight doctor")
     keyring = _keyring(row.key)
     with tempfile.TemporaryDirectory(prefix="knight-gpgv-") as work:
@@ -1231,10 +1250,10 @@ def verify_openpgp(signature: bytes, path: Path, row: TrustRow) -> None:
             run = subprocess.run(argv, capture_output=True, timeout=FETCH_SECONDS, check=False,
                                  env={"LC_ALL": "C", "PATH": os.defpath})
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise FetchError(f"{row.tool}: gpgv did not run to its end: {exc}") from exc
+            raise VerifyError(f"{row.tool}: gpgv did not run to its end: {exc}") from exc
     problem = _signature_problem(run.stdout.decode("utf-8", "replace"), run.returncode, row.identity)
     if problem is not None:
-        raise FetchError(f"{row.tool}: the signature on {path.name} does not verify against the pinned key "
+        raise VerifyError(f"{row.tool}: the signature on {path.name} does not verify against the pinned key "
                          f"{row.identity}: {problem}")
 
 
@@ -1271,7 +1290,7 @@ def _keyring(key: bytes) -> bytes:
         data = b"".join(line.strip() for line in lines if line.strip() and not line.startswith(b"="))
         return base64.b64decode(data, validate=True)
     except (IndexError, binascii.Error) as exc:
-        raise FetchError(f"the pinned key is not armored OpenPGP text: {exc}") from exc
+        raise VerifyError(f"the pinned key is not armored OpenPGP text: {exc}") from exc
 
 
 # --- consent and the tools chain -----------------------------------------------------------------------------------
@@ -1380,7 +1399,7 @@ def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, An
     if tool in LICENSE_NOTED and listed.get("notes"):
         lines.append(f"  License note: {listed['notes']}")
     lines.append(f"  Upstream signs: {_signs(row)}")
-    refusal = _unfetchable(row)
+    refusal = unfetchable(row)
     if refusal is not None:
         lines.append(f"  Not installed yet: {refusal}")
     lines.append(f"  Build folder: {entry['folder']}/ (Knight builds the image on this machine and never ships the "
@@ -1404,7 +1423,7 @@ def _signs(row: TrustRow) -> str:
     return f"nothing Knight checks; Knight checks the hash in the lock ({PINNED_BY_HASH[row.kind]})"
 
 
-def _unfetchable(row: TrustRow) -> str | None:
+def unfetchable(row: TrustRow) -> str | None:
     """Why the install refuses a tool whatever its lock says, as the verified fetch refuses it, or None."""
     if not row.identity:
         return (f"Knight pins no identity for {row.tool}'s upstream, so this install refuses {row.tool} and fetches "
@@ -1611,3 +1630,257 @@ def _live_credentials(entries: list[dict[str, Any]], now: datetime.datetime) -> 
         if until > now:
             live.append((run_id, expires))
     return live
+
+
+# --- the install ---------------------------------------------------------------------------------------------------
+#
+# `install` takes a consent `consented` accepts and, for each tool it lists, in catalog order: fetches and verifies the
+# lock's artifacts (`fetch`), builds the image from a private copy of the build folder whose tool.lock is the committed
+# entry and which holds each verified artifact, re-hashed against the lock as it is copied (images.ready with
+# `artifacts`), reads the image id the daemon gives it, and then writes the tool's manifest row and machine lock row
+# together. A tool whose trust row pins no identity, or whose kind has no verifier, fails before anything is fetched
+# for it, with the reason the consent screen gave. Every success appends `tool_installed`, carrying the manifest row,
+# and every failure `tool_install_failed` naming the stage, to the tools chain. A failed tool fails alone: its manifest
+# row, its machine lock row and its image stay as they were, and the next tool is installed. Nothing is ever removed:
+# the previous image of a tool stays on the daemon beside the new one.
+#
+# The manifest and the machine lock move together through an install record, `install_record_path`: the new contents
+# of both are written to it first, then each file is replaced, then the record is removed. A reader that finds the
+# record reads both from it (`manifest`, `machine_lock`), so an install cut off at any point leaves the two as they
+# were or as that install meant them, and the next install finishes the writes before it does anything else.
+
+MANIFEST = "manifest.json"
+INSTALL_RECORD = "install.json"
+INSTALL_LOCK = "install.lock"
+STAGES = ("fetch", "verify", "build", "id")
+MANIFEST_KEYS = ("tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built")
+IMAGE_TAG = re.compile(r"knight-[a-z0-9_-]+:(?P<short>[0-9a-f]{16})")
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+class ManifestError(LockError):
+    """The manifest, or the record of an install cut off between its writes, is unsafe or holds a row Knight refuses."""
+
+
+@dataclass(frozen=True)
+class ManifestRow:
+    """One installed tool: its version and lock entry hash, the build context hash and tag, the image id the daemon
+    gave it, the daemon it was built on (`docker`, written under the key "daemon"), and when."""
+
+    tool: str
+    version: str
+    lock_entry_sha256: str
+    context_sha256: str
+    tag: str
+    image_id: str
+    docker: dict[str, str]
+    built: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"tool": self.tool, "version": self.version, "lock_entry_sha256": self.lock_entry_sha256,
+                "context_sha256": self.context_sha256, "tag": self.tag, "image_id": self.image_id,
+                "daemon": dict(self.docker), "built": self.built}
+
+
+def manifest_path() -> Path:
+    """`<Knight home>/tools/manifest.json`, beside the machine lock under the home `paths.home` pins."""
+    return machine_lock_path().parent / MANIFEST
+
+
+def install_record_path() -> Path:
+    """`<Knight home>/tools/install.json`: present only while an install writes, or after one was cut off."""
+    return machine_lock_path().parent / INSTALL_RECORD
+
+
+def manifest() -> dict[str, ManifestRow]:
+    """Each installed tool's manifest row, by tool; empty when nothing is installed.
+
+    While an install that was cut off has left its record, the rows are the record's. Raises ManifestError, naming
+    the file, as `machine_lock` refuses its file, and when a row is not exactly the keys MANIFEST_KEYS with the shape
+    each takes."""
+    pending = _pending()
+    if pending is not None:
+        return pending[0]
+    path = manifest_path()
+    doc = _read_private(path, "the manifest", ManifestError)
+    return {} if doc is None else _manifest_rows(path, doc)
+
+
+def _manifest_rows(path: Path | str, doc: object) -> dict[str, ManifestRow]:
+    """The rows of a manifest, checked; raises ManifestError naming `path` on the first problem."""
+    if not isinstance(doc, dict):
+        raise ManifestError(f"the manifest {path} must be one JSON object of tool to manifest row")
+    rows: dict[str, ManifestRow] = {}
+    for tool, row in doc.items():
+        at = f"the manifest {path}: the row listed under {tool}"
+        if not isinstance(row, dict) or set(row) != set(MANIFEST_KEYS):
+            keys = sorted(row) if isinstance(row, dict) else type(row).__name__
+            raise ManifestError(f"{at} must hold exactly {', '.join(MANIFEST_KEYS)}, and it holds {keys}")
+        wrong = [key for key in MANIFEST_KEYS if key != "daemon" and not isinstance(row[key], str)]
+        where = row["daemon"]
+        if not isinstance(where, dict) or set(where) != {"name", "host"} or not all(isinstance(v, str) for v in where.values()):
+            wrong.append("daemon")
+        if not wrong:
+            tag = IMAGE_TAG.fullmatch(row["tag"])
+            checks = {"tool": row["tool"] == tool and TOOL.fullmatch(tool) is not None,
+                      "version": VERSION.fullmatch(row["version"]) is not None,
+                      "lock_entry_sha256": SHA256.fullmatch(row["lock_entry_sha256"]) is not None,
+                      "context_sha256": SHA256.fullmatch(row["context_sha256"]) is not None,
+                      "tag": tag is not None and row["context_sha256"].startswith(tag.group("short")),
+                      "image_id": IMAGE_ID.fullmatch(row["image_id"]) is not None,
+                      "built": _timestamp(row["built"])}
+            wrong = [key for key, good in checks.items() if not good]
+        if wrong:
+            raise ManifestError(f"{at}: {', '.join(wrong)} {'is' if len(wrong) == 1 else 'are'} not what an install "
+                                "writes; remove the manifest and run knight tools install")
+        rows[tool] = ManifestRow(**{key: value for key, value in row.items() if key != "daemon"}, docker=dict(where))
+    return rows
+
+
+def _timestamp(text: str) -> bool:
+    try:
+        return datetime.datetime.fromisoformat(text).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def _pending() -> tuple[dict[str, ManifestRow], dict[str, dict[str, Any]]] | None:
+    """The manifest and machine lock rows the record of an install cut off between its writes holds, or None."""
+    path = install_record_path()
+    doc = _read_private(path, "the record of an install cut off between its writes", ManifestError)
+    if doc is None:
+        return None
+    if not isinstance(doc, dict) or set(doc) != {"manifest", "lock"}:
+        raise ManifestError(f"the install record {path} must hold the manifest and the machine lock an install was "
+                            "writing; remove it, the manifest and the machine lock, then run knight tools install")
+    try:
+        rows = _machine_rows(path, doc["lock"])
+    except MachineLockError as exc:
+        raise ManifestError(str(exc)) from exc
+    return _manifest_rows(path, doc["manifest"]), rows
+
+
+def _write_both(made: dict[str, ManifestRow], rows: dict[str, dict[str, Any]]) -> None:
+    """Replace the manifest with `made` and the machine lock with `rows`, then remove the install record."""
+    from knight import paths
+
+    paths.replace_private(manifest_path(), canonical_lock_bytes({t: r.as_dict() for t, r in made.items()}))
+    paths.replace_private(machine_lock_path(), canonical_lock_bytes(rows))
+    install_record_path().unlink(missing_ok=True)
+    paths.fsync_dir(machine_lock_path().parent)
+
+
+def _record(tool: str, row: ManifestRow, entry: dict[str, Any]) -> None:
+    """Write `tool`'s manifest row and machine lock row together: first the install record, holding both files whole
+    as they will be, then each file, then the record is removed."""
+    from knight import paths
+
+    made = dict(manifest())
+    made[tool] = row
+    rows = dict(machine_lock())
+    rows[tool] = entry
+    _manifest_rows(manifest_path(), {t: r.as_dict() for t, r in made.items()})
+    _machine_rows(machine_lock_path(), rows)
+    record = {"manifest": {t: r.as_dict() for t, r in made.items()}, "lock": rows}
+    paths.replace_private(install_record_path(), canonical_lock_bytes(record))
+    _write_both(made, rows)
+
+
+def _settle() -> None:
+    """Finish the writes of an install that was cut off, from its record; nothing when there is no record."""
+    pending = _pending()
+    if pending is not None:
+        _write_both(*pending)
+
+
+def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
+            today: datetime.date | None = None) -> list[dict[str, Any]]:
+    """Install each tool consent `entry` lists, in its order, on the Docker daemon `docker`; returns one result per
+    tool.
+
+    A result is the manifest row with "status": "installed", or the tool, version, stage (one of STAGES) and reason
+    with "status": "failed" and "not_installable": True when the consent screen already said the install refuses it.
+    Raises ConsentError, having installed nothing, when another install is running, `consented` refuses `entry`, a
+    tool may be in use (`in_use`), or the checkout's trust table or catalog cannot be read.
+    """
+    from knight import paths
+
+    folder = paths.private_dir(machine_lock_path().parent)
+    fd = os.open(folder / INSTALL_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ConsentError("another knight tools install is running, so this one installs nothing; wait for it "
+                               "to finish") from exc
+        _settle()
+        consented(entry, root)
+        busy = in_use()
+        if busy:
+            raise ConsentError("a tool may be in use, so knight tools install installs nothing: " + "; ".join(busy))
+        repo = _repo(root)
+        try:
+            folder_of = {tool: name for name, tool in locked_folders(repo).items()}
+            rows = {row.tool: row for row in trust_rows(repo)}
+        except (TrustRootError, LockError) as exc:
+            raise ConsentError(f"the checkout's tools cannot be read, so nothing is installed: {exc}") from exc
+        return [_install_one(tool, folder_of, rows, repo, docker, today) for tool in entry["data"]["tools"]]
+    finally:
+        os.close(fd)
+
+
+def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[str, TrustRow], repo: Path,
+                 docker: Daemon, today: datetime.date | None) -> dict[str, Any]:
+    """Install one tool the consent lists; any failure is recorded and returned, and leaves its install as it was."""
+    from knight import daemons, images
+
+    tool, version = listed["tool"], listed["version"]
+
+    def failed(stage: str, reason: str, not_installable: bool = False) -> dict[str, Any]:
+        data = {"tool": tool, "version": version, "stage": stage, "reason": reason}
+        _tools_append(INSTALL_FAILED, data)
+        return {"status": "failed", "not_installable": not_installable, **data}
+
+    row, name = rows.get(tool), folder_of.get(tool)
+    if row is None or name is None:
+        return failed("fetch", f"{tool} has no trust row or build folder in this checkout now, so nothing is fetched")
+    refusal = unfetchable(row)
+    if refusal is not None:
+        return failed("fetch", refusal, True)
+    try:
+        lock_entry = read_lock(name, repo)
+    except LockError as exc:
+        return failed("fetch", str(exc))
+    if lock_sha256(lock_entry) != listed["lock_entry_sha256"]:
+        return failed("fetch", f"{name}/{LOCK} moved after the consent, so nothing is fetched; run knight tools "
+                      "install again to read the new screen")
+    try:
+        fetched = fetch(lock_entry, row, today=today)
+    except VerifyError as exc:
+        return failed("verify", str(exc))
+    except FetchError as exc:
+        return failed("fetch", str(exc))
+    lock = canonical_lock_bytes(lock_entry)
+    try:
+        context = images.source_sha256(name, repo, lock=lock)
+        tag = images.ready(name, repo, daemon=docker, bound=images.build_ref(name, context), lock=lock,
+                           artifacts=tuple(fetched))
+    except (images.ImageError, daemons.DaemonError) as exc:
+        return failed("build", str(exc))
+    try:
+        image = images.image_id(tag, daemon=docker)
+    except (images.ImageError, daemons.DaemonError) as exc:
+        return failed("id", str(exc))
+    if image is None:
+        return failed("id", f"the Docker daemon {docker.name} has no image {tag} after it was built or found")
+    made = ManifestRow(tool=tool, version=lock_entry["version"], lock_entry_sha256=lock_sha256(lock_entry),
+                       context_sha256=context, tag=tag, image_id=image, docker={"name": docker.name, "host": docker.host},
+                       built=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"))
+    held = manifest().get(tool)
+    if held is not None and held.as_dict() | {"built": made.built} == made.as_dict():
+        # The same image, found on the daemon as it was installed: the row keeps the time it was built.
+        made = held
+    if held != made or machine_lock().get(tool) != lock_entry:
+        _record(tool, made, lock_entry)
+    _tools_append(INSTALLED, made.as_dict())
+    return {"status": "installed", **made.as_dict()}

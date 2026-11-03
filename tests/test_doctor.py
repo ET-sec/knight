@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -474,12 +475,12 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 # Each test below failed before its fix.
 
 MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours")
-LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health")
+LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health")
 RE_ROWS = ("re_vm", "re_runtimes")
 EVIDENCE_ROWS = ("custody", "backups", "evidence_sealed")
 # Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
 # no opa on PATH, or an administrator file under /etc/knight, would otherwise change them.
-STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence"}
+STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "tools_installed": "tools"}
 
 
 def _raise(exc):
@@ -514,13 +515,13 @@ def test_role_re_skips_the_lanes_rows_and_exits_zero(no_daemon, capsys):
     assert status_of(capsys.readouterr().out, "docker") == "fail"
     assert cli.main(["doctor", "--role", "re"]) == 0
     out = capsys.readouterr().out
-    for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "lab"):
+    for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab"):
         assert status_of(out, name) == "not checked", (name, out)
     for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "vm neighbours", "knight-re", "re runtimes", "custody", "backups", "evidence"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the re role" in out
     assert status_of(out, "anchor") == "warn"  # no anchor installed: knight run refuses every call (3B/7)
-    assert "0 failed, 1 warnings, 6 not checked" in out
+    assert "0 failed, 1 warnings, 7 not checked" in out
 
 
 def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
@@ -541,7 +542,7 @@ def test_role_all_is_todays_output(monkeypatch, tmp_path):
     for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS + EVIDENCE_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
-    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "custody", "backups", "evidence_sealed"]
+    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "custody", "backups", "evidence_sealed"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 
@@ -873,3 +874,42 @@ def test_doctor_names_the_engagements_whose_evidence_is_not_sealed(home, tmutil)
     audit.chain_path("eng-doctor-broken").write_text("not a chain\n")
     row = doctor.evidence_sealed()
     assert row.status == doctor.WARN and "eng-doctor-broken" in row.detail and "does not verify" in row.detail, row
+
+
+def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(tmp_path, monkeypatch):
+    from knight import daemons, images, paths, supply
+    from test_supply_lock import copy_repo, lock
+
+    repo = copy_repo(tmp_path / "repo")
+    daemon = daemons.lanes()
+    held: dict[str, str] = {}
+    monkeypatch.setattr(images, "image_id", lambda wanted, *, daemon: held.get(wanted))
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None if name == "gpgv" else f"/usr/bin/{name}")
+    row = doctor.tools_installed(repo, daemon)
+    assert (row.name, row.status) == ("tools", doctor.FAIL), row
+    assert "gpgv is not on PATH" in row.detail
+    assert "not installed: nmap, naabu; run knight tools install" in row.detail
+    # ZAP and Scrapling pin no identity yet, so the row names them and asks nothing of them.
+    assert "not installable yet: zap, scrapling" in row.detail
+    # gpgv found, and nmap and naabu installed with the ids the daemon still holds.
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
+    rows = {}
+    for tool in ("nmap", "naabu"):
+        entry = lock(repo, tool)
+        context = images.source_sha256(tool, repo, lock=supply.canonical_lock_bytes(entry))
+        tag = f"knight-{tool}:{context[:16]}"
+        held[tag] = "sha256:" + hashlib.sha256(tool.encode()).hexdigest()
+        rows[tool] = {"tool": tool, "version": entry["version"], "lock_entry_sha256": supply.lock_sha256(entry),
+                      "context_sha256": context, "tag": tag, "image_id": held[tag],
+                      "daemon": {"name": daemon.name, "host": daemon.host}, "built": "2026-11-03T09:00:00+00:00"}
+    paths.private_dir(supply.manifest_path().parent)
+    paths.replace_private(supply.manifest_path(), json.dumps(rows).encode())
+    row = doctor.tools_installed(repo, daemon)
+    assert row.status == doctor.OK, row
+    assert "nmap, naabu installed" in row.detail and "not installable yet: zap, scrapling" in row.detail
+    # The daemon now gives nmap's tag another id: the image under it is not the one installed.
+    held[rows["nmap"]["tag"]] = "sha256:" + "f" * 64
+    row = doctor.tools_installed(repo, daemon)
+    assert row.status == doctor.FAIL, row
+    assert f"nmap's image {rows['nmap']['tag']} has id {'sha256:' + 'f' * 12}" in row.detail
+    assert "run knight tools install" in row.detail

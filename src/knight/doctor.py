@@ -29,7 +29,7 @@ from typing import Any
 
 from cryptography.exceptions import UnsupportedAlgorithm
 
-from knight import anchor as anchor_file, approval, authorize, confine, daemons, doh, gate, images, lab, passkey, ranges, scope, tools, trust
+from knight import anchor as anchor_file, approval, authorize, confine, daemons, doh, gate, images, lab, passkey, ranges, scope, supply, tools, trust
 from knight import opa as installed_opa
 from knight import audit, keystore, records
 from knight.gate import RULE_FILES, colon_refusal, repo_root
@@ -57,6 +57,7 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (LANES, "docker variables", "docker_variables"),
     (LANES, "rootless runtime", "rootless"),
     (LANES, "image scans", "image_scans"),
+    (LANES, "tools", "tools_installed"),
     (LANES, "lab", "lab_health"),
     (MACHINE, "state", "state_dir"),
     (MACHINE, "anchor", "anchor"),
@@ -599,6 +600,61 @@ def vm_neighbours() -> Check:
     if confine.docker_desktop_vm_running():
         return Check("vm neighbours", FAIL, "Docker Desktop's VM runs beside knight-re; quit one of them (both do not fit in memory)")
     return Check("vm neighbours", OK, "knight-re runs alone; Docker Desktop's VM is off")
+
+
+def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = None) -> Check:
+    """Whether gpgv is found, each third-party tool the consent screen lists is installed, and the daemon still gives
+    each installed image the id the manifest recorded (supply.install). It asks the lanes daemon, or `daemon`, for ids
+    alone and builds nothing.
+
+    A missing gpgv, a manifest Knight cannot read and an id that moved fail: an install cannot check nmap's signature,
+    and an image under an installed tag is not the one built. A tool not installed is a warning, as is a daemon that
+    does not answer; a tool whose trust row pins no identity is named as not installable yet.
+    """
+    failing, warning, notes = [], [], []
+    if shutil.which("gpgv") is None:
+        failing.append("gpgv is not on PATH, so knight tools install cannot check a release's signature; install "
+                       "GnuPG's gpgv")
+    try:
+        listed = [tool["tool"] for tool in supply.screen(root).tools]
+        rows = {row.tool: row for row in supply.trust_rows(root)}
+        installed = supply.manifest()
+    except (supply.ConsentError, supply.TrustRootError, supply.LockError) as exc:
+        return Check("tools", FAIL, "; ".join([*failing, f"cannot read the installed tools: {exc}"]))
+    later = [tool for tool in listed if tool not in rows or supply.unfetchable(rows[tool]) is not None]
+    wanted = [tool for tool in listed if tool not in later]
+    missing = [tool for tool in wanted if tool not in installed]
+    moved, elsewhere, here = [], [], []
+    try:
+        daemon = daemon or daemons.lanes()
+        for tool in wanted:
+            row = installed.get(tool)
+            if row is None:
+                continue
+            if row.docker != {"name": daemon.name, "host": daemon.host}:
+                elsewhere.append(f"{tool} (on {row.docker['name']})")
+                continue
+            found = images.image_id(row.tag, daemon=daemon)
+            if found != row.image_id:
+                moved.append(f"{tool}'s image {row.tag} has id {found[:19] if found else 'none, it is gone'}, and the "
+                             f"manifest records {row.image_id[:19]}")
+            else:
+                here.append(tool)
+    except (daemons.DaemonError, images.ImageError) as exc:
+        warning.append(f"cannot ask the daemon for the installed image ids: {exc}")
+    if moved:
+        failing.append("; ".join(moved) + "; run knight tools install to build it again")
+    if missing:
+        warning.append(f"not installed: {', '.join(missing)}; run knight tools install")
+    if elsewhere:
+        warning.append(f"installed on another daemon than the lanes daemon: {', '.join(elsewhere)}; run knight tools "
+                       "install to build it here")
+    if here:
+        notes.append(f"{', '.join(here)} installed")
+    if later:
+        notes.append(f"not installable yet: {', '.join(later)}, whose trust row pins no identity Knight verifies")
+    detail = "; ".join([*failing, *warning, *notes])
+    return Check("tools", FAIL if failing else WARN if warning else OK, detail or "no third-party tool to install")
 
 
 def run_all(key: Path | None = None, role: str = "all") -> list[Check]:

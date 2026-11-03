@@ -253,13 +253,35 @@ def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     built = []
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
-    # The three osint sources share one folder, built once.
-    assert built == ["crawler", "guard", "naabu", "nmap", "osint", "replay", "zap"]
-    assert "crawler: knight-crawler:x" in capsys.readouterr().out
+    # The three osint sources share one folder, built once; the third-party folders are left to knight tools install.
+    assert built == ["guard", "osint", "replay"]
+    assert "osint: knight-osint:x" in capsys.readouterr().out
     monkeypatch.setattr(tools, "HARNESS_IMAGES", ())
     monkeypatch.setattr(tools, "rows", lambda root=None: [])
     assert cli.main(["tools", "build"]) == 0
     assert "no tool builds" in capsys.readouterr().out
+
+
+def test_tools_build_refuses_a_locked_folder_and_still_builds_in_house_ones(tmp_path, capsys, monkeypatch):
+    # A third-party folder carries a tool.lock, and only knight tools install builds it, from its verified artifacts.
+    built = []
+    monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
+    assert cli.main(["tools", "build"]) == 0
+    assert built == ["guard", "osint", "replay"]
+    out = capsys.readouterr().out
+    assert "guard: knight-guard:x" in out
+    for folder in ("crawler", "naabu", "nmap", "zap"):
+        assert f"{folder}: not built here: a third-party tool's image is built only by knight tools install" in out, out
+    # A tool.lock that is a symbolic link marks the folder as third party too.
+    for name in ("box", "third", "linked"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "third" / "tool.lock").write_text("{}")
+    (tmp_path / "linked" / "tool.lock").symlink_to(tmp_path / "elsewhere")
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box", "linked", "third"])
+    built.clear()
+    assert tools.build(tmp_path) == [("box", "knight-box:x")] and built == ["box"]
+    assert tools.third_party(tmp_path) == ["linked", "third"]
 
 
 # --- the crawl parser -------------------------------------------------------------------

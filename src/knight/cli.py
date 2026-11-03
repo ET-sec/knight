@@ -1515,7 +1515,11 @@ def _tools_build(args: argparse.Namespace) -> int:
     built = tools.build()
     for folder, tag in built:
         print(f"{folder}: {tag}")
-    if not built:
+    third = tools.third_party()
+    for folder in third:
+        print(f"{folder}: not built here: a third-party tool's image is built only by knight tools install, from the "
+              "artifacts its verified fetch keeps")
+    if not built and not third:
         print("no tool builds an image from this repository")
     return 0
 
@@ -1535,19 +1539,27 @@ def _tools_scan(args: argparse.Namespace) -> int:
 
 
 def _tools_install(args: argparse.Namespace) -> int:
-    """Show the consent screen and record the answer in the tools chain; nothing is fetched or built without a yes."""
+    """Show the consent screen, record the answer in the tools chain, and on a yes install each tool (supply.install).
+
+    Exits 1 on a decline, or when a tool the screen did not already name as not installable failed; each failure is
+    printed with its stage and reason, and leaves that tool's previous install as it was."""
     try:
         entry = supply.consent(at_terminal=_at_a_terminal(), confirm=_confirm, accept_lock=args.accept_lock, show=print)
         if entry["kind"] != supply.CONSENT:
             print(f"you did not type yes, so nothing was installed; the answer is recorded in {t(supply.tools_chain())}, entry {entry['seq']}")
             return 1
-        supply.consented(entry)
+        print(f"consent recorded in {t(supply.tools_chain())}, entry {entry['seq']}, for lock hash {entry['data']['lock_sha256']}")
+        results = supply.install(entry, docker=daemons.lanes())
     except (supply.ConsentError, supply.TrustRootError, supply.LockError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
-    print(f"consent recorded in {t(supply.tools_chain())}, entry {entry['seq']}, for lock hash {entry['data']['lock_sha256']}")
-    print("this Knight records the consent only: it fetches and builds nothing yet")
-    return 0
+    for r in results:
+        if r["status"] == "installed":
+            print(f"{t(r['tool'])} {t(r['version'])}: installed as {t(r['tag'])}, image {t(r['image_id'][:19])}")
+        else:
+            print(f"{t(r['tool'])} {t(r['version'])}: not installed, at the {r['stage']} stage: {t(r['reason'])}")
+    print(f"the image ids are recorded in {t(supply.manifest_path())}")
+    return 1 if any(r["status"] == "failed" and not r["not_installable"] for r in results) else 0
 
 
 def _basis_label(basis: Any) -> str:

@@ -4,9 +4,11 @@
 its status, lanes, origin (third party or in house), upstream repository, any
 wrapper folder of Knight's own code, and which profiles have a profile file
 the harness can run. A grandfathered tool (catalog/tools.yaml) runs as nothing
-until the milestone its catalog entry names. `knight tools build` builds the egress guard and every image a profile
-builds from a folder in this repository (images.py), so the first call does
-not wait for a build. `knight tools scan` scans those images (imagescan.py).
+until the milestone its catalog entry names. `knight tools build` builds the
+egress guard and every image of Knight's own a profile builds from a folder in
+this repository (images.py), so the first call does not wait for a build; a
+third-party tool's folder, one with a tool.lock, is built only by `knight tools
+install` (supply.install). `knight tools scan` scans those images (imagescan.py).
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from typing import Any
 
 import yaml
 
-from knight import daemons, images, profile
+from knight import daemons, images, profile, supply
 from knight.gate import repo_root
 
 
@@ -80,11 +82,20 @@ def folders(root: Path | None = None) -> list[str]:
     return sorted({*HARNESS_IMAGES, *(f for r in rows(root) if r["status"] == "current" for f in r["builds"])})
 
 
+def third_party(root: Path | None = None) -> list[str]:
+    """The folders `folders` lists that carry a tool.lock, a link in its place included: a third-party tool's, whose
+    image only knight tools install builds, from the artifacts its verified fetch keeps (supply.install)."""
+    base = root or repo_root()
+    return [f for f in folders(root) if (base / f / supply.LOCK).is_symlink() or (base / f / supply.LOCK).exists()]
+
+
 def build(root: Path | None = None, *, daemon: daemons.Daemon | None = None) -> list[tuple[str, str]]:
-    """Build the egress guard and every image a runnable profile names under `build`, on `daemon` or the lanes daemon; returns (folder, tag) pairs.
+    """Build the egress guard and every image of Knight's own a runnable profile names under `build`, on `daemon` or
+    the lanes daemon; returns (folder, tag) pairs. A third-party folder (`third_party`) is never built here.
 
     Images are made ready without the scan check (images.ready): building is how a flagged image is replaced,
     and the refusal belongs to the calls that run it (images.ensure).
     """
+    locked = set(third_party(root))
     daemon = daemon or daemons.lanes()
-    return [(f, images.ready(f, root, daemon=daemon)) for f in folders(root)]
+    return [(f, images.ready(f, root, daemon=daemon)) for f in folders(root) if f not in locked]

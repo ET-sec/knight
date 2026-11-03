@@ -135,14 +135,14 @@ def test_a_failed_build_reports_the_end_of_stderr(tmp_path, monkeypatch):
 def test_build_makes_the_guard_and_each_current_tool_folder_once(monkeypatch):
     built = []
     rows = [
-        {"status": "current", "builds": ["crawler"]},
-        {"status": "current", "builds": ["crawler"]},
+        {"status": "current", "builds": ["osint"]},
+        {"status": "current", "builds": ["osint"]},
         {"status": "deprecated", "builds": ["old"]},
         {"status": "planned", "builds": ["next"]},
     ]
     monkeypatch.setattr(tools, "rows", lambda root=None: rows)
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or "t")
-    assert tools.build() == [("crawler", "t"), ("guard", "t")] and built == ["crawler", "guard"]
+    assert tools.build() == [("guard", "t"), ("osint", "t")] and built == ["guard", "osint"]
     monkeypatch.setattr(tools, "rows", lambda root=None: [])
     assert tools.build() == [("guard", "t")]
 

@@ -2,8 +2,9 @@
 
 At a terminal the person types yes; without one only `--accept-lock <sha256>` naming the lock hash the screen shows
 consents. A no is recorded in the tools chain, and nothing is fetched, built or written to the machine lock without a
-yes. While any engagement under the home has open work or a run credential not yet expired, the command refuses before
-it asks, naming the engagement, and tries nothing again later.
+yes; a yes hands the consent to the install (tests/test_supply_install.py). While any engagement under the home has
+open work or a run credential not yet expired, the command refuses before it asks, naming the engagement, and tries
+nothing again later.
 """
 
 import builtins
@@ -47,6 +48,20 @@ def answer(monkeypatch, *replies):
     return asked
 
 
+INSTALLED = {"status": "installed", "tool": "nmap", "version": "7.993", "tag": "knight-nmap:" + "a" * 16,
+             "image_id": "sha256:" + "b" * 64}
+NOT_YET = {"status": "failed", "not_installable": True, "tool": "zap", "version": "2.17.0", "stage": "fetch",
+           "reason": "Knight pins no identity for zap's upstream"}
+
+
+def stand_in_install(monkeypatch, *results):
+    """supply.install as a stand-in that keeps each consent it is given and returns `results`; tests/test_supply_install.py
+    tests the install itself."""
+    given = []
+    monkeypatch.setattr(supply, "install", lambda entry, root=None, *, docker, today=None: given.append(entry) or list(results))
+    return given
+
+
 def nothing_installed() -> None:
     assert not supply.machine_lock_path().exists()
     assert not (supply.machine_lock_path().parent / supply.ARTIFACTS).exists()
@@ -77,6 +92,7 @@ def test_a_no_is_recorded_in_the_tools_chain_and_installs_nothing(monkeypatch, c
 
 def test_a_yes_at_a_terminal_is_recorded_as_tool_consent(monkeypatch, capsys, terminal, no_install):
     answer(monkeypatch, "yes")
+    given = stand_in_install(monkeypatch, INSTALLED, NOT_YET)
     assert cli.main(["tools", "install"]) == 0
     shown = supply.screen()
     (entry,) = supply.tools_entries()
@@ -84,9 +100,22 @@ def test_a_yes_at_a_terminal_is_recorded_as_tool_consent(monkeypatch, capsys, te
     assert entry["data"]["lock_sha256"] == shown.lock_sha256 and entry["data"]["how"] == "terminal"
     out, _ = capsys.readouterr()
     assert f"consent recorded in {supply.tools_chain()}, entry 0, for lock hash {shown.lock_sha256}" in out
+    # The consent goes to the install, and each tool's result is printed; one the screen named as not installable
+    # yet does not fail the command.
+    assert given == [entry]
+    assert f"nmap 7.993: installed as knight-nmap:{'a' * 16}, image sha256:{'b' * 12}" in out
+    assert "zap 2.17.0: not installed, at the fetch stage: Knight pins no identity for zap's upstream" in out
+    assert f"the image ids are recorded in {supply.manifest_path()}" in out
+    # Any other failure fails the command, and the tools that installed stay installed.
+    failed = {"status": "failed", "not_installable": False, "tool": "naabu", "version": "2.7.0", "stage": "build",
+              "reason": "cannot build naabu: no network"}
+    answer(monkeypatch, "yes")
+    stand_in_install(monkeypatch, INSTALLED, failed)
+    assert cli.main(["tools", "install"]) == 1
+    assert "naabu 2.7.0: not installed, at the build stage: cannot build naabu: no network" in capsys.readouterr().out
 
 
-def test_accept_lock_with_another_hash_refuses(capsys, no_terminal, no_install):
+def test_accept_lock_with_another_hash_refuses(monkeypatch, capsys, no_terminal, no_install):
     shown = supply.screen()
     other = "0" * 64
     assert cli.main(["tools", "install", "--accept-lock", other]) == 2
@@ -99,9 +128,11 @@ def test_accept_lock_with_another_hash_refuses(capsys, no_terminal, no_install):
     assert supply.tools_entries() == []
     nothing_installed()
     # The hash shown is the one consent the flag gives.
+    given = stand_in_install(monkeypatch, INSTALLED)
     assert cli.main(["tools", "install", "--accept-lock", shown.lock_sha256]) == 0
     (entry,) = supply.tools_entries()
     assert entry["kind"] == "tool_consent" and entry["data"]["how"] == "flag"
+    assert given == [entry]
 
 
 def test_install_without_a_terminal_or_accept_lock_refuses(capsys, no_terminal, no_install):
