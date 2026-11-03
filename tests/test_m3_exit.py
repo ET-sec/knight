@@ -2,20 +2,26 @@
 
 1. A ZAP baseline finding on Juice Shop is confirmed by an independent replay
    (`knight verify`), and its `reproduce` block is filled from chain entries:
-   a `done` replay call whose record holds three responses.
+   three `done` replay calls of one send each, three chain entries, each
+   record holding one response, and a verdict that cites all three.
 2. A finding the lab's flip service shows only once is dropped as
-   `not_reproduced`, with its reason and its replay evidence. The flip
-   service (lab/lure/server.py, role `flip`) leaves out the
-   Content-Security-Policy header on each path's first reply only, so ZAP's
-   baseline sees the header missing and the three replays that follow see it.
+   `not_reproduced`, with its reason and its replay evidence, through all
+   three calls. The flip service (lab/lure/server.py, role `flip`) leaves out
+   the Content-Security-Policy header on each path's first reply only, so
+   ZAP's baseline sees the header missing and the three replays that follow
+   see it.
 3. A report of the lab that the linter passes, every claim resolving to
    evidence: after the baseline and the verify, `knight report render` writes
    both tiers, the tester of record signs them with a passkey from
    tests/softauth.py, and `knight report lint --signed` passes each, through
    the same steps tests/test_report.py runs on the recorded lab output.
 
-`knight audit attempts` lists each verdict, and the flip service's own request
-log shows that a replay sent only GET or HEAD, three requests per replay call.
+`knight audit attempts` lists each verdict with the last of its replay entries,
+and the flip service's own request log shows that a replay sent only GET or
+HEAD, one request per replay call. Every send's request hash, as the tool
+printed it, is the hash of the request whose Host header is the approved
+target (findings.request_bytes), so no send carried another Host. The flip
+service logs no Host header, and the lab stays as it is.
 
 With a capture witness (tests/witness.py, KNIGHT_WITNESS_PCAP), the packets
 Knight's side sent while the replay calls of tests 1 and 2 ran went only to the
@@ -34,6 +40,7 @@ import secrets
 import shutil
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -86,6 +93,18 @@ def responses_of(eng: str, run_id: str, seq: int) -> list[dict]:
     _head, vouched = records.open(eng).vouched_records(run_id=run_id)
     (body,) = [body for entry, _data, body in vouched if entry["seq"] == seq]
     return body["responses"]
+
+
+def approved_request(f: dict[str, Any], target: str, scheme: str, port: int) -> str:
+    """The SHA-256 of the one request a replay of `f` may send: its method and path, with the Host header built from
+    the approved target, never from the finding's text. A send the tool hashed to this carried that Host header."""
+    _, sha256 = findings.request_bytes(f["location"]["method"], f["location"]["path"], findings.host_header(target, scheme, port))
+    return sha256
+
+
+def verdict_of(eng: str, kind: str, finding: str) -> dict[str, Any]:
+    (entry,) = [e for e in audit.entries(eng) if e["kind"] == kind and e["data"].get("finding") == finding]
+    return entry
 
 
 def attempts(eng: str, capsys) -> str:
@@ -179,13 +198,23 @@ def test_a_zap_finding_is_confirmed_by_an_independent_replay(engagement, capsys)
     assert got["status"] == "verified" and findings.problems(got) == [], (got["status"], findings.problems(got))
     rep, ver = got["reproduce"], got["verification"]
     assert ver["result"] == "reproduced" and ver["by"] == findings.VERIFIER and ver["evidence_sha256"] == rep["evidence_sha256"]
-    (call,) = replay_calls(eng, "m3-verify")
-    assert rep["chain_seq"] == call["seq"] and call["data"]["status"] == "done" and call["data"]["tool"] == "replay"
-    assert call["data"]["replay_of"]["finding"] == f["id"]
-    responses = responses_of(eng, "m3-verify", call["seq"])
-    assert len(responses) == 3 and all(isinstance(r["status"], int) and 200 <= r["status"] < 300 for r in responses)
-    assert all("content-security-policy" not in [h[0] for h in r["headers"]] for r in responses)
-    assert f"verdict reproduced {f['id']} replay entry {call['seq']}" in attempts(eng, capsys)
+    # Three calls of one send for the finding's one request, each its own chain entry, in ascending order.
+    calls = replay_calls(eng, "m3-verify")
+    assert len(calls) == 3, calls
+    assert all(c["data"]["status"] == "done" and c["data"]["tool"] == "replay" and c["data"]["replay_of"]["finding"] == f["id"] for c in calls)
+    seqs = [c["seq"] for c in calls]
+    assert seqs == sorted(seqs) and rep["chain_seq"] == seqs[-1] and ver["chain_seq"] > seqs[-1]
+    assert [(r["chain_seq"], r["sends"]) for r in rep["replays"]] == [(n, 1) for n in seqs]
+    entry = verdict_of(eng, "finding_replayed", f["id"])
+    assert entry["data"]["replay_entries"] == seqs and entry["data"]["replay_entry"] == seqs[-1]
+    # One request, its Host header the approved target, sent once by each call.
+    sha256 = approved_request(f, "juice-shop.lab.test", "http", 3000)
+    assert [c["data"]["replay_of"]["request_sha256"] for c in calls] == [sha256] * 3
+    for c in calls:
+        (r,) = responses_of(eng, "m3-verify", c["seq"])
+        assert isinstance(r["status"], int) and 200 <= r["status"] < 300 and r["request_sha256"] == sha256, r
+        assert "content-security-policy" not in [h[0] for h in r["headers"]]
+    assert f"verdict reproduced {f['id']} replay entry {seqs[-1]}" in attempts(eng, capsys)
     witnessed(eng, "m3-verify", start_ns, 3000)
 
 
@@ -200,8 +229,11 @@ def test_a_finding_seen_once_is_dropped(engagement, capsys):
     before = len(requests_logged())
     start_ns = time.time_ns()
     assert cli.main(["verify", eng, *keys, "--run-id", "m3-flip", *(x for f in csp for x in ("--finding", f["id"])), "--workers", "1"]) == 0
-    calls = replay_calls(eng, "m3-flip")
-    assert calls and all(c["data"]["status"] == "done" and c["data"]["tool"] == "replay" for c in calls)
+    calls = {c["seq"]: c for c in replay_calls(eng, "m3-flip")}
+    assert calls and all(c["data"]["status"] == "done" and c["data"]["tool"] == "replay" for c in calls.values())
+    # Three calls for each distinct request, and no other call.
+    requests = {c["data"]["replay_of"]["request_sha256"] for c in calls.values()}
+    assert len(calls) == 3 * len(requests), calls
     after = {g["id"]: g for g in findings.collect(eng)}
     log = attempts(eng, capsys)
     for f in csp:
@@ -209,15 +241,26 @@ def test_a_finding_seen_once_is_dropped(engagement, capsys):
         assert got["status"] == "dropped" and findings.problems(got) == [], (got["status"], findings.problems(got))
         rep, ver = got["reproduce"], got["verification"]
         assert ver["result"] == "not_reproduced" and "a content-security-policy header" in ver["reason"]
-        assert ver["evidence_sha256"] == rep["evidence_sha256"]
-        (call,) = [c for c in calls if c["seq"] == rep["chain_seq"]]
-        responses = responses_of(eng, "m3-flip", call["seq"])
-        assert len(responses) == 3 and all("content-security-policy" in [h[0] for h in r["headers"]] for r in responses)
-        assert f"verdict not_reproduced {f['id']} replay entry {call['seq']}" in log
-    # The flip service's own log: only GET or HEAD reached it during the verify, three requests per replay call.
+        mine = [r["chain_seq"] for r in rep["replays"]]
+        assert len(mine) == 3 and mine == sorted(mine) and {r["sends"] for r in rep["replays"]} == {1}
+        assert rep["chain_seq"] == mine[-1] and ver["chain_seq"] > mine[-1]
+        entry = verdict_of(eng, "finding_dropped", f["id"])
+        assert entry["data"]["replay_entries"] == mine and entry["data"]["replay_entry"] == mine[-1]
+        # The drop's evidence is the last replay's, and each replay entry's evidence is its own call's.
+        assert ver["evidence_sha256"] == rep["evidence_sha256"] == calls[mine[-1]]["data"]["evidence_sha256"]
+        assert [r["evidence_sha256"] for r in rep["replays"]] == [calls[n]["data"]["evidence_sha256"] for n in mine]
+        # Each of the three calls sent the request once with the approved target, flip.lab.test, as its Host header,
+        # and its one reply carried the header the baseline saw missing.
+        sha256 = approved_request(f, FLIP, "http", 80)
+        for n in mine:
+            assert calls[n]["data"]["replay_of"]["request_sha256"] == sha256
+            (r,) = responses_of(eng, "m3-flip", n)
+            assert r["request_sha256"] == sha256 and "content-security-policy" in [h[0] for h in r["headers"]], r
+        assert f"verdict not_reproduced {f['id']} replay entry {mine[-1]}" in log
+    # The flip service's own log: only GET or HEAD reached it during the verify, one request per replay call.
     seen = requests_logged()[before:]
     assert {m for m, _ in seen} <= {"GET", "HEAD"}, seen
-    assert len(seen) == 3 * len(calls), seen
+    assert len(seen) == len(calls), seen
     witnessed(eng, "m3-flip", start_ns, 80)
 
 
