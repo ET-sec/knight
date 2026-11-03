@@ -1,0 +1,138 @@
+"""GA-305a exit clauses 1 to 3 on a clean Ubuntu runner: knight tools install shows the consent screen, installs every
+debut tool it can verify on consent, and a scout call then runs on the installed nmap image against the bundled lab.
+
+This is the only test that fetches a tool for real: nmap's tarball and its signature from nmap.org, naabu's module
+through the Go module proxy and checksum database, and, through the image builds, the bases pinned by digest. It runs
+with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstation by an agent.
+
+1. `knight tools install` with no terminal and no `--accept-lock` is the dry run: it prints the consent screen, records
+   nothing, installs nothing and exits 2. The screen lists nmap, naabu, the Zed Attack Proxy (ZAP) and Scrapling, each
+   with its version, official source, license, what its upstream signs, its build folder and the lock hash, which the
+   test reads from the screen.
+2. `knight tools install --accept-lock <that hash>` consents in continuous integration (CI) mode, records one
+   `tool_consent` entry with "how": "flag", then one entry per tool in the tools chain. nmap (OpenPGP signature
+   checked with gpgv against the pinned key) and naabu (Go checksum database) are fetched, verified, built and written
+   to the manifest with the id the Docker daemon gives each image. ZAP and Scrapling have no pinned signer identity
+   yet (spike P3), so the install refuses both at the fetch stage, as the screen already says, and records a
+   `tool_install_failed` entry for each; the command still exits 0.
+3. A scout call (nmap) against the bundled lab, under an engagement of the test's own, runs on the installed image, and
+   its chain holds a `tool_set` entry naming the lock hash before the call starts.
+
+CI mode is what knight ci checks (ci.mode_refusal): GITHUB_EVENT_NAME an accepted event from no fork, a root-owned
+anchor with admin mode off, and, for `--accept-lock`, a process that made no run credential. The lab job does not meet
+them on its own: it installs no anchor (tests/conftest.py `_no_anchor` hides any anchor from every
+test, and one installed on the runner would pin every lab test's home), its pull request event can come from a fork,
+and earlier lab tests in the same pytest process make run credentials. So for the install command alone the test
+sets them as tests/test_supply_consent.py `ci_mode` does: a push event with an empty payload file, the stand-in anchor
+of tests/anchorfix.py pinning this test's home with admin mode off, and an empty list of run credentials made here.
+All three are undone before the scout call, which runs with no anchor, as every lab call does.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+from pathlib import Path
+
+import pytest
+from opabin import needs_opa
+
+import anchorfix
+import livelab
+from knight import audit, cli, credential, lab, paths, run, supply
+
+live = pytest.mark.skipif(
+    os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
+    reason="set KNIGHT_LAB_TESTS=1 with Docker running",
+)
+
+# Each tool the screen lists, in catalog order, with its build folder, license and official source.
+SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
+         ("naabu", "naabu", "MIT", "https://github.com/projectdiscovery/naabu"),
+         ("zap", "zap", "Apache-2.0", "https://github.com/zaproxy/zaproxy"),
+         ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"))
+# The tools this install can verify, and the ones it refuses because Knight pins no identity for their upstream.
+VERIFIED, UNSIGNED = ("nmap", "naabu"), ("zap", "scrapling")
+LOCK_HASH = re.compile(r"^Lock hash: ([0-9a-f]{64})$", re.MULTILINE)
+
+
+def ci_mode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """CI mode as ci.mode_refusal reads it, for one operator command: a push event, an anchor with admin mode off that
+    pins this test's home, and no run credential made in this process."""
+    event = tmp_path / "event.json"
+    event.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home(), admin="false"))
+    monkeypatch.setattr(credential, "_ISSUED", [])
+
+
+@live
+@needs_opa
+def test_a_clean_runner_installs_every_debut_tool_on_consent_and_a_scout_call_runs_on_the_installed_image(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    assert shutil.which("gpgv"), "the runner has no gpgv, which checks nmap's OpenPGP signature"
+    monkeypatch.setattr(cli, "_at_a_terminal", lambda: False)
+
+    # 1. The dry run: the screen, nothing recorded, nothing installed.
+    assert cli.main(["tools", "install"]) == 2
+    out, err = capsys.readouterr()
+    assert "no terminal" in err and "--accept-lock" in err, err
+    for tool, folder, license_name, source in SHOWN:
+        assert f"Official source: {source}" in out and f"License: {license_name}" in out, tool
+        assert f"Build folder: {folder}/" in out, tool
+    assert "You install nmap from nmap.org yourself" in out
+    assert out.count("  Upstream signs: ") == len(SHOWN)
+    found = LOCK_HASH.findall(out)
+    assert len(found) == 1, out
+    lock_hash = found[0]
+    assert supply.tools_entries() == [] and supply.manifest() == {}
+
+    # 2. Consent by the flag in CI mode, then the install from the official sources.
+    with monkeypatch.context() as ci:
+        ci_mode(ci, tmp_path)
+        code = cli.main(["tools", "install", "--accept-lock", lock_hash])
+    out, err = capsys.readouterr()
+    assert code == 0, out + err
+    chain = supply.tools_entries()
+    consent = chain[0]
+    assert consent["kind"] == supply.CONSENT and consent["data"]["how"] == "flag", consent
+    assert consent["data"]["lock_sha256"] == lock_hash
+    assert [t["tool"] for t in consent["data"]["tools"]] == [tool for tool, *_ in SHOWN]
+    results = {e["data"]["tool"]: e for e in chain[1:]}
+    assert len(chain) == 1 + len(SHOWN) and set(results) == {tool for tool, *_ in SHOWN}, chain
+    for tool in VERIFIED:
+        assert results[tool]["kind"] == supply.INSTALLED, results[tool]
+    for tool in UNSIGNED:
+        assert results[tool]["kind"] == supply.INSTALL_FAILED, results[tool]
+        assert results[tool]["data"]["stage"] == "fetch" and "pins no identity" in results[tool]["data"]["reason"]
+    installed = supply.manifest()
+    assert set(installed) == set(VERIFIED)
+    for tool in VERIFIED:
+        row = installed[tool]
+        assert results[tool]["data"] == row.as_dict()
+        # The id the daemon gives the tag now, read with a docker command of the test's own, is the manifest's.
+        seen = livelab.docker("image", "inspect", "--format", "{{.Id}}", row.tag)
+        assert seen.returncode == 0 and seen.stdout.strip() == row.image_id, (row.tag, seen.stderr)
+
+    # 3. A scout call on the installed nmap image, against the bundled lab only, under an engagement of its own.
+    lab.up()
+    eng = livelab.engagement("tools")
+    _, public, verified = livelab.signed(tmp_path, eng)
+    call = {"engagement": eng, "run_id": "installed", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test",
+            "inputs": {"port_profile": "top100"}}
+    result = run.execute(call, verified, public)
+    assert result.status == "done", (result.status, result.reasons)
+    entries = audit.entries(eng)
+    kinds = [e["kind"] for e in entries]
+    assert kinds.count(supply.TOOL_SET) == 1 and kinds.index(supply.TOOL_SET) < kinds.index(audit.CALL_STARTED), kinds
+    tool_set = entries[kinds.index(supply.TOOL_SET)]["data"]
+    assert tool_set["lock_sha256"] == lock_hash
+    assert tool_set["tools"]["nmap"]["image_id"] == installed["nmap"].image_id
+    assert tool_set["tools_chain"] == {"seq": chain[-1]["seq"], "hash": chain[-1]["hash"]}
+    assert any(a["port"] == 3000 and a["state"] == "open" for a in run.assets(eng, "installed"))
+    with capsys.disabled():
+        print(f"\nGA-305a exit: lock {lock_hash[:12]}; installed {', '.join(f'{t} {installed[t].version}' for t in VERIFIED)}; "
+              f"refused {', '.join(UNSIGNED)} (no pinned identity); scout call done with tool_set at seq "
+              f"{entries[kinds.index(supply.TOOL_SET)]['seq']}")
