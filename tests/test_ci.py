@@ -24,7 +24,8 @@ import yaml
 from opabin import needs_opa
 
 import anchorfix
-from knight import anchor, audit, binding, ci as ci_mode, cli, findings, paths, records, report, run, scope, tools
+from conftest import TEST_PASSPHRASE
+from knight import anchor, audit, binding, ci as ci_mode, cli, findings, keystore, paths, records, report, run, scope, tools
 from test_report import NOTES
 from test_run import ZAP_JUICE_SHOP, docker, home, verified  # noqa: F401 - fixtures
 from test_sarif import metadata_only, validator
@@ -819,3 +820,173 @@ def test_the_job_log_carries_no_reason_or_exception_text(verified, home, docker,
         assert reason not in log, (reason, log)
     if case == "exception":
         assert "refuse: RuntimeError" in shown.err, shown.err
+
+
+# --- exit precedence, a shred that fails, a home that holds a key, and the exit criteria end to end -------------------
+
+
+def _paused(real):
+    def execute_many(*args, **kwargs):
+        results = real(*args, **kwargs)
+        results.paused = ci_mode.dispatch.PAUSED
+        return results
+
+    return execute_many
+
+
+def _after_verify(real, then):
+    def verify(engagement, *args, **kwargs):
+        checked = real(engagement, *args, **kwargs)
+        then(engagement, checked)
+        return checked
+
+    return verify
+
+
+def _halt_file(engagement, checked):
+    path = audit.halt_path(engagement)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"engagement": engagement, "reason": "test"}), encoding="utf-8")
+
+
+def _unrecorded(engagement, checked):
+    checked.outcomes[0].result = "unrecorded"
+
+
+def _no_replay_image(folder, root=None, **_):
+    if folder == "replay":
+        raise run.images.ImageError("cannot build replay")
+    return f"knight-{folder}:test"
+
+
+# Each fault, how the test brings it about, and the problem line it gives on stderr.
+FAULTS = {
+    "halt": (lambda m: m.setattr(ci_mode.verifier, "verify", _after_verify(ci_mode.verifier.verify, _halt_file)), "is halted"),
+    "pause": (lambda m: m.setattr(ci_mode.dispatch, "execute_many", _paused(ci_mode.dispatch.execute_many)), "the run paused"),
+    "replay-infrastructure": (lambda m: m.setattr(run.images, "ensure", _no_replay_image), "refused for infra_fatal"),
+    "unrecorded-verdict": (lambda m: m.setattr(ci_mode.verifier, "verify", _after_verify(ci_mode.verifier.verify, _unrecorded)), "could not be recorded"),
+}
+
+
+@needs_opa
+@pytest.mark.parametrize("fault", sorted(FAULTS))
+def test_an_error_exits_1_over_a_finding_that_reaches_fail_on(verified, home, docker, monkeypatch, tmp_path, capsys, fault):
+    # With verified medium findings and --fail-on medium the run exits 2, unless it met a halt, a
+    # pause, an infrastructure failure in the replays or a verdict it could not record: 1 wins over 2.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    inject, problem = FAULTS[fault]
+    inject(monkeypatch)
+    assert ci(verified, write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif", "--fail-on", "medium") == 1
+    err = capsys.readouterr().err
+    assert "problem: " in err and problem in err, err
+
+
+@needs_opa
+@pytest.mark.parametrize("step", ["wrapped-root", "files"])
+def test_a_shred_that_fails_exits_1_and_still_drops_the_keys_in_memory(verified, home, docker, monkeypatch, tmp_path, capsys, step):
+    # A key file that cannot be deleted at job end is named on stderr and exits 1; the run never
+    # says the key was shredded, and every key the process holds is dropped all the same.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    if step == "wrapped-root":
+        monkeypatch.setattr(ci_mode.keystore.FileCustody, "destroy", _raise(OSError("read-only file system")))
+    else:
+        monkeypatch.setattr(ci_mode, "_remove", _raise(OSError("read-only file system")))
+    forgot = []
+    real_forget = records.forget
+    monkeypatch.setattr(ci_mode.records, "forget", lambda: (forgot.append(True), real_forget())[1])
+    assert ci(verified, write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif", "--fail-on", "critical") == 1
+    shown = capsys.readouterr()
+    assert "was not shredded" in shown.err, shown.err
+    assert "shredded" not in shown.out, shown.out
+    assert forgot
+
+
+@needs_opa
+def test_ci_refuses_a_home_where_the_engagement_already_has_a_key(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # An engagement key already kept under passphrase custody in the home belongs to someone
+    # else; knight ci refuses before any call and leaves it as it was.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    keystore.create(ENGAGEMENT, keystore.PassphraseCustody(lambda new: TEST_PASSPHRASE), scope=verified[0])
+    root = records.keys_dir(ENGAGEMENT) / keystore.WRAPPED
+    before = root.read_bytes()
+    out = tmp_path / "knight.sarif"
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, "already has an evidence key")
+    assert root.read_bytes() == before
+
+
+def _zap_high():
+    """The Juice Shop baseline report with the cross-domain alert raised to ZAP's high risk."""
+    doc = json.loads(ZAP_JUICE_SHOP.read_text(encoding="utf-8"))
+    for site in doc["site"]:
+        for alert in site["alerts"]:
+            if alert["pluginid"] == "10098":
+                alert["riskcode"], alert["riskdesc"] = "3", "High (Medium)"
+    return json.dumps(doc).encode("utf-8")
+
+
+@needs_opa
+@pytest.mark.parametrize(("fail_on", "code"), [("high", 2), ("critical", 0)])
+def test_a_verified_high_finding_exits_2_at_high_and_0_at_critical(verified, home, docker, monkeypatch, tmp_path, fail_on, code):
+    # ZAP's highest risk is high, so a verified high finding reaches --fail-on high and never
+    # --fail-on critical.
+    scanning(docker, monkeypatch)
+    docker.stdout = _zap_high()
+    answer(docker, monkeypatch, OPEN)
+    held = at_job_end(monkeypatch, lambda: findings.collect(ENGAGEMENT))
+    assert ci(verified, write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif", "--fail-on", fail_on) == code
+    assert "high" in {f["severity"]["risk"] for f in held["value"] if f["status"] == "verified"}
+
+
+@needs_opa
+def test_one_run_writes_a_fail_an_inconclusive_and_a_refused_result_that_validate(verified, home, docker, monkeypatch, tmp_path):
+    # One knight ci run whose SARIF file holds a verified finding (fail), a finding the replay
+    # could not decide (open, inconclusive) and a call the run loop refused (refused coverage), checked against the
+    # SARIF 2.1.0 schema.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    inner = run.subprocess.run
+    replays = []
+
+    def fake(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/docker" and "-sL" in cmd and docker.resolve_guards and docker.resolve_guards[-1][3] == "scout":
+            # The scout lane's lookup answers a cloud metadata address, which the run loop refuses.
+            docker.calls.append(cmd)
+            return run.subprocess.CompletedProcess(cmd, 0, b'<address addr="169.254.169.254" addrtype="ipv4"/>', b"")
+        done = inner(cmd, **kwargs)
+        if cmd[0] == "/usr/bin/docker" and "knight-replay:test" in cmd:
+            replays.append(cmd)
+            if len(replays) == 1:
+                # The first replay's third reply misses what the criteria look for, so its finding stays undecided.
+                lines = done.stdout.splitlines()
+                last = json.loads(lines[-1])
+                last["headers"] = CLOSED
+                done = run.subprocess.CompletedProcess(cmd, done.returncode, b"\n".join([*lines[:-1], json.dumps(last).encode()]) + b"\n", b"")
+        return done
+
+    monkeypatch.setattr(run.subprocess, "run", fake)
+    out = tmp_path / "knight.sarif"
+    assert ci(verified, write_jobs(tmp_path, ZAP, NAABU), out, "--fail-on", "critical") == 0
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    errors = sorted(validator().iter_errors(doc), key=lambda e: list(e.path))
+    assert not errors, errors[0].message
+    results = doc["runs"][0]["results"]
+    assert any(r["kind"] == "fail" for r in results)
+    assert any(r["kind"] == "open" and r.get("properties", {}).get("verdict_result") == "inconclusive" for r in results)
+    assert any(r["ruleId"] == "knight/coverage/refused" and r["kind"] == "open" for r in results)
+
+
+@needs_opa
+def test_ci_refuses_with_no_anchor_installed_and_makes_no_key(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # With the anchor enforced and none installed, preflight's anchor.require("scan") refuses
+    # before the scope is read: exit 1, no call, and no key file made.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    monkeypatch.setattr(anchor, "ENFORCE", True)
+    out = tmp_path / "knight.sarif"
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, "no root-owned anchor is installed")
+    assert not (home / "kek.file").exists() and not records.keys_dir(ENGAGEMENT).exists()
