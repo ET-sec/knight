@@ -754,6 +754,11 @@ def test_a_web_verdict_with_a_foreign_request_fails():
         doc = finding_2()
         doc["reproduce"]["request"][field] = value
         assert line in findings.problems(doc), field
+    # A POST the schema takes as a request method is no replay's, and that line is the only one: the method is not also
+    # set against the location's, since no replay sends a POST.
+    doc = finding_2()
+    doc["reproduce"]["request"]["method"] = "POST"
+    assert findings.problems(doc) == ["finding.reproduce.request.method: 'POST' is not a method a replay sends (GET, HEAD)"]
     # The hash is of the request the finding was seen with: a HEAD hashed as a HEAD is still another request.
     doc = finding_2()
     loc = doc["location"]
@@ -994,6 +999,12 @@ def test_problems_never_raises_on_a_hand_made_web_finding():
     doc = finding_2()
     doc["location"] = "x"
     assert "finding.location: expected object, found str" in findings.problems(doc)
+    # A location with no method, or a method of another type, gives the schema's line alone.
+    doc = finding_2()
+    del doc["location"]["method"]
+    assert findings.problems(doc) == ["finding.location: missing required field 'method'"]
+    doc["location"]["method"] = 7
+    assert findings.problems(doc) == [f"finding.location.method: 7 is not one of {findings.finding_schema()['properties']['location']['properties']['method']['enum']}"]
 
 
 def test_a_finding_2_lane_that_differs_from_found_by_fails():
