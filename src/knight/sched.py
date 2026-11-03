@@ -16,7 +16,12 @@ call's enqueue number is given the same way. A call's key and rank come from `di
 read from its call document, which are the dispatcher's own and the only definitions of either; a call's class and
 cost are its row's, set at admission. A call handed back keeps its enqueue number, so it keeps its place.
 
-An assignment not yet handed to a worker goes back to its place when its engagement is held, when a worker of its
+`set_held` also takes the submissions parked: their waiting calls are left out of the snapshot, so nothing of
+them starts or is recorded, while the other submissions of their engagement go on (pump.py parks the batches beside
+one whose run is pausing, before that batch ends and its engagement is held).
+
+An assignment not yet handed to a worker goes back to its place when its engagement is held or its submission parked,
+when a worker of its
 submission gives up (`pick_for`'s `give_up`), and when the submission's batch is over (`ended`), which also forgets
 the submission's waiting calls: they stay queued in queue.db for the next time the submission is added. A call
 handed out is counted as running until `finished` or `gave_back` names it.
@@ -155,6 +160,7 @@ class Scheduler:
         # The calls started and not yet finished or given back: assigned, handed out or taken.
         self._running: dict[str, decide.Running] = {}
         self._held: frozenset[str] = frozenset()
+        self._parked: frozenset[str] = frozenset()
         self._credits = decide.Credits()
         self._last: decide.Decision | None = None
         self._ticked = clock()
@@ -261,17 +267,18 @@ class Scheduler:
             self._unassign(call_id)
             self._tick()
 
-    def set_held(self, engagements: Iterable[str]) -> None:
-        """The engagements that may start nothing. Their assignments not yet handed out go back to their places. An
-        engagement held because a record could not be written stays so until `engagements` leaves it out."""
-        held = frozenset(engagements)
+    def set_held(self, engagements: Iterable[str], parked: Iterable[str] = ()) -> None:
+        """The engagements that may start nothing, and the submissions `parked`, which may start nothing while the
+        rest of their engagement goes on. Their assignments not yet handed out go back to their places. An engagement
+        held because a record could not be written stays so until `engagements` leaves it out."""
+        held, parked = frozenset(engagements), frozenset(parked)
         with self._cond:
-            if held == self._held:
+            if held == self._held and parked == self._parked:
                 return
-            self._held = held
+            self._held, self._parked = held, parked
             self._unwritten &= held
-            for sub in self._subs.values():
-                if sub.engagement in held:
+            for sub_id, sub in self._subs.items():
+                if sub.engagement in held or sub_id in parked:
                     while sub.assigned:
                         self._unassign(sub.assigned.popleft())
             self._tick()
@@ -295,7 +302,8 @@ class Scheduler:
 
     def _snapshot(self) -> decide.Snapshot:
         held = frozenset(self._engagements[e] for e in self._held if e in self._engagements)
-        waiting = [self._items[c] for sub in self._subs.values() for c in sub.waiting]
+        waiting = [self._items[c] for sub_id, sub in self._subs.items() if sub_id not in self._parked
+                   for c in sub.waiting]
         return decide.Snapshot(slots=self.slots, items=tuple(sorted(waiting, key=lambda item: item.enq)),
                                running=tuple(self._running.values()), held=held, credits=self._credits)
 

@@ -180,9 +180,14 @@ class Pump:
                    "continue takes it up again")
 
     def sync_held(self) -> None:
-        """Tell the scheduler which engagements are held now, so it assigns no call of one."""
+        """Tell the scheduler which engagements are held now, so it assigns no call of one, and which batches are
+        parked beside one whose run is pausing, so it assigns none of theirs before that batch ends and the
+        engagement is held."""
         with self._syncing:
-            self.sched.set_held(self.holds.snapshot())
+            with self._lock:
+                pausing = self._pausing.copy()
+                parked = {s for s, e in self._live.items() if any(e == pe and s != ps for pe, ps in pausing)}
+            self.sched.set_held(self.holds.snapshot(), parked)
 
     def held(self, engagement: str) -> bool:
         """Whether `engagement` is held: by a hold in memory, or by a halt or a close on disk, which this holds as
@@ -417,6 +422,8 @@ class Pump:
                     with self._lock:
                         paused_here.append(why)
                         self._pausing.add((sub.engagement, sub.sub_id))
+                    # Before this call's slot frees and the scheduler ticks again, so no call beside it starts.
+                    self.sync_held()
             try:
                 self._answer(ids[n], result)
             except Exception as exc:

@@ -904,8 +904,8 @@ def test_knightd_tells_the_scheduler_which_engagements_are_held_on_each_poll(mon
     told: list[frozenset[str]] = []
     with kf.running() as daemon:
         given = daemon.pump.sched.set_held
-        monkeypatch.setattr(daemon.pump.sched, "set_held", lambda engagements: (told.append(frozenset(engagements)),
-                                                                                 given(engagements)))
+        monkeypatch.setattr(daemon.pump.sched, "set_held", lambda engagements, parked=(): (
+            told.append(frozenset(engagements)), given(engagements, parked)))
         found = kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": ENG}, kf.control_path(), 10)
         assert found["refused"] == []
         assert told == []
@@ -1070,3 +1070,34 @@ def test_a_batch_beside_a_decoy_that_picks_while_the_stop_is_written_starts_noth
     assert starts.targets() == ["b0.lab.test", "lure.lab.test"]
     rows = by_id(stored())
     assert [rows[i].state for i in b] == ["done", "refused", "refused"]
+
+
+def test_a_call_beside_an_injection_pause_gets_no_dispatch_entry_and_no_slot_while_the_pausing_batch_runs(
+        monkeypatch, signed):
+    """Once a batch's run is paused as likely injection, the scheduler starts no call of another batch of the same
+    engagement: no dispatch entry names one, and none holds a slot, while the batch that paused still runs. Failed
+    before its change: y2 got a dispatch entry after the injection_suspected entry and held a slot."""
+    starts = stub(monkeypatch, Gated(gated=("slow.lab.test", "y1.lab.test"),
+                                     refused=("offscope.lab.test", "excluded.lab.test", "0x0a000001")))
+    beside = [call("y1.lab.test", rank=1, run_id="r2"), call("y2.lab.test", rank=2, run_id="r2")]
+    paused = [call(target, rank=n + 1) for n, target in enumerate(
+        ["slow.lab.test", "offscope.lab.test", "excluded.lab.test", "0x0a000001", "a.lab.test"])]
+    with kf.running() as daemon:
+        later = submitted(signed, beside, workers=1)["admitted"]
+        wait_for(lambda: starts.running_targets() == {"y1.lab.test"}, seconds=10, what="y1 running")
+        first = submitted(signed, paused, workers=2, per_target=1)["admitted"]
+        wait_for(lambda: daemon.commit.counts(ENG)["refused"] == 4, seconds=10, what="the pause and its refusals")
+        suspected = next(e["seq"] for e in audit.entries(ENG) if e["kind"] == "injection_suspected")
+        starts.open("y1.lab.test")
+        wait_for(lambda: by_id(stored())[later[0]].state == "done", seconds=10, what="y1 to finish")
+        time.sleep(0.5)
+        assert by_id(stored())[first[0]].state != "done"
+        dispatched = [e["data"]["call_id"] for e in audit.entries(ENG)
+                      if e["kind"] == commitsvc.SCHED and e["data"].get("op") == "dispatch" and e["seq"] > suspected]
+        assert later[1] not in dispatched
+        assert later[1] not in {r.call_id for r in daemon.pump.sched.snapshot().running}
+        starts.open("slow.lab.test")
+        wait_for(lambda: by_id(stored())[first[0]].state == "done", seconds=10, what="the batch that paused to end")
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.INJECTION_SUSPECTED, seconds=10, what="the hold")
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(lambda: by_id(stored())[later[1]].state == "done", seconds=10, what="y2 after continue")

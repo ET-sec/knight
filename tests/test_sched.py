@@ -323,3 +323,29 @@ def test_a_rank_a_client_that_is_not_the_operator_sent_is_treated_as_absent(cloc
                 scheduler.finished(sub_rows[n].call_id)
                 break
     assert order == [operator_rows[1].call_id, operator_rows[0].call_id, *(r.call_id for r in loop_rows)]
+
+
+def test_a_parked_submission_starts_nothing_and_the_rest_of_its_engagement_goes_on(clock):
+    # The pump parks the batches beside a pausing one, by what this scheduler offers.
+    scheduler = sched.Scheduler(2, clock)
+    pausing, beside = submission("eng-a", workers=1), submission("eng-a")
+    pausing_rows = rows(pausing, [call("h1.test"), call("h2.test")])
+    beside_rows = rows(beside, [call("h3.test"), call("h4.test")])
+    scheduler.add(pausing, pausing_rows)
+    scheduler.add(beside, beside_rows)
+    # One slot each: the pausing submission runs one call at a time, and the beside one has the other slot.
+    assert {r.call_id for r in scheduler.snapshot().running} == {pausing_rows[0].call_id, beside_rows[0].call_id}
+    scheduler.set_held((), {beside.sub_id})
+    # Its assignment went back and its calls are out of the snapshot, so it starts nothing.
+    assert now(scheduler, beside) is None
+    snapshot = scheduler.snapshot()
+    assert {r.call_id for r in snapshot.running} == {pausing_rows[0].call_id}
+    assert [i.call_id for i in snapshot.items] == [pausing_rows[1].call_id]
+    # The pausing submission goes on: its next call starts once its first ends.
+    assert now(scheduler, pausing) == 0
+    scheduler.took(pausing_rows[0].call_id)
+    scheduler.finished(pausing_rows[0].call_id)
+    assert now(scheduler, pausing) == 1
+    assert now(scheduler, beside) is None
+    scheduler.set_held(())
+    assert now(scheduler, beside) == 0
