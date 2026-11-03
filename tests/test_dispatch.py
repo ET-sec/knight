@@ -1379,6 +1379,33 @@ def test_on_died_is_told_why_a_worker_died_and_one_that_raises_is_ignored(monkey
     assert [r.reasons for r in results] == [["not run: the dispatcher stopped (RuntimeError: the drill's take fails)"]] * 2
 
 
+def test_a_lane_the_caller_says_is_stopped_is_refused_and_the_caller_is_told_of_a_stop_before_it_is_written(monkeypatch, home):
+    # Failed before its change, as execute_many took no `lane_stop` argument.
+    events: list = []
+    outside = {"web": "lane web stopped: a batch beside this one reached a flagged decoy"}
+
+    def execute(c, *args, **kwargs):
+        if c["lane"] == "recon":
+            # A stop the caller learns of while the call starts reaches the lane's own last check.
+            outside["recon"] = "lane recon stopped: a batch beside this one reached a flagged decoy"
+        events.append(("start", c["run_id"], kwargs["lane_stopped"]()))
+        return Recorder(decoys={"lure.lab.test"})(c)
+
+    def told(lane, why):
+        events.append(("told", lane, why, [e["kind"] for e in audit.read("lab-001")].count("lane_stopped")))
+
+    monkeypatch.setattr(run, "execute", execute)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: events.append(("sweep", lane)) or [])
+    calls = [ranked("a.lab.test", 0, rank=1, lane="web"), ranked("lure.lab.test", 1, rank=2), ranked("b.lab.test", 2, rank=3), ranked("c.lab.test", 3, rank=4, lane="recon")]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1, lane_stop=outside.get, on_lane_stop=told)
+    stopped = "lane scout stopped: call 1 reached a flagged decoy (lure.lab.test)"
+    # Told once the lane is stopped here and before the containers are swept and the entry is written.
+    assert events == [("start", "r1", None), ("told", "scout", stopped, 0), ("sweep", "scout"), ("start", "r3", outside["recon"])]
+    assert results[0].status == "refused" and results[0].reasons == [outside["web"]]
+    assert results[0].failure_class == failure.of({"lane_stopped": True})
+    assert results[2].status == "refused" and results[2].reasons == [stopped]
+
+
 # A picked call that had to wait for its target's slot goes through the 2.3 round fixes as any taken call does: it
 # reads its lane stop once it holds the slot, then asks the hold again. A correct scheduler never lets this happen;
 # the target's slot is the backstop.

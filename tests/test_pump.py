@@ -984,3 +984,89 @@ def test_a_lease_that_raises_frees_its_slot_and_the_batch_ends_held_dispatch_fai
         assert _operator("continue", presence="terminal")["refused"] == []
         wait_for(finished(daemon, 2), seconds=10, what="both calls after continue")
     assert starts.ids() == admitted
+
+
+class Sequenced(Gated):
+    """Gated, noting for each call it starts the seq of the newest chain entry at that moment, so a test can tell
+    whether a call started after an entry was written."""
+
+    def __init__(self, **more: Any) -> None:
+        super().__init__(**more)
+        self.at: list[tuple[str, int]] = []
+
+    def __call__(self, c: dict[str, Any], *args: Any, **kwargs: Any) -> run.Result:
+        newest = audit.entries(ENG)[-1]["seq"]
+        with self.lock:
+            self.at.append((c["target"], newest))
+        return super().__call__(c, *args, **kwargs)
+
+
+def _lane_stop_seq() -> int:
+    (seq,) = [e["seq"] for e in audit.entries(ENG) if e["kind"] == "lane_stopped"]
+    return seq
+
+
+def test_a_decoy_in_one_batch_stops_its_lane_in_a_batch_beside_it(monkeypatch, signed):
+    """The case: batch B holds b0 open in the scout lane
+    while batch A, of the same engagement, reaches a decoy in that lane. B's later scout calls never start; each is
+    refused for the lane."""
+    kf.scheduler_slots(3)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: ["c1"])
+    starts = stub(monkeypatch, Sequenced(gated=("b0.lab.test",), decoys=("lure.lab.test",)))
+    with kf.running() as daemon:
+        answers: dict[str, list[str]] = {}
+        real = daemon.commit.finish
+
+        def finish(call_id: str, result: Any, outcome_seq: int | None = None) -> bool:
+            answers[call_id] = list(result.reasons)
+            return real(call_id, result, outcome_seq)
+
+        monkeypatch.setattr(daemon.commit, "finish", finish)
+        b = submitted(signed, [call(f"b{n}.lab.test", rank=n + 1) for n in range(3)], workers=1)["admitted"]
+        wait_for(lambda: "b0.lab.test" in starts.targets(), seconds=10, what="b0")
+        submitted(signed, [call("lure.lab.test", rank=1)], workers=1)
+        wait_for(lambda: "lane_stopped" in kinds(), seconds=10, what="the lane stop")
+        starts.open()
+        wait_for(finished(daemon, 4), seconds=10, what="every call")
+    assert starts.targets() == ["b0.lab.test", "lure.lab.test"]
+    rows = by_id(stored())
+    stopped = "lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"
+    assert [rows[i].state for i in b] == ["done", "refused", "refused"]
+    assert [rows[i].lease_count for i in b[1:]] == [1, 1]
+    assert [answers[i] for i in b[1:]] == [[stopped], [stopped]]
+
+
+def test_a_batch_beside_a_decoy_that_picks_while_the_stop_is_written_starts_nothing_in_the_lane(monkeypatch, signed):
+    """The 2e criterion for KN-ISO-05: a sibling batch races the stop. Batch B's worker is let go to pick its next
+    scout call while batch A's lane stop is being written (its container sweep waits for B's call to start or be
+    answered), and no call of the lane starts at a chain seq after the lane_stopped entry, or at all once the stop is
+    decided."""
+    kf.scheduler_slots(3)
+    starts = stub(monkeypatch, Sequenced(gated=("b0.lab.test",), decoys=("lure.lab.test",)))
+    b: list[str] = []
+    swept: list[bool] = []
+
+    def stop_containers(engagement: str, lane: str | None = None) -> list[str]:
+        # The stop is decided; B's worker finishes b0 and picks b1 now, while the stop is written.
+        starts.open("b0.lab.test")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if "b1.lab.test" in starts.targets() or by_id(stored())[b[1]].state in queuestore.FINAL:
+                swept.append(True)
+                break
+            time.sleep(0.01)
+        return ["c1"]
+
+    monkeypatch.setattr(audit, "stop_containers", stop_containers)
+    with kf.running() as daemon:
+        b.extend(submitted(signed, [call(f"b{n}.lab.test", rank=n + 1) for n in range(3)], workers=1)["admitted"])
+        wait_for(lambda: "b0.lab.test" in starts.targets(), seconds=10, what="b0")
+        submitted(signed, [call("lure.lab.test", rank=1)], workers=1)
+        wait_for(finished(daemon, 4), seconds=20, what="every call")
+    assert swept == [True], "B's worker never picked while the stop was written"
+    stop = _lane_stop_seq()
+    late = [(target, seq) for target, seq in starts.at if seq >= stop]
+    assert late == [], f"lane calls started after the lane_stopped entry at seq {stop}: {late}"
+    assert starts.targets() == ["b0.lab.test", "lure.lab.test"]
+    rows = by_id(stored())
+    assert [rows[i].state for i in b] == ["done", "refused", "refused"]

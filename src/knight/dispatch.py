@@ -87,7 +87,7 @@ its guard is removed, its lease goes with the process, and knight reconcile
 closes its start. Knight makes no process group of its own for the docker
 commands it runs, so a signal sent to Knight alone never reaches a tool.
 
-A caller that keeps its own queue (knightd) can hand the batch six more
+A caller that keeps its own queue (knightd) can hand the batch eight more
 things, each optional, and with none of them the run goes as described
 above. `call_ids` gives each call the id it runs under, in place of the one
 its lane would mint. `hold` is asked by each worker before it takes its next
@@ -114,7 +114,16 @@ again after a wait for that slot, the decoy stop, the pause count and
 `on_result`. So a call picked in a lane a decoy stopped is refused for the
 lane and never run. `on_died` is told why, each time a worker dies, once
 the death stops every worker, so a caller whose `pick` blocks may stop
-blocking; one that raises is ignored.
+blocking; one that raises is ignored. `lane_stop` is the caller's own
+stop for a lane, read after the batch's own wherever a call reads its lane
+stop (after `on_take`, once its target's slot is held, and in the lane up
+to the tool's start): a call in a lane it names is refused for that lane,
+as for a decoy this batch reached, and never run. `on_lane_stop` is told
+the lane and why each time a decoy stops a lane here, once the batch's
+own stop is set and before its containers are swept and the
+`lane_stopped` entry is written; one that raises stops every worker after
+the sweep and the entry. So a caller running batches side by side can
+stop the lane in each of them before the entry is in the chain.
 
 This is the solo form of the team mode design, where runners on many
 machines pull jobs from one Postgres queue ordered by priority
@@ -197,6 +206,8 @@ def execute_many(
     on_result: Callable[[int, run.Result | osint.Result], None] | None = None,
     pick: Callable[[], int | None] | None = None,
     on_died: Callable[[str], None] | None = None,
+    lane_stop: Callable[[str], str | None] | None = None,
+    on_lane_stop: Callable[[str, str], None] | None = None,
 ) -> Results:
     """Run every call in priority order; results come back in the order the calls were given.
 
@@ -209,7 +220,8 @@ def execute_many(
     worker until it returns, an interrupt included, and one asked again by a call holding its slot keeps that slot
     until it returns. `on_result` is told of a call handed back (`HeldBack`) as of any other. `pick`, when given,
     names the place of the call each worker takes next in place of the rank order, or None to take no more (module
-    docstring). `on_died` is told why each worker that dies died. With all six None the run is the one it always was.
+    docstring). `on_died` is told why each worker that dies died. `lane_stop` and `on_lane_stop` carry a lane stop between
+    the caller's batches (module docstring). With all eight None the run is the one it always was.
     """
     if not 1 <= workers <= MAX_WORKERS:
         raise run.RunError(f"workers must be 1 to {MAX_WORKERS}")
@@ -257,7 +269,9 @@ def execute_many(
     def lane_stopped(lane: str) -> Callable[[], str | None]:
         def why() -> str | None:
             with guard:
-                return stopped.get(lane)
+                here = stopped.get(lane)
+            # A stop the caller holds for the lane, read outside the guard, counts as this run's own.
+            return here if here is not None or lane_stop is None else lane_stop(lane)
 
         return why
 
@@ -355,9 +369,20 @@ def execute_many(
         with guard:
             if lane in stopped:
                 return
-            stopped[lane] = f"lane {lane} stopped: call {n} reached a flagged decoy ({result.call.get('target')})"
-        if not engagement:
-            return
+            why = stopped[lane] = f"lane {lane} stopped: call {n} reached a flagged decoy ({result.call.get('target')})"
+        told: Exception | None = None
+        if on_lane_stop is not None:
+            # Told before the sweep and the entry, so every batch the caller runs reads the stop before it is written.
+            try:
+                on_lane_stop(lane, why)
+            except Exception as exc:  # noqa: BLE001 - the sweep and the entry come first; the worker dies after them
+                told = exc
+        if engagement:
+            sweep(lane, n, result)
+        if told is not None:
+            raise told
+
+    def sweep(lane: str, n: int, result: run.Result | osint.Result) -> None:
         try:
             killed = audit.stop_containers(engagement, lane)
             # The sweep never raises; each daemon it did not reach is said here, so a stop that killed nothing on a
@@ -458,6 +483,9 @@ def execute_many(
                 on_take(n)
                 with guard:
                     why, mark = stop_for(lane)
+            if why is None and lane_stop is not None:
+                # The caller's stop for the lane, outside the guard, since the caller takes its own lock to read it.
+                why, mark = lane_stop(lane), "lane_stopped"
             if why is not None:
                 answer = results[n] = refused(calls[n], why, **{mark: True})
                 if on_result is not None:
