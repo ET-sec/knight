@@ -353,12 +353,12 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False) -> 
     auth = verified.get("authorization")
     if not isinstance(auth, dict):
         raise ScopeError(f"{scope_path} has no authorization block")
-    _check_passkey(scope_path, verified, read_only)
+    _check_passkey(scope_path, verified, read_only, public_key_path)
     auth["signature_verified"] = True
     return verified
 
 
-def _check_passkey(scope_path: Path, scope: dict[str, Any], read_only: bool = False) -> None:
+def _check_passkey(scope_path: Path, scope: dict[str, Any], read_only: bool = False, public_key_path: Path | None = None) -> None:
     """The passkey half of verify. A scope with no approvers and no pin passes untouched. With `read_only`, each write
     is replaced by the read that decides whether it would write, in the same place."""
     extra = passkey_path(scope_path)
@@ -402,7 +402,8 @@ def _check_passkey(scope_path: Path, scope: dict[str, Any], read_only: bool = Fa
         raise ScopeError(f"{scope_path}: the audit chain does not verify: it holds bytes that are not UTF-8 text: {exc}") from exc
     if missing:
         raise Unrecorded(f"{scope_path}: engagement {engagement} has not recorded {'; '.join(missing)}, and a read only "
-                         f"verify writes nothing; run {RECORDS} {scope_path} --pub <public key> once to record it")
+                         f"verify writes nothing; run {RECORDS} {scope_path} --pub {public_key_path or '<public key>'} "
+                         "once to record it")
 
 
 def add_approver(scope_path: Path, entry: dict[str, Any]) -> str:

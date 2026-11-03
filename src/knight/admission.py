@@ -12,7 +12,10 @@
    `run.execute` as the call's approval, as `knight run --calls` does.
 3. A call whose profile replays a finding (`needs_reader`): its finding is sealed, and knightd holds no passphrase.
 4. The engagement: closed (`closed`) or halted (`halted`), then the signed window (`window_closed`).
-5. The scope: `scope.verify` on the paths sent, and the scope names the calls' engagement (`scope_invalid`).
+5. The scope: `scope.verify` on the paths sent, read only, and the scope names the calls' engagement
+   (`scope_invalid`). A scope that verifies and still needs its passkey pin, its fresh engagement note or its
+   passkey settings written is `scope_unrecorded`: knightd writes none of them, and the refusal names the
+   foreground command that does, `knight scope verify`.
 6. The engagement's queue cap (`queue_cap`): its unfinished calls and these past `queue_cap()`. The commit service
    checks it again inside the transaction that inserts the rows, so two submissions cannot pass it together.
 
@@ -162,6 +165,7 @@ class Check:
         self.engagement: str | None = None
         self.verified: dict[str, Any] | None = None
         self.scope_error: str | None = None
+        self.unrecorded: str | None = None
         self.sha = payload_sha256([])
 
     def answer(self, refusals: list[Refusal]) -> dict[str, Any]:
@@ -236,10 +240,25 @@ class Check:
         return Path(req["scope"]), Path(req["pub"])
 
     def _verify(self, scope_path: Path, pub_path: Path) -> None:
+        """Verify the scope read only, once closed is known not to stop it. A closed engagement takes no entry, so its
+        scope is not read; a halted one is refused `halted` whatever its scope says, and its scope is still verified,
+        read only, so that refusal may go in the chain it verified for."""
+        if self.engagement is not None and self._closed(self.engagement):
+            return
         try:
-            self.verified = scope.verify(scope_path, pub_path)
+            self.verified = scope.verify(scope_path, pub_path, read_only=True)
+        except scope.Unrecorded as exc:
+            self.unrecorded = str(exc)
         except (scope.ScopeError, OSError, ValueError) as exc:
             self.scope_error = str(exc)
+
+    @staticmethod
+    def _closed(engagement: str) -> bool:
+        try:
+            return audit.closed_path(engagement).exists()
+        except audit.AuditError:
+            # The engagement check refuses it by name.
+            return True
 
     def call_refusals(self) -> tuple[list[dict[str, Any]], list[Refusal]]:
         kept: list[dict[str, Any]] = []
@@ -273,6 +292,9 @@ class Check:
         return None
 
     def scope_refusal(self, engagement: str) -> Refusal | None:
+        if self.unrecorded is not None:
+            return Refusal("scope_unrecorded", f"{self.unrecorded}; knightd verifies scopes read only, so submit again "
+                           "once it is recorded")
         if self.verified is None:
             return Refusal("scope_invalid", f"the scope does not verify: {self.scope_error}")
         named = self.verified.get("engagement")

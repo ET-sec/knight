@@ -27,7 +27,7 @@ from typing import Any
 
 import pytest
 
-from knight import knightd, paths, queuestore, scope
+from knight import knightd, passkey, paths, queuestore, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -114,6 +114,22 @@ def signed_scope(folder: Path) -> tuple[Path, Path]:
     private, public = folder / "op.key", folder / "op.pub"
     scope.generate_key(private, public)
     scope.sign(path, private)
+    return path, public
+
+
+def unpinned_passkey_scope(folder: Path) -> tuple[Path, Path]:
+    """The lab scope with one passkey approver, signed with the key file and the passkey, and its pin dropped since, as
+    for a scope signed on another machine: the next verify that writes pins it, and a read only one refuses it."""
+    from softauth import SoftAuthenticator
+
+    auth = SoftAuthenticator()
+    path = folder / "lab.yaml"
+    shutil.copy(EXAMPLE, path)
+    private, public = folder / "op.key", folder / "op.pub"
+    scope.generate_key(private, public)
+    scope.add_approver(path, auth.approver("laptop"))
+    scope.sign(path, private, auth.signer())
+    passkey.write_pin(ENGAGEMENT, [])
     return path, public
 
 

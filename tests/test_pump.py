@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import audit, control, dispatch, paths, pump, queuestore, run
+from knight import audit, control, dispatch, passkey, paths, pump, queuestore, run, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -388,3 +388,32 @@ def test_a_closed_engagement_is_held_halted_and_its_submission_not_taken(monkeyp
         assert starts.count == 0
         assert daemon.holds.reason(ENG) == pump.HALTED
         assert daemon.commit.counts(ENG)["queued"] == 2
+
+
+def _submission(signed: tuple[Path, Path]) -> queuestore.Submission:
+    return queuestore.Submission(sub_id="s" * 32, engagement=ENG, run_ids=("r1",), scope_path=str(signed[0]),
+                                 pub_path=str(signed[1]), batch_path=None, workers=1, per_target=1,
+                                 client_kind="operator", payload_sha256="0" * 64, admitted_at="")
+
+
+def test_the_pump_verifies_read_only_and_holds_a_scope_that_needs_a_write_scope_unrecorded(tmp_path, capsys):
+    signed = kf.unpinned_passkey_scope(tmp_path)
+    chain = audit.read_text(ENG)
+    holds = control.Holds()
+    runner = pump.Pump(None, holds)  # type: ignore[arg-type]  # _setup never asks the commit service
+    assert runner._setup(_submission(signed)) is None
+    assert holds.reason(ENG) == "scope_unrecorded" and "knight scope verify" in capsys.readouterr().err
+    assert passkey.pinned(ENG) is None and audit.read_text(ENG) == chain
+
+
+def test_the_pump_checks_a_halt_before_it_verifies_the_scope(tmp_path, monkeypatch):
+    signed = kf.signed_scope(tmp_path)
+    asked: list[Any] = []
+    monkeypatch.setattr(scope, "verify", lambda *a, **k: asked.append(k))
+    halt = audit.halt_path(ENG)
+    paths.private_dir(halt.parent)
+    halt.write_text("{}", encoding="utf-8")
+    holds = control.Holds()
+    runner = pump.Pump(None, holds)  # type: ignore[arg-type]
+    assert runner._setup(_submission(signed)) is None
+    assert holds.reason(ENG) == "halted" and asked == []

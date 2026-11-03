@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, audit, commitsvc, dispatch, gate, osint, paths, queuestore, run
+from knight import admission, audit, cli, commitsvc, dispatch, gate, osint, passkey, paths, queuestore, run, scope
 from knight.commitsvc import CommitService
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
@@ -298,3 +298,50 @@ def test_admission_never_asks_the_gate(service, signed, monkeypatch):
     outside = kf.calls(1)
     outside[0]["target"] = "www.example.com"
     assert admission.submit(request(signed, outside), CLIENT, service)["refused"] == []
+
+
+def _pin_and_chain() -> tuple[bytes | None, str | None]:
+    pin = passkey.pin_path()
+    return (pin.read_bytes() if pin.exists() else None), audit.read_text(kf.ENGAGEMENT)
+
+
+def test_a_scope_that_would_write_its_pin_is_refused_scope_unrecorded_until_the_foreground_verify(service, tmp_path):
+    signed = kf.unpinned_passkey_scope(tmp_path)
+    before = _pin_and_chain()
+    found = admission.submit(request(signed, kf.calls(3)), CLIENT, service)
+    assert codes(found) == ["scope_unrecorded"] and found["admitted"] == [] and stored() == []
+    assert f"knight scope verify {signed[0]} --pub {signed[1]}" in found["refused"][0]["reason"]
+    # knightd wrote no pin and no chain entry, its refusal's included.
+    assert _pin_and_chain() == before and passkey.pinned(kf.ENGAGEMENT) is None
+    assert cli.main(["scope", "verify", str(signed[0]), "--pub", str(signed[1])]) == 0
+    assert passkey.pinned(kf.ENGAGEMENT) is not None
+    found = admission.submit(request(signed, kf.calls(3)), CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 3
+
+
+def test_closed_and_halted_are_checked_before_the_scope_is_verified(service, tmp_path, monkeypatch):
+    signed = kf.unpinned_passkey_scope(tmp_path)
+    asked: list[dict[str, Any]] = []
+    real = scope.verify
+
+    def spy(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        asked.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(scope, "verify", spy)
+    # Halted wins over a scope that would need a write; the scope is still verified, read only, so the refusal may be
+    # recorded in the chain it verified for.
+    halt = audit.halt_path(kf.ENGAGEMENT)
+    paths.private_dir(halt.parent)
+    halt.write_text("{}", encoding="utf-8")
+    found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+    assert codes(found) == ["halted"] and asked == [{"read_only": True}]
+    halt.unlink()
+    # A closed engagement takes no entry, so its scope is not even read.
+    asked.clear()
+    closed = audit.closed_path(kf.ENGAGEMENT)
+    paths.private_dir(closed.parent)
+    closed.write_text("", encoding="utf-8")
+    found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+    assert codes(found) == ["closed"] and asked == []
+    assert passkey.pinned(kf.ENGAGEMENT) is None and stored() == []

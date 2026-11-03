@@ -6,7 +6,7 @@ those whose engagement is not held and whose `sched` admit entry is in the chain
 so the rows of every other one read as waiting behind it.
 
 For a submission the pump does what `knight run --calls` does before its batch: it verifies the scope again from the
-path stored at admission, loads its batch approval when it has one, builds one `authorize.Prover` and the same
+path stored at admission, read only, as each renewal's `recheck` does too, loads its batch approval when it has one, builds one `authorize.Prover` and the same
 `recheck`, and calls `dispatch.execute_many` with the submission's queued calls, its workers and its per-target
 limit. So rank order, the target slots, the run credential, the decoy lane stop and the injection pause are the
 dispatcher's own code, run as it runs for `knight run --calls`. It hands the dispatcher four more things:
@@ -30,8 +30,9 @@ continue refuses while the halt stands; once `knight resume` lifts it, continue 
 A row the batch never took stays queued with its document, for the next knightd or the next turn of the pump. A
 hook that raises stops every worker (the dispatcher fails closed); the pump then finishes, as the dispatcher answered
 them, the rows it had leased, and holds the engagement (`dispatch_failed`) so it is not taken up again until the
-operator continues it. A scope that no longer verifies, or a batch approval or prover that cannot be had, holds the
-engagement too (`scope_invalid`, `setup_failed`), with every row left queued. These holds live in memory and are
+operator continues it. A scope that no longer verifies, a scope that needs passkey state written (which knightd never
+writes; `knight scope verify` in the foreground does), or a batch approval or prover that cannot be had, holds the
+engagement too (`scope_invalid`, `scope_unrecorded`, `setup_failed`), with every row left queued. These holds live in memory and are
 named in run/knightd.log; knight status, which reads only files, does not show them. Continue lets them go as it
 lets a pause go.
 
@@ -59,6 +60,7 @@ HOLD_SECONDS: float = 0.1
 POLL_SECONDS: float = 0.25
 # The reasons the pump holds an engagement itself.
 SCOPE_INVALID = "scope_invalid"
+SCOPE_UNRECORDED = "scope_unrecorded"
 SETUP_FAILED = "setup_failed"
 DISPATCH_FAILED = "dispatch_failed"
 HALTED = "halted"
@@ -139,12 +141,18 @@ class Pump:
 
     def _setup(self, sub: Submission) -> tuple[dict[str, Any], dict[str, Any] | None, authorize.Prover] | None:
         """The verified scope, the batch approval and the prover for `sub`; None, holding its engagement, when one
-        cannot be had."""
+        cannot be had. A halt or a close is read before the scope, and the scope is verified read only: knightd writes
+        no passkey state, so a scope that needs some written holds the engagement `scope_unrecorded`."""
+        if self.held(sub.engagement):
+            return None
         scope_path, pub = Path(sub.scope_path), Path(sub.pub_path)
         try:
-            verified = scope.verify(scope_path, pub)
+            verified = scope.verify(scope_path, pub, read_only=True)
             if verified.get("engagement") != sub.engagement:
                 raise scope.ScopeError(f"the scope is now for engagement {verified.get('engagement')}")
+        except scope.Unrecorded as exc:
+            self._hold(sub, SCOPE_UNRECORDED, f"the scope of submission {sub.sub_id} cannot be used yet ({exc})")
+            return None
         except Exception as exc:  # noqa: BLE001 - whatever stops the scope verifying holds the engagement
             self._hold(sub, SCOPE_INVALID, f"the scope of submission {sub.sub_id} does not verify again ({exc})")
             return None
@@ -228,7 +236,7 @@ class Pump:
                 workers=sub.workers,
                 per_target=sub.per_target,
                 # As knight run --calls: each renewal verifies the scope file again and checks any owner proof due.
-                recheck=lambda: prover.recheck(scope.verify(scope_path, pub)),
+                recheck=lambda: prover.recheck(scope.verify(scope_path, pub, read_only=True)),
                 batch_doc=batch_doc,
                 prover=prover,
                 call_ids=ids,
