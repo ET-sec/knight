@@ -767,6 +767,26 @@ def test_a_web_verdict_with_a_foreign_request_fails():
     assert findings.problems(doc) == ["finding.found_by: zap/full is not work a replay may come from"]
 
 
+def test_a_web_block_names_the_request_its_finding_was_seen_with_field_by_field():
+    # The block's request is the one knight verify and collect build from the location: method, url, param and hash.
+    own, loc = finding_2()["reproduce"]["request"], finding_2()["location"]
+    head = findings.request_bytes("HEAD", loc["path"], findings.host_header(loc["host"], loc["scheme"], loc["port"]))[1]
+    # A HEAD replay hashed as a HEAD is another request than the GET the finding was seen with.
+    doc = finding_2()
+    doc["reproduce"]["request"].update(method="HEAD", request_sha256=head)
+    assert findings.problems(doc) == ["finding.reproduce.request.method: 'HEAD' is not the method the finding was seen with, 'GET'",
+                                      f"finding.reproduce.request.request_sha256: {head} is not the hash of the finding's own request, {own['request_sha256']}"]
+    for kind in ("verified", "dropped"):
+        doc = finding_2(kind)
+        doc["reproduce"]["request"]["param"] = "q"
+        assert findings.problems(doc) == ["finding.reproduce.request.param: 'q' is not the finding's own, None"], kind
+        del doc["reproduce"]["request"]["param"]
+        assert findings.problems(doc) == ["finding.reproduce.request: names no param, and the finding's own is None"], kind
+    doc = rejected(finding_2())
+    doc["reproduce"]["request"]["method"] = "HEAD"
+    assert findings.problems(doc) == ["finding.reproduce.request.method: 'HEAD' is not the method the finding was seen with, 'GET'"]
+
+
 def test_a_three_entry_verdict_validates():
     doc = last_of(finding_2(replays=entries_at(10, 12, 14)))
     doc["verification"]["chain_seq"] = 15

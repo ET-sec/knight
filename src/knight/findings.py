@@ -232,10 +232,17 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
     if not (isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int
             and isinstance(loc.get("method"), str) and isinstance(loc.get("path"), str)):
         return out
+    # The request is the one _judged_again and knight verify build from the location, field by field.
+    if req.get("method") in REPLAY_METHODS and req["method"] != loc["method"]:
+        out.append(f"finding.reproduce.request.method: {req['method']!r} is not the method the finding was seen with, {loc['method']!r}")
     header = host_header(loc["host"], loc["scheme"], loc["port"])
     url = f"{loc['scheme']}://{header}{loc['path']}"
     if req.get("url") != url:
         out.append(f"finding.reproduce.request.url: {req.get('url')!r} is not the finding's own, {url!r}")
+    if "param" not in req:
+        out.append(f"finding.reproduce.request: names no param, and the finding's own is {loc.get('param')!r}")
+    elif req["param"] != loc.get("param"):
+        out.append(f"finding.reproduce.request.param: {req['param']!r} is not the finding's own, {loc.get('param')!r}")
     sha256: str | None
     try:
         _, sha256 = request_bytes(loc["method"], loc["path"], header)
