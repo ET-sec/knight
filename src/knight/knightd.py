@@ -304,8 +304,17 @@ class Daemon:
         return self.intake.active + self.control.active
 
     def poll(self) -> None:
-        """Hold each engagement a pause flag names and record each flag's pause once (control.py)."""
+        """Hold each engagement a pause flag names and record each flag's pause once (control.py), then hold as
+        `halted` each engagement with unfinished rows whose halt or close is on disk and that has no hold yet, so a
+        halt lifted before the pump looks at its engagement still needs knight continue."""
         self.control.poll()
+        try:
+            engagements = self.commit.unfinished_engagements()
+        except (commitsvc.CommitError, queuestore.QueueError) as exc:
+            _warn(f"the queue could not be read to look for halted engagements: {exc}")
+            return
+        for engagement in engagements:
+            self.pump.held(engagement)
 
     @property
     def epoch(self) -> int:

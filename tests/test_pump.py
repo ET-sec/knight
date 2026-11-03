@@ -543,3 +543,37 @@ def test_an_injection_pause_holds_the_engagement_so_its_next_submission_waits_fo
         assert _operator("continue", presence="terminal")["refused"] == []
         wait_for(lambda: daemon.commit.counts(ENG)["done"] == 2, what="the second submission after continue")
     assert starts.ids()[-2:] == later
+
+
+def _halt(engagement: str) -> None:
+    path = audit.halt_path(engagement)
+    paths.private_dir(path.parent)
+    path.write_text(json.dumps({"engagement": engagement, "halted": True}))
+
+
+def _resume(signed: tuple[Path, Path]) -> None:
+    verified = scope.verify(signed[0], signed[1])
+    audit.resume(verified["engagement"], verified.get("operator"), signed[0].parent / "op.key", signed[1],
+                 verified_scope=verified)
+
+
+def test_a_halt_lifted_while_its_submission_waits_behind_another_engagements_still_needs_continue(monkeypatch, signed,
+                                                                                                 tmp_path):
+    starts = stub(monkeypatch, Starts(blocked=("h0.lab.test",)))
+    other = _signed_for(tmp_path / "other", "lab-002")
+    with kf.running() as daemon:
+        submitted(signed, kf.calls(2), workers=1)
+        wait_for(lambda: starts.count == 1, what="the first call")
+        waiting = kf.ask(kf.submit(other, kf.calls(2, "lab-002"), kf.operator_token(), workers=1))["admitted"]
+        _halt("lab-002")
+        # What knightd's main thread does every POLL_SECONDS: the halt is held before the pump looks at lab-002.
+        daemon.poll()
+        assert daemon.holds.reason("lab-002") == pump.HALTED
+        _resume(other)
+        starts.release.set()
+        wait_for(finished(daemon, 2), what="the first submission to finish")
+        time.sleep(0.5)
+        assert not set(starts.ids()) & set(waiting)
+        assert daemon.commit.counts("lab-002")["queued"] == 2
+        assert _operator("continue", "lab-002", presence="terminal")["refused"] == []
+        wait_for(lambda: daemon.commit.counts("lab-002")["done"] == 2, what="lab-002 after continue")
