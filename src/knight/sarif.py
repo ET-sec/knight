@@ -1,0 +1,313 @@
+"""SARIF export: the findings report's model as a Static Analysis Results Interchange Format (SARIF) 2.1.0 document.
+
+`document` takes the full model `report.build` made from the audit chain at one
+head, and the verified scope that model was built under, and returns the SARIF
+document as a dict. It reads the finding records at the same head through
+`findings.collect` and `findings.lifecycle`, since the model's lines carry a
+finding's id but not its standard ids, and it changes nothing: no chain entry,
+no record, no Markdown report.
+
+What becomes a result:
+
+- Each finding section 4 lists (verified at the head, rejected by no tester) is
+  one result of kind `fail`, at the level `LEVELS` gives ZAP's risk.
+- Each candidate section 6 lists whose latest verdict is
+  `finding_replay_inconclusive` is one result of kind `open` and level `none`:
+  a finding that needs review. Any other candidate, and every dropped finding,
+  is left out.
+- Each fact line of section 7, "Not tested and why", is one coverage result of
+  kind `open` (a target or call that did not finish), or `notApplicable` for
+  what the planner skipped; each fixed by-design row is one `notApplicable`
+  result carrying the by-design table's SHA-256. The tester's own rows are prose
+  from the notes file, rest on no chain entry, and are left out.
+
+A finding's rule id is Knight's own, `knight/web/zap_baseline/<ZAP plugin id>`,
+built from the integer `standards.zap_plugin_id` of a finding ZAP's baseline
+reported, the source the verifier's criteria table keys its rows on
+(catalog/verification.yaml, `web.zap_baseline`). The CWE goes in the rule's
+properties and as a cross reference to the CWE taxonomy. No title, scanner
+text or model text reaches a rule id, a rule or a message: every message is
+Knight's fixed text and the standard ids.
+
+`fingerprints` gives each finding result two SHA-256 values under
+`partialFingerprints`: `knight/primary/v1` over the rule id, the alert
+reference and the place (target, scheme, port, method, path, parameter name),
+which is the finding id's key with the engagement left out, so the same
+weakness at the same place matches across runs and engagements; and
+`knight/class/v1` over the rule id and the place without the parameter, for
+grouping. A coverage result's fingerprints cover its rule, the scope target it
+names (none when the scope names none) and the Knight names on its line (lane,
+tool, profile, failure class), never free text.
+
+What a result never holds: an evidence excerpt, an attack, a title, a gate or
+failure reason, a verdict reason, a loot handle, a secret, or a host, address
+or path the scope did not name. A finding result's location is its target,
+which a scope target must cover and no excluded entry or flagged decoy may,
+with its scheme, port and path; the path stops before any query, path
+parameter or loot handle. A coverage result names the scope entry that covers
+its target, and no place at all when none does. A finding result's
+properties hold the record and evidence SHA-256 it rests on and the verdict
+result; a coverage result's hold the chain entries and SHA-256 values its
+section 7 claim names, or the by-design table's SHA-256.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from knight import __version__, decision, findings, records, report
+
+SCHEMA_URI = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json"
+VERSION = "2.1.0"
+TOOL = "Knight"
+REPOSITORY = "https://github.com/ET-sec/knight"
+# ZAP's risk, as the finding schema's severity enum holds it, to a SARIF level. SARIF has no level below note for a
+# failed result, so informational reads as note too.
+LEVELS = {"high": "error", "medium": "warning", "low": "note", "informational": "note"}
+RULE_PREFIX = "knight/web/zap_baseline/"
+PRIMARY = "knight/primary/v1"
+CLASS = "knight/class/v1"
+CWE = {"name": "CWE"}
+INCONCLUSIVE = "finding_replay_inconclusive"
+# Section 7's fact lines by the fixed text they start with: the coverage rule, the result kind and whether the line
+# names a target in its first host value. An OSINT query's subject is never a scope target, so it names no place.
+COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
+    ("Target ", "target_not_finished", "open", True),
+    ("Refused: ", "refused", "open", True),
+    ("Cut short by a stop: ", "halted", "open", True),
+    ("Failed: ", "failed", "open", True),
+    ("Outcome unknown: ", "abandoned", "open", True),
+    ("OSINT query ", "osint_unfinished", "open", False),
+    ("Skipped by the planner", "planner_skipped", "notApplicable", True),
+)
+COVERAGE_TEXT = {
+    "target_not_finished": "No call ran to completion on this scope target.",
+    "refused": "A call was refused, so it tested nothing.",
+    "halted": "A call was cut short by a stop.",
+    "failed": "A call failed before it finished.",
+    "abandoned": "A call was abandoned after it may have reached the target; its outcome is unknown.",
+    "osint_unfinished": "An open source intelligence (OSINT) query did not finish.",
+    "planner_skipped": "The planner skipped this area.",
+    "by_design": "Knight does not test this area by design.",
+    "not_tested": "The report's section 7 lists this as not tested.",
+}
+# The last cut a path takes before it becomes a location: a query, a fragment or a path parameter can carry a value a
+# target or a session wrote.
+PATH_STOPS = "?#;"
+URI_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/!$&'()*+,=:@%")
+
+
+class SarifError(Exception):
+    """A SARIF document cannot be made from this model as asked."""
+
+
+def _sha256(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _hashes(values: list[Any]) -> list[str]:
+    return list(dict.fromkeys(v for v in values if isinstance(v, str) and records.SHA256.fullmatch(v)))
+
+
+def rule_id(finding: dict[str, Any]) -> str:
+    """Knight's rule id for a finding ZAP's baseline reported, from its integer plugin id alone."""
+    by = finding.get("found_by") or {}
+    if by.get("lane") != "web" or (by.get("tool"), by.get("profile")) not in findings.REPLAY_SOURCES:
+        raise SarifError(f"finding {finding.get('id')} was not reported by ZAP's baseline, the one source SARIF names rules for")
+    plugin = (finding.get("standards") or {}).get("zap_plugin_id")
+    if type(plugin) is not int or plugin < 0:
+        raise SarifError(f"finding {finding.get('id')} carries no ZAP plugin id")
+    return f"{RULE_PREFIX}{plugin}"
+
+
+def fingerprints(finding: dict[str, Any]) -> dict[str, str]:
+    """The primary and class fingerprints of a finding: SHA-256 over its rule and place, with no engagement in either."""
+    loc, std = finding["location"], finding["standards"]
+    place = {"rule": rule_id(finding), "target": finding["target"], "scheme": loc["scheme"], "port": loc["port"], "method": loc["method"],
+             "path": loc["path"]}
+    return {"primary": _sha256({**place, "alert_ref": std["zap_alert_ref"], "param": loc["param"]}), "class": _sha256(place)}
+
+
+def _named(sc: dict[str, Any], target: str) -> str | None:
+    """The scope target entry that covers `target`, None when none does or an excluded entry or flagged decoy covers it."""
+    if any(isinstance(e, str) and report._covers(e, target) for field in ("excluded", "flagged_decoys") for e in sc.get(field) or []):
+        return None
+    for entry in sc.get("targets") or []:
+        if isinstance(entry, str) and report._covers(entry, target):
+            return entry
+    return None
+
+
+def _path(path: str) -> str:
+    """The path a location shows: cut before any query, fragment, path parameter or loot handle, percent encoded."""
+    for stop in PATH_STOPS:
+        path = path.split(stop, 1)[0]
+    at = path.find("{loot:")
+    if at >= 0:
+        path = path[: path.rfind("/", 0, at) + 1]
+    path = "".join(c if c in URI_SAFE else "".join(f"%{b:02X}" for b in c.encode()) for c in path)
+    return path if path.startswith("/") else "/" + path
+
+
+def _uri(finding: dict[str, Any]) -> str:
+    loc, target = finding["location"], finding["target"]
+    if loc["scheme"] not in ("http", "https") or type(loc["port"]) is not int:
+        raise SarifError(f"finding {finding['id']} has no http or https origin")
+    host = f"[{target}]" if ":" in target else target
+    port = "" if loc["port"] == (443 if loc["scheme"] == "https" else 80) else f":{loc['port']}"
+    return f"{loc['scheme']}://{host}{port}{_path(loc['path'])}"
+
+
+def _cwe(finding: dict[str, Any]) -> int | None:
+    cwe = finding["standards"].get("cwe")
+    return cwe if type(cwe) is int else None
+
+
+def _finding_rule(finding: dict[str, Any]) -> dict[str, Any]:
+    plugin, cwe = finding["standards"]["zap_plugin_id"], _cwe(finding)
+    rule: dict[str, Any] = {
+        "id": rule_id(finding),
+        "name": f"ZapBaseline{plugin}",
+        "shortDescription": {"text": f"ZAP baseline passive rule {plugin}, as Knight's verifier judges it."},
+        "properties": {"cwe": cwe, "zap_plugin_id": plugin},
+    }
+    if cwe is not None:
+        rule["relationships"] = [{"target": {"id": str(cwe), "toolComponent": dict(CWE)}, "kinds": ["relevant"]}]
+    return rule
+
+
+def _finding_result(sc: dict[str, Any], finding: dict[str, Any], kind: str, verdict: dict[str, Any]) -> dict[str, Any]:
+    if _named(sc, finding["target"]) is None:
+        raise SarifError(f"finding {finding['id']} is on a target the scope does not name")
+    plugin, cwe = finding["standards"]["zap_plugin_id"], _cwe(finding)
+    std = f"ZAP baseline rule {plugin}" + (f" (CWE-{cwe})" if cwe is not None else "")
+    text = (f"Knight verified {std} by replaying it with a second tool." if kind == "fail"
+            else f"{std} is a candidate Knight's verifier could not decide; it needs review.")
+    d = verdict.get("data") or {}
+    sources = finding["sources"]
+    prints = fingerprints(finding)
+    out: dict[str, Any] = {
+        "ruleId": rule_id(finding),
+        "kind": kind,
+        "level": LEVELS[finding["severity"]["risk"]] if kind == "fail" else "none",
+        "message": {"text": text},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": _uri(finding)}}}],
+        "partialFingerprints": {PRIMARY: prints["primary"], CLASS: prints["class"]},
+    }
+    if cwe is not None:
+        out["taxa"] = [{"id": str(cwe), "toolComponent": dict(CWE)}]
+    out["properties"] = {
+        "record_sha256": _hashes([*(s.get("record_sha256") for s in sources), d.get("record_sha256")]),
+        "evidence_sha256": _hashes([*(s.get("evidence_sha256") for s in sources), d.get("evidence_sha256")]),
+        "verdict_result": findings.VERDICTS[str(verdict.get("kind"))],
+    }
+    return out
+
+
+def _coverage_rule(name: str) -> dict[str, Any]:
+    return {"id": f"knight/coverage/{name}", "name": "".join(w.title() for w in name.split("_")), "shortDescription": {"text": COVERAGE_TEXT[name]}}
+
+
+def _coverage(sc: dict[str, Any], line: report.Line) -> dict[str, Any] | None:
+    """The coverage result for one section 7 line, None for a line that is not a gap (the heading text, the tester's prose)."""
+    first = line.parts[0] if line.parts and isinstance(line.parts[0], str) else ""
+    if line.style == "text":
+        for area, reason in report.BY_DESIGN:
+            if first == f"By design: {area}: {reason}":
+                return {"ruleId": "knight/coverage/by_design", "kind": "notApplicable", "level": "none",
+                        "message": {"text": f"Not tested by design: {area}: {reason}"},
+                        "partialFingerprints": {PRIMARY: _sha256({"rule": "knight/coverage/by_design", "area": area}),
+                                                CLASS: _sha256({"rule": "knight/coverage/by_design"})},
+                        "properties": {"by_design_sha256": report.BY_DESIGN_SHA256}}
+        return None
+    if line.style != "fact" or line.claim is None:
+        return None
+    name, kind, places = "not_tested", "open", False
+    for prefix, rule, how, names in COVERAGE:
+        if first.startswith(prefix):
+            name, kind, places = rule, how, names
+            break
+    hosts = [p.text for p in line.parts if isinstance(p, report.Value) and p.kind == "host"]
+    entry = _named(sc, hosts[0]) if places and hosts else None
+    rule = f"knight/coverage/{name}"
+    labels = [p.text for p in line.parts if isinstance(p, report.Value) and p.kind == "name"]
+    out: dict[str, Any] = {"ruleId": rule, "kind": kind, "level": "none", "message": {"text": COVERAGE_TEXT[name]}}
+    if entry is not None:
+        out["locations"] = [{"logicalLocations": [{"fullyQualifiedName": entry, "kind": "resource"}]}]
+    out["partialFingerprints"] = {PRIMARY: _sha256({"rule": rule, "target": entry, "names": labels}), CLASS: _sha256({"rule": rule, "target": entry})}
+    out["properties"] = {"chain_entries": [{"seq": seq, "hash": sha} for seq, sha in line.claim.entries], "sha256": list(line.claim.sha256)}
+    return out
+
+
+def _section(model: report.Model, number: int) -> report.Section:
+    for s in model.sections:
+        if s.number == number:
+            return s
+    raise SarifError(f"the report model holds no section {number}")
+
+
+def _ids(lines: tuple[report.Line, ...], style: str, start: str | None = None) -> list[str]:
+    """The finding id each line of `style` names first, for lines whose first part is `start` when given."""
+    out = []
+    for line in lines:
+        if line.style != style or (start is not None and (not line.parts or line.parts[0] != start)):
+            continue
+        ids = [p.text for p in line.parts if isinstance(p, report.Value) and p.kind == "id"]
+        if ids:
+            out.append(ids[0])
+    return out
+
+
+def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, Any]:
+    """The SARIF 2.1.0 document for the full report model `model`, built under `verified_scope`."""
+    if model.sanitized:
+        raise SarifError("SARIF is made from the full model; the sanitized tier's handles name no place")
+    if not isinstance(verified_scope, dict) or (verified_scope.get("authorization") or {}).get("signature_verified") is not True:
+        raise SarifError("the scope's signature was not verified")
+    if verified_scope.get("engagement") != model.engagement or decision.scope_sha256(verified_scope) != model.scope_sha256:
+        raise SarifError("the scope is not the one the report model was built under")
+    seq = model.head["seq"]
+    try:
+        found = {f["id"]: f for f in findings.collect(model.engagement, seq)}
+        life = findings.lifecycle(model.engagement, seq)
+    except (findings.FindingError, records.RecordError) as exc:
+        raise SarifError(str(exc)) from exc
+    rules: dict[str, dict[str, Any]] = {}
+    out: list[dict[str, Any]] = []
+    for fid in _ids(_section(model, 4).lines, "heading"):
+        f = found.get(fid)
+        ver = (f or {}).get("verification") or {}
+        if f is None or f["status"] != "verified":
+            raise SarifError(f"section 4 lists finding {fid}, which is not verified at audit chain entry {seq}")
+        verdict = next((e for e in life.get(fid, []) if e.get("seq") == ver.get("chain_seq")), None)
+        if verdict is None or verdict.get("kind") not in findings.VERDICTS:
+            raise SarifError(f"finding {fid} has no verdict entry at audit chain entry {ver.get('chain_seq')}")
+        rules.setdefault(rule_id(f), _finding_rule(f))
+        out.append(_finding_result(verified_scope, f, "fail", verdict))
+    for fid in _ids(_section(model, 6).lines, "fact", "Not verified:"):
+        f = found.get(fid)
+        verdicts = [e for e in life.get(fid, []) if e.get("kind") in findings.VERDICTS]
+        if f is None or f["status"] != "candidate" or not verdicts or verdicts[-1].get("kind") != INCONCLUSIVE:
+            continue
+        rules.setdefault(rule_id(f), _finding_rule(f))
+        out.append(_finding_result(verified_scope, f, "open", verdicts[-1]))
+    for line in _section(model, 7).lines:
+        result = _coverage(verified_scope, line)
+        if result is not None:
+            name = result["ruleId"].removeprefix("knight/coverage/")
+            rules.setdefault(result["ruleId"], _coverage_rule(name))
+            out.append(result)
+    order = sorted(rules)
+    for result in out:
+        result["ruleIndex"] = order.index(result["ruleId"])
+    return {
+        "$schema": SCHEMA_URI,
+        "version": VERSION,
+        "runs": [{
+            "tool": {"driver": {"name": TOOL, "version": __version__, "informationUri": REPOSITORY, "rules": [rules[r] for r in order]}},
+            "results": out,
+            "properties": {"head": {"seq": seq, "hash": model.head["hash"]}, "scope_sha256": model.scope_sha256},
+        }],
+    }

@@ -1255,6 +1255,7 @@ SECURITY_MODULES = (
     "src/knight/sandbox.py",
     "src/knight/parserchild.py",
     "src/knight/callback.py",
+    "src/knight/sarif.py",
 )
 
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.
