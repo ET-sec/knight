@@ -113,6 +113,7 @@ FIXED_TEXT: dict[str, str] = {
     "stopping": "knightd is stopping and takes no submission; submit again once it is started",
     "knightd_error": "knightd could not take the submission",
     "verb_not_allowed": "this client may not ask that",
+    admission.CLASS_NOT_ALLOWED: "only the operator submits interactive calls; any client may submit background ones",
 }
 # The code a client that is not the operator reads for a code that would tell it what is at a path: whether a file is
 # there, its type and its owner.

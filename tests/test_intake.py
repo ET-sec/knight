@@ -375,10 +375,24 @@ def test_a_client_that_is_not_the_operator_reads_a_file_refusal_as_scope_invalid
     assert len(logged) == 1 and "file_refused" in logged[0] and str(folder) in logged[0]
 
 
+@pytest.mark.usefixtures("short_home")
+def test_a_loop_client_that_sends_interactive_reads_the_fixed_text_of_class_not_allowed(tmp_path, capsys):
+    probe = kf.submit(kf.signed_scope(tmp_path), kf.calls(2), None, interactive=True)
+    with kf.running() as daemon:
+        loop = daemon.tokens.issue("loop")
+        found = kf.ask({**probe, "token": loop})
+        assert refused(found) == [admission.CLASS_NOT_ALLOWED] and found["admitted"] == []
+        assert found["refused"][0]["reason"] == intake.FIXED_TEXT[admission.CLASS_NOT_ALLOWED] + intake.LOG_NOTE
+    # knightd's log keeps admission's own reason for the loop's refusal.
+    logged = [line for line in capsys.readouterr().err.splitlines() if "loop client" in line]
+    assert len(logged) == 1 and "class_not_allowed" in logged[0]
+
+
 # Every refusal code a submission can be answered with.
 CODES = ("bad_request", "request_too_many", "rootful_not_allowed", "path_not_absolute", "shape", "needs_reader",
          "closed", "halted", "window_closed", "file_refused", "scope_unrecorded", "scope_invalid", "config_invalid",
-         "queue_cap", "chain_unwritten", "wrong_socket", "stopping", "knightd_error", "verb_not_allowed")
+         "queue_cap", "chain_unwritten", "wrong_socket", "stopping", "knightd_error", "verb_not_allowed",
+         "class_not_allowed")
 
 
 # --- A peer that cannot be read, the xucred knightd reads, and what the client sends to -------
