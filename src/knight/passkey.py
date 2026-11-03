@@ -783,11 +783,21 @@ def record_policy(engagement: str, current: Settings, force: bool = False) -> No
     # Imported here: audit imports approval, which imports this module.
     from knight import audit
 
+    needed = policy_record(engagement, current, force)
+    if needed is not None:
+        audit.append(engagement, *needed)
+
+
+def policy_record(engagement: str, current: Settings, force: bool = False) -> tuple[str, dict[str, Any]] | None:
+    """The entry `record_policy` would append, as its kind and data, or None when it would append nothing. It reads
+    the chain as record_policy does and writes nothing, so a read only scope verify (knightd) runs the same checks."""
+    from knight import audit
+
     text = audit.read_text(engagement)
     if not force and current == Settings() and (text is None or '"passkey_policy' not in text):
         # Default settings, no passkey in play and never a record: nothing to protect and nothing relaxed.
         # A chain that holds a record is read in full below, so a change back to the defaults is recorded too.
-        return
+        return None
     summary = current.summary()
     digest = digest_json(summary)
     # An unterminated last line is set aside for this read: it was never an entry, and a scope verify on a torn chain
@@ -795,9 +805,9 @@ def record_policy(engagement: str, current: Settings, force: bool = False) -> No
     entries = audit.verified_entries(audit.whole_lines(text)[0]) if text else []
     last = next((e for e in reversed(entries) if e["kind"] in ("passkey_policy", "passkey_policy_changed")), None)
     if last is not None and last["data"].get("sha256") == digest:
-        return
+        return None
     kind = "passkey_policy" if last is None else "passkey_policy_changed"
-    audit.append(engagement, kind, {"settings": summary, "sha256": digest, "previous": last["data"].get("sha256") if last else None})
+    return kind, {"settings": summary, "sha256": digest, "previous": last["data"].get("sha256") if last else None}
 
 
 # --- scope policy --------------------------------------------------------------
@@ -933,9 +943,7 @@ def note_fresh(engagement: str, others: list[str]) -> None:
     """
     from knight import audit
 
-    text = audit.read_text(engagement)
-    # An unterminated last line is set aside, as in record_policy.
-    if text is not None and any(e["kind"] == "passkey_fresh_engagement" for e in audit.verified_entries(audit.whole_lines(text)[0])):
+    if fresh_noted(engagement):
         return
     audit.append(engagement, "passkey_fresh_engagement", {"pinned_elsewhere": others})
     print(
@@ -943,6 +951,16 @@ def note_fresh(engagement: str, others: list[str]) -> None:
         "if you did not start this engagement on purpose, stop and check who signed its scope",
         file=sys.stderr,
     )
+
+
+def fresh_noted(engagement: str) -> bool:
+    """Whether the engagement's chain already notes that it started without a pin (`note_fresh`). It reads the chain
+    as note_fresh does and writes nothing."""
+    from knight import audit
+
+    text = audit.read_text(engagement)
+    # An unterminated last line is set aside, as in record_policy.
+    return text is not None and any(e["kind"] == "passkey_fresh_engagement" for e in audit.verified_entries(audit.whole_lines(text)[0]))
 
 
 def write_pin(engagement: str, listed: list[dict[str, Any]], scope_sha256: str = "") -> None:

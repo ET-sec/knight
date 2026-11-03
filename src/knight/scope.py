@@ -54,6 +54,15 @@ class ScopeError(Exception):
     """The scope file is missing, malformed or fails its signature check."""
 
 
+class Unrecorded(ScopeError):
+    """A read only verify passed every check, and the scope still needs a write that only a verify which writes makes:
+    its engagement's passkey pin, the note that it starts without one, or the passkey settings in force."""
+
+
+# The foreground command whose verify writes what a read only verify finds missing.
+RECORDS = "knight scope verify"
+
+
 def load(path: Path) -> dict[str, Any]:
     """Read a scope file and return the mapping under its top-level `scope` key."""
     try:
@@ -315,8 +324,13 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     return out
 
 
-def verify(scope_path: Path, public_key_path: Path) -> dict[str, Any]:
-    """Return the scope with `signature_verified: true` if, and only if, its signature is valid."""
+def verify(scope_path: Path, public_key_path: Path, read_only: bool = False) -> dict[str, Any]:
+    """Return the scope with `signature_verified: true` if, and only if, its signature is valid.
+
+    With `read_only`, as knightd verifies, every check runs as before and in the same order, and the three writes of
+    the passkey half (`passkey.note_fresh`, `passkey.write_pin`, `passkey.record_policy`) are skipped. When one of
+    them would have written, it raises Unrecorded once every check has passed, naming what is missing and RECORDS.
+    """
     scope = load(scope_path)
     sig_file = signature_path(scope_path)
     try:
@@ -339,13 +353,14 @@ def verify(scope_path: Path, public_key_path: Path) -> dict[str, Any]:
     auth = verified.get("authorization")
     if not isinstance(auth, dict):
         raise ScopeError(f"{scope_path} has no authorization block")
-    _check_passkey(scope_path, verified)
+    _check_passkey(scope_path, verified, read_only)
     auth["signature_verified"] = True
     return verified
 
 
-def _check_passkey(scope_path: Path, scope: dict[str, Any]) -> None:
-    """The passkey half of verify. A scope with no approvers and no pin passes untouched."""
+def _check_passkey(scope_path: Path, scope: dict[str, Any], read_only: bool = False) -> None:
+    """The passkey half of verify. A scope with no approvers and no pin passes untouched. With `read_only`, each write
+    is replaced by the read that decides whether it would write, in the same place."""
     extra = passkey_path(scope_path)
     assertion = None
     if extra.exists():
@@ -356,6 +371,7 @@ def _check_passkey(scope_path: Path, scope: dict[str, Any]) -> None:
     # Imported here: audit imports approval, which imports this module.
     from knight import audit
 
+    missing: list[str] = []
     try:
         engagement = str(scope.get("engagement"))
         current = passkey.settings()
@@ -365,17 +381,28 @@ def _check_passkey(scope_path: Path, scope: dict[str, Any]) -> None:
         checked = passkey.check_scope(scope, document, assertion, current)
         if pin is None:
             others = sorted(p["engagement"] for k, p in pins.items() if k != passkey.pin_key(engagement))
-            if others:
+            if others and not read_only:
                 passkey.note_fresh(engagement, others)
-            if checked is not None:
+            elif others and not passkey.fresh_noted(engagement):
+                missing.append("the note that it starts without the passkey pin other engagements here have")
+            if checked is not None and not read_only:
                 # Trust on first use: the first verified approvers are the ones a later change must get past.
                 passkey.write_pin(engagement, passkey.approvers(scope), hashlib.sha256(document).hexdigest())
-        passkey.record_policy(engagement, current, force=checked is not None or pin is not None)
+            elif checked is not None:
+                missing.append("the pin of its passkey approvers")
+        force = checked is not None or pin is not None
+        if not read_only:
+            passkey.record_policy(engagement, current, force=force)
+        elif passkey.policy_record(engagement, current, force=force) is not None:
+            missing.append("the passkey settings in force")
     except (passkey.PasskeyError, audit.AuditError) as exc:
         raise ScopeError(f"{scope_path}: {exc}") from exc
     except UnicodeDecodeError as exc:
         # The policy record reads the engagement's audit chain; a byte that is not UTF-8 there is a chain that does not verify.
         raise ScopeError(f"{scope_path}: the audit chain does not verify: it holds bytes that are not UTF-8 text: {exc}") from exc
+    if missing:
+        raise Unrecorded(f"{scope_path}: engagement {engagement} has not recorded {'; '.join(missing)}, and a read only "
+                         f"verify writes nothing; run {RECORDS} {scope_path} --pub <public key> once to record it")
 
 
 def add_approver(scope_path: Path, entry: dict[str, Any]) -> str:

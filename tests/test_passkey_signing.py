@@ -1044,3 +1044,164 @@ def test_the_enrollment_question_names_the_id_prefix_to_compare(tmp_path, keys, 
     monkeypatch.setattr("builtins.input", lambda prompt: asked.append(prompt) or "n")
     cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "laptop"])
     assert passkey.b64url(soft.credential_id)[:12] in asked[0] and "did not take the answer" in asked[0]
+
+
+# --- read only verify, as knightd runs it ----------------------------------------
+
+
+def _key_file_scope(tmp_path, keys, engagement="lab-001"):
+    path = tmp_path / f"{engagement}.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["engagement"] = engagement
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, keys[0])
+    return path
+
+
+def _other_key(tmp_path, keys, owner):
+    path = _key_file_scope(tmp_path, keys)
+    other = tmp_path / "other"
+    other.mkdir()
+    scope.generate_key(other / "op.key", other / "op.pub")
+    return path, other / "op.pub"
+
+
+def _tampered(tmp_path, keys, owner):
+    path = _key_file_scope(tmp_path, keys)
+    edit(path, lambda s: s["targets"].append("bank.example"))
+    return path, keys[1]
+
+
+def _no_signature(tmp_path, keys, owner):
+    path = _key_file_scope(tmp_path, keys)
+    scope.signature_path(path).unlink()
+    return path, keys[1]
+
+
+def _off_schema(tmp_path, keys, owner):
+    path = _key_file_scope(tmp_path, keys)
+    edit(path, lambda s: s.update(colour="blue"))
+    resign_key_file(path, keys)
+    return path, keys[1]
+
+
+def _mode_rule(tmp_path, keys, owner):
+    path = _key_file_scope(tmp_path, keys)
+    passkey.home().mkdir(parents=True, exist_ok=True)
+    (passkey.home() / "knight.toml").write_text('mode = "team"\n[passkeys]\nrequired = true\n')
+    return path, keys[1]
+
+
+def _passkey_signed(tmp_path, keys, owner):
+    return enrolled(tmp_path, keys, owner), keys[1]
+
+
+def _pin_dropped(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    passkey.write_pin("lab-001", [])
+    return path, keys[1]
+
+
+def _no_assertion(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    scope.passkey_path(path).unlink()
+    return path, keys[1]
+
+
+def _rolled_back(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner, targets=["juice-shop.lab.test", "wide.lab.test"])
+    old = {f: f.read_bytes() for f in (path, scope.signature_path(path), scope.passkey_path(path))}
+    edit(path, lambda s: s.update(targets=["juice-shop.lab.test"]))
+    scope.sign(path, keys[0], owner.signer())
+    for f, data in old.items():
+        f.write_bytes(data)
+    return path, keys[1]
+
+
+def _approvers_differ(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    scope.add_approver(path, SoftAuthenticator().approver("other"))
+    doc = scope.load(path)
+    resign_key_file(path, keys)
+    scope.passkey_path(path).write_text(json.dumps(owner.assertion(scope.canonical_bytes(doc))))
+    return path, keys[1]
+
+
+def _fresh_beside_a_pin(tmp_path, keys, owner):
+    scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    return _key_file_scope(tmp_path, keys, "lab-001b"), keys[1]
+
+
+def _relaxed_setting(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    scope.verify(path, keys[1])
+    passkey.home().mkdir(parents=True, exist_ok=True)
+    (passkey.home() / "knight.toml").write_text('mode = "team"\n[passkeys]\nrequired = true\n')
+    return path, keys[1]
+
+
+def _broken_chain(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    scope.verify(path, keys[1])
+    chain = audit.chain_path("lab-001")
+    chain.write_text(chain.read_text().replace('"solo"', '"team"'))
+    return path, keys[1]
+
+
+def _home_files():
+    home = passkey.home()
+    return {str(p.relative_to(home)): p.read_bytes() for p in sorted(home.rglob("*")) if p.is_file()} if home.exists() else {}
+
+
+def _outcome(path, pub, read_only):
+    try:
+        if read_only:
+            scope.verify(path, pub, read_only=True)
+        else:
+            scope.verify(path, pub)
+    except scope.Unrecorded:
+        return "unrecorded"
+    except scope.ScopeError:
+        return "refuse"
+    return "accept"
+
+
+@pytest.mark.parametrize("build, first", [
+    (lambda t, k, o: (_key_file_scope(t, k), k[1]), "accept"),
+    (_other_key, "refuse"),
+    (_tampered, "refuse"),
+    (_no_signature, "refuse"),
+    (_off_schema, "refuse"),
+    (_mode_rule, "refuse"),
+    (_no_assertion, "refuse"),
+    (_rolled_back, "refuse"),
+    (_approvers_differ, "refuse"),
+    (_broken_chain, "refuse"),
+    # Each of these needs one of the three writes, so the read only verify refuses until a verify that writes ran.
+    (_passkey_signed, "unrecorded"),
+    (_pin_dropped, "unrecorded"),
+    (_fresh_beside_a_pin, "unrecorded"),
+    (_relaxed_setting, "unrecorded"),
+])
+def test_a_read_only_verify_accepts_and_refuses_as_verify_does_and_writes_nothing(tmp_path, keys, owner, build, first):
+    path, pub = build(tmp_path, keys, owner)
+    before = _home_files()
+    assert _outcome(path, pub, read_only=True) == first
+    assert _home_files() == before
+    answered = _outcome(path, pub, read_only=False)
+    wrote = _home_files() != before
+    # A read only refusal for want of a write is the one place the two differ, and there verify accepts by writing.
+    assert (answered, wrote) == (("accept", True) if first == "unrecorded" else (first, False))
+    # Once verify has written what it needed, both answer alike, and neither writes again.
+    recorded = _home_files()
+    assert _outcome(path, pub, read_only=True) == _outcome(path, pub, read_only=False) == answered
+    assert _home_files() == recorded
+
+
+def test_the_unrecorded_refusal_names_what_is_missing_and_the_command_that_records_it(tmp_path, keys, owner):
+    path, pub = _pin_dropped(tmp_path, keys, owner)
+    chain = audit.read_text("lab-001")
+    with pytest.raises(scope.Unrecorded, match="the pin of its passkey approvers") as caught:
+        scope.verify(path, pub, read_only=True)
+    assert f"run knight scope verify {path} --pub" in str(caught.value)
+    assert passkey.pinned("lab-001") is None and audit.read_text("lab-001") == chain
