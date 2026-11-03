@@ -1302,8 +1302,9 @@ def _keyring(key: bytes) -> bytes:
 # shows, and its own SHA-256. At a terminal the answer is a typed yes; without one, only `--accept-lock` naming the lock
 # hash shown consents (plan, Stop and ask 8). The flag consents only in CI mode, as knight ci detects its job
 # (ci.mode_refusal: a GitHub Actions job named by GITHUB_EVENT_NAME, for an event knight ci runs under and from no
-# fork, under an installed anchor with admin mode off), only with the current lock hash exactly, and only from an
-# operator command: never in a process that made a run credential (credential.issued_here), which is the run loop's.
+# fork, under an installed anchor with admin mode off and the root-owned CI runner marker beside it, ci.marker_path),
+# only with the current lock hash exactly, and only from an operator command: never in a process that made a run
+# credential (credential.issued_here), which is the run loop's.
 # `consent` records the answer, `tool_consent` or `tool_declined`, and an install proceeds only on the newest answer
 # being a consent for the lock hash the checkout holds then (`consented`).
 #

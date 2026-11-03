@@ -17,12 +17,13 @@ recorded as "how": "flag" (owner answers of 2026-11-03, third set).
 import ast
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 import anchorfix
-from knight import audit, credential, decision, images, paths, supply
+from knight import anchor, audit, ci, credential, decision, images, paths, supply
 from test_supply_lock import copy_repo
 
 # The tools the screen lists, in catalog order, with each one's build folder, license and official source.
@@ -61,10 +62,11 @@ def holds_no_run_credential(monkeypatch):
 
 @pytest.fixture
 def ci_mode(monkeypatch, tmp_path):
-    """CI mode as knight ci detects its job: a GitHub Actions push event, under an installed anchor with admin mode off,
-    in a process that made no run credential."""
+    """CI mode as knight ci detects its job: a GitHub Actions push event, under an installed anchor with admin mode off
+    and the root-owned CI runner marker beside it, in a process that made no run credential."""
     github_job(monkeypatch, tmp_path)
     anchor_installed(monkeypatch, tmp_path)
+    anchorfix.ci_runner(tmp_path)
     holds_no_run_credential(monkeypatch)
 
 
@@ -280,12 +282,13 @@ def test_in_use_names_each_engagement_with_open_work_or_a_live_run_credential():
 # --- --accept-lock, owner answers of 2026-11-03, third set: each limit below is held by its own test ---------------
 
 
-@pytest.mark.parametrize("outside", ["no_github_job", "no_anchor", "admin_mode", "refused_event", "fork"])
+@pytest.mark.parametrize("outside", ["no_github_job", "no_anchor", "admin_mode", "refused_event", "fork", "no_marker"])
 @pytest.mark.parametrize("at_terminal", [False, True], ids=["no_terminal", "terminal"])
 def test_accept_lock_refuses_outside_ci_mode(monkeypatch, tmp_path, no_install, outside, at_terminal):
     # Limit (a). CI mode is what knight ci checks before it starts (ci.mode_refusal): a GitHub Actions job, named by
     # GITHUB_EVENT_NAME, whose event knight ci runs under and that no fork made, under an installed anchor with admin
-    # mode off. Each case lacks one part, and the exact lock hash refuses, at a terminal too, recording nothing.
+    # mode off and the root-owned CI runner marker beside it. Each case lacks one part, and the exact lock hash
+    # refuses, at a terminal too, recording nothing.
     holds_no_run_credential(monkeypatch)
     fork = {"pull_request": {"number": 7, "head": {"repo": {"full_name": "someone/app", "fork": True}},
                              "base": {"repo": {"full_name": "example/app", "fork": False}}}}
@@ -297,14 +300,85 @@ def test_accept_lock_refuses_outside_ci_mode(monkeypatch, tmp_path, no_install, 
         github_job(monkeypatch, tmp_path)
     if outside != "no_anchor":
         anchor_installed(monkeypatch, tmp_path, admin=outside == "admin_mode")
+    if outside != "no_marker":
+        anchorfix.ci_runner(tmp_path)
     shown = supply.screen()
     with pytest.raises(supply.ConsentError, match="only in CI mode") as refused:
         supply.consent(at_terminal=at_terminal, confirm=never, accept_lock=shown.lock_sha256, show=quiet)
     why = str(refused.value)
     assert "--accept-lock" in why and "nothing was recorded or installed" in why, why
     expected = {"no_github_job": "GITHUB_EVENT_NAME", "no_anchor": "no root-owned anchor", "admin_mode": "admin mode on",
-                "refused_event": "pull_request_target", "fork": "fork"}[outside]
+                "refused_event": "pull_request_target", "fork": "fork", "no_marker": "no root-owned CI runner marker"}[outside]
     assert expected in why, why
+    assert supply.tools_entries() == [] and not supply.tools_chain().exists()
+
+
+def test_the_environment_and_the_anchor_alone_never_put_a_process_in_ci_mode(monkeypatch, tmp_path, no_install):
+    # Any process running as the user can set GITHUB_EVENT_NAME=push and point GITHUB_EVENT_PATH at
+    # an empty payload, and the owner's Mac has a root-owned anchor with admin mode off. With no run credential made
+    # here, the exact lock hash still refuses: CI mode also takes the root-owned CI runner marker beside the anchor,
+    # which only the CI job writes, with sudo.
+    github_job(monkeypatch, tmp_path)
+    anchor_installed(monkeypatch, tmp_path)
+    holds_no_run_credential(monkeypatch)
+    shown = supply.screen()
+    with pytest.raises(supply.ConsentError, match="only in CI mode") as refused:
+        supply.consent(at_terminal=False, confirm=never, accept_lock=shown.lock_sha256, show=quiet)
+    why = str(refused.value)
+    assert f"no root-owned CI runner marker at {tmp_path / 'etc-knight' / 'ci-runner'}" in why, why
+    assert "nothing was recorded or installed" in why, why
+    assert supply.tools_entries() == [] and not supply.tools_chain().exists()
+
+
+def _marker_problem(monkeypatch, tmp_path, problem):
+    """Leave the CI runner marker in place with one thing wrong, and return the message ci.mode_refusal must give."""
+    marker = tmp_path / "etc-knight" / "ci-runner"
+    if problem == "group_writable":
+        anchorfix.ci_runner(tmp_path).chmod(0o664)
+        return f"{marker} is writable by its group or by everyone"
+    if problem == "world_writable":
+        anchorfix.ci_runner(tmp_path).chmod(0o646)
+        return f"{marker} is writable by its group or by everyone"
+    if problem == "symlink":
+        real = tmp_path / "elsewhere" / "ci-runner"
+        real.parent.mkdir(mode=0o755)
+        real.write_bytes(b"")
+        real.chmod(0o644)
+        marker.symlink_to(real)
+        return f"{marker} is a symbolic link"
+    if problem == "folder":
+        marker.mkdir(mode=0o755)
+        return f"{marker} is not a regular file"
+    if problem == "user_owned":
+        # The marker this user wrote, with root back as root: the anchor is read once while this user stands in for
+        # root (anchorfix.install), and that reading is what the check gets.
+        anchorfix.ci_runner(tmp_path)
+        loaded = anchor.load()
+        assert loaded is not None and os.getuid() != 0
+        monkeypatch.setattr(anchor, "load", lambda *args, **kwargs: loaded)
+        monkeypatch.setattr(anchor, "ROOT_UID", 0)
+        return f"{marker} is not owned by root"
+    # Another owner: a file root owns while this user stands in for root (anchorfix.install sets anchor.ROOT_UID).
+    hosts = Path("/etc/hosts")
+    assert hosts.is_file() and hosts.stat().st_uid == 0 and hosts.stat().st_uid != anchor.ROOT_UID
+    monkeypatch.setattr(ci, "marker_path", lambda: hosts)
+    return f"{Path(os.path.realpath(hosts))} is not owned by root"
+
+
+@pytest.mark.parametrize("problem", ["group_writable", "world_writable", "symlink", "folder", "user_owned", "other_owner"])
+def test_a_ci_runner_marker_root_could_not_have_written_refuses(monkeypatch, tmp_path, no_install, problem):
+    # The marker is held to the checks the anchor is held to (anchor.root_owned_problem): a
+    # regular file, no symbolic link, owned by root and writable by no group and no one else. Each case breaks one,
+    # under the push event and the anchor that would otherwise pass, and the flag refuses, recording nothing.
+    github_job(monkeypatch, tmp_path)
+    anchor_installed(monkeypatch, tmp_path)
+    holds_no_run_credential(monkeypatch)
+    expected = _marker_problem(monkeypatch, tmp_path, problem)
+    shown = supply.screen()
+    with pytest.raises(supply.ConsentError, match="only in CI mode") as refused:
+        supply.consent(at_terminal=False, confirm=never, accept_lock=shown.lock_sha256, show=quiet)
+    why = str(refused.value)
+    assert "the CI runner marker cannot be trusted" in why and expected in why, why
     assert supply.tools_entries() == [] and not supply.tools_chain().exists()
 
 

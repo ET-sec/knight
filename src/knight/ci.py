@@ -95,6 +95,10 @@ JOB_KEYS = frozenset({"lane", "tool", "profile", "target", "inputs", FOCUS})
 # How many ignored diff entries the job log names one by one; the rest are counted.
 IGNORED_SHOWN = 20
 VERIFY_SUFFIX = ".verify"
+# The CI runner marker's file name, beside the anchor: /etc/knight/ci-runner. The CI job writes it with sudo, root
+# owned, mode 0644 and empty, before Knight runs; `mode_refusal` holds it to the checks the anchor is held to. It is
+# what tells a runner from the owner's machine, where a process can set GITHUB_EVENT_NAME and an anchor is installed.
+CI_MARKER = "ci-runner"
 # The notes the model is built with when no notes file is given. The SARIF document reads none of them.
 NOTES: dict[str, Any] = {
     "tester": {
@@ -294,7 +298,9 @@ def event_refusal(environ: Mapping[str, str]) -> str | None:
     and nothing is read. Refused: an empty name, and every name outside ALLOWED_EVENTS; a payload that is missing,
     unreadable or not a JSON object; a pull request event whose payload holds no pull request; and a fork, a pull
     request whose head repository is not its base repository (`_fork`), or a workflow_run whose head repository is not
-    the repository it runs in. Each value read here can only refuse; none adds a target or lets a call through."""
+    the repository it runs in. In knight ci each value read here can only refuse; none adds a target or lets a call
+    through. Outside knight ci, an event this accepts is one part of CI mode (`mode_refusal`): together with the anchor
+    and the root-owned CI runner marker, the values enable `knight tools install --accept-lock`."""
     name = environ.get("GITHUB_EVENT_NAME")
     if name is None:
         return None
@@ -328,12 +334,20 @@ def event_refusal(environ: Mapping[str, str]) -> str | None:
     return None
 
 
+def marker_path() -> Path:
+    """Where the CI runner marker lives: CI_MARKER in the anchor's folder, /etc/knight/ci-runner."""
+    return anchor.anchor_path().parent / CI_MARKER
+
+
 def mode_refusal(environ: Mapping[str, str]) -> str | None:
     """Why this process is not in CI mode; None when it is. supply.consent asks it before `--accept-lock` consents.
 
-    CI mode is detected as knight ci detects the job it runs in, from what `preflight` reads and nothing more: a GitHub
-    Actions job, which names its event in GITHUB_EVENT_NAME, for an event `event_refusal` accepts (one in
-    ALLOWED_EVENTS, from no fork), under an installed root-owned anchor with admin mode off."""
+    CI mode is detected as knight ci detects the job it runs in, from what `preflight` reads: a GitHub Actions job,
+    which names its event in GITHUB_EVENT_NAME, for an event `event_refusal` accepts (one in ALLOWED_EVENTS, from no
+    fork), under an installed root-owned anchor with admin mode off. Any process running as the user can set the
+    event's values, and the owner's machine has such an anchor, so CI mode also takes the CI runner marker
+    (`marker_path`), which the CI job writes as root: a regular file, no symbolic link, owned by root and writable by
+    no group and no one else, as are the folders above it (anchor.root_owned_problem)."""
     if environ.get("GITHUB_EVENT_NAME") is None:
         return "GITHUB_EVENT_NAME is not set, so this is no GitHub Actions job"
     why = event_refusal(environ)
@@ -347,6 +361,14 @@ def mode_refusal(environ: Mapping[str, str]) -> str | None:
         return f"no root-owned anchor is installed at {anchor.anchor_path()}"
     if found.admin:
         return f"the anchor at {found.path} has admin mode on"
+    marker = marker_path()
+    try:
+        problem = anchor.root_owned_problem(marker)
+    except OSError as exc:
+        return (f"no root-owned CI runner marker at {marker} ({exc.strerror or exc}): the CI job writes it as root, and "
+                "the GitHub Actions event and the anchor alone can be found on any machine")
+    if problem is not None:
+        return f"the CI runner marker cannot be trusted: {problem}"
     return None
 
 

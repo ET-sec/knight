@@ -19,13 +19,15 @@ with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstatio
    its chain holds a `tool_set` entry naming the lock hash before the call starts.
 
 CI mode is what knight ci checks (ci.mode_refusal): GITHUB_EVENT_NAME an accepted event from no fork, a root-owned
-anchor with admin mode off, and, for `--accept-lock`, a process that made no run credential. The lab job does not meet
-them on its own: it installs no anchor (tests/conftest.py `_no_anchor` hides any anchor from every
-test, and one installed on the runner would pin every lab test's home), its pull request event can come from a fork,
-and earlier lab tests in the same pytest process make run credentials. So for the install command alone the test
-sets them as tests/test_supply_consent.py `ci_mode` does: a push event with an empty payload file, the stand-in anchor
-of tests/anchorfix.py pinning this test's home with admin mode off, and an empty list of run credentials made here.
-All three are undone before the scout call, which runs with no anchor, as every lab call does.
+anchor with admin mode off, the root-owned CI runner marker beside it (ci.marker_path), and, for `--accept-lock`, a
+process that made no run credential. The lab job does not meet them on its own: it installs no anchor
+(tests/conftest.py `_no_anchor` hides any anchor and marker from every test, and an anchor installed on the runner
+would pin every lab test's home), its pull request event can come from a fork, and earlier lab tests in the same
+pytest process make run credentials. So for the install command alone the test sets them as
+tests/test_supply_consent.py `ci_mode` does: a push event with an empty payload file, the stand-in anchor of
+tests/anchorfix.py pinning this test's home with admin mode off, the stand-in CI runner marker beside it, and an empty
+list of run credentials made here. All of them are undone before the scout call, which runs with no anchor, as every
+lab call does.
 """
 
 from __future__ import annotations
@@ -59,12 +61,13 @@ LOCK_HASH = re.compile(r"^Lock hash: ([0-9a-f]{64})$", re.MULTILINE)
 
 def ci_mode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """CI mode as ci.mode_refusal reads it, for one operator command: a push event, an anchor with admin mode off that
-    pins this test's home, and no run credential made in this process."""
+    pins this test's home, the CI runner marker beside it, and no run credential made in this process."""
     event = tmp_path / "event.json"
     event.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
     anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home(), admin="false"))
+    anchorfix.ci_runner(tmp_path)
     monkeypatch.setattr(credential, "_ISSUED", [])
 
 

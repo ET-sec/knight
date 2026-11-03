@@ -42,3 +42,14 @@ def install(tmp_path: Path, monkeypatch, body: str) -> Path:
     monkeypatch.setattr(anchor, "ROOT_UID", os.getuid())
     monkeypatch.setattr(anchor, "anchor_path", lambda: path)
     return path
+
+
+def ci_runner(tmp_path: Path) -> Path:
+    """Write the CI runner marker beside the anchor `install` wrote, mode 0644, standing in for the root-owned
+    /etc/knight/ci-runner the CI job writes with sudo (ci.marker_path)."""
+    folder = tmp_path / "etc-knight"
+    folder.mkdir(mode=0o755, exist_ok=True)
+    path = folder / "ci-runner"
+    path.write_bytes(b"")
+    path.chmod(0o644)
+    return path
