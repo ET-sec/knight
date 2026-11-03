@@ -789,6 +789,38 @@ def test_a_web_block_names_the_request_its_finding_was_seen_with_field_by_field(
     assert findings.problems(doc) == ["finding.reproduce.request.method: 'HEAD' is not the method the finding was seen with, 'GET'"]
 
 
+def moved_to(doc, path):
+    """The finding at another path, with its location's url and its block's request moved there too, so only the path differs."""
+    loc, req = doc["location"], doc["reproduce"].get("request")
+    loc["path"] = path
+    loc["url"] = findings._url(loc)
+    if req:
+        header = findings.host_header(loc["host"], loc["scheme"], loc["port"])
+        req["url"] = f"{loc['scheme']}://{header}{path}"
+        req["request_sha256"] = findings.request_bytes(loc["method"], path, header)[1]
+    return doc
+
+
+def test_a_filled_web_block_for_a_cut_path_or_a_secret_in_the_path_or_param_fails():
+    # findings.request refuses both, so knight verify never replays them and no verifier's block rests on one.
+    for make in (lambda: finding_2(), lambda: finding_2("dropped"), lambda: rejected(finding_2())):
+        assert findings.problems(moved_to(make(), "/a/b")) == []
+        doc = make()
+        doc["location"]["path_truncated"] = True
+        assert findings.problems(doc) == ["finding.location.path_truncated: the parser cut the path short, and the verifier never replays a cut path"]
+        for path in ("/{loot:token}", "/L-0123456789ab"):
+            assert findings.problems(moved_to(make(), path)) == [
+                f"finding.location.path: {path!r} holds a secret's place, and the verifier never resends a secret"], path
+        doc = make()
+        doc["location"]["param"] = doc["reproduce"]["request"]["param"] = "{loot:password}"
+        assert findings.problems(doc) == ["finding.location.param: '{loot:password}' holds a secret's place, and the verifier never resends a secret"]
+    # A candidate was never replayed, so its location is the scanner's as reported.
+    doc = finding_2("candidate")
+    doc["location"]["path_truncated"] = True
+    doc["location"]["param"] = "{loot:password}"
+    assert findings.problems(doc) == []
+
+
 def test_the_blocks_run_id_is_the_last_replay_entrys():
     # As its chain_seq and evidence are: the block names the run of the replay its verdict was judged on.
     for kind in ("verified", "dropped"):

@@ -232,12 +232,18 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
     # Compared by equality, as a hostile document may hold a list where a name belongs.
     if (by.get("tool"), by.get("profile")) not in list(REPLAY_SOURCES):
         out.append(f"finding.found_by: {by.get('tool')}/{by.get('profile')} is not work a replay may come from")
+    loc = loc if isinstance(loc, dict) else {}
+    # request() refuses a path the parser cut and a path or param that holds a secret's place, so no verifier's block rests on one.
+    if loc.get("path_truncated") is True:
+        out.append("finding.location.path_truncated: the parser cut the path short, and the verifier never replays a cut path")
+    for key in ("path", "param"):
+        if isinstance(loc.get(key), str) and loot.HANDLE_TEXT.search(loc[key]):
+            out.append(f"finding.location.{key}: {loc[key]!r} holds a secret's place, and the verifier never resends a secret")
     req = rep["request"]
     if not isinstance(req, dict):
         return out
     if req.get("method") not in REPLAY_METHODS:
         out.append(f"finding.reproduce.request.method: {req.get('method')!r} is not a method a replay sends ({', '.join(REPLAY_METHODS)})")
-    loc = loc if isinstance(loc, dict) else {}
     if not (isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int
             and isinstance(loc.get("method"), str) and isinstance(loc.get("path"), str)):
         return out
