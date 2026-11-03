@@ -341,6 +341,27 @@ def test_a_client_that_is_not_the_operator_reads_fixed_text_and_the_detail_goes_
     assert len(logged) == 1 and "scope_invalid" in logged[0] and "hunter2" in logged[0]
 
 
+
+@pytest.mark.usefixtures("short_home")
+def test_a_client_that_is_not_the_operator_reads_a_file_refusal_as_scope_invalid(tmp_path, capsys):
+    # A folder where the scope should be: the operator reads file_refused, and a loop client reads scope_invalid, so
+    # its code tells it nothing of what is at a path, its type or its owner.
+    folder = tmp_path / "a-folder.yaml"
+    folder.mkdir()
+    probe = kf.submit((folder, kf.signed_scope(tmp_path)[1]), kf.calls(2), None)
+    with kf.running() as daemon:
+        loop = daemon.tokens.issue("loop")
+        found = kf.ask({**probe, "token": loop})
+        assert refused(found) == ["scope_invalid"] and found["admitted"] == []
+        assert found["refused"][0]["reason"] == intake.FIXED_TEXT["scope_invalid"] + intake.LOG_NOTE
+        assert str(folder) not in json.dumps(found)
+        found = kf.ask({**probe, "token": kf.operator_token()})
+        assert refused(found) == ["file_refused"] and str(folder) in found["refused"][0]["reason"]
+    # knightd's log keeps the code the loop's submission was refused with.
+    logged = [line for line in capsys.readouterr().err.splitlines() if "loop client" in line]
+    assert len(logged) == 1 and "file_refused" in logged[0] and str(folder) in logged[0]
+
+
 # Every refusal code a submission can be answered with.
 CODES = ("bad_request", "request_too_many", "rootful_not_allowed", "path_not_absolute", "shape", "needs_reader",
          "closed", "halted", "window_closed", "file_refused", "scope_unrecorded", "scope_invalid", "config_invalid",

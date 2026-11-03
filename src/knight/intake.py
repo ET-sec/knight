@@ -22,7 +22,9 @@ Every answer has the same three fields as admission's: `{"admitted": [...], "sub
 refusal the intake makes itself has `index` None. Once the token names a client that is not the operator, each
 refusal it is answered with carries the fixed text of its code (`FIXED_TEXT`, `for_client`), on this socket and on
 the control socket: a refusal's detail can quote a line of a file the client named, such as the line a scope stopped
-parsing at, so the detail goes to knightd's log, run/knightd.log, and only the operator reads it in the answer. A
+parsing at, so the detail goes to knightd's log, run/knightd.log, and only the operator reads it in the answer. Such
+a client reads a `file_refused` as `scope_invalid` (`CLIENT_CODE`), since that code alone would tell it whether a
+file is at a path, its type and its owner; the operator and the log keep `file_refused`. A
 refusal made before the token is read quotes nothing but the request and knightd's own limits, and keeps its text.
 
 `Client` is the other end, for the `knight` command. It finds knightd by its lock: `run/knightd.pid` locked by a
@@ -112,6 +114,9 @@ FIXED_TEXT: dict[str, str] = {
     "knightd_error": "knightd could not take the submission",
     "verb_not_allowed": "this client may not ask that",
 }
+# The code a client that is not the operator reads for a code that would tell it what is at a path: whether a file is
+# there, its type and its owner.
+CLIENT_CODE: dict[str, str] = {admission.FILE_REFUSED: "scope_invalid"}
 # The text for a code FIXED_TEXT does not name.
 REFUSED_TEXT = "refused"
 LOG_NOTE = "; the operator finds the detail in run/knightd.log"
@@ -119,14 +124,18 @@ LOG_NOTE = "; the operator finds the detail in run/knightd.log"
 
 def for_client(answer: dict[str, Any], kind: str, pid: int) -> dict[str, Any]:
     """`answer` as a client of `kind` reads it. The operator reads it whole. Any other client reads each refusal with
-    its code's fixed text, and its detail goes to knightd's log, one line a refusal."""
+    its code's fixed text, a `file_refused` as `scope_invalid` (CLIENT_CODE), and its code and detail go to knightd's
+    log, one line a refusal."""
     found = answer.get("refused")
     if kind == "operator" or not isinstance(found, list) or not found:
         return answer
     for item in found:
         print(f"knightd: refused a {kind} client (pid {pid}): {item.get('reason_code')}: {t(item.get('reason'))}",
               file=sys.stderr)
-    fixed = [{**item, "reason": FIXED_TEXT.get(str(item.get("reason_code")), REFUSED_TEXT) + LOG_NOTE} for item in found]
+    fixed = []
+    for item in found:
+        code = CLIENT_CODE.get(str(item.get("reason_code")), str(item.get("reason_code")))
+        fixed.append({**item, "reason_code": code, "reason": FIXED_TEXT.get(code, REFUSED_TEXT) + LOG_NOTE})
     return {**answer, "refused": fixed}
 
 
