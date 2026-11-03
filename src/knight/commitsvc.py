@@ -206,6 +206,16 @@ class CommitService:
         self.epoch = self._store.bump_epoch()
         return self.epoch
 
+    def _dropped(self, moved: bool) -> bool:
+        """After a write that dropped call documents (a move to a final state, or rows taken back), cut the queue's
+        write-ahead log to nothing, so no copy of them stays there while knightd runs. A store with no log has no
+        `checkpoint`. Commit thread only; returns `moved`."""
+        if moved:
+            checkpoint = getattr(self._held(), "checkpoint", None)
+            if checkpoint is not None:
+                checkpoint()
+        return moved
+
     def _append(self, engagement: str, data: dict[str, Any]) -> dict[str, Any]:
         """Write one sched entry, after this epoch's knightd_start when the engagement has none yet. Commit thread only.
         Neither is written once the chain holds `engagement_closed`: audit.append refuses it (audit.not_closed)."""
@@ -237,7 +247,7 @@ class CommitService:
             try:
                 entry = self._append(sub.engagement, {"op": "admit", "sub_id": sub.sub_id, **base})
             except Exception as exc:  # noqa: BLE001 - any failure to write the entry takes the rows back
-                if not store.withdraw(sub.sub_id):
+                if not self._dropped(store.withdraw(sub.sub_id)):
                     raise CommitError(f"submission {sub.sub_id} has no admit entry and could not be taken back out of "
                                       f"the queue: {exc}") from exc
                 return Answer(False, sub.sub_id, count, CHAIN_UNWRITTEN,
@@ -273,7 +283,7 @@ class CommitService:
         status = getattr(result, "status", None)
         if status not in FINISHED:
             raise CommitError(f"a finished call is {', '.join(FINISHED)}, and this result is {status!r}")
-        return self._call(lambda: self._held().transition(call_id, status, outcome_seq=outcome_seq))
+        return self._call(lambda: self._dropped(self._held().transition(call_id, status, outcome_seq=outcome_seq)))
 
     def put_back(self, call_id: str) -> bool:
         """Move a leased call back to queued, keeping its call document and its lease count: a call the pump took and
@@ -316,8 +326,9 @@ class CommitService:
         def settle() -> bool:
             store = self._held()
             if store.transition(call_id, state, outcome_seq=outcome_seq):
-                return True
-            return store.lease(call_id, self.epoch) and store.transition(call_id, state, outcome_seq=outcome_seq)
+                return self._dropped(True)
+            return self._dropped(store.lease(call_id, self.epoch)
+                                 and store.transition(call_id, state, outcome_seq=outcome_seq))
 
         return self._call(settle)
 

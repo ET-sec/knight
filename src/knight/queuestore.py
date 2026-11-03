@@ -18,10 +18,12 @@ What every store keeps:
   another one, and `queued_submissions()` lists the submissions with a queued row, oldest admitted first.
 - `withdraw(sub_id)` takes a submission back whole, rows and all, only while its admit entry is unrecorded and every
   row is still queued: the commit service's undo when that entry cannot be written.
+- `checkpoint()`, on the file store only, copies the write-ahead log into the file and cuts the log to nothing. The
+  commit service runs it after each write that drops call documents, so no copy of a finished one stays in the log.
 
 The file, `$KNIGHT_HOME/queue/queue.db`, is owner-only in an owner-only folder. The writer, which only knightd's
 commit service opens, sets write-ahead logging (WAL), full synchronous writes with the drive's cache flushed, secure
-delete and foreign keys, and refuses to open when SQLite reads any of them back otherwise. Every other open is read
+delete, foreign keys and a log size limit of 0 (a log cut back is cut to nothing), and refuses to open when SQLite reads any of them back otherwise. Every other open is read
 only (`mode=ro`), and its write methods raise before SQLite is asked. A file whose schema version this code does not
 know refuses to open. Until the sealed payload store, the rows hold call documents in plaintext, so the writer asks
 Time Machine to leave the folder and the file out of backups each time it opens (`tmutil addexclusion`, or the
@@ -77,6 +79,8 @@ PRAGMAS: tuple[tuple[str, str, str], ...] = (
     ("checkpoint_fullfsync", "ON", "1"),
     ("secure_delete", "ON", "1"),
     ("foreign_keys", "ON", "1"),
+    # A write-ahead log cut back is cut to nothing, so it keeps no old page past a checkpoint.
+    ("journal_size_limit", "0", "0"),
 )
 
 # Time Machine's command line; None where there is no Time Machine. Tests point it at None or at a fake.
@@ -411,6 +415,18 @@ class SqliteQueue:
     def close(self) -> None:
         with self._lock:
             self._db.close()
+
+    def checkpoint(self) -> bool:
+        """Copy the write-ahead log into the file and cut the log to nothing (`wal_checkpoint(TRUNCATE)`), so no call
+        document a move to a final state dropped stays in it. False, with the log left for the next one, when a reader
+        kept it or SQLite failed; the move it follows is committed either way."""
+        self._writable()
+        with self._lock:
+            try:
+                found = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            except sqlite3.Error:
+                return False
+        return found is not None and found[0] == 0
 
     def _writable(self) -> None:
         if not self.writer:

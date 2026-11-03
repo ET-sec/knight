@@ -54,7 +54,7 @@ def test_pragmas_are_on(monkeypatch) -> None:
     store = writer()
     got = {name: store._db.execute(f"PRAGMA {name}").fetchone()[0] for name, _, _ in queuestore.PRAGMAS}
     assert got == {"journal_mode": "wal", "synchronous": 2, "fullfsync": 1, "checkpoint_fullfsync": 1, "secure_delete": 1,
-                   "foreign_keys": 1, "busy_timeout": 5000}
+                   "foreign_keys": 1, "busy_timeout": 5000, "journal_size_limit": 0}
     store.close()
     # A setting SQLite does not keep refuses the open, naming it.
     monkeypatch.setattr(queuestore, "PRAGMAS", (*queuestore.PRAGMAS, ("cache_size", "-2000", "-4000")))

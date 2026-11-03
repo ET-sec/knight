@@ -235,3 +235,39 @@ def test_the_chain_readers_take_knightd_entries(service, capsys):
     # Neither kind is a stop or an incident in the report.
     (line,) = report._stops(report._Chain(audit.entries(ENGAGEMENT))).lines
     assert line.parts == (f"No stop or incident was recorded as of audit chain entry {audit.entries(ENGAGEMENT)[-1]['seq']}.",)
+
+
+def marked(sub: Submission, count: int) -> tuple[list[Row], list[bytes]]:
+    """`count` new rows, each call document holding a mark of its own that nothing else in the queue holds."""
+    marks = [f"wal-mark-{secrets.token_hex(12)}".encode() for _ in range(count)]
+    out = [Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1",
+               lane="recon", tool="nmap", rank=i + 1,
+               payload=json.dumps({"engagement": sub.engagement, "tool": "nmap", "target": TARGETS[i % 2],
+                                   "args": [mark.decode()]}).encode())
+           for i, mark in enumerate(marks)]
+    return out, marks
+
+
+def on_disk(path) -> bytes:
+    return path.read_bytes() if path.exists() else b""
+
+
+def test_a_finished_call_document_leaves_no_copy_in_the_write_ahead_log(service):
+    sub = submission()
+    new, marks = marked(sub, 12)
+    assert service.admit(sub, new, cap=1_000, client=CLIENT).admitted
+    db = queuestore.queue_path()
+    wal = db.with_name(db.name + "-wal")
+    # Admitted and queued, the documents are in the queue, the log included.
+    assert all(m in on_disk(wal) + on_disk(db) for m in marks)
+    for n, row in enumerate(new[:10]):
+        assert service.lease(row.call_id)
+        if n % 2:
+            assert service.finish(row.call_id, Done())
+        else:
+            assert service.settle(row.call_id, "abandoned", None)
+    # The writer is still open: the log holds no finished document, being cut to nothing, and the file keeps none.
+    assert not [m for m in marks[:10] if m in on_disk(wal)]
+    assert on_disk(wal) == b""
+    assert not [m for m in marks[:10] if m in on_disk(db)]
+    assert all(m in on_disk(db) for m in marks[10:])
