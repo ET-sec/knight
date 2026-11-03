@@ -257,6 +257,19 @@ def test_a_stopping_knightd_refuses_a_submission(tmp_path):
         assert daemon.commit.unfinished_engagements() == []
 
 
+@pytest.mark.usefixtures("short_home")
+def test_a_submission_that_arrives_after_the_idle_decision_is_refused_stopping(tmp_path, monkeypatch):
+    # serve decides knightd is idle and returns; close has not run yet, so the sockets still take a connection.
+    signed = kf.signed_scope(tmp_path)
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 0.2)
+    monkeypatch.setattr(knightd, "POLL_SECONDS", 0.05)
+    with kf.running() as daemon:
+        assert daemon.serve() == 0
+        found = kf.ask(kf.submit(signed, kf.calls(2), kf.operator_token()))
+        assert refused(found) == ["stopping"] and found["admitted"] == []
+        assert daemon.commit.unfinished_engagements() == []
+
+
 def _release(fifo: Path) -> None:
     """Open the FIFO (first in, first out special file) for writing and close it, so a reader waiting on it reads an
     end of file; nothing happens when no reader waits."""

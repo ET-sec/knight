@@ -409,6 +409,33 @@ def test_the_pump_verifies_read_only_and_holds_a_scope_that_needs_a_write_scope_
     assert passkey.pinned(ENG) is None and audit.read_text(ENG) == chain
 
 
+
+def test_a_renewal_recheck_that_would_write_passkey_state_writes_nothing(monkeypatch, tmp_path):
+    signed = kf.unpinned_passkey_scope(tmp_path)
+    # The foreground verify pins the scope's approvers, so knightd admits it and the pump sets it up.
+    scope.verify(*signed)
+    assert passkey.pinned(ENG) is not None
+    seen: list[str] = []
+
+    def renewal(calls, verified, pub, *, recheck, **more):
+        # The pin is dropped while the batch runs, so the scope would need it written again: the renewal's recheck.
+        passkey.write_pin(ENG, [])
+        try:
+            recheck()
+        except Exception as exc:  # noqa: BLE001 - the drill records what the recheck raised
+            seen.append(type(exc).__name__)
+        else:
+            seen.append("verified")
+        raise RuntimeError("the drill's dispatcher stops after one renewal")
+
+    monkeypatch.setattr(dispatch, "execute_many", renewal)
+    with kf.running() as daemon:
+        submitted(signed, kf.calls(1))
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.DISPATCH_FAILED, what="the drill's dispatcher to stop")
+    assert seen == [scope.Unrecorded.__name__]
+    assert passkey.pinned(ENG) is None
+
+
 def test_the_pump_checks_a_halt_before_it_verifies_the_scope(tmp_path, monkeypatch):
     signed = kf.signed_scope(tmp_path)
     asked: list[Any] = []

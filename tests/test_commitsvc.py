@@ -227,6 +227,51 @@ def test_a_record_on_a_closed_chain_raises_and_appends_neither_its_start_nor_its
     assert audit.chain_path(other).read_bytes() == chain
 
 
+
+def test_the_write_ahead_log_holds_no_document_after_a_restart_settles_rows():
+    sub = submission()
+    new, marks = marked(sub, 3)
+    first = CommitService()
+    first.start()
+    try:
+        assert first.admit(sub, new, cap=1_000, client=CLIENT).admitted
+        assert first.lease(new[0].call_id) and first.lease(new[1].call_id)
+    finally:
+        first.stop()
+    db = queuestore.queue_path()
+    wal = db.with_name(db.name + "-wal")
+    # The next epoch settles what the last one left, a leased row and a queued one, with no finish after them.
+    second = CommitService()
+    assert second.start() == 2
+    try:
+        assert second.settle(new[0].call_id, "abandoned", None)
+        assert on_disk(wal) == b""
+        assert second.settle(new[2].call_id, "abandoned", None)
+        assert on_disk(wal) == b""
+        assert not [m for m in (marks[0], marks[2]) if m in on_disk(db)]
+        assert marks[1] in on_disk(db)
+    finally:
+        second.stop()
+
+
+def test_the_write_ahead_log_holds_no_document_after_an_admission_whose_entry_fails(service, monkeypatch):
+    real_append = audit.append
+
+    def no_admit_entry(engagement, kind, data, *args, **kwargs):
+        if kind == commitsvc.SCHED and data.get("op") == "admit":
+            raise audit.AuditError("the chain's lock was held too long")
+        return real_append(engagement, kind, data, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", no_admit_entry)
+    sub = submission()
+    new, marks = marked(sub, 4)
+    assert service.admit(sub, new, cap=1_000, client=CLIENT).reason_code == commitsvc.CHAIN_UNWRITTEN
+    db = queuestore.queue_path()
+    wal = db.with_name(db.name + "-wal")
+    assert on_disk(wal) == b""
+    assert not [m for m in marks if m in on_disk(db)]
+
+
 def test_the_service_runs_on_the_in_memory_reference_too():
     svc = CommitService(memqueue.MemQueue)
     assert svc.start() == 1

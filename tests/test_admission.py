@@ -16,7 +16,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
+import threading
+import time
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -368,6 +372,35 @@ def test_a_batch_key_or_signature_that_is_not_a_regular_file_of_this_user_is_ref
     assert stored() == [] and sched() == []
 
 
+@pytest.mark.parametrize("kind", ["fifo", "oversize"])
+def test_a_fifo_or_an_oversize_file_at_the_scopes_passkey_signature_path_is_refused_unread(service, signed, kind):
+    sig = scope.passkey_path(signed[0])
+    if kind == "fifo":
+        os.mkfifo(sig, 0o600)
+    else:
+        sig.write_bytes(b" " * (admission.SCOPE_FILE_MAX + 1))
+    # A reader left waiting on the FIFO is let go after a while, so a check that is missing fails and does not hang.
+    release = threading.Timer(5, _release, (sig,))
+    release.start()
+    try:
+        began = time.monotonic()
+        found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+        assert codes(found) == ["file_refused"] and str(sig) in found["refused"][0]["reason"]
+        assert time.monotonic() - began < 5
+    finally:
+        release.cancel()
+        release.join()
+    assert stored() == [] and sched() == []
+
+
+def _release(fifo: Path) -> None:
+    """Open the FIFO for writing and close it, so a reader waiting on it reads an end of file."""
+    try:
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+    except OSError:
+        pass
+
+
 # --- Admission's own cap check, with the commit service's check out of the way ---------------
 
 
@@ -491,3 +524,57 @@ def test_a_sticky_folder_whose_next_part_another_user_owns_is_refused(signed, tm
         monkeypatch.undo()
         sticky.chmod(0o700)
     assert why is not None and str(sticky) in why
+
+
+# --- Each inner layer of the file check alone, by a path that lstat sees as one thing and is another --
+
+
+def _seen_as(monkeypatch, path: Path, seen: os.stat_result) -> None:
+    """lstat reports `seen` for `path`, as if the file were swapped between knightd's look and its open."""
+    real = os.lstat
+    named = os.path.abspath(path)
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **k: seen if os.path.abspath(p) == named else real(p, *a, **k))
+
+
+def _as_mode(found: os.stat_result, mode: int) -> os.stat_result:
+    fields = list(found)
+    fields[0] = mode
+    return os.stat_result(fields)
+
+
+@pytest.mark.parametrize("swap", ["not_regular", "link", "fifo", "other_file"])
+def test_a_file_swapped_between_the_look_and_the_open_is_refused_by_its_own_layer(tmp_path, monkeypatch, swap):
+    path = tmp_path / "lab.yaml"
+    other = tmp_path / "other.yaml"
+    other.write_text("other\n", encoding="utf-8")
+    if swap == "not_regular":
+        # lstat sees a FIFO: refused on what lstat saw.
+        path.write_text("scope\n", encoding="utf-8")
+        _seen_as(monkeypatch, path, _as_mode(os.lstat(path), stat.S_IFIFO | 0o600))
+        expected = "is not a regular file"
+    elif swap == "link":
+        # lstat sees the regular file a link leads to: O_NOFOLLOW refuses the link at the open.
+        path.symlink_to(other)
+        _seen_as(monkeypatch, path, os.lstat(other))
+        expected = "cannot be opened without following a link"
+    elif swap == "fifo":
+        # lstat sees a regular file where a FIFO is: O_NONBLOCK opens it at once, and fstat sees it changed.
+        os.mkfifo(path, 0o600)
+        _seen_as(monkeypatch, path, _as_mode(os.lstat(path), stat.S_IFREG | 0o600))
+        expected = "changed while knightd looked at it"
+    else:
+        # lstat sees another regular file of this user: the device and inode fstat reads differ.
+        path.write_text("scope\n", encoding="utf-8")
+        _seen_as(monkeypatch, path, os.lstat(other))
+        expected = "changed while knightd looked at it"
+    release = threading.Timer(5, _release, (path,))
+    release.start()
+    try:
+        began = time.monotonic()
+        why = admission.file_problem(path, admission.SCOPE_FILE_MAX)
+        took = time.monotonic() - began
+    finally:
+        release.cancel()
+        release.join()
+    assert why is not None and expected in why and str(path) in why
+    assert took < 5
