@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, audit, control, dispatch, passkey, paths, pump, queuestore, run, scope
+from knight import admission, audit, commitsvc, control, dispatch, passkey, paths, pump, queuestore, run, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -438,3 +438,81 @@ def test_the_pump_holds_a_scope_or_batch_that_is_not_a_regular_file_of_this_user
     assert runner._setup(dataclasses.replace(_submission(good), batch_path=str(big))) is None
     assert holds.reason(ENG) == "file_refused"
     assert (admission.SCOPE_FILE_MAX, admission.BATCH_FILE_MAX) == (256 * 1024, 16 * 1024 * 1024)
+
+
+# --- The pump's failure paths -----------------------------------------------------------------
+
+
+def _operator(verb: str, engagement: str = ENG, **more: Any) -> dict[str, Any]:
+    return kf.ask({"verb": verb, "token": kf.operator_token(), "engagement": engagement, **more}, kf.control_path())
+
+
+def test_a_scope_rewritten_after_admission_holds_scope_invalid_with_its_rows_queued(monkeypatch, signed):
+    starts = stub(monkeypatch, Starts())
+    with kf.running() as daemon:
+        assert _operator("pause")["refused"] == []
+        submitted(signed, kf.calls(3), workers=1)
+        # The scope gains a host once admission has verified it, so its signature no longer matches.
+        text = signed[0].read_text(encoding="utf-8")
+        assert text.count("    - juice-shop.lab.test\n") == 1
+        signed[0].write_text(text.replace("    - juice-shop.lab.test\n",
+                                          "    - juice-shop.lab.test\n    - added.lab.test\n"), encoding="utf-8")
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.SCOPE_INVALID, what="the pump to hold the engagement")
+        time.sleep(0.3)
+        assert daemon.holds.reason(ENG) == pump.SCOPE_INVALID
+        assert {k: v for k, v in daemon.commit.counts(ENG).items() if v} == {"queued": 3}
+    assert starts.count == 0
+    assert audit.CALL_STARTED not in kinds()
+
+
+def test_a_finish_that_raises_once_settles_its_row_and_holds_dispatch_failed(monkeypatch, signed):
+    starts = stub(monkeypatch, Starts())
+    with kf.running() as daemon:
+        real = daemon.commit.finish
+        raised: list[str] = []
+
+        def finish(call_id: str, result: Any, outcome_seq: int | None = None) -> bool:
+            if not raised:
+                raised.append(call_id)
+                raise commitsvc.CommitError("the drill's finish fails once")
+            return real(call_id, result, outcome_seq)
+
+        monkeypatch.setattr(daemon.commit, "finish", finish)
+        admitted = submitted(signed, kf.calls(3), workers=1)["admitted"]
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.DISPATCH_FAILED, what="the pump to hold the engagement")
+        time.sleep(0.3)
+        rows = by_id(stored())
+        # The row whose finish raised is finished all the same, as the dispatcher answered it; the rest stay queued.
+        assert raised == [admitted[0]]
+        assert (rows[admitted[0]].state, rows[admitted[0]].payload) == ("done", None)
+        assert [rows[i].state for i in admitted[1:]] == ["queued", "queued"]
+        assert all(rows[i].payload is not None for i in admitted[1:])
+    assert starts.ids() == [admitted[0]]
+
+
+def _signed_for(folder: Path, engagement: str) -> tuple[Path, Path]:
+    """The lab scope for `engagement`, signed with a throwaway key made in `folder`."""
+    folder.mkdir()
+    path = folder / "lab.yaml"
+    path.write_text(kf.EXAMPLE.read_text(encoding="utf-8").replace(f"engagement: {ENG}", f"engagement: {engagement}"),
+                    encoding="utf-8")
+    private, public = folder / "op.key", folder / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return path, public
+
+
+def test_a_paused_engagement_does_not_keep_another_engagements_submission_waiting(monkeypatch, signed, tmp_path):
+    starts = stub(monkeypatch, Starts())
+    other = _signed_for(tmp_path / "other", "lab-002")
+    with kf.running() as daemon:
+        assert _operator("pause")["refused"] == []
+        held = submitted(signed, kf.calls(2), workers=1)["admitted"]
+        found = kf.ask(kf.submit(other, kf.calls(2, "lab-002"), kf.operator_token(), workers=1))
+        assert found["refused"] == [] and len(found["admitted"]) == 2
+        # The older submission is held; the one behind it, of another engagement, runs.
+        wait_for(lambda: daemon.commit.counts("lab-002")["done"] == 2, what="the other engagement's calls to run")
+        assert daemon.commit.counts(ENG)["queued"] == 2 and daemon.holds.held(ENG)
+    assert sorted(starts.ids()) == sorted(found["admitted"])
+    assert not set(starts.ids()) & set(held)
