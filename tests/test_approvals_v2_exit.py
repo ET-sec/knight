@@ -14,6 +14,9 @@
 5. A caller-supplied `isolation`, `exec_sha256` or `artifact_proofs` is
    replaced by the harness value in the gate input, for `knight run` and for
    `knight gate check`.
+6. GA-305a: a tool lock edit in a build folder moves the exec_sha256 of the
+   calls built from it, so a standing entry, a per-call approval and a plan
+   candidate bound to the old hash each refuse.
 
 Each runs through the harness's own path (run.execute, the command line and
 the real gate where the gate decides) on the fake container backend of
@@ -31,7 +34,7 @@ import sealed
 import yaml
 from opabin import needs_opa
 
-from knight import approval, audit, binding, cli, credential, decision, dispatch, failure, profile, run, scope
+from knight import approval, audit, binding, cli, credential, decision, dispatch, failure, plan, profile, run, scope
 from test_binding import read_from
 from test_decision import planned
 from test_run import CHECK, EXAMPLE, SCAN, check_profile, docker, home, verified  # noqa: F401 - fixtures
@@ -231,3 +234,91 @@ def test_exit_a_caller_value_is_replaced_by_the_harness_value_in_the_gate_input(
     assert cli.main(["gate", "check", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(call)]) == 0
     (seen,) = asked
     assert seen["exec_sha256"] == want and not HARNESS_ONLY & seen.keys()
+
+
+# 6 (GA-305a) -----------------------------------------------------------------------------------------------------------
+# Each third-party build folder carries a tool lock, and the folder hash covers it (launch plan D3, option A), so a
+# lock edit moves the exec_sha256 of every call built from the folder (tests/test_binding.py) and whatever bound the
+# old hash refuses: a standing entry, a per-call approval and a plan candidate. These run here, beside the other
+# approval exits, because they drive the harness on tests/test_run.py's fixtures, and tests/test_run.py imports
+# tests/test_binding.py. metasploit's check here is nmap's profile (tests/test_run.py `check_profile`), built from nmap/.
+
+
+def edit_tool_lock(root: Path, folder: str) -> None:
+    """Move the folder's tool lock to another upstream release date, written canonically as a lock is."""
+    path = root / folder / "tool.lock"
+    assert path.is_file(), f"build folder {folder} has no tool lock"
+    entry = json.loads(path.read_bytes())
+    entry["released"] = "2099-01-01"
+    path.write_bytes(binding.canonical_bytes(entry))
+
+
+@needs_opa
+def test_a_standing_entry_bound_before_a_lock_edit_refuses(tmp_path, home, docker, check_profile, rootless_daemon, monkeypatch):
+    root = copy_root(tmp_path)
+    hash_from(root, monkeypatch)
+    assert check_profile["build"] == "nmap"
+    signed_hash = binding.exec_sha256("infra", "metasploit", "check", {})
+    # The scope allows off-plan work, so the gate's standing_ok alone decides whether the entry covers the call.
+    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": CHECK["target"], "exec_sha256": signed_hash, "expires": "2027-12-31T23:59:59Z"}
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"] |= {"autonomy": {"level": "standing", "allow_never_auto": ["off_plan"]}, "standing_approvals": [entry]}
+    path = tmp_path / "standing.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "standing.key", tmp_path / "standing.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    verified_scope = scope.verify(path, public)
+    # The control: before the edit the standing entry covers the call.
+    ran = run.execute(dict(CHECK), verified_scope, public)
+    assert ran.status == "done", ran.reasons
+    assert sealed.body(ran.record)["approval_basis"] == "standing"
+    edit_tool_lock(root, "nmap")
+    assert binding.exec_sha256("infra", "metasploit", "check", {}) != signed_hash
+    started = len(docker.calls)
+    refused = run.execute(dict(CHECK, run_id="s2"), verified_scope, public)
+    # standing_ok finds no entry for the new hash, so the exploit call needs a signature.
+    assert refused.status == "refused" and refused.gate_refused
+    assert refused.reasons == [NEEDS_SIGNATURE]
+    assert len(docker.calls) == started
+
+
+@needs_opa
+def test_a_per_call_approval_signed_before_a_lock_edit_refuses(tmp_path, verified, home, docker, check_profile, rootless_daemon, monkeypatch):
+    root = copy_root(tmp_path)
+    hash_from(root, monkeypatch)
+    signed = approval.sign(run.execute(dict(CHECK), verified[0], verified[2], dry_run=True).call, "operator-1", verified[1])
+    # The lock edit leaves the command line, and so args_sha256, alone.
+    edit_tool_lock(root, "nmap")
+    refused = run.execute(dict(CHECK), verified[0], verified[2], approval_doc=signed)
+    assert refused.status == "refused"
+    assert any("approval exec_sha256" in reason for reason in refused.reasons), refused.reasons
+    assert refused.call["args_sha256"] == signed["args_sha256"] and refused.call["exec_sha256"] != signed["exec_sha256"]
+    assert docker.calls == []
+    assert approval.spent_at(audit.entries("lab-001"), signed["nonce"]) is None
+    # The control: an approval signed over the edited lock runs the same call.
+    again = approval.sign(run.execute(dict(CHECK, run_id="s2"), verified[0], verified[2], dry_run=True).call, "operator-1", verified[1])
+    ran = run.execute(dict(CHECK, run_id="s2"), verified[0], verified[2], approval_doc=again)
+    assert ran.status == "done", ran.reasons
+
+
+@needs_opa
+def test_a_plan_candidate_recorded_before_a_lock_edit_refuses_with_plan_again(tmp_path, verified, home, docker, monkeypatch):
+    root = copy_root(tmp_path)
+    hash_from(root, monkeypatch)
+    candidate = {"rank": 1, "key": "scout/nmap", **{k: SCAN[k] for k in ("lane", "tool", "target", "inputs")}}
+    # The hash the planner records for the candidate, as plan.make does.
+    candidate["exec_sha256"] = plan._exec_hashes([candidate])["scout/nmap"]
+    sha = "6" * 64
+    audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified[0]), "chain_head": None, "candidates": [candidate]})
+    ran = run.execute(dict(SCAN, plan_sha256=sha, rank=1), verified[0], verified[2])
+    assert ran.status == "done", ran.reasons
+    edit_tool_lock(root, "nmap")
+    started = len(docker.calls)
+    refused = run.execute(dict(SCAN, run_id="r2", plan_sha256=sha, rank=1), verified[0], verified[2])
+    # Refused at claim, before the gate, as plan bookkeeping.
+    assert refused.status == "refused" and not refused.gate_refused
+    assert refused.failure_class == failure.POLICY
+    assert f"the call differs from plan {sha[:12]} rank 1 in exec_sha256" in refused.reasons[0] and "plan again" in refused.reasons[0]
+    assert sealed.body(refused.record)["claim_refused"] is True
+    assert len(docker.calls) == started

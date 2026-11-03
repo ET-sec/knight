@@ -798,6 +798,22 @@ def check_trust_roots(errors: list[str]) -> None:
             errors.append(f"{table}: {name} names no third-party tool in catalog/tools.yaml")
 
 
+def check_tool_locks(errors: list[str]) -> None:
+    """Each build folder with a trust row holds a tracked tool lock that matches its row and its folder's pins.
+
+    The lock sits in the folder, so the folder hash covers it (launch plan D3, option A); supply.lock_problems reads
+    each lock as the run time does, and a lock git does not track would be covered by a local build's hash and by no
+    one else's.
+    """
+    found = supply.lock_problems(ROOT)
+    names = set(tracked.files(ROOT))
+    for path in ROOT.glob(f"*/{supply.LOCK}"):
+        name = f"{path.parent.name}/{supply.LOCK}"
+        if name not in names:
+            found.append(f"{name}: not tracked by git; commit it with the folder it locks")
+    errors.extend(sorted(found))
+
+
 # --- recommended local models (decision 0017, point 5) ----------------------
 
 MODEL_TIERS = ("cpu_laptop", "apple_silicon", "single_gpu", "multi_gpu")
@@ -1574,6 +1590,7 @@ def run(args: argparse.Namespace) -> int:
     check_authorization_data(errors, warnings, args.strict_freshness)
     check_trust_pins(errors)
     check_trust_roots(errors)
+    check_tool_locks(errors)
     check_authority_tls(errors)
     check_models(errors)
     check_benchmark_suites(warnings)

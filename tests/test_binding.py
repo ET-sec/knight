@@ -380,3 +380,69 @@ def test_binding_is_a_security_module_under_strict_typing():
     assert "src/knight/binding.py" in check_repo.SECURITY_MODULES
     files = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["mypy"]["files"]
     assert "src/knight/binding.py" in files
+
+
+# GA-305a: each third-party build folder carries a tool lock (tool.lock). The lock sits in the folder, so the folder
+# hash covers it (launch plan D3, option A) and `knight-exec/1` is unchanged: a lock edit moves `build:<folder>@<hash>`,
+# so it moves the exec_sha256 of every call built from the folder, and an nmap lock edit moves the resolver member of
+# every call nmap looks a name up for. What a signed approval, a standing entry or a plan bound to the old hash then
+# refuses (tests/test_approvals_v2_exit.py).
+LOCKED_FOLDERS = ("nmap", "naabu", "zap", "crawler")
+
+
+@pytest.fixture
+def whole_root(tmp_path):
+    """A copy of the catalog, the profiles and every build folder."""
+    for name in ["catalog", "profiles"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+        shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
+    return tmp_path
+
+
+def every_hash(root: Path) -> dict[str, str]:
+    return {golden_key(*call): binding.exec_sha256(*call, inputs_for(*call), root=root) for call in runnable()}
+
+
+def edit_tool_lock(root: Path, folder: str) -> None:
+    """Move the folder's tool lock to another upstream release date, written canonically as a lock is."""
+    path = root / folder / "tool.lock"
+    assert path.is_file(), f"build folder {folder} has no tool lock"
+    entry = json.loads(path.read_bytes())
+    entry["released"] = "2099-01-01"
+    path.write_bytes(binding.canonical_bytes(entry))
+
+
+def builds_from(folder: str) -> set[str]:
+    return {golden_key(*call) for call in runnable() if profile.load(call[0], call[1], catalog_profile=call[2]).data.get("build") == folder}
+
+
+def resolves_with_nmap() -> set[str]:
+    return {golden_key(*call) for call in runnable() if "resolve_argv" not in profile.load(call[0], call[1], catalog_profile=call[2]).data}
+
+
+@pytest.mark.parametrize("folder", LOCKED_FOLDERS)
+def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_from_its_folder(whole_root, folder):
+    before = every_hash(whole_root)
+    guard = binding._build_ref(binding.GUARD_FOLDER, whole_root)
+    edit_tool_lock(whole_root, folder)
+    after = every_hash(whole_root)
+    moved = {key for key in before if before[key] != after[key]}
+    assert builds_from(folder), f"no runnable profile builds from {folder}"
+    want = builds_from(folder) | (resolves_with_nmap() if folder == "nmap" else set())
+    # Every call built from the folder moves, and no other but the ones nmap looks a name up for.
+    assert moved == want
+    assert binding._build_ref(binding.GUARD_FOLDER, whole_root) == guard
+
+
+def test_an_nmap_lock_edit_moves_the_hash_of_every_profile_nmap_resolves_for(whole_root):
+    calls = [call for call in runnable() if golden_key(*call) in resolves_with_nmap()]
+    assert {call[1] for call in calls} >= {"naabu", "zap", "scrapling", "replay", "crtsh"}
+    before = {golden_key(*c): binding.members(*c, inputs_for(*c), root=whole_root) for c in calls}
+    edit_tool_lock(whole_root, "nmap")
+    for call in calls:
+        key = golden_key(*call)
+        after = binding.members(*call, inputs_for(*call), root=whole_root)
+        assert after["resolver"]["image"] != before[key]["resolver"]["image"], key
+        assert after["resolver"]["image"].startswith("build:nmap@")
+        assert binding.digest(after) != binding.digest(before[key])
+        # Only the resolver moved: the call's own image is another folder's.
+        assert {m for m in after if after[m] != before[key][m]} == {"resolver"}, key

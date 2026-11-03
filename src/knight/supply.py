@@ -13,18 +13,26 @@ checked, so what a signature is later verified against is what was pinned.
 OPA has no row and never gets one: it is the gate's judge, pinned by hash in `src/knight/opa.py` and in the anchor's
 `[toolchain]`, and it moves only with a Knight release.
 
+Each folder with a row also holds a tool lock, `tool.lock`, naming the exact artifacts Knight builds the tool from.
+The lock sits in the folder, so the folder hash covers it and a lock edit moves the exec_sha256 of every call built
+from the folder (launch plan D3, option A). `read_lock` reads one, and `lock_problems` holds each to its row and to
+the pins its folder builds from; the tool lock section below says how.
+
 This module imports only the standard library and PyYAML at load time, so the repository checker, which runs without
 Knight's dependencies, reads the table through it.
 
 Acronyms: Open Policy Agent (OPA), OpenPGP (the Open Pretty Good Privacy standard), Secure Hash Algorithm 256
-(SHA-256), HyperText Transfer Protocol Secure (HTTPS), Python Package Index (PyPI).
+(SHA-256), HyperText Transfer Protocol Secure (HTTPS), Python Package Index (PyPI), JavaScript Object Notation
+(JSON).
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import datetime
 import hashlib
+import json
 import re
 from collections.abc import Hashable
 from dataclasses import dataclass
@@ -281,3 +289,415 @@ def _hosts(tool: str, raw: object, found: list[str]) -> tuple[str, ...]:
             continue
         hosts.append(match["host"])
     return tuple(hosts)
+
+
+# --- the tool lock -------------------------------------------------------------------------------------------------
+#
+# Each third-party build folder carries a tool lock, `tool.lock`: what Knight builds the folder's tool from. The lock
+# sits in the folder, so the folder hash (images.source_sha256) covers it, and a lock edit moves `build:<folder>@<hash>`
+# and with it the exec_sha256 of every call built from the folder; an approval, a standing entry or a plan bound to the
+# old hash then refuses (launch plan D3, option A; `knight-exec/1` is unchanged).
+#
+# A lock is one JSON object, written as `canonical_lock_bytes` gives it, which is the encoding binding.canonical_bytes
+# uses: sorted keys, no spaces, UTF-8, no trailing newline. `lock_sha256` is the SHA-256 of those bytes, so it is the
+# SHA-256 of the committed file.
+
+LOCK_FORMAT = "knight-tool-lock/1"
+LOCK = "tool.lock"
+# `repo`: the lock committed in a build folder, the version Knight's CI tested. `latest`: a machine lock row, the
+# user's latest verified version (GA-305a PR2).
+TIERS = ("repo", "latest")
+LOCK_KEYS = ("format", "tool", "version", "tier", "artifacts", "signer", "signature", "released", "folder")
+# What a lock's artifacts are, by the kind of its trust row: a file fetched by address (a tarball, a wheel), a Go
+# module checked against the Go checksum database, or an image pinned by digest.
+FILE_KEYS = frozenset({"name", "url", "sha256", "size"})
+MODULE_KEYS = frozenset({"name", "path", "version", "h1"})
+IMAGE_KEYS = frozenset({"name", "ref"})
+ARTIFACT_SHAPE = {"openpgp": "file", "gosumdb": "module", "registry_digest": "image", "pypi_hash": "file",
+                  "sigstore": "file", "none": "file"}
+# A build folder's name, as images.FOLDER reads it.
+FOLDER = re.compile(r"[a-z0-9_-]+")
+VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}")
+FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,199}")
+# An HTTPS address with a host name and a plain path: no port, user, query or fragment.
+URL = re.compile(rf"https://(?P<host>{HOST_NAME.pattern})/(?P<path>[A-Za-z0-9._~/+-]+)")
+MODULE_PATH = re.compile(r"[a-z0-9.-]+\.[a-z]+(?:/[A-Za-z0-9._~-]+)+")
+MODULE_VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+incompatible)?")
+H1 = re.compile(r"h1:[A-Za-z0-9+/]{43}=")
+IMAGE_REF = re.compile(r"(?P<name>[a-z0-9][a-z0-9._/-]*(?::[0-9]+)?/[a-z0-9._/-]+):(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})"
+                       r"@sha256:[0-9a-f]{64}")
+WHEEL = re.compile(r"(?P<dist>[A-Za-z0-9_.]+)-(?P<version>[^-]+)-.+\.whl")
+DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# The largest artifact a lock may name, four gibibytes.
+MAX_SIZE = 4 << 30
+
+
+class LockError(Exception):
+    """A tool lock cannot be read, or breaks a rule."""
+
+
+def canonical_lock_bytes(entry: dict[str, Any]) -> bytes:
+    """The exact bytes of a lock entry: sorted-key compact JSON in UTF-8, as binding.canonical_bytes encodes."""
+    return json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def lock_sha256(entry: dict[str, Any]) -> str:
+    """The SHA-256 of a lock entry's canonical bytes, in lower-case hex: the SHA-256 of a committed tool.lock."""
+    return hashlib.sha256(canonical_lock_bytes(entry)).hexdigest()
+
+
+def _repo(root: Path | None) -> Path:
+    if root is None:
+        # Imported here: the repository checker loads this module without the package's dependencies.
+        from knight.gate import repo_root
+
+        root = repo_root()
+    return root
+
+
+def read_lock(name: str, root: Path | None = None) -> dict[str, Any]:
+    """The committed tool lock of build folder `name` in the checkout (`root`, by default the gate's root).
+
+    Raises LockError when the folder names OPA, the file is missing, a symbolic link or not a regular file, is not
+    canonical JSON, or breaks a rule of `knight-tool-lock/1`, or when the lock names another folder or is not the
+    repository tier. Only the lock's own shape is checked here; `lock_problems` holds it to its trust row and pins.
+    """
+    shown = f"{name}/{LOCK}"
+    if not FOLDER.fullmatch(name):
+        raise LockError(f"{shown}: {name!r} is not one build folder name")
+    if name in JUDGE:
+        raise LockError(f"{shown}: {_JUDGE_TEXT}")
+    path = _repo(root) / name / LOCK
+    if path.is_symlink():
+        raise LockError(f"{shown}: is a symbolic link; a lock is a regular file in its build folder")
+    if not path.exists():
+        raise LockError(f"{shown}: missing")
+    if not path.is_file():
+        raise LockError(f"{shown}: is not a regular file")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise LockError(f"{shown}: cannot be read: {exc}") from exc
+    entry = parse_lock(data, shown)
+    if entry["folder"] != name:
+        raise LockError(f"{shown}: names folder {entry['folder']}, and it sits in {name}")
+    if entry["tier"] != "repo":
+        raise LockError(f"{shown}: tier is {entry['tier']}; a lock committed in a build folder is the repo tier")
+    return entry
+
+
+def parse_lock(data: bytes, shown: str) -> dict[str, Any]:
+    """The lock entry `data` holds; raises LockError, naming `shown`, unless it is a canonical `knight-tool-lock/1`."""
+    try:
+        entry = json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise LockError(f"{shown}: not JSON: {exc}") from exc
+    if not isinstance(entry, dict):
+        raise LockError(f"{shown}: must be one JSON object")
+    found = _lock_shape(entry)
+    if found:
+        raise LockError(f"{shown}: " + "; ".join(found))
+    if data != canonical_lock_bytes(entry):
+        raise LockError(f"{shown}: not canonical JSON; write it as supply.canonical_lock_bytes gives it, sorted keys, "
+                        "no spaces and no trailing newline, so its SHA-256 is the lock hash")
+    return entry
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key {key!r}")
+        out[key] = value
+    return out
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not a JSON number")
+
+
+_JUDGE_TEXT = ("OPA is Knight's judge, pinned by hash in src/knight/opa.py and the anchor's [toolchain]; it moves only "
+               "with a Knight release and has no tool lock")
+
+
+def _lock_shape(entry: dict[str, Any]) -> list[str]:
+    """Every rule of `knight-tool-lock/1` the entry breaks, in the order of LOCK_KEYS."""
+    found = [f"missing {key}" for key in LOCK_KEYS if key not in entry]
+    found.extend(f"unknown key {key}" for key in sorted(set(entry) - set(LOCK_KEYS)))
+    if found:
+        return found
+    tool, folder_name = entry["tool"], entry["folder"]
+    if isinstance(tool, str) and tool.lower() in JUDGE or isinstance(folder_name, str) and folder_name.lower() in JUDGE:
+        return [_JUDGE_TEXT]
+    if entry["format"] != LOCK_FORMAT:
+        found.append(f"format must be {LOCK_FORMAT}, the one this Knight reads")
+    if not isinstance(tool, str) or not TOOL.fullmatch(tool):
+        found.append("tool must be a catalog tool's name, lower case")
+    if not isinstance(entry["version"], str) or not VERSION.fullmatch(entry["version"]):
+        found.append("version must be the upstream's version, letters, digits, dots, plus signs, underscores and "
+                     "hyphens")
+    if entry["tier"] not in TIERS:
+        found.append(f"tier must be one of {', '.join(TIERS)}")
+    if not isinstance(folder_name, str) or not FOLDER.fullmatch(folder_name):
+        found.append("folder must be one build folder name")
+    if not isinstance(entry["released"], str) or not _date(entry["released"]):
+        found.append("released must be a date, YYYY-MM-DD, the upstream's release date")
+    signer = entry["signer"]
+    kind = signer.get("kind") if isinstance(signer, dict) else None
+    if not isinstance(signer, dict) or set(signer) != {"kind", "identity"} or kind not in TRUST_KINDS \
+            or not isinstance(signer["identity"], str):
+        found.append(f"signer must be {{kind, identity}}, kind one of {', '.join(TRUST_KINDS)}, copied from the tool's "
+                     "trust row")
+        kind = None
+    signature = entry["signature"]
+    if not isinstance(signature, str):
+        found.append("signature must be a string")
+    elif kind == "openpgp" and not signature:
+        found.append("signer kind openpgp needs a signature address, the detached signature's https:// address")
+    elif signature and not URL.fullmatch(signature):
+        found.append(f"signature {signature!r} must be https://<host name>/<path>, with no port, user or query")
+    artifacts = entry["artifacts"]
+    if not isinstance(artifacts, list) or not artifacts:
+        found.append("artifacts must be a list of one or more")
+    else:
+        names: set[str] = set()
+        for index, artifact in enumerate(artifacts):
+            found.extend(_artifact(index, artifact, ARTIFACT_SHAPE.get(kind or ""), names))
+    return found
+
+
+def _date(text: str) -> bool:
+    if not DATE.fullmatch(text):
+        return False
+    try:
+        datetime.date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _artifact(index: int, artifact: object, shape: str | None, names: set[str]) -> list[str]:
+    at = f"artifact {index + 1}"
+    if not isinstance(artifact, dict):
+        return [f"{at} must be an object"]
+    name = artifact.get("name")
+    if isinstance(name, str) and name:
+        at = f"artifact {name}"
+        if name in names:
+            return [f"{at} is listed twice"]
+        names.add(name)
+    keys = frozenset(artifact)
+    if shape == "file" or shape is None and keys == FILE_KEYS:
+        return _file_artifact(at, artifact) if keys == FILE_KEYS else [f"{at} must hold exactly {', '.join(sorted(FILE_KEYS))}"]
+    if shape == "module" or shape is None and keys == MODULE_KEYS:
+        return _module_artifact(at, artifact) if keys == MODULE_KEYS else [f"{at} must hold exactly {', '.join(sorted(MODULE_KEYS))}"]
+    if shape == "image" or shape is None and keys == IMAGE_KEYS:
+        return _image_artifact(at, artifact) if keys == IMAGE_KEYS else [f"{at} must hold exactly {', '.join(sorted(IMAGE_KEYS))}"]
+    return [f"{at} must be a file, a module or an image"]
+
+
+def _file_artifact(at: str, artifact: dict[str, Any]) -> list[str]:
+    found = []
+    name, url, sha256, size = artifact["name"], artifact["url"], artifact["sha256"], artifact["size"]
+    if not isinstance(name, str) or not FILE_NAME.fullmatch(name):
+        found.append(f"{at}: name must be the file's name")
+    match = URL.fullmatch(url) if isinstance(url, str) else None
+    if match is None:
+        found.append(f"{at}: url {url!r} must be https://<host name>/<path>, with no port, user or query")
+    elif match["path"].rsplit("/", 1)[-1] != name:
+        found.append(f"{at}: url must end in the file's name")
+    if not isinstance(sha256, str) or not SHA256.fullmatch(sha256):
+        found.append(f"{at}: sha256 must be 64 lower-case hexadecimal digits")
+    # null: no byte count was recorded with the lock; the fetch caps the body at its own maximum either way.
+    if size is not None and (type(size) is not int or not 0 < size <= MAX_SIZE):
+        found.append(f"{at}: size must be a whole number of bytes above 0, or null, and at most {MAX_SIZE}")
+    return found
+
+
+def _module_artifact(at: str, artifact: dict[str, Any]) -> list[str]:
+    found = []
+    if artifact["name"] != "module":
+        found.append(f"{at}: a Go module's name is module")
+    if not isinstance(artifact["path"], str) or not MODULE_PATH.fullmatch(artifact["path"]):
+        found.append(f"{at}: path must be a Go module path")
+    if not isinstance(artifact["version"], str) or not MODULE_VERSION.fullmatch(artifact["version"]):
+        found.append(f"{at}: version must be a Go module version, v<major>.<minor>.<patch>")
+    if not isinstance(artifact["h1"], str) or not H1.fullmatch(artifact["h1"]):
+        found.append(f"{at}: h1 must be the module's go.sum hash, h1:<base64 SHA-256>")
+    return found
+
+
+def _image_artifact(at: str, artifact: dict[str, Any]) -> list[str]:
+    found = []
+    if artifact["name"] != "image":
+        found.append(f"{at}: an image's name is image")
+    if not isinstance(artifact["ref"], str) or not IMAGE_REF.fullmatch(artifact["ref"]):
+        found.append(f"{at}: ref must be <registry>/<repository>:<tag>@sha256:<digest>")
+    return found
+
+
+def locked_folders(root: Path | None = None) -> dict[str, str]:
+    """Each build folder that takes a tool lock, with the tool whose trust row it answers to: the catalog's wrapper
+    folder of every tool with a trust row. Raises TrustRootError when the table cannot be read, and LockError when
+    the catalog cannot."""
+    repo = _repo(root)
+    rows = trust_rows(repo)
+    try:
+        catalog = yaml.safe_load((repo / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError) as exc:
+        raise LockError(f"catalog/tools.yaml: cannot be read: {exc}") from exc
+    found: dict[str, str] = {}
+    for row in rows:
+        entry = catalog.get(row.tool) if isinstance(catalog, dict) else None
+        wrapper = entry.get("wrapper") if isinstance(entry, dict) else None
+        if isinstance(wrapper, str) and FOLDER.fullmatch(wrapper.rstrip("/")):
+            found[wrapper.rstrip("/")] = row.tool
+    return found
+
+
+def lock_problems(root: Path | None = None) -> list[str]:
+    """Every problem with the tool locks in the checkout; empty when each folder that takes a lock holds one that
+    reads, names its trust row's tool and signer and the pins its folder builds from, and no other folder holds one."""
+    repo = _repo(root)
+    try:
+        locked = locked_folders(repo)
+        rows = {row.tool: row for row in trust_rows(repo)}
+    except (TrustRootError, LockError) as exc:
+        return [f"cannot check the tool locks: {exc}"]
+    found: list[str] = []
+    for name in sorted(p.parent.name for p in repo.glob(f"*/{LOCK}")):
+        if name in locked:
+            continue
+        found.append(f"{name}/{LOCK}: {name} has no trust row with a build folder in catalog/tools.yaml, so it takes "
+                     "no tool lock")
+        try:
+            read_lock(name, repo)
+        except LockError as exc:
+            if _JUDGE_TEXT in str(exc):
+                found.append(str(exc))
+    for name, tool in sorted(locked.items()):
+        try:
+            entry = read_lock(name, repo)
+        except LockError as exc:
+            message = str(exc)
+            if message == f"{name}/{LOCK}: missing":
+                message += f"; {tool} has a trust row, so its build folder needs a tool lock"
+            found.append(message)
+            continue
+        found.extend(pin_problems(repo / name, entry, rows[tool]))
+    return found
+
+
+def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
+    """Where a committed lock disagrees with its trust row or with the pins its build folder `path` builds from.
+
+    The lock names its row's tool and signer, every address it names is on one of the row's hosts, and each artifact
+    is the one the folder builds today: for openpgp the file the Dockerfile adds by checksum, for gosumdb the module
+    line of go.sum and go.mod, for registry_digest the Dockerfile's base, and for pypi_hash a hash requirements.txt
+    pins for the same version.
+    """
+    shown = f"{path.name}/{LOCK}"
+    found: list[str] = []
+    if entry["tool"] != row.tool:
+        found.append(f"{shown}: names tool {entry['tool']}, and its folder's trust row is {row.tool}'s")
+    want = {"kind": row.kind, "identity": row.identity}
+    if entry["signer"] != want:
+        found.append(f"{shown}: signer is {_sorted(entry['signer'])}, and {row.tool}'s trust row pins {_sorted(want)}")
+        return found
+    if row.kind != "openpgp" and entry["signature"]:
+        found.append(f"{shown}: signer kind {row.kind} has no detached signature, so signature must be empty")
+    addresses = [a["url"] for a in entry["artifacts"] if "url" in a] + ([entry["signature"]] if entry["signature"] else [])
+    for address in addresses:
+        match = URL.fullmatch(address)
+        if match is not None and match["host"] not in row.hosts:
+            found.append(f"{shown}: {match['host']} is not one of the hosts {row.tool}'s trust row names "
+                         f"({', '.join(row.hosts) or 'none'})")
+    try:
+        if row.kind == "openpgp":
+            found.extend(_added(path, shown, entry))
+        elif row.kind == "gosumdb":
+            found.extend(_modules(path, shown, entry))
+        elif row.kind == "registry_digest":
+            found.extend(_bases(path, shown, entry))
+        elif row.kind == "pypi_hash":
+            found.extend(_wheels(path, shown, entry))
+    except (OSError, UnicodeDecodeError) as exc:
+        found.append(f"{shown}: cannot read the pins in {path.name}: {exc}")
+    return found
+
+
+def _sorted(mapping: dict[str, Any]) -> dict[str, Any]:
+    return dict(sorted(mapping.items()))
+
+
+def _logical_lines(text: str) -> list[str]:
+    """The lines of a Dockerfile or requirements file with each backslash continuation joined to the next line."""
+    return [" ".join(line.split()) for line in re.sub(r"\\\n", " ", text).splitlines()]
+
+
+ADD_CHECKSUM = re.compile(r"ADD --checksum=sha256:(?P<sha256>[0-9a-f]{64}) (?P<url>\S+) \S+")
+FROM_LINE = re.compile(r"FROM (?:--platform=\S+ )?(?P<ref>\S+)(?: AS \S+)?", re.IGNORECASE)
+
+
+def _added(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
+    adds = {(m["url"], m["sha256"]) for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8"))
+            if (m := ADD_CHECKSUM.fullmatch(line))}
+    return [f"{shown}: artifact {a['name']} is not the file {path.name}/Dockerfile adds by checksum ({a['url']}, "
+            f"sha256 {a['sha256']})" for a in entry["artifacts"] if (a["url"], a["sha256"]) not in adds]
+
+
+def _modules(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
+    sums = set((path / "go.sum").read_text(encoding="utf-8").splitlines())
+    mod = (path / "go.mod").read_text(encoding="utf-8")
+    found = []
+    for a in entry["artifacts"]:
+        at = f"{shown}: artifact module {a['path']} {a['version']}"
+        if f"{a['path']} {a['version']} {a['h1']}" not in sums:
+            found.append(f"{at} is not a line of {path.name}/go.sum with {a['h1']}")
+        if not re.search(rf"(?m)^\s*(?:require\s+)?{re.escape(a['path'])} {re.escape(a['version'])}(?:\s|$)", mod):
+            found.append(f"{at} is not what {path.name}/go.mod requires")
+        if a["version"] != "v" + entry["version"]:
+            found.append(f"{at}: the lock's version {entry['version']} is not the module's")
+    return found
+
+
+def _bases(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
+    bases = {m["ref"] for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8"))
+             if (m := FROM_LINE.fullmatch(line))}
+    found = []
+    for a in entry["artifacts"]:
+        if a["ref"] not in bases:
+            found.append(f"{shown}: artifact image {a['ref']} is not a base {path.name}/Dockerfile builds from")
+        match = IMAGE_REF.fullmatch(a["ref"])
+        if match is not None and match["tag"] != entry["version"]:
+            found.append(f"{shown}: version {entry['version']} is not the tag of the image it names, {match['tag']}")
+    return found
+
+
+REQUIREMENT = re.compile(r"(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9,._-]*\])?==(?P<version>\S+)")
+
+
+def _normal(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _wheels(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
+    pinned: dict[tuple[str, str], set[str]] = {}
+    for line in _logical_lines((path / "requirements.txt").read_text(encoding="utf-8")):
+        words = line.split(" ")
+        match = REQUIREMENT.fullmatch(words[0]) if words and not words[0].startswith("#") else None
+        if match is not None:
+            hashes = {w.removeprefix("--hash=sha256:") for w in words[1:] if w.startswith("--hash=sha256:")}
+            pinned[(_normal(match["name"]), match["version"])] = hashes
+    found = []
+    for a in entry["artifacts"]:
+        wheel = WHEEL.fullmatch(a["name"])
+        if wheel is None:
+            found.append(f"{shown}: artifact {a['name']} is not a wheel; pip installs wheels only (--only-binary)")
+            continue
+        if wheel["version"] != entry["version"]:
+            found.append(f"{shown}: artifact {a['name']} is not version {entry['version']}, the lock's")
+        if a["sha256"] not in pinned.get((_normal(wheel["dist"]), wheel["version"]), set()):
+            found.append(f"{shown}: artifact {a['name']} is not a hash {path.name}/requirements.txt pins for "
+                         f"{wheel['dist']}=={wheel['version']}")
+    return found
