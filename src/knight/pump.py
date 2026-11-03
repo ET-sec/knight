@@ -7,7 +7,7 @@ so the rows of every other one read as waiting behind it.
 
 For a submission the pump does what `knight run --calls` does before its batch: it checks the files again as
 admission does (`admission.files_problem`), then verifies the scope again from the path stored at admission, read
-only, as each renewal's `recheck` does too, loads its batch approval when it has one, builds one `authorize.Prover`
+only, as each renewal's `recheck` does too (the recheck with no file check, as `knight run --calls` rechecks), loads its batch approval when it has one, builds one `authorize.Prover`
 and the same `recheck`, and calls `dispatch.execute_many` with the submission's queued calls, its workers and its
 per-target limit. So rank order, the target slots, the run credential, the decoy lane stop and the injection pause
 are the dispatcher's own code, run as it runs for `knight run --calls`. It hands the dispatcher four more things:
@@ -26,7 +26,9 @@ are the dispatcher's own code, run as it runs for `knight run --calls`. It hands
 An engagement whose halt file or closed marker is on disk (`audit.halted`) is held too, with reason `halted`: no
 submission of it is taken up, no worker takes another of its calls, and a call of it waiting for its slot goes back
 to queued, so a halt or a close after admission leaves the calls not started queued rather than refused. knight
-continue refuses while the halt stands; once `knight resume` lifts it, continue lets the hold go.
+continue refuses while the halt stands; once `knight resume` lifts it, continue lets the hold go. Nothing lifts a
+close, so a closed engagement's calls stay queued, and a submission of it under way when the close landed keeps the
+pump waiting until knightd stops.
 
 A row the batch never took stays queued with its document, for the next knightd or the next turn of the pump. A hook
 that raises stops every worker (the dispatcher fails closed); the pump then finishes, as the dispatcher answered

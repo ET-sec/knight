@@ -544,8 +544,15 @@ def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
                  "window_closed", "scope_invalid", "queue_cap", "config_invalid", "request_too_large", "chain_unwritten",
                  "token_unknown", "verb_not_allowed", "presence_required", "wrong_socket", "not_built", "not_paused",
                  "paused_again", "knightd_restart", "chain_broken", "reconcile_failed", "setup_failed",
-                 "dispatch_failed", "behind_submission"):
+                 "dispatch_failed", "behind_submission", "peer", "stopping", "file_refused", "scope_unrecorded",
+                 "flag_unwritten", "bad_request"):
         assert f"`{code}`" in today, code
+    # The steps an operator needs: the command that records passkey state, the
+    # file caps, the fixed PATH and how knightd is started.
+    for phrase in ("`knight scope verify <scope> --pub <key>`", "256 KiB", "16 MiB for a batch approval",
+                   "`/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`", "`python -P -s -m knight.knightd`",
+                   "records none of the passkey state", "a close is never lifted"):
+        assert phrase.lower() in today.lower(), phrase
     for flag in ("`--call`", "`--dry-run`", "`--approval`", "`--allow-rootful`", "`--ledger`"):
         assert flag in today, flag
     assert "1,000<!--fact:queue_cap_default-->" in today and "10,000<!--fact:queue_cap_max-->" in today
@@ -555,6 +562,7 @@ def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
     for phrase in ("FileVault", "Time Machine", "`tmutil addexclusion`", "secure delete", "owner-only", "`run/knightd.log`"):
         assert phrase in effect, phrase
     assert "pull request 2" in closed and "sealed payload store" in closed
+    assert "write-ahead log" in effect
     for phrase, owed in (("can use the operator token", "`_knight`"),
                          ("not yet the only writer of call entries", "pull request 2"),
                          ("Continue after a crash takes only a typed confirmation", "passkey"),
@@ -563,7 +571,9 @@ def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
                          ("`knight status` reads only files", "pull request 2"),
                          ("Nothing starts `knightd` again by itself", "launchd"),
                          ("Admission checks only part of what a call needs", "pull request 2"),
-                         ("A refused knightd request is not recorded", "pull request 2")):
+                         ("A refused knightd request is not recorded", "pull request 2"),
+                         ("No live test has run a call through `knightd`", "`lab` job"),
+                         ("A file can be swapped after `knightd` checks it", "Accepted")):
         gap, effect, closed = _row_with(rows, phrase)
         assert owed in closed, (phrase, closed)
     for claim in ("group commit", "projection", "sleep and wake"):

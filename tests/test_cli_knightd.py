@@ -8,9 +8,9 @@ queue.db read only, with the lock file and the pause flags, and opens no socket,
 when one answers; `knight continue` needs a person at a terminal.
 
 The exit clause "`--detach` then `knight status` shows the queue" runs against a knightd in this process. No test here
-starts a knightd as a process of its own: `subprocess.Popen` fails every test but the one that captures what the CLI
-would start, and that one starts the knightd in this process instead. Every knightd here is stopped in its test, and
-every socket it or the test opens is closed.
+starts a knightd as a process of its own: `subprocess.Popen` fails every test but the one that captures what the
+knight command would start, and that one starts the knightd in this process instead. Every knightd here is stopped in
+its test, and every socket it or the test opens is closed.
 """
 
 from __future__ import annotations

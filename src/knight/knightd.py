@@ -1,6 +1,6 @@
-"""knightd: the one process per Knight home that holds the queue and, from later commits, runs what it admits.
+"""knightd: the one process per Knight home that holds the queue and runs what it admits.
 
-What this module holds so far:
+What this module holds:
 
 - The run folder, `$KNIGHT_HOME/run` (`run_dir`). knightd refuses to start when it is not a folder this user owns, or
   when other users can write it, since its lock and later its sockets live there.
@@ -11,7 +11,8 @@ What this module holds so far:
   engagement is paused and continued (control.py). Both are bound owner-only on the main thread once the lock is held
   and before any thread starts, and each is served on threads of its own.
 - The commit service (commitsvc.py), started once the sockets are bound. It opens the queue, takes a new epoch and is
-  the only writer of queue.db and of the chain entries knightd writes.
+  the only writer of queue.db and of the chain entries knightd writes. It writes nothing to a chain that holds
+  `engagement_closed`, and after each write that drops call documents it cuts the queue's write-ahead log to nothing.
 - The restart (`recover`), once the epoch is taken and before any token is written, so before any client is
   answered and before the pump takes a call. Each engagement with unfinished rows is settled from its own chain:
   - A closed engagement (its marker, or `engagement_closed` in its chain) is held and paused as `halted`, its rows
@@ -42,11 +43,15 @@ What this module holds so far:
 - The pump (pump.py), started last: one thread that runs each admitted submission in turn through
   `dispatch.execute_many`, leasing and finishing its rows through the commit service.
 - The environment a knightd is started with (`clean_env`): built from nothing in the caller's environment, so a
-  variable an agent planted there never reaches it (decision B10). knightd itself reads only KNIGHT_HOME, through
-  `paths.home`.
+  variable an agent planted there never reaches it (decision B10). Its PATH is the fixed `SAFE_PATH` and the folder
+  of this Python, so a docker installed elsewhere is not found. The knight command starts it as
+  `python -P -s -m knight.knightd`, so neither the folder it starts in nor the user's site folder is on its module
+  path. knightd's own code reads only KNIGHT_HOME, through `paths.home`, and the calls it runs see this environment.
 - Its life (`Daemon.serve`): a SIGTERM, SIGHUP or SIGINT asks it to stop, and it exits 0 with its queue as it was;
-  a second signal exits at once. With no unfinished call and no open connection for `IDLE_SECONDS` it exits 0. The
-  lock goes with it either way, and so do its sockets and its token file. Before that exit the pump takes no more
+  a second signal exits at once. With no unfinished call and no open connection for `IDLE_SECONDS` it exits 0; a
+  connection accepted between two polls counts as open, and the queued calls of a held, halted or closed engagement
+  are unfinished, so while any are queued it does not exit idle. Once it is stopping the intake refuses a submission
+  (`stopping`). The lock goes with it either way, and so do its sockets and its token file. Before that exit the pump takes no more
   calls and lets each running one finish and be recorded; every call it never took stays queued.
 
 `main` checks the edition first, as `knight` does, then the home (strictly, against the anchor), then the run

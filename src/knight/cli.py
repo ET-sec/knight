@@ -15,12 +15,16 @@ tester of record with `knight report sign`, ranking the next jobs with `knight p
 audit chain), the kill switch, settling the calls a dead process left open
 with `knight reconcile`, reading the audit chain with `knight
 audit verify`, `show`, `decisions` and `attempts`, and the osint lane's
-passive lookups with `knight osint run`, `list` and `queries`. Only `knight
-run`, `knight verify` and `knight osint run` start a container.
+passive lookups with `knight osint run`, `list` and `queries`. Of these
+only `knight run`, `knight verify` and `knight osint run` start a container
+themselves; `knight run --detach` and `knight continue` leave that to knightd,
+which runs the calls they hand it or let go.
 
 `knight run --detach` hands a calls file to knightd, the daemon of this Knight home, starting it when none runs;
 `knight status` reads the queue knightd keeps, read only, and `knight pause` and `knight continue` steer an
-engagement's place in it.
+engagement's place in it. `knight run --detach` verifies nothing itself before it submits, so it records none of the
+passkey state a foreground run records when it verifies the scope; knightd verifies read only, and refuses a scope
+that still needs that state (`scope_unrecorded`) until `knight scope verify` records it.
 """
 
 from __future__ import annotations

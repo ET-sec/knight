@@ -2,25 +2,32 @@
 
 `submit` checks a submission in this order and stops at the first check it fails:
 
-1. The request: more than `MAX_CALLS` calls is `request_too_many`, before any call is looked at. `allow_rootful` is
-   `rootful_not_allowed`. The scope, its public key and any batch are absolute paths (`path_not_absolute`): knightd
-   cannot know the folder the client ran in. Any other fault in the request's own fields is `bad_request`.
+1. The request: one that is not a JSON object, or whose calls are not a list, is `bad_request`; more than
+   `MAX_CALLS` calls is `request_too_many`, before any call is looked at. The scope, its public key and any batch are
+   absolute paths (`path_not_absolute`, or `bad_request` when one is not a string): knightd cannot know the folder the
+   client ran in. Then `allow_rootful` is `rootful_not_allowed`, and any other fault in the request's own fields is
+   `bad_request`. The files are checked and the scope verified here, once the paths are good (`_verify`), and their
+   refusals wait for steps 5 and 6.
 2. Each call's shape (`shape`, naming the call by its index): a JSON object with `run.REQUIRED` as non-empty strings,
    or `osint.CALL_FIELDS` for a lookup, an engagement and a run id that can name a file, and one engagement for the
    whole submission. The fields only the harness sets are dropped as run.py drops them, and so is any `call_id`, so a
    caller never chooses the id its call runs under. The call's own `approval` stays: the dispatcher hands it to
    `run.execute` as the call's approval, as `knight run --calls` does.
 3. A call whose profile replays a finding (`needs_reader`): its finding is sealed, and knightd holds no passphrase.
-4. The engagement: closed (`closed`) or halted (`halted`), then the signed window (`window_closed`).
+4. The engagement: closed (`closed`) or halted (`halted`), then the signed window (`window_closed`), read from the
+   scope once it verified.
 5. The files (`file_refused`): before anything reads the scope, its signature and passkey files, the public key or
    the batch approval, each must be a regular file owned by this user, opened without following a symlink and without
    waiting, and no larger than its cap (`file_problem`). A FIFO, a device, a symlink or another user's file is never
-   read, so it cannot hang the intake or the pump. The batch approval is checked here though only the pump reads it.
+   read, so one there at the check cannot hang the intake or the pump. The batch approval is checked here though only
+   the pump reads it. A swap between the check and the read, and the pump's renewal recheck, which verifies the scope
+   with no file check, are left to the user who owns the files (LIMITATIONS.md).
 6. The scope: `scope.verify` on the paths sent, read only, and the scope names the calls' engagement
    (`scope_invalid`). A scope that verifies and still needs its passkey pin, its fresh engagement note or its
    passkey settings written is `scope_unrecorded`: knightd writes none of them, and the refusal names the
-   foreground command that does, `knight scope verify`.
-7. The engagement's queue cap (`queue_cap`): its unfinished calls and these past `queue_cap()`. The commit service
+   foreground command that does, `knight scope verify <scope> --pub <key>`.
+7. `knight.toml` `[queue]`, which must be a table knightd can use (`config_invalid`, below).
+8. The engagement's queue cap (`queue_cap`): its unfinished calls and these past `queue_cap()`. The commit service
    checks it again inside the transaction that inserts the rows, so two submissions cannot pass it together.
 
 The cap is `QUEUE_CAP`, which `knight.toml` `[queue] cap` sets to a whole number from 1 to `QUEUE_CAP_MAX`; an unknown
