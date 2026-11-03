@@ -158,6 +158,8 @@ def count(what: str):
         return len(yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"])
     if what == "profiles":
         return len(tracked.matching(ROOT, "profiles/*/*.yaml"))
+    if what == "trust_root_tools":
+        return len(yaml.safe_load((ROOT / "config/supply/trust.yaml").read_text(encoding="utf-8"))["rows"])
     catalog = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text(encoding="utf-8"))["catalog"]
     tools = catalog["tools"]
     if what == "catalog_tools":

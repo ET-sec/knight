@@ -29,6 +29,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from knight.schema import validate  # noqa: E402  the checker and the harness share one validator
+from knight import supply  # noqa: E402  the checker and the harness read the trust root table one way
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import facts  # noqa: E402
@@ -764,6 +765,39 @@ def check_authority_tls(errors: list[str]) -> None:
                               "build the context with trust.context (07 NET-03)")
 
 
+SUPPLY_DATA = "config/supply"
+
+
+def check_trust_roots(errors: list[str]) -> None:
+    """The trust root table reads as src/knight/supply.py reads it at run time, and covers the third-party tools.
+
+    Every key file under config/supply/keys matches its pin and is named by a row; OPA has no row;
+    every third-party catalog tool Knight builds from a folder of its own has a row, and every row names a
+    third-party catalog tool.
+    """
+    table = f"{SUPPLY_DATA}/{supply.TABLE}"
+    names = tracked.files(ROOT)
+    if table not in names:
+        errors.append(f"{table}: missing or not tracked; it names how each third-party tool's upstream signs")
+        return
+    found = supply.problems(ROOT)
+    errors.extend(f"{table}: {problem}" for problem in found)
+    if found:
+        return
+    rows = {row.tool: row for row in supply.trust_rows(ROOT)}
+    named = {f"{SUPPLY_DATA}/{row.key_file}" for row in rows.values() if row.key_file}
+    for name in sorted(n for n in names if n.startswith(f"{SUPPLY_DATA}/{supply.KEYS}/") and n not in named):
+        errors.append(f"{name}: no row in {table} names it")
+    tools = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+    third_party = {name: t for name, t in tools.items() if t.get("origin") == "third_party"}
+    for name, t in sorted(third_party.items()):
+        if t.get("wrapper") and name not in rows:
+            errors.append(f"{table}: {name} is a third-party tool Knight builds from {t['wrapper']} and has no trust row")
+    for name in rows:
+        if name not in third_party:
+            errors.append(f"{table}: {name} names no third-party tool in catalog/tools.yaml")
+
+
 # --- recommended local models (decision 0017, point 5) ----------------------
 
 MODEL_TIERS = ("cpu_laptop", "apple_silicon", "single_gpu", "multi_gpu")
@@ -1359,6 +1393,7 @@ SECURITY_MODULES = (
     "src/knight/decide.py",
     "src/knight/sched.py",
     "src/knight/schedjournal.py",
+    "src/knight/supply.py",
 )
 
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.
@@ -1538,6 +1573,7 @@ def run(args: argparse.Namespace) -> int:
     check_scopes(errors, warnings, args.strict_freshness)
     check_authorization_data(errors, warnings, args.strict_freshness)
     check_trust_pins(errors)
+    check_trust_roots(errors)
     check_authority_tls(errors)
     check_models(errors)
     check_benchmark_suites(warnings)

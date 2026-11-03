@@ -1,0 +1,94 @@
+# The trust roots Knight pins for each third-party tool it builds: what the tool's upstream signs, the key or
+# identity Knight checks that signature against, and the only HyperText Transfer Protocol Secure (HTTPS) hosts a
+# fetch for the tool may reach, redirects included. src/knight/supply.py reads this file from the checkout only:
+# it is never fetched and never read from the Knight home, and a row changes only with a Knight release.
+#
+# Open Policy Agent (OPA) has no row. It is the gate's judge, pinned by hash in src/knight/opa.py and in the
+# anchor's [toolchain], and it moves only with a Knight release.
+#
+# Each row holds every key below:
+#   tool           the tool's name in catalog/tools.yaml.
+#   kind           openpgp: the upstream signs its release with an OpenPGP key; identity is the key's 40 digit
+#                    fingerprint, and key_file the armored public key under keys/ with its Secure Hash Algorithm
+#                    256 (SHA-256) in file_sha256.
+#                  gosumdb: the Go checksum database vouches for the module; identity is its verifier key line.
+#                  registry_digest: the image is pinned by the digest in the tool lock; the registry signs nothing
+#                    Knight checks.
+#                  pypi_hash: the Python Package Index (PyPI) files are pinned by the hashes in the tool lock; PyPI
+#                    signs nothing Knight checks.
+#                  sigstore: identity is the certificate identity, a space, and the issuer. Knight has no Sigstore
+#                    verifier yet, so such a row is treated as unsigned and needs a second source.
+#                  none: the upstream signs nothing.
+#   hosts          https://<host name>, one per host; empty means no fetch for the tool is allowed yet.
+#   second_source  where a version is checked a second time; required for registry_digest, pypi_hash,
+#                    sigstore and none.
+#   cooldown_days  days a new release waits before Knight offers it. 2 for an
+#                    upstream that signs, 7 for one that does not.
+#
+# Every row is a default until somebody confirms what each upstream signs today, and each row says so
+# in its own comment. A row that is confirmed drops its comment in the same commit that records the check.
+format: knight-trust/1
+rows:
+  # Unconfirmed: nobody has yet checked that nmap.org still publishes an .asc signature beside each
+  # tarball, signed by this key. The fingerprint is the Nmap Project Signing Key's, the key nmap 7.993 was
+  # checked against by hand on 2026-11-01 (nmap/Dockerfile).
+  - tool: nmap
+    kind: openpgp
+    identity: 436D66AB9A798425FDA0E3F801AF9F036B9355D0
+    key_file: keys/nmap.asc
+    file_sha256: 3e2e93b7aa117e86aa1e4b5064fff8f3a464e44d1d449eb10960774e4ba14e0b
+    hosts:
+      - https://nmap.org
+    second_source: []
+    cooldown_days: 2
+  # Unconfirmed: nobody has yet checked whether ProjectDiscovery signs naabu releases or their checksums,
+  # or whether the module proxy redirects to another host. The key line is the Go checksum database's own.
+  - tool: naabu
+    kind: gosumdb
+    identity: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://proxy.golang.org
+      - https://sum.golang.org
+    second_source: []
+    cooldown_days: 2
+  # Unconfirmed: nobody has yet checked whether ZAP signs its GitHub Container Registry (GHCR) images,
+  # whether Docker Hub's zap-stable carries the same index digest for a release, whether ZapVersions.xml holds a
+  # SHA-256 for every add-on Knight allows, or which hosts a GHCR pull redirects to.
+  - tool: zap
+    kind: registry_digest
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://ghcr.io
+    second_source:
+      - the same release's image index digest on Docker Hub, docker.io/zaproxy/zap-stable
+      - the add-on SHA-256 hashes in ZAP's ZapVersions.xml
+    cooldown_days: 7
+  # Unconfirmed: nobody has yet checked whether Scrapling publishes PyPI attestations through Trusted
+  # Publishing, which would make this row signed.
+  - tool: scrapling
+    kind: pypi_hash
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://pypi.org
+      - https://files.pythonhosted.org
+    second_source:
+      - the matching release tag in the upstream repository, github.com/D4Vinci/Scrapling
+    cooldown_days: 7
+  # Unconfirmed: nobody has yet checked whether Playwright publishes any hash or signature for its
+  # Chromium downloads, or which hosts serve them. Playwright with Chromium installs with GA-306c's build folder
+  # (GA-305a PR2); until then no fetch for it is allowed, so it lists no host.
+  - tool: playwright
+    kind: none
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts: []
+    second_source:
+      - the Chromium revision the playwright-core package on the npm registry names for the same release
+    cooldown_days: 7

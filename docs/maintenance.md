@@ -125,6 +125,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `catalog_grandfathered` | nine | count of catalog_grandfathered |
 | `catalog_lanes` | 12 | count of catalog_lanes |
 | `catalog_in_house` | 6 | count of catalog_origin:in_house |
+| `trust_root_tools` | 5 | count of trust_root_tools |
 | `tool_profiles` | eight | count of profiles |
 <!-- facts:index:end -->
 

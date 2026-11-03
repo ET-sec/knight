@@ -465,6 +465,9 @@ facts:
     source: {count: catalog_lanes}
   catalog_in_house:
     source: {count: "catalog_origin:in_house"}
+  trust_root_tools:
+    # Third-party tools with a row in the trust root table; OPA never has one.
+    source: {count: trust_root_tools}
   tool_profiles:
     format: word
     source: {count: profiles}

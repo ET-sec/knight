@@ -1,0 +1,252 @@
+"""The trust root table, config/supply/trust.yaml: how each third-party tool's upstream signs, read from the checkout only.
+
+Each row names a tool Knight builds from a third-party upstream, what that upstream signs (`kind`), the key or identity
+Knight pins for it, the only HTTPS hosts a fetch for it may reach, and a second source where the upstream signs nothing
+Knight can check. OPA has no row: it is the gate's judge, pinned in src/knight/opa.py, and moves only with a Knight
+release.
+"""
+
+import hashlib
+import os
+import shutil
+import socket
+import urllib.request
+from pathlib import Path
+
+import pytest
+import yaml
+
+from knight import supply, tools
+
+REPO = Path(__file__).resolve().parents[1]
+# The Nmap Project Signing Key, as nmap.org's install guide names it (https://nmap.org/book/install.html#inst-integrity).
+NMAP_FINGERPRINT = "436D66AB9A798425FDA0E3F801AF9F036B9355D0"
+UNSIGNED_ROW = {"tool": "playwright", "kind": "none", "identity": "", "key_file": "", "file_sha256": "", "hosts": [],
+                "second_source": ["a second source"], "cooldown_days": 7}
+
+
+class Table:
+    """A copy of config/supply under a root of its own, edited row by row."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.folder = root / "config" / "supply"
+        shutil.copytree(REPO / "config" / "supply", self.folder)
+
+    def edit(self, tool: str, **changes):
+        doc = yaml.safe_load((self.folder / "trust.yaml").read_text(encoding="utf-8"))
+        [row] = [r for r in doc["rows"] if r["tool"] == tool]
+        row.update(changes)
+        self.write(doc)
+
+    def add(self, row: dict):
+        doc = yaml.safe_load((self.folder / "trust.yaml").read_text(encoding="utf-8"))
+        doc["rows"].append(row)
+        self.write(doc)
+
+    def write(self, doc: dict):
+        (self.folder / "trust.yaml").write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    def problems(self) -> list[str]:
+        found = supply.problems(self.root)
+        if found:
+            with pytest.raises(supply.TrustRootError):
+                supply.trust_rows(self.root)
+        return found
+
+
+@pytest.fixture
+def table(tmp_path):
+    return Table(tmp_path)
+
+
+def test_the_trust_table_in_the_checkout_has_no_problem():
+    assert supply.problems() == []
+    assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "playwright"]
+
+
+def test_every_third_party_build_folder_has_a_trust_row():
+    rows = {row.tool: row for row in supply.trust_rows()}
+    catalog = tools.rows()
+    built = {r["tool"] for r in catalog if r["origin"] == "third_party" and r["status"] == "current" and r["builds"]}
+    assert built == {"nmap", "naabu", "zap", "scrapling"}
+    assert built <= set(rows)
+    assert not {r["tool"] for r in catalog if r["origin"] != "third_party"} & set(rows)
+    # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
+    assert {tool: row.kind for tool, row in rows.items()} == {
+        "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "playwright": "none"}
+    assert rows["nmap"].hosts == ("nmap.org",)
+    assert rows["naabu"].hosts == ("proxy.golang.org", "sum.golang.org")
+    assert rows["zap"].hosts == ("ghcr.io",)
+    assert rows["scrapling"].hosts == ("pypi.org", "files.pythonhosted.org")
+
+
+def test_the_trust_table_has_no_opa_row(table):
+    assert "opa" not in {row.tool for row in supply.trust_rows()}
+    assert "opa" not in {row.tool for row in supply.trust_rows(table.root)}
+    table.add({**UNSIGNED_ROW, "tool": "opa"})
+    assert table.problems() == ["opa: OPA is Knight's judge, pinned by hash in src/knight/opa.py and the anchor's "
+                                "[toolchain]; it moves only with a Knight release and has no trust row"]
+
+
+def test_the_judge_has_no_row_under_another_spelling(table):
+    table.add({**UNSIGNED_ROW, "tool": "OPA"})
+    assert table.problems() == ["OPA: OPA is Knight's judge, pinned by hash in src/knight/opa.py and the anchor's "
+                                "[toolchain]; it moves only with a Knight release and has no trust row"]
+
+
+@pytest.mark.parametrize("tool", ["zap", "scrapling", "playwright"])
+def test_a_row_whose_upstream_does_not_sign_needs_a_second_source(table, tool):
+    table.edit(tool, second_source=[])
+    kind = {"zap": "registry_digest", "scrapling": "pypi_hash", "playwright": "none"}[tool]
+    assert table.problems() == [f"{tool}: kind {kind} has no signature Knight checks, so second_source must name at "
+                                "least one second source"]
+
+
+def test_a_row_whose_upstream_signs_needs_no_second_source(table):
+    table.edit("nmap", second_source=[])
+    assert table.problems() == []
+
+
+def test_a_second_source_is_a_list_of_names(table):
+    table.edit("zap", second_source=["docker.io/zaproxy/zap-stable", ""])
+    assert table.problems() == ["zap: second_source must be a list of non-empty strings"]
+
+
+def test_an_openpgp_row_needs_a_40_hex_fingerprint_and_a_key_file_that_matches_its_pin(table):
+    [nmap] = [row for row in supply.trust_rows(table.root) if row.tool == "nmap"]
+    key = (table.folder / "keys" / "nmap.asc").read_bytes()
+    assert nmap.identity == NMAP_FINGERPRINT
+    assert nmap.key_file == "keys/nmap.asc"
+    assert nmap.file_sha256 == hashlib.sha256(key).hexdigest()
+    assert nmap.key == key
+    assert key.startswith(b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n")
+
+    for wrong in (NMAP_FINGERPRINT[:-1], NMAP_FINGERPRINT.lower(), "6B9355D0", NMAP_FINGERPRINT[:20] + " " + NMAP_FINGERPRINT[20:]):
+        table.edit("nmap", identity=wrong)
+        assert table.problems() == ["nmap: kind openpgp needs identity to be the key's fingerprint, 40 upper-case "
+                                    "hexadecimal digits"]
+    table.edit("nmap", identity=NMAP_FINGERPRINT)
+
+    table.edit("nmap", key_file="")
+    assert table.problems() == ["nmap: kind openpgp needs key_file, a file under config/supply/keys/"]
+    for outside in ("trust.yaml", "keys/../trust.yaml", "/etc/passwd", "keys/missing.asc"):
+        table.edit("nmap", key_file=outside)
+        assert table.problems() == [f"nmap: key_file {outside} is not a file under config/supply/keys/"]
+    table.edit("nmap", key_file="keys/nmap.asc")
+
+    table.edit("nmap", file_sha256="")
+    assert table.problems() == ["nmap: kind openpgp needs file_sha256, the 64 hexadecimal digit SHA-256 of its key file"]
+    table.edit("nmap", file_sha256=nmap.file_sha256)
+
+    (table.folder / "keys" / "nmap.asc").write_bytes(key + b"\n")
+    got = hashlib.sha256(key + b"\n").hexdigest()
+    assert table.problems() == [f"nmap: keys/nmap.asc has SHA-256 {got}, pinned {nmap.file_sha256}; a key changes "
+                                "only with a Knight release that moves its pin"]
+
+
+def test_a_row_that_pins_no_key_names_no_key_file(table):
+    table.edit("zap", key_file="keys/nmap.asc", file_sha256="0" * 64)
+    assert table.problems() == ["zap: kind registry_digest pins no key, so key_file and file_sha256 must be empty"]
+
+
+def test_a_gosumdb_row_names_the_checksum_database_verifier_key(table):
+    [naabu] = [row for row in supply.trust_rows(table.root) if row.tool == "naabu"]
+    assert naabu.identity.startswith("sum.golang.org+")
+    # A changed key, or a key hash that does not match the key, is refused.
+    name, key_hash, key = naabu.identity.split("+", 2)
+    for wrong in (f"{name}+{key_hash}+{key[:-2]}A=", f"{name}+00000000+{key}", "sum.golang.org", ""):
+        table.edit("naabu", identity=wrong)
+        assert table.problems() == ["naabu: kind gosumdb needs identity to be the checksum database's verifier key "
+                                    "line, <name>+<key hash>+<Ed25519 key>"]
+
+
+def test_a_sigstore_row_names_the_certificate_identity_and_issuer(table):
+    row = {**UNSIGNED_ROW, "tool": "sigstored", "kind": "sigstore",
+           "identity": "https://github.com/example/tool/.github/workflows/release.yml@refs/tags/v1 "
+                       "https://token.actions.githubusercontent.com"}
+    table.add(row)
+    assert table.problems() == []
+    # Knight has no Sigstore verifier yet, so a Sigstore row needs a second source too (plan, Stop and ask 5).
+    table.edit("sigstored", second_source=[])
+    assert table.problems() == ["sigstored: kind sigstore has no signature Knight checks, so second_source must name "
+                                "at least one second source"]
+    table.edit("sigstored", second_source=["a second source"], identity="https://github.com/example/tool/.github/workflows/release.yml@refs/tags/v1")
+    assert table.problems() == ["sigstored: kind sigstore needs identity to be the certificate identity, a space, "
+                                "and the issuer's https:// address"]
+
+
+@pytest.mark.parametrize("kind", ["md5", "gpg", "", "OpenPGP"])
+def test_a_trust_row_naming_an_unknown_kind_is_refused(table, kind):
+    table.edit("zap", kind=kind)
+    assert table.problems() == [f"zap: kind {kind!r} is not one of openpgp, gosumdb, registry_digest, pypi_hash, "
+                                "sigstore, none"]
+
+
+def test_a_trust_row_naming_a_plain_http_host_is_refused(table):
+    table.edit("nmap", hosts=["http://nmap.org"])
+    assert table.problems() == ["nmap: host http://nmap.org is plain HTTP; a fetch reaches HTTPS hosts only"]
+    for wrong in ("nmap.org", "https://nmap.org/dist", "https://nmap.org:8443", "https://user@example.com",
+                  "https://NMAP.org", "https://nmap.org/", "https://192.0.2.1", ""):
+        table.edit("nmap", hosts=[wrong])
+        assert table.problems() == [f"nmap: host {wrong!r} must be https:// and a lower-case host name, with no "
+                                    "port, path or user"]
+    table.edit("nmap", hosts=["https://nmap.org", "https://nmap.org"])
+    assert table.problems() == ["nmap: host https://nmap.org is listed twice"]
+
+
+def test_a_table_with_a_missing_or_unknown_field_is_refused(table):
+    doc = yaml.safe_load((table.folder / "trust.yaml").read_text(encoding="utf-8"))
+    del doc["rows"][0]["cooldown_days"]
+    doc["rows"][1]["mirror"] = "https://example.com"
+    table.write(doc)
+    assert table.problems() == ["nmap: missing cooldown_days", "naabu: unknown key mirror"]
+
+
+def test_a_row_listed_twice_or_a_key_written_twice_is_refused(table):
+    doc = yaml.safe_load((table.folder / "trust.yaml").read_text(encoding="utf-8"))
+    doc["rows"].append(dict(doc["rows"][0]))
+    table.write(doc)
+    assert table.problems() == ["nmap: listed twice"]
+    text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
+    (table.folder / "trust.yaml").write_text(text.replace("    kind: openpgp\n", "    kind: openpgp\n    kind: none\n", 1),
+                                             encoding="utf-8")
+    [problem] = table.problems()
+    assert problem.startswith("cannot read config/supply/trust.yaml: duplicate key 'kind'")
+
+
+def test_a_table_of_another_format_is_refused(table):
+    doc = yaml.safe_load((table.folder / "trust.yaml").read_text(encoding="utf-8"))
+    doc["format"] = "knight-trust/0"
+    table.write(doc)
+    assert table.problems() == ["format must be knight-trust/1, the one this Knight reads"]
+
+
+@pytest.mark.parametrize("days", [-1, 366, "7", True, 1.5])
+def test_a_cooldown_is_a_whole_number_of_days(table, days):
+    table.edit("nmap", cooldown_days=days)
+    assert table.problems() == ["nmap: cooldown_days must be a whole number of days from 0 to 365"]
+
+
+def test_trust_rows_are_read_only_from_the_checkout(monkeypatch):
+    def offline(*args, **kwargs):
+        raise AssertionError("the trust table reached for the network")
+
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    monkeypatch.setattr(socket, "create_connection", offline)
+    monkeypatch.setattr(socket, "getaddrinfo", offline)
+    # A table and a key planted in the Knight home, where an install writes, change nothing.
+    home = Path(os.environ["KNIGHT_HOME"])
+    planted = yaml.safe_dump({"format": "knight-trust/1", "rows": [{**UNSIGNED_ROW, "tool": "nmap"}]})
+    for where in (home / "config" / "supply", home / "supply", home / "tools", home):
+        where.mkdir(parents=True, exist_ok=True)
+        (where / "trust.yaml").write_text(planted, encoding="utf-8")
+        (where / "keys").mkdir(exist_ok=True)
+        (where / "keys" / "nmap.asc").write_text("planted", encoding="utf-8")
+
+    rows = supply.trust_rows()
+    assert supply.folder() == REPO / "config" / "supply"
+    assert rows == supply.trust_rows(REPO)
+    [nmap] = [row for row in rows if row.tool == "nmap"]
+    assert (nmap.kind, nmap.identity) == ("openpgp", NMAP_FINGERPRINT)
+    assert nmap.key == (REPO / "config" / "supply" / "keys" / "nmap.asc").read_bytes()
