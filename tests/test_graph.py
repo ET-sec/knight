@@ -399,6 +399,17 @@ def test_a_deeply_nested_record_is_refused(home):
         graph.build("lab-001")
 
 
+def test_a_record_nested_past_the_cap_is_refused_without_a_recursion_error(home):
+    # 500 deep parses fine on CPython (no RecursionError until far deeper), so the refusal here can
+    # come only from the reader's explicit depth cap, not from whatever the interpreter happens to raise.
+    body = body_from(record(nmap(port(80))))
+    raw = json.dumps(body)[:-1].encode() + b', "x": ' + b"[" * 500 + b"]" * 500 + b"}"
+    sealed.write(records.run_dir("lab-001", "r1") / "deep.json", raw)
+    audit.append("lab-001", "call", {"status": "done", "run_id": "r1", "record": "deep.json", "record_sha256": hashlib.sha256(raw).hexdigest()})
+    with pytest.raises(graph.GraphError, match="not a JSON document"):
+        graph.build("lab-001")
+
+
 def test_a_chain_that_is_not_text_is_refused(home):
     audit.chain_path("lab-001").parent.mkdir(parents=True)
     audit.chain_path("lab-001").write_bytes(b"\xff\xfe")
