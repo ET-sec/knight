@@ -25,6 +25,11 @@ through `paths.write_private`, which flushes it and the folder before the entry 
 there under the name is kept when it holds the same bytes, and replaced when it does not (a write a crash cut short).
 Only the commit service writes the journal, on its own thread. Nothing purges it in this release, and nothing
 encrypts it: it holds no target.
+
+`recorded` reads a frame back for `knight sched replay`: it checks the frame's bytes against the hash the entry
+names, then each block's against the hash the frame names, and rebuilds the `decide.Snapshot` and `now` the tick
+used. It reads only; it never makes the folder, and a frame or block that is missing, unreadable or changed raises
+JournalError naming it.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import zlib
 from collections.abc import Iterable, Sequence
@@ -168,3 +174,84 @@ class Journal:
             if _unpacked(path) != data:
                 paths.replace_private(path, packed)
         self._written.add(name)
+
+
+# Reading the journal back (knight sched replay). Nothing below makes the folder or writes a file.
+
+SHA = re.compile(r"[0-9a-f]{64}")
+
+
+def _number(value: Any) -> bool:
+    return type(value) in (int, float) and value == value
+
+
+def _whole(value: Any) -> bool:
+    return type(value) is int
+
+
+def _read(where: Path, sha: Any, suffix: str, what: str) -> Any:
+    """The document the journal holds under `sha`, once its bytes are checked against that hash. Raise JournalError
+    naming the file when it is missing, cannot be read, or holds other bytes."""
+    if not (isinstance(sha, str) and SHA.fullmatch(sha)):
+        raise JournalError(f"a {what} is named by 64 lowercase hexadecimal characters, and {sha!r} is not")
+    path = where / (sha + suffix)
+    if not os.path.lexists(path):
+        raise JournalError(f"the {what} {sha} is not in the scheduler journal at {where}")
+    data = _unpacked(path)
+    if data is None:
+        raise JournalError(f"the {what} {sha} in the scheduler journal cannot be read")
+    found = digest(data)
+    if found != sha:
+        raise JournalError(f"the {what} {sha} does not match its recorded hash: its bytes hash to {found}")
+    try:
+        doc = json.loads(data)
+    except ValueError as exc:
+        raise JournalError(f"the {what} {sha} is not a journal {what}: {exc}") from exc
+    if not (isinstance(doc, dict) and doc.get("v") == FORMAT):
+        raise JournalError(f"the {what} {sha} is not of journal format {FORMAT}")
+    return doc
+
+
+def _item(row: Any) -> decide.Item:
+    if not (isinstance(row, list) and len(row) == 10 and isinstance(row[0], str) and isinstance(row[3], str)
+            and all(_whole(v) for v in (*row[1:3], *row[4:]))):
+        raise ValueError("a call is a call id, a class and eight whole numbers")
+    return decide.Item(*row)
+
+
+def _running(row: Any) -> decide.Running:
+    if not (isinstance(row, list) and len(row) == 5 and isinstance(row[0], str) and all(_whole(v) for v in row[1:4])
+            and _number(row[4])):
+        raise ValueError("a running call is a call id, three whole numbers and an end time")
+    return decide.Running(*row)
+
+
+def recorded(sha: str, path: Path | None = None) -> tuple[decide.Snapshot, float]:
+    """The snapshot and the `now` behind the frame `sha`, rebuilt from the journal at `path` (the Knight home's when
+    None) after the frame and each block it names are checked against their hashes. Raise JournalError when one is
+    missing, unreadable or changed, or does not hold what a frame or block holds."""
+    where = path if path is not None else folder()
+    if os.path.lexists(where):
+        _owner_only(where)
+    body = _read(where, sha, FRAME, "frame")
+    try:
+        items: list[decide.Item] = []
+        for block_sha, bits in body["waiting"]:
+            block = _read(where, block_sha, BLOCK, "block")
+            calls = block["items"]
+            mask = bytes.fromhex(bits)
+            if not isinstance(calls, list) or len(mask) != (len(calls) + 7) // 8:
+                raise ValueError(f"the bitmap of block {block_sha} does not cover its {len(calls)} calls")
+            items.extend(_item(call) for n, call in enumerate(calls) if mask[n // 8] >> (n % 8) & 1)
+        p3, p4 = body["credits"]
+        slots, now, held = body["slots"], body["now"], body["held"]
+        if not (_whole(slots) and _whole(p3) and _whole(p4) and _number(now) and isinstance(held, list)
+                and all(_whole(h) for h in held)):
+            raise ValueError("the slots, credits and held engagements are whole numbers, and now is a number")
+        snapshot = decide.Snapshot(slots=slots, items=tuple(items), running=tuple(_running(r) for r in body["running"]),
+                                   held=frozenset(held), credits=decide.Credits(p3=p3, p4=p4))
+    except JournalError:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
+        raise JournalError(f"the frame {sha} does not hold a snapshot this release reads: {exc}") from exc
+    return snapshot, float(now)

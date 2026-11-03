@@ -14,7 +14,8 @@ against the chain with `knight report lint`, signing both tiers as the
 tester of record with `knight report sign`, ranking the next jobs with `knight plan` (which records each plan in the
 audit chain), the kill switch, settling the calls a dead process left open
 with `knight reconcile`, reading the audit chain with `knight
-audit verify`, `show`, `decisions` and `attempts`, and the osint lane's
+audit verify`, `show`, `decisions` and `attempts`, reading the scheduler's records of one call with `knight sched
+explain` and `replay`, and the osint lane's
 passive lookups with `knight osint run`, `list` and `queries`. Of these
 only `knight run`, `knight verify` and `knight osint run` start a container
 themselves; `knight run --detach` and `knight continue` leave that to knightd,
@@ -52,7 +53,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, control, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, intake, knightd, lab, notes, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, scope, tokens, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, decide, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, intake, knightd, lab, notes, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, tokens, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -1048,6 +1049,136 @@ def _status(args: argparse.Namespace) -> int:
         if store is not None:
             store.close()
     return 0
+
+
+# knight sched explain and replay. Both read the engagement's chain and the scheduler journal, and explain reads
+# queue.db read only to find the call's submission; neither asks knightd, needs a token or writes a file.
+# What each deferral reason and start rule means, in the words explain prints.
+SCHED_WAITED = {
+    decide.HELD: "its engagement was held, by a pause or a stop",
+    decide.SUBMISSION_WORKERS: "its submission already ran as many calls as it has workers",
+    decide.TARGET_SLOT_BUSY: "its target already ran as many calls as its per-target limit allows",
+    decide.CAPACITY: "every slot was taken",
+}
+SCHED_RULE = {
+    decide.CLASS_RANK: "its class, plan rank and enqueue order, as P1 and P2 calls go first",
+    decide.SHARE: "the share of the free slots that P3 and P4 split",
+}
+# replay's exit status when a decision differs from its record or the call has none.
+SCHED_DIFFERENT = 1
+
+
+def _sched_call(call_id: str) -> str:
+    if not queuestore.CALL_ID.fullmatch(call_id):
+        raise schedjournal.JournalError(f"a call id is 32 lowercase hexadecimal characters, and {call_id!r} is not")
+    return call_id
+
+
+def _sched_entries(entries: list[dict[str, Any]], op: str | None = None) -> list[dict[str, Any]]:
+    return [e for e in entries if e.get("kind") == commitsvc.SCHED and isinstance(e.get("data"), dict)
+            and (op is None or e["data"].get("op") == op)]
+
+
+def _sched_submission(engagement: str, call_id: str) -> str | None:
+    """The submission queue.db, opened read only, puts `call_id` in; None when there is no queue or it no longer
+    holds the call."""
+    path = queuestore.queue_path()
+    if not path.is_file():
+        return None
+    try:
+        store = queuestore.SqliteQueue(path)
+    except queuestore.QueueError:
+        return None
+    try:
+        return next((r.sub_id for r in store.rows(engagement) if r.call_id == call_id), None)
+    finally:
+        store.close()
+
+
+def _sched_words(data: dict[str, Any]) -> str:
+    """One sched entry in plain words."""
+    op = data.get("op")
+    client = data.get("client")
+    kind = client.get("kind") if isinstance(client, dict) else None
+    if op == "admit":
+        sent = data.get("submitted_by", kind)
+        again = ", recorded again by knightd at a restart" if data.get("recovered") else ""
+        return f"admitted in submission {data.get('sub_id')} with {data.get('count')} calls, sent by {sent}{again}"
+    if op == "defer":
+        reason = data.get("reason")
+        return f"waited: {SCHED_WAITED.get(reason, 'for a reason this knight does not know')} ({reason})"
+    if op == "dispatch":
+        why, runner_up = data.get("why"), data.get("runner_up")
+        behind = f"the next call in line, {runner_up}, waited" if runner_up else "no call waited behind it"
+        return (f"started as class {data.get('class')} by {SCHED_RULE.get(why, 'a rule this knight does not know')} "
+                f"({why}); {behind}")
+    if op == "pause":
+        return f"the engagement was paused by {kind}: {data.get('reason')}"
+    if op == "continue":
+        return f"the engagement was taken up again by {kind}"
+    return f"{op}"
+
+
+def _sched_explain(args: argparse.Namespace) -> int:
+    """Every sched entry about the call in chain order: its submission's admit, each deferral, each start, and each
+    pause or continue of the engagement between the first of them and its last start."""
+    call_id = _sched_call(args.call_id)
+    entries = audit.entries(args.engagement)
+    sched = _sched_entries(entries)
+    about = [e for e in sched if e["data"].get("call_id") == call_id]
+    sub_id = _sched_submission(args.engagement, call_id)
+    admits = [e for e in sched if sub_id is not None and e["data"].get("op") == "admit"
+              and e["data"].get("sub_id") == sub_id][:1]
+    if not about and not admits:
+        print(f"the chain of engagement {t(args.engagement)} holds no scheduler entry about call {call_id}")
+        return SCHED_DIFFERENT
+    first = min(e["seq"] for e in about + admits)
+    started = bool(about) and about[-1]["data"].get("op") == "dispatch"
+    last = about[-1]["seq"] if started else entries[-1]["seq"]
+    pauses = [e for e in sched if e["data"].get("op") in commitsvc.RECORD_OPS and first < e["seq"] <= last]
+    print(f"call {call_id} of engagement {t(args.engagement)}")
+    if sub_id is None:
+        print("queue.db no longer holds this call, so the admit entry of its submission is not shown")
+    for e in sorted(admits + about + pauses, key=lambda e: e["seq"]):
+        print(f"{e['seq']:>4}  {t(e['time'])}  {t(_sched_words(e['data']))}")
+    return 0
+
+
+def _sched_start(cls: Any, why: Any, runner_up: Any) -> str:
+    return f"class {cls} by {why} with " + (f"runner-up {runner_up}" if runner_up else "no runner-up")
+
+
+def _sched_replay(args: argparse.Namespace) -> int:
+    """Each dispatch entry of the call against decide() run again on its rebuilt snapshot: `same` when it starts the
+    call with the recorded class, rule and runner-up. Every frame is loaded and checked before any verdict is
+    printed, so a missing or changed frame, or an unknown rules version, refuses the whole replay."""
+    call_id = _sched_call(args.call_id)
+    dispatches = [e for e in _sched_entries(audit.entries(args.engagement), "dispatch")
+                  if e["data"].get("call_id") == call_id]
+    if not dispatches:
+        print(f"call {call_id} was never dispatched: the chain of engagement {t(args.engagement)} holds no dispatch "
+              "entry for it")
+        return SCHED_DIFFERENT
+    loaded = []
+    for e in dispatches:
+        rules = e["data"].get("rules")
+        if rules != decide.DECIDE_RULES:
+            raise schedjournal.JournalError(f"the dispatch entry at seq {e['seq']} was decided under rules version "
+                                            f"{rules!r}, and this knight replays {decide.DECIDE_RULES}")
+        loaded.append((e, *schedjournal.recorded(e["data"].get("frame"))))
+    differ = False
+    for e, snapshot, now in loaded:
+        data = e["data"]
+        got = next((s for s in decide.decide(snapshot, now).starts if s.call_id == call_id), None)
+        recorded = (data.get("class"), data.get("why"), data.get("runner_up"))
+        line = f"{e['seq']:>4}  tick {data.get('tick')}  frame {data['frame'][:12]}: "
+        if got is not None and (got.priority_class, got.why, got.runner_up) == recorded:
+            print(t(line + "same"))
+            continue
+        differ = True
+        now_gives = "no start of this call" if got is None else _sched_start(got.priority_class, got.why, got.runner_up)
+        print(t(line + f"different: recorded {_sched_start(*recorded)}; decide() now gives {now_gives}"))
+    return SCHED_DIFFERENT if differ else 0
 
 
 @_knightd_errors
@@ -2151,6 +2282,17 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
     rep.set_defaults(func=_audit_repair)
 
+    sched_cmd = sub.add_parser("sched", help="read the scheduler's records of one call from the audit chain and the scheduler journal; asks knightd nothing and writes nothing")
+    sched_sub = sched_cmd.add_subparsers(dest="action", required=True)
+    sx = sched_sub.add_parser("explain", help="list every scheduler entry about the call in plain words: its submission's admit, each deferral and its reason, any pause, and each start with its class, rule and runner-up")
+    sx.add_argument("engagement")
+    sx.add_argument("call_id")
+    sx.set_defaults(func=_sched_explain)
+    srp = sched_sub.add_parser("replay", help="rebuild the snapshot behind each dispatch of the call from the journal and run the rule again; exits 0 when every decision is the same, 1 when one differs or the call was never dispatched, 2 when a frame is missing or changed or its rules version is unknown")
+    srp.add_argument("engagement")
+    srp.add_argument("call_id")
+    srp.set_defaults(func=_sched_replay)
+
     authz_cmd = sub.add_parser("authorize", help="the owner's proof of authorization: make a token, print the record the owner publishes, check it")
     authz_sub = authz_cmd.add_subparsers(dest="authorize_cmd", required=True)
     authz_sub.add_parser("token", help="print a fresh random token for authorization.token").set_defaults(func=_authorize_token)
@@ -2406,7 +2548,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command not in ("halt", "doctor", "anchor"):
             passkey.edition()
         return args.func(args)
-    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError) as exc:
+    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         # knight ci keeps 2 for a finding at or above --fail-on; a refusal to start, such as the edition's, exits 1.
         return ci.ERROR if args.command == "ci" else 2
