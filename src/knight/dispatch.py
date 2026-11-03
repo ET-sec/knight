@@ -93,7 +93,11 @@ above. `call_ids` gives each call the id it runs under, in place of the one
 its lane would mint. `hold` is asked by each worker before it takes its next
 call: it may block while the caller holds the batch, and returns True to go
 on or False to take no more calls, so the calls left are answered as not
-run. `on_take` is told the place of each call a worker takes, before the
+run. A taken call that had to wait for its target's slot asks `hold` again
+once it holds the slot, before anything else: False hands it back not run
+(`HeldBack`, recorded nowhere), so a hold that lands while a call waits for
+its slot still stops it. A call that found its slot free is not asked again,
+since its worker asked just before it took the call. `on_take` is told the place of each call a worker takes, before the
 call's lane or run stop is read, and `on_result` is told each taken call's
 result once its lane stop and the pause count are done. A hook that raises
 stops every worker, as a write that fails does.
@@ -151,6 +155,15 @@ class Results(list):
     paused: str | None = None
 
 
+# Why a call the caller's hold stopped, once it held its target's slot, was not run.
+HELD_BACK = "not run: the caller held the batch while this call waited for its target's slot"
+
+
+class HeldBack(run.Result):
+    """A call handed back not run: it waited for its target's slot, and the caller's hold, asked again once the slot
+    was held, said stop. Nothing Knight checks refused it and nothing records it, so the caller may run it later."""
+
+
 def execute_many(
     calls: list[dict[str, Any]],
     verified_scope: dict[str, Any],
@@ -177,7 +190,9 @@ def execute_many(
     `call_ids`, when given, holds one id per call, in the calls' order: 32 lowercase hex digits each, no two the
     same, checked before the anchor is asked, else RunError. Each call's run.execute or osint.execute gets its
     id. `hold`, `on_take` and `on_result` are the caller's hooks (module docstring); a `hold` that blocks keeps its
-    worker until it returns, an interrupt included. With all four None the run is the one it always was.
+    worker until it returns, an interrupt included, and one asked again by a call holding its slot keeps that slot
+    until it returns. `on_result` is told of a call handed back (`HeldBack`) as of any other. With all four None the
+    run is the one it always was.
     """
     if not 1 <= workers <= MAX_WORKERS:
         raise run.RunError(f"workers must be 1 to {MAX_WORKERS}")
@@ -262,7 +277,15 @@ def execute_many(
             slot = limits[_key(call)]
         approval_doc = call.get("approval")
         check = lane_stopped(str(call.get("lane", "")))
-        with slot:
+        # With a hold given, a call that finds its target's slot taken notes that it waited; with none, it waits as before.
+        queued_for_slot = hold is not None and not slot.acquire(blocking=False)
+        if hold is None or queued_for_slot:
+            slot.acquire()
+        try:
+            # The caller may have held the batch while this call waited for its slot: asked again, it may say stop,
+            # and the call is handed back not run, recorded nowhere, for the caller to put back in its queue.
+            if queued_for_slot and hold is not None and not hold():
+                return HeldBack("refused", dict(call), reasons=[HELD_BACK], failure_class=failure.OPERATOR)
             # The lane may have stopped while this call waited for its target's slot.
             waited = check()
             if waited:
@@ -303,8 +326,10 @@ def execute_many(
                 )
             except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                 return raised(call, exc)
+        finally:
+            slot.release()
 
-    queue = [(_rank(c), n) for n, c in enumerate(calls)]
+    queue =[(_rank(c), n) for n, c in enumerate(calls)]
     heapq.heapify(queue)
     results: list[run.Result | osint.Result | None] = [None] * len(calls)
 

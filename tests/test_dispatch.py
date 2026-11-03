@@ -1085,3 +1085,80 @@ def test_a_decoy_stops_its_lane_with_hooks_given(monkeypatch, home):
     stops = [e for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
     assert len(stops) == 1 and stops[0]["data"]["lane"] == "scout" and stops[0]["data"]["containers_killed"] == ["c1"]
     assert taken == told == [0, 1, 2, 3]
+
+
+# --- A call that waited for its target's slot asks the hold again -----------------------
+# Each failed before its change: the waiting call started as soon as the slot freed, whatever the hold said by then.
+
+
+class Blocked(Recorder):
+    """A Recorder whose calls to a target in `blocked` wait for `release` first."""
+
+    def __init__(self, blocked=()):
+        super().__init__()
+        self.blocked = set(blocked)
+        self.release = threading.Event()
+
+    def __call__(self, c, *args, **kwargs):
+        if c["target"] in self.blocked:
+            with self.lock:
+                self.started.append(c["run_id"])
+            assert self.release.wait(10), "the test never released the call"
+            return run.Result("done", dict(c))
+        return super().__call__(c, *args, **kwargs)
+
+
+def test_a_call_that_waited_for_its_slot_asks_the_hold_again_and_is_handed_back_not_run(monkeypatch):
+    rec = Blocked(blocked={"a.lab.test"})
+    monkeypatch.setattr(run, "execute", rec)
+    stop = threading.Event()
+    lock = threading.Lock()
+    taken, told = [], []
+
+    def on_take(n):
+        with lock:
+            taken.append(n)
+
+    def on_result(n, result):
+        with lock:
+            told.append((n, result))
+
+    calls = [ranked("a.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)]
+    out: list[dispatch.Results] = []
+    t = threading.Thread(target=lambda: out.append(dispatch.execute_many(
+        calls, {}, Path("x"), workers=2, per_target=1, hold=lambda: not stop.is_set(), on_take=on_take, on_result=on_result)))
+    t.start()
+    deadline = time.monotonic() + 5
+    while len(taken) < 2 or rec.started != ["r0"]:
+        assert time.monotonic() < deadline, "both calls were never taken"
+        time.sleep(0.01)
+    # The second call now waits for the first's slot; the hold says stop, then the slot frees.
+    time.sleep(0.3)
+    stop.set()
+    rec.release.set()
+    t.join(10)
+    assert not t.is_alive()
+    assert rec.started == ["r0"]
+    results = out[0]
+    assert results[0].status == "done"
+    assert isinstance(results[1], dispatch.HeldBack) and results[1].reasons == [dispatch.HELD_BACK]
+    assert results[1].status == "refused" and results[1].failure_class == "operator"
+    # The caller is told of the call it took and that never ran, so it can put it back.
+    assert sorted(n for n, _ in told) == [0, 1]
+    assert dict(told)[1] is results[1]
+
+
+def test_a_call_that_found_its_slot_free_is_not_asked_again(monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+    asked = []
+
+    def hold():
+        asked.append(len(rec.started))
+        return True
+
+    results = dispatch.execute_many([ranked("a.lab.test", 0, rank=1), ranked("b.lab.test", 1, rank=2)], {}, Path("x"),
+                                    workers=1, hold=hold)
+    assert [r.status for r in results] == ["done", "done"]
+    # Once before each take and once after the last call; never between a free slot and the start.
+    assert asked == [0, 1, 2]
