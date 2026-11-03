@@ -388,6 +388,39 @@ def test_a_pause_never_starts_a_call_waiting_for_its_targets_slot_and_it_stays_q
     assert by_id(stored())[admitted[1]].lease_count == 1
 
 
+def test_a_leased_call_waiting_for_its_targets_slot_goes_back_to_queued_when_a_pause_lands(monkeypatch, signed):
+    # The pump's backstop behind the scheduler: were the scheduler to hand out a call whose target's slot is busy, the
+    # dispatcher's slot wait asks hold() again, and a pause sends the leased call back to queued, never started.
+    real = sched.decide.decide
+
+    def wider(snapshot: Any, now: float) -> Any:
+        # The scheduler allows two calls a target, the dispatcher still one.
+        return real(dataclasses.replace(
+            snapshot, items=tuple(dataclasses.replace(i, per_target=2) for i in snapshot.items),
+            running=tuple(dataclasses.replace(r, per_target=2) for r in snapshot.running)), now)
+
+    monkeypatch.setattr(sched.decide, "decide", wider)
+    starts = stub(monkeypatch, Starts(blocked=("x.lab.test",)))
+    batch = [call("x.lab.test", rank=1), call("x.lab.test", rank=2)]
+    with kf.running() as daemon:
+        admitted = submitted(signed, batch, workers=2, per_target=1)["admitted"]
+        wait_for(lambda: starts.count == 1 and by_id(stored())[admitted[1]].state == "leased",
+                 what="the first call running, the second leased and waiting for the slot")
+        assert _operator("pause")["refused"] == []
+        starts.release.set()
+        wait_for(lambda: by_id(stored())[admitted[0]].state == "done", what="the first call to finish")
+        wait_for(settled(daemon), what="no call leased or started")
+        rows = by_id(stored())
+        second = rows[admitted[1]]
+        assert (second.state, second.lease_count) == ("queued", 1)
+        assert second.payload is not None
+        assert starts.ids() == [admitted[0]]
+        assert daemon.holds.held(ENG)
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(finished(daemon, 2), what="the second call to run after continue")
+    assert starts.ids() == admitted
+
+
 def test_a_stopping_knightd_never_starts_a_call_waiting_for_its_slot_and_it_stays_queued(monkeypatch, signed):
     starts = stub(monkeypatch, Starts(blocked=("x.lab.test",)))
     batch = [call("x.lab.test", rank=1), call("x.lab.test", rank=2)]
@@ -1229,3 +1262,30 @@ def test_the_pump_shows_the_scheduler_the_admission_order_of_the_queued_submissi
             call_id=f"{n}" * 32, sub_id=sub.sub_id, idx=0, engagement=ENG, run_id="r1", lane="scout", tool="nmap",
             rank=None, payload=json.dumps(call(f"h{n}.lab.test")).encode(), priority_class="P3", cost=0)])
     assert {i.call_id: i.enq for i in runner.sched.snapshot().items} == {"1" * 32: 0, "0" * 32: sched.STRIDE}
+
+
+class Admitted(Queued):
+    """A commit service that names queued submissions and returns each, admitted, by its id."""
+
+    def __init__(self, subs: list[queuestore.Submission]) -> None:
+        super().__init__([s.sub_id for s in subs])
+        self.subs = {s.sub_id: s for s in subs}
+
+    def submission(self, sub_id: str) -> queuestore.Submission | None:  # type: ignore[override]
+        return self.subs.get(sub_id)
+
+
+def test_the_pump_takes_up_no_submission_while_another_batch_of_its_engagement_is_pausing(tmp_path):
+    # A batch whose run paused holds its engagement only when it ends; until then no other submission of it is taken
+    # up, so none starts beside the pause. A submission of another engagement is taken up as before.
+    base = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), admit_seq=1)
+    waiting = dataclasses.replace(base, sub_id="w" * 32)
+    other = dataclasses.replace(base, sub_id="o" * 32, engagement="lab-002")
+    runner = pump.Pump(Admitted([waiting]), control.Holds(), sched.Scheduler(1))  # type: ignore[arg-type]
+    assert runner.next() == waiting
+    runner._pausing.add((ENG, "p" * 32))
+    assert runner.next() is None
+    runner.commit = Admitted([waiting, other])  # type: ignore[assignment]
+    assert runner.next() == other
+    runner._pausing.discard((ENG, "p" * 32))
+    assert runner.next() == waiting
