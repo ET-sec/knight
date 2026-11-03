@@ -27,7 +27,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import audit, control, knightd, paths
+from knight import audit, control, intake, knightd, paths
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -291,3 +291,14 @@ def test_each_socket_takes_only_its_own_verbs(tmp_path):
         assert codes(ask({"verb": "pause", "token": kf.operator_token(), "engagement": "../x"})) == ["bad_request"]
         assert codes(ask(operator("pause", engagement=ENG, reason="Not A Code"))) == ["bad_request"]
         assert not control.paused(ENG)
+
+
+def test_a_loop_client_reads_the_fixed_text_of_its_refusal_on_the_control_socket():
+    with kf.running() as daemon:
+        loop = daemon.tokens.issue("loop")
+        found = ask({"verb": "submit", "token": loop, "calls": []})
+        assert codes(found) == ["wrong_socket"]
+        assert found["refused"][0]["reason"] == intake.FIXED_TEXT["wrong_socket"] + intake.LOG_NOTE
+        # The operator reads which socket takes what.
+        found = ask(operator("submit", calls=[]))
+        assert codes(found) == ["wrong_socket"] and "knightd.sock" in found["refused"][0]["reason"]

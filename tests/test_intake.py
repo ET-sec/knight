@@ -12,6 +12,7 @@ before its test returns.
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import shutil
 import socket
@@ -316,3 +317,31 @@ def test_a_scope_that_is_not_a_regular_file_of_this_user_within_the_cap_is_refus
             assert refused(kf.ask(kf.submit(signed, [], kf.operator_token()), timeout=10)) != []
         finally:
             _release(tmp_path / "lab.yaml")
+
+
+@pytest.mark.usefixtures("short_home")
+def test_a_client_that_is_not_the_operator_reads_fixed_text_and_the_detail_goes_to_the_log(tmp_path, capsys):
+    # A file of the user's that is not YAML: the parser's error quotes the line it stopped at.
+    secret = tmp_path / "secret.yaml"
+    secret.write_text('secret = "hunter2": : x\n', encoding="utf-8")
+    probe = kf.submit((secret, kf.signed_scope(tmp_path)[1]), kf.calls(2), None)
+    with kf.running() as daemon:
+        loop = daemon.tokens.issue("loop")
+        found = kf.ask({**probe, "token": loop})
+        assert refused(found) == ["scope_invalid"] and found["admitted"] == []
+        assert "hunter2" not in json.dumps(found) and str(secret) not in json.dumps(found)
+        assert found["refused"][0]["reason"] == intake.FIXED_TEXT["scope_invalid"] + intake.LOG_NOTE
+        # Every code admission or the intake can answer has its fixed text.
+        assert not set(CODES) - set(intake.FIXED_TEXT)
+        # The operator still reads the detail in the answer.
+        found = kf.ask({**probe, "token": kf.operator_token()})
+        assert refused(found) == ["scope_invalid"] and "hunter2" in found["refused"][0]["reason"]
+    # The loop's refusal is in knightd's log, run/knightd.log, with its detail.
+    logged = [line for line in capsys.readouterr().err.splitlines() if "loop client" in line]
+    assert len(logged) == 1 and "scope_invalid" in logged[0] and "hunter2" in logged[0]
+
+
+# Every refusal code a submission can be answered with.
+CODES = ("bad_request", "request_too_many", "rootful_not_allowed", "path_not_absolute", "shape", "needs_reader",
+         "closed", "halted", "window_closed", "file_refused", "scope_unrecorded", "scope_invalid", "config_invalid",
+         "queue_cap", "chain_unwritten", "wrong_socket", "stopping", "knightd_error", "verb_not_allowed")

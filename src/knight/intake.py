@@ -19,7 +19,11 @@ so no call is admitted that the stopping pump would leave behind. Each accepted 
 so knightd's idle clock starts again at a client served whole between two of its polls.
 
 Every answer has the same three fields as admission's: `{"admitted": [...], "sub_id": ..., "refused": [...]}`; a
-refusal the intake makes itself has `index` None.
+refusal the intake makes itself has `index` None. Once the token names a client that is not the operator, each
+refusal it is answered with carries the fixed text of its code (`FIXED_TEXT`, `for_client`), on this socket and on
+the control socket: a refusal's detail can quote a line of a file the client named, such as the line a scope stopped
+parsing at, so the detail goes to knightd's log, run/knightd.log, and only the operator reads it in the answer. A
+refusal made before the token is read quotes nothing but the request and knightd's own limits, and keeps its text.
 
 `Client` is the other end, for the `knight` command. It finds knightd by its lock: `run/knightd.pid` locked by a
 process means knightd runs, and the file names its pid. It asks who holds that lock without taking it (`locked`):
@@ -48,6 +52,7 @@ from typing import Any
 
 from knight import admission, paths, tokens
 from knight.commitsvc import CommitService
+from knight.output import terminal as t
 
 INTAKE_SOCKET = "knightd.sock"
 CONTROL_SOCKET = "control.sock"
@@ -81,6 +86,48 @@ class IntakeError(Exception):
 
 def refusal(code: str, reason: str) -> dict[str, Any]:
     return {"admitted": [], "sub_id": None, "refused": [{"index": None, "reason_code": code, "reason": reason}]}
+
+
+# The text a client that is not the operator reads for each refusal code; the detail is in knightd's log.
+FIXED_TEXT: dict[str, str] = {
+    "bad_request": "the request is not one knightd takes",
+    "request_too_many": f"a submission holds at most {admission.MAX_CALLS} calls",
+    "rootful_not_allowed": "knightd runs no call with allow_rootful; the operator runs it in the foreground",
+    "path_not_absolute": "the scope, the public key and the batch approval are sent as absolute paths",
+    "shape": "this call is not one knightd takes",
+    "needs_reader": "this call replays a finding from sealed evidence, which knightd cannot read; the operator runs it "
+                    "in the foreground",
+    "closed": "the engagement is closed and takes no call",
+    "halted": "the engagement is halted; the operator lifts a halt with knight resume",
+    "window_closed": "the engagement window is not open",
+    "file_refused": "a file the submission names is not a regular file of this user within knightd's size cap",
+    "scope_unrecorded": "the scope needs passkey state recorded, which knightd never writes; the operator records it "
+                        "with knight scope verify",
+    "scope_invalid": "the scope does not verify for these calls",
+    "config_invalid": "knight.toml does not hold settings knightd can use",
+    "queue_cap": "the engagement's queue cap would be passed",
+    "chain_unwritten": "the engagement's audit chain could not be written",
+    "wrong_socket": "this verb is asked on knightd's other socket",
+    "stopping": "knightd is stopping and takes no submission; submit again once it is started",
+    "knightd_error": "knightd could not take the submission",
+    "verb_not_allowed": "this client may not ask that",
+}
+# The text for a code FIXED_TEXT does not name.
+REFUSED_TEXT = "refused"
+LOG_NOTE = "; the operator finds the detail in run/knightd.log"
+
+
+def for_client(answer: dict[str, Any], kind: str, pid: int) -> dict[str, Any]:
+    """`answer` as a client of `kind` reads it. The operator reads it whole. Any other client reads each refusal with
+    its code's fixed text, and its detail goes to knightd's log, one line a refusal."""
+    found = answer.get("refused")
+    if kind == "operator" or not isinstance(found, list) or not found:
+        return answer
+    for item in found:
+        print(f"knightd: refused a {kind} client (pid {pid}): {item.get('reason_code')}: {t(item.get('reason'))}",
+              file=sys.stderr)
+    fixed = [{**item, "reason": FIXED_TEXT.get(str(item.get("reason_code")), REFUSED_TEXT) + LOG_NOTE} for item in found]
+    return {**answer, "refused": fixed}
 
 
 def _check_length(path: Path) -> None:
@@ -282,11 +329,16 @@ class Intake:
         return kind, pid, request
 
     def handle(self, conn: socket.socket) -> dict[str, Any]:
-        """The answer to the one request on `conn`: the request read (`read_request`), then admission."""
+        """The answer to the one request on `conn`: the request read (`read_request`), then admission, as the client's
+        kind reads it (`for_client`)."""
         try:
             kind, pid, request = self.read_request(conn)
         except tokens.Refused as exc:
             return refusal(exc.code, exc.reason)
+        return for_client(self.take(kind, pid, request), kind, pid)
+
+    def take(self, kind: str, pid: int, request: dict[str, Any]) -> dict[str, Any]:
+        """The answer to a request whose client is known, before `for_client` fits it to the client's kind."""
         if request["verb"] != "submit":
             return refusal("wrong_socket", f"{request['verb']} is asked on {CONTROL_SOCKET}; {INTAKE_SOCKET} takes "
                            "submissions only")

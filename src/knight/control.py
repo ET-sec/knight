@@ -294,10 +294,18 @@ class Control(intake.Intake):
     # The requests.
 
     def respond(self, conn: socket.socket) -> tuple[dict[str, Any], Callable[[], None] | None]:
+        """The answer to the one request on `conn`, as the client's kind reads it (intake.for_client), and what to do
+        once it is sent."""
         try:
             kind, pid, request = self.read_request(conn)
         except tokens.Refused as exc:
             return refusal(exc.code, exc.reason), None
+        answer, then = self.serve_verb(kind, pid, request)
+        return intake.for_client(answer, kind, pid), then
+
+    def serve_verb(self, kind: str, pid: int,
+                   request: dict[str, Any]) -> tuple[dict[str, Any], Callable[[], None] | None]:
+        """The answer to a verb whose client is known, before intake.for_client fits it to the client's kind."""
         verb = request["verb"]
         client = {"kind": kind, "pid": pid}
         if verb == "status":
