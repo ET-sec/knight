@@ -86,3 +86,22 @@ def test_an_untracked_table_fails(check, monkeypatch):
     (check.root / TABLE).unlink()
     gitrepo.stage(check.root, TABLE)
     assert check() == [f"{TABLE}: missing or not tracked; it names how each third-party tool's upstream signs"]
+
+
+def test_supply_starts_no_timer_thread_or_sudo():
+    # src/knight/supply.py runs only inside a command the operator typed: it imports nothing that starts a thread, a
+    # scheduler or a timer, starts no process that could outlive the command, and never names the command that asks
+    # for a password to run as root.
+    import ast
+
+    source = (REPO / "src" / "knight" / "supply.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    imported |= {(node.module or "").split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    assert not imported & {"threading", "sched", "_thread", "asyncio", "multiprocessing", "concurrent"}
+    from_signal = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == "signal"
+                   for alias in node.names}
+    attributes = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    assert not (attributes | names | from_signal) & {"setitimer", "alarm", "Timer", "Thread", "Popen", "fork", "daemon"}
+    assert "sudo" not in source.lower()

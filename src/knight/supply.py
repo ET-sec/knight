@@ -36,6 +36,8 @@ from __future__ import annotations
 import base64
 import binascii
 import datetime
+import errno
+import fcntl
 import hashlib
 import http.client
 import json
@@ -556,10 +558,7 @@ def locked_folders(root: Path | None = None) -> dict[str, str]:
     the catalog cannot."""
     repo = _repo(root)
     rows = trust_rows(repo)
-    try:
-        catalog = yaml.safe_load((repo / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
-    except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError) as exc:
-        raise LockError(f"catalog/tools.yaml: cannot be read: {exc}") from exc
+    catalog = _catalog_tools(repo)
     found: dict[str, str] = {}
     for row in rows:
         entry = catalog.get(row.tool) if isinstance(catalog, dict) else None
@@ -567,6 +566,14 @@ def locked_folders(root: Path | None = None) -> dict[str, str]:
         if isinstance(wrapper, str) and FOLDER.fullmatch(wrapper.rstrip("/")):
             found[wrapper.rstrip("/")] = row.tool
     return found
+
+
+def _catalog_tools(repo: Path) -> Any:
+    """The `catalog.tools` mapping of catalog/tools.yaml in the checkout, as read; raises LockError when it cannot be."""
+    try:
+        return yaml.safe_load((repo / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError) as exc:
+        raise LockError(f"catalog/tools.yaml: cannot be read: {exc}") from exc
 
 
 def lock_problems(root: Path | None = None) -> list[str]:
@@ -1265,3 +1272,342 @@ def _keyring(key: bytes) -> bytes:
         return base64.b64decode(data, validate=True)
     except (IndexError, binascii.Error) as exc:
         raise FetchError(f"the pinned key is not armored OpenPGP text: {exc}") from exc
+
+
+# --- consent and the tools chain -----------------------------------------------------------------------------------
+#
+# `knight tools install` installs nothing until the person at the command line consents to a screen (`screen`): one
+# block per tool Knight builds from a folder with a tool lock, in catalog order, naming its version and tier, its
+# official source, its license, what its upstream signs and the identity Knight pins for it, its build folder and every
+# artifact the lock names. The screen ends with the lock hash, the SHA-256 of the canonical map of every lock entry it
+# shows, and its own SHA-256. At a terminal the answer is a typed yes; without one, only `--accept-lock` naming the lock
+# hash shown consents (plan, Stop and ask 8). `consent` records the answer, `tool_consent` or `tool_declined`, and an
+# install proceeds only on the newest answer being a consent for the lock hash the checkout holds then (`consented`).
+#
+# The answers go into the tools chain, `tools_chain`, beside the machine lock in the pinned Knight home. It is written
+# with the audit chain's own entry format, hash rules, lock and flushed write (audit.py `_entry`, `verified_entries`,
+# `wait_lock`, `_write_entry`), so audit.verify checks it as it checks an engagement chain. Its entries carry
+# TOOLS_CHAIN_ID where an engagement chain's carry the engagement, an id paths.safe_id refuses, so no engagement can
+# take it, and the chain sits outside the audit folder, so no engagement id names its file.
+#
+# The command refuses while any engagement under the home has open work or a run credential not yet expired (`in_use`),
+# and tries nothing again later: it starts no thread, timer or process that outlives it.
+
+TOOLS_CHAIN = "chain.jsonl"
+# A colon names no file, so paths.safe_id, and with it every engagement path, refuses this id.
+TOOLS_CHAIN_ID = "knight:tools"
+CONSENT, DECLINED = "tool_consent", "tool_declined"
+INSTALLED, INSTALL_FAILED = "tool_installed", "tool_install_failed"
+ANSWERS = (CONSENT, DECLINED)
+QUESTION = "Install these tools from their official sources and build their images on this machine? Type yes to agree"
+# Tools whose catalog notes line is about their license, so the screen shows it (plan, Stop and ask 13).
+LICENSE_NOTED = frozenset({"nmap"})
+# What the hash in the lock pins, for a row whose upstream signs nothing Knight checks.
+PINNED_BY_HASH = {"registry_digest": "the image digest", "pypi_hash": "each wheel's SHA-256", "none": "each file's SHA-256",
+                  "sigstore": "each file's SHA-256"}
+
+
+class ConsentError(Exception):
+    """Nothing was installed: there is no consent for the lock the checkout holds, or a tool may be in use."""
+
+
+@dataclass(frozen=True)
+class Screen:
+    """The consent screen as shown, the lock hash it names, its own SHA-256, and each tool's version and lock entry."""
+
+    text: str
+    lock_sha256: str
+    screen_sha256: str
+    tools: tuple[dict[str, str], ...]
+
+
+def tools_chain() -> Path:
+    """`<Knight home>/tools/chain.jsonl`, beside the machine lock under the home `paths.home` pins."""
+    return machine_lock_path().parent / TOOLS_CHAIN
+
+
+def screen(root: Path | None = None) -> Screen:
+    """The consent screen for every tool Knight builds from a folder with a tool lock in the checkout (`root`).
+
+    Raises ConsentError when the trust table, the catalog or a lock cannot be read, or a lock breaks its trust row or
+    its folder's pins (`lock_problems`): Knight asks nothing about a lock it would refuse.
+    """
+    # Imported here: the repository checker loads this module without the package's dependencies.
+    from knight.output import terminal
+
+    repo = _repo(root)
+    found = lock_problems(repo)
+    if found:
+        raise ConsentError("the tool locks in this checkout break their rules, so Knight asks nothing: " + "; ".join(found))
+    try:
+        folder_of = {tool: name for name, tool in locked_folders(repo).items()}
+        rows = {row.tool: row for row in trust_rows(repo)}
+        catalog = _catalog_tools(repo)
+        order = [tool for tool in catalog if tool in folder_of]
+        entries = {tool: read_lock(folder_of[tool], repo) for tool in order}
+    except (TrustRootError, LockError, AttributeError) as exc:
+        raise ConsentError(f"the consent screen cannot be read from this checkout: {exc}") from exc
+    lines = ["Knight builds each third-party tool below on this machine, from its build folder in this checkout and",
+             "the artifacts its official source publishes. On your yes it fetches each artifact from that source,",
+             "checks it against the trust root this checkout pins, and builds the image here. Knight never ships",
+             "the tools themselves.", ""]
+    for tool in order:
+        lines.extend(_block(tool, entries[tool], rows[tool], catalog[tool]))
+        lines.append("")
+    unbuilt = [row.tool for row in rows.values() if row.tool not in folder_of]
+    if unbuilt:
+        lines.extend([f"Also not installed by this command: {', '.join(unbuilt)}, which "
+                      f"{'has' if len(unbuilt) == 1 else 'have'} no build folder yet.", ""])
+    lock_hash = hashlib.sha256(canonical_lock_bytes(entries)).hexdigest()
+    lines.append(f"Lock hash: {lock_hash}")
+    body = "".join(terminal(line) + "\n" for line in lines)
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    tools = tuple({"tool": tool, "version": entries[tool]["version"], "lock_entry_sha256": lock_sha256(entries[tool])}
+                  for tool in order)
+    return Screen(text=body + f"Screen SHA-256: {digest}\n", lock_sha256=lock_hash, screen_sha256=digest, tools=tools)
+
+
+def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, Any]) -> list[str]:
+    """The screen's lines for one tool."""
+    source = str(listed.get("upstream", ""))
+    license_line = f"  License: {listed.get('license', 'not named in the catalog')}"
+    if tool in LICENSE_NOTED:
+        host = urllib.parse.urlsplit(source).hostname or source
+        license_line += (f". You install {tool} from {host} yourself: Knight fetches it from there on your yes and does "
+                         "not redistribute it")
+    lines = [f"{tool} {entry['version']}, repository tier: the version Knight's CI tested",
+             f"  Official source: {source}", license_line]
+    if tool in LICENSE_NOTED and listed.get("notes"):
+        lines.append(f"  License note: {listed['notes']}")
+    lines.append(f"  Upstream signs: {_signs(row)}")
+    refusal = _unfetchable(row)
+    if refusal is not None:
+        lines.append(f"  Not installed yet: {refusal}")
+    lines.append(f"  Build folder: {entry['folder']}/ (Knight builds the image on this machine and never ships the "
+                 "tool)")
+    for artifact in entry["artifacts"]:
+        lines.append(f"  Artifact {artifact['name']}: {_artifact_line(artifact)}")
+    lines.append(f"  Lock entry SHA-256: {lock_sha256(entry)}")
+    return lines
+
+
+def _signs(row: TrustRow) -> str:
+    if row.kind == "openpgp":
+        return ("each release with OpenPGP; Knight checks the signature with gpgv against the key it pins, fingerprint "
+                f"{row.identity}")
+    if row.kind == "gosumdb":
+        return ("nothing on the release itself; the Go checksum database vouches for the module, and Knight pins the "
+                f"database's key {row.identity}")
+    if row.kind == "sigstore":
+        return (f"each release with Sigstore, as {row.identity}; Knight has no Sigstore verifier yet, so it checks "
+                f"nothing it signs and checks the hash in the lock ({PINNED_BY_HASH[row.kind]})")
+    return f"nothing Knight checks; Knight checks the hash in the lock ({PINNED_BY_HASH[row.kind]})"
+
+
+def _unfetchable(row: TrustRow) -> str | None:
+    """Why the install refuses a tool whatever its lock says, as the verified fetch refuses it, or None."""
+    if not row.identity:
+        return (f"Knight pins no identity for {row.tool}'s upstream, so this install refuses {row.tool} and fetches "
+                "nothing for it")
+    if row.kind not in ("openpgp", "gosumdb"):
+        return (f"Knight has no verifier for kind {row.kind}, so this install refuses {row.tool} and fetches nothing "
+                "for it")
+    return None
+
+
+def _artifact_line(artifact: dict[str, Any]) -> str:
+    if "url" in artifact:
+        size = artifact["size"]
+        return (f"{artifact['url']}, SHA-256 {artifact['sha256']}, "
+                + (f"{size} bytes" if size is not None else "size not recorded in the lock"))
+    if "h1" in artifact:
+        return (f"{artifact['path']} {artifact['version']}, {artifact['h1']}, fetched by the pinned Go builder and "
+                "checked against go.sum")
+    return f"{artifact['ref']}, pulled by its digest when the image is built"
+
+
+def consent(*, at_terminal: bool, confirm: Callable[[str], bool], accept_lock: str | None, show: Callable[[str], None],
+            root: Path | None = None) -> dict[str, Any]:
+    """Show the consent screen through `show`, take the answer, and record it in the tools chain; returns its entry.
+
+    It refuses first, asking nothing, while a tool may be in use (`in_use`). Then `accept_lock`, when given, must be
+    the lock hash shown, and records a consent with "how": "flag"; otherwise at a terminal `confirm` asks the person,
+    and a yes records `tool_consent` and anything else `tool_declined`, each with "how": "terminal". Without a
+    terminal and without `accept_lock` it refuses. Every refusal raises ConsentError and records nothing.
+    """
+    busy = in_use()
+    if busy:
+        raise ConsentError("a tool may be in use, so knight tools install installs nothing and tries nothing again by "
+                           "itself: " + "; ".join(busy) + "; try again once that work has finished or its run "
+                           "credential has expired")
+    shown = screen(root)
+    show(shown.text)
+    if accept_lock is not None:
+        if not SHA256.fullmatch(accept_lock):
+            raise ConsentError("--accept-lock must be the lock hash the screen shows, 64 lower-case hexadecimal digits; "
+                               "nothing was recorded or installed")
+        if accept_lock != shown.lock_sha256:
+            raise ConsentError(f"--accept-lock names {accept_lock}, and the lock hash shown is {shown.lock_sha256}; a "
+                               "consent covers one lock hash, so nothing was recorded or installed")
+        how, yes = "flag", True
+    elif at_terminal:
+        how, yes = "terminal", confirm(QUESTION)
+    else:
+        raise ConsentError("no terminal to type yes at, so nothing was recorded or installed; to consent without one, "
+                           "read the screen above and run knight tools install --accept-lock with the lock hash it "
+                           "shows")
+    data = {"lock_sha256": shown.lock_sha256, "screen_sha256": shown.screen_sha256,
+            "tools": [dict(tool) for tool in shown.tools], "how": how, "pid": os.getpid()}
+    return _tools_append(CONSENT if yes else DECLINED, data)
+
+
+def consented(entry: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
+    """`entry`, once it is the tools chain's newest answer, a consent, and for the lock hash the checkout holds now.
+
+    An install calls it before anything else. Raises ConsentError otherwise, so a lock that moved between the screen
+    and the install, an older consent, a decline or an entry the chain does not hold installs nothing.
+    """
+    chain = tools_entries()
+    if entry not in chain:
+        raise ConsentError("the consent given is not an entry of the tools chain, so nothing is installed")
+    answers = [e for e in chain if e.get("kind") in ANSWERS]
+    if answers[-1] != entry:
+        raise ConsentError(f"entry {entry.get('seq')} is not the newest answer in the tools chain, so it consents to "
+                           "nothing; run knight tools install again")
+    if entry.get("kind") != CONSENT:
+        raise ConsentError(f"the newest answer in the tools chain is {entry.get('kind')}, so nothing is installed")
+    now = screen(root).lock_sha256
+    given = entry["data"].get("lock_sha256")
+    if given != now:
+        raise ConsentError(f"the consent covers lock hash {given}, and the locks in this checkout now hash to {now}: a "
+                           "lock moved after the screen was shown, so nothing is installed; run knight tools install "
+                           "again to read the new screen")
+    return entry
+
+
+def tools_entries() -> list[dict[str, Any]]:
+    """The tools chain's entries, verified with the audit chain's rules; empty when there is no chain.
+
+    Raises audit.AuditError at the first break, and when the chain is a symbolic link or it or its folder is not the
+    user's own and closed to other users.
+    """
+    from knight import audit
+
+    fd = _open_tools_chain(os.O_RDONLY)
+    if fd is None:
+        return []
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        audit.wait_lock(fh.fileno(), fcntl.LOCK_SH, audit.LOCK_SECONDS, "the tools chain")
+        text = fh.read()
+    audit._whole(text)
+    return audit.verified_entries(text)
+
+
+def _tools_append(kind: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Append one entry to the tools chain, as audit.append does with a check: under the chain's exclusive lock, only
+    onto a chain that verifies whole, written whole and flushed, and cut back on a failed write."""
+    from knight import audit, paths
+
+    path = tools_chain()
+    paths.private_dir(path.parent)
+    fd = _open_tools_chain(os.O_RDWR | os.O_CREAT | os.O_APPEND)
+    if fd is None:
+        raise audit.AuditError(f"the tools chain {path} could not be created")
+    with os.fdopen(fd, "r+", encoding="utf-8") as fh:
+        audit.wait_lock(fh.fileno(), fcntl.LOCK_EX, audit.LOCK_SECONDS, "the tools chain")
+        fh.seek(0)
+        text = fh.read()
+        length = os.fstat(fh.fileno()).st_size
+        audit._whole(text)
+        verified = audit.verified_entries(text)
+        prev, seq = (verified[-1]["hash"], verified[-1]["seq"] + 1) if verified else (audit.GENESIS, 0)
+        entry = audit._entry(TOOLS_CHAIN_ID, kind, data, prev, seq)
+        line = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
+        audit._write_entry(fh.fileno(), line, length, path.parent if length == 0 else None)
+    return entry
+
+
+def _open_tools_chain(flags: int) -> int | None:
+    """The tools chain opened with `flags`, never through a link, once it and its folder are the user's own and
+    closed to other users' writes; None when it does not exist and `flags` do not create it."""
+    from knight import audit
+
+    path = tools_chain()
+    try:
+        info = os.lstat(path.parent)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise audit.AuditError(f"the tools chain {path} sits in {path.parent}, which is a link, not the user's own, or "
+                               "writable by other users, so another user could rewrite it; make the folder owner-only")
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise audit.AuditError(f"the tools chain {path} is a symbolic link; it must be the file Knight wrote") from exc
+        raise
+    found = os.fstat(fd)
+    if not stat.S_ISREG(found.st_mode) or found.st_uid != os.getuid() or found.st_mode & 0o077:
+        os.close(fd)
+        raise audit.AuditError(f"the tools chain {path} is not a regular file of the user's own, readable by nobody "
+                               f"else (mode {stat.S_IMODE(found.st_mode):o})")
+    return fd
+
+
+def in_use(now: datetime.datetime | None = None) -> list[str]:
+    """Each engagement under the Knight home that may be using a tool, and why: open work (audit.open_work) or a run
+    credential not yet expired at `now` (by default the current time). A chain that does not verify counts too, since
+    Knight cannot tell from it that the engagement is idle. Empty when nothing is in use."""
+    from knight import audit, paths
+
+    when = now or datetime.datetime.now(datetime.UTC)
+    folder = paths.home() / "audit"
+    if not folder.is_dir():
+        return []
+    found: list[str] = []
+    for chain in sorted(folder.glob("*.jsonl")):
+        engagement = chain.name[: -len(".jsonl")]
+        if not paths.safe_id(engagement):
+            continue
+        try:
+            entries = audit.entries(engagement)
+        except (audit.AuditError, OSError, UnicodeDecodeError, ValueError) as exc:
+            found.append(f"engagement {engagement}: its audit chain does not verify ({exc}), so Knight cannot tell "
+                         "whether a tool is in use there")
+            continue
+        work = [seq for seq, _ in audit.open_work(entries)]
+        if work:
+            found.append(f"engagement {engagement} has open work: {'entry' if len(work) == 1 else 'entries'} "
+                         f"{', '.join(map(str, work))}")
+        for run_id, expires in _live_credentials(entries, when):
+            found.append(f"engagement {engagement} has a run credential for run {run_id} that expires at {expires}")
+    return found
+
+
+def _live_credentials(entries: list[dict[str, Any]], now: datetime.datetime) -> list[tuple[str, str]]:
+    """Each run whose newest credential issue or renewal is not revoked and expires after `now`, with its expiry; an
+    expiry that cannot be read counts as not expired."""
+    held: dict[str, tuple[Any, Any]] = {}
+    for e in entries:
+        data = e.get("data")
+        run_id = data.get("run_id") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or not isinstance(run_id, str):
+            continue
+        if e.get("kind") in ("credential_issue", "credential_renew"):
+            held[run_id] = (data.get("token_id"), data.get("expires"))
+        elif e.get("kind") == "credential_revoke" and run_id in held and data.get("token_id") == held[run_id][0]:
+            del held[run_id]
+    live: list[tuple[str, str]] = []
+    for run_id, (_, expires) in held.items():
+        try:
+            until = datetime.datetime.fromisoformat(expires)
+            if until.tzinfo is None:
+                raise ValueError("no time zone")
+        except (TypeError, ValueError):
+            live.append((run_id, f"a time Knight cannot read, {expires!r}"))
+            continue
+        if until > now:
+            live.append((run_id, expires))
+    return live

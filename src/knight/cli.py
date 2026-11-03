@@ -53,7 +53,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, decide, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, intake, knightd, lab, notes, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, tokens, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, decide, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, intake, knightd, lab, notes, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -1534,6 +1534,22 @@ def _tools_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tools_install(args: argparse.Namespace) -> int:
+    """Show the consent screen and record the answer in the tools chain; nothing is fetched or built without a yes."""
+    try:
+        entry = supply.consent(at_terminal=_at_a_terminal(), confirm=_confirm, accept_lock=args.accept_lock, show=print)
+        if entry["kind"] != supply.CONSENT:
+            print(f"you did not type yes, so nothing was installed; the answer is recorded in {t(supply.tools_chain())}, entry {entry['seq']}")
+            return 1
+        supply.consented(entry)
+    except (supply.ConsentError, supply.TrustRootError, supply.LockError) as exc:
+        print(f"refuse: {t(exc)}", file=sys.stderr)
+        return 2
+    print(f"consent recorded in {t(supply.tools_chain())}, entry {entry['seq']}, for lock hash {entry['data']['lock_sha256']}")
+    print("this Knight records the consent only: it fetches and builds nothing yet")
+    return 0
+
+
 def _basis_label(basis: Any) -> str:
     """How a port's service is known; a port sweep alone leaves it for a service scan."""
     known = basis.get("service") if isinstance(basis, dict) else None
@@ -2119,7 +2135,7 @@ def build_parser() -> argparse.ArgumentParser:
     _passphrase_option(pages_cmd)
     pages_cmd.set_defaults(func=_pages)
 
-    tools_cmd = sub.add_parser("tools", help="list the tools Knight can run and where each comes from, or build their images")
+    tools_cmd = sub.add_parser("tools", help="list the tools Knight can run and where each comes from, build their images, or install the third-party ones on consent")
     tools_sub = tools_cmd.add_subparsers(dest="action", required=True)
     tools_list = tools_sub.add_parser("list", help="every catalog tool: status, origin, upstream, wrapper, runnable profiles and the exec_sha256 of each one outside the osint lane that hashes without inputs")
     tools_list.add_argument("--json", action="store_true")
@@ -2129,6 +2145,9 @@ def build_parser() -> argparse.ArgumentParser:
     tools_scan = tools_sub.add_parser("scan", help="scan tool images with the pinned Grype and keep their fixable Critical and High findings, which calls then refuse")
     tools_scan.add_argument("name", nargs="?", help="one build folder, such as zap (default: every image knight tools build builds)")
     tools_scan.set_defaults(func=_tools_scan)
+    tools_install = tools_sub.add_parser("install", help="show the consent screen for every third-party tool Knight builds, record the answer in the tools chain, and install nothing without a yes")
+    tools_install.add_argument("--accept-lock", metavar="SHA256", help="consent without a terminal, to exactly the lock hash the screen shows")
+    tools_install.set_defaults(func=_tools_install)
 
     assets_cmd = sub.add_parser("assets", help="show the asset inventory a run has built")
     assets_cmd.add_argument("engagement", help="the engagement whose audit chain vouches for the run's records")
