@@ -80,7 +80,8 @@ from knight.output import terminal as t
 IDLE_SECONDS: float = 60
 POLL_SECONDS: float = 0.25
 PID_FILE = "knightd.pid"
-SAFE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+# A fixed list, taken from nothing the caller set: Docker Desktop's and Homebrew's folders, then the system's.
+SAFE_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 # The exit status of a knightd a second signal ended before it could stop in order.
 EXIT_AT_ONCE = 1
@@ -241,8 +242,8 @@ def _tmpdir(home: Path) -> str:
 def clean_env(home: Path, package: Path | None = None) -> dict[str, str]:
     """The whole environment of a knightd started for `home`; nothing in it comes from the caller's environment.
 
-    HOME is the user's home folder from the password database, PATH the system folders and the folder of this
-    Python, TMPDIR the user's own temporary folder, LANG C.UTF-8 and KNIGHT_HOME the home as an absolute path.
+    HOME is the user's home folder from the password database, PATH the fixed `SAFE_PATH` (where Docker Desktop and
+    Homebrew put docker, then the system folders) and the folder of this Python, TMPDIR the user's own temporary folder, LANG C.UTF-8 and KNIGHT_HOME the home as an absolute path.
     PYTHONPATH is set only when the knight package (`package`, by default the one running) sits in a folder named
     src, a source tree, and then to that folder; an installed package needs none.
     """

@@ -876,8 +876,9 @@ def _knightd_client(folder: Path | None = None) -> intake.Client:
 
 def _start_knightd() -> int:
     """The pid of the knightd of this Knight home, once it answers; when none holds the lock, one is started first:
-    `python -m knight.knightd` in the environment `knightd.clean_env` builds, in a session of its own, reading
-    /dev/null and writing to `run/knightd.log`."""
+    `python -P -s -m knight.knightd` in the environment `knightd.clean_env` builds, in a session of its own, reading
+    /dev/null and writing to `run/knightd.log`. -P keeps the run folder it starts in off sys.path, so a module planted
+    there never loads, and -s keeps the user's site folder off it."""
     client = _knightd_client(knightd.run_dir())
     pid = client.holder()
     if pid is not None:
@@ -890,7 +891,7 @@ def _start_knightd() -> int:
         if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid():
             raise knightd.KnightdError(f"{log} is not a file this user owns")
         os.fchmod(fd, 0o600)
-        started = subprocess.Popen([sys.executable, "-m", "knight.knightd"], env=knightd.clean_env(paths.home()),
+        started = subprocess.Popen([sys.executable, "-P", "-s", "-m", "knight.knightd"], env=knightd.clean_env(paths.home()),
                                    cwd=str(folder), stdin=subprocess.DEVNULL, stdout=fd, stderr=fd,
                                    start_new_session=True)
     finally:

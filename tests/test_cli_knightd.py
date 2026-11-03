@@ -1,7 +1,7 @@
 """The knightd commands: `knight run --detach`, `knight status`, `knight pause` and `knight continue`.
 
 `knight run --detach` sends a calls file to knightd's intake socket and returns once the submission is admitted or
-refused; with no knightd holding the home's lock it starts one first, as `python -m knight.knightd` in the clean
+refused; with no knightd holding the home's lock it starts one first, as `python -P -s -m knight.knightd` in the clean
 environment `knightd.clean_env` builds. Before it sends anything it checks that the socket's server is the process
 that holds the lock, and it says knightd hung when the lock is held and the socket stays silent. `knight status` reads
 queue.db read only, with the lock file and the pause flags, and opens no socket, so it works with knightd down. `knight pause` writes the pause flag itself and then tells knightd
@@ -133,7 +133,8 @@ def test_detach_starts_knightd_in_a_clean_environment_when_none_runs(signed, tmp
     assert len(started) == 1
     argv, kwargs, log = started[0]
     folder = paths.home() / "run"
-    assert argv == [sys.executable, "-m", "knight.knightd"]
+    # -P: no folder of the caller's, the run folder it starts in least of all, goes on sys.path; -s: no user site.
+    assert argv == [sys.executable, "-P", "-s", "-m", "knight.knightd"]
     assert kwargs["env"] == knightd.clean_env(paths.home())
     assert not {"DOCKER_HOST", "KNIGHT_ADMIN_MODE", "DIRENV_DIR"} & set(kwargs["env"])
     assert kwargs["env"].get("PYTHONPATH") != str(tmp_path / "planted")

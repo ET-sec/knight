@@ -16,6 +16,7 @@ import ast
 import json
 import os
 import pwd
+import shutil
 import signal
 import sqlite3
 import stat
@@ -117,7 +118,7 @@ def test_knightd_gets_only_its_own_environment(monkeypatch, tmp_path):
     env = knightd.clean_env(home)
     assert set(env) == {"HOME", "PATH", "TMPDIR", "LANG", "KNIGHT_HOME", "PYTHONPATH"}
     assert env["HOME"] == pwd.getpwuid(os.geteuid()).pw_dir
-    assert env["PATH"] == f"/usr/bin:/bin:/usr/sbin:/sbin:{Path(sys.executable).parent}"
+    assert env["PATH"] == f"/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:{Path(sys.executable).parent}"
     assert env["LANG"] == "C.UTF-8"
     assert env["KNIGHT_HOME"] == str(home.absolute()) and Path(env["KNIGHT_HOME"]).is_absolute()
     # This session runs Knight from this tree, so PYTHONPATH is its src folder, never the caller's.
@@ -166,6 +167,21 @@ def test_a_shared_run_folder_refuses_to_start(capsys, monkeypatch, tmp_path):
     with pytest.raises(knightd.KnightdError, match="not a folder"):
         knightd.run_dir()
     assert list(elsewhere.iterdir()) == []
+
+
+@pytest.mark.parametrize("folder", ["usr/local/bin", "opt/homebrew/bin"])
+def test_the_clean_path_finds_docker_where_its_installers_put_it(monkeypatch, tmp_path, folder):
+    """Docker Desktop links docker into /usr/local/bin, Homebrew into /opt/homebrew/bin. The test's own root stands in
+    for /, and which reads the clean PATH under it."""
+    monkeypatch.setenv("PATH", "/nowhere")
+    root = tmp_path / "root"
+    docker = root / folder / "docker"
+    docker.parent.mkdir(parents=True)
+    docker.write_text("#!/bin/sh\n", encoding="ascii")
+    docker.chmod(0o755)
+    path = knightd.clean_env(paths.home())["PATH"]
+    rooted = os.pathsep.join(f"{root}{entry}" for entry in path.split(os.pathsep))
+    assert shutil.which("docker", path=rooted) == str(docker)
 
 
 def test_an_idle_knightd_exits_and_releases_its_lock(monkeypatch, capsys):
