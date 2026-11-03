@@ -11,8 +11,9 @@ What this module holds:
   engagement is paused and continued (control.py). Both are bound owner-only on the main thread once the lock is held
   and before any thread starts, and each is served on threads of its own.
 - The commit service (commitsvc.py), started once the sockets are bound. It opens the queue, takes a new epoch and is
-  the only writer of queue.db and of the chain entries knightd writes. It writes nothing to a chain that holds
-  `engagement_closed`, and after each write that drops call documents it cuts the queue's write-ahead log to nothing.
+  the only writer of queue.db and of knightd's own `sched` and `knightd_start` entries. It writes nothing to a chain
+  that holds `engagement_closed`, and after each write that drops call documents it cuts the queue's write-ahead log
+  to nothing. The reconcile the restart runs writes its own entries outside it, as `knight reconcile` does.
 - The restart (`recover`), once the epoch is taken and before any token is written, so before any client is
   answered and before the pump takes a call. Each engagement with unfinished rows is settled from its own chain:
   - A closed engagement (its marker, or `engagement_closed` in its chain) is held and paused as `halted`, its rows

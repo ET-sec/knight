@@ -5,17 +5,19 @@ those whose engagement is not held and whose `sched` admit entry is in the chain
 `behind_submission` (queuestore.BEHIND_SUBMISSION); the pump clears that on the rows of the submission it takes up,
 so the rows of every other one read as waiting behind it.
 
-For a submission the pump does what `knight run --calls` does before its batch: it checks the files again as
-admission does (`admission.files_problem`), then verifies the scope again from the path stored at admission, read
-only, as each renewal's `recheck` does too (the recheck with no file check, as `knight run --calls` rechecks), loads its batch approval when it has one, builds one `authorize.Prover`
-and the same `recheck`, and calls `dispatch.execute_many` with the submission's queued calls, its workers and its
-per-target limit. So rank order, the target slots, the run credential, the decoy lane stop and the injection pause
-are the dispatcher's own code, run as it runs for `knight run --calls`. It hands the dispatcher four more things:
+For a submission the pump does what `knight run --calls` does before its batch: it checks the files again as admission
+does (`admission.files_problem`), then verifies the scope again from the path stored at admission, read only, as each
+renewal's `recheck` does too (the recheck with no file check, as `knight run --calls` rechecks), loads its batch
+approval when it has one, builds one `authorize.Prover` and the same `recheck`, and calls `dispatch.execute_many` with
+the submission's queued calls, its workers and its per-target limit. So rank order, the target slots, the run
+credential, the decoy lane stop and the injection pause are the dispatcher's own code, run as it runs for
+`knight run --calls`. It hands the dispatcher four more things:
 
 - `call_ids`: each row's call id, so each call runs under the id the queue gave it at admission.
 - `hold`: asked by each worker before it takes its next call. While the engagement is held (a pause, control.py) it
   waits on the pump's stop event `HOLD_SECONDS` at a time, so a worker sees a pause before its next call and a
-  continue within `HOLD_SECONDS`. It returns False once knightd is stopping, and the worker takes no more calls.
+  continue within `HOLD_SECONDS`. It returns False once knightd is stopping, or once the engagement is halted or
+  closed, and the worker takes no more calls.
   Asked again by a call that waited for its target's slot (dispatch.py), it never waits: it says stop while the
   engagement is held or knightd is stopping, and the dispatcher hands that call back not run.
 - `on_take`: leases the row through the commit service before the call's stops are read.
@@ -23,22 +25,29 @@ are the dispatcher's own code, run as it runs for `knight run --calls`. It hands
   call document. A call handed back (`dispatch.HeldBack`) is put back to queued instead, with its document, so a
   pause or a stop that lands while a call waits for its slot never starts it and never finishes it as refused.
 
-An engagement whose halt file or closed marker is on disk (`audit.halted`) is held too, with reason `halted`: no
-submission of it is taken up, no worker takes another of its calls, and a call of it waiting for its slot goes back
-to queued, so a halt or a close after admission leaves the calls not started queued rather than refused. knight
-continue refuses while the halt stands; once `knight resume` lifts it, continue lets the hold go. Nothing lifts a
-close, so a closed engagement's calls stay queued, and a submission of it under way when the close landed keeps the
-pump waiting until knightd stops.
+An engagement whose halt file or closed marker is on disk (`audit.halted`) is held too, with reason `halted`: by the
+pump when it looks at a submission or a worker asks `hold`, and by knightd's poll for every engagement with unfinished
+rows, so an engagement whose submission waits behind another's is held within one poll, and a halt lifted before the
+pump reaches it still needs knight continue. No submission of a halted engagement is taken up. A halt or a close
+ends the batch under way: `hold` says stop, so no worker takes another call, a call waiting for its slot goes back
+to queued, and the dispatcher returns before a renewal of the run credential can revoke it under the halt. The calls
+not started stay queued, and none is refused. knight continue refuses while the halt stands; once `knight resume`
+lifts it, continue lets the hold go and the pump takes the submission up again under a new run credential. Nothing
+lifts a close, so a closed engagement's calls stay queued while the other engagements' submissions run.
+
+When the dispatcher pauses the batch as likely injection (`dispatch.Results.paused`), the pump holds the engagement
+`injection_suspected` and names the pause in run/knightd.log, so no other submission of that engagement starts
+before the operator has read the refusals and run knight continue.
 
 A row the batch never took stays queued with its document, for the next knightd or the next turn of the pump. A hook
-that raises stops every worker (the dispatcher fails closed); the pump then finishes, as the dispatcher answered
-them, the rows it had leased, and holds the engagement (`dispatch_failed`) so it is not taken up again until the
-operator continues it. A file admission would refuse now (`file_refused`), a scope that no longer verifies, a scope
-that needs passkey state written (which knightd never writes; `knight scope verify` in the foreground does), or a
-batch approval or prover that cannot be had, holds the engagement too (`file_refused`, `scope_invalid`,
-`scope_unrecorded`, `setup_failed`), with every row left queued. These holds live in memory and are named in
-run/knightd.log; knight status, which reads only files, does not show them. Continue lets them go as it lets a pause
-go.
+that raises stops every worker (the dispatcher fails closed); the pump then finishes, as the dispatcher answered them,
+the rows it had leased, and holds the engagement (`dispatch_failed`) so it is not taken up again until the operator
+continues it. A file admission would refuse now (`file_refused`), a scope that no longer verifies, a scope that needs
+passkey state written (which knightd never writes; `knight scope verify` in the foreground does), or a batch approval or
+prover that cannot be had, a batch approval missing from its path included, holds the engagement too (`file_refused`,
+`scope_invalid`, `scope_unrecorded`, `setup_failed`), with every row left queued. These holds live in memory and are
+named in run/knightd.log; knight status, which reads only files, does not show them. Continue lets them go as it lets a
+pause go.
 
 The pump never writes queue.db or the chain itself: every row change goes through the commit service, and the
 calls write their own entries as they do under `knight run --calls`. It passes neither `allow_rootful` nor a reader,

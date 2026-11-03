@@ -20,8 +20,8 @@
    the batch approval, each must be a regular file owned by this user, opened without following a symlink and without
    waiting, and no larger than its cap (`file_problem`), in folders no other user can swap it in: no folder above it
    may be another user's or writable by its group or others, unless it has the sticky bit and what it holds there is
-   this user's (`folders_problem`). A FIFO, a device, a symlink or another user's file is never
-   read, so one there at the check cannot hang the intake or the pump. The batch approval is checked here though only
+   this user's (`folders_problem`). A first in, first out special file (FIFO), a device, a symlink or another user's
+   file is never read, so one there at the check cannot hang the intake or the pump. The batch approval is checked here though only
    the pump reads it. A swap between the check and the read, and the pump's renewal recheck, which verifies the scope
    with no file check, are left to the user who owns the files (LIMITATIONS.md).
 6. The scope: `scope.verify` on the paths sent, read only, and the scope names the calls' engagement

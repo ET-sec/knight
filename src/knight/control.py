@@ -37,8 +37,10 @@ first, then the frame, then the token, the verb and presence (`Tokens.check`). T
   here runs.
 
 Every answer carries `refused`, a list of `{"index", "reason_code", "reason"}`, empty when the request was done. The
-control threads take only this module's own lock and the holds' lock; they hand every chain entry to the commit
-service and never write the chain or queue.db themselves.
+control threads take only this module's own lock and the holds' lock; they hand every `sched` entry to the commit
+service and never write queue.db themselves. The one chain writer they run outside the service is knight reconcile:
+a continue that settles what a dead knightd left runs it through `knightd.recover_engagement`, and it appends its
+entries under the chain's lock, as `knight reconcile` does.
 """
 
 from __future__ import annotations

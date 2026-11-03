@@ -331,7 +331,7 @@ def execute_many(
         finally:
             slot.release()
 
-    queue =[(_rank(c), n) for n, c in enumerate(calls)]
+    queue = [(_rank(c), n) for n, c in enumerate(calls)]
     heapq.heapify(queue)
     results: list[run.Result | osint.Result | None] = [None] * len(calls)
 

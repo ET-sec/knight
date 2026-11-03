@@ -1,10 +1,12 @@
-"""knightd's commit service: the one writer of queue.db and of every chain entry knightd writes itself.
+"""knightd's commit service: the one writer of queue.db and of knightd's own chain entries, `sched` and `knightd_start`.
 
 `CommitService` is one thread, `knightd-commit`, over a queue of requests. Every other knightd thread hands it a
 request and waits on that request's future for the answer, so the queue file and knightd's own chain entries
 (`sched` and `knightd_start`) are written from that thread alone. The store is opened on it too. The calls the pump
 runs still write their own entries through `audit.append` under the chain's lock, as `knight run --calls` does, and
-`knight halt` stays a second writer by design; moving those behind the service is pull request 2's runner seam.
+`knight halt` stays a second writer by design; moving those behind the service is pull request 2's runner seam. The
+reconcile knightd runs at its restart and on a continue (`knightd.recover_engagement`) writes its entries outside the
+service too, under the chain's lock, as `knight reconcile` does.
 scripts/check_repo.py `check_knightd_writers` keeps every other knightd module from appending to the chain, halting
 or opening SQLite, and every module but this one from opening the queue to write.
 
