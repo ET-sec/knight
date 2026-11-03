@@ -643,3 +643,36 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
     rows_text = " ".join(" ".join(row) for row in rows if "scheduler" in " ".join(row) or "P4" in " ".join(row))
     for claim in ("calls a second", "calls per second", "289 seconds", "0.58"):
         assert claim not in rows_text and claim not in today, claim
+
+
+def test_limitations_says_what_the_tool_install_leaves_open() -> None:
+    """The lock is inside the hash, and a row for each thing the verified install leaves open."""
+    rows = _gap_rows()
+    # The lock sits in the build folder, so the folder hash a call binds covers it (launch plan D3, option A).
+    gap, effect, closed = _row_with(rows, "before a build")
+    assert "`tool.lock`" in effect and "machine lock" in effect and "`knight tools install`" in effect
+    gap, effect, closed = _row_with(rows, "cannot be installed yet")
+    assert "ZAP" in gap and "crawler" in gap
+    assert "pin no identity" in effect and "`tool_not_installed`" in effect and "`knight ci`" in effect
+    assert "Spike P3" in closed
+    gap, effect, closed = _row_with(rows, "signs nothing")
+    assert "SHA-256 the lock records" in effect and "digest" in effect and "Docker" in effect
+    assert "pull request 2" in closed and "second source" in closed
+    gap, effect, closed = _row_with(rows, "repository tier")
+    assert "latest verified" in effect and "pull request 2" in closed and "GA-305b" in closed
+    gap, effect, closed = _row_with(rows, "Playwright and Chromium")
+    assert "`knight tools install`" in effect and "GA-306c" in closed
+    gap, effect, closed = _row_with(rows, "the manifest are the user's own files")
+    assert "running as the user" in effect and "daemon's own word" in effect and "`image_id_moved`" in effect
+    gap, effect, closed = _row_with(rows, "`--accept-lock`")
+    for named in ("`GITHUB_EVENT_NAME`", "`GITHUB_EVENT_PATH`", "anchor", "admin mode off", "run credential",
+                  "`src/knight/ci.py` `mode_refusal`", "exact"):
+        assert named in effect, named
+    # `knight ci` runs its tools from the job's install now, so no row says the repository lock still waits for GA-305a.
+    assert not any("waits for GA-305a" in " ".join(row) for row in rows)
+    # Owner answers, set three: one line, word for word, among what Knight will not do.
+    text = (ROOT / "LIMITATIONS.md").read_text()
+    never = text.split("## What Knight will not do", 1)[1].split("## Open legal questions", 1)[0]
+    assert ("Knight never publishes a prebuilt image that contains nmap; the user always builds it from nmap.org source "
+            "through the verified fetch, because the NPSL restricts redistribution.") in never
+    assert "Nmap Public Source License (NPSL)" in text.split("\n\n", 2)[1]
