@@ -1986,7 +1986,8 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
 #
 # Each engagement's audit chain names the tools in force when its calls ran: a `tool_set` entry, written by
 # `record_tool_set` through audit.append before a call's claim or spend (run._execute) and before a lookup's start
-# (osint._execute), whenever the chain's last `tool_set` names another lock hash or there is none. Its data is
+# (osint._execute), whenever the chain's last `tool_set` names another lock hash or another image id for any tool, or
+# there is none. Its data is
 # `tool_set`: the lock hash, each third-party tool's version, lock entry hash and installed image id, and the tools
 # chain's head. It names no target, address or path, and changes no fact a plan rests on (decision.NO_FACT).
 
@@ -2001,7 +2002,7 @@ class ToolSetError(LockError):
 
 
 class _Current(Exception):
-    """Raised inside the append check when the chain's last `tool_set` already names the lock hash."""
+    """Raised inside the append check when the chain's last `tool_set` already names the lock hash and image ids."""
 
 
 def tool_set(root: Path | None = None) -> dict[str, Any]:
@@ -2042,16 +2043,28 @@ def tool_set(root: Path | None = None) -> dict[str, Any]:
     return data
 
 
-def tool_set_due(entries: list[dict[str, Any]], lock_hash: str) -> bool:
-    """Whether a chain, as its verified `entries`, takes a `tool_set` naming `lock_hash`: when its last one names
-    another lock hash, or it has none."""
+def _image_ids(data: Any) -> dict[str, Any] | None:
+    """Each tool's image_id in a `tool_set` entry's data, or None when the data does not have that shape."""
+    if not isinstance(data, dict) or not isinstance(data.get("tools"), dict):
+        return None
+    if not all(isinstance(held, dict) for held in data["tools"].values()):
+        return None
+    return {tool: held.get("image_id") for tool, held in data["tools"].items()}
+
+
+def tool_set_due(entries: list[dict[str, Any]], data: dict[str, Any]) -> bool:
+    """Whether a chain, as its verified `entries`, takes the `tool_set` `data` (`tool_set`): when it has none, or its
+    last one names another lock hash or another image id for any tool. So the entry is written again after an install
+    or a reinstall under the same lock, and a call's record names the image that ran."""
     last = next((e for e in reversed(entries) if e.get("kind") == TOOL_SET), None)
-    return last is None or not isinstance(last.get("data"), dict) or last["data"].get("lock_sha256") != lock_hash
+    if last is None or not isinstance(last.get("data"), dict):
+        return True
+    return last["data"].get("lock_sha256") != data["lock_sha256"] or _image_ids(last["data"]) != _image_ids(data)
 
 
 def record_tool_set(engagement: str, root: Path | None = None) -> dict[str, Any] | None:
     """Append `engagement`'s `tool_set` entry when it is due (`tool_set_due`), and return it; None when the chain's
-    last one already names the lock hash.
+    last one already names the lock hash and every tool's image id.
 
     Decided under the chain's lock, so two calls at one moment write one entry. Raises ToolSetError when the tools in
     force cannot be named, and audit.AuditError (audit.LockTimeout among them) when the chain cannot take the entry,
@@ -2061,7 +2074,7 @@ def record_tool_set(engagement: str, root: Path | None = None) -> dict[str, Any]
     data = tool_set(root)
 
     def due(entries: list[dict[str, Any]]) -> str | None:
-        if not tool_set_due(entries, data["lock_sha256"]):
+        if not tool_set_due(entries, data):
             raise _Current
         return None
 

@@ -158,3 +158,26 @@ def test_a_closed_engagement_takes_no_tool_set(home):
     with pytest.raises(audit.AuditError, match="was closed"):
         supply.record_tool_set(ENGAGEMENT)
     assert tool_sets() == []
+
+
+def test_a_tool_set_is_written_again_when_an_installed_image_id_changes_and_not_otherwise(home):
+    # A tool_set names each tool's installed image id, so one written before the install, with no
+    # ids, is out of date once the tools are installed, and so is one written before a reinstall that followed
+    # image_id_moved, though the lock hash is the same in all three. Nothing else moving writes nothing.
+    fakebackend.uninstalled()
+    first = supply.record_tool_set(ENGAGEMENT)
+    assert first is not None and {t["image_id"] for t in first["data"]["tools"].values()} == {None}
+    assert supply.record_tool_set(ENGAGEMENT) is None
+    fakebackend.installed()
+    second = supply.record_tool_set(ENGAGEMENT)
+    assert second is not None and second["data"]["lock_sha256"] == first["data"]["lock_sha256"]
+    assert None not in {t["image_id"] for t in second["data"]["tools"].values()}
+    assert supply.record_tool_set(ENGAGEMENT) is None
+    # The daemon gave nmap's tag another id (image_id_moved), and knight tools install built it again.
+    rebuilt = "sha256:" + "c" * 64
+    fakebackend.installed("nmap", image_id=rebuilt)
+    third = supply.record_tool_set(ENGAGEMENT)
+    assert third is not None and third["data"]["tools"]["nmap"]["image_id"] == rebuilt
+    assert {t: v for t, v in third["data"]["tools"].items() if t != "nmap"} == \
+        {t: v for t, v in second["data"]["tools"].items() if t != "nmap"}
+    assert supply.record_tool_set(ENGAGEMENT) is None and len(tool_sets()) == 3
