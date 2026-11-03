@@ -948,3 +948,39 @@ def test_an_injection_pause_stops_the_batches_beside_it_before_the_batch_that_pa
         assert later[1] not in starts.ids()
         assert _operator("continue", presence="terminal")["refused"] == []
         wait_for(lambda: by_id(stored())[later[1]].state == "done", seconds=10, what="y2 after continue")
+
+
+# --- calls that run beside each other
+# --------------------------------------------------------------------------------------- Each failed before its
+# change.
+
+
+def test_a_lease_that_raises_frees_its_slot_and_the_batch_ends_held_dispatch_failed(monkeypatch, signed):
+    """A worker that dies after the scheduler handed it a call frees the call's slot, the worker beside it waiting on
+    the same target gives up, and the batch ends held `dispatch_failed`. Continue takes the submission up again and
+    the scheduler takes it as new: the batch that ended left nothing of it behind."""
+    starts = stub(monkeypatch, Starts())
+    with kf.running() as daemon:
+        real = daemon.commit.lease
+        raised: list[str] = []
+
+        def lease(call_id: str) -> bool:
+            if not raised:
+                raised.append(call_id)
+                raise commitsvc.CommitError("the drill's lease fails once")
+            return real(call_id)
+
+        monkeypatch.setattr(daemon.commit, "lease", lease)
+        admitted = submitted(signed, [call("a.lab.test", rank=1), call("a.lab.test", rank=2)], workers=2,
+                             per_target=1)["admitted"]
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.DISPATCH_FAILED, seconds=10, what="the dispatch_failed hold")
+        wait_for(lambda: daemon.pump.running is None, seconds=10, what="the batch to end")
+        snapshot = daemon.pump.sched.snapshot()
+        assert (snapshot.running, snapshot.items) == ((), ())
+        rows = by_id(stored())
+        assert raised == [admitted[0]]
+        assert [(rows[i].state, rows[i].lease_count) for i in admitted] == [("queued", 0), ("queued", 0)]
+        assert starts.ids() == []
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(finished(daemon, 2), seconds=10, what="both calls after continue")
+    assert starts.ids() == admitted

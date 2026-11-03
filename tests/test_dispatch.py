@@ -1360,6 +1360,25 @@ def test_with_no_pick_hook_the_order_of_a_run_is_unchanged(monkeypatch, home, ho
     ]
 
 
+def test_on_died_is_told_why_a_worker_died_and_one_that_raises_is_ignored(monkeypatch):
+    # Failed before its change, as execute_many took no `on_died` argument.
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+    told: list[str] = []
+
+    def on_take(n):
+        raise RuntimeError("the drill's take fails")
+
+    def on_died(why):
+        told.append(why)
+        raise ValueError("a hook that raises here changes nothing")
+
+    calls = [ranked("a.lab.test", 0, rank=1), ranked("b.lab.test", 1, rank=2)]
+    results = dispatch.execute_many(calls, {}, Path("x"), workers=1, on_take=on_take, on_died=on_died)
+    assert told == ["RuntimeError: the drill's take fails"] and rec.started == []
+    assert [r.reasons for r in results] == [["not run: the dispatcher stopped (RuntimeError: the drill's take fails)"]] * 2
+
+
 # A picked call that had to wait for its target's slot goes through the 2.3 round fixes as any taken call does: it
 # reads its lane stop once it holds the slot, then asks the hold again. A correct scheduler never lets this happen;
 # the target's slot is the backstop.

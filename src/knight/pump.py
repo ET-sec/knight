@@ -66,7 +66,9 @@ run --calls, and once it ends the engagement is held. A pause the dispatcher rep
 (`dispatch.Results.paused`) holds the engagement then.
 
 A row the batch never took stays queued with its document, for the next knightd or the next turn of the pump. A hook
-that raises stops every worker (the dispatcher fails closed); the pump then finishes, as the dispatcher answered them,
+that raises stops every worker (the dispatcher fails closed, and tells the pump through `on_died`): a call handed out
+and not leased goes back to the scheduler at once, freeing its slot, and no other worker of the batch waits on the
+scheduler for another call. The pump then finishes, as the dispatcher answered them,
 the rows it had leased, and holds the engagement (`dispatch_failed`) so it is not taken up again until the operator
 continues it. A file admission would refuse now (`file_refused`), a scope that no longer verifies, a scope that needs
 passkey state written (which knightd never writes; `knight scope verify` in the foreground does), or a batch approval or
@@ -326,6 +328,14 @@ class Pump:
         def stopped() -> bool:
             return self._stop.is_set() or held()
 
+        def give_up() -> bool:
+            # A worker that died stops every worker of the batch, so none waits on the scheduler for another call.
+            return stopped() or bool(failed)
+
+        def dead(why: str) -> None:
+            with lock:
+                failed.append(f"a worker of the dispatcher died ({why})")
+
         def hold() -> bool:
             with lock:
                 waiting = threading.get_ident() in taking
@@ -342,21 +352,31 @@ class Pump:
         def pick() -> int | None:
             while True:
                 self.sync_held()
-                n = self.sched.pick_for(sub.sub_id, stopped)
+                n = self.sched.pick_for(sub.sub_id, give_up)
                 if n is None and not stopped():
-                    # The submission has no call left for the scheduler to start.
+                    # The submission has no call left for the scheduler to start, or a worker of the batch died.
                     return None
                 if n is not None:
-                    if not stopped():
+                    if not give_up():
                         with lock:
                             handed.add(n)
                         return n
-                    # Assigned as a hold or a stop landed: it goes back to its place, never leased, and stays queued.
+                    # Assigned as a hold, a stop or a worker's death landed: it goes back to its place, never leased,
+                    # and stays queued.
                     self.sync_held()
                     self.sched.gave_back(ids[n])
+                if failed:
+                    return None
                 # Wait as `hold` waits: a continue goes on, and a halt, a close or a stop ends the worker.
                 if not hold():
                     return None
+
+        def gone(n: int) -> None:
+            # Handed out and never taken: its slot is free at once, so no worker beside it waits on it, and the call
+            # waits in its place until the batch ends.
+            with lock:
+                freed.add(n)
+            self.sched.gave_back(ids[n])
 
         def on_take(n: int) -> None:
             try:
@@ -364,10 +384,12 @@ class Pump:
             except Exception as exc:
                 with lock:
                     failed.append(f"call {ids[n]} could not be leased: {exc}")
+                gone(n)
                 raise
             if not leased:
                 with lock:
                     failed.append(f"call {ids[n]} was no longer queued")
+                gone(n)
                 raise PumpError(f"call {ids[n]} of submission {sub.sub_id} was no longer queued")
             with lock:
                 taken.add(n)
@@ -416,6 +438,7 @@ class Pump:
                     on_take=on_take,
                     on_result=on_result,
                     pick=pick,
+                    on_died=dead,
                 )
             except Exception as exc:  # noqa: BLE001 - the daemon goes on; the engagement is held below
                 failed.append(f"the dispatcher raised {type(exc).__name__}: {exc}")
