@@ -34,7 +34,7 @@ import dockerinfo
 import fakebackend
 import gitrepo
 import sealed
-from knight import audit, cli, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, keystore, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope
+from knight import audit, cli, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, keystore, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope, supply
 from knight.schema import check_scope
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
@@ -2156,7 +2156,12 @@ def crtsh_with_effect(tmp_path, monkeypatch):
     shutil.copy(ROOT / "scripts" / "tracked.py", root / "scripts" / "tracked.py")
     gitrepo.init(root)
     gitrepo.stage(root, *gate.RULE_FILES, "scripts/tracked.py")
-    # Only gate.ask reads the patched root; every other module imported repo_root by name and keeps the real catalog.
+    # The tool set a lookup records (GA-305a) reads each third-party tool's lock from the gate's root.
+    for folder in supply.locked_folders(ROOT):
+        (root / folder).mkdir()
+        shutil.copy(ROOT / folder / supply.LOCK, root / folder / supply.LOCK)
+    # Only gate.ask and the tool set read the patched root; every other module imported repo_root by name and keeps the
+    # real catalog.
     monkeypatch.setattr(osint.gate, "repo_root", lambda: root)
 
 
@@ -2774,3 +2779,18 @@ def test_a_query_to_another_source_does_not_count_toward_this_sources_wait():
 def test_a_query_that_was_never_sent_does_not_count_toward_the_wait():
     entries = [query_entry(AT - timedelta(seconds=10)), query_entry(AT - timedelta(seconds=1), sent=False)]
     assert osint.wait_needed(entries, "crtsh", 12.0, AT) == 2.0
+
+
+@needs_opa
+def test_a_lookup_records_the_tool_set_before_its_start(signed, box):
+    # GA-305a: a lookup records the engagement's tool set, as a call does, before its start; a second lookup at the
+    # same lock records none.
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))] * 2
+    assert go(box, call(), verified(signed)).status == "done"
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert kinds.count(supply.TOOL_SET) == 1 and kinds.index(supply.TOOL_SET) < kinds.index(audit.CALL_STARTED), kinds
+    (data,) = entries(supply.TOOL_SET)
+    assert data["lock_sha256"] == supply.screen().lock_sha256 and data["tools_chain"] is None
+    assert "example.com" not in json.dumps(data) and PUBLIC not in json.dumps(data)
+    assert go(box, call(run_id="r2"), verified(signed)).status == "done"
+    assert [e["kind"] for e in audit.read("lab-001")].count(supply.TOOL_SET) == 1

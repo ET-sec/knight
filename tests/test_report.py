@@ -1395,3 +1395,33 @@ def test_the_integrity_pass_rehashes_every_framed_member(verified, home, monkeyp
         said = f"evidence {second} cited by record {kept} (member 2) is missing"
     why = rehash(ENGAGEMENT, entry, entry["seq"], [])
     assert why is not None and why.startswith(said), why
+
+
+def test_a_tool_set_entry_moves_only_the_head_the_report_states(home, signed):
+    # GA-305a: the chain names the tools in force in a `tool_set` entry. The report reads it as one more entry: it moves
+    # the head the report states and nothing else, and no finding, count or fact claim rests on it.
+    from knight import supply
+
+    scan()
+    before = rendered(signed)
+    old = audit.entries(ENGAGEMENT)[-1]
+    entry = supply.record_tool_set(ENGAGEMENT)
+    assert entry is not None and entry["kind"] == supply.TOOL_SET and entry["seq"] == old["seq"] + 1
+    after = rendered(signed)
+    assert f"As of audit chain entry {entry['seq']}, hash {entry['hash']}." in text_of(after)
+    # Line for line, what moved is the head: its seq, hash and time where the report states it, and in each claim that
+    # something was absent as of the head, which holds no evidence. Every other line is as it was, the claims on the
+    # scan's own call entry, the head before, among them.
+    was, now = before.decode("utf-8").splitlines(), after.decode("utf-8").splitlines()
+    assert len(was) == len(now) and old["kind"] == "call"
+    swaps = [(old["hash"], entry["hash"]), (old["time"], entry["time"]), (f"entry {old['seq']}\\", f"entry {entry['seq']}\\"),
+             (f"| {old['seq']} |", f"| {entry['seq']} |")]
+    for a, b in zip(was, now, strict=True):
+        if not a.startswith("| c") or a.endswith("| none |"):
+            for x, y in swaps:
+                a = a.replace(x, y)
+        assert a == b
+    # The claims that name the tool_set entry are the ones that named the head as of which something was absent: none
+    # rests on what it holds.
+    assert {cid for cid, row in index_rows(after).items() if entry["hash"] in "".join(row)} == {
+        cid for cid, row in index_rows(before).items() if old["hash"] in "".join(row) and row[-1] == "none"}

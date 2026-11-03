@@ -93,7 +93,7 @@ from pathlib import Path
 from typing import Any
 
 
-from knight import anchor, audit, authorize, commit, container, credential, daemons, failure, gate, guard, images, keystore, osint_parse, parse, paths, profile, reconcile, run, tools
+from knight import anchor, audit, authorize, commit, container, credential, daemons, failure, gate, guard, images, keystore, osint_parse, parse, paths, profile, reconcile, run, supply, tools
 # Imported under another name: `records` below is this module's own public reader.
 from knight import records as record_store
 
@@ -907,6 +907,14 @@ def _execute(
         return refuse([str(exc)], "failed", cls=exc.failure_class)
     except keystore.KeystoreError as exc:
         return refuse([str(exc)], cls=failure.INFRA_FATAL)
+    # Before the start, the chain names the tools in force as run.execute records them (GA-305a). A lookup runs only
+    # Knight's own images, and its entry names the same lock hash and tools, so a call after it at that lock writes none.
+    try:
+        supply.record_tool_set(call["engagement"])
+    except supply.ToolSetError as exc:
+        return refuse([str(exc)], cls=failure.of_error(exc, failure.INFRA_FATAL))
+    except (audit.AuditError, UnicodeDecodeError) as exc:
+        return refuse([f"the audit chain cannot take the tool set, so no lookup runs: {exc}"], "failed", cls=failure.of_error(exc, failure.POLICY))
 
     marks: dict[str, bool] = {}
 

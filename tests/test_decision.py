@@ -191,13 +191,14 @@ def test_a_planned_call_is_claimed_then_run_and_both_are_recorded(home, tmp_path
     assert result.status == "done", result.reasons
     entries = audit.read("lab-001")
     # The claim sits inside the call's one start entry, its commit, with the run and daemon beside it.
-    # The engagement's evidence key lands at its first plan, right before the plan record.
-    assert [e["kind"] for e in entries] == ["evidence_key", "plan", "call_started", "call"]
-    assert entries[2]["data"]["claim"] == {"plan_sha256": doc["sha256"], "plan_entry": 1, "rank": 1, "key": "scout/naabu", "target": calls[0]["target"]}
-    assert entries[2]["data"]["run_id"] == "r9" and entries[2]["data"]["daemon"] == DAEMON
+    # The engagement's evidence key lands at its first plan, right before the plan record. The tools in force come
+    # before the call's start (GA-305a).
+    assert [e["kind"] for e in entries] == ["evidence_key", "plan", "tool_set", "call_started", "call"]
+    assert entries[3]["data"]["claim"] == {"plan_sha256": doc["sha256"], "plan_entry": 1, "rank": 1, "key": "scout/naabu", "target": calls[0]["target"]}
+    assert entries[3]["data"]["run_id"] == "r9" and entries[3]["data"]["daemon"] == DAEMON
     # The start names the plan record its claim was checked against, so it is the plan's own work.
-    assert entries[2]["data"]["plan"] == entries[3]["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 1}
-    record = sealed.body(records.run_dir("lab-001", "r9") / entries[3]["data"]["record"])
+    assert entries[3]["data"]["plan"] == entries[4]["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 1}
+    record = sealed.body(records.run_dir("lab-001", "r9") / entries[4]["data"]["record"])
     assert record["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 1}
     assert "plan_sha256" not in record["call"] and "rank" not in record["call"]
 
@@ -225,8 +226,8 @@ def test_a_planned_job_runs_once(home, tmp_path, keys, capsys, docker):
     verified = scope.verify(path, keys[1])
     assert run.execute(calls[0], verified, keys[1]).status == "done"
     again = run.execute(calls[0], verified, keys[1])
-    assert again.status == "refused" and "already claimed at entry 2 by run r9" in again.reasons[0]
-    assert kinds() == ["evidence_key", "plan", "call_started", "call", "call"]
+    assert again.status == "refused" and "already claimed at entry 3 by run r9" in again.reasons[0]
+    assert kinds() == ["evidence_key", "plan", "tool_set", "call_started", "call", "call"]
 
 
 def test_two_runs_racing_for_one_planned_job_claim_it_once(home, tmp_path, keys, capsys, docker, monkeypatch):
@@ -315,8 +316,9 @@ def test_work_from_another_run_makes_the_plan_stale(home, tmp_path, keys, capsys
     off_plan = {k: v for k, v in calls[0].items() if k not in ("plan_sha256", "rank")} | {"run_id": "r2"}
     assert run.execute(off_plan, verified, keys[1]).status == "done"
     result = run.execute(calls[0], verified, keys[1])
-    # Another run's call start is new work too, and the first entry after the plan's head.
-    assert result.status == "refused" and "is stale: entry 2 (call_started) landed after it was made" in result.reasons[0]
+    # Another run's call start is new work too, and the first entry after the plan's head that is a fact: the tool set
+    # before it (GA-305a) is not (decision.NO_FACT).
+    assert result.status == "refused" and "is stale: entry 3 (call_started) landed after it was made" in result.reasons[0]
 
 
 def test_work_from_the_same_run_does_not_make_its_plan_stale(home, tmp_path, keys, capsys, docker):
@@ -340,9 +342,9 @@ def test_a_stale_plan_names_the_claims_and_calls_but_not_plan_records(home, tmp_
     assert cli.main(["plan", "--check", str(first), "--pub", str(keys[1])]) == 3
     out = capsys.readouterr().out
     assert "stale: the audit chain has 2 entries newer than this plan" in out
-    # The key's entry is the plan's head, so it is not newer.
-    assert "entry 0: evidence_key" not in out and "entry 1: plan" in out
-    assert "entry 2: call_started scout naabu" in out and "claims " in out and "entry 3: call done scout naabu" in out
+    # The key's entry is the plan's head, so it is not newer; the tool set (GA-305a) is listed as changing no fact.
+    assert "entry 0: evidence_key" not in out and "entry 1: plan" in out and "entry 2: tool_set (changes no fact)" in out
+    assert "entry 3: call_started scout naabu" in out and "claims " in out and "entry 4: call done scout naabu" in out
 
 
 @pytest.mark.parametrize(
@@ -364,8 +366,8 @@ def test_an_off_plan_call_is_recorded_as_such(home, tmp_path, keys, docker):
     path = signed(tmp_path, keys)
     call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "rank": 3}
     assert run.execute(call, scope.verify(path, keys[1]), keys[1]).status == "done"
-    _, start, entry = audit.read("lab-001")
-    assert start["kind"] == "call_started" and start["data"]["plan"] is None
+    _, tools, start, entry = audit.read("lab-001")
+    assert tools["kind"] == "tool_set" and start["kind"] == "call_started" and start["data"]["plan"] is None
     assert entry["kind"] == "call" and entry["data"]["plan"] is None
 
 
@@ -386,11 +388,11 @@ def test_audit_decisions_shows_every_candidate_and_what_became_of_it(home, tmp_p
     assert cli.main(["audit", "decisions", "lab-001"]) == 0
     out = capsys.readouterr().out
     assert f"plan {doc['sha256']}" in out and "built from chain entry 0" in out
-    assert "scout/naabu/top100/a.lab.test  claimed by run r9 (entry 2); done in run r9 (entry 3)" in out
+    assert "scout/naabu/top100/a.lab.test  claimed by run r9 (entry 3); done in run r9 (entry 4)" in out
     assert "scout/naabu/top100/b.lab.test  not run" in out
     assert cli.main(["audit", "decisions", "lab-001", "--json"]) == 0
     (rec,) = json.loads(capsys.readouterr().out)
-    assert rec["outcomes"] == {"1": ["claimed by run r9 (entry 2)", "done in run r9 (entry 3)"], "2": ["not run"]}
+    assert rec["outcomes"] == {"1": ["claimed by run r9 (entry 3)", "done in run r9 (entry 4)"], "2": ["not run"]}
 
 
 def test_a_claim_without_its_call_shows_as_claimed(home, tmp_path, keys, capsys):
@@ -882,7 +884,7 @@ def test_a_refused_claim_shows_under_its_plan_in_decisions(home, tmp_path, keys,
     run.execute(calls[0], verified, keys[1])
     run.execute(dict(calls[0], run_id="r2"), verified, keys[1])
     assert cli.main(["audit", "decisions", "lab-001"]) == 0
-    assert "done in run r9 (entry 3); refused in run r2 (entry 4)" in capsys.readouterr().out
+    assert "done in run r9 (entry 4); refused in run r2 (entry 5)" in capsys.readouterr().out
 
 
 # --- A claim, a spend and a start in one call_started entry ------------------------

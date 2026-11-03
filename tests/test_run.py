@@ -1557,11 +1557,12 @@ def test_every_outcome_lands_in_the_audit_chain(verified, home, docker):
     run.execute(dict(SCAN), verified[0], verified[2])
     run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
     entries = audit.read("lab-001")
-    # The engagement's key comes first; the call that ran recorded its start next; the refused one never started.
-    assert [e["kind"] for e in entries] == ["evidence_key", "call_started", "call", "call"]
-    assert [e["data"]["status"] for e in entries[2:]] == ["done", "refused"]
-    assert entries[3]["data"]["reasons"] == ['target "keycloak.lab.test" is not in scope']
-    assert audit.verify(audit.chain_path("lab-001")) == 4
+    # The engagement's key comes first, then the tools in force (GA-305a); the call that ran recorded its start next;
+    # the refused one never started.
+    assert [e["kind"] for e in entries] == ["evidence_key", "tool_set", "call_started", "call", "call"]
+    assert [e["data"]["status"] for e in entries[3:]] == ["done", "refused"]
+    assert entries[4]["data"]["reasons"] == ['target "keycloak.lab.test" is not in scope']
+    assert audit.verify(audit.chain_path("lab-001")) == 5
 
 
 @needs_opa
@@ -3125,10 +3126,10 @@ def test_the_lab_lookup_is_the_first_container_and_the_commit_comes_after_the_gu
     fake.on_tool = tail("tool")
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
-    # The name lookup is the call's first container, with no chain entry before it but the engagement's key, nor
-    # before the tool's guard.
+    # The name lookup is the call's first container, with no chain entry before it but the engagement's key and the
+    # tools in force (GA-305a), nor before the tool's guard.
     assert fake.runs[0].resolving
-    assert [e["kind"] for e in seen["lookup guard up"]] == ["evidence_key"]
+    assert [e["kind"] for e in seen["lookup guard up"]] == ["tool_set"]
     assert seen["lookup guard up"] == seen["lookup tool"] == seen["guard up"]
     assert [e["kind"] for e in seen["tool"]] == ["call_started"]
     call_id = json.loads(sealed.text(result.record))["call_id"]
@@ -3147,8 +3148,8 @@ def test_every_call_links_its_record_to_the_start_the_chain_holds(verified, home
     done = run.execute(dict(SCAN), verified[0], verified[2])
     assert done.status == "done", done.reasons
     entries = audit.read("lab-001")
-    assert json.loads(sealed.text(done.record)).get("start_entry") == entries[-1]["data"].get("start_entry") == 1
-    assert entries[1]["kind"] == "call_started" and entries[1]["data"]["daemon"] == DAEMON
+    assert json.loads(sealed.text(done.record)).get("start_entry") == entries[-1]["data"].get("start_entry") == 2
+    assert entries[2]["kind"] == "call_started" and entries[2]["data"]["daemon"] == DAEMON
     assert audit.open_starts(audit.read("lab-001")) == []
     # A call refused before it started names no start, in its record and in its chain entry alike.
     refused = run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
@@ -4493,7 +4494,7 @@ def test_a_resolve_guard_whose_daemon_hangs_refuses_the_call_with_a_record(verif
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "refused" and result.reasons == [f"egress guard did not report ready: docker exec did not finish in {run.guard.READY_PROBE_SECONDS} seconds"]
     entries = audit.read("lab-001")
-    assert [e["kind"] for e in entries] == ["evidence_key", "call"]
+    assert [e["kind"] for e in entries] == ["evidence_key", "tool_set", "call"]
     assert json.loads(sealed.text(result.record))["start_entry"] is None and entries[-1]["data"]["start_entry"] is None
 
 

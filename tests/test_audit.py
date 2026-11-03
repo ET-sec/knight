@@ -1931,3 +1931,17 @@ def test_a_scope_verify_on_a_torn_tail_records_nothing_and_refuses_a_record_it_n
     scope.verify(lab, keys[1])
     before = tear(chain)
     assert scope.verify(lab, keys[1])["engagement"] == "lab-001" and chain.read_bytes() == before
+
+
+def test_audit_show_and_verify_list_a_tool_set_entry(home, capsys):
+    # GA-305a: the chain's `tool_set` entry is listed by `knight audit show` and counted by `knight audit verify`.
+    from knight import supply
+
+    audit.append("lab-001", "halt", {"reason": "drill"})
+    entry = supply.record_tool_set("lab-001")
+    assert entry is not None and entry["seq"] == 1
+    assert cli.main(["audit", "verify", "lab-001"]) == 0
+    assert "2 entries" in capsys.readouterr().out
+    assert cli.main(["audit", "show", "lab-001"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2 and lines[1].split()[0] == "1" and lines[1].split()[2] == supply.TOOL_SET

@@ -655,3 +655,17 @@ def test_a_port_that_changed_state_keeps_nothing_said_about_the_old_state(home):
     (service,) = [n for n in graph.build("lab-001")["nodes"] if n["kind"] == "service"]
     assert (service["state"], service["reason"], service["service"], service["conf"]) == ("open", None, None, None)
     assert service["basis"] == {"state": "observed"}
+
+
+def test_a_tool_set_entry_leaves_the_graph_as_it_was(home):
+    # GA-305a: a `tool_set` entry names the tools in force and no fact; the graph reads only call entries, so all it
+    # holds stays where it was but the chain head it names.
+    from knight import supply
+
+    record(FIXTURE.read_bytes())
+    before = graph.build("lab-001")
+    entry = supply.record_tool_set("lab-001")
+    assert entry is not None and audit.entries("lab-001")[-1]["kind"] == supply.TOOL_SET
+    after = graph.build("lab-001")
+    assert after["chain_head"] == {"seq": entry["seq"], "hash": entry["hash"]}
+    assert dict(after, chain_head=None) == dict(before, chain_head=None) and after["facts_sha256"] == PINNED_FACTS
