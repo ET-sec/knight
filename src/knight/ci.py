@@ -37,8 +37,8 @@ diff when there is one. In order:
 5. `verifier.verify` replays the candidates under the run id with `.verify` appended, the path `knight verify` takes.
    It is skipped when the run halted, paused or met an infrastructure failure.
 6. `report.build` makes the model at the chain's head and `sarif.document` the SARIF document, which `write` keeps
-   owner-only. No chain entry is appended after the head the document names; `knight report sarif` writes through
-   `write` too.
+   owner-only, outside the Knight home, in a folder this user owns that no other user can write. No chain entry is
+   appended after the head the document names; `knight report sarif` writes through `write` too.
 7. `shred` deletes the job's evidence key when the job ends, on every path out of `run` once the key is to be made:
    a clean exit, exit 2, an error, an exception, and an interrupt. The `knight` command makes SIGTERM and SIGHUP
    unwind as Ctrl+C does (cli._unwind_on_signals), so those end here too; a SIGKILL or a power loss does not. It
@@ -485,12 +485,18 @@ def narrow(jobs: list[dict[str, Any]], changed: list[str]) -> Focus:
 
 
 def artifact_refusal(sarif_path: Path) -> str | None:
-    """Why knight ci will not write the SARIF file at `sarif_path`: it lies in the Knight home, beside the sealed store."""
-    home = records.home().resolve()
-    folder = Path(sarif_path).resolve().parent
-    if folder == home or home in folder.parents:
-        return (f"the SARIF file {sarif_path} is inside the Knight home {home}, which holds the sealed store and the audit "
-                "chain; a job uploads the SARIF file, so write it to a folder outside the home")
+    """Why no SARIF file is written at `sarif_path`: it lies in the Knight home, beside the sealed store.
+
+    Each folder from the file's own up to the root, as given and with links followed, is compared with the home as a
+    file (anchor.same_path), so a link, a `..` or the home spelled in another case on a volume that ignores case all
+    count as the home."""
+    home = records.home()
+    given = Path(os.path.abspath(sarif_path)).parent
+    resolved = Path(sarif_path).resolve().parent
+    for level in {given, *given.parents, resolved, *resolved.parents}:
+        if anchor.same_path(level, home):
+            return (f"the SARIF file {sarif_path} is inside the Knight home {home}, which holds the sealed store and the "
+                    "audit chain; a job uploads the SARIF file, so write it to a folder outside the home")
     return None
 
 
@@ -592,17 +598,28 @@ def highest(doc: dict[str, Any], engagement: str, seq: int) -> str | None:
 def write(path: Path, doc: dict[str, Any]) -> str:
     """Keep the SARIF document `doc` at `path`, owner-only (paths.replace_private), and return the SHA-256 of its bytes.
 
-    The folder is made owner-only when missing; one other users can write is refused, as report.write refuses its copy
-    folder, since one of them could swap the file under it. Nothing is appended to the chain."""
+    A path in the Knight home is refused (`artifact_refusal`), for knight ci and knight report sarif alike, before the
+    folder is made and again once it is. The folder is made owner-only when missing; one another user owns, or one
+    other users can write, is refused, as report.write refuses its copy folder, since that user could swap the file
+    under it. Nothing is appended to the chain."""
     path = Path(path)
     raw = (json.dumps(doc, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
     try:
         if path.is_dir():
             raise CiError(f"{path} is a folder; name the SARIF file")
+        why = artifact_refusal(path)
+        if why:
+            raise CiError(why)
         paths.private_dir(path.parent)
+        why = artifact_refusal(path)
+        if why:
+            raise CiError(why)
+        info = path.parent.stat()
+        if info.st_uid != os.getuid():
+            raise CiError(f"another user owns the SARIF file's folder {path.parent}; give a folder you own that only you can write")
         if paths.shared(path.parent):
             raise CiError(f"the SARIF file's folder {path.parent} is one other users can write "
-                          f"(mode {path.parent.stat().st_mode & 0o777:o}); give a folder only you can write")
+                          f"(mode {info.st_mode & 0o777:o}); give a folder only you can write")
         paths.replace_private(path, raw)
     except OSError as exc:
         raise CiError(f"cannot write the SARIF file {path} ({type(exc).__name__})") from exc

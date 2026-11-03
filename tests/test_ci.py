@@ -224,6 +224,54 @@ def test_knight_report_sarif_writes_the_document_owner_only(verified, home, dock
 
 
 @needs_opa
+def test_knight_report_sarif_never_writes_into_the_knight_home(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # The home check sat in knight ci alone, so knight report sarif --out could replace the key
+    # encryption key, or any file in the home, with a SARIF document. ci.write now refuses it for both commands.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    monkeypatch.setattr(ci_mode, "shred", lambda engagement: None)
+    assert ci(verified, write_jobs(tmp_path, ZAP), tmp_path / "ci.sarif", "--fail-on", "critical") == 0
+    kek = home / "kek.file"
+    before = kek.read_bytes()
+    capsys.readouterr()
+    args = ["report", "sarif", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--notes", str(NOTES)]
+    assert cli.main([*args, "--out", str(kek)]) == 2
+    assert "inside the Knight home" in capsys.readouterr().err
+    assert kek.read_bytes() == before
+
+
+@needs_opa
+@pytest.mark.parametrize("where", ["a-folder-in-the-home", "the-home-in-another-case"])
+def test_ci_refuses_a_sarif_path_anywhere_in_the_knight_home(verified, home, docker, monkeypatch, tmp_path, capsys, where):
+    # The home was compared by its resolved path, so on a volume that ignores case the same home
+    # spelled in another case passed. Each folder from the SARIF file's up is now compared with the home as a file.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    home.mkdir(parents=True, exist_ok=True)
+    if where == "a-folder-in-the-home":
+        out = home / "sub" / "knight.sarif"
+    else:
+        other = home.with_name(home.name.upper())
+        if not other.exists():
+            pytest.skip("this volume tells names apart by case, so the home in another case is another folder")
+        out = other / "knight.sarif"
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, "inside the Knight home")
+
+
+def test_ci_write_refuses_a_folder_another_user_owns(home, monkeypatch, tmp_path):
+    # Write refused a folder others can write, but not one another user owns, who can swap the
+    # file under it whatever the mode says.
+    folder = tmp_path / "theirs"
+    folder.mkdir(mode=0o700)
+    real = os.getuid()
+    monkeypatch.setattr(ci_mode.os, "getuid", lambda: real + 1)
+    with pytest.raises(ci_mode.CiError, match="another user owns"):
+        ci_mode.write(folder / "knight.sarif", {"runs": []})
+    assert not (folder / "knight.sarif").exists()
+
+
+@needs_opa
 def test_a_tool_that_fails_is_coverage_and_exits_0(verified, home, docker, monkeypatch, tmp_path):
     # The tool's own failure is reported in the SARIF file as a coverage result, and is no error of the run.
     scanning(docker, monkeypatch)
