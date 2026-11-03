@@ -406,3 +406,24 @@ def test_an_install_refuses_while_another_install_or_a_call_holds_the_install_lo
     assert store.built() == [] and supply.manifest() == {} and install_entries() == []
     # Once it is let go, the same consent installs.
     assert {r["status"] for r in supply.install(given, repo, docker=daemons.lanes())} == {"installed"}
+
+
+def test_a_manifest_knight_refuses_fails_each_tool_at_the_record_stage_and_the_install_goes_on(repo, store):
+    # A manifest Knight refuses (here one others may read) failed the whole install with an
+    # exception, at the first tool, and left no tool_install_failed entry. Each tool now fails alone at "record", the
+    # next tool is still built, and the manifest and machine lock stay as they were.
+    install(repo)
+    path = supply.manifest_path()
+    good, locked = path.read_bytes(), supply.machine_lock()
+    path.chmod(0o644)
+    before = len(install_entries())
+    found = install(repo)
+    assert {tool: (r["status"], r["stage"]) for tool, r in found.items()} == dict.fromkeys(FOLDERS, ("failed", "record"))
+    for tool, r in found.items():
+        assert "cannot be recorded" in r["reason"] and "is not owner-only" in r["reason"], (tool, r["reason"])
+    added = install_entries()[before:]
+    assert [e["kind"] for e in added] == [supply.INSTALL_FAILED] * len(FOLDERS)
+    assert {e["data"]["tool"] for e in added} == set(FOLDERS) and {e["data"]["stage"] for e in added} == {"record"}
+    assert path.read_bytes() == good
+    path.chmod(0o600)
+    assert supply.machine_lock() == locked

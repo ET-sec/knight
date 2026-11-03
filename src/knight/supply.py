@@ -1712,7 +1712,7 @@ def _live_credentials(entries: list[dict[str, Any]], now: datetime.datetime) -> 
 MANIFEST = "manifest.json"
 INSTALL_RECORD = "install.json"
 INSTALL_LOCK = "install.lock"
-STAGES = ("fetch", "verify", "build", "id")
+STAGES = ("fetch", "verify", "build", "id", "record")
 MANIFEST_KEYS = ("tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built")
 IMAGE_TAG = re.compile(r"knight-[a-z0-9_-]+:(?P<short>[0-9a-f]{16})")
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
@@ -1961,12 +1961,16 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
     made = ManifestRow(tool=tool, version=lock_entry["version"], lock_entry_sha256=lock_sha256(lock_entry),
                        context_sha256=context, tag=tag, image_id=image, docker={"name": docker.name, "host": docker.host},
                        built=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"))
-    held = manifest().get(tool)
-    if held is not None and held.as_dict() | {"built": made.built} == made.as_dict():
-        # The same image, found on the daemon as it was installed: the row keeps the time it was built.
-        made = held
-    if held != made or machine_lock().get(tool) != lock_entry:
-        _record(tool, made, lock_entry)
+    try:
+        held = manifest().get(tool)
+        if held is not None and held.as_dict() | {"built": made.built} == made.as_dict():
+            # The same image, found on the daemon as it was installed: the row keeps the time it was built.
+            made = held
+        if held != made or machine_lock().get(tool) != lock_entry:
+            _record(tool, made, lock_entry)
+    except (LockError, OSError) as exc:
+        # A manifest or machine lock Knight refuses, or a write that failed, fails this tool alone, as any stage does.
+        return failed("record", f"{tool}'s image {tag} was built, and its install cannot be recorded: {exc}")
     _tools_append(INSTALLED, made.as_dict() | ({"exempt": EXEMPT_BY_NAME} if exempt(row) else {}))
     return {"status": "installed", **made.as_dict()}
 
