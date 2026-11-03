@@ -18,6 +18,11 @@ The lock sits in the folder, so the folder hash covers it and a lock edit moves 
 from the folder (launch plan D3, option A). `read_lock` reads one, and `lock_problems` holds each to its row and to
 the pins its folder builds from; the tool lock section below says how.
 
+A machine lock in the Knight home, `machine_lock_path`, can hold a row per tool that replaces the folder's committed
+lock in the context Knight hashes and builds (`effective_lock`), so exec_sha256 names the version installed on this
+machine. It is the only thing this module reads from the home, and it is never trust data: a row is held to the
+folder's committed lock, and the trust table stays the checkout's. The machine lock section below says how.
+
 This module imports only the standard library and PyYAML at load time, so the repository checker, which runs without
 Knight's dependencies, reads the table through it.
 
@@ -33,7 +38,9 @@ import binascii
 import datetime
 import hashlib
 import json
+import os
 import re
+import stat
 from collections.abc import Hashable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -701,3 +708,150 @@ def _wheels(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
             found.append(f"{shown}: artifact {a['name']} is not a hash {path.name}/requirements.txt pins for "
                          f"{wheel['dist']}=={wheel['version']}")
     return found
+
+
+# --- the machine lock ----------------------------------------------------------------------------------------------
+#
+# The committed tool.lock is the repository tier, the version Knight's CI tested. A machine lock row names the version
+# installed on this machine instead (GA-305a PR2 writes the latest verified one there). The machine lock is one file in
+# the pinned Knight home, `machine_lock_path`, a JSON object of tool to lock entry, owner-only in an owner-only folder.
+# `effective_lock` gives a folder's row as canonical lock bytes, and images.source_sha256 hashes and builds the folder
+# as if its tool.lock held them, so `build:<folder>@<hash>`, and with it exec_sha256, names the installed version and
+# `knight-exec/1` is unchanged (launch plan D3, option A). A machine lock Knight cannot trust refuses every call to a
+# third-party tool, naming the file. A folder with no tool.lock never reads it, so its hash never moves.
+
+TOOLS = "tools"
+MACHINE_LOCK = "lock.json"
+# The largest machine lock read, one mebibyte; a handful of rows is a few kilobytes.
+MAX_MACHINE_LOCK = 1 << 20
+
+
+class MachineLockError(LockError):
+    """The machine lock in the Knight home is unsafe, cannot be read, or holds a row Knight refuses."""
+
+
+def machine_lock_path() -> Path:
+    """`<Knight home>/tools/lock.json`, under the home `paths.home` pins, and nowhere else."""
+    # Imported here: the repository checker loads this module without the package's dependencies.
+    from knight import paths
+
+    return paths.home() / TOOLS / MACHINE_LOCK
+
+
+def machine_lock() -> dict[str, dict[str, Any]]:
+    """Each row of the machine lock, by tool; empty when there is no machine lock.
+
+    Raises MachineLockError, naming the file, when it is a symbolic link or not a regular file, when it or its folder
+    is not the user's own and owner-only, or when it is not a JSON object of tool to `knight-tool-lock/1` entry, each
+    listed under the tool it names.
+    """
+    path = machine_lock_path()
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise MachineLockError(f"the machine lock {path} cannot be read: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise MachineLockError(f"the machine lock {path} is a symbolic link; it must be a regular file Knight wrote, "
+                               "so remove it and run knight tools install")
+    _private_folder(path)
+    try:
+        # No link is followed and a pipe never blocks the read.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise MachineLockError(f"the machine lock {path} cannot be read: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise MachineLockError(f"the machine lock {path} is not a regular file; remove it and run knight tools "
+                                   "install")
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise MachineLockError(f"the machine lock {path} is not owner-only (mode {stat.S_IMODE(info.st_mode):o}): "
+                                   "another user could change the version Knight builds, so remove it and run knight "
+                                   "tools install")
+        data = b""
+        while len(data) <= MAX_MACHINE_LOCK:
+            chunk = os.read(fd, MAX_MACHINE_LOCK + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    except OSError as exc:
+        raise MachineLockError(f"the machine lock {path} cannot be read: {exc}") from exc
+    finally:
+        os.close(fd)
+    if len(data) > MAX_MACHINE_LOCK:
+        raise MachineLockError(f"the machine lock {path} is over {MAX_MACHINE_LOCK} bytes")
+    try:
+        doc = json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise MachineLockError(f"the machine lock {path} is not JSON: {exc}") from exc
+    return _machine_rows(path, doc)
+
+
+def _private_folder(path: Path) -> None:
+    """Refuse a machine lock whose folder is a link, or not the user's own and closed to other users' writes."""
+    folder = path.parent
+    try:
+        info = os.lstat(folder)
+    except OSError as exc:
+        raise MachineLockError(f"the machine lock {path} cannot be read: {exc}") from exc
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise MachineLockError(f"the machine lock {path} sits in {folder}, which is a link, not the user's own, or "
+                               "writable by other users, so another user could replace it; make the folder owner-only")
+
+
+def _machine_rows(path: Path | str, doc: object) -> dict[str, dict[str, Any]]:
+    """The rows of a machine lock, checked; raises MachineLockError naming `path` on the first problem."""
+    if not isinstance(doc, dict):
+        raise MachineLockError(f"the machine lock {path} must be one JSON object of tool to lock entry")
+    rows: dict[str, dict[str, Any]] = {}
+    for tool, entry in doc.items():
+        if not isinstance(entry, dict):
+            raise MachineLockError(f"the machine lock {path}: the row listed under {tool} is not a lock entry")
+        found = _lock_shape(entry)
+        if found:
+            raise MachineLockError(f"the machine lock {path}: the row listed under {tool}: " + "; ".join(found))
+        if entry["tool"] != tool:
+            raise MachineLockError(f"the machine lock {path}: a row is listed under {tool} and names tool "
+                                   f"{entry['tool']}; each row is listed under the tool it names")
+        rows[tool] = entry
+    return rows
+
+
+def write_machine_lock(rows: dict[str, dict[str, Any]]) -> None:
+    """Replace the machine lock with `rows`, each checked as `machine_lock` reads it, in an owner-only folder
+    (paths.private_dir) through an owner-only temp file that takes the name only once it is flushed
+    (paths.replace_private)."""
+    from knight import paths
+
+    path = machine_lock_path()
+    checked = _machine_rows(path, rows)
+    paths.private_dir(path.parent)
+    paths.replace_private(path, canonical_lock_bytes(checked))
+
+
+def effective_lock(folder: str, root: Path | None = None) -> bytes | None:
+    """The bytes the context Knight hashes and builds for build folder `folder` holds in place of its tool.lock: the
+    machine lock's row for the tool the folder's committed lock names, as canonical lock bytes, or None to keep the
+    committed file.
+
+    A folder with no tool.lock is None without reading the machine lock. Raises MachineLockError when the machine lock
+    cannot be trusted (`machine_lock`) or when the row names another folder, and LockError when the committed lock
+    cannot be read while the machine lock holds rows.
+    """
+    committed = _repo(root) / folder / LOCK
+    if not FOLDER.fullmatch(folder) or not (committed.is_symlink() or committed.exists()):
+        return None
+    rows = machine_lock()
+    if not rows:
+        return None
+    tool = read_lock(folder, root)["tool"]
+    row = rows.get(tool)
+    if row is None:
+        return None
+    if row["folder"] != folder:
+        raise MachineLockError(f"the machine lock {machine_lock_path()}: the {tool} row names folder {row['folder']}, "
+                               f"and {tool}'s committed lock sits in {folder}; remove the row and run knight tools "
+                               "install")
+    return canonical_lock_bytes(row)

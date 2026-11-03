@@ -819,7 +819,7 @@ def moved_after_the_gate(monkeypatch, folder):
     asked = []
     real_ask, real_source = run.gate.ask, run.images.source_sha256
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(1) or real_ask(call, s, **k))
-    monkeypatch.setattr(run.images, "source_sha256", lambda name, root=None: "0" * 64 if asked and name == folder else real_source(name, root))
+    monkeypatch.setattr(run.images, "source_sha256", lambda name, root=None, **k: "0" * 64 if asked and name == folder else real_source(name, root, **k))
     # The real image path for that folder, down to images.ready, which checks it against the bound hash before Docker
     # is asked; every other folder keeps the fixture's stand-in tag.
     monkeypatch.setattr(run.images, "ensure", lambda name, root=None, **k: images_ensure(name, root, **k) if name == folder else f"knight-{name}:test")

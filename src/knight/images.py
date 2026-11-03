@@ -4,8 +4,11 @@ A tool profile can name `build: <folder>` instead of a pinned image. Knight
 builds that folder with Docker the first time it is needed and tags it
 `knight-<folder>:<hash>`, where the hash covers every file in the folder, so
 a changed Dockerfile, script or lock file always gives a new image and an old
-build is never reused by mistake. The folder pins its own base image by
-digest and its packages by hash; `knight tools build` builds every one ahead
+build is never reused by mistake. A third-party folder's tool.lock is
+replaced in the hashed and built context by the machine lock's row for its
+tool when the Knight home holds one (supply.effective_lock), so the hash and
+the image name the version installed on this machine. The folder pins its
+own base image by digest and its packages by hash; `knight tools build` builds every one ahead
 of time. The egress guard is built the same way. Each image is looked up and
 built on the daemon the caller names (daemons.py), the one its containers
 will run on. A plain build never runs on knight-re, and no image is made
@@ -37,7 +40,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import approval, audit, daemons, parse
+from knight import approval, audit, daemons, parse, supply
 from knight.gate import repo_root
 
 FOLDER = re.compile(r"[a-z0-9_-]+")
@@ -63,6 +66,8 @@ BAKE_SOURCE = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_./+-]*")
 # `# syntax=` makes BuildKit fetch a frontend image; `escape` and `check` change how the file is read.
 DIRECTIVE = re.compile(r"#\s*(syntax|escape|check)\s*=", re.IGNORECASE)
 USER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?")
+# A third-party folder's tool lock (supply.LOCK), which a machine lock row can replace in the hashed and built context.
+LOCK = supply.LOCK
 
 
 class ImageError(Exception):
@@ -84,23 +89,36 @@ def _folder(name: str, root: Path | None = None) -> Path:
     return path
 
 
-def source_sha256(name: str, root: Path | None = None) -> str:
-    """The hash of every file Docker reads from the folder, with its path. Symbolic links and cached bytecode are refused."""
-    return _tree_sha256(name, _folder(name, root))
+def source_sha256(name: str, root: Path | None = None, *, lock: bytes | None = None) -> str:
+    """The hash of every file Docker reads from the folder, with its path. Symbolic links and cached bytecode are refused.
+
+    `lock`, when given, stands in for the folder's own tool.lock, as the build context holds it (supply.effective_lock).
+    """
+    return _tree_sha256(name, _folder(name, root), lock=lock)
 
 
-def _tree_sha256(name: str, path: Path) -> str:
+def _tree_sha256(name: str, path: Path, *, lock: bytes | None = None) -> str:
     """Each file's path and content go in with their lengths as 8-byte prefixes, after the TREE tag, so no bytes in a
-    file can stand for another file's path or content, and two different folders never give the same bytes to hash."""
+    file can stand for another file's path or content, and two different folders never give the same bytes to hash.
+
+    With `lock` given, the folder hashes as if its top-level tool.lock held those bytes; a folder with no tool.lock
+    refuses one. With none, every file hashes as it is on disk."""
     digest = hashlib.sha256(TREE)
+    replaced = False
     for f in sorted(path.rglob("*")):
         if "__pycache__" in f.parts or f.name == ".dockerignore":
             raise ImageError(f"build folder {name} holds {f.relative_to(path)}; Docker would read files the hash leaves out, so delete it")
         if f.is_symlink():
             raise ImageError(f"build folder {name} holds a symbolic link, {f.relative_to(path)}; replace it with a real file so the hash covers what Docker reads")
         if f.is_file():
-            rel, content = str(f.relative_to(path)).encode(), f.read_bytes()
+            rel = str(f.relative_to(path)).encode()
+            if lock is not None and f.parent == path and f.name == LOCK:
+                content, replaced = lock, True
+            else:
+                content = f.read_bytes()
             digest.update(len(rel).to_bytes(8, "big") + rel + len(content).to_bytes(8, "big") + content)
+    if lock is not None and not replaced:
+        raise ImageError(f"build folder {name} has no tool.lock, so no lock can replace it; a machine lock row is only for a folder that carries one")
     return digest.hexdigest()
 
 
@@ -120,13 +138,21 @@ def ensure(name: str, root: Path | None = None, *, daemon: daemons.Daemon, engag
 
     A waiver applied for a call is written to `engagement`'s audit chain. `bound` is as for `ready`. Raises
     daemons.DaemonError when no docker command line can be found.
+
+    The folder's tool.lock is replaced by the machine lock's row for its tool when there is one (supply.effective_lock),
+    read here as binding.py reads it for the hash, so a machine lock that moved after the hash was taken refuses with
+    SourceMoved, and one Knight cannot trust refuses with ImageError, naming the file.
     """
-    wanted = ready(name, root, daemon=daemon, bound=bound)
+    try:
+        lock = supply.effective_lock(name, root)
+    except supply.LockError as exc:
+        raise ImageError(str(exc)) from exc
+    wanted = ready(name, root, daemon=daemon, bound=bound, lock=lock)
     vet(wanted, daemon=daemon, engagement=engagement)
     return wanted
 
 
-def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: str | None = None) -> str:
+def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: str | None = None, lock: bytes | None = None) -> str:
     """The image tag for this folder, building it first if `daemon` does not have it; no scan record is read.
 
     `bound` is the image as a call's exec_sha256 names it (`build_ref`). When the folder hashes to anything else now,
@@ -135,29 +161,40 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
     own hash is the one checked and the one in the image's label, so an edit saved after the check is never built
     under the checked hash: one that reached the copy refuses with SourceMoved, and one after it is not read.
 
+    `lock`, when given, takes the place of the folder's tool.lock in the hash and in the copy Docker builds from
+    (`source_sha256`); with none the folder is hashed and built as it is.
+
     On knight-re every build is refused: `bake` is the path that will make images there, and nothing calls it yet, so
     `ensure` and `ready` make no image on knight-re until a caller is wired.
     """
     if daemon.on_knight_re:
         # BuildKit fetches whatever token URL a hostile registry names, and VM root controls knight-re's daemon.
         raise ImageError("plain image builds on knight-re are refused, and no image is made there until the bake path has a caller; docs/runtime.md section 7")
-    full = source_sha256(name, root)
+    full = source_sha256(name, root, lock=lock)
     if bound is not None and build_ref(name, full) != bound:
         raise SourceMoved(f"build folder {name} changed after the call's exec_sha256 was taken: it hashes to {full[:12]} now, and the call is bound to {bound}; nothing was built or run, so run the call again, and sign it again if it needs a signature")
     wanted = f"knight-{name}:{full[:16]}"
     env = daemon.env()
     if not _labelled(wanted, full, daemon=daemon):
-        _build(name, root, full, wanted, daemon, env)
+        _build(name, root, full, wanted, daemon, env, lock=lock)
     return wanted
 
 
-def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons.Daemon, env: dict[str, str]) -> None:
-    """Build `wanted` from a private copy of the folder, once the copy hashes to `full`, the hash its tag and label name."""
+def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons.Daemon, env: dict[str, str], *, lock: bytes | None = None) -> None:
+    """Build `wanted` from a private copy of the folder, once the copy hashes to `full`, the hash its tag and label name.
+
+    A given `lock` is written over the copy's tool.lock before the copy is hashed, so the copy Docker reads holds it,
+    and anything else that moved after the hash was taken still refuses with SourceMoved."""
     with tempfile.TemporaryDirectory(prefix="knight-build-") as tmp:
         copy = Path(tmp) / name
         try:
             # Links are copied as links, so the copy's hash refuses them as the folder's does.
             shutil.copytree(_folder(name, root), copy, symlinks=True)
+            if lock is not None:
+                # The copied tool.lock is unlinked first, so a link planted in its place is never written through.
+                (copy / LOCK).unlink(missing_ok=True)
+                with open(copy / LOCK, "xb") as out:
+                    out.write(lock)
         except OSError as exc:
             raise ImageError(f"cannot copy build folder {name} to build it: {exc}") from exc
         copied = _tree_sha256(name, copy)

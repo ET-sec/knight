@@ -19,7 +19,11 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
 - `image` and `guard_image`: the tool's image pinned by digest, or
   `build:<folder>@<hash of every file in the folder>` (images.source_sha256)
   for one Knight builds, and the egress guard's the same way, read from the
-  files with no build and no Docker daemon;
+  files with no build and no Docker daemon. A third-party folder's tool.lock
+  is hashed as the machine lock in the Knight home replaces it, when that
+  holds a row for the folder's tool (supply.effective_lock), so the hash
+  names the version installed on this machine; a machine lock Knight cannot
+  trust is a BindingError naming the file;
 - `resolver`: for a profile with no `resolve_argv` of its own, the scout
   lane's nmap profile bytes and its image, named as `image` is, since a lab
   name the call targets is looked up with that profile's list scan in that
@@ -59,7 +63,7 @@ from typing import Any
 
 import yaml
 
-from knight import container, images, profile, tools
+from knight import container, images, profile, supply, tools
 
 FORMAT = "knight-exec/1"
 # The class a profile with no `isolation` key runs under (profile.DEFAULT_ISOLATION); a profile that names one hashes
@@ -141,7 +145,7 @@ def members(
         else:
             lookup_prof, lookup_raw = resolver if resolver is not None else _read_resolver(root)
             lookup = {"profile": lookup_raw.decode("utf-8"), "image": _image(lookup_prof, root)}
-    except (profile.ProfileError, images.ImageError) as exc:
+    except (profile.ProfileError, images.ImageError, supply.LockError) as exc:
         raise BindingError(str(exc)) from exc
     return {
         "format": FORMAT,
@@ -250,5 +254,6 @@ def _image(prof: profile.Profile, root: Path | None) -> str:
 
 
 def _build_ref(folder: str, root: Path | None) -> str:
-    """`build:<folder>@<full hash>`: the image Knight would build from the folder, named without building it."""
-    return images.build_ref(folder, images.source_sha256(folder, root))
+    """`build:<folder>@<full hash>`: the image Knight would build from the folder, named without building it, with the
+    machine lock's row for its tool in place of its tool.lock when there is one (supply.effective_lock)."""
+    return images.build_ref(folder, images.source_sha256(folder, root, lock=supply.effective_lock(folder, root)))

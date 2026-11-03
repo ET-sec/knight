@@ -136,6 +136,87 @@ def test_the_folder_hash_of_a_fixed_folder_is_pinned(tmp_path):
     assert images.source_sha256("box", tmp_path) == "6434151301ae1181d6571cb6314ab4ddc295229b0895ddf8e10e15baaf6e37d2"
 
 
+# --- a lock given in place of the folder's tool.lock (GA-305a: a machine lock row, supply.effective_lock) -------------
+
+COMMITTED = b'{"tool":"box","version":"1"}'
+MACHINE = b'{"tool":"box","version":"2"}'
+
+
+def test_a_given_lock_replaces_the_committed_one_in_the_hash(tmp_path):
+    _folder_with(tmp_path / "given", {"run.sh": b"#!/bin/sh\necho ok\n", "tool.lock": COMMITTED})
+    # The folder as it would be with the machine lock's bytes written into its tool.lock.
+    _folder_with(tmp_path / "written", {"run.sh": b"#!/bin/sh\necho ok\n", "tool.lock": MACHINE})
+    committed = images.source_sha256("box", tmp_path / "given")
+    given = images.source_sha256("box", tmp_path / "given", lock=MACHINE)
+    assert given == images.source_sha256("box", tmp_path / "written")
+    assert given != committed
+    # The committed file is read, never written.
+    assert (tmp_path / "given" / "box" / "tool.lock").read_bytes() == COMMITTED
+    # A lock given for a folder that carries none is refused: only a locked folder takes a machine lock.
+    _folder_with(tmp_path / "bare", {"run.sh": b"#!/bin/sh\necho ok\n"})
+    with pytest.raises(images.ImageError, match=r"^build folder box has no tool\.lock, so no lock can replace it"):
+        images.source_sha256("box", tmp_path / "bare", lock=MACHINE)
+    # Only the folder's own tool.lock is replaced, never a file of that name further down.
+    _folder_with(tmp_path / "deep", {"run.sh": b"#!/bin/sh\necho ok\n", "tool.lock": COMMITTED})
+    (tmp_path / "deep" / "box" / "sub").mkdir()
+    (tmp_path / "deep" / "box" / "sub" / "tool.lock").write_bytes(COMMITTED)
+    shutil.copytree(tmp_path / "deep", tmp_path / "deep-written")
+    (tmp_path / "deep-written" / "box" / "tool.lock").write_bytes(MACHINE)
+    assert images.source_sha256("box", tmp_path / "deep", lock=MACHINE) == images.source_sha256("box", tmp_path / "deep-written")
+
+
+def test_with_no_lock_given_the_hash_is_unchanged(tmp_path):
+    _folder_with(tmp_path, {"run.sh": b"#!/bin/sh\necho ok\n"})
+    assert images.source_sha256("box", tmp_path, lock=None) == "6434151301ae1181d6571cb6314ab4ddc295229b0895ddf8e10e15baaf6e37d2"
+    (tmp_path / "box" / "tool.lock").write_bytes(COMMITTED)
+    full = images.source_sha256("box", tmp_path)
+    assert images.source_sha256("box", tmp_path, lock=None) == full
+    # The committed bytes given as the lock hash as the folder does.
+    assert images.source_sha256("box", tmp_path, lock=COMMITTED) == full
+    # Every folder in the checkout hashes as it did, the in-house ones and the locked ones alike.
+    for dockerfile in sorted(REPO.glob("*/Dockerfile")):
+        name = dockerfile.parent.name
+        assert images.source_sha256(name, lock=None) == images.source_sha256(name), name
+
+
+@pytest.mark.parametrize("edit_at", ["none", "inspect"])
+def test_the_private_build_copy_holds_the_given_lock_and_hashes_to_the_bound_value(tmp_path, monkeypatch, edit_at):
+    _folder_with(tmp_path, {"run.sh": b"#!/bin/sh\necho ok\n", "tool.lock": COMMITTED})
+    full = images.source_sha256("box", tmp_path, lock=MACHINE)
+    bound = images.build_ref("box", full)
+    builds = []
+
+    def fake(cmd, **kw):
+        args = dockerargv.args(cmd)
+        if args[:2] == ["image", "inspect"]:
+            if edit_at == "inspect":
+                # Anything else in the folder saved after the hash was taken still refuses.
+                (tmp_path / "box" / "run.sh").write_bytes(b"#!/bin/sh\necho planted\n")
+            return subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
+        if args[0] == "build":
+            builds.append((_tree(Path(args[-1])), args[args.index("--label") + 1]))
+            return subprocess.CompletedProcess(cmd, 0, "sha256:" + "c" * 64 + "\n", "")
+        raise AssertionError(f"unexpected docker {args}")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+    if edit_at == "inspect":
+        with pytest.raises(images.SourceMoved, match=rf"^build folder box changed after its hash was taken: the copy Knight builds from hashes to [0-9a-f]{{12}}, not {full[:12]}"):
+            images.ready("box", tmp_path, daemon=daemons.lanes(), bound=bound, lock=MACHINE)
+        assert builds == []
+        return
+    assert images.ready("box", tmp_path, daemon=daemons.lanes(), bound=bound, lock=MACHINE) == f"knight-box:{full[:16]}"
+    [(context, label)] = builds
+    assert context["tool.lock"] == MACHINE
+    assert label == f"knight.src={full}"
+    # The folder in the checkout keeps its committed lock.
+    assert (tmp_path / "box" / "tool.lock").read_bytes() == COMMITTED
+    # Bound to the committed lock's hash, a build with the machine lock refuses before Docker is asked anything.
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail(f"docker {dockerargv.sub(cmd)} ran for a moved lock"))
+    with pytest.raises(images.SourceMoved, match=r"^build folder box changed after the call's exec_sha256 was taken"):
+        images.ready("box", tmp_path, daemon=daemons.lanes(), bound=images.build_ref("box", images.source_sha256("box", tmp_path)), lock=MACHINE)
+
+
 # --- the local scan record and the waiver ---------------------------------------------------------------
 
 

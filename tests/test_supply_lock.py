@@ -11,6 +11,7 @@ from, and scripts/check_repo.py `check_tool_locks` refuses the same locks.
 import hashlib
 import importlib.util
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -233,3 +234,143 @@ def test_a_lock_in_a_folder_the_catalog_no_longer_names_for_its_tool_fails(repo)
     doc["catalog"]["tools"]["zap"]["wrapper"] = "zap2/"
     path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     assert "zap/tool.lock: zap has no trust row with a build folder in catalog/tools.yaml, so it takes no tool lock" in supply.lock_problems(repo)
+
+
+# --- the machine lock: a row in the Knight home replaces a folder's committed lock ---------------
+#
+# `supply.machine_lock_path()` is `paths.home() / "tools" / "lock.json"`, a map of tool to lock entry. A row for the
+# folder's tool replaces the committed tool.lock in the context Knight hashes and builds (`supply.effective_lock`),
+# so exec_sha256 names the version installed on this machine (tests/test_binding.py).
+
+
+def machine_row(root: Path, folder: str, **change) -> dict:
+    """The folder's committed lock as a machine lock row at the latest tier, with `change` applied."""
+    entry = lock(root, folder)
+    entry.update(tier="latest", version=entry["version"] + ".1")
+    entry.update(change)
+    return entry
+
+
+def write_machine(rows: dict) -> Path:
+    supply.write_machine_lock(rows)
+    return supply.machine_lock_path()
+
+
+def test_the_machine_lock_lives_only_under_the_pinned_home_and_replaces_its_folders_lock(repo):
+    from knight import paths
+
+    assert supply.machine_lock_path() == paths.home() / "tools" / "lock.json"
+    assert supply.effective_lock("nmap", repo) is None
+    row = machine_row(repo, "nmap")
+    path = write_machine({"nmap": row})
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert supply.machine_lock() == {"nmap": row}
+    assert supply.effective_lock("nmap", repo) == supply.canonical_lock_bytes(row)
+    # Another tool's folder, and a folder with no tool.lock, keep their committed bytes.
+    assert supply.effective_lock("naabu", repo) is None
+    assert supply.effective_lock("guard", repo) is None
+
+
+def _unsafe(path: Path, case: str) -> None:
+    if case == "writable_by_others":
+        path.chmod(0o666)
+    elif case == "group_readable":
+        path.chmod(0o640)
+    elif case == "symbolic_link":
+        target = path.with_name("elsewhere.json")
+        path.rename(target)
+        path.symlink_to(target)
+    elif case == "folder":
+        path.unlink()
+        path.mkdir(mode=0o700)
+    elif case == "not_json":
+        path.write_bytes(b"{not json")
+    elif case == "malformed_row":
+        path.write_bytes(json.dumps({"nmap": {"tool": "nmap"}}).encode())
+    elif case == "shared_folder":
+        path.parent.chmod(0o777)
+
+
+@pytest.mark.parametrize("case", ["writable_by_others", "group_readable", "symbolic_link", "folder", "not_json",
+                                  "malformed_row", "shared_folder"])
+def test_a_machine_lock_writable_by_others_refuses(repo, case):
+    path = write_machine({"nmap": machine_row(repo, "nmap")})
+    _unsafe(path, case)
+    try:
+        # Every call to a third-party tool refuses, naming the file, whichever tool's row it reads.
+        for folder in LOCKED:
+            with pytest.raises(supply.MachineLockError, match=re.escape(str(path))):
+                supply.effective_lock(folder, repo)
+        with pytest.raises(binding.BindingError, match=re.escape(str(path))):
+            binding.exec_sha256("scout", "nmap", None, {}, root=repo_with_profiles(repo))
+        # A folder with no tool.lock never reads the machine lock, so the guard and the in-house tools are not refused.
+        assert supply.effective_lock("guard", repo) is None
+        assert supply.effective_lock("osint", repo) is None
+    finally:
+        path.parent.chmod(0o700)
+
+
+def repo_with_profiles(repo: Path) -> Path:
+    if not (repo / "profiles").exists():
+        shutil.copytree(REPO / "profiles", repo / "profiles")
+    return repo
+
+
+@pytest.mark.parametrize("change", ["folder", "tool", "key"])
+def test_a_machine_lock_row_for_another_folder_refuses(repo, change):
+    row = machine_row(repo, "nmap")
+    if change == "folder":
+        rows = {"nmap": dict(row, folder="naabu")}
+        want = "names folder naabu"
+    elif change == "tool":
+        # The row's tool is not the tool of the folder's committed lock.
+        rows = {"nmap": dict(row, tool="naabu")}
+        want = "is listed under nmap and names tool naabu"
+    else:
+        # A row filed under another tool than the committed lock's, which names the folder.
+        rows = {"naabu": dict(row, tool="naabu")}
+        want = "names folder nmap"
+    path = write_machine(rows) if change != "tool" else _write_raw(rows)
+    with pytest.raises(supply.MachineLockError, match=re.escape(str(path)) + ".*" + re.escape(want)):
+        supply.effective_lock("nmap" if change != "key" else "naabu", repo)
+
+
+def _write_raw(rows: dict) -> Path:
+    from knight import paths
+
+    path = supply.machine_lock_path()
+    paths.private_dir(path.parent)
+    paths.replace_private(path, json.dumps(rows).encode())
+    return path
+
+
+def test_a_machine_lock_that_moved_after_the_hash_was_taken_refuses_before_any_build(repo, monkeypatch):
+    import subprocess
+
+    from knight import daemons, images
+
+    root = repo_with_profiles(repo)
+    write_machine({"nmap": machine_row(repo, "nmap")})
+    bound = binding.members("scout", "nmap", None, {}, root=root)["image"]
+    assert bound == images.build_ref("nmap", images.source_sha256("nmap", root, lock=supply.effective_lock("nmap", root)))
+    assert bound != images.build_ref("nmap", images.source_sha256("nmap", root))
+    full = bound.split("@", 1)[1]
+
+    def labelled(cmd, **kw):
+        # The daemon already holds the image under the bound hash: nothing builds.
+        return subprocess.CompletedProcess(cmd, 0, full + "\n", "")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", labelled)
+    # The call's image is found under the machine lock it was bound with.
+    assert images.ensure("nmap", root, daemon=daemons.lanes(), bound=bound) == f"knight-nmap:{full[:16]}"
+    # The machine lock moves after the hash was taken: nothing is asked of Docker, and the call refuses.
+    write_machine({"nmap": machine_row(repo, "nmap", released="2099-01-01")})
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail("docker ran for a moved machine lock"))
+    with pytest.raises(images.SourceMoved, match=r"^build folder nmap changed after the call's exec_sha256 was taken"):
+        images.ensure("nmap", root, daemon=daemons.lanes(), bound=bound)
+    # So does a machine lock removed after the hash was taken.
+    supply.machine_lock_path().unlink()
+    with pytest.raises(images.SourceMoved):
+        images.ensure("nmap", root, daemon=daemons.lanes(), bound=bound)

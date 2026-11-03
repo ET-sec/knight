@@ -446,3 +446,28 @@ def test_an_nmap_lock_edit_moves_the_hash_of_every_profile_nmap_resolves_for(who
         assert binding.digest(after) != binding.digest(before[key])
         # Only the resolver moved: the call's own image is another folder's.
         assert {m for m in after if after[m] != before[key][m]} == {"resolver"}, key
+
+
+# A machine lock row in the Knight home (supply.machine_lock_path) replaces the folder's committed
+# tool.lock in the context the hash covers, so exec_sha256 names the version installed on this machine.
+@pytest.mark.parametrize("folder", LOCKED_FOLDERS)
+def test_a_machine_lock_row_moves_the_exec_sha256_of_its_tool(whole_root, folder):
+    from knight import supply
+
+    before = every_hash(whole_root)
+    guard = binding._build_ref(binding.GUARD_FOLDER, whole_root)
+    committed = json.loads((whole_root / folder / "tool.lock").read_bytes())
+    tool = committed["tool"]
+    row = dict(committed, tier="latest", released="2099-01-01")
+    supply.write_machine_lock({tool: row})
+    after = every_hash(whole_root)
+    moved = {key for key in before if before[key] != after[key]}
+    assert moved == builds_from(folder) | (resolves_with_nmap() if folder == "nmap" else set())
+    want = images.build_ref(folder, images.source_sha256(folder, whole_root, lock=supply.canonical_lock_bytes(row)))
+    assert binding._build_ref(folder, whole_root) == want
+    # The committed file is untouched, and the guard and every other folder keep their hashes.
+    assert json.loads((whole_root / folder / "tool.lock").read_bytes()) == committed
+    assert binding._build_ref(binding.GUARD_FOLDER, whole_root) == guard
+    # A row equal to the committed lock names the same image the committed lock does.
+    supply.write_machine_lock({tool: committed})
+    assert every_hash(whole_root) == before
