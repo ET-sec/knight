@@ -566,7 +566,7 @@ def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
     for phrase, owed in (("can use the operator token", "`_knight`"),
                          ("not yet the only writer of call entries", "pull request 2"),
                          ("Continue after a crash takes only a typed confirmation", "passkey"),
-                         ("One submission runs at a time", "pull request 2"),
+                         ("Submissions run side by side within the scheduler's slots", "pull request 2"),
                          ("does not purge `queue.db`", "pull request 2"),
                          ("`knight status` reads only files", "pull request 2"),
                          ("Nothing starts `knightd` again by itself", "launchd"),
@@ -578,3 +578,58 @@ def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
         assert owed in closed, (phrase, closed)
     for claim in ("group commit", "projection", "sleep and wake"):
         assert claim not in today.lower(), claim
+
+
+def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
+    """What exists today names the scheduler, its classes, its shares, its records and its two
+    commands, the knightd text no longer says one submission runs at a time, and a Known gaps row says each thing the
+    pull request leaves open, among them the head of P4's bound, the deferral window and an approval that expires
+    while its call waits."""
+    text = (ROOT / "LIMITATIONS.md").read_text()
+    today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+    for phrase in ("`knight sched explain`", "`knight sched replay`", "`[scheduler] slots`", "side by side", "`--interactive`",
+                   "`--background`", "`class_not_allowed`", "`sched_unwritten`", "9<!--fact:sched_p3_quantum-->",
+                   "1<!--fact:sched_p4_quantum-->", "32<!--fact:workers_max-->", "deficit round robin (DRR)",
+                   "Nothing makes a P1 call", "every batch of that engagement",
+                   "no batch of it running beside the one that paused takes another call"):
+        assert phrase in today, phrase
+    for code in ("held", "submission_workers", "target_slot_busy", "capacity"):
+        assert f"`{code}`" in today, code
+    for stale in ("waits behind another's", "ends the batch under way", "while another submission runs"):
+        assert stale not in today, stale
+    rows = _gap_rows()
+    assert not [row for row in rows if "One submission runs at a time" in row[0]]
+    for phrase, says, owed in (
+            ("Submissions run side by side", ("count calls", "does not backfill", "no model of a call's memory"), "pull request 2"),
+            ("Nothing makes a P1 call", ("`verify_before_close`", "policer", "`not_built`"), "pull request 2"),
+            ("P2 is the operator's", ("`knight run --detach --interactive`", "`class_not_allowed`", "Nothing caps"), "interactive cap"),
+            ("No share between engagements", ("whatever their engagement or submission",), "engagement shares"),
+            ("One per-target limit per target key", ("smallest `per_target`",), "alias slots"),
+            ("expected seconds are a worst case", ("profile's timeout", "30 seconds"), "Not yet scheduled"),
+            ("The head of P4 can wait one full turn of the busy slots",
+             ("dated note of 2026-11-03", "section 9.5", "freed once", "does not meet that one"), "owner decision"),
+            ("Only the first 16 deferrals of a tick are written",
+             ("appends grow costly", "counted before that check", "`knight status` shows no reason"), "grouped appends"),
+            ("A dispatch entry records an assignment", ("given a slot", "another dispatch entry", "`call_started`"), "Accepted"),
+            ("The scheduler journal is plaintext and never purged",
+             ("no target, engagement id or call document", "owner-only", "Time Machine", "Nothing removes"), "purged at close"),
+            ("Replay shows agreement with the record only", ("cannot show", "ran as decided"), "Accepted"),
+            ("stay outside the scheduler", ("holds its worker", "does not see these calls"), "the owner decides"),
+            ("Each scheduler record is its own append", ("has not been measured",), "slice 3.11"),
+            ("leaves files beside `queue.db`", ("`queue.db-shm`", "`queue.db-wal`"), "Accepted"),
+            ("A call's approval can expire while it waits in the queue",
+             ("`approval_infeasible`", "`window_too_short`", "item 2.3/6", "`approval.verify`", "`run.execute`",
+              "30<!--fact:approval_ttl_max--> minutes", "class `policy`", "`failure.counted`",
+              "counted refusals the scheduler caused", "revoke a run"), "made uncounted"),
+            ("A lane stop lasts one batch", ("does not reach a sibling batch",), "pull request 2"),
+            ("An injection pause is held in memory", ("every other batch of that engagement",), "pull request 2"),
+            ("`knight status` reads only files", ("`sched_unwritten`",), "pull request 2"),
+            ("Admission checks only part of what a call needs", ("approval expiry",), "pull request 2")):
+        gap, effect, closed = _row_with(rows, phrase)
+        for part in says:
+            assert part in effect, (phrase, part)
+        assert owed in closed, (phrase, closed)
+    # No capacity or latency figure stands before it is measured, and nothing that is not built is claimed.
+    rows_text = " ".join(" ".join(row) for row in rows if "scheduler" in " ".join(row) or "P4" in " ".join(row))
+    for claim in ("calls a second", "calls per second", "289 seconds", "0.58"):
+        assert claim not in rows_text and claim not in today, claim
