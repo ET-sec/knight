@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import subprocess
 import warnings
+from dataclasses import replace
 
 import pytest
 
@@ -192,12 +193,136 @@ def test_an_unknown_schema_version_refuses_to_open() -> None:
     writer().close()
     raw = sqlite3.connect(queuestore.queue_path())
     with raw:
-        raw.execute("UPDATE meta SET value = '2' WHERE key = 'schema'")
+        raw.execute("UPDATE meta SET value = '0' WHERE key = 'schema'")
     raw.close()
-    with pytest.raises(QueueError, match="schema version '2'"):
+    with pytest.raises(QueueError, match="schema version '0'"):
         writer()
-    with pytest.raises(QueueError, match="schema version '2'"):
+    with pytest.raises(QueueError, match="schema version '0'"):
         SqliteQueue(queuestore.queue_path())
+
+
+# --- Schema version 2 adds each row's priority class and cost --------------------------------------
+
+# The queue file as an older Knight wrote it, schema version 1, word for word.
+VERSION_1 = (
+    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE submissions (sub_id TEXT PRIMARY KEY, engagement TEXT NOT NULL, run_ids TEXT NOT NULL, "
+    "scope_path TEXT NOT NULL, pub_path TEXT NOT NULL, batch_path TEXT, workers INTEGER NOT NULL, "
+    "per_target INTEGER NOT NULL, client_kind TEXT NOT NULL, payload_sha256 TEXT NOT NULL, admitted_at TEXT NOT NULL, "
+    "admit_seq INTEGER)",
+    "CREATE TABLE calls (call_id TEXT PRIMARY KEY CHECK (length(call_id) = 32), sub_id TEXT NOT NULL REFERENCES "
+    "submissions, idx INTEGER NOT NULL, engagement TEXT NOT NULL, run_id TEXT NOT NULL, lane TEXT NOT NULL, "
+    "tool TEXT NOT NULL, rank INTEGER, state TEXT NOT NULL CHECK (state IN ('queued', 'leased', 'started', 'done', "
+    "'failed', 'halted', 'refused', 'abandoned')), wait_reason TEXT, "
+    "epoch INTEGER, lease_count INTEGER NOT NULL DEFAULT 0, payload BLOB, outcome_seq INTEGER, "
+    "updated_at TEXT NOT NULL, UNIQUE (sub_id, idx))",
+    "CREATE INDEX calls_engagement_state ON calls (engagement, state)",
+    "INSERT INTO meta (key, value) VALUES ('schema', '1'), ('epoch', '0')",
+)
+V1_COLUMNS = ("call_id", "sub_id", "idx", "engagement", "run_id", "lane", "tool", "rank", "payload", "state", "wait_reason",
+              "epoch", "lease_count", "outcome_seq", "updated_at")
+
+
+def version_1_file(schema: str = "1") -> list[tuple[object, ...]]:
+    """A queue file as an older Knight left it: a write-ahead log, epoch 4, two submissions, one row in every state; its rows."""
+    path = queuestore.queue_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    raw = sqlite3.connect(path)
+    raw.execute("PRAGMA journal_mode = WAL")
+    sub_a, sub_b = submission(), submission()
+    with raw:
+        for sql in VERSION_1:
+            raw.execute(sql)
+        raw.execute("UPDATE meta SET value = ? WHERE key = 'schema'", (schema,))
+        raw.execute("UPDATE meta SET value = '4' WHERE key = 'epoch'")
+        for sub, seq in ((sub_a, 11), (sub_b, None)):
+            raw.execute("INSERT INTO submissions VALUES (?, ?, '[\"r1\"]', '/scope.yaml', '/scope.pub', NULL, 4, 1, "
+                        "'operator', ?, '2026-11-01T00:00:00+00:00', ?)", (sub.sub_id, sub.engagement, "0" * 64, seq))
+        kept = []
+        for n, state in enumerate(queuestore.STATES):
+            final = state in queuestore.FINAL
+            kept.append((f"{n:032x}", sub_a.sub_id if n < 5 else sub_b.sub_id, n, ENGAGEMENT, "r1", "scout", "nmap",
+                         n + 1 if n % 3 else None, None if final else f'{{"idx": {n}}}'.encode(), state,
+                         "behind_submission" if state == "queued" else None, None if state == "queued" else 3,
+                         0 if state == "queued" else 2, 40 + n if final else None, f"2026-11-01T00:00:0{n}+00:00"))
+        raw.executemany(f"INSERT INTO calls ({', '.join(V1_COLUMNS)}) VALUES ({', '.join('?' * len(V1_COLUMNS))})", kept)
+    raw.close()
+    path.chmod(0o600)
+    return kept
+
+
+def _schema_of(path) -> tuple[str, list[tuple[object, ...]]]:
+    raw = sqlite3.connect(path)
+    try:
+        version = raw.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()[0]
+        return version, raw.execute("PRAGMA table_info(calls)").fetchall()
+    finally:
+        raw.close()
+
+
+def test_a_version_1_queue_file_is_upgraded_in_place_and_keeps_every_row(monkeypatch) -> None:
+    kept = version_1_file()
+    path = queuestore.queue_path()
+    before = _schema_of(path)
+    assert before[0] == "1" and len(before[1]) == len(V1_COLUMNS)
+    # An upgrade that fails part way leaves the file as it was: both columns and the version go in one transaction.
+    upgrade = queuestore.UPGRADE_1
+    monkeypatch.setattr(queuestore, "UPGRADE_1", (*upgrade, "ALTER TABLE calls ADD COLUMN cost INTEGER"))
+    with pytest.raises(QueueError, match="upgrade"):
+        writer()
+    assert _schema_of(path) == before
+    monkeypatch.setattr(queuestore, "UPGRADE_1", upgrade)
+    store = writer()
+    assert _schema_of(path)[0] == "2"
+    assert store._db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    got = store.rows()
+    assert [tuple(getattr(r, c) for c in V1_COLUMNS) for r in got] == kept
+    assert {(r.priority_class, r.cost) for r in got} == {("P3", 0)}
+    assert store.epoch() == 4 and store.submission(got[0].sub_id).admit_seq == 11  # type: ignore[union-attr]
+    # The upgraded table is the table a new file gets, and it takes new rows of every class.
+    sub = submission()
+    assert store.enqueue(sub, [replace(r, priority_class="P2", cost=900) for r in rows(sub, 2)], cap=100) == 2
+    assert [(r.priority_class, r.cost) for r in store.rows()][-2:] == [("P2", 900), ("P2", 900)]
+    with pytest.raises(sqlite3.IntegrityError):
+        store._db.execute("UPDATE calls SET priority_class = 'P9' WHERE call_id = ?", (got[0].call_id,))
+    store.close()
+    upgraded = _schema_of(path)[1]
+    for name in (path.name, path.name + "-wal", path.name + "-shm"):
+        (path.parent / name).unlink(missing_ok=True)
+    writer().close()
+    assert _schema_of(path) == ("2", upgraded)
+    # Opened again, the upgraded file is version 2 and changes no more.
+    writer().close()
+
+
+def test_a_reader_still_opens_a_version_1_file() -> None:
+    kept = version_1_file()
+    path = queuestore.queue_path()
+    before = path.read_bytes()
+    reader = SqliteQueue(path)
+    got = reader.rows()
+    assert [tuple(getattr(r, c) for c in V1_COLUMNS) for r in got] == kept
+    assert {(r.priority_class, r.cost) for r in got} == {("P3", 0)}
+    assert [r.call_id for r in reader.next_queued(got[0].sub_id, 10)] == [kept[0][0]]
+    assert reader.counts(ENGAGEMENT) == dict.fromkeys(queuestore.STATES, 1)
+    assert reader.queued_submissions() == [got[0].sub_id] and reader.epoch() == 4
+    with pytest.raises(QueueError, match="read only"):
+        reader.wait(got[0].sub_id, None)
+    reader.close()
+    # The reader changed nothing: the file is still version 1, column for column.
+    assert path.read_bytes() == before
+    assert _schema_of(path)[0] == "1" and len(_schema_of(path)[1]) == len(V1_COLUMNS)
+
+
+def test_a_version_3_file_refuses_to_open() -> None:
+    version_1_file(schema="3")
+    path = queuestore.queue_path()
+    before = _schema_of(path)
+    for open_it in (writer, lambda: SqliteQueue(path)):
+        with pytest.raises(QueueError, match=r"schema version '3', and this Knight reads versions '1' and '2'"):
+            open_it()
+    assert _schema_of(path) == before
 
 
 def _tmutil(monkeypatch, status=0):

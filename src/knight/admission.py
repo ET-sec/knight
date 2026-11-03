@@ -7,7 +7,9 @@
    absolute paths (`path_not_absolute`, or `bad_request` when one is not a string): knightd cannot know the folder the
    client ran in. Then `allow_rootful` is `rootful_not_allowed`, and any other fault in the request's own fields is
    `bad_request`. The files are checked and the scope verified here, once the paths are good (`_verify`), and their
-   refusals wait for steps 5 and 6.
+   refusals wait for steps 5 and 6. `interactive` and `background` are true or false, never both true
+   (`bad_request`), and `interactive` from a client that is not the operator is `class_not_allowed`: raising a class
+   adds work, which needs the operator, and lowering one to `background` needs nothing (design rule 5).
 2. Each call's shape (`shape`, naming the call by its index): a JSON object with `run.REQUIRED` as non-empty strings,
    or `osint.CALL_FIELDS` for a lookup, an engagement and a run id that can name a file, and one engagement for the
    whole submission. The fields only the harness sets are dropped as run.py drops them, and so is any `call_id`, so a
@@ -35,6 +37,13 @@
 The cap is `QUEUE_CAP`, which `knight.toml` `[queue] cap` sets to a whole number from 1 to `QUEUE_CAP_MAX`; an unknown
 key or a value out of range refuses every submission (`config_invalid`), naming the file, as `daemons.context_name`
 refuses an unknown docker setting.
+
+Each admitted call gets a priority class and its expected seconds, which the queue keeps and nothing after admission
+changes (`priority_class`, `call_cost`). A call is P4 when its lane is the OSINT lane or the submission says
+`background`, P2 when the submission says `interactive` and the operator sent it, and P3 otherwise; admission never
+sets P1. No target text, other call field, model output or loop token chooses a class. The cost is the timeout of the
+call's tool profile, read as `estimate.py` reads it, or `profile.DEFAULT_TIMEOUT_SECONDS` when the profile does not
+load; a lookup in the OSINT lane costs `OSINT_SECONDS`.
 
 Admission never asks the gate, spends a nonce, takes a claim or looks a name up: `run.execute` and `osint.execute`
 keep every check of their own for when the call runs. It writes nothing itself. An admitted submission's rows and its
@@ -72,7 +81,10 @@ MAX_NAMED = 50
 # first; and `call_id`, which only knightd mints.
 HARNESS_FIELDS = ("resolved_address", "planned", "egress_port", "replay_of", *gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
 DROPPED = (*HARNESS_FIELDS, "call_id")
-REQUEST_KEYS = {"scope", "pub", "batch", "workers", "per_target", "allow_rootful", "calls"}
+REQUEST_KEYS = {"scope", "pub", "batch", "workers", "per_target", "allow_rootful", "calls", "interactive", "background"}
+# The expected seconds of a lookup in the OSINT lane, which runs no container.
+OSINT_SECONDS = 30
+CLASS_NOT_ALLOWED = "class_not_allowed"
 FILE_REFUSED = "file_refused"
 # The most knightd reads of a scope, its signature, its passkey signature or a public key: 256 KiB (kibibytes). The
 # largest real scope, examples/scope/lab.yaml, is 1,730 bytes, so a scope a hundred times its size still fits.
@@ -319,6 +331,9 @@ class Check:
                            "with knight run")
         if unknown:
             return Refusal("bad_request", f"a submission takes {', '.join(sorted(REQUEST_KEYS))}, and not {', '.join(unknown)}")
+        found = self._class_refusal(req)
+        if found is not None:
+            return found
         if not calls:
             return Refusal("bad_request", "the submission holds no call")
         workers, per_target = req.get("workers", dispatch.DEFAULT_WORKERS), req.get("per_target", dispatch.DEFAULT_PER_TARGET)
@@ -326,6 +341,17 @@ class Check:
             return Refusal("bad_request", f"workers is a whole number from 1 to {dispatch.MAX_WORKERS}")
         if type(per_target) is not int or not 1 <= per_target <= workers:
             return Refusal("bad_request", "per_target is a whole number from 1 to workers")
+        return None
+
+    def _class_refusal(self, req: dict[str, Any]) -> Refusal | None:
+        for key in ("interactive", "background"):
+            if key in req and type(req[key]) is not bool:
+                return Refusal("bad_request", f"{key} is true or false")
+        if req.get("interactive") and req.get("background"):
+            return Refusal("bad_request", "a submission is interactive or background, not both")
+        if req.get("interactive") and self.client.get("kind") != "operator":
+            return Refusal(CLASS_NOT_ALLOWED, "only the operator submits interactive calls; a submission may say "
+                           "background without one")
         return None
 
     @staticmethod
@@ -453,11 +479,13 @@ def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int) -
     """Hand the rows to the commit service, which checks the cap again inside the insert."""
     req: dict[str, Any] = check.request
     sub_id = secrets.token_hex(16)
+    profiles: dict[tuple[Any, Any, Any], int] = {}
     rows = [Row(call_id=secrets.token_hex(16), sub_id=sub_id, idx=n, engagement=engagement, run_id=call["run_id"],
                 lane=call["lane"], tool=call["tool"], rank=_rank(call),
                 payload=json.dumps(call, sort_keys=True).encode("utf-8"),
                 # Every new submission waits behind the one the pump runs until the pump takes it up.
-                wait_reason=queuestore.BEHIND_SUBMISSION)
+                wait_reason=queuestore.BEHIND_SUBMISSION,
+                priority_class=priority_class(call, req, check.client), cost=call_cost(call, profiles))
             for n, call in enumerate(kept)]
     sub = Submission(sub_id=sub_id, engagement=engagement, run_ids=tuple(sorted({r.run_id for r in rows})),
                      scope_path=req["scope"], pub_path=req["pub"], batch_path=req.get("batch"),
@@ -470,6 +498,31 @@ def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int) -
         refusal = Refusal(answer.reason_code or "refused", answer.reason or "the commit service refused the submission")
         return {"admitted": [], "sub_id": None, "refused": [refusal.answer()]}
     return {"admitted": [r.call_id for r in rows], "sub_id": sub_id, "refused": []}
+
+
+def priority_class(call: dict[str, Any], req: dict[str, Any], client: dict[str, Any]) -> str:
+    """The class of a call admission takes: P4 for a lookup in the OSINT lane or a background submission, P2 for an
+    interactive submission the operator sent, P3 otherwise. Only the call's lane is read from the call."""
+    if call.get("lane") == osint.LANE or req.get("background") is True:
+        return "P4"
+    if req.get("interactive") is True and client.get("kind") == "operator":
+        return "P2"
+    return "P3"
+
+
+def call_cost(call: dict[str, Any], seen: dict[tuple[Any, Any, Any], int]) -> int:
+    """The seconds a call is expected to hold a slot: its tool profile's timeout, read through `profile.load` as
+    `estimate.py` reads it; `profile.DEFAULT_TIMEOUT_SECONDS` when the profile does not load; `OSINT_SECONDS` for a
+    lookup."""
+    if call.get("lane") == osint.LANE:
+        return OSINT_SECONDS
+    key = (call.get("lane"), call.get("tool"), call.get("profile") or None)
+    if key not in seen:
+        try:
+            seen[key] = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile") or None).timeout_seconds
+        except (KeyError, TypeError, ValueError, profile.ProfileError):
+            seen[key] = profile.DEFAULT_TIMEOUT_SECONDS
+    return seen[key]
 
 
 def _rank(call: dict[str, Any]) -> int | None:

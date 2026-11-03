@@ -578,3 +578,115 @@ def test_a_file_swapped_between_the_look_and_the_open_is_refused_by_its_own_laye
         release.join()
     assert why is not None and expected in why and str(path) in why
     assert took < 5
+
+
+# --- Each call's priority class and expected seconds, set here and never by a call ---------------
+
+LOOKUP = {"engagement": kf.ENGAGEMENT, "run_id": "r1", "lane": osint.LANE, "tool": "crtsh", "subject_kind": "domain",
+          "subject": "example.com"}
+
+
+def classes(answer: dict[str, Any]) -> list[str]:
+    assert answer["refused"] == [], answer
+    by_id = {r.call_id: r.priority_class for r in stored()}
+    return [by_id[i] for i in answer["admitted"]]
+
+
+def test_an_unmarked_call_is_p3_an_osint_call_p4_and_a_background_submission_p4(service, signed):
+    found = admission.submit(request(signed, [*kf.calls(2), LOOKUP]), CLIENT, service)
+    assert classes(found) == ["P3", "P3", "P4"]
+    found = admission.submit(request(signed, [*kf.calls(2), LOOKUP], background=True), CLIENT, service)
+    assert classes(found) == ["P4", "P4", "P4"]
+    # background false is the same as not saying it, and lowering a class needs no operator.
+    found = admission.submit(request(signed, kf.calls(1), background=False, interactive=False), CLIENT, service)
+    assert classes(found) == ["P3"]
+    for kind in ("loop", "viewer"):
+        found = admission.submit(request(signed, kf.calls(1), background=True), {"kind": kind, "pid": 4243}, service)
+        assert classes(found) == ["P4"]
+
+
+def test_an_interactive_submission_from_the_operator_is_p2(service, signed):
+    found = admission.submit(request(signed, [*kf.calls(3), LOOKUP], interactive=True), CLIENT, service)
+    # A lookup stays background whoever sends it.
+    assert classes(found) == ["P2", "P2", "P2", "P4"]
+    # Both at once, or either as anything but true or false, is a bad request, and nothing is stored.
+    before = len(stored())
+    for more in ({"interactive": True, "background": True}, {"interactive": "yes"}, {"background": 1},
+                 {"interactive": None}):
+        found = admission.submit(request(signed, kf.calls(1), **more), CLIENT, service)
+        assert codes(found) == ["bad_request"] and found["refused"][0]["index"] is None, more
+    assert len(stored()) == before
+
+
+def test_a_loop_token_cannot_submit_interactive(service, signed):
+    # Before any call is checked: the bad call at index 0 is never named.
+    batch: list[Any] = [["not", "a", "call"], *kf.calls(2)]
+    for kind in ("loop", "viewer"):
+        found = admission.submit(request(signed, batch, interactive=True), {"kind": kind, "pid": 4243}, service)
+        assert codes(found) == ["class_not_allowed"] and found["refused"][0]["index"] is None, kind
+        assert "operator" in found["refused"][0]["reason"]
+    assert stored() == []
+    # interactive false raises nothing, so a loop may send it.
+    found = admission.submit(request(signed, kf.calls(1), interactive=False), {"kind": "loop", "pid": 4243}, service)
+    assert classes(found) == ["P3"]
+
+
+@pytest.mark.usefixtures("short_home")
+def test_a_loop_token_cannot_submit_interactive_over_the_socket(tmp_path):
+    signed = kf.signed_scope(tmp_path)
+    with kf.running() as daemon:
+        loop = daemon.tokens.issue("loop")
+        found = kf.ask(kf.submit(signed, [["not", "a", "call"], *kf.calls(2)], loop, interactive=True))
+        assert [r["reason_code"] for r in found["refused"]] == ["class_not_allowed"] and found["admitted"] == []
+        assert stored() == []
+
+
+def test_no_call_document_field_sets_a_class(service, signed):
+    batch = kf.calls(6)
+    marks: list[dict[str, Any]] = [{"priority_class": "P1"}, {"class": "P2"}, {"interactive": True},
+                                   {"background": False, "priority": "P1"}, {"cost": 1}, {"urgent": True}]
+    for call, mark in zip(batch, marks, strict=True):
+        call.update(mark)
+    batch[1]["target"] = "p1.interactive.lab.test"
+    found = admission.submit(request(signed, batch), CLIENT, service)
+    assert classes(found) == ["P3"] * 6
+    by_id = {r.call_id: r.cost for r in stored()}
+    assert {by_id[i] for i in found["admitted"]} == {1800}
+    # The same marks in a background submission leave every call P4.
+    found = admission.submit(request(signed, batch, background=True), CLIENT, service)
+    assert classes(found) == ["P4"] * 6
+
+
+def test_admission_never_sets_p1(service, signed):
+    clients = (CLIENT, {"kind": "loop", "pid": 4243}, {"kind": "viewer", "pid": 4244})
+    flags: tuple[dict[str, Any], ...] = ({}, {"interactive": True}, {"background": True}, {"interactive": False},
+                                         {"background": False})
+    seen: set[str] = set()
+    for client in clients:
+        for more in flags:
+            batch: list[Any] = [*kf.calls(2), LOOKUP]
+            batch[0]["priority_class"] = "P1"
+            found = admission.submit(request(signed, batch, **more), client, service)
+            if found["admitted"]:
+                seen.update(classes(found))
+    assert seen == {"P2", "P3", "P4"}
+    assert {r.priority_class for r in stored()} == seen
+
+
+def test_the_cost_is_the_profile_timeout_and_osint_costs_thirty(service, signed, monkeypatch):
+    batch: list[Any] = [
+        {**kf.calls(1)[0], "tool": "naabu"},
+        kf.calls(1)[0],
+        {**kf.calls(1)[0], "lane": "web", "tool": "zap", "profile": "baseline"},
+        # No such profile: the default timeout.
+        {**kf.calls(1)[0], "tool": "nosuchtool"},
+        LOOKUP,
+    ]
+    monkeypatch.setattr(admission.profile, "DEFAULT_TIMEOUT_SECONDS", 1234)
+    found = admission.submit(request(signed, batch), CLIENT, service)
+    assert found["refused"] == []
+    by_id = {r.call_id: r.cost for r in stored()}
+    assert [by_id[i] for i in found["admitted"]] == [900, 1800, 1500, 1234, admission.OSINT_SECONDS]
+    assert admission.OSINT_SECONDS == 30
+    # The profile's own timeout, as estimate.py reads it for knight plan --estimate.
+    assert by_id[found["admitted"][0]] == admission.profile.load("scout", "naabu").timeout_seconds

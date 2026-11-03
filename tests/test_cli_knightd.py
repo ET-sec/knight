@@ -301,3 +301,38 @@ def test_continue_that_is_not_confirmed_changes_nothing(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_confirm", lambda question: False)
     assert cli.main(["continue", ENG]) == 1
     assert control.paused(ENG) and not lock_held()
+
+
+def test_detach_interactive_and_background_set_the_request_keys_and_refuse_each_other_and_a_foreground_run(
+        signed, tmp_path, capsys, monkeypatch):
+    # --interactive asks for class P2 (the operator token sends it), --background for P4.
+    sent: list[dict[str, Any]] = []
+    ask = intake.Client.ask
+
+    def recorded(self: intake.Client, name: str, request: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        if request.get("verb") == "submit":
+            sent.append(dict(request))
+        return ask(self, name, request, *args, **kwargs)
+
+    monkeypatch.setattr(intake.Client, "ask", recorded)
+    with kf.running() as daemon:
+        assert cli.main(["pause", ENG]) == 0
+        wait_for(lambda: daemon.holds.held(ENG))
+        assert detach(signed, calls_file(tmp_path, 2)) == 0
+        assert detach(signed, calls_file(tmp_path, 2), "--interactive") == 0
+        assert detach(signed, calls_file(tmp_path, 2), "--background") == 0
+        capsys.readouterr()
+        # Both at once is refused before anything is sent.
+        assert detach(signed, calls_file(tmp_path, 2), "--interactive", "--background") == 2
+        err = capsys.readouterr().err
+        assert "--interactive" in err and "--background" in err
+    assert [{k: r.get(k) for k in ("interactive", "background")} for r in sent] == [
+        {"interactive": None, "background": None}, {"interactive": True, "background": None},
+        {"interactive": None, "background": True}]
+    assert [r.priority_class for r in stored()] == ["P3", "P3", "P2", "P2", "P4", "P4"]
+    # Without --detach each is refused: knight run in the foreground has no queue to set a class in.
+    for flag in ("--interactive", "--background"):
+        assert cli.main(["run", "--scope", str(signed[0]), "--pub", str(signed[1]), "--calls",
+                         str(calls_file(tmp_path, 1)), flag]) == 2
+        err = capsys.readouterr().err
+        assert flag in err and "--detach" in err

@@ -18,14 +18,20 @@ What every store keeps:
   another one, and `queued_submissions()` lists the submissions with a queued row, oldest admitted first.
 - `withdraw(sub_id)` takes a submission back whole, rows and all, only while its admit entry is unrecorded and every
   row is still queued: the commit service's undo when that entry cannot be written.
+- Each row carries its priority class (`PRIORITY_CLASSES`, P1 to P4) and its expected seconds (`cost`), which
+  admission sets and nothing after it changes: no move and no method sets either, and `check_new` refuses a class
+  outside the four.
 - `checkpoint()`, on the file store only, copies the write-ahead log into the file and cuts the log to nothing. The
   commit service runs it after each write that drops call documents, so no copy of a finished one stays in the log.
 
 The file, `$KNIGHT_HOME/queue/queue.db`, is owner-only in an owner-only folder. The writer, which only knightd's
 commit service opens, sets write-ahead logging (WAL), full synchronous writes with the drive's cache flushed, secure
 delete, foreign keys and a log size limit of 0 (a log cut back is cut to nothing), and refuses to open when SQLite reads any of them back otherwise. Every other open is read
-only (`mode=ro`), and its write methods raise before SQLite is asked. A file whose schema version this code does not
-know refuses to open. Until the sealed payload store, the rows hold call documents in plaintext, so the writer asks
+only (`mode=ro`), and its write methods raise before SQLite is asked. Schema version 2 adds each row's class and
+cost. The writer upgrades a version 1 file, as an older Knight wrote it, in place: both columns and the new version go in
+one transaction (`UPGRADE_1`), and every row keeps its state, lease count and payload and reads as class P3 with cost
+0. A reader opens version 1 as it is, changing nothing, and reads its rows the same way. A file of any other version
+refuses to open. Until the sealed payload store, the rows hold call documents in plaintext, so the writer asks
 Time Machine to leave the folder and the file out of backups each time it opens (`tmutil addexclusion`, or the
 backup exclusion attribute when tmutil cannot); what it could not exclude is in `not_excluded` for the caller.
 
@@ -53,7 +59,9 @@ from typing import Protocol
 
 from knight import paths
 
-SCHEMA = "1"
+SCHEMA = "2"
+# The versions a reader opens; the writer upgrades the older one in place.
+READS = ("1", SCHEMA)
 STATES = ("queued", "leased", "started", "done", "failed", "halted", "refused", "abandoned")
 FINAL = frozenset({"done", "failed", "halted", "refused", "abandoned"})
 UNFINISHED = tuple(s for s in STATES if s not in FINAL)
@@ -64,6 +72,24 @@ MOVES: dict[str, frozenset[str]] = {
 }
 # Why a queued row waits while the pump runs another submission (pump.py); admission stores each new row with it.
 BEHIND_SUBMISSION = "behind_submission"
+# The priority classes of a row, highest first. Admission sets P2, P3 or P4; nothing in this release sets P1.
+PRIORITY_CLASSES = ("P1", "P2", "P3", "P4")
+# The class and cost a row of a version 1 file reads as, and has once it is upgraded.
+DEFAULT_CLASS = "P3"
+DEFAULT_COST = 0
+_CLASSES = ", ".join(f"'{c}'" for c in PRIORITY_CLASSES)
+# The columns version 2 adds, with how each is declared; a new file and an upgraded one declare them the same.
+ADDED_2 = (
+    ("priority_class", f"TEXT NOT NULL DEFAULT '{DEFAULT_CLASS}' CHECK (priority_class IN ({_CLASSES}))"),
+    ("cost", f"INTEGER NOT NULL DEFAULT {DEFAULT_COST}"),
+)
+# What a reader of a version 1 file reads for each added column: the value the upgrade gives every row.
+V1_READS = {"priority_class": f"'{DEFAULT_CLASS}'", "cost": str(DEFAULT_COST)}
+# The upgrade of a version 1 file, run in one transaction.
+UPGRADE_1 = (
+    *(f"ALTER TABLE calls ADD COLUMN {name} {declared}" for name, declared in ADDED_2),
+    f"UPDATE meta SET value = '{SCHEMA}' WHERE key = 'schema'",
+)
 # The fields a move may set beside the state.
 MOVE_FIELDS = ("wait_reason", "outcome_seq")
 CALL_ID = re.compile(r"[0-9a-f]{32}")
@@ -133,10 +159,13 @@ class Row:
     lease_count: int = 0
     outcome_seq: int | None = None
     updated_at: str = ""
+    priority_class: str = DEFAULT_CLASS
+    # The seconds the call is expected to hold a slot, set at admission.
+    cost: int = DEFAULT_COST
 
 
 COLUMNS = ("call_id", "sub_id", "idx", "engagement", "run_id", "lane", "tool", "rank", "payload", "state", "wait_reason",
-           "epoch", "lease_count", "outcome_seq", "updated_at")
+           "epoch", "lease_count", "outcome_seq", "updated_at", "priority_class", "cost")
 SUB_COLUMNS = ("sub_id", "engagement", "run_ids", "scope_path", "pub_path", "batch_path", "workers", "per_target",
                "client_kind", "payload_sha256", "admitted_at", "admit_seq")
 
@@ -235,6 +264,10 @@ def check_new(submission: Submission, rows: Sequence[Row]) -> None:
             raise QueueError(f"row {n} is not a new row: it is {row.state} with lease count {row.lease_count}")
         if not isinstance(row.payload, bytes):
             raise QueueError(f"row {n} holds no call document")
+        if not (isinstance(row.priority_class, str) and row.priority_class in PRIORITY_CLASSES):
+            raise QueueError(f"row {n}: class {row.priority_class!r} is not one of {', '.join(PRIORITY_CLASSES)}")
+        if type(row.cost) is not int or row.cost < 0:
+            raise QueueError(f"row {n}: cost {row.cost!r} is not a whole number of seconds, 0 or more")
 
 
 def check_move(to_state: str, fields: dict[str, object]) -> dict[str, object]:
@@ -322,7 +355,7 @@ def _schema_sql() -> list[str]:
         "submissions, idx INTEGER NOT NULL, engagement TEXT NOT NULL, run_id TEXT NOT NULL, lane TEXT NOT NULL, "
         f"tool TEXT NOT NULL, rank INTEGER, state TEXT NOT NULL CHECK (state IN ({states})), wait_reason TEXT, "
         "epoch INTEGER, lease_count INTEGER NOT NULL DEFAULT 0, payload BLOB, outcome_seq INTEGER, "
-        "updated_at TEXT NOT NULL, UNIQUE (sub_id, idx))",
+        f"updated_at TEXT NOT NULL, {', '.join(f'{name} {declared}' for name, declared in ADDED_2)}, UNIQUE (sub_id, idx))",
         "CREATE INDEX calls_engagement_state ON calls (engagement, state)",
         f"INSERT INTO meta (key, value) VALUES ('schema', '{SCHEMA}'), ('epoch', '0')",
     ]
@@ -341,6 +374,8 @@ class SqliteQueue:
         # What Time Machine could not be told to leave out, one reason each; the caller says so where it records.
         self.not_excluded: list[str] = []
         self._lock = threading.Lock()
+        # True for a version 1 file a reader opened, which has no class or cost to read (`V1_READS`).
+        self._v1 = False
         self._db = self._open_writer() if writer else self._open_reader()
         try:
             self._schema()
@@ -387,7 +422,8 @@ class SqliteQueue:
         return db
 
     def _schema(self) -> None:
-        """Create the tables in a new file; refuse a file whose schema version is not this code's."""
+        """Create the tables in a new file and upgrade a version 1 file the writer opens; refuse a file of a version
+        this code does not read."""
         db = self._db
         with self._lock:
             if self.writer:
@@ -402,15 +438,32 @@ class SqliteQueue:
                 else:
                     found = db.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
                     version = found[0] if found else None
-                    if version != SCHEMA:
-                        raise QueueError(f"{self.path} has schema version {version!r}, and this Knight reads version "
-                                         f"{SCHEMA!r}; it is not opened")
+                    if version not in READS:
+                        raise QueueError(f"{self.path} has schema version {version!r}, and this Knight reads versions "
+                                         f"{' and '.join(map(repr, READS))}; it is not opened")
+                    if version != SCHEMA and self.writer:
+                        self._upgrade(version)
+                    elif version != SCHEMA:
+                        self._v1 = True
                 if self.writer:
                     db.execute("COMMIT")
             except BaseException:
                 if db.in_transaction:
                     db.execute("ROLLBACK")
                 raise
+
+    def _upgrade(self, version: str) -> None:
+        """Bring a version 1 file to this version inside the transaction `_schema` holds."""
+        try:
+            for sql in UPGRADE_1:
+                self._db.execute(sql)
+        except sqlite3.Error as exc:
+            raise QueueError(f"cannot upgrade {self.path} from schema version {version!r} to {SCHEMA!r}: {exc}; it is "
+                             "left as it was") from exc
+
+    def _select(self, prefix: str = "") -> str:
+        """The columns of `COLUMNS` to select, each under `prefix`; in a version 1 file, the class and cost it reads as."""
+        return ", ".join(V1_READS[c] if self._v1 and c in V1_READS else prefix + c for c in COLUMNS)
 
     def close(self) -> None:
         with self._lock:
@@ -474,7 +527,7 @@ class SqliteQueue:
 
     def next_queued(self, sub_id: str, limit: int) -> list[Row]:
         with self._lock:
-            found = self._db.execute(f"SELECT {', '.join(COLUMNS)} FROM calls WHERE sub_id = ? AND state = 'queued' "
+            found = self._db.execute(f"SELECT {self._select()} FROM calls WHERE sub_id = ? AND state = 'queued' "
                                      "ORDER BY idx LIMIT ?", (sub_id, max(limit, 0)))
             return [Row(*r) for r in found]
 
@@ -522,7 +575,7 @@ class SqliteQueue:
             args.extend(sorted(wanted))
         clause = f"WHERE {' AND '.join(where)} " if where else ""
         with self._lock:
-            found = self._db.execute(f"SELECT {', '.join('c.' + c for c in COLUMNS)} FROM calls c JOIN submissions s "
+            found = self._db.execute(f"SELECT {self._select('c.')} FROM calls c JOIN submissions s "
                                      f"ON s.sub_id = c.sub_id {clause}ORDER BY s.rowid, c.idx", args)
             return [Row(*r) for r in found]
 

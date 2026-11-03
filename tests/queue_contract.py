@@ -295,6 +295,62 @@ class QueueContract:
         with pytest.raises(QueueError):
             store.wait(other.sub_id, 7)  # type: ignore[arg-type]
 
+    def test_a_new_row_carries_its_class_and_cost_and_keeps_them_through_every_move(self) -> None:
+        # Admission sets each row's priority class and expected seconds, and no move changes them.
+        store = self.make()
+        sub = submission()
+        classes = ("P1", "P2", "P3", "P4", "P3", "P4", "P2")
+        new = [replace(r, priority_class=c, cost=60 * n) for n, (r, c) in enumerate(zip(rows(sub, len(classes)), classes,
+                                                                                     strict=True))]
+        assert store.enqueue(sub, new, cap=100) == len(new)
+        expected = {r.call_id: (r.priority_class, r.cost) for r in new}
+
+        def kept() -> dict[str, tuple[str, int]]:
+            return {r.call_id: (r.priority_class, r.cost) for r in store.rows()}
+
+        assert kept() == expected
+        assert [(r.priority_class, r.cost) for r in store.next_queued(sub.sub_id, 3)] == [("P1", 0), ("P2", 60), ("P3", 120)]
+        ids = [r.call_id for r in new]
+        # Every move a row can take, and the waits and requeues around them.
+        assert store.wait(sub.sub_id, "behind_submission") == len(new)
+        assert store.lease(ids[0], 1) and store.lease(ids[1], 1) and store.lease(ids[2], 2)
+        assert store.transition(ids[0], "queued", wait_reason="target_slot_busy")
+        assert store.transition(ids[1], "started") and store.transition(ids[1], "done", outcome_seq=9)
+        assert store.lease(ids[3], 1) and store.transition(ids[3], "failed")
+        assert store.lease(ids[4], 1) and store.transition(ids[4], "started") and store.transition(ids[4], "halted")
+        assert store.lease(ids[5], 1) and store.transition(ids[5], "refused")
+        assert store.requeue_older(2) == []
+        assert store.requeue_older(3) == [ids[2]]
+        assert store.lease(ids[0], 3) and store.transition(ids[0], "abandoned")
+        assert kept() == expected
+        # No move sets a class or a cost.
+        for field, value in (("priority_class", "P1"), ("cost", 0)):
+            with pytest.raises(QueueError, match="field"):
+                store.transition(ids[6], "queued", **{field: value})
+        assert kept() == expected
+
+    def test_a_class_outside_p1_to_p4_is_refused(self) -> None:
+        store = self.make()
+        for bad in ("P0", "P5", "p2", "", " P3", "P3 ", None, 3):
+            sub = submission()
+            new = rows(sub, 2)
+            new[1] = replace(new[1], priority_class=bad)
+            with pytest.raises(QueueError, match="class"):
+                store.enqueue(sub, new, cap=100)
+            assert store.submission(sub.sub_id) is None
+        # A cost is a whole number of seconds, 0 or more.
+        for bad in (-1, 1.5, "30", None, True):
+            sub = submission()
+            new = rows(sub, 1)
+            new[0] = replace(new[0], cost=bad)
+            with pytest.raises(QueueError, match="cost"):
+                store.enqueue(sub, new, cap=100)
+        assert store.rows() == []
+        # Each of the four classes goes in.
+        sub = submission()
+        assert store.enqueue(sub, [replace(r, priority_class=c) for r, c in zip(rows(sub, 4), queuestore.PRIORITY_CLASSES,
+                                                                                strict=True)], cap=100) == 4
+
     def test_queued_submissions_are_listed_oldest_first(self) -> None:
         store = self.make()
         assert store.queued_submissions() == []

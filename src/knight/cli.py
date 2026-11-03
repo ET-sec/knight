@@ -568,6 +568,9 @@ def _load_calls(path: Path) -> list[dict]:
 def _run(args: argparse.Namespace) -> int:
     if getattr(args, "detach", False):
         return _detach(args)
+    classed = [flag for attr, flag in DETACH_CLASSES if getattr(args, attr, False)]
+    if classed:
+        raise run.RunError(f"{' and '.join(classed)} set the class of calls knightd queues, so they go with --detach")
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if args.calls and (args.call or args.dry_run or args.approval):
         raise run.RunError("--calls runs a batch; --call, --approval and --dry-run are for one call")
@@ -851,6 +854,8 @@ def _reconcile(args: argparse.Namespace) -> int:
 # What `knight run --detach` refuses: each is for a call run in the foreground. knightd keeps no ledger of its own.
 DETACH_REFUSES = (("call", "--call"), ("dry_run", "--dry-run"), ("approval", "--approval"),
                   ("allow_rootful", "--allow-rootful"), ("ledger", "--ledger"))
+# What `knight run --detach` sends as the submission's class: interactive (P2, the operator's) or background.
+DETACH_CLASSES = (("interactive", "--interactive"), ("background", "--background"))
 # Where a knightd the command starts writes what it prints, in its run folder.
 KNIGHTD_LOG = "knightd.log"
 # How long the command waits for a knightd it started to answer.
@@ -943,9 +948,14 @@ def _detach(args: argparse.Namespace) -> int:
                            f"{'is' if len(given) == 1 else 'are'} for knight run in the foreground")
     if not args.calls:
         raise run.RunError("--detach takes a calls file through --calls")
+    if args.interactive and args.background:
+        raise run.RunError("--interactive and --background ask for different classes; give one of them")
     calls = _load_calls(Path(args.calls))
     request: dict[str, Any] = {"verb": "submit", "scope": os.path.abspath(args.scope), "pub": os.path.abspath(args.pub),
                                "calls": calls, "workers": args.workers, "per_target": args.per_target}
+    for attr, _ in DETACH_CLASSES:
+        if getattr(args, attr):
+            request[attr] = True
     if args.batch:
         request["batch"] = os.path.abspath(args.batch)
     pid = _start_knightd()
@@ -1942,6 +1952,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--allow-rootful", action="store_true", help="run exploit or capture work on a rootful runtime; recorded in the run record")
     run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and exec_sha256 and the command, run nothing")
     run_cmd.add_argument("--detach", action="store_true", help="hand the --calls file to knightd, starting it when none runs, and return once its calls are queued; knight status shows them")
+    run_cmd.add_argument("--interactive", action="store_true", help="with --detach: queue the calls in the interactive class, P2, which only the operator sets")
+    run_cmd.add_argument("--background", action="store_true", help="with --detach: queue the calls in the background class, P4")
     _passphrase_option(run_cmd)
     run_cmd.set_defaults(func=_run)
 
