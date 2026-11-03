@@ -1192,6 +1192,11 @@ def plaintext_key_files(engagement: str) -> list[Path]:
     return [path for path in (osint / TOKEN_KEY, osint / RAW_KEY, loot / HANDLE_KEY) if path.is_file()]
 
 
+def plaintext_raw_keys() -> list[Path]:
+    """Every engagement's raw reply key of the plaintext layout still in the home, which opens that layout's raw replies, sorted."""
+    return sorted(home().joinpath("osint").glob(f"*/{RAW_KEY}"))
+
+
 def _plaintext_key(path: Path) -> bytes | None:
     try:
         key = path.read_bytes()

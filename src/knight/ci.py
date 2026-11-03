@@ -4,7 +4,10 @@ and an exit code a continuous integration (CI) job can read.
 
 `run` takes the scope file, the public key the anchor pins, a calls file of jobs, and the SARIF path. In order:
 
-1. `preflight` asks for the installed anchor. Every refusal to start belongs there, before the scope is read.
+1. `preflight` refuses to start, before the scope is read and so before any call, in this order: when no anchor is
+   installed or its admin mode is on (`Anchor.admin`, read from the root-owned anchor alone, never the environment);
+   when this user can read a private key Knight signs with or opens evidence with (`readable_keys`); and inside a
+   GitHub Actions job, when the event is `pull_request_target` or its payload shows a fork (`event_refusal`).
 2. `scope.verify` checks the scope's signature with the public key; it refuses a key the anchor does not pin.
 3. `check` reads every job before any call. A job names a lane, a tool, its catalog profile, a target and inputs
    (`JOB_KEYS`), nothing else: no approval, no plan rank or hash, no engagement or run id, which `run` fills from the
@@ -32,12 +35,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import secrets
+import stat
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from knight import anchor, audit, authorize, binding, dispatch, failure, findings, paths, report, run as runner, sarif, schema, scope, tools, verifier
+from knight import anchor, audit, authorize, binding, dispatch, failure, findings, keystore, paths, records, report, run as runner, sarif, schema, scope, tools, verifier
 
 # The levels --fail-on takes, highest first, and their rank. ZAP's risk tops out at high, so critical is never reached.
 FAIL_ON = ("critical", "high", "medium", "low", "informational")
@@ -77,9 +83,135 @@ class Outcome:
     sarif_sha256: str = ""
 
 
-def preflight() -> anchor.Anchor | None:
-    """The installed anchor; AnchorError when none is installed. Every refusal to start goes here, before the scope is read."""
-    return anchor.require("scan")
+# The header of the unencrypted PKCS #8 PEM private key that scope.generate_key writes and scope._private_key loads,
+# which is the only form in which Knight keeps an operator signing key. A public key's header differs.
+PRIVATE_PEM = b"-----BEGIN PRIVATE KEY-----"
+# How much of each file in a folder `readable_keys` reads to find that header. An operator key file is a few hundred bytes.
+KEY_HEAD_BYTES = 64 * 1024
+# The events a GitHub Actions job names in GITHUB_EVENT_NAME that knight ci never runs under, whatever the payload:
+# pull_request_target runs a fork's pull request with the base repository's secrets.
+REFUSED_EVENTS = frozenset({"pull_request_target"})
+
+
+def preflight(scope_path: Path, public_key: Path) -> anchor.Anchor | None:
+    """The installed anchor once every refusal to start has passed (module docstring); AnchorError or CiError otherwise.
+
+    It reads the anchor, the key files and the event, before the scope is read, so a refusal makes no call and writes
+    nothing to the audit chain."""
+    found = anchor.require("scan")
+    if found is not None and found.admin:
+        raise CiError(f"the anchor at {found.path} has admin mode on; knight ci runs only under an anchor with admin mode off, "
+                      "since admin mode waives the passkey every approval and plan batch needs; install the anchor without --admin")
+    held = readable_keys(scope_path, public_key)
+    if held:
+        raise CiError(f"a private key this user can read: {', '.join(str(p) for p in held)}; the runner holds the public "
+                      "key only, the scope is signed offline, and evidence is sealed under a key the job makes for itself")
+    why = event_refusal(os.environ)
+    if why:
+        raise CiError(why)
+    return found
+
+
+def _private_pem(path: Path) -> bool:
+    """Whether `path` is a regular file this user can open whose first KEY_HEAD_BYTES hold PRIVATE_PEM.
+
+    A file this user cannot open is no key it holds. A link is followed; anything but a regular file at its end, a
+    named pipe among them, is never read, and the file opened must still be a regular file."""
+    try:
+        if not stat.S_ISREG(path.stat().st_mode) or not os.access(path, os.R_OK):
+            return False
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return False
+        return PRIVATE_PEM in handle.read(KEY_HEAD_BYTES)
+
+
+def _readable(path: Path) -> bool:
+    """Whether `path` is a regular file this user can read, a link followed."""
+    try:
+        return stat.S_ISREG(path.stat().st_mode) and os.access(path, os.R_OK)
+    except OSError:
+        return False
+
+
+def readable_keys(scope_path: Path, public_key: Path) -> list[Path]:
+    """The key files on this runner that Knight signs with or opens evidence with and this user can read, sorted.
+
+    Checked: every file directly in the scope file's folder, the public key's folder and the Knight home that holds an
+    operator private key (PRIVATE_PEM), which finds the private half `knight scope keygen` writes beside the public key
+    under any name; the home's file custody key encryption key (keystore.FileCustody.path), which unwraps every
+    engagement root kept under file custody and so opens its evidence; and each `raw.key` of the plaintext layout
+    before sealing (records.plaintext_raw_keys), which opens that layout's raw replies. A public key, a wrapped root
+    and a writer card are no refusal: none signs, and none opens evidence without another key."""
+    home = paths.home()
+    found: set[Path] = set()
+    for folder in {Path(scope_path).parent, Path(public_key).parent, home}:
+        try:
+            entries = sorted(folder.iterdir())
+        except OSError:
+            continue
+        found.update(p for p in entries if _private_pem(p))
+    kek = keystore.FileCustody.path()
+    if _readable(kek):
+        found.add(kek)
+    found.update(p for p in records.plaintext_raw_keys() if _readable(p))
+    return sorted(found)
+
+
+def _repository(value: object) -> tuple[str, bool] | None:
+    """A payload repository object's full name and fork flag, or None when it holds no full name."""
+    if not isinstance(value, dict) or not isinstance(value.get("full_name"), str) or not value["full_name"]:
+        return None
+    return value["full_name"], value.get("fork") is True
+
+
+def _fork(head: object, base: object) -> bool:
+    """Whether a head repository is not the base: it is gone, it has another name, or one of the two is marked a fork and the other not."""
+    h, b = _repository(head), _repository(base)
+    return h is None or b is None or h != b
+
+
+def event_refusal(environ: Mapping[str, str]) -> str | None:
+    """Why knight ci refuses the GitHub Actions event this job runs for; None outside GitHub Actions or for an event it runs under.
+
+    GitHub Actions names the event in GITHUB_EVENT_NAME and writes its payload to the file GITHUB_EVENT_PATH names;
+    both are read here and nothing is asked of the network. With no GITHUB_EVENT_NAME this is no GitHub Actions job
+    and nothing is read. Refused: an event in REFUSED_EVENTS; a payload that is missing, unreadable or not a JSON
+    object; a pull request event whose payload holds no pull request; and a fork, a pull request whose head repository
+    is not its base repository (`_fork`), or a workflow_run whose head repository is not the repository it runs in.
+    Each value read here can only refuse; none adds a target or lets a call through."""
+    name = environ.get("GITHUB_EVENT_NAME")
+    if name is None:
+        return None
+    if name in REFUSED_EVENTS:
+        return f"the GitHub Actions event is {name}, which runs a fork's code with the base repository's secrets; knight ci never runs under it"
+    if not name:
+        return "the GitHub Actions event name GITHUB_EVENT_NAME is empty, so knight ci cannot tell where the change came from"
+    where = environ.get("GITHUB_EVENT_PATH")
+    if not where:
+        return f"the GitHub Actions event {name} names no payload file in GITHUB_EVENT_PATH, so knight ci cannot tell a fork from the base repository"
+    try:
+        payload = json.loads(Path(where).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return f"the GitHub Actions event payload {where} cannot be read as JSON ({exc}), so knight ci cannot tell a fork from the base repository"
+    if not isinstance(payload, dict):
+        return f"the GitHub Actions event payload {where} is not a JSON object, so knight ci cannot tell a fork from the base repository"
+    pr = payload.get("pull_request")
+    if pr is None and name.startswith("pull_request"):
+        return f"the GitHub Actions event {name} has no pull request in its payload {where}, so knight ci cannot tell a fork from the base repository"
+    if pr is not None:
+        if not isinstance(pr, dict) or not isinstance(pr.get("head"), dict) or not isinstance(pr.get("base"), dict) or _repository(pr["base"].get("repo")) is None:
+            return f"the GitHub Actions event {name} payload {where} does not name the pull request's head and base repositories, so knight ci cannot tell a fork from the base repository"
+        if _fork(pr["head"].get("repo"), pr["base"].get("repo")):
+            return f"the GitHub Actions event {name} is a pull request from a fork, whose head repository is not the base repository; knight ci never runs a fork's change"
+    if name == "workflow_run" or "workflow_run" in payload:
+        run_doc = payload.get("workflow_run")
+        if not isinstance(run_doc, dict) or _fork(run_doc.get("head_repository"), payload.get("repository")):
+            return f"the GitHub Actions event {name} is a workflow run for a fork, or its payload {where} does not show it is not one; knight ci never runs a fork's change"
+    return None
 
 
 def notes(path: Path | None) -> report.Notes:
@@ -215,7 +347,7 @@ def run(scope_path: Path, public_key: Path, calls_path: Path, sarif_path: Path, 
     run_id = new_run_id() if run_id is None else run_id
     if not paths.safe_id(run_id) or not paths.safe_id(run_id + VERIFY_SUFFIX):
         raise CiError(f"run id {run_id!r} must be 1 to {128 - len(VERIFY_SUFFIX)} letters, digits, dots, dashes or underscores")
-    preflight()
+    preflight(scope_path, public_key)
     verified = scope.verify(scope_path, public_key)
     engagement = verified.get("engagement")
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
