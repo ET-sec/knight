@@ -16,11 +16,13 @@ diff when there is one. In order:
 3. `check` reads every job before any call. A job names a lane, a tool, its catalog profile, a target and inputs
    (`JOB_KEYS`), nothing else: no approval, no plan rank or hash, no engagement or run id, which `run` fills from the
    verified scope and its options. Its target is one of the scope's `targets` entries, as written there. Its class is
-   recon or scan (`CLASSES`) with no never-auto effect, outside the osint lane. A job may also name `focus`, the
-   repository paths it covers. One job that fails any of these refuses the whole run: no call is made and no file is
-   written.
-   `narrow` then reads the pull request diff (`read_diff`), the file of changed paths `git diff --name-only` writes,
-   which a GitHub Actions job makes from its own checkout with no network: the event payload holds no list of files.
+   recon or scan (`CLASSES`) with no never-auto effect, outside the osint lane. Its lane, profile and inputs are ones
+   the run loop takes, asked with the run loop's own profile code (`_profile_refusal`). A job may also name `focus`,
+   the repository paths it covers. One job that fails any of these refuses the whole run, whatever the diff would
+   leave out: no call is made and no file is written.
+   `narrow` then reads the pull request diff (`read_diff`), the file of changed paths `git diff --name-only -z
+   --no-renames` writes, or one path per line with git's quoting, which a GitHub Actions job makes from its own
+   checkout with no network: the event payload holds no list of files.
    The diff can only leave jobs out. A job with a focus runs when a changed path matches one of its patterns; a job
    with none always runs; an empty diff, or none, leaves the run whole. A diff entry is only ever compared with focus
    patterns, never read as a target, host or address, so a target the signed scope does not hold is never scanned;
@@ -71,7 +73,7 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from knight import anchor, audit, authorize, binding, dispatch, failure, findings, keystore, paths, records, report, run as runner, sarif, schema, scope, tools, verifier
+from knight import anchor, audit, authorize, binding, dispatch, failure, findings, keystore, paths, profile, records, report, run as runner, sarif, schema, scope, tools, verifier
 
 # The levels --fail-on takes, highest first, and their rank. ZAP's risk tops out at high, so critical is never reached.
 FAIL_ON = ("critical", "high", "medium", "low", "informational")
@@ -375,7 +377,31 @@ def check(jobs: list[dict[str, Any]], verified_scope: dict[str, Any]) -> list[st
             wrong.append(f"job {n} is an osint lane call; knight ci runs only calls against the scope's targets")
         elif proj["never_auto"] or proj["profile_never_auto"]:
             wrong.append(f"job {n} carries a never-auto effect ({', '.join(proj['never_auto'] + proj['profile_never_auto'])}), which needs a signed approval")
+        else:
+            why = _profile_refusal(job, target)
+            if why:
+                wrong.append(f"job {n}: {why}")
     return wrong
+
+
+def _profile_refusal(job: dict[str, Any], target: str) -> str | None:
+    """Why the run loop would refuse the job's lane, profile or inputs (run._execute), asked with the same profile code
+    before any call; None when it would take them. The run loop records such a refusal as coverage, so without this a
+    job that can never run would pass and the run would exit 0."""
+    lane, tool, prof = job.get("lane"), job.get("tool"), job.get("profile")
+    if not isinstance(lane, str) or not lane:
+        return f"lane {lane!r} is not a lane name"
+    inputs = job.get("inputs") or {}
+    if not isinstance(inputs, dict):
+        return "inputs is not a mapping of input names to values"
+    try:
+        loaded, _, _ = profile.read(lane, str(tool), catalog_profile=prof or None)
+        loaded.values(inputs)
+        loaded.egress_port(inputs)
+        loaded.argv(inputs, {"target": target})
+    except profile.ProfileError as exc:
+        return str(exc)
+    return None
 
 
 def calls(jobs: list[dict[str, Any]], engagement: str, run_id: str) -> list[dict[str, Any]]:
@@ -384,12 +410,56 @@ def calls(jobs: list[dict[str, Any]], engagement: str, run_id: str) -> list[dict
 
 
 def read_diff(path: Path) -> list[str]:
-    """The changed paths of the pull request diff file, one per line, blank lines skipped; CiError when it cannot be read."""
+    """The changed paths of the pull request diff file; CiError when it cannot be read.
+
+    A file that holds a NUL byte is read as `git diff --name-only -z --no-renames` writes it: paths ended by NUL, as
+    they are, none quoted, empty ones skipped. Any other file is read one path per line, blank lines skipped, and a
+    line git wrote in C quotes (core.quotePath, for a path with a byte outside printable ASCII, a quote or a
+    backslash) is unquoted first (`_unquote`)."""
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = Path(path).read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise CiError(f"the diff file {path} cannot be read ({type(exc).__name__})") from exc
-    return [line.strip() for line in text.splitlines() if line.strip()]
+    if "\0" in text:
+        return [entry for entry in text.split("\0") if entry]
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            out.append(_unquote(line, path))
+    return out
+
+
+# The one-letter escapes git's C quoting writes (quote.c sq_lookup), and the bytes they stand for.
+C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _unquote(line: str, path: Path) -> str:
+    """`line` with git's C quoting taken off when it starts and ends with a double quote; `line` as it is otherwise.
+
+    Inside the quotes a backslash starts a one-letter escape (C_ESCAPES) or three octal digits, one byte each, and the
+    bytes are UTF-8. CiError for a quoted line that does not decode."""
+    if len(line) < 2 or not (line.startswith('"') and line.endswith('"')):
+        return line
+    body, raw, i = line[1:-1], bytearray(), 0
+    try:
+        while i < len(body):
+            ch = body[i]
+            if ch != "\\":
+                raw += ch.encode("utf-8")
+                i += 1
+            elif body[i + 1] in C_ESCAPES:
+                raw.append(C_ESCAPES[body[i + 1]])
+                i += 2
+            else:
+                digits = body[i + 1:i + 4]
+                if len(digits) != 3 or any(d not in "01234567" for d in digits):
+                    raise ValueError(digits)
+                raw.append(int(digits, 8))
+                i += 4
+        return raw.decode("utf-8")
+    except (IndexError, ValueError) as exc:
+        raise CiError(f"the diff file {path} holds a quoted path that is not in git's C quoting") from exc
 
 
 def narrow(jobs: list[dict[str, Any]], changed: list[str]) -> Focus:

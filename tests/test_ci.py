@@ -158,6 +158,27 @@ def test_knight_ci_runs_only_recon_scan_and_verify_classes(verified, home, docke
 
 
 @needs_opa
+@pytest.mark.parametrize("bad", [
+    {**ZAP, "lane": "scout"},
+    {**ZAP, "lane": None},
+    {**ZAP, "inputs": {**ZAP["inputs"], "port": "3000"}},
+    {**ZAP, "inputs": {**ZAP["inputs"], "ajax": True}},
+    {**ZAP, "inputs": ["scheme", "http"]},
+    {**ZAP, "lane": "scout", "focus": ["infra/*"]},
+], ids=["wrong-lane", "no-lane", "bad-input-type", "unknown-input", "inputs-not-a-mapping", "focus-misses-the-diff"])
+def test_a_job_the_run_loop_would_refuse_refuses_the_whole_run(verified, home, docker, monkeypatch, tmp_path, bad):
+    # `check` passed a job whose profile does not load or whose inputs the profile refuses, the
+    # run loop then refused it as coverage, and knight ci exited 0. The job is now checked with the run loop's own
+    # profile code before any call, and before the diff leaves any job out.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    out = tmp_path / "knight.sarif"
+    diff = write_diff(tmp_path, "frontend/src/app.ts")
+    assert ci(verified, write_jobs(tmp_path, ZAP, bad), out, "--diff", str(diff), "--fail-on", "critical") == 1
+    assert docker.calls == [] and calls() == [] and not out.exists()
+
+
+@needs_opa
 @pytest.mark.parametrize("target", ["offscope.lab.test", "JUICE-SHOP.LAB.TEST", "juice-shop.lab.test.", "172.18.0.2", None, ["juice-shop.lab.test"]],
                          ids=["off-scope", "case", "trailing-dot", "address", "missing", "list"])
 def test_knight_ci_takes_targets_only_from_the_signed_scope(verified, home, docker, monkeypatch, tmp_path, target):
@@ -590,6 +611,28 @@ def test_the_diff_can_narrow_focus_to_a_scope_route(verified, home, docker, monk
     left = 2 - len(ran)
     shown = capsys.readouterr().out
     assert (f"the diff left {left} of 2 jobs out" in shown) == bool(left), shown
+
+
+@needs_opa
+@pytest.mark.parametrize("form", ["quoted", "nul-separated"])
+def test_the_diff_reads_the_paths_git_quotes_and_a_nul_separated_file(verified, home, docker, monkeypatch, tmp_path, capsys, form):
+    # git diff --name-only writes a path with a byte outside printable ASCII in C quotes, with octal
+    # escapes, and the diff file was read line by line as written, so such a path matched no focus and the job was
+    # left out. A file from git diff --name-only -z is read as NUL-separated paths.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    out = tmp_path / "knight.sarif"
+    diff = tmp_path / "changed.txt"
+    if form == "quoted":
+        diff.write_bytes(b'"frontend/caf\\303\\251 \\"menu\\".ts"\n')
+    else:
+        diff.write_bytes("docs/readme.md\0frontend/caf\u00e9\nmenu.ts\0".encode("utf-8"))
+    jobs = write_jobs(tmp_path, {**ZAP, "focus": ["frontend/*"]}, {**NAABU, "focus": ["infra/*"]})
+    assert ci(verified, jobs, out, "--diff", str(diff), "--fail-on", "critical") == 0
+    assert scan_tools() == {"zap"}
+    shown = capsys.readouterr().out
+    assert "ignored diff entry 'frontend/" not in shown, shown
+    assert ci_mode.read_diff(diff)[-1] == ('frontend/caf\u00e9 "menu".ts' if form == "quoted" else "frontend/caf\u00e9\nmenu.ts")
 
 
 def _sigterm(*args, **kwargs):
