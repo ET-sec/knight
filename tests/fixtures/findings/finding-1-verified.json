@@ -1,0 +1,86 @@
+{
+  "attack": null,
+  "basis": "derived",
+  "engagement": "lab-001",
+  "evidence_excerpt": null,
+  "found_by": {
+    "lane": "web",
+    "parser": "zap_json_v1",
+    "profile": "baseline",
+    "tool": "zap"
+  },
+  "id": "F-0e6e1e0e138feb62a11c7b8b",
+  "location": {
+    "host": "juice-shop.lab.test",
+    "method": "GET",
+    "param": null,
+    "path": "/",
+    "path_truncated": false,
+    "port": 3000,
+    "scheme": "http",
+    "url": "http://juice-shop.lab.test:3000/"
+  },
+  "reproduce": {
+    "chain_seq": 2,
+    "criteria": [
+      {
+        "kind": "status_is",
+        "name": "status",
+        "value": "2xx"
+      },
+      {
+        "kind": "header_absent",
+        "name": "content-security-policy",
+        "value": null
+      }
+    ],
+    "evidence_sha256": "baff673ca9f6b506a7e64b7989b2c67f69c72c9c84017fba9fc651bdd53e9274",
+    "lane": "web",
+    "profile": "request",
+    "request": {
+      "method": "GET",
+      "param": null,
+      "request_sha256": "18a5b7787a1fdfa5381aeb6a544292017d236e0995add54c480e1f724372e9a5",
+      "url": "http://juice-shop.lab.test:3000/"
+    },
+    "run_id": "v1",
+    "tool": "replay"
+  },
+  "schema": "knight.finding/1",
+  "severity": {
+    "confidence": "high",
+    "risk": "medium",
+    "scale": "zap"
+  },
+  "sources": [
+    {
+      "chain_seq": 1,
+      "evidence_sha256": "397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a",
+      "record": "20261103T154924647329Z-zap-done.json",
+      "record_sha256": "f35235fe0339b5f0869fe763aabbc8fac0dd768acdd8df00a53657b23d355a83",
+      "resolved_address": "172.18.0.2",
+      "run_id": "z1"
+    }
+  ],
+  "standards": {
+    "cwe": 693,
+    "owasp_top10_2021": [],
+    "wasc": 15,
+    "zap_alert_ref": "10038-1",
+    "zap_plugin_id": 10038
+  },
+  "status": "verified",
+  "target": "juice-shop.lab.test",
+  "title": "Content Security Policy (CSP) Header Not Set",
+  "verification": {
+    "by": {
+      "kind": "verifier",
+      "name": "knight verify"
+    },
+    "chain_seq": 3,
+    "evidence_sha256": "baff673ca9f6b506a7e64b7989b2c67f69c72c9c84017fba9fc651bdd53e9274",
+    "reason": "all 3 replies met every criterion",
+    "result": "reproduced",
+    "time": "2026-11-03T15:49:24.684534Z"
+  }
+}

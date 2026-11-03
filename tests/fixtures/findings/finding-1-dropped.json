@@ -1,0 +1,86 @@
+{
+  "attack": null,
+  "basis": "derived",
+  "engagement": "lab-001",
+  "evidence_excerpt": null,
+  "found_by": {
+    "lane": "web",
+    "parser": "zap_json_v1",
+    "profile": "baseline",
+    "tool": "zap"
+  },
+  "id": "F-eced6115b05184b3f7b87b18",
+  "location": {
+    "host": "juice-shop.lab.test",
+    "method": "GET",
+    "param": null,
+    "path": "/ftp",
+    "path_truncated": false,
+    "port": 3000,
+    "scheme": "http",
+    "url": "http://juice-shop.lab.test:3000/ftp"
+  },
+  "reproduce": {
+    "chain_seq": 4,
+    "criteria": [
+      {
+        "kind": "status_is",
+        "name": "status",
+        "value": "2xx"
+      },
+      {
+        "kind": "header_absent",
+        "name": "content-security-policy",
+        "value": null
+      }
+    ],
+    "evidence_sha256": "d07f185b37b30325a2834ca5fcfdd0f40af56d6d0002eea52c55996cb65d7eef",
+    "lane": "web",
+    "profile": "request",
+    "request": {
+      "method": "GET",
+      "param": null,
+      "request_sha256": "3606ed202413843a7f85b7447e02fdfdeea5cf23b820829b32568f45c66f9374",
+      "url": "http://juice-shop.lab.test:3000/ftp"
+    },
+    "run_id": "v2",
+    "tool": "replay"
+  },
+  "schema": "knight.finding/1",
+  "severity": {
+    "confidence": "high",
+    "risk": "medium",
+    "scale": "zap"
+  },
+  "sources": [
+    {
+      "chain_seq": 1,
+      "evidence_sha256": "397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a",
+      "record": "20261103T154924647329Z-zap-done.json",
+      "record_sha256": "f35235fe0339b5f0869fe763aabbc8fac0dd768acdd8df00a53657b23d355a83",
+      "resolved_address": "172.18.0.2",
+      "run_id": "z1"
+    }
+  ],
+  "standards": {
+    "cwe": 693,
+    "owasp_top10_2021": [],
+    "wasc": 15,
+    "zap_alert_ref": "10038-1",
+    "zap_plugin_id": 10038
+  },
+  "status": "dropped",
+  "target": "juice-shop.lab.test",
+  "title": "Content Security Policy (CSP) Header Not Set",
+  "verification": {
+    "by": {
+      "kind": "verifier",
+      "name": "knight verify"
+    },
+    "chain_seq": 5,
+    "evidence_sha256": "d07f185b37b30325a2834ca5fcfdd0f40af56d6d0002eea52c55996cb65d7eef",
+    "reason": "all 3 replies arrived and none met the criteria (send 1: a content-security-policy header; send 2: a content-security-policy header; send 3: a content-security-policy header)",
+    "result": "not_reproduced",
+    "time": "2026-11-03T15:49:24.700826Z"
+  }
+}

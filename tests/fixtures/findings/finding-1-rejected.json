@@ -1,0 +1,61 @@
+{
+  "attack": null,
+  "basis": "derived",
+  "engagement": "lab-001",
+  "evidence_excerpt": "<script>    window.addEventListener(\"load\", function(){      window.cookieconsent.initialise({        \"palette\": {          \"popup\": { \"background\": \"var(--theme-primary)\", \"text\": \"var(--theme-text)\" },          \"button\": { \"background\": \"var(--theme-acce",
+  "found_by": {
+    "lane": "web",
+    "parser": "zap_json_v1",
+    "profile": "baseline",
+    "tool": "zap"
+  },
+  "id": "F-ab01e18eb0b82ce40fdff9a6",
+  "location": {
+    "host": "juice-shop.lab.test",
+    "method": "GET",
+    "param": null,
+    "path": "/",
+    "path_truncated": false,
+    "port": 3000,
+    "scheme": "http",
+    "url": "http://juice-shop.lab.test:3000/"
+  },
+  "reproduce": {},
+  "schema": "knight.finding/1",
+  "severity": {
+    "confidence": "medium",
+    "risk": "informational",
+    "scale": "zap"
+  },
+  "sources": [
+    {
+      "chain_seq": 1,
+      "evidence_sha256": "397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a",
+      "record": "20261103T154924647329Z-zap-done.json",
+      "record_sha256": "f35235fe0339b5f0869fe763aabbc8fac0dd768acdd8df00a53657b23d355a83",
+      "resolved_address": "172.18.0.2",
+      "run_id": "z1"
+    }
+  ],
+  "standards": {
+    "cwe": null,
+    "owasp_top10_2021": [],
+    "wasc": null,
+    "zap_alert_ref": "10109",
+    "zap_plugin_id": 10109
+  },
+  "status": "dropped",
+  "target": "juice-shop.lab.test",
+  "title": "Modern Web Application",
+  "verification": {
+    "by": {
+      "kind": "tester",
+      "name": "operator-1"
+    },
+    "chain_seq": 6,
+    "evidence_sha256": null,
+    "reason": "the header is set by the proxy in front of the lab, which the client does not run",
+    "result": "rejected",
+    "time": "2026-11-03T15:49:24.716522Z"
+  }
+}

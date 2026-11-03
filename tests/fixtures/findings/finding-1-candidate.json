@@ -1,0 +1,53 @@
+{
+  "attack": null,
+  "basis": "derived",
+  "engagement": "lab-001",
+  "evidence_excerpt": "Access-Control-Allow-Origin: *",
+  "found_by": {
+    "lane": "web",
+    "parser": "zap_json_v1",
+    "profile": "baseline",
+    "tool": "zap"
+  },
+  "id": "F-4a72dcbc505c2eedc6071191",
+  "location": {
+    "host": "juice-shop.lab.test",
+    "method": "GET",
+    "param": null,
+    "path": "/robots.txt",
+    "path_truncated": false,
+    "port": 3000,
+    "scheme": "http",
+    "url": "http://juice-shop.lab.test:3000/robots.txt"
+  },
+  "reproduce": {},
+  "schema": "knight.finding/1",
+  "severity": {
+    "confidence": "medium",
+    "risk": "medium",
+    "scale": "zap"
+  },
+  "sources": [
+    {
+      "chain_seq": 1,
+      "evidence_sha256": "397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a",
+      "record": "20261103T154924647329Z-zap-done.json",
+      "record_sha256": "f35235fe0339b5f0869fe763aabbc8fac0dd768acdd8df00a53657b23d355a83",
+      "resolved_address": "172.18.0.2",
+      "run_id": "z1"
+    }
+  ],
+  "standards": {
+    "cwe": 264,
+    "owasp_top10_2021": [
+      "A01:2021"
+    ],
+    "wasc": 14,
+    "zap_alert_ref": "10098",
+    "zap_plugin_id": 10098
+  },
+  "status": "candidate",
+  "target": "juice-shop.lab.test",
+  "title": "Cross-Domain Misconfiguration",
+  "verification": null
+}

@@ -4,7 +4,12 @@ moves nothing, the attempt log lists the verdicts, and the tester of record drop
 `finding_rejected` entry.
 
 The setup writes records and chain entries the way the run loop and `knight verify` do, with run.write_record and
-plain audit.append, so what each test exercises is the reader."""
+plain audit.append, so what each test exercises is the reader.
+
+The four documents in tests/fixtures/findings are real `knight.finding/1` output: `collect` wrote them from the chain
+`four_kinds` builds, before the schema took a second id, dumped with sorted keys. They are never regenerated, so they
+stay what a finding/1 reader saw. The tests compare their key sets, ids and validity, never their bytes, since a
+verdict's time comes from the chain's clock."""
 
 import dataclasses
 import importlib.util
@@ -553,3 +558,64 @@ def test_a_verdict_that_lands_while_a_rejection_is_signed_refuses_it(tmp_path, h
     assert f"by a finding_replayed entry at audit chain entry {landed[0]['seq']}" in str(caught.value)
     assert rejections() == [] and audit.entries(ENGAGEMENT)[-1] == landed[0]
     assert by_id(f["id"])["status"] == "verified"
+
+
+# --- finding/1 documents kept as fixtures ----------------------------------------------
+
+FINDING_1 = ROOT / "tests" / "fixtures" / "findings"
+# Each fixture's kind and the status it lists with: a tester's rejection drops a finding as a verifier's drop does.
+FOUR_KINDS = {"candidate": "candidate", "verified": "verified", "dropped": "dropped", "rejected": "dropped"}
+
+
+def four_kinds(tmp_path, keys):
+    """One engagement holding a finding of each kind, written through the chain helpers; the id of each, by kind.
+
+    The verified finding is ZAP rule 10038 at /, reproduced; the dropped one is the same rule at /ftp, which the
+    replay did not reproduce; the rejected one is a candidate the tester of record dropped; the candidate is
+    rule 10098 at /robots.txt, which nothing named.
+    """
+    path = signed(tmp_path, keys)
+    scan()
+    listed = findings.collect(ENGAGEMENT)
+
+    def at(rule, place):
+        (f,) = [f for f in listed if f["standards"]["zap_plugin_id"] == rule and f["location"]["path"] == place]
+        return f
+
+    verified, dropped, rejected, left = at(10038, "/"), at(10038, "/ftp"), at(10109, "/"), at(10098, "/robots.txt")
+    verdict("finding_replayed", verified, replay(verified, "10038-positive.jsonl"))
+    verdict("finding_dropped", dropped, replay(dropped, "10038-negative.jsonl", run_id="v2"))
+    findings.reject(ENGAGEMENT, rejected["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
+    return {"candidate": left["id"], "verified": verified["id"], "dropped": dropped["id"], "rejected": rejected["id"]}
+
+
+def finding_1(kind):
+    return json.loads((FINDING_1 / f"finding-1-{kind}.json").read_text(encoding="utf-8"))
+
+
+def key_paths(doc, at=""):
+    """Every key path in a document, with [] for a list's items, so two documents compare by shape and never by value."""
+    if isinstance(doc, dict):
+        return set().union(*({f"{at}.{k}" if at else k} | key_paths(v, f"{at}.{k}" if at else k) for k, v in doc.items()))
+    if isinstance(doc, list):
+        return set().union(*(key_paths(v, f"{at}[]") for v in doc))
+    return set()
+
+
+def test_the_four_finding_1_fixtures_validate():
+    for kind, status in FOUR_KINDS.items():
+        doc = finding_1(kind)
+        assert (doc["schema"], doc["status"]) == ("knight.finding/1", status), kind
+        assert findings.problems(doc) == [], kind
+    assert finding_1("candidate")["reproduce"] == {} and finding_1("candidate")["verification"] is None
+    assert finding_1("verified")["verification"]["result"] == "reproduced"
+    assert finding_1("dropped")["verification"]["result"] == "not_reproduced" and finding_1("dropped")["reproduce"] != {}
+    assert finding_1("rejected")["verification"]["result"] == "rejected" and finding_1("rejected")["reproduce"] == {}
+
+
+def test_a_chain_of_the_four_kinds_lists_with_the_fixtures_key_sets_and_ids(tmp_path, home, keys):
+    ids = four_kinds(tmp_path, keys)
+    for kind, fid in ids.items():
+        doc, got = finding_1(kind), by_id(fid)
+        assert got["id"] == doc["id"] and got["status"] == FOUR_KINDS[kind], kind
+        assert key_paths(got) == key_paths(doc), kind
