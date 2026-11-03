@@ -444,8 +444,19 @@
           "schema": {
             "const": "knight.finding/2"
           },
-          "status": {
-            "const": "verified"
+          "verification": {
+            "type": "object",
+            "required": [
+              "result"
+            ],
+            "properties": {
+              "result": {
+                "enum": [
+                  "reproduced",
+                  "not_reproduced"
+                ]
+              }
+            }
           }
         }
       },

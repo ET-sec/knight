@@ -853,6 +853,20 @@ def test_a_web_drop_with_an_empty_reproduce_block_fails_and_a_tester_rejection_o
     assert "finding.reproduce: a web reproduce block needs replays and every replay field; missing replays" in findings.problems(doc)
 
 
+def test_the_schema_asks_every_verifier_verdict_for_its_replays():
+    # The schema and problems() agree on a dropped finding: a not_reproduced verdict names its replays as a reproduced one does.
+    missing = "finding.reproduce: a web reproduce block needs replays and every replay field; missing replays"
+    for kind in ("verified", "dropped"):
+        doc = finding_2(kind)
+        del doc["reproduce"]["replays"]
+        assert findings.problems(doc) == ["finding.reproduce: missing required field 'replays'", missing], kind
+    # A rejection is the tester's, so the schema leaves the kept block to problems(), and an empty block needs nothing.
+    doc = rejected(finding_2())
+    del doc["reproduce"]["replays"]
+    assert findings.problems(doc) == [missing]
+    assert findings.problems(finding_2("candidate")) == [] and findings.problems(finding_2("rejected")) == []
+
+
 def test_a_finding_2_lane_that_differs_from_found_by_fails():
     for kind in FOUR_KINDS:
         doc = finding_2(kind)
