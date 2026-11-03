@@ -1,0 +1,295 @@
+"""The scheduler: it holds every admitted call's scheduling fields, asks decide() on each event and hands each batch
+worker the call it may start.
+
+Nothing here runs a call or opens the queue. Rows are built as admission builds them, with each call document as its
+payload, and the scheduler's clock is a number the test moves. A worker is a thread that asks `pick_for`; no test
+waits more than one second for one.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import threading
+from typing import Any
+
+import pytest
+
+from knight import dispatch, sched
+from knight.decide import Credits
+from knight.queuestore import Row, Submission
+
+WAIT = 1.0
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def submission(engagement: str = "eng-a", workers: int = 4, per_target: int = 1) -> Submission:
+    return Submission(sub_id=secrets.token_hex(8), engagement=engagement, run_ids=("r1",), scope_path="/scope.yaml",
+                      pub_path="/scope.pub", batch_path=None, workers=workers, per_target=per_target,
+                      client_kind="operator", payload_sha256="0" * 64, admitted_at="2026-11-03T00:00:00+00:00")
+
+
+def call(target: str, rank: Any = None, lane: str = "recon", tool: str = "nmap") -> dict[str, Any]:
+    doc: dict[str, Any] = {"lane": lane, "tool": tool, "target": target, "run_id": "r1"}
+    if rank is not None:
+        doc["rank"] = rank
+    return doc
+
+
+def rows(sub: Submission, calls: list[dict[str, Any]], cls: str | list[str] = "P3",
+         cost: int | list[int] = 0) -> list[Row]:
+    classes = cls if isinstance(cls, list) else [cls] * len(calls)
+    costs = cost if isinstance(cost, list) else [cost] * len(calls)
+    return [Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1",
+                lane=str(c.get("lane", "")), tool=str(c.get("tool", "")), rank=None,
+                payload=json.dumps(c).encode(), priority_class=classes[i], cost=costs[i])
+            for i, c in enumerate(calls)]
+
+
+def now(scheduler: sched.Scheduler, sub: Submission) -> int | None:
+    """The call the scheduler has for `sub` at once, or None: a pick that gives up at its first poll."""
+    return scheduler.pick_for(sub.sub_id, lambda: True)
+
+
+class Worker(threading.Thread):
+    """One batch worker asking for its submission's next call until it gets one or is told to give up."""
+
+    def __init__(self, scheduler: sched.Scheduler, sub: Submission) -> None:
+        super().__init__(daemon=True)
+        self.scheduler, self.sub = scheduler, sub
+        self.stop = threading.Event()
+        self.polls = 0
+        self.got: int | None = None
+
+    def give_up(self) -> bool:
+        self.polls += 1
+        return self.stop.is_set()
+
+    def run(self) -> None:
+        self.got = self.scheduler.pick_for(self.sub.sub_id, self.give_up)
+
+
+def blocked(worker: Worker) -> bool:
+    worker.join(0.3)
+    return worker.is_alive()
+
+
+def answered(worker: Worker) -> int | None:
+    worker.join(WAIT)
+    assert not worker.is_alive(), "the worker was never answered"
+    return worker.got
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+def test_two_submissions_share_the_slots_in_decide_order(clock):
+    scheduler = sched.Scheduler(3, clock)
+    planned = submission("eng-a")
+    planned_rows = rows(planned, [call("h1.test", 1), call("h2.test", 2), call("h3.test", 3)], cls="P3")
+    interactive = submission("eng-b")
+    interactive_rows = rows(interactive, [call("h4.test"), call("h5.test")], cls="P2")
+    scheduler.add(planned, planned_rows)
+    # Admitted first, the planned calls take the free slots before the interactive submission is known.
+    scheduler.add(interactive, interactive_rows)
+    assert [now(scheduler, planned), now(scheduler, planned), now(scheduler, planned)] == [0, 1, 2]
+    assert now(scheduler, interactive) is None
+    scheduler.finished(planned_rows[2].call_id)
+    scheduler.finished(planned_rows[1].call_id)
+    # The freed slots go to the class decide() puts first, in its order, and no more calls run than the slots.
+    assert [now(scheduler, interactive), now(scheduler, interactive)] == [0, 1]
+    assert len(scheduler.snapshot().running) == 3
+
+    shared = sched.Scheduler(3, clock)
+    shared.set_held({"eng-a", "eng-b"})
+    shared.add(planned, planned_rows)
+    shared.add(interactive, interactive_rows)
+    shared.set_held(())
+    # Known together, decide() starts the P2 calls first and the best ranked P3 call after them.
+    assert [now(shared, interactive), now(shared, interactive), now(shared, planned)] == [0, 1, 0]
+    assert now(shared, planned) is None
+    assert [d.reason for d in shared.decision().defers] == ["capacity", "capacity"]
+
+
+def test_a_worker_blocks_until_its_submission_has_a_call_decide_would_start(clock):
+    scheduler = sched.Scheduler(4, clock)
+    first, second = submission("eng-a"), submission("eng-b")
+    first_rows = rows(first, [call("host-a.test", 1)])
+    # The same target under another name form: one key, so one slot at per_target 1, across both submissions.
+    second_rows = rows(second, [call("HOST-A.test.", 1), call("host-b.test", 2)])
+    scheduler.add(first, first_rows)
+    scheduler.add(second, second_rows)
+    assert now(scheduler, first) == 0
+    assert now(scheduler, second) == 1
+    worker = Worker(scheduler, second)
+    worker.start()
+    try:
+        assert blocked(worker)
+        assert [(d.call_id, d.reason) for d in scheduler.decision().defers] == [(second_rows[0].call_id,
+                                                                                  "target_slot_busy")]
+        scheduler.took(first_rows[0].call_id)
+        assert blocked(worker)
+        scheduler.finished(first_rows[0].call_id)
+        assert answered(worker) == 0
+    finally:
+        worker.stop.set()
+
+
+def test_pick_returns_none_when_the_submission_has_no_waiting_call_left_or_give_up_is_true(clock):
+    scheduler = sched.Scheduler(1, clock)
+    busy, waiting = submission("eng-a"), submission("eng-b")
+    busy_rows = rows(busy, [call("h1.test", 1)])
+    waiting_rows = rows(waiting, [call("h2.test", 1)])
+    scheduler.add(busy, busy_rows)
+    scheduler.add(waiting, waiting_rows)
+    assert now(scheduler, busy) == 0
+    # Its one call runs, so the submission has no waiting call left: its next worker takes no more, and never waits.
+    lone = Worker(scheduler, busy)
+    lone.start()
+    assert answered(lone) is None
+    assert lone.polls == 0
+    # A submission the scheduler does not hold has nothing to give.
+    assert scheduler.pick_for("0" * 16, lambda: False) is None
+    worker = Worker(scheduler, waiting)
+    worker.start()
+    assert blocked(worker)
+    worker.stop.set()
+    assert answered(worker) is None
+    assert worker.polls >= 2
+    # The call it gave up on is still waiting in its place, and is started once a slot is free.
+    assert [i.call_id for i in scheduler.snapshot().items] == [waiting_rows[0].call_id]
+    scheduler.finished(busy_rows[0].call_id)
+    assert now(scheduler, waiting) == 0
+
+
+def test_a_held_engagement_gets_no_assignment_and_another_engagement_does(clock):
+    scheduler = sched.Scheduler(4, clock)
+    paused, other = submission("eng-a"), submission("eng-b")
+    scheduler.set_held({"eng-a"})
+    scheduler.add(paused, rows(paused, [call("h1.test", 1), call("h2.test", 2)]))
+    scheduler.add(other, rows(other, [call("h3.test", 1)]))
+    assert now(scheduler, paused) is None
+    assert now(scheduler, other) == 0
+    assert [d.reason for d in scheduler.decision().defers] == ["held", "held"]
+    worker = Worker(scheduler, paused)
+    worker.start()
+    try:
+        assert blocked(worker)
+        scheduler.set_held(set())
+        assert answered(worker) == 0
+        # An assignment not yet handed to a worker goes back when its engagement is held, and keeps its place.
+        scheduler.set_held(["eng-a"])
+        assert now(scheduler, paused) is None
+        assert len(scheduler.snapshot().items) == 1
+        assert len(scheduler.snapshot().running) == 2
+        scheduler.set_held([])
+        assert now(scheduler, paused) == 1
+    finally:
+        worker.stop.set()
+
+
+def test_an_assignment_given_back_keeps_its_place_and_is_offered_again(clock):
+    scheduler = sched.Scheduler(1, clock)
+    sub = submission()
+    # Unranked, so only their enqueue order puts them in order.
+    sub_rows = rows(sub, [call("h1.test"), call("h2.test"), call("h3.test")])
+    scheduler.add(sub, sub_rows)
+    assert now(scheduler, sub) == 0
+    scheduler.gave_back(sub_rows[0].call_id)
+    (start,) = scheduler.decision().starts
+    assert (start.call_id, start.runner_up) == (sub_rows[0].call_id, sub_rows[1].call_id)
+    assert now(scheduler, sub) == 0
+    # A taken call handed back, as a call the dispatcher hands back not run, goes back to its place too.
+    scheduler.took(sub_rows[0].call_id)
+    scheduler.gave_back(sub_rows[0].call_id)
+    assert now(scheduler, sub) == 0
+    scheduler.took(sub_rows[0].call_id)
+    scheduler.finished(sub_rows[0].call_id)
+    assert now(scheduler, sub) == 1
+    assert scheduler.snapshot().running[0].call_id == sub_rows[1].call_id
+
+
+def test_slots_default_toml_range_and_unknown_key(tmp_path):
+    path = tmp_path / "knight.toml"
+    assert sched.configured_slots(path) == dispatch.MAX_WORKERS
+    path.write_text("[queue]\ncap = 10\n")
+    assert sched.configured_slots(path) == dispatch.MAX_WORKERS
+    path.write_text("[scheduler]\n")
+    assert sched.configured_slots(path) == dispatch.MAX_WORKERS
+    for value in (1, 7, dispatch.MAX_WORKERS):
+        path.write_text(f"[scheduler]\nslots = {value}\n")
+        assert sched.configured_slots(path) == value
+    for value in ("0", str(dispatch.MAX_WORKERS + 1), "-1", '"4"', "true", "4.0"):
+        path.write_text(f"[scheduler]\nslots = {value}\n")
+        with pytest.raises(sched.SchedError, match=f"{path}.*whole number from 1 to {dispatch.MAX_WORKERS}"):
+            sched.configured_slots(path)
+    path.write_text("[scheduler]\nslots = 4\nslot = 4\n")
+    with pytest.raises(sched.SchedError, match=f"{path}.*unknown keys \\['slot'\\]"):
+        sched.configured_slots(path)
+    path.write_text("scheduler = 4\n")
+    with pytest.raises(sched.SchedError, match=str(path)):
+        sched.configured_slots(path)
+    path.write_text("[scheduler\n")
+    with pytest.raises(sched.SchedError, match=str(path)):
+        sched.configured_slots(path)
+    for slots in (0, dispatch.MAX_WORKERS + 1, True):
+        with pytest.raises(sched.SchedError):
+            sched.Scheduler(slots)
+
+
+def test_the_scheduler_builds_keys_and_ranks_through_dispatch(clock, monkeypatch):
+    scheduler = sched.Scheduler(4, clock)
+    sub = submission(workers=6, per_target=2)
+    # Held, so every call stays waiting and the snapshot lists them all.
+    scheduler.set_held({sub.engagement})
+    docs = [call("Host-A.test."), call("host-a.test", 0), call("host-b.test", 3),
+            call("", 2, lane="osint", tool="crtsh"), call("", dispatch.MAX_RANK + 1, lane="osint", tool="crtsh")]
+    scheduler.add(sub, rows(sub, docs, cost=[30, 60, 90, 120, 150]))
+    items = {i.enq: i for i in scheduler.snapshot().items}
+    assert [items[n].key for n in range(5)] == [0, 0, 1, 2, 2]
+    assert [items[n].rank for n in range(5)] == [dispatch.UNRANKED, dispatch.UNRANKED, 3, 2, dispatch.UNRANKED]
+    assert [(i.cost, i.per_target, i.workers) for i in (items[n] for n in range(5))] == [
+        (30, 2, 6), (60, 2, 6), (90, 2, 6), (120, 2, 6), (150, 2, 6)]
+
+    seen: list[dict[str, Any]] = []
+
+    def key(doc: dict[str, Any]) -> str:
+        seen.append(doc)
+        return "one key"
+
+    monkeypatch.setattr(dispatch, "_key", key)
+    monkeypatch.setattr(dispatch, "_rank", lambda doc: 7 if doc.get("target") == "host-b.test" else 9)
+    again = sched.Scheduler(4, clock)
+    other = submission()
+    again.set_held({other.engagement})
+    again.add(other, rows(other, docs))
+    assert seen == docs
+    built = sorted(again.snapshot().items, key=lambda i: i.enq)
+    assert {i.key for i in built} == {0}
+    assert [i.rank for i in built] == [9, 9, 7, 9, 9]
+
+
+def test_credits_carry_between_ticks(clock):
+    scheduler = sched.Scheduler(1, clock)
+    sub = submission()
+    sub_rows = rows(sub, [call("h1.test"), call("h2.test"), call("h3.test"), call("h4.test")],
+                    cls=["P3", "P3", "P4", "P4"], cost=[300, 30, 30, 60])
+    scheduler.add(sub, sub_rows)
+    # One round pays P3 270 and P4 30 slot-seconds, enough for P4's head alone; P4 is still waiting, so it keeps 0.
+    assert now(scheduler, sub) == 2
+    assert scheduler.snapshot().credits == Credits(p3=270, p4=0)
+    scheduler.took(sub_rows[2].call_id)
+    scheduler.finished(sub_rows[2].call_id)
+    # Carried, P3's 270 needs one more round for its head of 300 where P4 needs two for its 60, so P3 starts and
+    # keeps 240. A tick that started from nothing would run two rounds and start P4's head first.
+    assert now(scheduler, sub) == 0
+    assert scheduler.snapshot().credits == Credits(p3=240, p4=30)
