@@ -21,7 +21,7 @@ import yaml
 
 from knight import audit, findings, parse, report, run, scope
 from knight.verify import web
-from test_findings import APPROVED, ENGAGEMENT, SCAN, VERIFIER, ZAP_JUICE_SHOP, csp_at_root, replay, request_of, scan, verdict
+from test_findings import APPROVED, ENGAGEMENT, SCAN, VERIFIER, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, request_of, scan, verdict
 from test_report import EXAMPLE, HOSTILE, NOTES, keys, refused_call, scan_session_values, signed, verified_csp  # noqa: F401 - fixtures
 from test_run import home  # noqa: F401 - fixture
 from test_zap import CANARIES
@@ -207,39 +207,90 @@ def test_the_coverage_gaps_become_coverage_results_from_chain_entries(home, sign
     assert [r["kind"] for r in finding_results(doc)] == ["fail", "open"] and of(doc, f)["kind"] == "fail"
 
 
-def test_distinct_coverage_gaps_get_distinct_primary_fingerprints(home, signed):
-    # The primary fingerprint of a coverage result held its rule, the scope entry and the names on its
-    # line, so two refusals that differed only in their reasons, or two on different targets the scope does not name,
-    # shared one. It now adds the line's status text, the failure class and the SHA-256 of the reasons and of the raw
-    # target, so each gap is its own; the same gap keeps its fingerprint as more calls join it.
-    def refused():
-        doc = document(signed)
-        return {(r["properties"]["chain_entries"][0]["seq"]): r["partialFingerprints"] for r in coverage_results(doc)
-                if r["ruleId"] == "knight/coverage/refused"}
+def coverage_prints(signed, rule="knight/coverage/refused"):
+    """The fingerprints of each coverage result of `rule` in the document at the head, by the first chain entry it rests on."""
+    return {r["properties"]["chain_entries"][0]["seq"]: r["partialFingerprints"] for r in coverage_results(document(signed)) if r["ruleId"] == rule}
 
-    first = refused_call(reasons=("the first reason",), run_id="r1")
-    second = refused_call(reasons=("the second reason",), run_id="r2")
+
+def coded_call(run_id, reasons, reason_code, status="refused", failure_class=None):
+    """A call the run loop recorded with `status`, its fixed reasons and the code beside them, on the scope's target."""
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test"}
+    sealed.key(ENGAGEMENT)
+    run.write_record(run.Result(status, call, reasons=list(reasons), failure_class=failure_class, reason_code=reason_code), {})
+    return last_call()
+
+
+def test_a_coverage_fingerprint_holds_fixed_identifiers_and_no_free_text(home, signed):
+    # The primary fingerprint of a coverage result held the SHA-256 of its reasons and of the raw
+    # target, and a plain SHA-256 of free text is reversed by guessing: an address in a refusal's reasons was found from
+    # a /16 in under a second. The primary is now made of fixed identifiers only: the rule, the scope entry that covers
+    # the place ("unnamed" when none does), the status text without a chain entry number, the lane, tool and profile,
+    # the failure class and the reason codes. Two gaps that differ only in reason text, or in a target the scope does
+    # not name, share it.
+    first = refused_call(reasons=("the gate refused 169.254.169.254",), run_id="r1")
+    second = refused_call(reasons=("the gate refused 169.254.0.1",), run_id="r2")
     away = refused_call(target="offscope.lab.test", reasons=("not in scope",), run_id="r3")
-    other = refused_call(target="elsewhere.lab.test", reasons=("not in scope",), run_id="r4")
-    prints = refused()
+    other = refused_call(target="203.0.113.9", reasons=("not in scope",), run_id="r4")
+    prints = coverage_prints(signed)
     assert set(prints) == {first["seq"], second["seq"], away["seq"], other["seq"]}
-    primaries = [p["knight/primary/v1"] for p in prints.values()]
-    assert len(set(primaries)) == 4 and all(SHA.fullmatch(p) for p in primaries)
-    # The class fingerprint still groups by rule and scope entry alone.
-    assert prints[first["seq"]]["knight/class/v1"] == prints[second["seq"]]["knight/class/v1"]
-    assert prints[away["seq"]]["knight/class/v1"] == prints[other["seq"]]["knight/class/v1"]
+    assert all(SHA.fullmatch(p) for fp in prints.values() for p in fp.values())
+    # Only the address inside the reasons changes: the same primary.
+    assert prints[first["seq"]] == prints[second["seq"]]
+    # Only the target the scope does not name changes: the same primary, and the result names no place.
+    assert prints[away["seq"]] == prints[other["seq"]]
+    # The scope entry still tells the two pairs apart, as the class fingerprint does.
+    assert prints[first["seq"]]["knight/primary/v1"] != prints[away["seq"]]["knight/primary/v1"]
+    assert prints[first["seq"]]["knight/class/v1"] != prints[away["seq"]]["knight/class/v1"]
     # The same line twice gives the same fingerprints, and a later call with the same reasons joins the line and keeps them.
-    assert refused() == prints
-    refused_call(reasons=("the first reason",), run_id="r5")
-    again = refused()
-    assert again[first["seq"]] == prints[first["seq"]]
-    # A refusal with another failure class on the same target and reasons is another gap.
-    classed = refused_call(reasons=("the first reason",), run_id="r6", failure_class="target_caused")
-    assert refused()[classed["seq"]]["knight/primary/v1"] not in primaries
-    # Each value is a hash: no reason text or off-scope target reaches the document.
-    text = json.dumps(document(signed))
-    for word in ("the first reason", "the second reason", "not in scope", "offscope.lab.test", "elsewhere.lab.test"):
+    assert coverage_prints(signed) == prints
+    refused_call(reasons=("the gate refused 169.254.169.254",), run_id="r5")
+    assert coverage_prints(signed)[first["seq"]] == prints[first["seq"]]
+    base = prints[first["seq"]]["knight/primary/v1"]
+    # Another failure class, reason code, lane, tool or profile on the same target with the same reasons is another gap.
+    others = {
+        "class": refused_call(reasons=("the gate refused 169.254.169.254",), run_id="r6", failure_class="target_caused"),
+        "reason_code": coded_call("r7", ("the gate refused 169.254.169.254 again",), "foreign_addresses"),
+        "lane": refused_call(reasons=("the gate refused 169.254.169.254",), run_id="r8", lane="scout"),
+        "tool": refused_call(reasons=("the gate refused 169.254.169.254",), run_id="r9", tool="nuclei"),
+        "profile": refused_call(reasons=("the gate refused 169.254.169.254",), run_id="r10", profile="full"),
+    }
+    now = coverage_prints(signed)
+    moved = {name: now[e["seq"]]["knight/primary/v1"] for name, e in others.items()}
+    assert base not in moved.values() and len(set(moved.values())) == len(moved), moved
+    # A second reason code on its own line is another gap too.
+    coded = coded_call("r11", ("the gate refused 169.254.169.254 once more",), "parser_refused")
+    assert coverage_prints(signed)[coded["seq"]]["knight/primary/v1"] not in {base, *moved.values()}
+    # No reason text, address or off-scope target reaches the document, as text or as a hash of it.
+    doc = document(signed)
+    text = json.dumps(doc)
+    for word in ("169.254", "not in scope", "offscope.lab.test", "203.0.113.9", "the gate refused"):
         assert word not in text, word
+    for e in (first, second, away, other):
+        for value in (*e["data"]["reasons"], e["data"]["target"], "; ".join(e["data"]["reasons"])):
+            assert hashlib.sha256(value.encode()).hexdigest() not in text, value
+
+
+def test_the_planner_skip_and_osint_status_fingerprints(home, signed):
+    # A planner line's text names the chain entry of its plan, which moves per run, so the same
+    # skip in a later plan keeps its primary; two unfinished OSINT queries that differ only in status are two gaps.
+    def skip(why):
+        return audit.append(ENGAGEMENT, "plan", {"skipped": [{"entry": "juice-shop.lab.test", "why": why}]})
+
+    skip("the crawl of http port 3000 failed 2 times")
+    first = coverage_results(document(signed))
+    skip("the crawl of http port 3000 failed 2 times")
+    second = coverage_results(document(signed))
+    (a,) = [r for r in first if r["ruleId"] == "knight/coverage/planner_skipped"]
+    (b,) = [r for r in second if r["ruleId"] == "knight/coverage/planner_skipped"]
+    assert a["properties"]["chain_entries"] != b["properties"]["chain_entries"]
+    assert a["partialFingerprints"] == b["partialFingerprints"]
+    query = {"source": "crtsh", "subject_kind": "domain", "subject": "example.com", "reasons": ["the source did not answer"], "failure_class": "tool"}
+    failed = audit.append(ENGAGEMENT, "osint_query", {**query, "status": "failed"})
+    halted = audit.append(ENGAGEMENT, "osint_query", {**query, "status": "halted"})
+    prints = coverage_prints(signed, "knight/coverage/osint_unfinished")
+    assert set(prints) == {failed["seq"], halted["seq"]}
+    assert prints[failed["seq"]]["knight/primary/v1"] != prints[halted["seq"]]["knight/primary/v1"]
+    assert prints[failed["seq"]]["knight/class/v1"] == prints[halted["seq"]]["knight/class/v1"]
 
 
 def hostile_mix(signed):
@@ -462,8 +513,8 @@ def test_a_finding_on_a_target_the_scope_does_not_name_raises_and_a_decoy_gets_n
         sarif()._finding_result({**sc, "excluded": ["juice-shop.lab.test"]}, f, "fail", v)
     # The same section 7 lines name the scope target under the signed scope and no place once a decoy entry covers it.
     (seven,) = [s for s in model_of(signed).sections if s.number == 7]
-    named = [r for r in (sarif()._coverage(sc, line) for line in seven.lines) if r is not None and r["kind"] == "open"]
-    hidden = [r for r in (sarif()._coverage(decoy, line) for line in seven.lines) if r is not None and r["kind"] == "open"]
+    named = [r for r in (sarif()._coverage(sc, line, {}) for line in seven.lines) if r is not None and r["kind"] == "open"]
+    hidden = [r for r in (sarif()._coverage(decoy, line, {}) for line in seven.lines) if r is not None and r["kind"] == "open"]
     assert [r["ruleId"] for r in named] == [r["ruleId"] for r in hidden] == ["knight/coverage/refused"]
     assert all("locations" in r for r in named) and not any("locations" in r for r in hidden)
 

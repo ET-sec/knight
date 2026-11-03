@@ -35,13 +35,16 @@ reference and the place (target, scheme, port, method, path, parameter name),
 which is the finding id's key with the engagement left out, so the same
 weakness at the same place matches across runs and engagements; and
 `knight/class/v1` over the rule id and the place without the parameter, for
-grouping. A coverage result's primary fingerprint covers its rule, the scope
-target it names (none when the scope names none), the Knight names on its line
-(lane, tool, profile, failure class), the line's status text, and the SHA-256
-of its reasons and of the raw target or subject, so two gaps that differ only
-in a reason or in a target the scope does not name stay apart; free text
-reaches it only as a hash. Its class fingerprint covers the rule and the scope
-target.
+grouping. A coverage result's primary fingerprint is made of fixed
+identifiers only (`_gap`): its rule, the scope entry that covers its place
+(`UNNAMED` when none does), the line's status text without the chain entry
+number a planner line cites, the Knight names on its line (lane, tool, profile,
+failure class, failure word, OSINT source and subject kind) and the reason codes
+of the chain entries it rests on. No reason text and no raw target, subject or
+skip text goes in, hashed or not, since a SHA-256 of a short free text such as
+an address is reversed by guessing; so two gaps that differ only in reason text,
+or in a target the scope does not name, share a primary fingerprint. Its class
+fingerprint covers the rule and the scope target.
 
 What a result never holds: an evidence excerpt, an attack, a title, a gate or
 failure reason, a verdict reason, a loot handle, a secret the loot detectors
@@ -62,9 +65,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
-from knight import __version__, decision, findings, records, report
+from knight import __version__, audit, decision, findings, records, report
 
 SCHEMA_URI = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json"
 VERSION = "2.1.0"
@@ -103,6 +107,10 @@ COVERAGE_TEXT = {
 # The last cut a path takes before it becomes a location: a query, a fragment or a path parameter can carry a value a
 # target or a session wrote.
 PATH_STOPS = "?#;"
+# The place a coverage result's primary fingerprint names when no scope entry covers it.
+UNNAMED = "unnamed"
+# A reason code as the run loop and the OSINT lane write one (run.PARSER_REFUSED and the rest): a fixed identifier.
+REASON_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 URI_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/!$&'()*+,=:@%")
 
 
@@ -213,24 +221,22 @@ def _finding_result(sc: dict[str, Any], finding: dict[str, Any], kind: str, verd
     return out
 
 
-def _text_sha256(text: str) -> str:
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-def _after(parts: tuple[report.Part, ...], word: str) -> str | None:
-    """The value right after the fixed text `word` on a line, None when the line holds no such value."""
-    for at, part in enumerate(parts[:-1]):
-        nxt = parts[at + 1]
-        if part == word and isinstance(nxt, report.Value):
-            return nxt.text
-    return None
-
-
 def _coverage_rule(name: str) -> dict[str, Any]:
     return {"id": f"knight/coverage/{name}", "name": "".join(w.title() for w in name.split("_")), "shortDescription": {"text": COVERAGE_TEXT[name]}}
 
 
-def _coverage(sc: dict[str, Any], line: report.Line) -> dict[str, Any] | None:
+def _codes(claim: report.Claim, chain: dict[int, Any]) -> list[str]:
+    """The reason codes of the chain entries a line's claim names, sorted, each a fixed identifier (REASON_CODE)."""
+    found = set()
+    for seq, _sha in claim.entries:
+        data = chain.get(seq)
+        code = data.get("reason_code") if isinstance(data, dict) else None
+        if isinstance(code, str) and REASON_CODE.fullmatch(code):
+            found.add(code)
+    return sorted(found)
+
+
+def _coverage(sc: dict[str, Any], line: report.Line, chain: dict[int, Any]) -> dict[str, Any] | None:
     """The coverage result for one section 7 line, None for a line that is not a gap (the heading text, the tester's prose)."""
     first = line.parts[0] if line.parts and isinstance(line.parts[0], str) else ""
     if line.style == "text":
@@ -256,13 +262,12 @@ def _coverage(sc: dict[str, Any], line: report.Line) -> dict[str, Any] | None:
     out: dict[str, Any] = {"ruleId": rule, "kind": kind, "level": "none", "message": {"text": COVERAGE_TEXT[name]}}
     if entry is not None:
         out["locations"] = [{"logicalLocations": [{"fullyQualifiedName": entry, "kind": "resource"}]}]
-    # The primary fingerprint tells apart two gaps that differ only in their status, failure class, reasons or a target the
-    # scope does not name. The reasons and the raw target or subject go in as SHA-256 values, so no free text and no
-    # unnamed host reaches the document; the status text drops the chain entry a planner line cites, which moves per run.
+    # The primary fingerprint holds fixed identifiers only: no reason text and no raw target, subject or skip text, hashed
+    # or not, since a hash of a short free text is reversed by guessing. The names hold the failure class when the entry
+    # records one, and the status text drops the chain entry a planner line cites, which moves per run.
     gap = {
-        "rule": rule, "target": entry, "names": labels, "status": first.split(" at audit chain entry ", 1)[0], "class": _after(line.parts, "class "),
-        "reasons": [_text_sha256(p.text) for p in line.parts if isinstance(p, report.Value) and p.kind == "text"],
-        "place": _text_sha256(hosts[0]) if hosts else None,
+        "rule": rule, "target": UNNAMED if entry is None else entry, "names": labels, "status": first.split(" at audit chain entry ", 1)[0],
+        "reason_codes": _codes(line.claim, chain),
     }
     out["partialFingerprints"] = {PRIMARY: _sha256(gap), CLASS: _sha256({"rule": rule, "target": entry})}
     out["properties"] = {"chain_entries": [{"seq": seq, "hash": sha} for seq, sha in line.claim.entries], "sha256": list(line.claim.sha256)}
@@ -300,7 +305,8 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
     try:
         found = {f["id"]: f for f in findings.collect(model.engagement, seq)}
         life = findings.lifecycle(model.engagement, seq)
-    except (findings.FindingError, records.RecordError) as exc:
+        chain = {e["seq"]: e.get("data") for e in audit.entries(model.engagement) if e["seq"] <= seq}
+    except (findings.FindingError, records.RecordError, audit.AuditError) as exc:
         raise SarifError(str(exc)) from exc
     rules: dict[str, dict[str, Any]] = {}
     out: list[dict[str, Any]] = []
@@ -322,7 +328,7 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         rules.setdefault(rule_id(f), _finding_rule(f))
         out.append(_finding_result(verified_scope, f, "open", verdicts[-1]))
     for line in _section(model, 7).lines:
-        result = _coverage(verified_scope, line)
+        result = _coverage(verified_scope, line, chain)
         if result is not None:
             name = result["ruleId"].removeprefix("knight/coverage/")
             rules.setdefault(result["ruleId"], _coverage_rule(name))
