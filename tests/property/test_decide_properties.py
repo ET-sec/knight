@@ -220,9 +220,10 @@ def test_the_head_of_p4_starts_within_its_cost_over_its_share_plus_the_next_free
     slots, items, run = case
     head = next(it for it in items if it.priority_class == "P4")
     began, _ = simulate(slots, items, run, head.call_id)
-    # The design's bound: the head's expected slot-seconds over P4's share of the slots, plus the time for a busy slot
-    # to free. decide() counts whole calls, and each slot busy when the P4 calls arrive frees once before it counts
-    # toward the share, so the second term is the time until every slot busy then has freed once.
+    # The design's bound (system-design.md section 9.5, dated note 2026-11-03): the head's expected slot-seconds over
+    # P4's share of the slots, plus the time until every busy slot has freed once. decide() counts whole calls, and
+    # under deficit round robin P4 may have no credit ready when the first slot frees, so one full turn of the slots
+    # busy when the P4 calls arrive is the worst case.
     busy = max((r.ends_at for r in run), default=0.0)
     assert began <= price(head) / (P4_SHARE * slots) + busy
 
