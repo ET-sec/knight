@@ -43,8 +43,10 @@ held, and nothing of it is recorded, until the held set handed to `set_held` let
 A deferral is recorded only when a call's reason differs from the reason last recorded for it, which starts as its
 row's `wait_reason`, and the recorder sets that row's `wait_reason` after it writes the entry, and clears it
 after it writes a dispatch. Each entry is one chain
-append, so a tick records the deferrals of the first `DEFER_WINDOW` waiting calls in decide()'s order, those nearest
-to starting, and no more: the reason of a call further back is recorded once it comes that near.
+append, so a tick writes at most `DEFER_WINDOW` deferral entries: those of the first waiting calls in decide()'s
+order whose reason changed, those nearest to starting. A call whose reason did not change, or whose engagement is held
+for an unwritten record, writes nothing and takes no place among them. The changed reason of a call further back is
+written on a later tick.
 
 The scheduler has one lock and one condition and starts no thread of its own (the workers that ask it drive it). It
 writes nothing itself: not the chain, not queue.db, not a file; the recorder does, on its own thread, while the
@@ -74,7 +76,7 @@ HOLD_SECONDS: float = 0.1
 # How often, on the scheduler's clock, a waiting worker runs a tick while any call waits.
 CLOCK_SECONDS: float = 1
 SCHEDULER_KEYS = ("slots",)
-# How many of a tick's deferrals, first in decide()'s order, may be recorded on that tick.
+# How many deferral entries a tick may write: those of the first calls in decide()'s order whose reason changed.
 DEFER_WINDOW = 16
 
 
@@ -389,12 +391,18 @@ class Scheduler:
             # The recorder cleared the row's reason; a call that waits again has its reason recorded afresh.
             self._reasons[start.call_id] = None
             started.append(start)
-        for deferral in decision.defers[:DEFER_WINDOW]:
+        tried = 0
+        for deferral in decision.defers:
+            if tried == DEFER_WINDOW:
+                break
             if self._reasons.get(deferral.call_id) == deferral.reason:
                 continue
             engagement = self._engagement_of(deferral.call_id)
             if engagement in self._unwritten:
                 continue
+            # Only a deferral that would be written takes a place in the window, so calls whose reason has not
+            # changed, such as those of a held engagement, cannot keep a later call's reason from being written.
+            tried += 1
             try:
                 recorder.defer(engagement, deferral, frame())
             except Exception as exc:  # noqa: BLE001 - a deferral not recorded holds its engagement as a start does

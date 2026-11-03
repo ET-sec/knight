@@ -173,16 +173,39 @@ def test_a_deferral_is_written_only_when_the_reason_changes(service):
 
 def test_only_the_first_deferrals_of_a_tick_are_written(service):
     # A deferral costs one chain entry, so a tick writes those of the calls nearest to starting and no more.
-    sub, queued = admitted(service, sched.DEFER_WINDOW + 10, targets=tuple(f"h{i}.example.test" for i in range(40)))
+    window = sched.DEFER_WINDOW
+    sub, queued = admitted(service, 2 * window + 10, targets=tuple(f"h{i}.example.test" for i in range(60)))
     scheduler, _ = recording(service, 1)
     scheduler.add(sub, queued)
     order = [r.call_id for r in queued]
-    assert [d["call_id"] for d in scheds(op="defer")] == order[1:1 + sched.DEFER_WINDOW]
+    assert [d["call_id"] for d in scheds(op="defer")] == order[1:1 + window]
     n = now(scheduler, sub)
+    assert n == 0
+    # took() runs one tick. The calls already written keep their reason and write nothing, so the window takes the
+    # next calls whose reason changed, and no more.
     scheduler.took(order[n])
+    assert [d["call_id"] for d in scheds(op="defer")][window:] == order[1 + window:1 + 2 * window]
+    # finished() runs the next tick, which writes the rest.
     scheduler.finished(order[n])
-    # The next call starts, and the window takes in one more call.
-    assert [d["call_id"] for d in scheds(op="defer")][sched.DEFER_WINDOW:] == [order[1 + sched.DEFER_WINDOW]]
+    assert [d["call_id"] for d in scheds(op="defer")][2 * window:] == order[1 + 2 * window:]
+
+
+def test_a_held_engagement_whose_reasons_are_unchanged_leaves_the_window_to_a_call_whose_reason_changed(service):
+    # Twenty calls of a held engagement come first in order, each already recorded as held. Their deferrals write
+    # nothing, so they take no place in the window, and the later call of another engagement has its reason written.
+    held_sub, held = admitted(service, sched.DEFER_WINDOW + 4)
+    other, beside = admitted(service, 2, engagement="eng-other")
+    scheduler, unwritten = recording(service, 1)
+    scheduler.set_held({ENG})
+    scheduler.add(held_sub, [dataclasses.replace(r, wait_reason=decide.HELD) for r in held])
+    assert scheds(op="defer") == []
+    scheduler.add(other, beside)
+    assert [(d["call_id"], d["reason"]) for d in scheds("eng-other", op="defer")] == [(beside[1].call_id, "capacity")]
+    assert scheds(op="defer") == [] and unwritten.seen == []
+    n = now(scheduler, other)
+    assert n == 0
+    scheduler.took(beside[0].call_id)
+    scheduler.finished(beside[0].call_id)
 
 
 def test_a_dispatch_whose_record_cannot_be_written_starts_no_call_and_holds_the_engagement(service, monkeypatch,
