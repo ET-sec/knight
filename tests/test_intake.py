@@ -345,3 +345,102 @@ def test_a_client_that_is_not_the_operator_reads_fixed_text_and_the_detail_goes_
 CODES = ("bad_request", "request_too_many", "rootful_not_allowed", "path_not_absolute", "shape", "needs_reader",
          "closed", "halted", "window_closed", "file_refused", "scope_unrecorded", "scope_invalid", "config_invalid",
          "queue_cap", "chain_unwritten", "wrong_socket", "stopping", "knightd_error", "verb_not_allowed")
+
+
+# --- A peer that cannot be read, the xucred knightd reads, and what the client sends to -------
+
+
+@pytest.mark.parametrize("error", [tokens.TokenError("the drill's peer cannot be read"),
+                                   OSError("the drill's peer cannot be read")])
+@pytest.mark.usefixtures("short_home")
+def test_a_peer_that_cannot_be_read_is_refused_before_a_byte_is_read(monkeypatch, error):
+    read: list[int] = []
+    real = intake.receive
+    monkeypatch.setattr(intake, "receive", lambda *a, **k: read.append(1) or real(*a, **k))
+
+    def unreadable(sock):
+        raise error
+
+    monkeypatch.setattr(tokens, "peer", unreadable)
+    with kf.running() as daemon:
+        with kf.connected() as sock:
+            found = kf.answer(sock)
+        assert refused(found) == ["peer"] and "the drill's peer cannot be read" in found["refused"][0]["reason"]
+        assert daemon.commit.unfinished_engagements() == []
+    assert read == []
+
+
+class Credentials:
+    """A socket whose kernel answers LOCAL_PEERCRED with `cred` and LOCAL_PEERPID with `pid`, as macOS does."""
+
+    def __init__(self, cred: bytes, pid: int) -> None:
+        self.cred = cred
+        self.pid = pid
+        self.asked: list[tuple[int, int, int]] = []
+
+    def getsockopt(self, level: int, option: int, size: int) -> bytes:
+        self.asked.append((level, option, size))
+        return self.cred if option == tokens.LOCAL_PEERCRED else struct.pack("=i", self.pid)
+
+
+def xucred(version: int, uid: int) -> bytes:
+    """A whole struct xucred: its version, its uid, one group, and room for the rest of its 16 groups."""
+    head = tokens.XUCRED.pack(version, uid, 1)
+    return head + bytes(tokens.XUCRED_SIZE - len(head))
+
+
+def test_the_peer_on_macos_is_the_uid_and_the_version_the_xucred_holds(monkeypatch):
+    monkeypatch.setattr(tokens.sys, "platform", "darwin")
+    other = os.geteuid() + 1
+    sock = Credentials(xucred(tokens.XUCRED_VERSION, other), 4242)
+    assert tokens.peer(sock) == (other, 4242)  # type: ignore[arg-type]
+    assert sock.asked == [(tokens.SOL_LOCAL, tokens.LOCAL_PEERCRED, tokens.XUCRED_SIZE),
+                          (tokens.SOL_LOCAL, tokens.LOCAL_PEERPID, 4)]
+    with pytest.raises(tokens.TokenError, match="xucred version 1"):
+        tokens.peer(Credentials(xucred(1, os.geteuid()), 4242))  # type: ignore[arg-type]
+    with pytest.raises(tokens.TokenError, match="8 bytes"):
+        tokens.peer(Credentials(xucred(tokens.XUCRED_VERSION, os.geteuid())[:8], 4242))  # type: ignore[arg-type]
+
+
+@pytest.mark.usefixtures("short_home")
+def test_the_client_sends_nothing_to_a_server_of_another_user_with_the_right_pid(monkeypatch):
+    folder = knightd.run_dir()
+    held = knightd.lock(folder)
+    token = tokens.Tokens(1, folder)
+    places = [folder / intake.INTAKE_SOCKET]
+    bound = list(zip(intake.bind_sockets(places), places, strict=True))
+    listener = bound[0][0]
+    try:
+        monkeypatch.setattr(intake, "HUNG_SECONDS", 0.5)
+        # The pid is the lock holder's, this process; the user is another.
+        monkeypatch.setattr(tokens, "peer", lambda sock: (os.geteuid() + 1, os.getpid()))
+        with pytest.raises(intake.ClientError, match=f"user id {os.geteuid() + 1}.*nothing was sent"):
+            intake.Client(folder).ask(intake.INTAKE_SOCKET, {"verb": "submit", "calls": []}, operator=True)
+        listener.settimeout(5)
+        conn, _ = listener.accept()
+        try:
+            conn.settimeout(5)
+            assert conn.recv(1 << 16) == b""
+        finally:
+            conn.close()
+    finally:
+        intake.close_sockets(bound)
+        token.forget()
+        held.release()
+
+
+@pytest.mark.usefixtures("short_home")
+def test_the_client_reads_no_operator_token_other_users_can_read():
+    folder = knightd.run_dir()
+    token = tokens.Tokens(1, folder)
+    try:
+        client = intake.Client(folder)
+        assert client.operator_token() == token.operator
+        os.chmod(folder / tokens.TOKEN_FILE, 0o640)
+        with pytest.raises(intake.ClientError, match="only this user can read"):
+            client.operator_token()
+        os.chmod(folder / tokens.TOKEN_FILE, 0o604)
+        with pytest.raises(intake.ClientError, match="only this user can read"):
+            client.operator_token()
+    finally:
+        token.forget()
