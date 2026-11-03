@@ -419,3 +419,40 @@ def test_only_the_commit_thread_writes_the_journal(service, monkeypatch):
     assert errors == [] and unwritten.seen == []
     assert {"write_private", "append", "set_wait", "write"} <= set(seen)
     assert all(names == {commitsvc.THREAD} for names in seen.values()), seen
+
+
+def test_replay_refuses_a_journal_file_that_is_a_fifo_or_too_large_without_reading_it_whole(tmp_path):
+    # Failed before its change, as the read of a FIFO blocked for good and
+    # an oversized file was read and uncompressed whole.
+    where = tmp_path / "sched"
+    where.mkdir(mode=0o700)
+    fifo = "a" * 64
+    os.mkfifo(where / f"{fifo}.frame", 0o600)
+    found: list[BaseException] = []
+
+    def read() -> None:
+        try:
+            schedjournal.recorded(fifo, where)
+        except BaseException as exc:  # noqa: BLE001 - the test reads what was raised
+            found.append(exc)
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(2)
+    if reader.is_alive():
+        # Let the blocked open go, so the thread ends.
+        os.close(os.open(where / f"{fifo}.frame", os.O_WRONLY | os.O_NONBLOCK))
+        reader.join(2)
+        pytest.fail("the read of a FIFO in the journal blocked")
+    assert isinstance(found[0], schedjournal.JournalError) and "not a regular file" in str(found[0])
+    # A file over the size a journal file may take is refused before it is read.
+    big = "b" * 64
+    with open(where / f"{big}.frame", "wb") as handle:
+        handle.truncate(schedjournal.MAX_PACKED + 1)
+    with pytest.raises(schedjournal.JournalError, match="over the"):
+        schedjournal.recorded(big, where)
+    # A small file that uncompresses past the limit is refused once the limit is reached.
+    bomb = "c" * 64
+    (where / f"{bomb}.frame").write_bytes(zlib.compress(b"0" * (schedjournal.MAX_DATA + 1), 9))
+    with pytest.raises(schedjournal.JournalError, match="uncompresses to more than"):
+        schedjournal.recorded(bomb, where)

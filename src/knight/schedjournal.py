@@ -29,7 +29,9 @@ encrypts it: it holds no target.
 `recorded` reads a frame back for `knight sched replay`: it checks the frame's bytes against the hash the entry
 names, then each block's against the hash the frame names, and rebuilds the `decide.Snapshot` and `now` the tick
 used. It reads only; it never makes the folder, and a frame or block that is missing, unreadable or changed raises
-JournalError naming it.
+JournalError naming it. Unreadable takes in a file that is not a regular file this user owns, such as a FIFO, which is
+opened without blocking, and one past `MAX_PACKED` bytes on disk or `MAX_DATA` uncompressed, which is never read or
+uncompressed whole.
 """
 
 from __future__ import annotations
@@ -52,6 +54,12 @@ FORMAT = 1
 FOLDER = "sched"
 BLOCK = ".block"
 FRAME = ".frame"
+# The most bytes a journal file may take on disk and once uncompressed. A block of admission's largest submission
+# (admission.MAX_CALLS calls) takes about 1 MiB uncompressed; a file past either limit is refused unread.
+MAX_PACKED = 1 << 25
+MAX_DATA = 1 << 25
+# How a journal file is opened to be read: as admission.OPEN_FLAGS opens a file a request names.
+OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 
 
 class JournalError(Exception):
@@ -131,17 +139,41 @@ def _owner_only(path: Path) -> None:
                            f"mode {stat.filemode(found.st_mode)} and owner uid {found.st_uid}")
 
 
-def _unpacked(path: Path) -> bytes | None:
-    """What the file at `path` holds once uncompressed, or None when it cannot be read as a journal file."""
+def _unpacked(path: Path) -> bytes:
+    """What the file at `path` holds once uncompressed. Raise JournalError saying why it cannot be read as a journal
+    file: it cannot be opened, it is not a regular file this user owns, it takes more than MAX_PACKED bytes, or it is
+    not one zlib stream of at most MAX_DATA bytes. It is opened without blocking and without following a link, and
+    looked at before it is read, so a FIFO or a device never holds the read; no more than the limits is read or
+    uncompressed."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        return None
+        fd = os.open(path, OPEN_FLAGS)
+    except OSError as exc:
+        raise JournalError(f"it cannot be opened ({exc.strerror or exc})") from exc
     try:
-        with os.fdopen(fd, "rb") as handle:
-            return zlib.decompress(handle.read())
-    except (OSError, zlib.error):
-        return None
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid():
+            raise JournalError("it is not a regular file this user owns")
+        if found.st_size > MAX_PACKED:
+            raise JournalError(f"it takes {found.st_size} bytes, over the {MAX_PACKED} a journal file may take")
+        packed = b""
+        while len(packed) <= MAX_PACKED:
+            more = os.read(fd, MAX_PACKED + 1 - len(packed))
+            if not more:
+                break
+            packed += more
+        if len(packed) > MAX_PACKED:
+            raise JournalError(f"it grew past the {MAX_PACKED} bytes a journal file may take while it was read")
+        unpack = zlib.decompressobj()
+        data = unpack.decompress(packed, MAX_DATA + 1)
+        if len(data) > MAX_DATA:
+            raise JournalError(f"it uncompresses to more than the {MAX_DATA} bytes a journal file may hold")
+        if not unpack.eof or unpack.unused_data:
+            raise JournalError("it is not one whole zlib stream")
+        return data
+    except (OSError, zlib.error) as exc:
+        raise JournalError(f"{type(exc).__name__}: {exc}") from exc
+    finally:
+        os.close(fd)
 
 
 class Journal:
@@ -171,7 +203,11 @@ class Journal:
         try:
             paths.write_private(path, packed)
         except FileExistsError:
-            if _unpacked(path) != data:
+            try:
+                same = _unpacked(path) == data
+            except JournalError:
+                same = False
+            if not same:
                 paths.replace_private(path, packed)
         self._written.add(name)
 
@@ -197,9 +233,10 @@ def _read(where: Path, sha: Any, suffix: str, what: str) -> Any:
     path = where / (sha + suffix)
     if not os.path.lexists(path):
         raise JournalError(f"the {what} {sha} is not in the scheduler journal at {where}")
-    data = _unpacked(path)
-    if data is None:
-        raise JournalError(f"the {what} {sha} in the scheduler journal cannot be read")
+    try:
+        data = _unpacked(path)
+    except JournalError as exc:
+        raise JournalError(f"the {what} {sha} in the scheduler journal cannot be read: {exc}") from exc
     found = digest(data)
     if found != sha:
         raise JournalError(f"the {what} {sha} does not match its recorded hash: its bytes hash to {found}")
