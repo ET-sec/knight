@@ -2,7 +2,7 @@
 
 Status: built for milestone M3 as `knight report render`, `lint` and `sign`, tested by the unit suite (`tests/test_report.py`, `tests/test_report_lint.py`); the live exit test, `tests/test_m3_exit.py` `test_a_lab_report_lints`, runs in the continuous integration (CI) `lab` job. The code is `src/knight/report.py`, whose module docstring holds the full rules.
 
-Acronyms: Secure Hash Algorithm 256 (SHA-256), JavaScript Object Notation (JSON), open source intelligence (OSINT), Uniform Resource Locator (URL), HyperText Markup Language (HTML), Portable Document Format (PDF), Content Security Policy (CSP), Zed Attack Proxy (ZAP), YAML Ain't Markup Language (YAML).
+Acronyms: Secure Hash Algorithm 256 (SHA-256), JavaScript Object Notation (JSON), open source intelligence (OSINT), Uniform Resource Locator (URL), HyperText Markup Language (HTML), Portable Document Format (PDF), Content Security Policy (CSP), Zed Attack Proxy (ZAP), YAML Ain't Markup Language (YAML), Static Analysis Results Interchange Format (SARIF).
 
 Knight writes the findings report from the engagement's audit chain and the run records, OSINT records and evidence the chain vouches for, and from nothing else. A report is pinned at one chain entry, its head: later scans and verdicts change nothing in it, and the same head, scope, notes file, renderer, tool catalog risk classes and verifier criteria table give the same bytes. The last two come from the tree rather than the chain, and step 3 below explains how lint names a change to either. The report never reads the clock; every time it shows is a chain entry's. Its sections follow the [findings report template](../templates/findings-report.md).
 
@@ -109,9 +109,13 @@ Tests: `test_sign_records_report_signed_with_both_hashes_and_the_set`, `test_sig
 - Report files stay plaintext and owner only under `$KNIGHT_HOME/reports/<engagement>/`, by design for now ([decision 0033](decisions/0033-legal-hold-close-and-backups.md), [LIMITATIONS.md](../LIMITATIONS.md)). `knight engagement close` leaves them and names the folder, and sealing reports is not yet scheduled. A copy written with `-o` is the owner's to protect.
 - Any change to the rendered bytes takes a new renderer version, and the old renderer stays so older reports still lint.
 
+## SARIF export
+
+`knight report sarif` and `knight ci` write the same findings and coverage this report holds as a SARIF 2.1.0<!--fact:sarif_version--> document, built from the full model at one head by `sarif.document` ([ci.md](ci.md)). A finding section 4 lists is a `fail` result at a level by ZAP's risk, a candidate whose latest verdict is inconclusive is an `open` result, and each fact line and by-design row of section 7 is an `open` or `notApplicable` coverage result carrying the chain entries its claim names; dropped findings, other candidates and the tester's own rows are left out. The document holds metadata and hashes only: Knight's own rule ids, fixed messages, the scope target and a path cut before any query or loot handle, fingerprints, and the record, evidence and chain entry hashes, never an evidence excerpt, an attack, a title, a reason, a loot handle or the tester's prose. Writing it appends nothing to the chain and changes no rendered report or signature.
+
 ## HTML and PDF, named and not built
 
-Markdown is the only output today. The two formats below are a plan, with no code behind them:
+Markdown is the only rendered format today. The two formats below are a plan, with no code behind them:
 
 - **HTML.** An `output.html` encoder escaping `& < > " '` and the characters `terminal` escapes, rendered from the same model and never by converting the Markdown, so no Markdown engine sees target text. A CSP meta element of `default-src 'none'; style-src 'unsafe-inline'`, no script and no remote font or image; links only to the evidence index anchors; claims as `data-claim` attributes, so lint's re-render compares the same model output; and one more format value in `report_rendered`.
 - **PDF.** Made from the HTML by a renderer pinned by digest in a container with no network (headless Chromium or WeasyPrint), as PDF/A for retention, with the source HTML's SHA-256 in the PDF metadata. Lint and the signature stay on the source bytes; a signature inside the PDF is a later choice. The renderer needs a catalog entry and an image, as every other tool does.

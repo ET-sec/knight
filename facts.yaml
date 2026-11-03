@@ -338,6 +338,21 @@ facts:
     untagged:
       - 'BSD 3-Clause license, version (\d[\d.]*\d)'
 
+  # Continuous integration mode and its SARIF export (docs/ci.md)
+  sarif_version:
+    # The SARIF version knight ci and knight report sarif write.
+    format: version
+    source: {python: src/knight/sarif.py, name: VERSION}
+    copies:
+      - {file: src/knight/sarif.py, regex: 'sarif/v(\d+\.\d+\.\d+)/'}
+      - {file: src/knight/cli.py, regex: 'as a SARIF (\d+\.\d+\.\d+) file'}
+    untagged:
+      - 'SARIF (\d+\.\d+\.\d+)'
+  ci_fail_on_default:
+    # The lowest ZAP risk of a verified finding that makes knight ci exit 2 when --fail-on is not given.
+    format: word
+    source: {python: src/knight/ci.py, name: DEFAULT_FAIL_ON}
+
   # Images and versions
   nmap_version:
     format: version

@@ -99,6 +99,8 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `replay_body_cap_mib` | 1 | `replay/replay.py` `MAX_BODY` |
 | `replay_send_seconds` | 20 | `replay/replay.py` `DEADLINE_SECONDS` |
 | `scrapling_version` | 0.4.15 | `crawler/requirements.in` |
+| `sarif_version` | 2.1.0 | `src/knight/sarif.py` `VERSION` |
+| `ci_fail_on_default` | high | `src/knight/ci.py` `DEFAULT_FAIL_ON` |
 | `nmap_version` | 7.993 | `profiles/scout/nmap.yaml` `version` |
 | `naabu_version` | 2.7.0 | `profiles/scout/naabu.yaml` `version` |
 | `zap_addons` | eleven | `zap/harden.py` `ADDONS` |
