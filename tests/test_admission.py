@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import UTC, datetime
 from typing import Any
 
@@ -345,3 +346,23 @@ def test_closed_and_halted_are_checked_before_the_scope_is_verified(service, tmp
     found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
     assert codes(found) == ["closed"] and asked == []
     assert passkey.pinned(kf.ENGAGEMENT) is None and stored() == []
+
+
+def test_a_batch_key_or_signature_that_is_not_a_regular_file_of_this_user_is_refused_unread(service, signed, tmp_path):
+    # A batch path is checked at admission, though only the pump reads it: a FIFO there would hang the pump.
+    fifo = tmp_path / "plan.json"
+    os.mkfifo(fifo, 0o600)
+    found = admission.submit({**request(signed, kf.calls(2)), "batch": str(fifo)}, CLIENT, service)
+    assert codes(found) == ["file_refused"] and str(fifo) in found["refused"][0]["reason"]
+    # The public key, and the signature verify reads beside the scope, are held to the same rule.
+    key = tmp_path / "linked.pub"
+    key.symlink_to(signed[1])
+    found = admission.submit({**request(signed, kf.calls(2)), "pub": str(key)}, CLIENT, service)
+    assert codes(found) == ["file_refused"]
+    sig = scope.signature_path(signed[0])
+    real = tmp_path / "real.sig"
+    sig.rename(real)
+    sig.symlink_to(real)
+    found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+    assert codes(found) == ["file_refused"] and str(sig) in found["refused"][0]["reason"]
+    assert stored() == [] and sched() == []

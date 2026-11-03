@@ -12,11 +12,15 @@
    `run.execute` as the call's approval, as `knight run --calls` does.
 3. A call whose profile replays a finding (`needs_reader`): its finding is sealed, and knightd holds no passphrase.
 4. The engagement: closed (`closed`) or halted (`halted`), then the signed window (`window_closed`).
-5. The scope: `scope.verify` on the paths sent, read only, and the scope names the calls' engagement
+5. The files (`file_refused`): before anything reads the scope, its signature and passkey files, the public key or
+   the batch approval, each must be a regular file owned by this user, opened without following a symlink and without
+   waiting, and no larger than its cap (`file_problem`). A FIFO, a device, a symlink or another user's file is never
+   read, so it cannot hang the intake or the pump. The batch approval is checked here though only the pump reads it.
+6. The scope: `scope.verify` on the paths sent, read only, and the scope names the calls' engagement
    (`scope_invalid`). A scope that verifies and still needs its passkey pin, its fresh engagement note or its
    passkey settings written is `scope_unrecorded`: knightd writes none of them, and the refusal names the
    foreground command that does, `knight scope verify`.
-6. The engagement's queue cap (`queue_cap`): its unfinished calls and these past `queue_cap()`. The commit service
+7. The engagement's queue cap (`queue_cap`): its unfinished calls and these past `queue_cap()`. The commit service
    checks it again inside the transaction that inserts the rows, so two submissions cannot pass it together.
 
 The cap is `QUEUE_CAP`, which `knight.toml` `[queue] cap` sets to a whole number from 1 to `QUEUE_CAP_MAX`; an unknown
@@ -36,7 +40,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import secrets
+import stat
 import tomllib
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -58,6 +64,15 @@ MAX_NAMED = 50
 HARNESS_FIELDS = ("resolved_address", "planned", "egress_port", "replay_of", *gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
 DROPPED = (*HARNESS_FIELDS, "call_id")
 REQUEST_KEYS = {"scope", "pub", "batch", "workers", "per_target", "allow_rootful", "calls"}
+FILE_REFUSED = "file_refused"
+# The most knightd reads of a scope, its signature, its passkey signature or a public key: 256 KiB (kibibytes). The
+# largest real scope, examples/scope/lab.yaml, is 1,730 bytes, so a scope a hundred times its size still fits.
+SCOPE_FILE_MAX = 256 * 1024
+# The most knightd reads of a batch approval: 16 MiB (mebibytes), the intake's largest request. A batch approval for
+# MAX_CALLS calls, at about 340 bytes a call, is about 3.4 MB, under a quarter of it.
+BATCH_FILE_MAX = 16 * 1024 * 1024
+# How knightd opens a file to check it: never through a symlink, never waiting on a FIFO, never taking a terminal.
+OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 
 
 class AdmissionError(Exception):
@@ -137,6 +152,49 @@ def replays(call: dict[str, Any], seen: dict[tuple[Any, Any, Any], bool]) -> boo
     return seen[key]
 
 
+def file_problem(path: Path, cap: int) -> str | None:
+    """Why knightd will not read `path`, or None when it is a regular file of this user no larger than `cap` bytes, or
+    is not there (whatever reads it then refuses it by name). The path is looked at without following its last part,
+    then opened with OPEN_FLAGS and looked at again, so a file swapped between the two is refused too. A swap after
+    this check and before the read is left to the user who owns both."""
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"{path} cannot be looked at: {exc.strerror}"
+    if not stat.S_ISREG(before.st_mode):
+        return f"{path} is not a regular file, and knightd reads only regular files"
+    try:
+        fd = os.open(path, OPEN_FLAGS)
+    except OSError as exc:
+        return f"{path} cannot be opened without following a link or waiting: {exc.strerror}"
+    try:
+        found = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if (found.st_dev, found.st_ino) != (before.st_dev, before.st_ino) or not stat.S_ISREG(found.st_mode):
+        return f"{path} changed while knightd looked at it"
+    if found.st_uid != os.geteuid():
+        return f"{path} is owned by user {found.st_uid}, and knightd reads only files of user {os.geteuid()}"
+    if found.st_size > cap:
+        return f"{path} holds {found.st_size} bytes, and knightd reads at most {cap}"
+    return None
+
+
+def files_problem(scope_path: Path, pub_path: Path, batch_path: Path | None) -> str | None:
+    """The first of the files a submission names that knightd will not read, and why; None when it may read them all."""
+    named: list[tuple[Path, int]] = [(scope_path, SCOPE_FILE_MAX), (scope.signature_path(scope_path), SCOPE_FILE_MAX),
+                                     (scope.passkey_path(scope_path), SCOPE_FILE_MAX), (pub_path, SCOPE_FILE_MAX)]
+    if batch_path is not None:
+        named.append((batch_path, BATCH_FILE_MAX))
+    for path, cap in named:
+        why = file_problem(path, cap)
+        if why is not None:
+            return why
+    return None
+
+
 def _stamp(value: object) -> datetime:
     return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
 
@@ -166,6 +224,7 @@ class Check:
         self.verified: dict[str, Any] | None = None
         self.scope_error: str | None = None
         self.unrecorded: str | None = None
+        self.file_error: str | None = None
         self.sha = payload_sha256([])
 
     def answer(self, refusals: list[Refusal]) -> dict[str, Any]:
@@ -202,7 +261,7 @@ class Check:
         located = self._paths(req)
         if isinstance(located, Refusal):
             return located
-        self._verify(*located)
+        self._verify(*located, Path(req["batch"]) if req.get("batch") is not None else None)
         unknown = sorted(set(req) - REQUEST_KEYS)
         if req.get("allow_rootful") not in (None, False):
             return Refusal("rootful_not_allowed", "knightd runs no call with --allow-rootful; run it in the foreground "
@@ -239,11 +298,14 @@ class Check:
                                "it is relative to; send absolute paths")
         return Path(req["scope"]), Path(req["pub"])
 
-    def _verify(self, scope_path: Path, pub_path: Path) -> None:
-        """Verify the scope read only, once closed is known not to stop it. A closed engagement takes no entry, so its
-        scope is not read; a halted one is refused `halted` whatever its scope says, and its scope is still verified,
-        read only, so that refusal may go in the chain it verified for."""
+    def _verify(self, scope_path: Path, pub_path: Path, batch_path: Path | None) -> None:
+        """Verify the scope read only, once closed is known not to stop it and every file it names may be read. A closed
+        engagement takes no entry, so its scope is not read; a halted one is refused `halted` whatever its scope says,
+        and its scope is still verified, read only, so that refusal may go in the chain it verified for."""
         if self.engagement is not None and self._closed(self.engagement):
+            return
+        self.file_error = files_problem(scope_path, pub_path, batch_path)
+        if self.file_error is not None:
             return
         try:
             self.verified = scope.verify(scope_path, pub_path, read_only=True)
@@ -292,6 +354,8 @@ class Check:
         return None
 
     def scope_refusal(self, engagement: str) -> Refusal | None:
+        if self.file_error is not None:
+            return Refusal(FILE_REFUSED, self.file_error)
         if self.unrecorded is not None:
             return Refusal("scope_unrecorded", f"{self.unrecorded}; knightd verifies scopes read only, so submit again "
                            "once it is recorded")

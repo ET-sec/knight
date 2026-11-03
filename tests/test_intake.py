@@ -13,15 +13,17 @@ from __future__ import annotations
 
 import fcntl
 import os
+import shutil
 import socket
 import stat
 import struct
+import time
 from pathlib import Path
 
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, intake, knightd, paths, queuestore, tokens
+from knight import admission, intake, knightd, paths, queuestore, run, scope, tokens
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
@@ -252,3 +254,65 @@ def test_a_stopping_knightd_refuses_a_submission(tmp_path):
         found = kf.ask(kf.submit(signed, kf.calls(2), kf.operator_token()))
         assert refused(found) == ["stopping"] and found["admitted"] == []
         assert daemon.commit.unfinished_engagements() == []
+
+
+def _release(fifo: Path) -> None:
+    """Open the FIFO (first in, first out special file) for writing and close it, so a reader waiting on it reads an
+    end of file; nothing happens when no reader waits."""
+    try:
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    os.close(fd)
+
+
+def _not_a_file_of_this_user(kind: str, folder: Path, monkeypatch) -> tuple[Path, Path]:
+    """A scope and its key, the scope a FIFO, a symlink, a file of another owner, or past knightd's size cap."""
+    good = kf.signed_scope(folder / "good")
+    if kind == "fifo":
+        fifo = folder / "lab.yaml"
+        os.mkfifo(fifo, 0o600)
+        shutil.copy(scope.signature_path(good[0]), scope.signature_path(fifo))
+        return fifo, good[1]
+    if kind == "symlink":
+        link = folder / "lab.yaml"
+        link.symlink_to(good[0])
+        shutil.copy(scope.signature_path(good[0]), scope.signature_path(link))
+        return link, good[1]
+    if kind == "oversize":
+        # Comment lines leave the signed document as it was, so only the size is wrong: 300,000 bytes of them.
+        with good[0].open("a", encoding="utf-8") as out:
+            out.write("# padding\n" * 30_000)
+        return good
+    theirs = os.stat(good[0])
+    real_lstat, real_fstat = os.lstat, os.fstat
+
+    def other_owner(found: os.stat_result) -> os.stat_result:
+        if (found.st_dev, found.st_ino) != (theirs.st_dev, theirs.st_ino):
+            return found
+        fields = list(found[:10])
+        fields[4] = os.geteuid() + 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "lstat", lambda path, *a, **k: other_owner(real_lstat(path, *a, **k)))
+    monkeypatch.setattr(os, "fstat", lambda fd: other_owner(real_fstat(fd)))
+    return good
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "other_owner", "oversize"])
+@pytest.mark.usefixtures("short_home")
+def test_a_scope_that_is_not_a_regular_file_of_this_user_within_the_cap_is_refused_quickly(kind, tmp_path, monkeypatch):
+    (tmp_path / "good").mkdir()
+    signed = _not_a_file_of_this_user(kind, tmp_path, monkeypatch)
+    # Whatever is admitted runs nothing.
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: run.Result("refused", dict(c), reasons=["stub"]))
+    with kf.running():
+        try:
+            began = time.monotonic()
+            found = kf.ask(kf.submit(signed, kf.calls(2), kf.operator_token()), timeout=10)
+            assert refused(found) == ["file_refused"] and found["admitted"] == []
+            assert time.monotonic() - began < 5
+            # The intake still answers.
+            assert refused(kf.ask(kf.submit(signed, [], kf.operator_token()), timeout=10)) != []
+        finally:
+            _release(tmp_path / "lab.yaml")

@@ -14,7 +14,9 @@ in its test, which waits for the calls it was running; every client socket is cl
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import shutil
 import threading
 import time
 from collections.abc import Callable
@@ -24,7 +26,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import audit, control, dispatch, passkey, paths, pump, queuestore, run, scope
+from knight import admission, audit, control, dispatch, passkey, paths, pump, queuestore, run, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -417,3 +419,22 @@ def test_the_pump_checks_a_halt_before_it_verifies_the_scope(tmp_path, monkeypat
     runner = pump.Pump(None, holds)  # type: ignore[arg-type]
     assert runner._setup(_submission(signed)) is None
     assert holds.reason(ENG) == "halted" and asked == []
+
+
+def test_the_pump_holds_a_scope_or_batch_that_is_not_a_regular_file_of_this_user_file_refused(tmp_path, capsys):
+    (tmp_path / "good").mkdir()
+    good = kf.signed_scope(tmp_path / "good")
+    link = tmp_path / "lab.yaml"
+    link.symlink_to(good[0])
+    shutil.copy(scope.signature_path(good[0]), scope.signature_path(link))
+    holds = control.Holds()
+    runner = pump.Pump(None, holds)  # type: ignore[arg-type]
+    assert runner._setup(_submission((link, good[1]))) is None
+    assert holds.reason(ENG) == "file_refused" and str(link) in capsys.readouterr().err
+    holds.release(ENG)
+    # A batch approval past its cap is refused before it is read.
+    big = tmp_path / "plan.json"
+    big.write_bytes(b" " * (16 * 1024 * 1024 + 1))
+    assert runner._setup(dataclasses.replace(_submission(good), batch_path=str(big))) is None
+    assert holds.reason(ENG) == "file_refused"
+    assert (admission.SCOPE_FILE_MAX, admission.BATCH_FILE_MAX) == (256 * 1024, 16 * 1024 * 1024)
