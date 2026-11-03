@@ -41,8 +41,10 @@ What this module holds:
   engagement and is recorded once; `Daemon.serve` reads the folder again every `POLL_SECONDS`, so a flag written
   beside a running knightd holds within that. Then the control socket and the intake start, and the intake takes
   submissions, which admission.py admits or refuses whole.
-- The pump (pump.py), started last: one thread that runs each admitted submission in turn through
-  `dispatch.execute_many`, leasing and finishing its rows through the commit service.
+- The scheduler (sched.py), built before any thread with `[scheduler] slots` from knight.toml; a value it refuses
+  stops the start, naming the file.
+- The pump (pump.py), started last: one thread that takes up every admitted submission and runs each beside the others
+  through `dispatch.execute_many`, under the one scheduler, leasing and finishing its rows through the commit service.
 - The environment a knightd is started with (`clean_env`): built from nothing in the caller's environment, so a
   variable an agent planted there never reaches it (decision B10). Its PATH is the fixed `SAFE_PATH` and the folder
   of this Python, so a docker installed elsewhere is not found. The knight command starts it as
@@ -80,7 +82,7 @@ from types import FrameType
 from typing import Any
 
 import knight
-from knight import anchor, audit, commitsvc, control, intake, passkey, paths, pump, queuestore, reconcile, tokens
+from knight import anchor, audit, commitsvc, control, intake, passkey, paths, pump, queuestore, reconcile, sched, tokens
 from knight.output import terminal as t
 
 IDLE_SECONDS: float = 60
@@ -307,15 +309,17 @@ class Daemon:
     def poll(self) -> None:
         """Hold each engagement a pause flag names and record each flag's pause once (control.py), then hold as
         `halted` each engagement with unfinished rows whose halt or close is on disk and that has no hold yet, so a
-        halt lifted before the pump looks at its engagement still needs knight continue."""
+        halt lifted before the pump looks at its engagement still needs knight continue. Then tell the scheduler
+        which engagements are held (`Scheduler.set_held`), a continue's release included."""
         self.control.poll()
         try:
             engagements = self.commit.unfinished_engagements()
         except (commitsvc.CommitError, queuestore.QueueError) as exc:
             _warn(f"the queue could not be read to look for halted engagements: {exc}")
-            return
+            engagements = []
         for engagement in engagements:
             self.pump.held(engagement)
+        self.pump.sync_held()
 
     @property
     def epoch(self) -> int:
@@ -507,9 +511,10 @@ def recover(commit: commitsvc.CommitService, holds: control.Holds) -> set[str]:
 
 
 def start(stop: Stop | None = None) -> Daemon:
-    """Check the run folder, take the lock, bind the sockets, start the commit service, which takes a new epoch,
-    settle and pause what a dead knightd left (`recover`), write the epoch's operator token, hold every engagement a
-    pause flag names, serve the control socket, start taking submissions, then start the pump."""
+    """Check the run folder, take the lock, read the scheduler's slots, bind the sockets, start the commit service,
+    which takes a new epoch, settle and pause what a dead knightd left (`recover`), write the epoch's operator token,
+    hold every engagement a pause flag names, serve the control socket, start taking submissions, then start the
+    pump under one scheduler."""
     stop = stop or Stop()
     folder = run_dir()
     held = lock(folder)
@@ -520,6 +525,7 @@ def start(stop: Stop | None = None) -> Daemon:
     server: intake.Intake | None = None
     runner: pump.Pump | None = None
     try:
+        scheduler = sched.Scheduler(sched.configured_slots())
         # The sockets come before any thread: bind_sockets sets the umask, which every thread shares.
         places = [folder / intake.INTAKE_SOCKET, folder / intake.CONTROL_SOCKET]
         bound = list(zip(intake.bind_sockets(places), places, strict=True))
@@ -539,7 +545,7 @@ def start(stop: Stop | None = None) -> Daemon:
         steer.start()
         server = intake.Intake(bound[0][0], bound[0][1], held_tokens, commit, stop.event)
         server.start()
-        runner = pump.Pump(commit, steer.holds)
+        runner = pump.Pump(commit, steer.holds, scheduler)
         runner.start()
     except BaseException:
         try:
@@ -581,7 +587,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"warning: {t(why)}", file=sys.stderr)
         return daemon.serve()
     except (KnightdError, anchor.AnchorError, passkey.PasskeyError, commitsvc.CommitError, queuestore.QueueError,
-            audit.AuditError, intake.IntakeError, tokens.TokenError, control.ControlError, OSError) as exc:
+            audit.AuditError, intake.IntakeError, tokens.TokenError, control.ControlError, sched.SchedError,
+            OSError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
     except Exception as exc:

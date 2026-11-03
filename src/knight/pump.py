@@ -1,17 +1,26 @@
 """knightd's pump: the thread that runs each admitted submission through the dispatcher.
 
-`Pump` is one thread, `knightd-pump`. It runs one submission at a time in the whole daemon, the oldest first among
-those whose engagement is not held and whose `sched` admit entry is in the chain. Every new row is admitted waiting
-`behind_submission` (queuestore.BEHIND_SUBMISSION); the pump clears that on the rows of the submission it takes up,
-so the rows of every other one read as waiting behind it.
+`Pump` is one thread, `knightd-pump`, that takes up every submission whose engagement is not held, whose `sched`
+admit entry is in the chain and whose batch is not already running, the oldest first, and runs each on a thread of
+its own, so the submissions knightd has admitted run side by side. Every new row is admitted waiting
+`behind_submission` (queuestore.BEHIND_SUBMISSION); the pump clears that on a submission's rows once its thread has
+handed them to the scheduler.
+
+One scheduler (sched.py) serves every batch. Each submission's thread adds its queued rows to it, and each worker of
+its batch asks it, through the dispatcher's `pick` hook, which call of the submission it may take next. The
+scheduler's `slots` bound the calls running across every submission, each submission's `workers` bound its own, and a
+call whose target's slot is busy waits in the scheduler, in its place, while its worker takes nothing, so other calls
+may start. A call the scheduler assigned while its engagement became held goes back to the scheduler unleased
+(`gave_back`) and stays queued. The pump tells the scheduler which engagements are held whenever it reads or sets a
+hold, and knightd's poll does too, so the scheduler assigns no call of a held engagement.
 
 For a submission the pump does what `knight run --calls` does before its batch: it checks the files again as admission
 does (`admission.files_problem`), then verifies the scope again from the path stored at admission, read only, as each
 renewal's `recheck` does too (the recheck with no file check, as `knight run --calls` rechecks), loads its batch
 approval when it has one, builds one `authorize.Prover` and the same `recheck`, and calls `dispatch.execute_many` with
-the submission's queued calls, its workers and its per-target limit. So rank order, the target slots, the run
-credential, the decoy lane stop and the injection pause are the dispatcher's own code, run as it runs for
-`knight run --calls`. It hands the dispatcher four more things:
+the submission's queued calls, its workers and its per-target limit. So the run credential, the decoy lane stop and
+the injection pause are the dispatcher's own code, run as it runs for `knight run --calls`, and the dispatcher's
+target slots stay as the backstop behind the scheduler's. It hands the dispatcher five more things:
 
 - `call_ids`: each row's call id, so each call runs under the id the queue gave it at admission.
 - `hold`: asked by each worker before it takes its next call. While the engagement is held (a pause, control.py) it
@@ -23,21 +32,34 @@ credential, the decoy lane stop and the injection pause are the dispatcher's own
 - `on_take`: leases the row through the commit service before the call's stops are read.
 - `on_result`: finishes the row in the state its result names (done, failed, halted or refused), which drops its
   call document. A call handed back (`dispatch.HeldBack`) is put back to queued instead, with its document, so a
-  pause or a stop that lands while a call waits for its slot never starts it and never finishes it as refused.
+  pause or a stop that lands while a call waits for its slot never starts it and never finishes it as refused. Either
+  way the scheduler frees the call's slot (`finished`); a call handed back runs in the submission's next batch.
+- `pick`: asks the scheduler for the submission's next call (`Scheduler.pick_for`), giving up while the engagement is
+  held or knightd is stopping. An assignment that arrives as a hold lands goes back to the scheduler, and the worker
+  waits as `hold` waits; a halt, a close or a stop ends it. When the batch returns, every call the scheduler handed
+  out and the batch never took goes back to it, and the scheduler forgets the submission's waiting calls (`ended`),
+  which stay queued.
 
 An engagement whose halt file or closed marker is on disk (`audit.halted`) is held too, with reason `halted`: by the
 pump when it looks at a submission or a worker asks `hold`, and by knightd's poll for every engagement with unfinished
 rows, so an engagement whose submission waits behind another's is held within one poll, and a halt lifted before the
 pump reaches it still needs knight continue. No submission of a halted engagement is taken up. A halt or a close
-ends the batch under way: `hold` says stop, so no worker takes another call, a call waiting for its slot goes back
-to queued, and the dispatcher returns before a renewal of the run credential can revoke it under the halt. The calls
+ends every batch of that engagement under way: `hold` and `pick` say stop, so no worker takes another call, a call
+waiting for its slot goes back to queued, and each dispatcher returns before a renewal of its run credential can
+revoke it under the halt. The batches of other engagements run on. The calls
 not started stay queued, and none is refused. knight continue refuses while the halt stands; once `knight resume`
 lifts it, continue lets the hold go and the pump takes the submission up again under a new run credential. Nothing
 lifts a close, so a closed engagement's calls stay queued while the other engagements' submissions run.
 
-When the dispatcher pauses the batch as likely injection (`dispatch.Results.paused`), the pump holds the engagement
-`injection_suspected` and names the pause in run/knightd.log, so no other submission of that engagement starts
-before the operator has read the refusals and run knight continue.
+When the dispatcher pauses the batch as likely injection, the pump holds the engagement `injection_suspected` and
+names the pause in run/knightd.log, so no other submission of that engagement starts, and none running beside it takes
+another call, before the operator has read the refusals and run knight continue. The hold lands as the result that
+paused the run comes back: after a gate refusal or a withheld lookup, the only results that can pause a run, the pump
+reads the chain for a pause entry naming the call's run id (`audit.paused`); a chain it cannot read holds the engagement
+too. Until that batch ends, every other batch of the engagement waits as under a hold, and none is taken up; the
+batch that paused goes on, so the dispatcher refuses the rest of its calls for the run's pause as it does for knight
+run --calls, and once it ends the engagement is held. A pause the dispatcher reports only at the end of the batch
+(`dispatch.Results.paused`) holds the engagement then.
 
 A row the batch never took stays queued with its document, for the next knightd or the next turn of the pump. A hook
 that raises stops every worker (the dispatcher fails closed); the pump then finishes, as the dispatcher answered them,
@@ -62,7 +84,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from knight import admission, audit, authorize, batch, commitsvc, control, dispatch, failure, osint, queuestore, run, scope
+from knight import (admission, audit, authorize, batch, commitsvc, control, dispatch, failure, osint, queuestore, run,
+                    sched, scope)
 from knight.output import terminal as t
 from knight.queuestore import Row, Submission
 
@@ -88,28 +111,47 @@ class PumpError(Exception):
 
 
 class Pump:
-    """The thread that takes each admitted submission up in turn and runs it through `dispatch.execute_many`."""
+    """The thread that takes up each admitted submission and runs it, beside the others, through
+    `dispatch.execute_many` under one scheduler."""
 
-    def __init__(self, commit: commitsvc.CommitService, holds: control.Holds) -> None:
+    def __init__(self, commit: commitsvc.CommitService, holds: control.Holds,
+                 scheduler: sched.Scheduler | None = None) -> None:
         self.commit = commit
         self.holds = holds
+        self.sched = scheduler if scheduler is not None else sched.Scheduler(dispatch.MAX_WORKERS)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        # The submission running now, or None.
-        self.running: str | None = None
+        # The thread of each submission whose batch runs now, oldest taken up first.
+        self._batches: dict[str, threading.Thread] = {}
+        self._lock = threading.Lock()
+        # Taken while the held engagements are read and handed to the scheduler, so an older read never lands last.
+        self._syncing = threading.Lock()
+        # (engagement, submission) for each batch that found its run paused as likely injection and runs on.
+        self._pausing: set[tuple[str, str]] = set()
+
+    @property
+    def running(self) -> str | None:
+        """The oldest submission whose batch runs now, or None when none runs."""
+        with self._lock:
+            return next(iter(self._batches), None)
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._serve, name=THREAD)
         self._thread.start()
 
     def stop(self) -> None:
-        """Take no more calls, let each running call finish and be recorded, then end the thread."""
+        """Take no more calls, let each running call finish and be recorded, then end every batch and the thread."""
         self._stop.set()
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join()
 
     def _warn(self, why: str) -> None:
         print(f"knightd: warning: {t(why)}", file=sys.stderr)
+
+    def sync_held(self) -> None:
+        """Tell the scheduler which engagements are held now, so it assigns no call of one."""
+        with self._syncing:
+            self.sched.set_held(self.holds.snapshot())
 
     def held(self, engagement: str) -> bool:
         """Whether `engagement` is held: by a hold in memory, or by a halt or a close on disk, which this holds as
@@ -127,6 +169,7 @@ class Pump:
             return False
         if self.holds.reason(engagement) is None:
             self.holds.hold(engagement, HALTED)
+            self.sync_held()
             self._warn(f"{why}; it is held, its calls not started stay queued, and knight continue takes it up once "
                        "the halt is lifted")
         return True
@@ -142,29 +185,53 @@ class Pump:
             return True
 
     def _serve(self) -> None:
-        while not self._stop.is_set():
-            try:
-                sub = self.next()
-            except (commitsvc.CommitError, queuestore.QueueError) as exc:
-                self._warn(f"the pump could not read the queue: {exc}")
-                sub = None
-            if sub is None:
-                self._stop.wait(POLL_SECONDS)
-                continue
-            self.running = sub.sub_id
-            try:
-                self.run_submission(sub)
-            finally:
-                self.running = None
+        try:
+            while not self._stop.is_set():
+                try:
+                    sub = self.next()
+                except (commitsvc.CommitError, queuestore.QueueError) as exc:
+                    self._warn(f"the pump could not read the queue: {exc}")
+                    sub = None
+                if sub is None:
+                    self._stop.wait(POLL_SECONDS)
+                    continue
+                self._begin(sub)
+        finally:
+            # Each batch takes no more calls once the stop is set, and ends once its running calls are recorded.
+            with self._lock:
+                batches = list(self._batches.values())
+            for thread in batches:
+                thread.join()
 
     def next(self) -> Submission | None:
-        """The oldest submission with a queued row, an admit entry in the chain and an engagement not held."""
+        """The oldest submission with a queued row, an admit entry in the chain, an engagement not held and no batch
+        running."""
+        with self._lock:
+            running = set(self._batches)
         for sub_id in self.commit.queued_submissions():
+            if sub_id in running:
+                continue
             sub = self.commit.submission(sub_id)
-            if sub is None or sub.admit_seq is None or self.held(sub.engagement):
+            if sub is None or sub.admit_seq is None or self.held(sub.engagement) or self._paused_beside(
+                    sub.engagement, None):
                 continue
             return sub
         return None
+
+    def _begin(self, sub: Submission) -> None:
+        thread = threading.Thread(target=self._batch, args=(sub,), name=f"{THREAD}-{sub.sub_id[:8]}")
+        with self._lock:
+            self._batches[sub.sub_id] = thread
+        thread.start()
+
+    def _batch(self, sub: Submission) -> None:
+        try:
+            self.run_submission(sub)
+        except Exception as exc:  # noqa: BLE001 - the daemon goes on; the rows stay as the queue holds them
+            self._warn(f"submission {sub.sub_id} stopped: {type(exc).__name__}: {exc}")
+        finally:
+            with self._lock:
+                self._batches.pop(sub.sub_id, None)
 
     def _setup(self, sub: Submission) -> tuple[dict[str, Any], dict[str, Any] | None, authorize.Prover] | None:
         """The verified scope, the batch approval and the prover for `sub`; None, holding its engagement, when one
@@ -198,11 +265,13 @@ class Pump:
 
     def _hold(self, sub: Submission, reason: str, why: str) -> None:
         self.holds.hold(sub.engagement, reason)
+        self.sync_held()
         self._warn(f"{why}; engagement {sub.engagement} is held, its calls stay queued, and knight continue takes it "
                    "up again")
 
     def run_submission(self, sub: Submission) -> None:
-        """Run the submission's queued calls through the dispatcher, leasing and finishing each row it takes."""
+        """Run the submission's queued calls through the dispatcher under the scheduler, leasing and finishing each row
+        it takes."""
         rows: list[Row] = self.commit.queued(sub.sub_id, admission.MAX_CALLS)
         if not rows:
             return
@@ -219,19 +288,56 @@ class Pump:
         failed: list[str] = []
         # The call each worker thread has taken and not yet been told the result of, by the thread's id.
         taking: dict[int, int] = {}
+        # The calls the scheduler handed to this batch's workers, and those whose slot this batch has freed since.
+        handed: set[int] = set()
+        freed: set[int] = set()
+        try:
+            self.sched.add(sub, rows)
+        except sched.SchedError as exc:
+            self._hold(sub, SETUP_FAILED, f"submission {sub.sub_id} cannot start: {exc}")
+            return
+
+        # Why this batch's own result paused its run, once the chain names the pause: the other batches of the
+        # engagement wait from then on, and the engagement is held when this batch ends.
+        paused_here: list[str] = []
+
+        def held() -> bool:
+            return self.held(sub.engagement) or self._paused_beside(sub.engagement, sub.sub_id)
+
+        def stopped() -> bool:
+            return self._stop.is_set() or held()
 
         def hold() -> bool:
             with lock:
                 waiting = threading.get_ident() in taking
             if waiting:
                 # Asked again by a call holding its target's slot: never waits, so a held call goes back to queued.
-                return not (self._stop.is_set() or self.held(sub.engagement))
-            while self.held(sub.engagement):
+                return not (self._stop.is_set() or held())
+            while held():
                 # A halt or a close ends the batch, and its run credential with it, so no renewal under the halt
                 # revokes that credential for good; continue takes the submission up again under a new one.
                 if self.halted(sub.engagement) or self._stop.wait(HOLD_SECONDS):
                     return False
             return not self._stop.is_set()
+
+        def pick() -> int | None:
+            while True:
+                self.sync_held()
+                n = self.sched.pick_for(sub.sub_id, stopped)
+                if n is None and not stopped():
+                    # The submission has no call left for the scheduler to start.
+                    return None
+                if n is not None:
+                    if not stopped():
+                        with lock:
+                            handed.add(n)
+                        return n
+                    # Assigned as a hold or a stop landed: it goes back to its place, never leased, and stays queued.
+                    self.sync_held()
+                    self.sched.gave_back(ids[n])
+                # Wait as `hold` waits: a continue goes on, and a halt, a close or a stop ends the worker.
+                if not hold():
+                    return None
 
         def on_take(n: int) -> None:
             try:
@@ -247,47 +353,102 @@ class Pump:
             with lock:
                 taken.add(n)
                 taking[threading.get_ident()] = n
+            self.sched.took(ids[n])
 
         def on_result(n: int, result: run.Result | osint.Result) -> None:
             with lock:
                 taking.pop(threading.get_ident(), None)
+            if not paused_here and _may_pause(result):
+                why = self._run_paused(sub, calls[n])
+                if why is not None:
+                    with self._lock:
+                        paused_here.append(why)
+                        self._pausing.add((sub.engagement, sub.sub_id))
             try:
                 self._answer(ids[n], result)
             except Exception as exc:
                 with lock:
                     failed.append(f"call {ids[n]} could not be finished: {exc}")
                 raise
+            finally:
+                # Its slot is free whatever its row became. A call handed back is queued again and the batch, which
+                # took it once, never takes it again, so the scheduler forgets it until the submission's next batch.
+                with lock:
+                    freed.add(n)
+                self.sched.finished(ids[n])
             with lock:
                 answered.add(n)
 
-        self.commit.wait(sub.sub_id, None)
         results: dispatch.Results | None = None
         try:
-            results = dispatch.execute_many(
-                calls,
-                verified,
-                pub,
-                workers=sub.workers,
-                per_target=sub.per_target,
-                # As knight run --calls: each renewal verifies the scope file again and checks any owner proof due.
-                recheck=lambda: prover.recheck(scope.verify(scope_path, pub, read_only=True)),
-                batch_doc=batch_doc,
-                prover=prover,
-                call_ids=ids,
-                hold=hold,
-                on_take=on_take,
-                on_result=on_result,
-            )
-        except Exception as exc:  # noqa: BLE001 - the daemon goes on; the engagement is held below
-            failed.append(f"the dispatcher raised {type(exc).__name__}: {exc}")
-        self._settle(sub, ids, calls, taken - answered, results)
-        if failed:
-            self._hold(sub, DISPATCH_FAILED, f"submission {sub.sub_id} stopped: {failed[0]}")
-        if results is not None and results.paused is not None:
-            # The pause the dispatcher keeps for the run's ids alone holds the whole engagement here, so no other
-            # submission of it starts before the operator has read the refusals and continued.
-            self._hold(sub, INJECTION_SUSPECTED, f"submission {sub.sub_id} paused ({INJECTION_SUSPECTED}): "
-                       f"{results.paused}")
+            self.commit.wait(sub.sub_id, None)
+            try:
+                results = dispatch.execute_many(
+                    calls,
+                    verified,
+                    pub,
+                    workers=sub.workers,
+                    per_target=sub.per_target,
+                    # As knight run --calls: each renewal verifies the scope file again and checks any owner proof due.
+                    recheck=lambda: prover.recheck(scope.verify(scope_path, pub, read_only=True)),
+                    batch_doc=batch_doc,
+                    prover=prover,
+                    call_ids=ids,
+                    hold=hold,
+                    on_take=on_take,
+                    on_result=on_result,
+                    pick=pick,
+                )
+            except Exception as exc:  # noqa: BLE001 - the daemon goes on; the engagement is held below
+                failed.append(f"the dispatcher raised {type(exc).__name__}: {exc}")
+        finally:
+            try:
+                self._release(sub, ids, handed - freed, taken)
+                self._settle(sub, ids, calls, taken - answered, results)
+                if failed:
+                    self._hold(sub, DISPATCH_FAILED, f"submission {sub.sub_id} stopped: {failed[0]}")
+                paused = results.paused if results is not None and results.paused is not None else None
+                if paused is not None or paused_here:
+                    # The pause the dispatcher keeps for the run's ids alone holds the whole engagement here, so no
+                    # other submission of it starts, and none beside it takes another call, before the operator has
+                    # read the refusals and continued.
+                    self._hold(sub, INJECTION_SUSPECTED, f"submission {sub.sub_id} paused ({INJECTION_SUSPECTED}): "
+                               f"{paused or paused_here[0]}")
+            finally:
+                # Only once the hold is in place, so the batches beside this one never see the engagement free.
+                with self._lock:
+                    self._pausing.discard((sub.engagement, sub.sub_id))
+
+    def _paused_beside(self, engagement: str, sub_id: str | None) -> bool:
+        """Whether a batch of `engagement` other than `sub_id`'s found its run paused and has not yet ended."""
+        with self._lock:
+            return any(e == engagement and s != sub_id for e, s in self._pausing)
+
+    def _run_paused(self, sub: Submission, call: Any) -> str | None:
+        """Why the run of `call` is paused, read from the chain, or None when no pause entry the operator has not
+        acknowledged names its run id. A chain that cannot be read is taken as a pause."""
+        run_id = str(call.get("run_id")) if isinstance(call, dict) else ""
+        try:
+            entry = audit.paused(audit.entries(sub.engagement), run_id, Path(sub.pub_path))
+        except Exception as exc:  # noqa: BLE001 - a pause that cannot be read holds the engagement
+            return f"whether run {run_id} is paused cannot be read ({exc})"
+        if entry is None:
+            return None
+        return f"{dispatch.PAUSED} (run {run_id}, chain entry {entry.get('seq')})"
+
+    def _release(self, sub: Submission, ids: list[str], left: set[int], taken: set[int]) -> None:
+        """Once the batch is over, free each call the scheduler handed it and no result freed: one a worker took ends,
+        and one a worker died before taking goes back to its place. Then the scheduler forgets the submission's
+        waiting calls, which stay queued for its next batch."""
+        for n in sorted(left):
+            try:
+                if n in taken:
+                    self.sched.finished(ids[n])
+                else:
+                    self.sched.gave_back(ids[n])
+            except sched.SchedError as exc:
+                self._warn(f"call {ids[n]} of submission {sub.sub_id} could not be handed back to the scheduler: {exc}")
+        self.sched.ended(sub.sub_id)
 
     def _answer(self, call_id: str, result: run.Result | osint.Result) -> None:
         """Finish the row as its result names, or put it back to queued when the dispatcher handed it back not run."""
@@ -309,3 +470,8 @@ class Pump:
                 self._answer(ids[n], result)
             except Exception as exc:  # noqa: BLE001 - the row stays leased; the next knightd settles it
                 self._warn(f"call {ids[n]} of submission {sub.sub_id} stays leased: {exc}")
+
+
+def _may_pause(result: run.Result | osint.Result) -> bool:
+    """Whether `result` is one the dispatcher may pause its run on: a gate refusal or a withheld lookup."""
+    return result.status == "refused" and (result.gate_refused or bool(getattr(result, "withheld", False)))

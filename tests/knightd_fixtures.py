@@ -139,6 +139,12 @@ def calls(count: int, engagement: str = ENGAGEMENT) -> list[dict[str, Any]]:
              "rank": i + 1} for i in range(count)]
 
 
+def scheduler_slots(count: int) -> None:
+    """Give the test home's knight.toml `[scheduler] slots = count`, read when the next knightd starts."""
+    paths.private_dir(paths.home())
+    (paths.home() / "knight.toml").write_text(f"[scheduler]\nslots = {count}\n", encoding="utf-8")
+
+
 def submit(signed: tuple[Path, Path], batch: list[dict[str, Any]], token: str | None, **more: Any) -> dict[str, Any]:
     """A submit request for `batch` under the signed scope."""
     request: dict[str, Any] = {"verb": "submit", "scope": str(signed[0]), "pub": str(signed[1]), "calls": batch, **more}

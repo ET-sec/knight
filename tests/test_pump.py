@@ -255,29 +255,69 @@ def test_three_target_caused_refusals_pause_the_run_through_knightd(monkeypatch,
     assert [rows[i].state for i in admitted] == ["refused", "refused", "done", "refused", "refused", "refused"]
 
 
-def test_submissions_run_one_at_a_time(monkeypatch, signed):
-    starts = stub(monkeypatch, Starts(seconds=0.01, blocked=("a0.lab.test",)))
+class Gated(Starts):
+    """Starts, with one gate per target: a call to a target in `gated` waits until the test opens that target's gate.
+    `peak` is the most calls it saw running at once, across every submission and engagement."""
+
+    def __init__(self, gated: tuple[str, ...] = (), **more: Any) -> None:
+        super().__init__(**more)
+        self.gates = {target: threading.Event() for target in gated}
+        self.peak = 0
+
+    def open(self, *targets: str) -> None:
+        for target in targets or tuple(self.gates):
+            self.gates[target].set()
+
+    def __call__(self, c: dict[str, Any], *args: Any, **kwargs: Any) -> run.Result:
+        call_id = kwargs.get("call_id")
+        with self.lock:
+            self.seen.append((time.monotonic(), call_id, dict(c)))
+            self._now.append(call_id)
+            self.peak = max(self.peak, len(self._now))
+        try:
+            gate = self.gates.get(c["target"])
+            if gate is not None:
+                assert gate.wait(30), f"the test never opened {c['target']}"
+            time.sleep(self.seconds)
+            if c["target"] in self.decoys:
+                return run.Result("refused", dict(c), reasons=[f'target "{c["target"]}" is flagged as a decoy, lane stops'],
+                                  stop_lane=True, gate_refused=True)
+            if c["target"] in self.refused:
+                return run.Result("refused", dict(c), reasons=[f'target "{c["target"]}" is not in scope'], gate_refused=True)
+            return run.Result("done", dict(c))
+        finally:
+            with self.lock:
+                self._now.remove(call_id)
+
+    def running_targets(self) -> set[str]:
+        with self.lock:
+            now = set(self._now)
+            return {c["target"] for _, call_id, c in self.seen if call_id in now}
+
+
+def test_submissions_run_side_by_side_within_the_slots(monkeypatch, signed):
+    """Submissions once ran one at a time: a submission admitted
+    while another holds a call open runs beside it, and the two never run more calls at once than the slots."""
+    kf.scheduler_slots(3)
+    starts = stub(monkeypatch, Gated(gated=("a0.lab.test",), seconds=0.01))
     first = [call(f"a{n}.lab.test", rank=n + 1) for n in range(4)]
     second = [call(f"b{n}.lab.test", rank=n + 1) for n in range(4)]
     with kf.running() as daemon:
         older = submitted(signed, first, workers=2, per_target=1)["admitted"]
         wait_for(lambda: "a0.lab.test" in starts.targets(), what="the first submission to start")
         newer = submitted(signed, second, workers=2, per_target=1)["admitted"]
-        # The first submission still runs, so every row of the second waits behind it.
+        # The second runs whole while the first still holds a0 open.
+        wait_for(lambda: all(r.state == "done" for r in stored() if r.call_id in newer), seconds=10,
+                 what="the second submission to run beside the first")
+        assert starts.in_flight() == [older[0]]
         rows = by_id(stored())
-        assert [(rows[i].state, rows[i].wait_reason) for i in newer] == [("queued", "behind_submission")] * 4
-        assert all(rows[i].wait_reason is None for i in older)
-        # Nothing of the second starts while the first holds a call open.
-        time.sleep(0.3)
-        assert not any(t.startswith("b") for t in starts.targets())
-        starts.release.set()
+        assert all(rows[i].wait_reason is None for i in older + newer)
+        starts.open()
         wait_for(finished(daemon, 8), what="both submissions to finish")
-    ids = starts.ids()
-    assert set(ids) == set(older) | set(newer)
-    # Every call of the older submission starts before any call of the newer one.
-    assert max(ids.index(i) for i in older) < min(ids.index(i) for i in newer)
+    assert set(starts.ids()) == set(older) | set(newer)
+    assert starts.peak <= 3
     rows = by_id(stored())
-    assert all(rows[i].state == "done" and rows[i].wait_reason is None for i in older + newer)
+    assert all(rows[i].state == "done" and rows[i].lease_count == 1 for i in older + newer)
 
 
 def test_a_finished_row_keeps_no_call_document(monkeypatch, signed):
@@ -301,29 +341,42 @@ def test_a_finished_row_keeps_no_call_document(monkeypatch, signed):
     assert "lane_stopped" not in kinds()
 
 
-# --- A call taken and still waiting to start goes back to queued when its engagement is held ---------
+# --- A call waiting for its target's slot never starts while its engagement is held -----------------
 # Each failed before its change: the waiting call started once its slot freed, or ran into the halt and was refused.
+# Under the scheduler a call whose target's slot is busy is never handed to a worker, so it is never leased
+# while it waits; the dispatcher's own hand-back of a leased waiting call stays pinned in tests/test_dispatch.py.
 
 
-def test_a_pause_stops_a_call_waiting_for_its_targets_slot_and_puts_it_back_queued(monkeypatch, signed):
+def waiting_unleased(daemon, starts: Starts, waiting: str) -> Callable[[], bool]:
+    """True once the first call has started and `waiting`, on the same busy target, is still queued and never leased."""
+    def check() -> bool:
+        row = by_id(stored())[waiting]
+        return starts.count == 1 and daemon.commit.counts(ENG)["queued"] == 1 and (row.state, row.lease_count) == (
+            "queued", 0)
+    return check
+
+
+def test_a_pause_never_starts_a_call_waiting_for_its_targets_slot_and_it_stays_queued(monkeypatch, signed):
     starts = stub(monkeypatch, Starts(blocked=("x.lab.test",)))
-    # Two calls to one target, one slot per target, two workers: the second is leased and waits on the slot.
+    # Two calls to one target, one slot per target, two workers: the second waits for the slot, never leased.
     batch = [call("x.lab.test", rank=1), call("x.lab.test", rank=2)]
     with kf.running() as daemon:
         admitted = submitted(signed, batch, workers=2, per_target=1)["admitted"]
-        wait_for(lambda: starts.count == 1 and daemon.commit.counts(ENG)["leased"] == 2, what="both calls leased")
+        wait_for(waiting_unleased(daemon, starts, admitted[1]), what="the first call running, the second queued")
         time.sleep(0.2)
+        assert by_id(stored())[admitted[1]].lease_count == 0
         found = kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": ENG}, kf.control_path(), 10)
         assert found["refused"] == []
         starts.release.set()
-        wait_for(settled(daemon), what="the first call to finish and the second to go back")
+        wait_for(finished(daemon, 1), what="the first call to finish")
+        wait_for(settled(daemon), what="no call leased or started")
         time.sleep(0.5)
         assert starts.ids() == [admitted[0]]
         rows = by_id(stored())
         assert rows[admitted[0]].state == "done"
         second = rows[admitted[1]]
-        # Queued again with its call document, never finished as refused; its one lease is counted.
-        assert (second.state, second.lease_count, second.epoch) == ("queued", 1, None)
+        # Still queued with its call document, never leased, never finished as refused.
+        assert (second.state, second.lease_count, second.epoch) == ("queued", 0, None)
         assert second.payload is not None
         assert daemon.holds.held(ENG)
         # Continue runs it.
@@ -332,14 +385,15 @@ def test_a_pause_stops_a_call_waiting_for_its_targets_slot_and_puts_it_back_queu
         assert answer["refused"] == []
         wait_for(finished(daemon, 2), what="the second call to run after continue")
     assert starts.ids() == admitted
+    assert by_id(stored())[admitted[1]].lease_count == 1
 
 
-def test_a_stopping_knightd_puts_a_call_waiting_for_its_slot_back_queued(monkeypatch, signed):
+def test_a_stopping_knightd_never_starts_a_call_waiting_for_its_slot_and_it_stays_queued(monkeypatch, signed):
     starts = stub(monkeypatch, Starts(blocked=("x.lab.test",)))
     batch = [call("x.lab.test", rank=1), call("x.lab.test", rank=2)]
     with kf.running() as daemon:
         admitted = submitted(signed, batch, workers=2, per_target=1)["admitted"]
-        wait_for(lambda: starts.count == 1 and daemon.commit.counts(ENG)["leased"] == 2, what="both calls leased")
+        wait_for(waiting_unleased(daemon, starts, admitted[1]), what="the first call running, the second queued")
         time.sleep(0.2)
         # What a SIGTERM leads to: the pump takes no more calls and lets each running one finish.
         stopping = threading.Thread(target=daemon.pump.stop)
@@ -350,6 +404,7 @@ def test_a_stopping_knightd_puts_a_call_waiting_for_its_slot_back_queued(monkeyp
         assert not stopping.is_alive()
         rows = by_id(stored())
         assert [rows[i].state for i in admitted] == ["done", "queued"]
+        assert rows[admitted[1]].lease_count == 0
         assert rows[admitted[1]].payload is not None
     assert starts.ids() == [admitted[0]]
 
@@ -652,3 +707,244 @@ def test_a_close_while_its_submission_runs_ends_the_batch_so_another_engagements
         assert found["refused"] == []
         wait_for(lambda: daemon.commit.counts("lab-002")["done"] == 2, seconds=10, what="lab-002's calls")
         assert daemon.commit.counts(ENG)["queued"] == 3 and daemon.holds.reason(ENG) == pump.HALTED
+
+
+# --- Every admitted submission runs at once under one scheduler -------------------------------------------
+# Each failed before the change: the pump ran one submission at a time, a call whose target's slot was busy held a
+# worker, and knightd had no scheduler.
+
+
+def _other(engagement: str, target: str, rank: int, lane: str = "scout") -> dict[str, Any]:
+    return dict(call(target, rank=rank, lane=lane), engagement=engagement)
+
+
+def test_ranks_five_to_seven_start_while_ranks_two_to_four_wait_for_host_a(monkeypatch, signed):
+    """The design's head-of-line example through the pump: 4 slots, `per_target` 1, ranks 1 to 4 on host A and ranks
+    5 to 12 on eight other hosts. While rank 1 holds A, ranks 5 to 12 run and ranks 2 to 4 wait queued, never leased:
+    no worker is ever held on A's slot."""
+    kf.scheduler_slots(4)
+    starts = stub(monkeypatch, Gated(gated=("a.lab.test",)))
+    batch = [call("a.lab.test", rank=n) for n in range(1, 5)] + [call(f"o{n}.lab.test", rank=n) for n in range(5, 13)]
+    with kf.running() as daemon:
+        admitted = submitted(signed, batch, workers=4, per_target=1)["admitted"]
+        wait_for(lambda: daemon.commit.counts(ENG)["done"] == 8, seconds=10, what="ranks 5 to 12 while A is held")
+        rows = by_id(stored())
+        assert [rows[i].state for i in admitted] == ["leased"] + ["queued"] * 3 + ["done"] * 8
+        assert [rows[i].lease_count for i in admitted[1:4]] == [0, 0, 0]
+        assert starts.in_flight() == [admitted[0]]
+        starts.open()
+        wait_for(finished(daemon, 12), what="ranks 2 to 4 once A is free")
+    # Rank 1 and ranks 5, 6 and 7 start in the first tick, four workers at once; A's other calls wait to the end.
+    assert set(starts.ids()[:4]) == {admitted[0], admitted[4], admitted[5], admitted[6]}
+    assert starts.ids()[-3:] == admitted[1:4]
+    assert starts.peak <= 4
+
+
+def test_a_decoy_submitted_through_intake_stops_its_lane_like_run_call(monkeypatch, signed):
+    """Exit clause 5. An interactive (P2) submission holds a decoy at rank 1, then a scout call, a web call and another
+    scout call. It is admitted while a P3 submission of the engagement holds a call open, and runs beside it: the
+    decoy stops the scout lane with one `lane_stopped` entry, each later scout call, P2 as it is, is refused with the
+    dispatcher's own text and never started, and the web lane runs."""
+    starts = stub(monkeypatch, Gated(gated=("slow.lab.test",), decoys=("lure.lab.test",)))
+    killed: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append((engagement, lane)) or ["c1"])
+    batch = [call("lure.lab.test", rank=1), call("a.lab.test", rank=2), call("b.lab.test", rank=3, lane="web"),
+             call("c.lab.test", rank=4)]
+    with kf.running() as daemon:
+        answers: dict[str, list[str]] = {}
+        real = daemon.commit.finish
+
+        def finish(call_id: str, result: Any, outcome_seq: int | None = None) -> bool:
+            answers[call_id] = list(result.reasons)
+            return real(call_id, result, outcome_seq)
+
+        monkeypatch.setattr(daemon.commit, "finish", finish)
+        long = submitted(signed, [call("slow.lab.test", rank=1, lane="web")], workers=1)["admitted"]
+        wait_for(lambda: starts.count == 1, what="the long batch to start")
+        admitted = submitted(signed, batch, workers=1, interactive=True)["admitted"]
+        wait_for(lambda: all(r.state in queuestore.FINAL for r in stored() if r.call_id in admitted), seconds=10,
+                 what="the interactive submission beside the long batch")
+        rows = by_id(stored())
+        assert [rows[i].priority_class for i in admitted] == ["P2"] * 4
+        assert [rows[i].state for i in admitted] == ["refused", "refused", "done", "refused"]
+        assert starts.in_flight() == long
+        starts.open()
+        wait_for(finished(daemon, 5), what="the long batch")
+    assert starts.targets() == ["slow.lab.test", "lure.lab.test", "b.lab.test"]
+    assert killed == [(ENG, "scout")]
+    stops = [e["data"] for e in audit.entries(ENG) if e["kind"] == "lane_stopped"]
+    assert len(stops) == 1 and stops[0]["lane"] == "scout" and stops[0]["call"] == 0
+    stopped = "lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"
+    assert answers[admitted[1]] == [stopped] and answers[admitted[3]] == [stopped]
+    rows = by_id(stored())
+    # The scout calls after the decoy were taken and refused without running: leased once, never started.
+    assert [rows[i].lease_count for i in admitted] == [1, 1, 1, 1]
+
+
+def test_a_p2_call_submitted_during_a_long_batch_starts_before_the_batch_calls_not_yet_started(monkeypatch, signed):
+    kf.scheduler_slots(1)
+    starts = stub(monkeypatch, Gated(gated=("p0.lab.test",)))
+    batch = [call(f"p{n}.lab.test", rank=n + 1) for n in range(6)]
+    with kf.running() as daemon:
+        long = submitted(signed, batch, workers=1)["admitted"]
+        wait_for(lambda: starts.count == 1, what="the long batch's first call")
+        urgent = submitted(signed, [call("q.lab.test", rank=1)], workers=1, interactive=True)["admitted"]
+        # Its row reads as taken up (no longer behind a submission) once the scheduler holds it.
+        wait_for(lambda: by_id(stored())[urgent[0]].wait_reason is None, seconds=10,
+                 what="the P2 submission to be taken up")
+        starts.open()
+        wait_for(finished(daemon, 7), what="both submissions")
+    assert starts.ids() == [long[0], urgent[0], *long[1:]]
+
+
+def test_two_submissions_of_one_engagement_run_together_and_the_lower_class_waits_for_a_slot(monkeypatch, signed):
+    kf.scheduler_slots(2)
+    starts = stub(monkeypatch, Gated(gated=("a0.lab.test", "a1.lab.test", "b0.lab.test", "b1.lab.test")))
+    planned = [call(f"a{n}.lab.test", rank=n + 1) for n in range(3)]
+    interactive = [call(f"b{n}.lab.test", rank=n + 1) for n in range(2)]
+    with kf.running() as daemon:
+        low = submitted(signed, planned, workers=2)["admitted"]
+        wait_for(lambda: starts.count == 2, what="the P3 submission to fill both slots")
+        high = submitted(signed, interactive, workers=2, interactive=True)["admitted"]
+        wait_for(lambda: all(r.wait_reason is None for r in stored() if r.call_id in high), seconds=10,
+                 what="the P2 submission to be taken up")
+        time.sleep(0.3)
+        assert starts.count == 2
+        starts.open("a0.lab.test")
+        # The freed slot goes to P2; the P3 call a2 waits, and the two submissions run together.
+        wait_for(lambda: starts.running_targets() == {"a1.lab.test", "b0.lab.test"}, what="b0 beside a1")
+        starts.open("a1.lab.test")
+        wait_for(lambda: starts.running_targets() == {"b0.lab.test", "b1.lab.test"}, what="b1 beside b0")
+        assert by_id(stored())[low[2]].state == "queued"
+        starts.open()
+        wait_for(finished(daemon, 5), what="both submissions")
+    assert starts.ids() == [*low[:2], *high, low[2]] or starts.ids() == [low[1], low[0], *high, low[2]]
+    assert starts.peak == 2
+
+
+def test_an_assignment_made_as_a_pause_lands_goes_back_and_the_row_stays_queued(monkeypatch, signed):
+    starts = stub(monkeypatch, Starts())
+    with kf.running() as daemon:
+        scheduler = daemon.pump.sched
+        real = scheduler.pick_for
+        assigned: list[int] = []
+
+        def pick_for(sub_id: str, give_up: Callable[[], bool]) -> int | None:
+            found = real(sub_id, give_up)
+            if found is not None and not assigned:
+                # The pause lands after the scheduler assigned the call and before the worker takes it.
+                assigned.append(found)
+                assert _operator("pause")["refused"] == []
+            return found
+
+        monkeypatch.setattr(scheduler, "pick_for", pick_for)
+        admitted = submitted(signed, kf.calls(2), workers=1)["admitted"]
+        wait_for(lambda: assigned, what="the first assignment")
+        time.sleep(0.5)
+        assert starts.count == 0
+        rows = by_id(stored())
+        assert [(rows[i].state, rows[i].lease_count) for i in admitted] == [("queued", 0), ("queued", 0)]
+        assert all(rows[i].payload is not None for i in admitted)
+        # The scheduler holds the call waiting again, in its place, with no slot taken.
+        assert scheduler.snapshot().running == ()
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(finished(daemon, 2), what="both calls after continue")
+    assert assigned == [0] and starts.ids() == admitted
+    rows = by_id(stored())
+    assert [rows[i].lease_count for i in admitted] == [1, 1]
+
+
+def test_a_halt_ends_every_submission_of_the_engagement_and_leaves_another_engagements_running(monkeypatch, signed,
+                                                                                               tmp_path):
+    starts = stub(monkeypatch, Gated(gated=("x0.lab.test", "y0.lab.test", "z0.lab.test")))
+    other = _signed_for(tmp_path / "other", "lab-002")
+    with kf.running() as daemon:
+        first = submitted(signed, [call(f"x{n}.lab.test", rank=n + 1) for n in range(3)], workers=1)["admitted"]
+        second = submitted(signed, [call(f"y{n}.lab.test", rank=n + 1, run_id="r2") for n in range(2)],
+                           workers=1)["admitted"]
+        found = kf.ask(kf.submit(other, [_other("lab-002", f"z{n}.lab.test", n + 1) for n in range(3)],
+                                 kf.operator_token(), workers=1))
+        assert found["refused"] == []
+        wait_for(lambda: starts.count == 3, seconds=10, what="one call of each submission")
+        _halt(ENG)
+        starts.open("x0.lab.test", "y0.lab.test")
+        wait_for(lambda: daemon.commit.counts(ENG)["done"] == 2, what="the two calls running at the halt")
+        time.sleep(0.5)
+        assert daemon.holds.reason(ENG) == pump.HALTED
+        assert {k: v for k, v in daemon.commit.counts(ENG).items() if v} == {"done": 2, "queued": 3}
+        starts.open("z0.lab.test")
+        wait_for(lambda: daemon.commit.counts("lab-002")["done"] == 3, what="lab-002 to run on")
+    assert set(starts.ids()) == {first[0], second[0], *found["admitted"]}
+    rows = by_id(stored())
+    assert all(rows[i].state == "queued" and rows[i].lease_count == 0 for i in first[1:] + second[1:])
+    assert not [e for e in audit.entries(ENG) if e["kind"] == "call" and e["data"].get("status") == "refused"]
+
+
+def test_the_configured_slots_bound_the_calls_running_across_submissions(monkeypatch, signed, tmp_path):
+    kf.scheduler_slots(3)
+    targets = [f"t{n}.lab.test" for n in range(6)]
+    starts = stub(monkeypatch, Gated(gated=tuple(targets)))
+    other = _signed_for(tmp_path / "other", "lab-002")
+    with kf.running() as daemon:
+        submitted(signed, [call(t, rank=n + 1) for n, t in enumerate(targets[:2])], workers=2)
+        submitted(signed, [call(t, rank=n + 1, run_id="r2") for n, t in enumerate(targets[2:4])], workers=2)
+        found = kf.ask(kf.submit(other, [_other("lab-002", t, n + 1) for n, t in enumerate(targets[4:])],
+                                 kf.operator_token(), workers=2))
+        assert found["refused"] == []
+        wait_for(lambda: starts.count == 3, seconds=10, what="three calls across the submissions")
+        time.sleep(0.5)
+        assert starts.count == 3 and len(starts.in_flight()) == 3
+        starts.open()
+        wait_for(lambda: daemon.commit.counts(ENG)["done"] == 4 and daemon.commit.counts("lab-002")["done"] == 2,
+                 what="every call")
+    assert starts.peak == 3
+
+
+def test_knightd_tells_the_scheduler_which_engagements_are_held_on_each_poll(monkeypatch):
+    told: list[frozenset[str]] = []
+    with kf.running() as daemon:
+        given = daemon.pump.sched.set_held
+        monkeypatch.setattr(daemon.pump.sched, "set_held", lambda engagements: (told.append(frozenset(engagements)),
+                                                                                 given(engagements)))
+        found = kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": ENG}, kf.control_path(), 10)
+        assert found["refused"] == []
+        assert told == []
+        # No submission runs, so only the poll tells the scheduler.
+        daemon.poll()
+        assert ENG in told[-1]
+        answer = kf.ask({"verb": "continue", "token": kf.operator_token(), "engagement": ENG, "presence": "terminal"},
+                        kf.control_path())
+        assert answer["refused"] == []
+        daemon.poll()
+        assert ENG not in told[-1]
+
+
+def test_an_injection_pause_stops_the_batches_beside_it_before_the_batch_that_paused_ends(monkeypatch, signed):
+    """A batch beside the one whose run paused as likely injection takes no call from the moment the pause is in the
+    chain, though the batch that paused still holds a call open; once that batch ends the engagement is held."""
+    starts = stub(monkeypatch, Gated(gated=("slow.lab.test", "y1.lab.test"),
+                                     refused=("offscope.lab.test", "excluded.lab.test", "0x0a000001")))
+    beside = [call("y1.lab.test", rank=1, run_id="r2"), call("y2.lab.test", rank=2, run_id="r2")]
+    paused = [call(target, rank=n + 1) for n, target in enumerate(
+        ["slow.lab.test", "offscope.lab.test", "excluded.lab.test", "0x0a000001", "a.lab.test"])]
+    with kf.running() as daemon:
+        later = submitted(signed, beside, workers=1)["admitted"]
+        wait_for(lambda: starts.running_targets() == {"y1.lab.test"}, seconds=10, what="y1 running")
+        first = submitted(signed, paused, workers=2, per_target=1)["admitted"]
+        wait_for(lambda: daemon.commit.counts(ENG)["refused"] == 4, seconds=10, what="the pause and its refusals")
+        assert any(e["kind"] == "injection_suspected" for e in audit.entries(ENG))
+        assert "slow.lab.test" in starts.running_targets()
+        starts.open("y1.lab.test")
+        wait_for(lambda: by_id(stored())[later[0]].state == "done", seconds=10, what="y1 to finish")
+        time.sleep(0.5)
+        # The batch that paused has not ended, and the call beside it has not started.
+        assert by_id(stored())[first[0]].state != "done"
+        assert later[1] not in starts.ids()
+        assert by_id(stored())[later[1]].lease_count == 0
+        starts.open("slow.lab.test")
+        wait_for(lambda: by_id(stored())[first[0]].state == "done", seconds=10, what="the batch that paused to end")
+        time.sleep(0.3)
+        assert daemon.holds.reason(ENG) == pump.INJECTION_SUSPECTED
+        assert later[1] not in starts.ids()
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(lambda: by_id(stored())[later[1]].state == "done", seconds=10, what="y2 after continue")
