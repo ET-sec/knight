@@ -483,6 +483,7 @@ def test_each_fingerprint_input_moves_the_fingerprint_it_should(home):
                 g[key] = value
         return sarif().fingerprints(g)
 
+    # Changing the shown path changes the class fingerprint, as each other part of the place does.
     for change in ({"target": "elsewhere.lab.test"}, {"scheme": "https"}, {"port": 8443}, {"method": "POST"}, {"path": "/ftp"}):
         got = moved(**change)
         assert got["primary"] != base["primary"] and got["class"] != base["class"], change
@@ -491,6 +492,13 @@ def test_each_fingerprint_input_moves_the_fingerprint_it_should(home):
         assert got["primary"] != base["primary"] and got["class"] == base["class"], change
     for change in ({"title": "Another title"}, {"evidence_excerpt": "<script>alert(1)</script>"}, {"attack": "' OR 1=1 --"}):
         assert moved(**change) == base, change
+    # Both fingerprints hashed the raw path, so a value a target wrote after the cut moved them. They
+    # now hash the path the location shows (`_path`): raw paths that differ only after a `?`, `#` or `;`, or in a
+    # segment that holds a loot handle, give the same fingerprints.
+    for a, b in (("/a?token=1", "/a?token=2"), ("/a#one", "/a#two"), ("/a;jsessionid=1", "/a;jsessionid=2"),
+                 (f"/a/{HELD}/x", "/a/{loot:cookie:L-ba9876543210}/y")):
+        assert sarif()._path(a) == sarif()._path(b), (a, b)
+        assert moved(path=a) == moved(path=b), (a, b)
 
 
 def test_a_finding_on_a_target_the_scope_does_not_name_raises_and_a_decoy_gets_no_location(home, signed):

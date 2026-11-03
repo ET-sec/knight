@@ -31,9 +31,10 @@ Knight's fixed text and the standard ids.
 
 `fingerprints` gives each finding result two SHA-256 values under
 `partialFingerprints`: `knight/primary/v1` over the rule id, the alert
-reference and the place (target, scheme, port, method, path, parameter name),
-which is the finding id's key with the engagement left out, so the same
-weakness at the same place matches across runs and engagements; and
+reference and the place (target, scheme, port, method, the path as the
+location shows it, parameter name), which is the finding id's key with the
+engagement left out and the path cut, so the same weakness at the same place
+matches across runs and engagements; and
 `knight/class/v1` over the rule id and the place without the parameter, for
 grouping. A coverage result's primary fingerprint is made of fixed
 identifiers only (`_gap`): its rule, the scope entry that covers its place
@@ -138,10 +139,12 @@ def rule_id(finding: dict[str, Any]) -> str:
 
 
 def fingerprints(finding: dict[str, Any]) -> dict[str, str]:
-    """The primary and class fingerprints of a finding: SHA-256 over its rule and place, with no engagement in either."""
+    """The primary and class fingerprints of a finding: SHA-256 over its rule and place, with no engagement in either.
+
+    The place's path is the one the location shows (`_path`), so nothing a target wrote after the cut moves either."""
     loc, std = finding["location"], finding["standards"]
     place = {"rule": rule_id(finding), "target": finding["target"], "scheme": loc["scheme"], "port": loc["port"], "method": loc["method"],
-             "path": loc["path"]}
+             "path": _path(loc["path"])}
     return {"primary": _sha256({**place, "alert_ref": std["zap_alert_ref"], "param": loc["param"]}), "class": _sha256(place)}
 
 
