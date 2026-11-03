@@ -18,9 +18,12 @@ python scripts/tool_freshness.py scan --grype ./grype --out freshness
     the image built from it is what runs. A folder that holds a tool.lock is
     staged first (src/knight/supply.py stage): a temporary copy with each
     artifact its lock names fetched from the official source and kept only
-    once it verifies against the pinned trust root. A folder whose artifacts
-    do not verify, or whose trust row pins no identity, is not built; its row
-    and the errors say the fetch was refused. Writes freshness/report.json and
+    once it verifies against the pinned trust root. Only ZAP and the Scrapling
+    crawler (NO_IDENTITY_EXEMPT) build with no pinned signer identity, from
+    the checkout folder, once their lock agrees with its pins. A folder whose
+    artifacts do not verify, or whose tool pins no identity and is not on that
+    list, is not built; its row and the errors say the fetch was refused, and
+    the run fails. Writes freshness/report.json and
     freshness/issue.md, and nothing in the Knight home.
 
 python scripts/tool_freshness.py check --grype ./grype --out freshness
@@ -439,8 +442,17 @@ def build_tag(folder: str, file: str) -> str:
     return f"knight-freshness/{slug}:check"
 
 
+# The tools the daily scan builds with no pinned signer identity, named as config/supply/trust.yaml names them: ZAP and
+# the Scrapling crawler. Spike P3 has not confirmed what their upstreams sign. Until it does, each builds from its
+# checkout folder, whose image digest (ZAP) or wheel hashes (Scrapling) its lock pins, once the lock agrees with those
+# pins. Any other tool with no identity is refused and fails the run, and a listed tool that has an identity is staged
+# and verified like any other. Spike P3's plan removes this list.
+NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling"})
+
+
 class FetchRefused(RuntimeError):
-    """A locked folder whose artifacts the verified fetch refused. It is reported and never built."""
+    """A locked folder the scan refused: its artifacts did not verify, its tool pins no identity and is not on
+    NO_IDENTITY_EXEMPT, or its lock disagrees with its folder's pins. It is reported and never built."""
 
 
 def _supply():
@@ -456,17 +468,32 @@ def build_image(folder: str, file: str, docker: str) -> str:
     """Build `file` with `folder` as its context, the way CI and the lab build it. Returns the local tag.
 
     A folder that holds a tool.lock builds from the context supply.stage makes in a temporary folder: a copy of the
-    folder with each artifact its committed lock names, fetched and verified. When the lock cannot be read or the fetch
-    refuses, nothing is built and FetchRefused says why."""
+    folder with each artifact its committed lock names, fetched and verified. A tool in NO_IDENTITY_EXEMPT whose trust
+    row pins no identity builds from the checkout folder once its lock agrees with the folder's pins. When the lock
+    cannot be read, a tool off that list pins no identity, or the fetch refuses, nothing is built and FetchRefused says
+    why."""
     tag = build_tag(folder, file)
     if not ((ROOT / folder / "tool.lock").is_symlink() or (ROOT / folder / "tool.lock").exists()):
         _docker_build(docker, file, tag, folder)
         return tag
     supply = _supply()
+    try:
+        entry = supply.read_lock(folder, ROOT)
+        row = {r.tool: r for r in supply.trust_rows(ROOT)}.get(entry["tool"])
+    except (supply.LockError, supply.TrustRootError) as exc:
+        raise FetchRefused(str(exc)) from exc
+    if row is not None and not row.identity:
+        if entry["tool"] not in NO_IDENTITY_EXEMPT:
+            raise FetchRefused(f"{row.tool}: the trust row pins no identity, and {row.tool} is not one of the tools the "
+                               f"daily scan builds without one ({', '.join(sorted(NO_IDENTITY_EXEMPT))})")
+        found = supply.pin_problems(ROOT / folder, entry, row)
+        if found:
+            raise FetchRefused("; ".join(found))
+        _docker_build(docker, file, tag, folder)
+        return tag
     with tempfile.TemporaryDirectory(prefix="knight-freshness-") as work:
         try:
-            lock = supply.canonical_lock_bytes(supply.read_lock(folder, ROOT))
-            context = supply.stage(folder, lock, Path(work), root=ROOT)
+            context = supply.stage(folder, supply.canonical_lock_bytes(entry), Path(work), root=ROOT)
         except (supply.LockError, supply.TrustRootError, supply.FetchError) as exc:
             raise FetchRefused(str(exc)) from exc
         _docker_build(docker, str(context / Path(file).relative_to(folder)), tag, str(context))

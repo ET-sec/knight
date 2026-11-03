@@ -661,20 +661,21 @@ def routes(monkeypatch):
     return table
 
 
-def locked_repo(tmp_path, monkeypatch, keys) -> tuple[Path, bytes]:
-    """A checkout holding one locked folder, nmap, whose lock names STAGED_BODY and keys.fingerprint["a"]."""
+def locked_repo(tmp_path, monkeypatch, keys, tool="nmap") -> tuple[Path, bytes]:
+    """A checkout holding one locked folder, nmap, whose lock names STAGED_BODY and keys.fingerprint["a"], for `tool`,
+    whose trust row pins that key."""
     root = tmp_path / "repo"
     (root / "nmap").mkdir(parents=True)
     (root / "nmap" / "Dockerfile").write_text("FROM scratch\nCOPY artifacts/nmap-7.993.tar.bz2 /src/nmap.tar.bz2\n")
     entry = {"artifacts": [{"name": "nmap-7.993.tar.bz2", "sha256": hashlib.sha256(STAGED_BODY).hexdigest(),
                             "size": None, "url": STAGED_TARBALL}],
              "folder": "nmap", "format": supply.LOCK_FORMAT, "released": "2026-10-01", "signature": STAGED_SIGNATURE,
-             "signer": {"identity": keys.fingerprint["a"], "kind": "openpgp"}, "tier": "repo", "tool": "nmap",
+             "signer": {"identity": keys.fingerprint["a"], "kind": "openpgp"}, "tier": "repo", "tool": tool,
              "version": "7.993"}
     lock = supply.canonical_lock_bytes(entry)
     (root / "nmap" / supply.LOCK).write_bytes(lock)
     key = keys.public["a"]
-    pinned = supply.TrustRow(tool="nmap", kind="openpgp", identity=keys.fingerprint["a"], key_file="keys/nmap.asc",
+    pinned = supply.TrustRow(tool=tool, kind="openpgp", identity=keys.fingerprint["a"], key_file="keys/nmap.asc",
                              file_sha256=hashlib.sha256(key).hexdigest(), key=key, hosts=("nmap.org",),
                              second_source=(), cooldown_days=2)
     real = supply.trust_rows
@@ -742,19 +743,113 @@ def test_a_failed_verification_is_reported_and_nothing_is_built(tmp_path, monkey
     assert did == "commented on #7"
 
 
+# --- the exemption: only ZAP and the Scrapling crawler pass with no pinned signer identity ---------------------
+#
+# Spike P3 has not confirmed what ZAP's and Scrapling's upstreams sign, so their trust rows pin no identity. The daily
+# scan builds those two from the checkout folder, whose pins their locks name, and any other tool with no identity is
+# refused. A refusal is an error, so the issue job fails the run and the row says why.
+
+
+def issue_run(monkeypatch, tmp_path):
+    """The issue job over the report the check wrote, with issue 7 open: its exit code and the gh calls it made."""
+    return run_issue(monkeypatch, tmp_path, [issue(7)], json.loads((tmp_path / "out" / "report.json").read_text()))
+
+
+def unsigned_repo(tmp_path, monkeypatch, tool, edit=None):
+    """A checkout holding the real zap folder as folder `probe`, whose lock names `tool`, and a trust row for `tool`
+    that pins no identity, as ZAP's does. `edit` changes the lock entry before it is written."""
+    root = tmp_path / "repo"
+    shutil.copytree(REPO / "zap", root / "probe")
+    entry = supply.read_lock("zap", REPO) | {"tool": tool, "folder": "probe"}
+    if edit:
+        edit(entry)
+    (root / "probe" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(entry))
+    zap = {row.tool: row for row in supply.trust_rows(REPO)}["zap"]
+    row = supply.TrustRow(tool=tool, kind=zap.kind, identity="", key_file="", file_sha256="", key=b"", hosts=zap.hosts,
+                          second_source=zap.second_source, cooldown_days=zap.cooldown_days)
+    real = supply.trust_rows
+    monkeypatch.setattr(supply, "trust_rows", lambda where=None: (row,) if where == root else real(where))
+    monkeypatch.setattr(tf, "ROOT", root)
+    locked_build_rows(monkeypatch, "probe")
+    return root
+
+
+def test_the_exemption_list_holds_exactly_zap_and_the_scrapling_crawler():
+    assert tf.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling"})
+    # The names are the trust table's, and each names the tool a build folder answers to.
+    rows = {row.tool: row for row in supply.trust_rows(REPO)}
+    assert tf.NO_IDENTITY_EXEMPT <= set(rows)
+    assert {folder: tool for folder, tool in supply.locked_folders(REPO).items() if tool in tf.NO_IDENTITY_EXEMPT} == \
+        {"zap": "zap", "crawler": "scrapling"}
+
+
 @pytest.mark.parametrize("folder", ["zap", "crawler"])
-def test_a_folder_whose_trust_row_pins_no_identity_is_reported_as_a_fetch_refusal(tmp_path, monkeypatch, routes,
-                                                                                    fakes, folder):
-    # Spike P3 has not confirmed what ZAP's and Scrapling's upstreams sign, so the verified fetch refuses them. The
-    # scan says so in the row and in its errors, and never skips the folder silently or builds it unverified.
+def test_each_listed_tool_passes_the_scan_with_no_identity(tmp_path, monkeypatch, routes, fakes, folder):
+    tool = supply.read_lock(folder, REPO)["tool"]
+    assert {row.tool: row for row in supply.trust_rows(REPO)}[tool].identity == ""
     locked_build_rows(monkeypatch, folder)
+    docker, log, seen = capturing_docker(tmp_path)
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
+    assert r["errors"] == []
+    # Built from the checkout folder as it is, its committed lock included, with nothing fetched on the host.
+    [call] = log.read_text().splitlines()
+    assert call.endswith(f"-f {folder}/Dockerfile -t knight-freshness/{folder}-dockerfile:check {folder}")
+    assert (seen / supply.LOCK).read_bytes() == (REPO / folder / supply.LOCK).read_bytes()
+    assert not (seen / "artifacts").exists()
+    assert [u for h in routes["seen"] for u in h.seen] == []
+    assert (r["rows"][0]["scanned"], r["rows"][0]["not_scanned"]) == (True, "")
+    code, _ = issue_run(monkeypatch, tmp_path)
+    assert code == 0
+
+
+def test_a_tool_off_the_list_with_no_identity_fails_the_job(tmp_path, monkeypatch, routes, fakes):
+    unsigned_repo(tmp_path, monkeypatch, "probe")
     docker, log, _ = capturing_docker(tmp_path)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
     assert not log.exists()
-    [error] = [e for e in r["errors"] if e.startswith(f"{folder}/Dockerfile: ")]
-    assert "fetch refused, not built" in error and "pins no identity" in error
-    assert r["rows"][0]["not_scanned"].startswith("fetch refused, not built: ")
     assert [u for h in routes["seen"] for u in h.seen] == []
+    [error] = [e for e in r["errors"] if e.startswith("probe/Dockerfile: ")]
+    assert "fetch refused, not built" in error and "pins no identity" in error
+    assert "not one of the tools the daily scan builds without one (scrapling, zap)" in error
+    # The refused row stays loud: its own row and the list of what could not be checked both say so.
+    assert r["rows"][0]["not_scanned"].startswith("fetch refused, not built: ")
+    body = (tmp_path / "out" / "issue.md").read_text()
+    assert "| probe image, built here (probe/Dockerfile) | n/a | n/a | n/a | not scanned: fetch refused, not built" in body
+    assert "- probe/Dockerfile: fetch refused, not built" in body
+    code, fake = issue_run(monkeypatch, tmp_path)
+    assert code == 1
+    assert "probe/Dockerfile: fetch refused, not built" in fake.calls[-1][-1]
+
+
+@pytest.mark.parametrize("tool", ["zap", "scrapling"])
+def test_a_listed_tool_with_an_identity_that_fails_verification_fails_the_job(tmp_path, monkeypatch, gpg_keys, routes,
+                                                                              fakes, tool):
+    locked_repo(tmp_path, monkeypatch, gpg_keys, tool=tool)
+    routes[STAGED_TARBALL] = (200, {}, STAGED_BODY)
+    routes[STAGED_SIGNATURE] = (200, {}, gpg_keys.sign("b", STAGED_BODY))  # a good signature from another key
+    docker, log, seen = capturing_docker(tmp_path)
+    locked_build_rows(monkeypatch)
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
+    assert not log.exists() and not seen.exists()
+    [error] = [e for e in r["errors"] if e.startswith("nmap/Dockerfile: ")]
+    assert "fetch refused, not built" in error and "does not verify against the pinned key" in error
+    code, _ = issue_run(monkeypatch, tmp_path)
+    assert code == 1
+
+
+def test_a_listed_tool_whose_lock_disagrees_with_its_folder_fails_the_job(tmp_path, monkeypatch, routes, fakes):
+    def other_digest(entry):
+        name, _, _ = entry["artifacts"][0]["ref"].partition("@")
+        entry["artifacts"][0]["ref"] = f"{name}@sha256:{'0' * 64}"
+
+    unsigned_repo(tmp_path, monkeypatch, "zap", edit=other_digest)
+    docker, log, _ = capturing_docker(tmp_path)
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
+    assert not log.exists()
+    [error] = [e for e in r["errors"] if e.startswith("probe/Dockerfile: ")]
+    assert "fetch refused, not built" in error and "probe/tool.lock" in error
+    code, _ = issue_run(monkeypatch, tmp_path)
+    assert code == 1
 
 
 def test_a_folder_with_no_tool_lock_builds_from_the_checkout_as_before(tmp_path, monkeypatch, fakes):
