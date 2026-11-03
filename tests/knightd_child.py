@@ -14,7 +14,9 @@ tests/conftest.py does in a test's own process, since none of conftest runs here
   - `hold`: the call never returns; the worker that took it waits until the process ends.
   - `done`: the call returns done at once.
 
-Then it runs `knightd.main`, and leaves with its exit status.
+Then it runs `knightd.main`, and leaves with its exit status. A thread watches the parent: when the process that
+started the child goes away (a pytest worker killed before its block could reap the child), the child's parent pid
+changes and the child leaves at once with status ORPHANED, so no knightd outlives the test run.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -30,6 +33,9 @@ import fakebackend
 from knight import anchor, audit, doh, guard, keystore, knightd, osint, providers, queuestore, run
 
 MODES = ("hold", "done")
+# The exit status of a child whose parent went away, and how often the watcher looks.
+ORPHANED = 75
+WATCH_SECONDS = 0.2
 
 
 def refuse(what: str) -> Any:
@@ -59,11 +65,23 @@ def stub(mode: str, log: str) -> Any:
     return execute
 
 
+def watch_parent(parent: int) -> None:
+    """Leave the process at once, with ORPHANED, when its parent pid stops being `parent`."""
+
+    def watch() -> None:
+        while os.getppid() == parent:
+            time.sleep(WATCH_SECONDS)
+        os._exit(ORPHANED)
+
+    threading.Thread(target=watch, name="knightd-child-parent", daemon=True).start()
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2 or argv[0] not in MODES:
         print(f"usage: knightd_child.py {{{'|'.join(MODES)}}} LOG", file=sys.stderr)
         return 64
     mode, log = argv
+    watch_parent(os.getppid())
     anchor.ENFORCE = False
     queuestore.TMUTIL = None
     keystore.TMUTIL = None

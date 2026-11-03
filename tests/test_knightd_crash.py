@@ -488,3 +488,52 @@ def test_an_operators_flag_written_with_knightd_down_survives_the_restart_byte_f
                                               "reason": "operator", "nonce": doc["nonce"]}
     assert control.pause_path(ENG).read_bytes() == flag
     assert [e["data"]["nonce"] for e in sched("pause")].count(doc["nonce"]) == 1
+
+
+# --- A child whose parent is killed leaves with it --------------------------------------------
+
+# A parent that starts the knightd child with its output in argv[1], prints the child's pid, and waits for it.
+PARENT = """import subprocess, sys
+with open(sys.argv[1], "ab") as sink:
+    child = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT)
+print(child.pid, flush=True)
+child.wait()
+"""
+
+
+def test_a_knightd_child_whose_parent_is_killed_leaves_with_it(tmp_path):
+    """As when a pytest worker is killed before its block reaps the child: the parent goes with SIGKILL, and the
+    child it started sees its parent pid change and exits, so no knightd is left running. Only those two processes
+    are signalled, the child only if it outlived the check and is still the process that started."""
+    out, log = tmp_path / "out.txt", tmp_path / "log.txt"
+    parent = subprocess.Popen([sys.executable, "-c", PARENT, str(out), sys.executable, str(CHILD), "hold", str(log)],
+                              env=child_env(paths.home()), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              cwd=paths.home())
+    STARTED.append(parent)
+    pid, started = 0, None
+    try:
+        assert parent.stdout is not None
+        pid = int(parent.stdout.readline())
+        started = knightd.process_started(pid)
+        assert started is not None
+        deadline = time.monotonic() + 60
+        while True:
+            assert knightd.process_started(pid) == started, f"knightd exited: {out.read_text(errors='replace')}"
+            try:
+                if kf.ask({"verb": "status", "token": kf.operator_token()}, kf.control_path(), 5).get("pid") == pid:
+                    break
+            except (OSError, ValueError):
+                pass
+            assert time.monotonic() < deadline, "knightd never answered status"
+            time.sleep(0.05)
+        reap(parent)
+        deadline = time.monotonic() + 10
+        while knightd.process_started(pid) is not None:
+            assert time.monotonic() < deadline, f"knightd child {pid} outlived its parent"
+            time.sleep(0.05)
+    finally:
+        reap(parent)
+        assert parent.stdout is not None
+        parent.stdout.close()
+        if started is not None and knightd.process_started(pid) == started:
+            os.kill(pid, signal.SIGKILL)
