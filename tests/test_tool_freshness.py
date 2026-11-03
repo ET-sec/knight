@@ -863,3 +863,114 @@ def test_a_cancelled_check_job_is_reported_on_the_issue(monkeypatch, tmp_path):
     assert code == 1
     assert fake.verbs() == ["comment"]
     assert "cancelled" in fake.calls[-1][-1]
+
+
+# --- OPA behind: a loud heading in the issue, and the bump is a pull request opened by hand ---------------------
+#
+# OPA is the gate engine, so it is kept out of auto-update. When the OPA release src/knight/opa.py
+# pins is older than the latest release the daily lookup found for open-policy-agent/opa, the issue opens with a
+# heading that names both versions. The latest comes from the release lookup the scan already makes; no other fetch.
+
+
+def opa_row(pinned, latest):
+    return row(name="opa", kind="release", ref=f"open-policy-agent/opa@{pinned}", pinned=pinned, latest=latest,
+               behind=latest != pinned, days_behind=0 if latest == pinned else 4, scanned=False,
+               used_in=[".github/workflows/ci.yml:28"])
+
+
+def pin_opa(monkeypatch, tmp_path, version):
+    """Point the scan at a stand-in for src/knight/opa.py that pins `version`."""
+    source = tmp_path / "opa.py"
+    source.write_text(f'"""A stand-in for src/knight/opa.py."""\nVERSION = "{version}"\nSHA256 = {{}}\n')
+    monkeypatch.setattr(tf, "OPA_SOURCE", source)
+
+
+OPA_HEADING = "## OPA is behind: Knight pins OPA 1.22.0 and its latest release is 1.23.1"
+
+
+def test_the_opa_version_the_scan_compares_is_the_one_knight_pins():
+    from knight import opa
+
+    assert tf.OPA_SOURCE == REPO / "src" / "knight" / "opa.py"
+    assert tf.opa_pinned() == opa.VERSION
+
+
+def test_an_opa_release_newer_than_the_pinned_one_heads_the_issue(monkeypatch, tmp_path):
+    pin_opa(monkeypatch, tmp_path, "1.22.0")
+    body = tf.render(report([row(), opa_row("1.22.0", "1.23.1")]))
+    lines = body.splitlines()
+    # The heading is the first line of the body, above the summary and the table.
+    assert lines[0] == OPA_HEADING
+    assert lines[2].startswith("OPA is the gate engine, so it is kept out of auto-update.")
+    assert "A bump pull request to OPA 1.23.1 is opened by hand" in lines[2]
+    assert lines[4].startswith("Every pinned image and tool version in the repository")
+    # The release row itself stays in the table.
+    assert "| opa (.github/workflows/ci.yml:28) | 1.22.0 | 1.23.1 | 4 | n/a | none |" in body
+
+
+def test_the_newest_of_two_opa_lookups_heads_the_issue(monkeypatch, tmp_path):
+    # Two workflows pinning different OPA versions are two rows; the heading names the newest release either found.
+    pin_opa(monkeypatch, tmp_path, "1.22.0")
+    body = tf.render(report([opa_row("1.22.0", "1.23.1"), opa_row("1.21.0", "1.23.0")]))
+    assert body.splitlines()[0] == OPA_HEADING
+    body = tf.render(report([opa_row("1.21.0", "1.23.0"), opa_row("1.22.0", "1.23.1")]))
+    assert body.splitlines()[0] == OPA_HEADING
+
+
+@pytest.mark.parametrize("latest", ["1.22.0", "1.21.9", "1.23", "1.23.1-rc1"])
+def test_an_opa_release_that_is_not_newer_than_the_pinned_one_adds_no_heading(monkeypatch, tmp_path, latest):
+    pin_opa(monkeypatch, tmp_path, "1.22.0")
+    # A newer release of any other tool is a row in the table, never the OPA heading.
+    other = row(name="gitleaks", kind="release", ref="gitleaks/gitleaks@8.30.1", pinned="8.30.1", latest="8.31.0",
+                behind=True)
+    body = tf.render(report([other, opa_row("1.22.0", latest)]))
+    assert "OPA is behind" not in body
+    assert body.startswith("Every pinned image and tool version in the repository")
+
+
+def test_the_daily_check_takes_the_latest_opa_from_its_release_lookup(tmp_path, monkeypatch):
+    pin_opa(monkeypatch, tmp_path, "1.15.2")
+    asked = []
+
+    def releases(path):
+        asked.append(path)
+        return [{"tag_name": "v1.15.2", "published_at": "2026-09-01T00:00:00Z"},
+                {"tag_name": "v1.16.0", "published_at": "2026-10-01T00:00:00Z"}]
+
+    monkeypatch.setattr(tf, "github", releases)
+    monkeypatch.setattr(tf, "find_pins", StubPins([release_pin()]))
+    r = tf.check(tmp_path / "out", "grype", TODAY)
+    body = (tmp_path / "out" / "issue.md").read_text()
+    assert body.splitlines()[0] == "## OPA is behind: Knight pins OPA 1.15.2 and its latest release is 1.16.0"
+    assert r["findings"] is True
+    # The release lookup the scan already makes is the only request: the heading adds none.
+    assert asked == ["repos/open-policy-agent/opa/releases?per_page=100&page=1"]
+
+
+def test_the_issue_job_opens_the_issue_body_with_the_opa_heading(monkeypatch, tmp_path):
+    pin_opa(monkeypatch, tmp_path, "1.22.0")
+    code, fake = run_issue(monkeypatch, tmp_path, [issue(7)], report([row(), opa_row("1.22.0", "1.23.1")]))
+    assert code == 0
+    assert fake.verbs() == ["edit"]
+    assert fake.calls[-1][-1].splitlines()[0] == OPA_HEADING
+
+
+def test_the_issue_job_reopens_a_closed_issue_for_opa_behind(monkeypatch, tmp_path):
+    pin_opa(monkeypatch, tmp_path, "1.22.0")
+    code, fake = run_issue(monkeypatch, tmp_path, [issue(3, state="CLOSED")], report([opa_row("1.22.0", "1.23.1")]))
+    assert code == 0
+    assert fake.verbs() == ["reopen", "edit"]
+    assert fake.calls[-1][-1].splitlines()[0] == OPA_HEADING
+
+
+@pytest.mark.parametrize("text", [None, '"""No version here."""\n', 'VERSION = "1.22.0"\nVERSION = "1.23.1"\n',
+                                  'VERSION = "latest"\n'])
+def test_an_unreadable_opa_pin_is_said_on_the_issue_and_fails_the_run(monkeypatch, tmp_path, text):
+    source = tmp_path / "opa.py"
+    if text is not None:
+        source.write_text(text)
+    monkeypatch.setattr(tf, "OPA_SOURCE", source)
+    code, fake = run_issue(monkeypatch, tmp_path, [issue(7)], report([opa_row("1.22.0", "1.23.1")]))
+    assert code == 1
+    assert fake.verbs() == ["comment"]
+    assert "the OPA version Knight pins" in fake.calls[-1][-1]

@@ -41,6 +41,11 @@ on the issue (reopened or opened if needed, so a closed issue never reads as
 clean), and the run fails. The scan step has a time budget; a row it cannot
 start in time is an error too.
 
+OPA is the gate engine and is kept out of auto-update. When the OPA release
+src/knight/opa.py pins is older than the latest release the lookup found, the
+issue body opens with a heading that names both versions and says the bump is
+a pull request opened by hand.
+
 "Newer" means a tag of the same shape as the pin: same prefix, same suffix,
 same number of version parts, so 3.12-slim-trixie is compared with
 3.14-slim-trixie and never with a release candidate or another variant. A pin
@@ -111,6 +116,12 @@ ALPINE_CDN = "https://dl-cdn.alpinelinux.org/alpine"
 ALPINE_REPOSITORIES = ("main", "community")
 ALPINE_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
 RELEASE_PAGES = 3  # of 100 releases each
+# OPA is the gate engine, so no update reaches it on its own. When the release Knight pins in
+# src/knight/opa.py is older than the latest one the release lookup found, the issue opens with a heading that says
+# so, and the bump is a pull request opened by hand. The version is read as text, so the issue job runs without Knight.
+OPA_UPSTREAM = "open-policy-agent/opa"
+OPA_SOURCE = ROOT / "src" / "knight" / "opa.py"
+OPA_VERSION = re.compile(r'^VERSION = "([^"\n]*)"$', re.MULTILINE)
 
 
 # --- versions ----------------------------------------------------------------
@@ -686,8 +697,39 @@ def cell(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[|\r\n<>`\[\]]", " ", str(text))).strip()
 
 
+def opa_pinned() -> str:
+    """The OPA release Knight pins, `VERSION` in src/knight/opa.py. Raises ValueError when it cannot be read."""
+    try:
+        found = OPA_VERSION.findall(OPA_SOURCE.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"cannot read the OPA version Knight pins from {OPA_SOURCE.name}: {exc}") from exc
+    if len(found) != 1 or version_key(found[0], found[0]) is None:
+        raise ValueError(f"cannot read the OPA version Knight pins: {OPA_SOURCE.name} needs one VERSION line with a "
+                         "version number")
+    return found[0]
+
+
+def opa_behind(rows: list[dict], pinned: str) -> str | None:
+    """The newest OPA release the lookup found when it is newer than `pinned`, else None.
+
+    Only a latest of the same shape as `pinned` counts, as in newer_tags; a lookup that failed left it empty."""
+    mine = version_key(pinned, pinned)
+    newer = [(key, r["latest"]) for r in rows if r["ref"].startswith(f"{OPA_UPSTREAM}@")
+             and (key := version_key(r["latest"], pinned)) is not None and key > mine]
+    return max(newer)[1] if newer else None
+
+
 def render(report: dict) -> str:
-    lines = [
+    pinned = opa_pinned()
+    latest = opa_behind(report["rows"], pinned)
+    lines: list[str] = []
+    if latest:
+        # The loudest line the issue has: a heading above everything else.
+        lines += [f"## OPA is behind: Knight pins OPA {cell(pinned)} and its latest release is {cell(latest)}", "",
+                  "OPA is the gate engine, so it is kept out of auto-update. A bump pull request to OPA "
+                  f"{cell(latest)} is opened by hand: `VERSION` and `SHA256` in `src/knight/opa.py` and the setup-opa "
+                  "version in `.github/workflows/ci.yml`, through the lab tests in CI and a human review.", ""]
+    lines += [
         f"Every pinned image and tool version in the repository, checked {report['checked']} by "
         "`.github/workflows/tool-freshness.yml`. Nothing here merges itself: each bump goes through a pull request, "
         "the lab tests in CI, and a human review ([docs/tool-freshness.md](../blob/main/docs/tool-freshness.md)).",
@@ -819,10 +861,12 @@ def main() -> int:
         if result != "success":
             raise BadReport(f"the check job ended with {result}")
         report = vet(json.loads(args.report.read_text(encoding="utf-8")))
+        # Rendered here, so an OPA version that cannot be read is said on the issue and fails the run.
+        body = render(report)
     except (OSError, ValueError, BadReport) as exc:
         print(report_failure(str(exc), run_url))
         return 1
-    print(sync_issue(report, render(report), run_url))
+    print(sync_issue(report, body, run_url))
     # A failed lookup shows as a failed run, so a silent outage never reads as "all current".
     return 1 if report["errors"] else 0
 
