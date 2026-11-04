@@ -1597,8 +1597,9 @@ def _signs(row: TrustRow) -> str:
         return ("each release with OpenPGP; Knight checks the signature with gpgv against the key it pins, fingerprint "
                 f"{row.identity}")
     if row.kind == "gosumdb":
-        return ("nothing on the release itself; the Go checksum database vouches for the module, and Knight pins the "
-                f"database's key {row.identity}")
+        return ("nothing on the release itself; the pinned Go builder checks the module against go.sum, which the "
+                f"lock's module line matches. Knight pins the Go checksum database's key {row.identity} for a later "
+                "release and does not use it yet")
     if row.kind == "sigstore":
         return (f"each release with Sigstore, as {row.identity}; Knight has no Sigstore verifier yet, so it checks "
                 f"nothing it signs and checks the hash in the lock ({PINNED_BY_HASH[row.kind]})")

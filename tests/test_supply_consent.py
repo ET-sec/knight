@@ -143,6 +143,13 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
            "270e55f04915bfcecb5db8feb959d4c5ba86a48c094520a4f1c07571e1c79c59, size not recorded in the lock" in nmap
     naabu = block(text, "naabu")
     assert "sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8" in naabu
+    # The screen says what checks naabu's module in this release, go.sum, and that the pinned
+    # database key waits for a later one, so nobody reads it as used.
+    assert "Upstream signs: nothing on the release itself; the pinned Go builder checks the module against go.sum, " \
+           "which the lock's module line matches" in naabu
+    assert "Knight pins the Go checksum database's key sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+" \
+           "s3Ux18htTTAD8OuAn8 for a later release and does not use it yet" in naabu
+    assert "vouches" not in naabu
     assert "Artifact module: github.com/projectdiscovery/naabu/v2 v2.7.0, h1:" in naabu
     # The rows that pin no identity say so plainly, and install as the tools exempt by name (D-A, with
     # 2e's limit c: the screen says "no signer identity, pinned hash only").

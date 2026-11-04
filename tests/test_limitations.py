@@ -676,6 +676,18 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
         assert named in effect, named
     assert "naabu's module against the Go checksum database" not in effect
     assert "pull request 2" in closed and "second source" in closed
+    # On a Mac the first gpgv at the fixed paths may be Homebrew's, which the user can replace, and
+    # the lock's SHA-256 still pins the bytes.
+    gap, effect, closed = _row_with(rows, "the `gpgv` Knight runs")
+    for named in ("`/usr/bin/gpgv`", "`/opt/homebrew/bin/gpgv`", "`/usr/local/bin/gpgv`", "never searches `PATH`",
+                  "Homebrew", "running as the user", "SHA-256 its committed lock records"):
+        assert named in effect, named
+    assert "not yet scheduled" in closed
+    # ZAP installs exempt by name, so a knight ci ZAP job refuses only until the job's install ran.
+    gap, effect, closed = _row_with(rows, "`knight ci` needs the anchor")
+    assert "until ZAP can be installed" not in effect
+    assert "a ZAP job refuses as `tool_not_installed` until the job's install has run" in effect
+    assert "exempt by name" in effect
     gap, effect, closed = _row_with(rows, "repository tier")
     assert "latest verified" in effect and "pull request 2" in closed and "GA-305b" in closed
     gap, effect, closed = _row_with(rows, "Playwright and Chromium")
