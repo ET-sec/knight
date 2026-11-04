@@ -137,8 +137,13 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     nmap = block(text, "nmap")
     assert "Upstream signs: each release with OpenPGP; Knight checks the signature with gpgv against the key it pins, " \
            "fingerprint 436D66AB9A798425FDA0E3F801AF9F036B9355D0" in nmap
-    assert "You install nmap from nmap.org yourself" in nmap
-    assert "License note: counsel to confirm whether the NPSL covers Knight's adapter before release" in nmap
+    # The owner's approved wording (2026-11-04): exactly these two license lines, and the counsel note never on screen.
+    assert [line for line in nmap.split("\n") if line.startswith("  License")] == [
+        "  License: Nmap Public Source License. You install nmap from nmap.org yourself: Knight fetches it from there on "
+        "your yes and does not redistribute it",
+        "  License terms: https://nmap.org/npsl/",
+    ]
+    assert "counsel" not in text.lower() and "License note" not in text
     assert "Artifact nmap-7.993.tar.bz2: https://nmap.org/dist/nmap-7.993.tar.bz2, SHA-256 " \
            "270e55f04915bfcecb5db8feb959d4c5ba86a48c094520a4f1c07571e1c79c59, size not recorded in the lock" in nmap
     naabu = block(text, "naabu")

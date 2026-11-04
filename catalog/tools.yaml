@@ -93,6 +93,7 @@ catalog:
       origin: third_party
       wrapper: nmap/
       license: Nmap Public Source License
+      license_terms: https://nmap.org/npsl/
       upstream: https://nmap.org
       last_reviewed: 2026-10-16
       notes: counsel to confirm whether the NPSL covers Knight's adapter before release; an OEM license exists

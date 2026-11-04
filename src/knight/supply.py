@@ -1591,8 +1591,10 @@ def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, An
                          "not redistribute it")
     lines = [f"{tool} {entry['version']}, repository tier: the version Knight's CI tested",
              f"  Official source: {source}", license_line]
-    if tool in LICENSE_NOTED and listed.get("notes"):
-        lines.append(f"  License note: {listed['notes']}")
+    # The owner approved the license text on the screen (2026-11-04): the license line and the terms link. The catalog's
+    # notes stay off the screen; they carry the counsel to-do that GA-303 tracks.
+    if tool in LICENSE_NOTED and listed.get("license_terms"):
+        lines.append(f"  License terms: {listed['license_terms']}")
     lines.append(f"  Upstream signs: {_signs(row)}")
     refusal = unfetchable(row)
     if refusal is not None:
