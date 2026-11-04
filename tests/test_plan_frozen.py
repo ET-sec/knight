@@ -1,18 +1,17 @@
 """The lab web-1 plan, frozen as a knight-plan/1 document beside the public key that checks its scope signature.
 
-The fixture is the plan `plan.make` returns for the lab scope after one nmap top100 scan of the lab target, signed
+The fixture is the plan `plan.make` returned, before knight-plan/2, for the lab scope after one nmap top100 scan of the lab target, signed
 the way tests/test_plan.py `signed` signs it, with each candidate's exec_sha256 held at sixty-four `e` characters as
-`test_the_lab_plan_hash_is_pinned` holds it. So its sha256 is PINNED_LAB_PLAN and it records exec_sha256, which
+`test_the_lab_plan_hash_is_pinned` held it. So its sha256 is PINNED_LAB_PLAN and it records exec_sha256, which
 `check` needs. `recorded.gate_preflight` is left out: it is outside the plan hash and `check` does not read it. The
 private key that signed the scope lived only in the writer test's temporary folder. The readers hand the document to
 `plan.check` with the public key and nothing else: no OPA, no audit chain and no plan file, since the command line
 refuses a plaintext plan.
 
-The re-freeze rule: the fixture is regenerated only in a commit whose message says why, and that commit leaves
-`candidates`, `selected` and `skipped` equal to FROZEN_KEYS, FROZEN_SELECTED and FROZEN_SKIPPED below, which the writer
-asserts before it writes. To regenerate, run `test_the_frozen_fixture_can_be_regenerated` alone with
-KNIGHT_PARITY_WRITE=1 and CI unset, review the diff, then run this file again without the variable. Nobody edits
-either file by hand.
+The fixture is frozen for good. Since `make` writes knight-plan/2, the writer refuses any document that is not
+knight-plan/1, and the writer test stops at its PINNED_LAB_PLAN assert, so the fixture is never rewritten. The writer
+also refuses while CI is set, and refuses a document whose `candidates`, `selected` and `skipped` differ from
+FROZEN_KEYS, FROZEN_SELECTED and FROZEN_SKIPPED below. Nobody edits either file by hand.
 """
 
 import copy
@@ -46,6 +45,8 @@ def write_fixture(doc: dict[str, Any], pub: bytes) -> None:
         raise AssertionError(f"the frozen plan is written only with {WRITE}=1, so no test rewrites it by accident")
     if "CI" in os.environ:
         raise AssertionError(f"{WRITE}=1 is refused while CI is set: the frozen plan is rewritten on a developer's machine and its diff reviewed")
+    if doc.get("format") != "knight-plan/1":
+        raise AssertionError(f"the frozen plan is a knight-plan/1 document and is never rewritten as {doc.get('format')!r}: `make` writes knight-plan/2 now")
     if ([c["key"] for c in doc["candidates"]], doc["selected"], doc["skipped"]) != (FROZEN_KEYS, FROZEN_SELECTED, FROZEN_SKIPPED):
         raise AssertionError("a re-freeze must leave the candidates, selected and skipped as they were frozen")
     text = json.dumps(doc, indent=2, sort_keys=True) + "\n"
@@ -79,6 +80,23 @@ def test_the_frozen_fixture_writer_refuses_while_ci_is_set(monkeypatch):
     monkeypatch.setenv("CI", "true")
     with pytest.raises(AssertionError, match="refused while CI is set"):
         write_fixture(frozen(), PUB.read_bytes())
+    assert (FIXTURE.read_bytes(), PUB.read_bytes()) == before
+
+
+def test_the_frozen_fixture_writer_refuses_a_knight_plan_2_document(tmp_path, monkeypatch):
+    # `make` writes knight-plan/2 now, and the knight-plan/1 fixture is never rewritten, so the writer refuses any other
+    # format even with the variable set, CI unset and the candidates as frozen. It writes under tmp_path if it fails.
+    before, old = (FIXTURE.read_bytes(), PUB.read_bytes()), frozen()
+    doc = plan._assemble(old["engagement"], old["recorded"])
+    assert doc["format"] == "knight-plan/2" and doc["candidates"] == old["candidates"]
+    for name, path in (("FOLDER", tmp_path), ("FIXTURE", tmp_path / FIXTURE.name), ("PUB", tmp_path / PUB.name)):
+        monkeypatch.setitem(globals(), name, path)
+    monkeypatch.setenv(WRITE, "1")
+    monkeypatch.delenv("CI", raising=False)
+    with pytest.raises(AssertionError, match=r"^the frozen plan is a knight-plan/1 document and is never rewritten as 'knight-plan/2'"):
+        write_fixture(doc, before[1])
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.undo()
     assert (FIXTURE.read_bytes(), PUB.read_bytes()) == before
 
 

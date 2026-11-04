@@ -113,10 +113,10 @@ def test_a_plan_names_the_rule_set_it_was_assembled_with(monkeypatch):
     from knight import plan, rules
 
     frozen = json.loads((Path(__file__).resolve().parent / "fixtures" / "plan" / "web-1-lab-v1.json").read_text(encoding="utf-8"))
-    again = plan._assemble(frozen["engagement"], frozen["recorded"])
+    again = plan._assemble(frozen["engagement"], frozen["recorded"], "web-1", plan.FORMAT_1)
     assert again["rules"] == "web-1" and again["sha256"] == frozen["sha256"]
     monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
     rules.register(dataclasses.replace(rules.get("web-1"), id="stand-in-1"))
-    other = plan._assemble(frozen["engagement"], frozen["recorded"], "stand-in-1")
+    other = plan._assemble(frozen["engagement"], frozen["recorded"], "stand-in-1", plan.FORMAT_1)
     assert other["rules"] == "stand-in-1"
     assert other["candidates"] == frozen["candidates"] and other["sha256"] != frozen["sha256"]

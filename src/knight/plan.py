@@ -73,11 +73,17 @@ from cryptography.exceptions import InvalidSignature
 from knight import audit, authorize, binding, decision, gate, graph, opa, paths, profile, records, scope
 from knight import rules as rulesets
 from knight.gate import repo_root
-from knight.rules import common, web_1
+from knight.rules import common, hashing, web_1
 from knight.rules.common import CONTEXT, COST_KEY, TIERS, PlanError, _decimal, _hash, _whole
 from knight.rules.web_1 import TIER_MAX, WEIGHT_KEYS
 
-FORMAT = "knight-plan/1"
+# The format `make` writes. A knight-plan/2 plan records the SHA-256 of each module its rule set declares
+# (rules/hashing.py), so `check` names a module edited since the plan was made. A knight-plan/1 plan records none, was
+# always made with web-1, and still checks: `check` recomputes it with web-1 and the inputs that format records.
+FORMAT_1 = "knight-plan/1"
+FORMAT = "knight-plan/2"
+FORMATS = (FORMAT_1, FORMAT)
+FORMAT_1_RULES = "web-1"
 # The rule set a plan is made with when its caller names none (rules/__init__.py).
 RULES = rulesets.DEFAULT
 ADVISOR = "off"
@@ -188,7 +194,8 @@ def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str
 # --- plans -----------------------------------------------------------------------
 
 
-def _inputs(recorded: dict[str, Any]) -> dict[str, Any]:
+def _inputs_1(recorded: dict[str, Any]) -> dict[str, Any]:
+    """The inputs a knight-plan/1 plan records."""
     return {
         "scope_sha256": hashlib.sha256(scope.canonical_bytes(recorded["scope"])).hexdigest(),
         "graph_sha256": _hash({"nodes": recorded["graph"]["nodes"], "edges": recorded["graph"]["edges"]}),
@@ -199,6 +206,23 @@ def _inputs(recorded: dict[str, Any]) -> dict[str, Any]:
         "exec_sha256_sha256": _hash(recorded["exec_sha256"]),
         # No rule in web-1 reads vulnerability data, so there is no snapshot to pin yet.
         "knowledge_base": None,
+    }
+
+
+def _inputs_2(recorded: dict[str, Any], rules: str) -> dict[str, Any]:
+    """The inputs a knight-plan/2 plan records: knight-plan/1's, the rule set's module hashes, and the knowledge base and
+    verification inputs, null until a rule set reads them (web-1 reads neither)."""
+    try:
+        rule_set = rulesets.get(rules)
+        modules, whole = hashing.module_hashes(rule_set), hashing.rules_sha256(rule_set)
+    except rulesets.RuleSetError as exc:
+        raise PlanError(str(exc)) from exc
+    return {
+        **_inputs_1(recorded),
+        "rule_modules": modules,
+        "rules_sha256": whole,
+        "knowledge_base": {"kb_tree_sha256": None, "kb_rows_read": None, "intel_snapshot_sha256": None, "intel_rows_read": None},
+        "verification": None,
     }
 
 
@@ -225,8 +249,9 @@ def advisor_view(recorded: dict[str, Any], root: Path | None = None) -> dict[str
     return advisor.view({k: recorded[k] for k in ("scope", "graph", "done", "failed", "weights")} | {"advisor_proposals": []}, root)
 
 
-def _assemble(engagement: str, recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str, Any]:
-    doc = {"format": FORMAT, "engagement": engagement, "rules": rules, "advisor": _advisor_name(recorded), "inputs": _inputs(recorded), **compute(recorded, rules)}
+def _assemble(engagement: str, recorded: dict[str, Any], rules: str = rulesets.DEFAULT, fmt: str = FORMAT) -> dict[str, Any]:
+    inputs = _inputs_1(recorded) if fmt == FORMAT_1 else _inputs_2(recorded, rules)
+    doc = {"format": fmt, "engagement": engagement, "rules": rules, "advisor": _advisor_name(recorded), "inputs": inputs, **compute(recorded, rules)}
     return {**doc, "sha256": _hash(doc), "recorded": recorded}
 
 
@@ -480,9 +505,15 @@ def write(doc: dict[str, Any]) -> tuple[Path, tuple[int, int] | None]:
 
 
 def check(doc: Any, pub: Path) -> list[str]:
-    """Every way a recorded plan fails to reproduce from its own recorded inputs. Empty means it reproduces."""
-    if not isinstance(doc, dict) or doc.get("format") != FORMAT:
-        return [f"not a {FORMAT} document"]
+    """Every way a recorded plan fails to reproduce from its own recorded inputs. Empty means it reproduces.
+
+    A knight-plan/1 plan is recomputed with web-1 and the inputs knight-plan/1 records, as it was made. A knight-plan/2
+    plan is recomputed with the rule set registered under its exact `rules` id, or with the default set when no set
+    holds that id, so the rules comparison below names both; its module hashes are then compared one by one.
+    """
+    fmt = doc.get("format") if isinstance(doc, dict) else None
+    if fmt not in FORMATS:
+        return [f"not a {FORMAT_1} or {FORMAT} document"]
     problems: list[str] = []
     if doc.get("sha256") != _hash(_body(doc)):
         problems.append("the plan's sha256 does not match its contents")
@@ -507,8 +538,13 @@ def check(doc: Any, pub: Path) -> list[str]:
         problems.append(f"the recorded scope does not match the scope schema: {p}")
     if recorded["scope"].get("engagement") != doc.get("engagement"):
         problems.append("the recorded scope is for another engagement")
+    named = doc.get("rules")
+    if fmt == FORMAT_1:
+        rules = FORMAT_1_RULES
+    else:
+        rules = named if isinstance(named, str) and named in rulesets.RULE_SETS else rulesets.DEFAULT
     try:
-        again = _assemble(doc["engagement"], recorded)
+        again = _assemble(doc["engagement"], recorded, rules, fmt)
     except (PlanError, KeyError, TypeError, AttributeError) as exc:
         return [*problems, f"the plan cannot be recomputed: {exc}"]
     for field in ("rules", "advisor", "inputs", "skipped", "selected"):
@@ -516,6 +552,8 @@ def check(doc: Any, pub: Path) -> list[str]:
             problems.append(f"{field} differs when recomputed")
             if field == "rules":
                 problems.append(f"the plan was made with rule set {doc.get('rules')!r} and this version runs {again['rules']!r}; make a new plan")
+    if fmt == FORMAT and named == again["rules"]:
+        problems += _module_problems(doc.get("inputs"), again["inputs"]["rule_modules"], again["rules"])
     mine, theirs = doc.get("candidates"), again["candidates"]
     if not isinstance(mine, list) or len(mine) != len(theirs):
         problems.append(f"recomputing gives {len(theirs)} candidates, the plan holds {len(mine) if isinstance(mine, list) else 'none'}")
@@ -537,6 +575,28 @@ def check(doc: Any, pub: Path) -> list[str]:
         problems += _advisor_replay(recorded)
     elif recorded["advisor_proposals"]:
         problems.append("the plan holds advisor proposals, but no advisor record they could come from")
+    return problems
+
+
+def _module_problems(inputs: Any, now: dict[str, str], rules: str) -> list[str]:
+    """One line per module whose hash the plan records differently from this version, naming the module.
+
+    The names compared are the ones the rule set declares and the ones the plan records; neither is imported or read.
+    """
+    held = inputs.get("rule_modules") if isinstance(inputs, dict) else None
+    if not isinstance(held, dict):
+        return ["the plan records no rule module hashes"]
+    problems = []
+    for name in sorted({*held, *now}, key=str):
+        theirs, mine = held.get(name), now.get(name)
+        if theirs == mine:
+            continue
+        if mine is None:
+            problems.append(f"the plan records rule module {name!r}, which rule set {rules} does not declare")
+        elif theirs is None:
+            problems.append(f"rule module {name} is declared by rule set {rules} and the plan records no hash for it")
+        else:
+            problems.append(f"rule module {name} changed since this plan was made (the plan holds {str(theirs)[:12]}, this version holds {mine[:12]}); {rules} is frozen, so a change belongs in a new rule set")
     return problems
 
 

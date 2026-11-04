@@ -24,8 +24,12 @@ ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
 FIXTURE = ROOT / "tests" / "fixtures" / "nmap" / "juice-shop.xml"
 TARGET = "juice-shop.lab.test"
-# A change to the rules, the formula, the weights or the plan's shape changes this value; update it on purpose, never by accident.
+# The lab plan as knight-plan/1 made it, frozen in tests/fixtures/plan/web-1-lab-v1.json, which tests/test_plan_frozen.py
+# holds to this value; it never changes.
 PINNED_LAB_PLAN = "763d3eddc491223f6ba336fdb1686b9935298e2e01b222dfcddb13d7a48a44b7"
+# The lab plan `make` writes today, in knight-plan/2. A change to the rules, the formula, the weights, a web-1 module or
+# the plan's shape changes this value; update it on purpose, never by accident.
+PINNED_LAB_PLAN_2 = "fb790195459363673e19d7d383679c6aaa7664c6baa1e55607646c66f78e213a"
 # The lab scan finds HTTP on port 3000 (nmap's HTTP probe got an HTTP answer), so rule web.first-crawl plans this.
 CRAWL = f"web/scrapling/http/{TARGET}/3000"
 
@@ -399,8 +403,8 @@ def test_inputs_are_fingerprinted(home, tmp_path, keys):
     assert doc["inputs"]["done_sha256"] == g["done_sha256"]
     assert doc["inputs"]["weights_sha256"] == plan._hash(plan.load_weights())
     assert doc["inputs"]["advisor_proposals_sha256"] == plan._hash([])
-    assert doc["inputs"]["knowledge_base"] is None
-    assert (doc["rules"], doc["advisor"], doc["format"]) == ("web-1", "off", "knight-plan/1")
+    assert doc["inputs"]["knowledge_base"] == {"kb_tree_sha256": None, "kb_rows_read": None, "intel_snapshot_sha256": None, "intel_rows_read": None}
+    assert (doc["rules"], doc["advisor"], doc["format"]) == ("web-1", "off", "knight-plan/2")
 
 
 @needs_opa
@@ -410,7 +414,7 @@ def test_the_lab_plan_hash_is_pinned(home, tmp_path, keys, monkeypatch):
     # Each candidate's exec_sha256 is held fixed, so an edit to a profile, the catalog or a build folder leaves the pin
     # alone; test_a_plan_candidate_carries_exec_sha256_and_check_replays_it checks the real hashes.
     monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: "e" * 64)
-    assert plan.make("lab-001", signed(tmp_path, keys), keys[1])["sha256"] == PINNED_LAB_PLAN
+    assert plan.make("lab-001", signed(tmp_path, keys), keys[1])["sha256"] == PINNED_LAB_PLAN_2
 
 
 @needs_opa
@@ -621,8 +625,8 @@ def test_a_scope_for_another_engagement_fails_the_check(home, tmp_path, keys):
 @pytest.mark.parametrize(
     ("doc", "expected"),
     [
-        ([], "not a knight-plan/1 document"),
-        ({"format": "knight-plan/0"}, "not a knight-plan/1 document"),
+        ([], "not a knight-plan/1 or knight-plan/2 document"),
+        ({"format": "knight-plan/0"}, "not a knight-plan/1 or knight-plan/2 document"),
         ({"format": "knight-plan/1"}, "the plan holds no recorded inputs"),
     ],
 )
@@ -801,7 +805,7 @@ def test_a_plan_file_holds_no_plaintext(home, tmp_path, keys, capsys):
     record = planned_record(tmp_path, keys, capsys)
     blob = record.read_bytes()
     signature = scope.signature_path(tmp_path / "scope.yaml").read_text(encoding="ascii").strip()
-    for clear in (TARGET.encode(), b"172.18.0.2", signature.encode(), b"knight-plan/1"):
+    for clear in (TARGET.encode(), b"172.18.0.2", signature.encode(), b"knight-plan/2"):
         assert clear not in blob, clear
     with pytest.raises(ValueError):
         json.loads(blob)
@@ -1032,7 +1036,7 @@ def test_planning_leaves_no_plan_plaintext_anywhere_under_the_home(home, tmp_pat
     assert any(p.suffix == ".plan" for p in kept)
     for p in kept:
         blob = p.read_bytes()
-        for clear in (signature.encode(), b"knight-plan/1"):
+        for clear in (signature.encode(), b"knight-plan/2"):
             assert clear not in blob, (p, clear)
 
 
