@@ -2,13 +2,21 @@
 
 This folder holds the in-image wrapper: a small program, written in Go with the standard library only, that will run as the first process inside the container of a tool whose profile declares `output`, and send the tool's output to Knight as frames. It is a different thing from the VM wrapper, `vm/knight-re.sh`, which starts the knight-re virtual machine ([docs/runtime.md](../docs/runtime.md)), and from the catalog key `wrapper:`, which names the build folder of a third party tool.
 
-What is here today is the frame codec, in `frames/`. It reads and writes the format that `src/knight/frames.py` defines, against the same golden vectors under [tests/fixtures/frames/](../tests/fixtures/frames/): every refusal carries the same reason code as the Python reader, every length is checked against its cap before anything of that length is allocated, a body is read 64 kibibytes (KiB) at a time at most, and a byte after the final frame is refused. The Python module's docstring is the format's description; this package follows it and adds nothing to it. No image carries the wrapper yet.
+The parts:
+
+- `frames/` is the frame codec. It reads and writes the format that `src/knight/frames.py` defines, against the same golden vectors under [tests/fixtures/frames/](../tests/fixtures/frames/): every refusal carries the same reason code as the Python reader, every length is checked against its cap before anything of that length is allocated, a body is read 64 kibibytes (KiB) at a time at most, and a byte after the final frame is refused. The Python module's docstring is the format's description; this package follows it and adds nothing to it. `WriteDeclared` declares a member it may not send, which the reader refuses with `count`.
+- `control/` reads the control stream the harness sends on the wrapper's stdin: one header with the tool's path, its arguments, its deadline and its one output member with that member's cap, then a heartbeat byte every second. `src/knight/wire.py` writes it, and both sides read the vectors under [tests/fixtures/wrapper/](../tests/fixtures/wrapper/). The package docstring gives the layout and the order of checks.
+- `supervise/` runs the tool in a process group of its own, with stdin on /dev/null and stdout and stderr on pipes of its own. It kills the group at the deadline, when no heartbeat has come for 10 seconds or the control stream ends, and when stdout passes the member's cap, and it passes SIGTERM on. After the tool exits it kills the group again and, as process 1, every process it can signal, and reaps them, before the final frame is written. On linux `Prepare` calls `prctl(PR_SET_DUMPABLE, 0)` first; on any other system it refuses.
+- `main.go` puts them together. It exits 125 with no frame when it cannot prepare itself or the header is refused or does not arrive within the loss window, 126 or 127 when the tool cannot run or is not there, and otherwise with the tool's exit status, or 128 plus the signal that ended it. The final frame carries the same status. The member is sent only when the tool ended on its own and its whole output, not empty, was read within its cap.
+
+No image carries the wrapper yet. Orphans the tool leaves while it runs are reaped only after it exits.
 
 ## Rules for this folder
 
 - Standard library only: `go.mod` lists no requirement, and no file imports `C`, so the binary builds with cgo off.
 - Go source lives only here and in `naabu/`, which holds a module file for the naabu build. `scripts/check_repo.py` `check_go_sources` fails a Go file or a module file anywhere else, a requirement or a toolchain line in `go.mod`, and an import of `C`; CI's required `repo-checks` job vets, race tests, fuzzes, scans and cross builds this module.
 - A vector added under `tests/fixtures/frames/` gets a row in `goldenRows` in `frames/frames_test.go`; `tests/test_wrapper_vectors.py` fails until it has one.
+- A vector added under `tests/fixtures/wrapper/` gets an entry in that folder's `manifest.json`; `control/control_test.go` and `tests/test_wire.py` both fail until it has one. A constant in `control/control.go` and its twin in `src/knight/wire.py` change together; `tests/test_wire.py` compares them.
 
 ## Checks
 
@@ -18,4 +26,7 @@ From this folder, with the Go release `go.mod` names and `GOTOOLCHAIN=local`, so
 go vet ./...
 go test -race ./...
 go test -run '^$' -fuzz FuzzRead -fuzztime 30s ./frames
+go test -run '^$' -fuzz FuzzRead -fuzztime 30s ./control
 ```
+
+The supervise tests run real processes through `/bin/sh` and `perl`; the `prctl` test runs only on linux.

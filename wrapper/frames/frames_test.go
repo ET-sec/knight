@@ -545,3 +545,44 @@ func FuzzRead(f *testing.F) {
 		}
 	})
 }
+
+func TestWriteDeclaredReproducesAMemberThatIsNeverSent(t *testing.T) {
+	var out bytes.Buffer
+	declared := []Declared{{"alpha", 1024}, {"beta", 1024}}
+	if err := WriteDeclared(&out, declared, []Body{{"alpha", []byte("first body")}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out.Bytes(), readVector(t, "never_sent.bin")) {
+		t.Fatalf("WriteDeclared does not reproduce never_sent.bin:\n% x", out.Bytes())
+	}
+}
+
+func TestWriteDeclaredRefusesABodyItDidNotDeclareOrOverItsCap(t *testing.T) {
+	cases := map[string][]Body{
+		"undeclared": {{"gamma", []byte("x")}},
+		"oversize":   {{"alpha", []byte("too long")}},
+		"twice":      {{"alpha", []byte("a")}, {"alpha", []byte("b")}},
+		"empty":      {{"alpha", nil}},
+	}
+	for name, members := range cases {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := WriteDeclared(&out, []Declared{{"alpha", 4}}, members, 0); err == nil {
+				t.Fatalf("WriteDeclared wrote a stream the reader refuses: % x", out.Bytes())
+			}
+			if out.Len() != 0 {
+				t.Fatalf("WriteDeclared wrote %d bytes before it refused", out.Len())
+			}
+		})
+	}
+}
+
+func TestCheckNameIsTheReadersNameRule(t *testing.T) {
+	for raw, ok := range map[string]bool{"nmap.xml": true, "o": true, "Nmap": false, "_x": false, "a b": false, "": false} {
+		_, err := CheckName([]byte(raw))
+		var fe *Error
+		if ok != (err == nil) || (err != nil && (!errors.As(err, &fe) || fe.Reason != "name")) {
+			t.Errorf("CheckName(%q) = %v, want ok %v", raw, err, ok)
+		}
+	}
+}

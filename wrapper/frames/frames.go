@@ -372,6 +372,72 @@ func Write(w io.Writer, members []Body, status int32, caps map[string]uint64) er
 	if _, err := w.Write(head.Bytes()); err != nil {
 		return err
 	}
+	return writeBodies(w, members, status)
+}
+
+// CheckName holds raw to the name rule the reader applies: a length from 1 to MaxName, ASCII, a first byte from
+// [a-z0-9], then any of [a-z0-9_.-]. A refusal is an *Error with reason "name".
+func CheckName(raw []byte) (string, error) {
+	if len(raw) < 1 || len(raw) > MaxName {
+		return "", fail("name", "name length %d is outside 1..%d", len(raw), MaxName)
+	}
+	return checkName(raw)
+}
+
+// Declared is one header entry: a member's name and the cap the header gives it.
+type Declared struct {
+	Name string
+	Cap  uint64
+}
+
+// WriteDeclared writes a header that declares every entry of declared in order, one member frame per body in
+// order, and the final frame with status and the count of bodies sent. A declared member with no body is never
+// sent, so a reader refuses the stream with "count"; the wrapper writes that when it holds no output to send.
+// It refuses, before it writes a byte, a stream the reader would refuse for any other reason: a declared count
+// outside 1 to MaxMembers, a bad or repeated name, a body that was not declared, sent twice, empty or over its cap.
+func WriteDeclared(w io.Writer, declared []Declared, members []Body, status int32) error {
+	if len(declared) < 1 || len(declared) > MaxMembers {
+		return fmt.Errorf("frames: %d declared members, the reader takes 1 to %d", len(declared), MaxMembers)
+	}
+	caps := make(map[string]uint64, len(declared))
+	var head bytes.Buffer
+	head.WriteString(Magic)
+	head.Write(binary.BigEndian.AppendUint16(nil, uint16(len(declared))))
+	for _, d := range declared {
+		if _, err := CheckName([]byte(d.Name)); err != nil {
+			return err
+		}
+		if _, twice := caps[d.Name]; twice {
+			return fmt.Errorf("frames: %s declared twice", quoted(d.Name))
+		}
+		caps[d.Name] = d.Cap
+		head.WriteByte(byte(len(d.Name)))
+		head.WriteString(d.Name)
+		head.Write(binary.BigEndian.AppendUint64(nil, d.Cap))
+	}
+	sent := make(map[string]bool, len(members))
+	for _, m := range members {
+		limit, ok := caps[m.Name]
+		switch {
+		case !ok:
+			return fmt.Errorf("frames: %s was not declared", quoted(m.Name))
+		case sent[m.Name]:
+			return fmt.Errorf("frames: %s sent twice", quoted(m.Name))
+		case len(m.Data) == 0:
+			return fmt.Errorf("frames: %s has an empty body", quoted(m.Name))
+		case uint64(len(m.Data)) > limit:
+			return fmt.Errorf("frames: %s is %d bytes, over its cap %d", quoted(m.Name), len(m.Data), limit)
+		}
+		sent[m.Name] = true
+	}
+	if _, err := w.Write(head.Bytes()); err != nil {
+		return err
+	}
+	return writeBodies(w, members, status)
+}
+
+// writeBodies writes one member frame per body in order, then the final frame with status and the count of bodies.
+func writeBodies(w io.Writer, members []Body, status int32) error {
 	for _, m := range members {
 		var frame bytes.Buffer
 		frame.WriteByte(TypeMember)

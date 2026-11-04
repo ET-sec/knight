@@ -1,0 +1,123 @@
+{
+  "arg_long.bin": {
+    "check": "argument 0 is 65537 bytes, over 65536",
+    "reason": "args"
+  },
+  "arg_nul.bin": {
+    "check": "argument 0 holds a NUL byte",
+    "fields": {"args": ["a\u0000b"], "deadline_ms": 1767225600000, "members": [{"cap": 1, "name": "o"}], "path": "/t"},
+    "reason": "args"
+  },
+  "args_count.bin": {
+    "check": "argument count 1025 is over 1024",
+    "reason": "args"
+  },
+  "bad_magic.bin": {
+    "check": "bad magic",
+    "reason": "header"
+  },
+  "cap_over.bin": {
+    "check": "cap 67108865 is outside 1..67108864",
+    "fields": {"args": [], "deadline_ms": 1767225600000, "members": [{"cap": 67108865, "name": "o"}], "path": "/t"},
+    "reason": "cap"
+  },
+  "cap_zero.bin": {
+    "check": "cap 0 is outside 1..67108864",
+    "fields": {"args": [], "deadline_ms": 1767225600000, "members": [{"cap": 0, "name": "o"}], "path": "/t"},
+    "reason": "cap"
+  },
+  "deadline_over.bin": {
+    "check": "deadline 9223372036854775808 is outside 1..9223372036854775807",
+    "fields": {"args": [], "deadline_ms": 9223372036854775808, "members": [{"cap": 1, "name": "o"}], "path": "/t"},
+    "reason": "deadline"
+  },
+  "deadline_zero.bin": {
+    "check": "deadline 0 is outside 1..9223372036854775807",
+    "fields": {"args": [], "deadline_ms": 0, "members": [{"cap": 1, "name": "o"}], "path": "/t"},
+    "reason": "deadline"
+  },
+  "good.bin": {
+    "beats": 0,
+    "header": {"args": ["-oX", "-", "192.0.2.1"], "deadline_ms": 1767225600000, "members": [{"cap": 1048576, "name": "nmap.xml"}], "path": "/usr/bin/nmap"}
+  },
+  "good_beats.bin": {
+    "beats": 3,
+    "header": {"args": ["-oX", "-", "192.0.2.1"], "deadline_ms": 1767225600000, "members": [{"cap": 1048576, "name": "nmap.xml"}], "path": "/usr/bin/nmap"}
+  },
+  "good_empty_arg.bin": {
+    "beats": 0,
+    "header": {"args": [""], "deadline_ms": 1, "members": [{"cap": 1, "name": "o"}], "path": "/t"}
+  },
+  "good_limits.bin": {
+    "beats": 0,
+    "header": {"args": [], "deadline_ms": 1, "members": [{"cap": 67108864, "name": "o"}], "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+  },
+  "good_minimal.bin": {
+    "beats": 0,
+    "header": {"args": [], "deadline_ms": 1, "members": [{"cap": 1, "name": "o"}], "path": "/t"}
+  },
+  "heartbeat_bad.bin": {
+    "check": "byte 0x02 is not a heartbeat",
+    "reason": "heartbeat"
+  },
+  "members_two.bin": {
+    "check": "member count 2, the wrapper feeds exactly 1",
+    "fields": {"args": [], "deadline_ms": 1767225600000, "members": [{"cap": 1, "name": "o"}, {"cap": 1, "name": "p"}], "path": "/t"},
+    "reason": "members"
+  },
+  "members_zero.bin": {
+    "check": "member count 0, the wrapper feeds exactly 1",
+    "fields": {"args": [], "deadline_ms": 1767225600000, "members": [], "path": "/t"},
+    "reason": "members"
+  },
+  "name_empty.bin": {
+    "check": "name length 0 is outside 1..64",
+    "fields": {"args": [], "deadline_ms": 1767225600000, "members": [{"cap": 1, "name": ""}], "path": "/t"},
+    "reason": "name"
+  },
+  "name_long.bin": {
+    "check": "name length 65 is outside 1..64",
+    "fields": {"args": [], "deadline_ms": 1767225600000, "members": [{"cap": 1, "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}], "path": "/t"},
+    "reason": "name"
+  },
+  "name_upper.bin": {
+    "check": "a name must match [a-z0-9][a-z0-9_.-]*, got 'Nmap'",
+    "fields": {"args": [], "deadline_ms": 1767225600000, "members": [{"cap": 1, "name": "Nmap"}], "path": "/t"},
+    "reason": "name"
+  },
+  "path_empty.bin": {
+    "check": "path length 0 is outside 1..4096",
+    "fields": {"args": [], "deadline_ms": 1767225600000, "members": [{"cap": 1, "name": "o"}], "path": ""},
+    "reason": "path"
+  },
+  "path_long.bin": {
+    "check": "path length 4097 is outside 1..4096",
+    "reason": "path"
+  },
+  "path_nul.bin": {
+    "check": "the path holds a NUL byte",
+    "fields": {"args": [], "deadline_ms": 1767225600000, "members": [{"cap": 1, "name": "o"}], "path": "/a\u0000b"},
+    "reason": "path"
+  },
+  "path_relative.bin": {
+    "check": "the path \"nmap\" is not absolute",
+    "fields": {"args": [], "deadline_ms": 1767225600000, "members": [{"cap": 1, "name": "o"}], "path": "nmap"},
+    "reason": "path"
+  },
+  "truncated_arg.bin": {
+    "check": "wanted 5 bytes, got 2",
+    "reason": "truncated"
+  },
+  "truncated_cap.bin": {
+    "check": "wanted 8 bytes, got 2",
+    "reason": "truncated"
+  },
+  "truncated_deadline.bin": {
+    "check": "wanted 8 bytes, got 2",
+    "reason": "truncated"
+  },
+  "truncated_magic.bin": {
+    "check": "wanted 4 bytes, got 2",
+    "reason": "truncated"
+  }
+}

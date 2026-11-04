@@ -1956,6 +1956,7 @@ SECURITY_MODULES = (
     "src/knight/supply.py",
     "src/knight/observe.py",
     "src/knight/deadman.py",
+    "src/knight/wire.py",
 )
 
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.

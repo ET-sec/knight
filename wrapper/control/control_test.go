@@ -1,0 +1,286 @@
+package control
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// fixtures is the folder of control vectors that src/knight/wire.py writes and this package reads. The tests
+// run from wrapper/control, so the path climbs to the repository root.
+var fixtures = filepath.Join("..", "..", "tests", "fixtures", "wrapper")
+
+type vector struct {
+	Check  string  `json:"check"`
+	Reason string  `json:"reason"`
+	Header *Header `json:"header"`
+	Beats  int     `json:"beats"`
+}
+
+func loadVectors(t *testing.T) map[string]vector {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(fixtures, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	var doc map[string]vector
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse manifest.json: %v", err)
+	}
+	return doc
+}
+
+// readStream reads a header, then every heartbeat after it, as the wrapper does, and counts the beats.
+func readStream(data []byte) (Header, int, error) {
+	r := bytes.NewReader(data)
+	h, err := Read(r)
+	if err != nil {
+		return Header{}, 0, err
+	}
+	beats := 0
+	err = Watch(r, func() { beats++ })
+	return h, beats, err
+}
+
+func TestEveryControlVectorReadsAsItsManifest(t *testing.T) {
+	doc := loadVectors(t)
+	listed := make([]string, 0, len(doc))
+	for name := range doc {
+		listed = append(listed, name)
+	}
+	sort.Strings(listed)
+	onDisk, err := filepath.Glob(filepath.Join(fixtures, "*.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range onDisk {
+		onDisk[i] = filepath.Base(onDisk[i])
+	}
+	sort.Strings(onDisk)
+	if !slices.Equal(onDisk, listed) {
+		t.Fatalf("the folder and manifest.json disagree:\nfolder   %v\nmanifest %v", onDisk, listed)
+	}
+	pinned := map[string]bool{}
+	for _, v := range doc {
+		if v.Reason != "" {
+			pinned[v.Reason] = true
+		}
+	}
+	for _, reason := range Reasons {
+		if !pinned[reason] {
+			t.Errorf("no vector pins reason %q", reason)
+		}
+	}
+	if len(pinned) != len(Reasons) {
+		t.Errorf("the vectors pin %d reasons, Reasons lists %d", len(pinned), len(Reasons))
+	}
+	for _, name := range listed {
+		v := doc[name]
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join(fixtures, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, beats, err := readStream(data)
+			if v.Reason != "" {
+				var ce *Error
+				if !errors.As(err, &ce) {
+					t.Fatalf("want reason %q, got %v", v.Reason, err)
+				}
+				if ce.Reason != v.Reason {
+					t.Fatalf("want reason %q, got %q (%v)", v.Reason, ce.Reason, err)
+				}
+				if !strings.Contains(err.Error(), v.Check) {
+					t.Fatalf("want the check %q in %q", v.Check, err.Error())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("want a clean read, got %v", err)
+			}
+			if v.Header == nil {
+				t.Fatal("manifest.json gives no header for a vector with no reason")
+			}
+			if h.DeadlineMS != v.Header.DeadlineMS || h.Path != v.Header.Path {
+				t.Errorf("deadline %d path %q, want %d %q", h.DeadlineMS, h.Path, v.Header.DeadlineMS, v.Header.Path)
+			}
+			if !slices.Equal(h.Args, v.Header.Args) {
+				t.Errorf("args %q, want %q", h.Args, v.Header.Args)
+			}
+			if !slices.Equal(h.Members, v.Header.Members) {
+				t.Errorf("members %v, want %v", h.Members, v.Header.Members)
+			}
+			if beats != v.Beats {
+				t.Errorf("%d heartbeats, want %d", beats, v.Beats)
+			}
+		})
+	}
+}
+
+// counter records how many bytes Read took from the stream, and the largest buffer it asked to fill.
+type counter struct {
+	r       *bytes.Reader
+	read    int
+	largest int
+}
+
+func (c *counter) Read(p []byte) (int, error) {
+	c.largest = max(c.largest, len(p))
+	n, err := c.r.Read(p)
+	c.read += n
+	return n, err
+}
+
+func u16(n uint16) []byte { return binary.BigEndian.AppendUint16(nil, n) }
+func u32(n uint32) []byte { return binary.BigEndian.AppendUint32(nil, n) }
+func u64(n uint64) []byte { return binary.BigEndian.AppendUint64(nil, n) }
+
+func join(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+
+// prefix is a valid header up to the argument count: the magic, a deadline and the path "/t".
+func prefix() []byte {
+	return join([]byte(Magic), u64(1), u16(2), []byte("/t"))
+}
+
+func TestALengthIsCheckedBeforeAnythingOfThatLengthIsRead(t *testing.T) {
+	cases := map[string]struct {
+		stream []byte
+		reason string
+	}{
+		"path":  {join([]byte(Magic), u64(1), u16(0xffff), bytes.Repeat([]byte("a"), 70000)), "path"},
+		"count": {join(prefix(), u16(0xffff), bytes.Repeat([]byte{0}, 70000)), "args"},
+		"arg":   {join(prefix(), u16(1), u32(0xffffffff), bytes.Repeat([]byte("a"), 70000)), "args"},
+		"name":  {join(prefix(), u16(0), []byte{1, 0xff}, bytes.Repeat([]byte("a"), 300)), "name"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			cr := &counter{r: bytes.NewReader(c.stream)}
+			_, err := Read(cr)
+			var ce *Error
+			if !errors.As(err, &ce) || ce.Reason != c.reason {
+				t.Fatalf("want reason %q, got %v", c.reason, err)
+			}
+			// The refused length field is the last thing read: nothing it names was asked for.
+			if left := len(c.stream) - cr.read; left < 300 {
+				t.Errorf("the reader went on past the refused length: %d bytes left", left)
+			}
+			if cr.largest > 8 {
+				t.Errorf("a buffer of %d bytes was asked for before the length was checked", cr.largest)
+			}
+		})
+	}
+}
+
+func TestTheHeaderReaderStopsAtTheHeadersLastByte(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(fixtures, "good_beats.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := bytes.NewReader(data)
+	if _, err := Read(r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Len() != 3 {
+		t.Fatalf("%d bytes left after the header, want the 3 heartbeats", r.Len())
+	}
+}
+
+func TestEachCheckRunsInTheDocumentedOrder(t *testing.T) {
+	// A stream that breaks two rules is refused for the first one in field order.
+	cases := map[string]struct {
+		stream []byte
+		reason string
+	}{
+		"deadline before path":    {join([]byte(Magic), u64(0), u16(0)), "deadline"},
+		"path length before path": {join([]byte(Magic), u64(1), u16(0), u16(0xffff)), "path"},
+		"path before args":        {join([]byte(Magic), u64(1), u16(1), []byte("t"), u16(0xffff)), "path"},
+		"count before arg":        {join(prefix(), u16(1025), u32(0xffffffff)), "args"},
+		"arg before members":      {join(prefix(), u16(1), u32(1), []byte{0}, []byte{0}), "args"},
+		"members before name":     {join(prefix(), u16(0), []byte{2, 0}), "members"},
+		"name before cap":         {join(prefix(), u16(0), []byte{1, 1}, []byte("_"), u64(0)), "name"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Read(bytes.NewReader(c.stream))
+			var ce *Error
+			if !errors.As(err, &ce) || ce.Reason != c.reason {
+				t.Fatalf("want reason %q, got %v", c.reason, err)
+			}
+		})
+	}
+}
+
+func TestAnEndOfStreamAfterTheHeaderEndsTheWatchWithNoError(t *testing.T) {
+	beats := 0
+	if err := Watch(bytes.NewReader([]byte{Heartbeat, Heartbeat}), func() { beats++ }); err != nil {
+		t.Fatalf("want nil at the end of the stream, got %v", err)
+	}
+	if beats != 2 {
+		t.Fatalf("%d beats, want 2", beats)
+	}
+}
+
+type brokenReader struct{}
+
+func (brokenReader) Read([]byte) (int, error) { return 0, errors.New("the stream broke") }
+
+func TestAReadErrorIsNotAControlError(t *testing.T) {
+	_, err := Read(brokenReader{})
+	var ce *Error
+	if err == nil || errors.As(err, &ce) {
+		t.Fatalf("want the stream's own error, got %v", err)
+	}
+	if err := Watch(brokenReader{}, func() {}); err == nil || errors.As(err, &ce) {
+		t.Fatalf("want the stream's own error from Watch, got %v", err)
+	}
+}
+
+// encode packs h the way src/knight/wire.py does, so the fuzz target can hold a clean read to its bytes.
+func encode(h Header) []byte {
+	out := join([]byte(Magic), u64(uint64(h.DeadlineMS)), u16(uint16(len(h.Path))), []byte(h.Path), u16(uint16(len(h.Args))))
+	for _, a := range h.Args {
+		out = join(out, u32(uint32(len(a))), []byte(a))
+	}
+	out = append(out, byte(len(h.Members)))
+	for _, m := range h.Members {
+		out = join(out, []byte{byte(len(m.Name))}, []byte(m.Name), u64(m.Cap))
+	}
+	return out
+}
+
+func FuzzRead(f *testing.F) {
+	names, err := filepath.Glob(filepath.Join(fixtures, "*.bin"))
+	if err != nil {
+		f.Fatal(err)
+	}
+	for _, name := range names {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(data)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		r := bytes.NewReader(data)
+		h, err := Read(r)
+		if err != nil {
+			var ce *Error
+			if !errors.As(err, &ce) || !slices.Contains(Reasons, ce.Reason) {
+				t.Fatalf("an error with no listed reason: %v", err)
+			}
+			return
+		}
+		used := len(data) - r.Len()
+		if !bytes.Equal(encode(h), data[:used]) {
+			t.Fatalf("a clean read does not encode back to the bytes it read")
+		}
+		_ = Watch(r, func() {})
+	})
+}
