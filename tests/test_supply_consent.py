@@ -45,6 +45,14 @@ def _outside_github_actions(monkeypatch):
     monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _no_run_credential_left_by_another_test(monkeypatch):
+    # credential._ISSUED lists the run credentials this process made, and it outlives a test: one made by an earlier
+    # test in the same worker would refuse the flag here for a reason the test never set up.
+    # A test that makes its own credential still fills the list for its own run.
+    monkeypatch.setattr(credential, "_ISSUED", [])
+
+
 def github_job(monkeypatch, tmp_path, name="push", payload=None):
     """The event a GitHub Actions job names: GITHUB_EVENT_NAME, and the payload file at GITHUB_EVENT_PATH."""
     monkeypatch.setenv("GITHUB_EVENT_NAME", name)
@@ -364,6 +372,16 @@ def _marker_problem(monkeypatch, tmp_path, problem):
     if problem == "folder":
         marker.mkdir(mode=0o755)
         return f"{marker} is not a regular file"
+    if problem == "folder_writable":
+        # The marker is sound and the folder it sits in is writable by everyone. The anchor beside
+        # it is read once before the folder changes and that reading is what the check gets, so only the marker's own
+        # walk of the folders above it (anchor.root_owned_problem) can refuse.
+        anchorfix.ci_runner(tmp_path, supply.screen().lock_sha256)
+        loaded = anchor.load()
+        assert loaded is not None
+        monkeypatch.setattr(anchor, "load", lambda *args, **kwargs: loaded)
+        marker.parent.chmod(0o757)
+        return f"{Path(os.path.realpath(marker.parent))} is writable by its group or by everyone"
     if problem == "user_owned":
         # The marker this user wrote, with root back as root: the anchor is read once while this user stands in for
         # root (anchorfix.install), and that reading is what the check gets.
@@ -380,7 +398,8 @@ def _marker_problem(monkeypatch, tmp_path, problem):
     return f"{Path(os.path.realpath(hosts))} is not owned by root"
 
 
-@pytest.mark.parametrize("problem", ["group_writable", "world_writable", "symlink", "folder", "user_owned", "other_owner"])
+@pytest.mark.parametrize("problem", ["group_writable", "world_writable", "symlink", "folder", "folder_writable",
+                                     "user_owned", "other_owner"])
 def test_a_ci_runner_marker_root_could_not_have_written_refuses(monkeypatch, tmp_path, no_install, problem):
     # The marker is held to the checks the anchor is held to (anchor.root_owned_problem): a
     # regular file, no symbolic link, owned by root and writable by no group and no one else. Each case breaks one,
@@ -495,6 +514,23 @@ def test_a_live_run_credential_another_process_made_refuses_the_flag(ci_mode, no
     assert supply.tools_entries() == [] and not supply.tools_chain().exists()
 
 
+def test_a_live_run_credential_written_by_the_credential_code_refuses_the_flag(monkeypatch, ci_mode, no_install):
+    # The test above writes its credential_issue entry by hand, so a change to the shape
+    # credential.RunCredential writes would pass it and leave in_use blind to every real run. Here the credential code
+    # writes the entry, and this process's own list of credentials is emptied after, as a run loop in another process
+    # leaves it: only supply.in_use, reading the chain, can refuse the flag.
+    shown = supply.screen()
+    cred = credential.RunCredential("lab-001", {"r7"}, lambda: SCOPE, SCOPE)
+    monkeypatch.setattr(credential, "_ISSUED", [])
+    assert credential.issued_here() == []
+    with pytest.raises(supply.ConsentError, match="a tool may be in use") as refused:
+        supply.consent(at_terminal=False, confirm=never, accept_lock=shown.lock_sha256, show=quiet)
+    assert "engagement lab-001 has a run credential for run r7 that expires at " in str(refused.value), refused.value
+    assert supply.tools_entries() == [] and not supply.tools_chain().exists()
+    cred.revoke("the run ended")
+    cred.end()
+
+
 def test_only_the_operator_command_hands_the_flag_to_consent():
     # Limit (d): knight tools install (cli._tools_install) is the one caller of supply.consent and the one place that
     # passes accept_lock, so no run loop, plan, dispatch or knight ci path can hand it a lock hash.
@@ -522,3 +558,9 @@ def test_only_the_operator_command_hands_the_flag_to_consent():
                     re.fullmatch(r"\s*--accept-lock(=.*)?", node.value, re.DOTALL):
                 words.add((str(path.relative_to(root)), node.lineno))
     assert {name for name, _ in words} == {"src/knight/cli.py"}, words
+
+
+def test_no_run_credential_an_earlier_test_made_reaches_this_module():
+    # tests/test_credential.py and the run tests leave their credentials in credential._ISSUED
+    # for the rest of the worker, and the autouse fixture keeps them out of every test here.
+    assert credential.issued_here() == []

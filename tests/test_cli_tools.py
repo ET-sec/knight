@@ -13,8 +13,15 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from knight import audit, cli, supply
-from test_supply_consent import ANSWER_KEYS, _outside_github_actions, ci_mode, holds_no_run_credential, no_install  # noqa: F401 - fixtures, used by name
+from knight import audit, cli, credential, supply
+from test_supply_consent import (  # noqa: F401 - fixtures, used by name
+    ANSWER_KEYS,
+    _no_run_credential_left_by_another_test,
+    _outside_github_actions,
+    ci_mode,
+    holds_no_run_credential,
+    no_install,
+)
 
 
 @pytest.fixture
@@ -229,3 +236,9 @@ def test_a_pending_tool_fails_the_command(monkeypatch, capsys, terminal, no_inst
     out = capsys.readouterr().out
     assert "naabu 2.7.0: pending, at the record stage: taking the record back failed too" in out
     assert f"nmap 7.993: installed as knight-nmap:{'a' * 16}" in out
+
+
+def test_no_run_credential_an_earlier_test_made_reaches_this_module():
+    # tests/test_credential.py and the run tests leave their credentials in credential._ISSUED
+    # for the rest of the worker, and the autouse fixture keeps them out of every test here.
+    assert credential.issued_here() == []

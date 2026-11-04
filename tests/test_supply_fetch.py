@@ -149,10 +149,13 @@ class Keys:
 
 @pytest.fixture(scope="module")
 def keys():
-    if shutil.which("gpg") is None or shutil.which("gpgv") is None or shutil.which("gpgconf") is None:
+    # The tests make keys with gpg and gpgconf from PATH, and supply.verify_openpgp runs the gpgv it finds at one of
+    # its fixed paths, never PATH's: a gpgv on PATH alone would let these tests run and fail.
+    if shutil.which("gpg") is None or supply.gpgv_path() is None or shutil.which("gpgconf") is None:
         if os.environ.get("CI"):
-            pytest.fail("gpg, gpgv and gpgconf are needed for the OpenPGP fetch tests, and CI must run them")
-        pytest.skip("gpg, gpgv or gpgconf is not installed")
+            pytest.fail(f"gpg and gpgconf on PATH, and gpgv at one of {', '.join(supply.GPGV_PATHS)}, are needed for "
+                        "the OpenPGP fetch tests, and CI must run them")
+        pytest.skip(f"gpg or gpgconf is not on PATH, or gpgv is at none of {', '.join(supply.GPGV_PATHS)}")
     made = Keys()
     yield made
     made.close()

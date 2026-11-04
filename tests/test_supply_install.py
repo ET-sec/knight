@@ -9,6 +9,7 @@ on any command that would remove an image.
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import warnings
@@ -17,8 +18,9 @@ from pathlib import Path
 import pytest
 
 import dockerargv
-from knight import daemons, images, paths, supply
+from knight import credential, daemons, images, paths, supply
 from test_supply_lock import copy_repo, edit_lock, lock, replace
+from test_supply_consent import _no_run_credential_left_by_another_test  # noqa: F401 - an autouse fixture
 
 # What the stand-in fetch keeps for nmap's tarball; the copied checkout's nmap lock names its SHA-256.
 BODY = b"nmap source tarball, a stand-in\n"
@@ -37,7 +39,9 @@ def tree(path: Path) -> dict[str, bytes]:
 
 class Store:
     """A Docker daemon's images, by tag, each with its knight.src label and id. It records every build context and
-    fails the test on any command that removes an image or one Knight's install has no reason to send."""
+    fails the test on any command that removes an image or one Knight's install has no reason to send. A build whose
+    Dockerfile copies an artifact its context lacks fails, as Docker's does, so a build reached with nothing verified
+    builds nothing."""
 
     def __init__(self) -> None:
         self.images: dict[str, tuple[str, str]] = {}
@@ -60,9 +64,13 @@ class Store:
         if args[0] == "build":
             wanted = args[args.index("-t") + 1]
             label = args[args.index("--label") + 1].removeprefix("knight.src=")
-            self.contexts.append((wanted, tree(Path(args[-1]))))
+            context = tree(Path(args[-1]))
+            self.contexts.append((wanted, context))
             if self.fail_build is not None:
                 return subprocess.CompletedProcess(cmd, 1, "", self.fail_build)
+            copied = re.findall(r"^COPY\s+(artifacts/\S+)", context.get("Dockerfile", b"").decode(), re.MULTILINE)
+            if [name for name in copied if name not in context]:
+                return subprocess.CompletedProcess(cmd, 1, "", "COPY failed: file not found in build context: artifacts\n")
             image = "sha256:" + hashlib.sha256(f"{wanted} {label}".encode()).hexdigest()
             if not self.forget_after_build:
                 self.images[wanted] = (label, image)
@@ -443,6 +451,52 @@ def test_a_failed_build_keeps_the_previous_install_and_says_why(repo, store):
     found = install(repo)
     assert (found["nmap"]["status"], found["nmap"]["stage"]) == ("failed", "id")
     assert supply.manifest() == rows and supply.machine_lock() == locked
+
+
+def _wrong_key(entry, row, *, today=None):
+    """A stand-in for supply.fetch whose nmap signature is good and made by a key other than the one the trust row
+    pins, refused as supply.verify_openpgp refuses it; naabu's module is fetched by its Go builder, as `keep` does."""
+    if row.kind == "gosumdb":
+        return REAL_FETCH(entry, row, today=today)
+    raise supply.VerifyError(f"{row.tool}: the signature on {TARBALL} does not verify against the pinned key "
+                             f"{row.identity}: the good signature's primary key is another key")
+
+
+@pytest.mark.parametrize("refusal", ["wrong_key", "sha256"])
+def test_a_release_that_fails_its_check_keeps_the_previous_install_and_the_command_exits_1(repo, store, monkeypatch,
+                                                                                          capsys, refusal):
+    # Every install test kept a body that verified, so none showed what an install does with a
+    # release that fails its check. A signature by another key, and a body whose SHA-256 is not the lock's, each fail
+    # nmap at "verify": its manifest row, machine lock row and image are as they were, the tools after it install, and
+    # knight tools install exits 1. The Store builds nothing whose Dockerfile copies an artifact its context lacks, so
+    # a verify failure swallowed into a build with nothing verified cannot record nmap installed either.
+    from knight import cli
+
+    held, locked = _reinstall_nmap(repo)
+    images_before = dict(store.images)
+    builds = len([tag for tag in store.built() if tag.startswith("knight-nmap:")])
+    monkeypatch.setattr(supply, "fetch", _wrong_key if refusal == "wrong_key" else keep(b"another tarball\n"))
+    real_consent, real_install = supply.consent, supply.install
+    monkeypatch.setattr(supply, "consent", lambda **kw: real_consent(**kw, root=repo))
+    monkeypatch.setattr(supply, "install", lambda entry, root=None, *, docker, today=None: real_install(
+        entry, repo, docker=docker, today=today))
+    monkeypatch.setattr(cli, "_at_a_terminal", lambda: True)
+    monkeypatch.setattr(cli, "_confirm", lambda question: True)
+    entries = len(install_entries())
+    assert cli.main(["tools", "install"]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    shown = {"wrong_key": "does not verify against the pinned key", "sha256": f"artifact {TARBALL}: SHA-256 is "}
+    [line] = [line for line in lines if line.startswith("nmap 7.993: ")]
+    assert line.startswith("nmap 7.993: not installed, at the verify stage: ") and shown[refusal] in line, line
+    _as_they_were(store, held, locked, images_before)
+    assert len([tag for tag in store.built() if tag.startswith("knight-nmap:")]) == builds
+    taken = [(e["kind"], e["data"]["tool"], e["data"].get("stage")) for e in install_entries()[entries:]]
+    assert taken == [(supply.INSTALL_FAILED, "nmap", "verify")] + [
+        (supply.INSTALLED, tool, None) for tool in FOLDERS if tool != "nmap"], taken
+    for tool, folder in FOLDERS.items():
+        if tool != "nmap":
+            [line] = [line for line in lines if line.startswith(f"{tool} ") and ": installed as " in line]
+            assert f": installed as knight-{folder}:" in line, line
 
 
 def test_install_never_removes_an_image(repo, store):
@@ -893,3 +947,9 @@ def test_a_symlinked_install_lock_refuses_the_install_without_a_traceback(repo, 
     with pytest.raises(supply.ConsentError, match="install lock"):
         supply.install(consent(repo), repo, docker=daemons.lanes())
     assert store.built() == [] and supply.manifest() == {}
+
+
+def test_no_run_credential_an_earlier_test_made_reaches_this_module():
+    # tests/test_credential.py and the run tests leave their credentials in credential._ISSUED
+    # for the rest of the worker, and the autouse fixture keeps them out of every test here.
+    assert credential.issued_here() == []
