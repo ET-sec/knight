@@ -232,11 +232,21 @@ def test_a_profile_may_declare_its_output_members():
     data["output"] = {"scan.xml": {"max_bytes": 1024}}
     profile.validate(data, "scout", "nmap")
     assert profile.Profile(data).output_manifest == {"scan.xml": 1024}
-    # Without a parser a tool may declare several members.
+    # Without a parser a tool still declares exactly one: the in-image wrapper fills one member from its stdout
+    # (wire.MEMBERS), so a second member could never arrive and every call would fail as `count`.
     del data["parser"]
-    data["output"] = {"a": {"max_bytes": 1}, "b-2.txt": {"max_bytes": 2}}
+    data["output"] = {"b-2.txt": {"max_bytes": 2}}
     profile.validate(data, "scout", "nmap")
-    assert profile.Profile(data).output_manifest == {"a": 1, "b-2.txt": 2}
+    assert profile.Profile(data).output_manifest == {"b-2.txt": 2}
+
+
+@pytest.mark.parametrize("count", [2, 3, 64])
+def test_a_profile_declaring_other_than_one_output_member_is_refused_at_load(count):
+    data = _nmap()
+    del data["parser"]
+    data["output"] = {f"m{i}": {"max_bytes": 1} for i in range(count)}
+    with pytest.raises(profile.ProfileError, match="declares exactly one output member: the in-image wrapper fills one member from the tool's stdout"):
+        profile.validate(data, "scout", "nmap")
 
 
 @pytest.mark.parametrize(

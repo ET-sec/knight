@@ -66,7 +66,7 @@ import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from knight import confine, parse, paths
 
@@ -405,16 +405,50 @@ def is_docker_engine(version: object) -> bool:
     return major is not None and major >= DOCKER_CALENDAR
 
 
-def bounded(cmd: list[str], timeout: float, limits: tuple[int, int], over: Callable[[Any], object], env: dict[str, str] | None) -> subprocess.CompletedProcess[bytes]:
+# Writes a process's stdin from a thread of its own until the event is set, which bounded does once the process ends.
+Feed = Callable[[IO[bytes], threading.Event], None]
+
+# How long bounded waits for a feed to stop once its process ended. The process's end closes the pipe's far side, so a
+# feed blocked on a write fails at once; the bound keeps a feed that ignores its event from holding the call.
+FEED_JOIN_SECONDS = 5
+
+
+def _fed(feed: Feed, pipe: IO[bytes], ended: threading.Event) -> None:
+    """Run `feed` into `pipe`, then close the pipe. A pipe the process closed is its own business, never the call's."""
+    try:
+        feed(pipe, ended)
+    except (OSError, ValueError):
+        # BrokenPipeError, or a write to a pipe already closed: the process stopped reading, so its exit says what came of it.
+        pass
+    finally:
+        try:
+            pipe.close()
+        except (OSError, ValueError):
+            pass
+
+
+def bounded(
+    cmd: list[str], timeout: float, limits: tuple[int, int], over: Callable[[Any], object], env: dict[str, str] | None, *, feed: Feed | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     """Run a docker command and keep at most limits[0] bytes of its stdout and limits[1] of its stderr.
 
     `over` is called once, with the process, as soon as either stream passes its limit, and must end the output:
     a tool container is killed by name, a docker command that starts none is killed itself. What comes after is
     read and dropped, so the command can finish. Past `timeout` the docker command line is killed and
     subprocess.TimeoutExpired raised.
+
+    With `feed`, and only then, the process's stdin is a pipe, which `feed` writes from a thread of its own beside the
+    two readers until the process ends or is killed: a wrapped tool's control header and heartbeats (container.py).
+    The feed never reads stdout or stderr, and a pipe the process closed never fails the call. With no feed the
+    process gets no stdin pipe, as every docker command but a wrapped tool's.
     """
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    if feed is None:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    else:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     killed = threading.Event()
+    ended = threading.Event()
+    feeder = None if feed is None else threading.Thread(target=_fed, args=(feed, proc.stdin, ended), daemon=True)
 
     def read(stream: Any, limit: int, out: bytearray) -> None:
         while chunk := stream.read(65536):
@@ -429,11 +463,17 @@ def bounded(cmd: list[str], timeout: float, limits: tuple[int, int], over: Calla
     readers = [threading.Thread(target=read, args=(proc.stdout, limits[0], out), daemon=True), threading.Thread(target=read, args=(proc.stderr, limits[1], err), daemon=True)]
     for r in readers:
         r.start()
+    if feeder is not None:
+        feeder.start()
     try:
         code = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
         raise
+    finally:
+        ended.set()
+        if feeder is not None:
+            feeder.join(FEED_JOIN_SECONDS)
     for r in readers:
         r.join()
     return subprocess.CompletedProcess(cmd, code, bytes(out), bytes(err))

@@ -39,7 +39,7 @@ from test_binding import read_from, set_entry
 from test_images import as_subprocess_gives
 from flushes import Flushes
 from sandbox_fixtures import probes, reports
-from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox
+from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox, wire
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -2284,14 +2284,18 @@ HEADER, FINAL = 23, 7
 def _framed_nmap(monkeypatch, cap=1024, output=None, may_be_empty=()):
     """nmap's profile with an `output` key that declares one member, scan.xml, under `cap` bytes.
 
-    With `output`, the profile declares those members instead and names no parser, as a framed tool with several
-    members must (profile.py). Each name in `may_be_empty` is marked so after the profile is checked, since
-    profile.validate lets only naabu mark one.
+    With `output`, the profile declares those members instead and names no parser, put in after the profile is checked:
+    profile.validate refuses any count but one, since the in-image wrapper fills one member (wire.MEMBERS), and these
+    stand-ins feed run.py's reader several. No control header can name several members (wire.header refuses it), so
+    such a call runs unwrapped on the fake and its scripted stream reaches the reader as written. Each name in
+    `may_be_empty` is marked so after the profile is checked too, since profile.validate lets only naabu mark one.
     """
-    data = dict(profile.load("scout", "nmap").data, output=output or {"scan.xml": {"max_bytes": cap}})
+    data = dict(profile.load("scout", "nmap").data, output={"scan.xml": {"max_bytes": 1024 if cap is None else cap}})
+    profile.validate(data, "scout", "nmap")
     if output is not None:
         del data["parser"]
-    profile.validate(data, "scout", "nmap")
+        data["output"] = output
+        monkeypatch.setattr(container, "wrapped", lambda prof, isolation: False)
     data["output"] = {name: dict(spec, may_be_empty=True) if name in may_be_empty else spec for name, spec in data["output"].items()}
     real_read = profile.read
     # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`.
@@ -2394,6 +2398,51 @@ def test_a_framed_call_that_exits_non_zero_keeps_its_exit_class(verified, home, 
     assert _failure(result) == kind and result.failure_class == klass
     assert result.reasons[0].startswith(f"tool exited with {code}")
     assert result.evidence_sha256 is None and result.assets is None
+    body = sealed.body(result.record)
+    assert body["output"] == "framed" and "members" not in body
+
+
+def test_a_wrapped_call_sends_its_control_header_before_any_heartbeat(verified, home, monkeypatch):
+    # A call whose profile declares `output` runs under the wrapper, and the harness's feed writes
+    # its stdin: the control header first, whole, then only heartbeats, one each interval while the tool runs.
+    monkeypatch.setattr(wire, "INTERVAL_SECONDS", 0.01)
+    fake = _framed_nmap(monkeypatch)
+
+    def slow(r):
+        time.sleep(0.2)
+        return NMAP_XML
+
+    fake.answers["nmap.service_scan"] = slow
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    (tool,) = fake.tools
+    header = tool.header
+    assert header is not None and header.startswith(wire.MAGIC)
+    assert header == wire.header(tool.prof.binary, tool.argv[1:], int.from_bytes(header[4:12], "big"), [("scan.xml", 1024)])
+    assert tool.stdin is not None and tool.stdin.startswith(header)
+    beats = tool.stdin[len(header):]
+    assert len(beats) >= 2 and set(beats) == set(wire.HEARTBEAT)
+    # The fake wrapper framed what the tool wrote, so the call records framed and keeps the member it verified.
+    body = sealed.body(result.record)
+    assert body["output"] == "framed" and [m["name"] for m in body["members"]] == ["scan.xml"]
+    assert result.evidence_sha256 == hashlib.sha256(NMAP_XML).hexdigest()
+
+
+def test_a_lost_heartbeat_in_the_fake_kills_the_tool_and_records_a_kill(verified, home, monkeypatch):
+    # The wrapper that hears no heartbeat for its loss window kills the tool, withholds its member and exits 137; the
+    # harness classes that exit before it reads a frame, as a tool killed, and its feed meets a closed pipe and stops.
+    monkeypatch.setattr(wire, "INTERVAL_SECONDS", 0.01)
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: pytest.fail("a tool killed for a lost heartbeat wrote nothing the harness reads")
+    fake.heartbeat_lost = lambda r: True
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    (tool,) = fake.tools
+    assert ("heartbeat_lost", tool.name) in fake.events
+    assert tool.stdin == tool.header
+    assert result.status == "failed" and result.exit_code == 137
+    assert result.reasons == ["tool exited with 137 (killed: usually its memory limit, or output over the cap)"]
+    assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+    assert result.evidence_sha256 is None
     body = sealed.body(result.record)
     assert body["output"] == "framed" and "members" not in body
 

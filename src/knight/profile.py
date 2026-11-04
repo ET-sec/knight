@@ -28,7 +28,7 @@ from typing import Any
 
 import yaml
 
-from knight import frames, parsers
+from knight import frames, parsers, wire
 from knight.gate import repo_root
 
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
@@ -421,7 +421,7 @@ def _validate_family_args(family_args: Any, forbidden: set[str]) -> None:
 
 
 def _validate_output(output: Any, parsed: bool, tool: str) -> None:
-    """The output manifest: member name to `{max_bytes: N}`, each name by the frame name rule (frames.py), and for a tool
+    """The output manifest: one member name to `{max_bytes: N}`, the name by the frame name rule (frames.py), and for a tool
     in MAY_BE_EMPTY_TOOLS `may_be_empty: true` on a member that may arrive as an empty member frame.
 
     run.py checks each cap, and the caps summed with their framing (frames.largest_stream), against the call's own cap
@@ -442,6 +442,9 @@ def _validate_output(output: Any, parsed: bool, tool: str) -> None:
     # The parser reads the one verified member, so no rule has to choose among several.
     if parsed and len(output) != 1:
         raise ProfileError("a profile with a parser declares exactly one output member")
+    # The in-image wrapper fills one member from the tool's stdout, so a second could never arrive.
+    if len(output) != wire.MEMBERS:
+        raise ProfileError("a profile declares exactly one output member: the in-image wrapper fills one member from the tool's stdout")
 
 
 def _validate_estimate(est: Any, specs: dict[str, Any], templates: dict[str, Any]) -> None:

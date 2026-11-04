@@ -91,13 +91,14 @@ import json
 import re
 import secrets
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import IO, Any, Protocol
 
-from knight import daemons, guard, images, lab, parse, profile
+from knight import daemons, guard, images, lab, parse, profile, wire
 
 MAX_OUTPUT = 64 * 1024 * 1024
 MAX_STDERR = 1024 * 1024
@@ -114,6 +115,14 @@ NETWORK_SECONDS = 10
 NO_NETWORK = "No such network|network {} not found"
 # How long the kill of one container by name may take: a timeout kill or a kill for output over the cap.
 KILL_SECONDS = 10
+
+# Where the in-image wrapper (wrapper/) sits in an image that carries it: the entrypoint of a wrapped call.
+WRAPPER = "/usr/local/bin/knight-wrapper"
+# How long past the harness's own timeout the wrapper's deadline lands. The harness kills the tool at its timeout and
+# the call ends as Knight's timeout; the wrapper's deadline is a second enforcement for a harness that is gone, and
+# were it first the tool would exit 137 and the call would read as the tool's own failure. So it comes after the kill
+# and the kill's own bound (KILL_SECONDS), with room for a daemon VM's clock running ahead of the host's.
+WRAPPER_GRACE_SECONDS = 30
 
 
 # An isolation spec's modes: a tool behind a guard open to one address, a lab name lookup behind a guard open to Docker's
@@ -465,9 +474,40 @@ def backend(daemon: daemons.Daemon | None = None) -> Backend:
     return Docker(daemon or daemons.lanes())
 
 
+def wrapped(prof: profile.Profile, isolation: Isolation) -> bool:
+    """Whether a call runs under the in-image wrapper: its profile declares `output` and its spec is not a resolve lookup.
+
+    The lab name lookup hands nmap's profile over in resolve mode and reads plain XML, so it runs the tool itself.
+    Docker.run and tests/fakebackend.py both ask here, so the two cannot differ.
+    """
+    return prof.output_manifest is not None and isolation.mode != RESOLVE
+
+
+def control_header(prof: profile.Profile, argv: list[str], timeout: int, now: Callable[[], float] = time.time) -> bytes:
+    """The control header for a wrapped call (wire.py): the tool's path, its arguments, the deadline and its member.
+
+    The deadline is WRAPPER_GRACE_SECONDS past the harness's own timeout, so the harness's kill always comes first.
+    """
+    manifest = prof.output_manifest or {}
+    return wire.header(prof.binary, argv[1:], int((now() + timeout + WRAPPER_GRACE_SECONDS) * 1000), list(manifest.items()))
+
+
+def control_feed(header: bytes) -> daemons.Feed:
+    """A stdin feed for daemons.bounded: `header`, then a heartbeat each wire.INTERVAL_SECONDS until the process ends."""
+
+    def feed(pipe: IO[bytes], ended: threading.Event) -> None:
+        pipe.write(header)
+        pipe.flush()
+        while not ended.wait(wire.INTERVAL_SECONDS):
+            pipe.write(wire.HEARTBEAT)
+            pipe.flush()
+
+    return feed
+
+
 def container_argv(
     prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "", image: str | None = None, *, daemon: daemons.Daemon,
-    call_id: str | None = None, attempt: int | None = None, deadline: datetime | None = None, runtime: str | None = None,
+    call_id: str | None = None, attempt: int | None = None, deadline: datetime | None = None, runtime: str | None = None, wrapped: bool = False,
 ) -> list[str]:
     if not image:
         # The backend made the image ready before the call was claimed; a build here would land on whatever daemon built it.
@@ -494,12 +534,17 @@ def container_argv(
     )
     for cap in prof.data.get("capabilities") or []:
         cmd += ["--cap-add", cap]
+    if wrapped:
+        # The wrapper is the entrypoint, with stdin open for its control stream; the tool's path, its arguments and the
+        # deadline travel in the control header, so nothing follows the image.
+        return cmd + ["-i", "--entrypoint", WRAPPER, image]
     # The binary is the entrypoint and argv[1:] its arguments: no shell parses them.
     return cmd + ["--entrypoint", prof.binary, image, *argv[1:]]
 
 
 def _capture(
     cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], str | None], env: dict[str, str] | None = None, cap: int | None = None,
+    feed: daemons.Feed | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run a container and read at most `cap` + 1 bytes of stdout and MAX_STDERR of stderr; `cap` is MAX_OUTPUT when None.
 
@@ -509,16 +554,20 @@ def _capture(
     kills the container by name on the daemon it runs on; rebuilding a kill
     from `cmd` would drop the daemon flag and reach the shell's daemon. A
     kill for output over the cap that does not take leaves the container to
-    finish or to reach its timeout, whose kill is checked.
+    finish or to reach its timeout, whose kill is checked. `feed`, for a wrapped call, writes the container's stdin.
     """
-    return daemons.bounded(cmd, timeout, ((MAX_OUTPUT if cap is None else cap) + 1, MAX_STDERR), lambda proc: kill(name), env)
+    limits = ((MAX_OUTPUT if cap is None else cap) + 1, MAX_STDERR)
+    if feed is None:
+        return daemons.bounded(cmd, timeout, limits, lambda proc: kill(name), env)
+    return daemons.bounded(cmd, timeout, limits, lambda proc: kill(name), env, feed=feed)
 
 
 def _container(
     cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], str | None], env: dict[str, str] | None = None, cap: int | None = None,
+    feed: daemons.Feed | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     try:
-        return _capture(cmd, name, timeout, kill=kill, env=env, cap=cap)
+        return _capture(cmd, name, timeout, kill=kill, env=env, cap=cap, feed=feed)
     except subprocess.TimeoutExpired as exc:
         left = kill(name)
         if left is None:
@@ -784,14 +833,17 @@ class Docker:
                 else:
                     window_cut, timeout = cut < timeout, cut
             if not why:
+                wrap = wrapped(prof, isolation)
                 cmd = container_argv(
                     prof, argv, f"container:{guard_name}" if guarded else NONE, name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,
                     call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
-                    runtime="runsc" if isolation.isolation == "gvisor" else None,
+                    runtime="runsc" if isolation.isolation == "gvisor" else None, wrapped=wrap,
                 )
+                # Built from the timeout as cut above, so the wrapper's deadline is past the kill this call waits for.
+                feed = control_feed(control_header(prof, argv, timeout)) if wrap else None
                 started = time.monotonic()
                 try:
-                    proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env(), cap=isolation.max_output or MAX_OUTPUT)
+                    proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env(), cap=isolation.max_output or MAX_OUTPUT, feed=feed)
                 finally:
                     if ran:
                         ran()

@@ -43,6 +43,16 @@ it also asks for conftest's `real_stop_containers`, so the sweep in
 audit.halt and audit.stop_containers reaches the fake. tests/test_container.py
 holds the fake and container.Docker to one order. `framed` builds the
 stdout of a scripted tool that writes its members in frames (frames.py).
+
+A call container.wrapped names runs under a fake of the in-image wrapper. The
+fake records the control header the harness would send (`Run.header`), runs the
+harness's own stdin feed (container.control_feed, through daemons' writer) into
+a pipe for as long as the tool runs, and keeps what arrived (`Run.stdin`). It
+frames a scripted tool's stdout and exit code as the wrapper does (`wrapper_output`),
+and passes an answer already built with `framed` through unchanged. With
+`heartbeat_lost` true for a run, the wrapper stops reading after the header, as
+one that heard no heartbeat, and the tool is killed: exit 137, its member
+withheld, and a ("heartbeat_lost", name) event.
 """
 
 from __future__ import annotations
@@ -52,8 +62,10 @@ import hashlib
 import io
 import ipaddress
 import itertools
+import os
 import secrets
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -96,6 +108,9 @@ class Run:
     guard_limits: list[float] = field(default_factory=list)
     guard_box: Box | None = None
     tool_box: Box | None = None
+    # A wrapped call's control header, as container.control_header builds it, and what its stdin carried meanwhile.
+    header: bytes | None = None
+    stdin: bytes | None = None
 
     @property
     def profile_id(self) -> str:
@@ -171,6 +186,69 @@ def framed(members: list[tuple[str, bytes | frames.Measured]], status: int = 0, 
     return out.getvalue()
 
 
+def withheld(name: str, cap: int, status: int) -> bytes:
+    """What the wrapper writes for a tool that never started or was killed: its member declared and never sent."""
+    raw = name.encode("ascii")
+    return frames.MAGIC + struct.pack(">HB", 1, len(raw)) + raw + struct.pack(">QBiH", cap, frames.FINAL, status, 0)
+
+
+def wrapper_output(manifest: dict[str, int], code: int, out: bytes, err: bytes) -> tuple[int, bytes]:
+    """The exit code and stdout of a wrapped call whose tool exited `code` having written `out` and `err` (wrapper/main.go).
+
+    Already framed output passes through, and so do docker run's own exits (125, 126 and 127), which the harness
+    classes before it reads a frame. Otherwise the one member carries the tool's stdout under the final frame's
+    status; a tool that wrote nothing sends an empty member frame with what was measured, and one whose stdout passed
+    the member's cap is killed, exit 137, with its member withheld.
+    """
+    if out.startswith((frames.MAGIC, frames.MAGIC_V1)) or code in (125, 126, 127):
+        return code, out
+    ((name, cap),) = manifest.items()
+    if len(out) > cap:
+        return 137, withheld(name, cap, 137)
+    body: bytes | frames.Measured = out if out else frames.Measured(stdout=0, exit=code, stderr=len(err))
+    return code, framed([(name, body)], code, {name: cap})
+
+
+class Stdin:
+    """A wrapped container's stdin: the harness's feed writes it from its thread, and the fake wrapper reads it.
+
+    `upto`, when set, is how many bytes the wrapper reads before it stops listening and closes its end, so the
+    feed's next write meets a closed pipe.
+    """
+
+    def __init__(self, header: bytes, upto: int | None = None) -> None:
+        r, w = os.pipe()
+        self._read = os.fdopen(r, "rb", buffering=0)
+        self.ended = threading.Event()
+        self.got = bytearray()
+        self.upto = upto
+        self.feeder = threading.Thread(target=daemons._fed, args=(container.control_feed(header), os.fdopen(w, "wb"), self.ended), daemon=True)
+        self._reader = threading.Thread(target=self._drain, daemon=True)
+        self.feeder.start()
+        self._reader.start()
+
+    def _drain(self) -> None:
+        try:
+            while self.upto is None or len(self.got) < self.upto:
+                chunk = self._read.read(65536 if self.upto is None else self.upto - len(self.got))
+                if not chunk:
+                    break
+                self.got.extend(chunk)
+        finally:
+            self._read.close()
+
+    def heard(self) -> None:
+        """Wait until the wrapper has stopped listening."""
+        self._reader.join(5)
+
+    def close(self) -> bytes:
+        """End the feed, as daemons.bounded does once the process ends, and return what arrived."""
+        self.ended.set()
+        self.feeder.join(5)
+        self._reader.join(5)
+        return bytes(self.got)
+
+
 class FakeBackend:
     """container.Backend over a fake daemon.
 
@@ -228,6 +306,8 @@ class FakeBackend:
         # Called with the run once its guard is up, before the tool starts.
         self.on_guard_start: Callable[[Run], None] | None = None
         self.hang: Callable[[Run], bool] = lambda run: False
+        # Which wrapped runs stop hearing heartbeats once their header arrived, so their wrapper kills the tool.
+        self.heartbeat_lost: Callable[[Run], bool] = lambda run: False
         self.kill_fails: str | None = None
         self.remove_fails: str | None = None
         self.rm_fails: str | None = None
@@ -480,7 +560,19 @@ class FakeBackend:
     def _tool(self, run: Run) -> subprocess.CompletedProcess[bytes]:
         run.tool_box = self._start(run.name, "resolve" if run.resolving else "tool", run.isolation)
         left_running = False
+        stdin = None
+        if container.wrapped(run.prof, run.isolation):
+            # As Docker.run: the header is built from the timeout as cut, and the feed runs while the container does.
+            run.header = container.control_header(run.prof, run.argv, run.timeout)
+            lost = self.heartbeat_lost(run)
+            stdin = Stdin(run.header, upto=len(run.header) if lost else None)
         try:
+            if stdin is not None and stdin.upto is not None:
+                stdin.heard()
+                with self._lock:
+                    self.events.append(("heartbeat_lost", run.name))
+                ((member, cap),) = (run.prof.output_manifest or {}).items()
+                return subprocess.CompletedProcess(run.argv, 137, withheld(member, cap, 137), b"knight-wrapper: the tool's output is not sent: heartbeat\n")
             if self.on_tool:
                 self.on_tool(run)
             if run.tool_box.state == "killed":
@@ -499,6 +591,8 @@ class FakeBackend:
                 raise container.RunError(f"tool did not finish in {run.timeout} seconds and was killed") from timeout
             return self._lookup(run) if run.resolving else self._answer(run)
         finally:
+            if stdin is not None:
+                run.stdin = stdin.close()
             with self._lock:
                 # A tool whose kill was not confirmed runs on, for a halt to find.
                 if run.tool_box.state == "running" and not left_running:
@@ -516,6 +610,9 @@ class FakeBackend:
             pytest.fail(f"the fake backend has no answer for a {run.profile_id} run: {run.argv!r}")
         reply = answer(run)
         code, out, err = (0, reply, b"") if isinstance(reply, bytes) else reply
+        if run.header is not None:
+            # The wrapper is the container's first process: it frames what the tool wrote, and the cap below reads frames.
+            code, out = wrapper_output(run.prof.output_manifest or {}, code, out, err)
         # As Docker.run's bounded reader: at most the spec's output cap and one byte are kept, and a tool that writes
         # more is killed by name.
         keep = (run.isolation.max_output or container.MAX_OUTPUT) + 1

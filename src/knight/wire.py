@@ -1,6 +1,7 @@
 """The control stream the harness is to send the in-image wrapper on its stdin: one header, then heartbeats.
 
-This module writes the header only. Nothing in the harness sends the stream or its heartbeats yet.
+This module writes the header only. container.py sends it, then the heartbeats, on the stdin of a call
+that container.wrapped names (container.control_feed), from a thread beside the capture (daemons.bounded).
 
 The vectors under tests/fixtures/wrapper/ are this format's one source, and the wrapper's Go reader
 (wrapper/control/control.go) reads the same bytes. Every integer is unsigned, fixed width and big endian.

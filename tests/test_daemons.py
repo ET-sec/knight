@@ -23,12 +23,14 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
 from opabin import needs_opa
 
 import dockerargv
+import dockerinfo
 import fakebackend
 from knight import audit, cli, confine, container, daemons, doctor, images, lab, osint, run, scope, supply, tools
 
@@ -775,3 +777,73 @@ def test_runtimes_dropped_for_their_names_do_not_count_toward_the_cap():
 @pytest.mark.parametrize("args", [["--network=sandbox"], ["--network=none"], ["--network", "none"], ["--network"]], ids=" ".join)
 def test_a_network_flag_that_is_not_host_is_not_refused(args):
     assert daemons.runtime_refusal(ident({"path": "/usr/bin/runsc", "args": ["--platform=systrap", *args]}), "gvisor") is None
+
+
+class Recorded:
+    """subprocess.Popen that keeps how it was called and hands back a process that ended at once with no output."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple, dict]] = []
+
+    def __call__(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        proc = dockerinfo.Process(list(args[0]), b"", b"", 0, False)
+        proc.stdin = io.BytesIO()
+        return proc
+
+
+def test_bounded_with_no_feed_calls_popen_as_before(monkeypatch):
+    # bounded has a stdin feed for the wrapper's control stream. Every caller that passes none
+    # (every docker command but a wrapped tool's) reaches Popen as it did: no stdin pipe, the same words, the same env.
+    popen = Recorded()
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    env = {"PATH": "/usr/bin"}
+    daemons.bounded(["docker", "ps"], 5, (10, 10), lambda proc: None, env)
+    assert popen.calls == [((["docker", "ps"],), {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": env})]
+    # A feed adds the stdin pipe and nothing else.
+    daemons.bounded(["docker", "run"], 5, (10, 10), lambda proc: None, env, feed=lambda pipe, ended: None)
+    assert popen.calls[1] == ((["docker", "run"],), {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": env})
+
+
+def feeder(seen: dict):
+    """A feed that writes a byte each hundredth of a second until the process ends, keeping its thread and event."""
+
+    def feed(pipe, ended: threading.Event) -> None:
+        seen["thread"], seen["ended"] = threading.current_thread(), ended
+        pipe.write(b"H")
+        pipe.flush()
+        while not ended.wait(0.01):
+            pipe.write(b"\x01")
+            pipe.flush()
+
+    return feed
+
+
+def test_the_feed_stops_when_the_process_ends():
+    # The feed runs beside the capture and stops once the process ends, so no writer thread outlives the call.
+    seen: dict = {}
+    proc = daemons.bounded(["/bin/sh", "-c", "head -c 1; sleep 0.2"], 10, (100, 100), lambda proc: None, None, feed=feeder(seen))
+    assert proc.returncode == 0
+    assert proc.stdout == b"H"
+    assert seen["ended"].is_set()
+    assert not seen["thread"].is_alive()
+
+
+def test_the_feed_stops_when_the_process_is_killed_at_its_timeout():
+    seen: dict = {}
+    with pytest.raises(subprocess.TimeoutExpired):
+        daemons.bounded(["/bin/sh", "-c", "exec sleep 30"], 0.3, (100, 100), lambda proc: None, None, feed=feeder(seen))
+    assert seen["ended"].is_set()
+    assert not seen["thread"].is_alive()
+
+
+def test_a_closed_stdin_pipe_never_fails_the_call(monkeypatch):
+    # A process that closes its stdin (a wrapper that ended, or one that never read) leaves the feed writing into a
+    # broken pipe. The call is the process's: its exit and output stand, and the feed's thread raises nothing.
+    raised: list = []
+    monkeypatch.setattr(threading, "excepthook", raised.append)
+    seen: dict = {}
+    proc = daemons.bounded(["/bin/sh", "-c", "exec 0<&-; sleep 0.3; echo done"], 10, (100, 100), lambda proc: None, None, feed=feeder(seen))
+    assert (proc.returncode, proc.stdout) == (0, b"done\n")
+    assert not seen["thread"].is_alive()
+    assert raised == []

@@ -12,11 +12,15 @@ own event log uses.
 
 from __future__ import annotations
 
+import io
 import ipaddress
 import json
 import re
 import shutil
 import subprocess
+import struct
+import threading
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -26,7 +30,7 @@ import dockerargv
 import dockercli
 import dockerinfo
 import fakebackend
-from knight import authorize, binding, container, daemons, guard, images, profile
+from knight import authorize, binding, container, daemons, guard, images, profile, wire
 
 REAL_RUN = subprocess.run
 REAL_WHICH = shutil.which
@@ -1585,3 +1589,102 @@ def test_kill_call_refuses_a_call_id_run_execute_never_mints_before_any_docker_c
     with pytest.raises(container.RunError, match="is not one run.execute mints"):
         container.Docker(daemons.lanes()).kill_call(call_id)
     assert docker.argvs == []
+
+
+# --- A wrapped call --------------------------------------------------------------
+# A call whose profile declares `output` and whose spec is not a resolve lookup runs under the in-image wrapper: the
+# container starts with stdin open and the wrapper as its entrypoint, and the harness sends the control header and
+# heartbeats on that stdin. Every other call keeps its argv byte for byte.
+
+WRAPPED = profile.Profile({**PROF.data, "output": {"scan.xml": {"max_bytes": 1024}}})
+
+
+def fed(monkeypatch, out: bytes):
+    """daemons.bounded as Docker.run reaches it: each call kept with its feed, which runs at once with the process ended."""
+    calls = []
+
+    def bounded(cmd, timeout, limits, over, env, **kw):
+        sent = None
+        if "feed" in kw:
+            pipe, ended = io.BytesIO(), threading.Event()
+            ended.set()
+            kw["feed"](pipe, ended)
+            sent = pipe.getvalue()
+        calls.append({"cmd": list(cmd), "timeout": timeout, "keywords": sorted(kw), "sent": sent})
+        return subprocess.CompletedProcess(cmd, 0, out, b"")
+
+    monkeypatch.setattr(daemons, "bounded", bounded)
+    return calls
+
+
+def test_a_wrapped_call_runs_with_stdin_open_and_the_wrapper_as_entrypoint(monkeypatch):
+    assert container.wrapped(WRAPPED, GUARDED)
+    plain = container_argv_words(daemons.lanes())
+    words = dockerargv.args(container.container_argv(WRAPPED, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes(), wrapped=True))
+    # Every hardening word stays; -i keeps stdin open, the wrapper is the entrypoint and nothing follows the image.
+    at = plain.index("--entrypoint")
+    assert words == [*plain[:at], "-i", "--entrypoint", container.WRAPPER, "knight-nmap:test"]
+    assert "--log-driver" in words and words[words.index("--log-driver") + 1] == "none"
+    # Through Docker.run the bounded reader is handed a feed, which sends the control header for the tool's own argv.
+    box, _ = other_daemon(monkeypatch)
+    calls = fed(monkeypatch, fakebackend.framed([("scan.xml", b"<nmaprun/>")]))
+    box.run(WRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    (call,) = calls
+    assert dockerargv.args(call["cmd"])[-4:] == ["-i", "--entrypoint", container.WRAPPER, "knight-nmap:test"]
+    assert call["keywords"] == ["feed"]
+    sent = call["sent"]
+    (deadline_ms,) = struct.unpack(">Q", sent[4:12])
+    assert sent == wire.header(WRAPPED.binary, ARGV[1:], deadline_ms, [("scan.xml", 1024)])
+
+
+def test_the_wrappers_deadline_comes_after_the_harness_kill(monkeypatch):
+    # The harness kills a tool at its timeout (container._container) and the call ends as Knight's timeout. The
+    # wrapper's deadline is a second enforcement only: were it first, the tool would exit 137 and the call would read
+    # as the tool's own failure, counted. So it lands past the timeout and past the kill's own bound.
+    box, _ = other_daemon(monkeypatch)
+    calls = fed(monkeypatch, b"")
+    before = time.time()
+    box.run(WRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    after = time.time()
+    (deadline_ms,) = struct.unpack(">Q", calls[0]["sent"][4:12])
+    assert container.WRAPPER_GRACE_SECONDS > container.KILL_SECONDS
+    assert before + 7 + container.KILL_SECONDS < deadline_ms / 1000
+    assert int((before + 7 + container.WRAPPER_GRACE_SECONDS) * 1000) <= deadline_ms <= int((after + 7 + container.WRAPPER_GRACE_SECONDS) * 1000) + 1
+
+
+def test_a_resolve_lookup_keeps_the_tool_as_its_entrypoint(monkeypatch):
+    # The lab name lookup hands the nmap profile to the backend in resolve mode and reads plain XML, so even once
+    # nmap declares `output` it runs the tool itself, with no stdin and no control stream.
+    spec = container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed=guard.EMBEDDED_RESOLVER, guard_image="knight-guard:test", mode=container.RESOLVE)
+    assert not container.wrapped(WRAPPED, spec)
+    box, _ = other_daemon(monkeypatch)
+    calls = fed(monkeypatch, b"<nmaprun/>")
+    box.run(WRAPPED, LOOKUP, "knight-nmap:test", spec, name=NAME, timeout=7)
+    (call,) = calls
+    words = dockerargv.args(call["cmd"])
+    assert words[-(len(LOOKUP) + 2):] == ["--entrypoint", WRAPPED.binary, "knight-nmap:test", *LOOKUP[1:]]
+    assert "-i" not in words and call["keywords"] == [] and call["sent"] is None
+    fake = fakebackend.FakeBackend()
+    fake.answers = {"nmap.service_scan": lambda r: b"<nmaprun/>"}
+    fake.run(WRAPPED, LOOKUP, "knight-nmap:test", spec, name=NAME)
+    assert fake.runs[-1].header is None
+
+
+def test_an_unwrapped_call_argv_is_unchanged(monkeypatch):
+    # A profile with no `output` key keeps today's argv byte for byte, and the bounded reader gets no feed, so its
+    # Popen keeps no stdin pipe (tests/test_daemons.py pins that call).
+    assert not container.wrapped(PROF, GUARDED)
+    for spec in (GUARDED, none_spec()):
+        assert not container.wrapped(PROF, spec)
+    words = container_argv_words(daemons.lanes())
+    assert dockerargv.args(container.container_argv(PROF, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes(), wrapped=False)) == words
+    assert words[-(len(ARGV) + 2):] == ["--entrypoint", PROF.binary, "knight-nmap:test", *ARGV[1:]] and "-i" not in words
+    box, _ = other_daemon(monkeypatch)
+    calls = fed(monkeypatch, b"<nmaprun/>")
+    box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    (call,) = calls
+    assert dockerargv.args(call["cmd"]) == words and call["keywords"] == [] and call["sent"] is None
+    fake = fakebackend.FakeBackend()
+    fake.answers = {"nmap.service_scan": lambda r: b"<nmaprun/>"}
+    assert fake.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME).proc.stdout == b"<nmaprun/>"
+    assert fake.runs[-1].header is None
