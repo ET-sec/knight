@@ -858,3 +858,95 @@ def test_nothing_is_sealed_when_the_passkey_refuses(tmp_path):
         callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS, passkey_signer=refuse)
     assert sorted(p for p in paths.home().rglob("*") if p.is_file()) == before
     assert _recorded() == []
+
+
+# --- --- what already holds: each test below pins what the code already does and killed the mutant its comment
+# names, which every earlier test let through. ----------------------------------------------------------------------
+
+
+def test_a_v2_statement_short_of_a_clear_field_or_with_a_longer_hash_counts_for_nothing(tmp_path):
+    # Killed two mutants of `_signed`: fields that are a subset of SIGNED_FIELDS accepted (the channel is the one clear
+    # field the decision never reads, so only the exact set refuses its absence), and `SHA256.match` for `fullmatch`,
+    # which reads 65 hexadecimal characters as a SHA-256.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    said = {"kind": callback.STATEMENT, "engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64,
+            "operator": "op", "time": "2026-10-12T09:31:00+00:00"}
+
+    def append(fields: dict) -> dict:
+        return audit.append("eng-1", callback.KIND, _sign_statement(key, {**said, "authority_check": fields}, fields))
+
+    for fields in ({name: value for name, value in signed_fields().items() if name != "channel"}, signed_fields(personal_sha256="c" * 65)):
+        append(fields)
+        assert callback.held(audit.entries("eng-1"), verified, pub) is None
+    whole = append(signed_fields())
+    assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == whole["seq"]
+
+
+def test_a_statement_of_the_old_purpose_in_the_current_shape_counts_for_nothing(tmp_path):
+    # Killed the mutant of `_signed` that drops the purpose check: a statement signed with the operator's key that holds
+    # the current fields under the old purpose (OLD_STATEMENT) never reads as a record of the current format.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    said = {"kind": callback.OLD_STATEMENT, "engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64,
+            "authority_check": signed_fields(), "operator": "op", "time": "2026-10-12T09:31:00+00:00"}
+    forged = audit.append("eng-1", callback.KIND, _sign_statement(key, said, signed_fields()))
+    entries = audit.entries("eng-1")
+    assert callback.held(entries, verified, pub) is None
+    assert callback.standing(entries, verified, pub)["confirmed"] is False
+    assert callback.old(entries, verified, pub)["seq"] == forged["seq"]
+    # The same statement under the current purpose counts, so the purpose alone refused it.
+    whole = audit.append("eng-1", callback.KIND, _sign_statement(key, {**said, "kind": callback.STATEMENT}, signed_fields()))
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": whole["seq"], "at": FIELDS["when"]}
+
+
+def test_of_two_records_in_the_old_format_the_reason_names_the_later(tmp_path):
+    # Killed the mutant of `_old` that keeps the first record in the old format it meets.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    _v1(key, verified, "confirmed", "2026-10-12T09:31:00+00:00")
+    later = _v1(key, verified, "confirmed", "2026-10-12T09:40:00+00:00")
+    entries = audit.entries("eng-1")
+    assert callback.old(entries, verified, pub)["seq"] == later["seq"]
+    assert callback.standing(entries, verified, pub)["reason"].startswith(f"the phone callback recorded at audit chain entry {later['seq']} is in the old format")
+
+
+def test_the_sealed_details_are_refused_when_they_are_not_this_callbacks(tmp_path):
+    # Killed three mutants of `records.Reader.callback_detail`: the engagement check dropped, and the EvidenceError and
+    # the ValueError each left to escape unwrapped.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    first = record(key, pub, verified)
+    second = record(key, pub, verified)
+    reader = records.open("eng-1")
+
+    def named(digest: str) -> dict:
+        return {"fields": {**first["data"]["fields"], "personal_sha256": digest}}
+
+    # A callback's details sealed in this engagement's store that name another engagement.
+    elsewhere = records.store_evidence("eng-1", json.dumps({"engagement": "eng-2", "salt": "0" * 64, **{name: FIELDS[name] for name in PERSONAL}}, sort_keys=True).encode())
+    with pytest.raises(records.RecordError, match="is not the details of a phone callback of engagement eng-1"):
+        reader.callback_detail(named(elsewhere))
+    # The first record's sealed object kept under the second record's name.
+    card = keystore.writer_card("eng-1")
+    one, two = (records.evidence_path("eng-1", card.name_key, e["data"]["fields"]["personal_sha256"]) for e in (first, second))
+    two.write_bytes(one.read_bytes())
+    with pytest.raises(records.RecordError, match="do not match their hash, or were not sealed for this engagement"):
+        reader.callback_detail(second["data"])
+    # A sealed object that is not JSON.
+    with pytest.raises(records.RecordError, match="are not a JSON document"):
+        reader.callback_detail(named(records.store_evidence("eng-1", b"not a JSON document")))
+    assert reader.callback_detail(first["data"])["confirmed_by"] == FIELDS["confirmed_by"]
+
+
+def test_the_callback_command_names_no_migrate_step_for_a_file_custody_key(tmp_path, capsys):
+    # Killed the mutant of `cli._authorize_callback` that drops the check for the migrate command in the refusal, which
+    # then told an operator whose key sits under file custody to record the call again once it is made.
+    path, key, pub = signed(tmp_path, letter())
+    keystore.create("eng-1", keystore.FileCustody(), scope={"engagement": "eng-1"})
+    before = audit.chain_path("eng-1").read_bytes()
+    assert cli.main(_callback_argv(path, key, pub)) == 2
+    err = capsys.readouterr().err
+    assert "made under file custody, which is refused for a letter mode scope" in err
+    assert "then record the call again" not in err and "knight evidence migrate" not in err
+    assert audit.chain_path("eng-1").read_bytes() == before

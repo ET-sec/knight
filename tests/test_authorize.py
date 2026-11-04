@@ -15,6 +15,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -2236,6 +2237,106 @@ def test_cli_check_says_a_close_cut_short_has_not_erased_the_details(tmp_path, c
     assert f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n{CLOSING_LINE}\n" in out
     assert ERASED_LINE not in out and SEALED_LINE not in out and MISSING_LINE not in out
     assert callback.personal_state(audit.entries("eng-1"), entry) == "closing"
+
+
+# Each test below pins what the code already does and killed the mutant its comment
+# names, which every earlier test let through.
+
+
+def _v1_record(verified: dict, key: Path, **fields) -> dict:
+    """A phone callback in the format before sealing, as Knight wrote it then, signed with the private key at `key`."""
+    from knight import callback
+
+    said = {"kind": callback.OLD_STATEMENT, "engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64,
+            "authority_check": CALLBACK | fields, "operator": "op", "time": "2026-10-12T09:31:00+00:00"}
+    text = json.dumps(said, sort_keys=True)
+    return audit.append("eng-1", callback.KIND, {"operator": "op", "summary_sha256": said["summary_sha256"], "statement": text,
+                                                  "signature": scope._private_key(key).sign(text.encode()).hex(), "signer": {"kind": "ed25519"},
+                                                  "fields": CALLBACK | fields})
+
+
+def _letter_checked(tmp_path, world_cli) -> tuple[Path, Path, dict]:
+    """A letter mode scope whose owner's record holds, with no phone callback yet: (path, pub, verified)."""
+    sc = letter()
+    path, pub = write_scope(tmp_path, sc)
+    world_cli(World({rec("app.example.test"): [value(sc)]}))
+    return path, pub, scope.verify(path, pub)
+
+
+def test_cli_check_names_no_old_record_once_a_current_one_is_for_another_summary(tmp_path, capsys, monkeypatch, world_cli):
+    # Killed three mutants: `standing` naming the record in the old format before the current one for another summary,
+    # and `callback.old` without its check of `_newest`, or checking only the record that decides, so that the check
+    # printed the old record's line beside a reason about another one.
+    from knight import callback
+
+    path, pub, verified = _letter_checked(tmp_path, world_cli)
+    _v1_record(verified, pub.parent / "op.key")
+    wider = tmp_path / "wider.yaml"
+    wider.write_text(yaml.safe_dump({"scope": letter(targets=("app.example.test", "www.example.test"))}))
+    scope.sign(wider, pub.parent / "op.key")
+    other = confirm(pub, scope.verify(wider, pub))
+    assert callback.old(audit.entries("eng-1"), verified, pub) is None
+    out = _check(path, pub, capsys, monkeypatch)
+    assert (f"\nphone callback: NOT confirmed, so every letter mode call is refused: the phone callback recorded at audit chain entry {other['seq']} "
+            "is for another summary of the scope, so it does not count for this scope's summary") in out
+    assert CLEAR_LINE not in out and "old format" not in out and SEALED_LINE not in out
+
+
+def test_cli_check_names_no_old_record_the_operator_key_did_not_sign(tmp_path, capsys, monkeypatch, world_cli):
+    # Killed the mutant of `callback._old` that reads a record in the old format without verifying its signature.
+    from knight import callback
+
+    path, pub, verified = _letter_checked(tmp_path, world_cli)
+    scope.generate_key(tmp_path / "other.key", tmp_path / "other.pub")
+    _v1_record(verified, tmp_path / "other.key")
+    assert callback.old(audit.entries("eng-1"), verified, pub) is None
+    out = _check(path, pub, capsys, monkeypatch)
+    assert ("\nphone callback: NOT confirmed, so every letter mode call is refused: the audit chain holds no phone callback record for this "
+            f"scope's summary {authorize.summary_sha256(verified)[:16]} signed with the operator's key\n") in out
+    assert CLEAR_LINE not in out and "old format" not in out
+
+
+def test_cli_check_says_the_details_are_missing_when_the_writer_card_cannot_be_read(tmp_path, capsys, monkeypatch, world_cli):
+    # Killed the mutant of `callback.personal_state` that says "sealed" when the writer card or the store cannot be read.
+    from knight import callback, keystore
+
+    path, pub, _, entry = _checked(tmp_path, world_cli)
+
+    def unreadable(*args, **kwargs):
+        raise keystore.KeystoreError("the writer card cannot be read")
+
+    monkeypatch.setattr(keystore, "writer_card", unreadable)
+    out = _check(path, pub, capsys, monkeypatch)
+    assert f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n{MISSING_LINE}\n" in out
+    assert SEALED_LINE not in out
+    assert callback.personal_state(audit.entries("eng-1"), entry) == "missing"
+
+
+def test_cli_check_says_where_the_details_of_a_withdrawal_stand(tmp_path, capsys, monkeypatch, world_cli):
+    # Killed the mutant of `cli._authorize_check` that prints the details line only beside a confirmation.
+    path, pub, verified = _letter_checked(tmp_path, world_cli)
+    withdrawn = confirm(pub, verified, outcome="not_confirmed")
+    out = _check(path, pub, capsys, monkeypatch)
+    assert (f"\nphone callback: NOT confirmed, so every letter mode call is refused: the phone callback recorded at audit chain entry {withdrawn['seq']} "
+            f"did not confirm the signer's authority\n{SEALED_LINE}\n") in out
+
+
+def test_cli_callback_without_a_key_quotes_the_paths_it_names(tmp_path, capsys, monkeypatch, real_configured):
+    # Killed the mutant of `cli._authorize_callback` that names the scope without quoting it for the shell.
+    from knight import keystore
+
+    folder = tmp_path / "client scopes"
+    folder.mkdir()
+    path, pub = write_scope(folder, letter())
+    asked = []
+    monkeypatch.setattr(keystore, "passphrase_prompt", lambda: lambda new: asked.append(new) or conftest.TEST_PASSPHRASE)
+    argv = ["authorize", "callback", str(path), "--pub", str(pub), "--key", str(folder / "op.key"), "--fields-fd", _personal_fd(),
+            "--when", CALLBACK["when"], "--channel", "voice", "--outcome", "confirmed"]
+    assert cli.main(argv) == 2
+    err = capsys.readouterr().err
+    assert f"run: knight evidence migrate eng-1 --scope {shlex.quote(str(path))} --pub {shlex.quote(str(pub))}, then record the call again" in err
+    assert f"--scope {path} " not in err
+    assert asked == []
 
 
 # --- client co-signature -----------------------------------------------------------------
