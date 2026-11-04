@@ -1681,6 +1681,80 @@ def test_a_lane_stop_whose_entry_was_never_written_is_held_after_a_restart_by_it
     assert [rows[i].state for i in b] == ["refused", "done"]
 
 
+def test_a_lane_whose_decoy_was_reached_is_held_after_a_restart_with_no_lane_stop_entry_and_no_flag(
+        monkeypatch, signed):
+    """The lane flag cannot be written, so the hold returns an error, and knightd dies before
+    the lane_stopped entry. The decoy call's own outcome entry, which run.py writes before the batch is told, records
+    that the decoy was reached, and the next knightd holds the lane from it. Failed before its change: b0 ran with
+    the lane open."""
+    kf.scheduler_slots(3)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: ["c1"])
+    real_append, real_write = audit.append, control.write_lanes
+    told: list[Exception | None] = []
+    real_hold = control.LaneHolds.hold
+
+    def hold(self: control.LaneHolds, engagement: str, lane: str, why: str) -> Exception | None:
+        told.append(real_hold(self, engagement, lane, why))
+        return told[-1]
+
+    def append(engagement: str, kind: str, *args: Any, **kwargs: Any) -> Any:
+        if kind == "lane_stopped":
+            raise audit.AuditError("drill: knightd died before the entry")
+        return real_append(engagement, kind, *args, **kwargs)
+
+    def write_lanes(engagement: str, lanes: dict[str, str]) -> None:
+        raise OSError("drill: the lane flag cannot be written")
+
+    starts = stub(monkeypatch, Sequenced(decoys=("lure.lab.test",)))
+
+    def execute(c: dict[str, Any], *args: Any, **kwargs: Any) -> run.Result:
+        # The outcome entry run.py's _record_call writes for a call the gate refused at a decoy, as the stub writes none.
+        result = starts(c, *args, **kwargs)
+        if result.stop_lane:
+            real_append(c["engagement"], "call", {"call_id": kwargs.get("call_id"), "status": result.status,
+                                                  "run_id": c["run_id"], "lane": c["lane"], "tool": c["tool"],
+                                                  "target": c["target"], "reasons": result.reasons, "decoy": True,
+                                                  "lane_stopped": False, "run_stopped": False})
+        return result
+
+    monkeypatch.setattr(run, "execute", execute)
+    monkeypatch.setattr(control.LaneHolds, "hold", hold)
+    monkeypatch.setattr(audit, "append", append)
+    monkeypatch.setattr(control, "write_lanes", write_lanes)
+    with kf.running() as daemon:
+        submitted(signed, [call("lure.lab.test", rank=1)], workers=1)
+        wait_for(lambda: daemon.pump.running is None and finished(daemon, 1)(), seconds=10, what="the decoy's batch")
+    monkeypatch.setattr(audit, "append", real_append)
+    monkeypatch.setattr(control, "write_lanes", real_write)
+    assert len(told) == 1 and isinstance(told[0], OSError)
+    assert "lane_stopped" not in kinds() and not control.lane_path(ENG).exists()
+    assert [e["data"]["lane"] for e in audit.entries(ENG) if e["kind"] == "call" and e["data"].get("decoy")] == ["scout"]
+    with kf.running() as daemon:
+        b = _scout_and_web(signed, daemon, "b", 3)
+    rows = by_id(stored())
+    assert starts.targets() == ["lure.lab.test", "bw.lab.test"]
+    assert [rows[i].state for i in b] == ["refused", "done"]
+    assert control.read_lanes(ENG).keys() == {"scout"}
+
+
+@pytest.mark.parametrize("kind", ["call", "osint_query"])
+def test_the_chain_holds_the_lane_of_an_outcome_that_reached_a_decoy_until_the_operators_continue(kind):
+    """From the chain alone: an outcome entry that records a reached decoy holds its lane, a
+    lookup's in the osint lane, as a lane_stopped entry does; an outcome that only follows a stop holds nothing, and
+    only the operator's continue clears the hold."""
+    # A lookup's entry names no lane: osint.py's lane is the only one it runs in.
+    lane, named = ("osint", {}) if kind == "osint_query" else ("scout", {"lane": "scout"})
+    reached = {"kind": kind, "data": {**named, "target": "lure.lab.test", "decoy": True}}
+    follows = {"kind": kind, "data": {**named, "target": "w.lab.test", "decoy": False, "lane_stopped": True}}
+    loop = {"kind": commitsvc.SCHED, "data": {"op": "continue", "client": {"kind": "loop"}}}
+    operator = {"kind": commitsvc.SCHED, "data": {"op": "continue", "client": {"kind": "operator"}}}
+    assert control.chain_lanes([follows]) == {}
+    assert control.chain_lanes([reached, follows]).keys() == {lane}
+    assert control.chain_lanes([reached, loop]).keys() == {lane}
+    assert control.chain_lanes([reached, operator]) == {}
+    assert control.chain_lanes([operator, reached]).keys() == {lane}
+
+
 def test_the_operators_continue_reopens_a_held_lane_and_its_entry_names_the_lane(monkeypatch, signed):
     """(c) of the owner decision: only the operator's continue reopens the lane. Its sched continue entry names the
     lanes it reopened, the lane flag is gone, and a scout call then runs; a knightd started after it holds nothing."""

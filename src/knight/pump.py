@@ -518,7 +518,7 @@ class Pump:
         unwritten = self.lanes.hold(engagement, lane, why)
         if unwritten is not None:
             self._warn(f"the lane flag of {engagement} could not be written ({unwritten}); lane {lane} is held in "
-                       "memory, and its lane_stopped entry holds it after a restart")
+                       "memory, and the decoy call's outcome entry holds it after a restart")
 
     def _lane_stopped(self, engagement: str, lane: str) -> str | None:
         """Why `lane` of `engagement` is held, or None."""

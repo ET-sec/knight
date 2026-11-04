@@ -66,7 +66,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from knight import admission, audit, commitsvc, intake, paths, queuestore, tokens
+from knight import admission, audit, commitsvc, intake, osint, paths, queuestore, tokens
 from knight.output import terminal as t
 
 PAUSE_FOLDER = "pause"
@@ -245,18 +245,25 @@ def write_lanes(engagement: str, lanes: dict[str, str]) -> None:
 
 
 def chain_lanes(entries: list[dict[str, Any]]) -> dict[str, str]:
-    """The lanes the chain holds stopped: each with a `lane_stopped` entry after the operator's last continue."""
+    """The lanes the chain holds stopped: each with a `lane_stopped` entry, or with a call or lookup outcome that
+    records a reached decoy, after the operator's last continue. The outcome is written before the batch is told, so
+    it holds the lane when neither the lane flag nor the lane_stopped entry was written."""
     held: dict[str, str] = {}
     for e in entries:
         data = e.get("data")
         if not isinstance(data, dict):
             continue
-        if (e.get("kind") == commitsvc.SCHED and data.get("op") == "continue" and isinstance(data.get("client"), dict)
+        kind = e.get("kind")
+        # A lookup's outcome names no lane, since osint.py runs only in its own.
+        lane = osint.LANE if kind == osint.QUERY else data.get("lane")
+        reached = kind == "lane_stopped" or (kind in ("call", osint.QUERY) and data.get("decoy") is True)
+        if (kind == commitsvc.SCHED and data.get("op") == "continue" and isinstance(data.get("client"), dict)
                 and data["client"].get("kind") == "operator"):
             held.clear()
-        elif e.get("kind") == "lane_stopped" and isinstance(data.get("lane"), str) and LANE.fullmatch(data["lane"]):
-            held[data["lane"]] = (f"lane {data['lane']} stopped: a decoy was reached ({data.get('target')}); it stays "
-                                  f"held ({DECOY_STOP}) until knight continue")
+        elif reached and isinstance(lane, str) and LANE.fullmatch(lane):
+            target = data.get("target", data.get("subject"))
+            held[lane] = (f"lane {lane} stopped: a decoy was reached ({target}); it stays held ({DECOY_STOP}) until "
+                          "knight continue")
     return held
 
 
@@ -274,7 +281,8 @@ class LaneHolds:
 
     def hold(self, engagement: str, lane: str, why: str) -> Exception | None:
         """Hold `lane` of `engagement`, in memory first, then in its flag; return what stopped the flag being
-        written, or None. The hold in memory stands either way, and the chain's lane_stopped entry rebuilds it."""
+        written, or None. The hold in memory stands either way, and the chain rebuilds it from the decoy call's
+        outcome entry or the lane_stopped entry (`chain_lanes`)."""
         with self._lock:
             self._held.setdefault(engagement, {})[lane] = why
         try:
