@@ -38,8 +38,10 @@ from knight import anchor, audit, deadman, doh, guard, keystore, knightd, osint,
 
 MODES = ("hold", "done", "hold-ping", "done-ping")
 PING = "-ping"
-# The dead man's switch interval in a ping mode, scaled down from deadman.PING_SECONDS.
+# The dead man's switch interval in a ping mode, scaled down from deadman.PING_SECONDS, and knightd's poll with it,
+# so each ping comes within POLL_SECONDS after its interval and the gap bounds keep their slack on a loaded machine.
 PING_SECONDS = 1.0
+POLL_SECONDS = 0.05
 # The exit status of a child whose parent went away, and how often the watcher looks.
 ORPHANED = 75
 WATCH_SECONDS = 0.2
@@ -123,6 +125,7 @@ def main(argv: list[str]) -> int:
     run.execute = stub(mode.removesuffix(PING), log)
     if mode.endswith(PING):
         deadman.PING_SECONDS = PING_SECONDS
+        knightd.POLL_SECONDS = POLL_SECONDS
         deadman.https_sender = pinger(f"{log}.pings")
     # Kept for the life of the process: the patches it holds are never undone.
     fakebackend.install(pytest.MonkeyPatch(), fakebackend.FakeBackend())

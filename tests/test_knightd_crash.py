@@ -34,6 +34,7 @@ from typing import Any
 import pytest
 
 import fakebackend
+import knightd_child as child_script
 import knightd_fixtures as kf
 from childenv import child_env
 from knight import audit, commitsvc, control, knightd, paths, queuestore, reconcile, run
@@ -574,9 +575,12 @@ def test_a_knightd_child_whose_parent_is_killed_leaves_with_it(tmp_path):
 #
 # The child pings every knightd_child.PING_SECONDS through its stub sender, which writes each ping to a log and opens
 # no connection. The receiver here is the test's own function, the scaled form of a receiver that expects a ping every
-# 60 seconds and alerts after 90 seconds of silence: inside the two minutes of a knightd's death.
+# 60 seconds and alerts after 90 seconds of silence: inside the two minutes of a knightd's death. The child polls every
+# knightd_child.POLL_SECONDS, so a ping comes no earlier than INTERVAL - POLL after the one before, the loop's pass
+# and the stub's clock being apart by up to one poll, and well before GRACE after it.
 
-INTERVAL = 1.0
+INTERVAL = child_script.PING_SECONDS
+POLL = child_script.POLL_SECONDS
 GRACE = 1.5 * INTERVAL
 PING_URL = "https://receiver.example.com/ping"
 END_URL = "https://receiver.example.com/end"
@@ -641,7 +645,7 @@ def test_kill_9_of_a_real_knightd_stops_its_pings_within_one_interval(signed, tm
         seen = pings(log)
     assert seen and {event for _, event in seen} == {"alive"}
     assert all(at < dead for at, _ in seen)
-    assert all(INTERVAL * 0.95 <= gap < GRACE for gap in gaps(seen))
+    assert all(INTERVAL - POLL <= gap < GRACE for gap in gaps(seen))
     # The receiver was quiet up to the kill and alerts no later than two intervals after it.
     assert not receiver_alerts(seen, killed)
     assert seen[-1][0] + GRACE <= killed + 2 * INTERVAL
@@ -662,7 +666,7 @@ def test_pings_keep_their_interval_while_a_call_is_held_open(signed, tmp_path):
         assert len(lines(log)) == 1 and counted("leased") == 1
     assert {event for _, event in seen} == {"alive"}
     assert len(gaps(seen)) >= 5
-    assert all(INTERVAL * 0.95 <= gap < GRACE for gap in gaps(seen))
+    assert all(INTERVAL - POLL <= gap < GRACE for gap in gaps(seen))
     assert not any(receiver_alerts(seen, at + gap * 0.99) for (at, _), gap in zip(seen, gaps(seen), strict=False))
     text = out.read_text(errors="replace")
     assert "knightd: dead man's switch: on" in text and "receiver.example.com" not in text
@@ -689,7 +693,7 @@ def test_a_knightd_whose_calls_finish_sends_the_end_ping_and_the_receiver_rule_s
         child.terminate()
         assert child.wait(timeout=60) == 0
     assert [event for _, event in seen].count("end") == 1 and seen[-1][1] == "end"
-    assert all(INTERVAL * 0.95 <= gap < GRACE for gap in gaps(seen))
+    assert all(INTERVAL - POLL <= gap < GRACE for gap in gaps(seen))
     assert not receiver_alerts(seen, ended + 2 * INTERVAL)
     assert pings(log) == seen
     text = out.read_text(errors="replace")
