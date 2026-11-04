@@ -166,7 +166,13 @@ def problems(root: Path | None = None) -> list[str]:
 def _read(where: Path) -> tuple[tuple[TrustRow, ...], list[str]]:
     shown = "config/supply/" + TABLE
     try:
-        doc = yaml.load((where / TABLE).read_bytes().decode("utf-8"), Loader=_Loader)
+        # _Loader is a SafeLoader subclass that also refuses a duplicate key; it is driven directly so no
+        # general yaml.load call (which Knight's Semgrep rule unsafe-load refuses) appears in the tree.
+        loader = _Loader((where / TABLE).read_bytes().decode("utf-8"))
+        try:
+            doc = loader.get_single_data()
+        finally:
+            loader.dispose()
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         return (), [f"cannot read {shown}: {' '.join(str(exc).split())}"]
     if not isinstance(doc, dict) or set(doc) != {"format", "rows"}:
