@@ -23,7 +23,7 @@ from opabin import needs_opa
 from knight import advisor, audit, binding, cli, consult, decision, estimate, gate, notes, parse, plan, providers, records, run, scope
 from test_decision import docker, home  # noqa: F401 - fixtures
 from test_plan import scan as lab_scan
-from test_plan_web import failed_crawl
+from test_plan_web import failed_crawl, nmap, service
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -261,8 +261,9 @@ def test_a_proposal_repeating_an_earlier_one_is_dropped(tmp_path, keys):
 @needs_opa
 def test_an_advisor_crawl_of_an_origin_past_the_crawl_cap_is_dropped_and_the_plan_checks(tmp_path, keys, monkeypatch, capsys, facts):
     facts()
+    # Two crawls of the origin with other page budgets, each failed once: the cap counts the origin, whatever the budget.
     failed_crawl()
-    failed_crawl(run_id="rf2")
+    failed_crawl(run_id="rf2", max_pages=7)
     views = []
     real_view = advisor.view
     monkeypatch.setattr(advisor, "view", lambda recorded, root=None: views.append(recorded.get("failed")) or real_view(recorded, root))
@@ -270,8 +271,10 @@ def test_an_advisor_crawl_of_an_origin_past_the_crawl_cap_is_dropped_and_the_pla
     other = job(lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "https", "port": 8080}, why="8080 may serve a web app")
     doc = make(tmp_path, keys, gemma_says(capped, other))
     rec = doc["recorded"]
-    assert rec["failed"] == [{"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": {"max_pages": 50, "port": 3000, "scheme": "http"}, "failures": 2, "causes": ["tool_exit"]}]
-    # The advisor's crawl of the capped origin is dropped for the cap, whatever its page budget, and the other origin stands.
+    assert rec["failed"] == [
+        {"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": {"max_pages": pages, "port": 3000, "scheme": "http"}, "failures": 1, "causes": ["tool_exit"]} for pages in (50, 7)
+    ]
+    # The advisor's crawl of the capped origin is dropped for the cap, counted over both budgets, and the other origin stands.
     assert [d["reasons"] for d in rec["advisor"]["dropped"]] == [["duplicate: proposal 1 repeats a crawl that failed 2 times"]]
     assert rec["advisor"]["accepted"] == [2]
     assert [(c["inputs"]["scheme"], c["inputs"]["port"]) for c in advisor_candidates(doc)] == [("https", 8080)]
@@ -289,24 +292,55 @@ def test_an_advisor_crawl_of_an_origin_past_the_crawl_cap_is_dropped_and_the_pla
     assert len(views) >= 3 and all(f == rec["failed"] for f in views), views
 
 
+GIVES = "the recorded advisor reply, read again, gives other proposals than the plan holds and the gate dropped"
+DROPS = "the recorded advisor reply, read again, drops other proposals or for other reasons than its record says"
+PAST_CAP = "advisor proposal 1 crawls an origin past the crawl cap; this plan was made before Knight checked the cap for the advisor; plan again"
+
+
+@pytest.mark.parametrize(
+    "facts, port, old_ports, problems",
+    [
+        # No rule plans port 3000, so the advisor's crawl of it was planned past the cap: the plan itself now refuses it.
+        (
+            sweep,
+            3000,
+            [3000],
+            ["the plan cannot be recomputed: advisor proposal 1 crawls http port 3000, an origin whose crawl failed 2 times: past the crawl cap, so no plan holds it; plan again"],
+        ),
+        # The rule planned port 3000 before the cap, so the advisor's crawl of it was dropped as a rule duplicate: now it is dropped for the cap.
+        (lambda: lab_scan("top1000"), 3000, [], [DROPS, PAST_CAP]),
+        # Seventeen HTTP origins and 8000 capped: the rule's sixteen were 8000 to 8015 in the view, so the advisor's 8016 was taken,
+        # and the plan held 8016 twice. The rule now plans 8001 to 8016, so the reply read again drops 8016 as a rule duplicate.
+        (lambda: lab_scan("top1000", output=nmap(*[service(p) for p in range(8000, 8017)])), 8016, [8016], [GIVES, DROPS]),
+    ],
+    ids=["naabu-sweep", "lab-nmap-scan", "17-origins"],
+)
 @needs_opa
-def test_an_advisor_plan_that_planned_a_crawl_past_the_cap_before_the_fix_does_not_check(tmp_path, keys, monkeypatch):
+def test_an_advisor_plan_that_planned_a_crawl_past_the_cap_before_the_fix_does_not_check(tmp_path, keys, monkeypatch, facts, port, old_ports, problems):
     # LIMITATIONS.md says so; the plan is made with the view the advisor was asked from before the fix, which held no failed crawls.
     gap = "An advisor plan made before the advisor read the failed crawls does not check"
     assert sum(line.startswith(f"| {gap} |") for line in (ROOT / "LIMITATIONS.md").read_text().splitlines()) == 1
-    sweep()
-    failed_crawl()
-    failed_crawl(run_id="rf2")
-    real = plan.advisor_view
+    facts()
+    capped = 8000 if port == 8016 else port
+    failed_crawl(port=capped)
+    failed_crawl(port=capped, run_id="rf2")
+    real, cap = plan.advisor_view, plan.CRAWL_MAX_FAILURES
     monkeypatch.setattr(plan, "advisor_view", lambda recorded, root=None: real({**recorded, "failed": []}, root))
-    capped = job(lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "http", "port": 3000}, why="3000 may serve a web app")
-    old = make(tmp_path, keys, gemma_says(capped))
-    assert [(c["inputs"]["scheme"], c["inputs"]["port"]) for c in advisor_candidates(old)] == [("http", 3000)]
+    if facts is sweep:
+        # Nor did the plan check the cap for the advisor; port 3000 has no service named, so lifting the cap changes no rule.
+        monkeypatch.setattr(plan, "CRAWL_MAX_FAILURES", 99)
+    crawl = job(lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "http", "port": port}, why=f"{port} may serve a web app")
+    old = make(tmp_path, keys, gemma_says(crawl))
+    assert [c["inputs"]["port"] for c in advisor_candidates(old)] == old_ports
     monkeypatch.setattr(plan, "advisor_view", real)
+    monkeypatch.setattr(plan, "CRAWL_MAX_FAILURES", cap)
     monkeypatch.setattr(providers, "send", no_model)
-    problems = plan.check(old, keys[1])
-    assert any(p.startswith("the recorded advisor reply, read again, gives other proposals") for p in problems), problems
-
+    assert plan.check(old, keys[1]) == problems
+    assert any("crawl cap" in p and "plan again" in p for p in problems) == (port == 3000)
+    # Planned again, the reply gives no crawl of the capped origin and the plan checks.
+    new = make(tmp_path, keys, gemma_says(crawl))
+    assert advisor_candidates(new) == []
+    assert plan.check(new, keys[1]) == []
 
 @needs_opa
 def test_planted_text_the_model_follows_gives_no_candidate(tmp_path, keys):

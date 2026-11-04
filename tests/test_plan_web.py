@@ -255,8 +255,8 @@ def test_a_finished_crawl_makes_the_plan_stale(home, tmp_path, keys, capsys):
 # --- A crawl that keeps failing stops, and crawls per plan are capped -----------
 
 
-def failed_crawl(port: int = 3000, run_id: str = "rf", scheme: str = "http", failure: str = "tool_exit"):
-    call = {"engagement": "lab-001", "run_id": run_id, "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"scheme": scheme, "port": port, "max_pages": 50}}
+def failed_crawl(port: int = 3000, run_id: str = "rf", scheme: str = "http", failure: str = "tool_exit", max_pages: int = 50):
+    call = {"engagement": "lab-001", "run_id": run_id, "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"scheme": scheme, "port": port, "max_pages": max_pages}}
     run.write_record(run.Result(status="failed", call=call, reasons=["tool exited with 137"]), {"failure": failure})
 
 

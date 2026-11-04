@@ -559,14 +559,15 @@ def _advisor_target(target: Any, sc: dict[str, Any]) -> str | None:
     return None
 
 
-def _advisor_rows(proposals: Any, sc: dict[str, Any], w: dict[str, Any]) -> list[dict[str, Any]]:
+def _advisor_rows(proposals: Any, sc: dict[str, Any], w: dict[str, Any], failed: list[dict[str, Any]] = ()) -> list[dict[str, Any]]:
     """Candidates from the advisor's recorded proposals, scored by the same formula and factors as rule candidates.
 
     The proposals were checked against the view, the menu and the profiles
     when they were taken in (advisor.intake). Here, with no files, each is
     checked again for everything the plan itself can see: its shape, a target
-    the scope allows, and a cost the weights hold. A recording that fails is
-    refused, never planned around.
+    the scope allows, a cost the weights hold, and for a crawl an origin
+    under the crawl cap the failed crawls set, as rule web.first-crawl counts
+    it. A recording that fails is refused, never planned around.
     """
     if not isinstance(proposals, list) or len(proposals) > ADVISOR_MAX_PROPOSALS:
         raise PlanError(f"the advisor's proposals must be a list of at most {ADVISOR_MAX_PROPOSALS}")
@@ -585,6 +586,10 @@ def _advisor_rows(proposals: Any, sc: dict[str, Any], w: dict[str, Any]) -> list
             raise PlanError(f"advisor proposal {n} names a target that {why_not}")
         if not isinstance(inputs, dict) or not isinstance(why, str) or len(why) > ADVISOR_WHY_MAX:
             raise PlanError(f"advisor proposal {n} needs inputs as a mapping and a reason of at most {ADVISOR_WHY_MAX} characters")
+        where = graph.origin(inputs) if (lane, tool) == ("web", "scrapling") else None
+        failures = _crawl_failures(target, failed).get(where, 0) if where else 0
+        if where and failures >= CRAWL_MAX_FAILURES:
+            raise PlanError(f"advisor proposal {n} crawls {where[0]} port {where[1]}, an origin whose crawl failed {failures} times: past the crawl cap, so no plan holds it; plan again")
         if not isinstance(cost_key, str) or not COST_KEY.fullmatch(cost_key) or not cost_key.startswith(f"{lane}/{tool}/"):
             raise PlanError(f"advisor proposal {n} names cost {cost_key!r}, which is not lane/tool/profile for its own lane and tool")
         if cost_key not in w["cost"]:
@@ -643,7 +648,7 @@ def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nod
                 | ({"profile": job["profile"]} if job["profile"] else {})
             )
     if proposals:
-        rows += _advisor_rows(proposals, sc, w)
+        rows += _advisor_rows(proposals, sc, w, failed)
     keys = [r["key"] for r in rows]
     if len(set(keys)) != len(keys):
         raise PlanError("two candidates share a job key, so the order would not be total")
@@ -1042,6 +1047,14 @@ def _advisor_replay(recorded: dict[str, Any]) -> list[str]:
         problems.append("the recorded advisor reply, read again, gives other proposals than the plan holds and the gate dropped")
     if again["dropped"] != rec.get("dropped") or again["reply_problems"] != rec.get("reply_problems") or [p["n"] for p in again["accepted"]] != rec.get("accepted"):
         problems.append("the recorded advisor reply, read again, drops other proposals or for other reasons than its record says")
+    # Before the advisor's view held the failed crawls, a crawl past the cap was taken or dropped for another reason: say why the plan must be made again.
+    recorded_drops = rec.get("dropped") if isinstance(rec.get("dropped"), list) else []
+    was = {d["n"]: d.get("reasons") for d in recorded_drops if isinstance(d, dict) and type(d.get("n")) is int}
+    for d in again["dropped"]:
+        capped = f"duplicate: proposal {d['n']} repeats a crawl that failed "
+        before = was.get(d["n"]) if isinstance(was.get(d["n"]), list) else []
+        if any(r.startswith(capped) for r in d["reasons"]) and not any(isinstance(r, str) and r.startswith(capped) for r in before):
+            problems.append(f"advisor proposal {d['n']} crawls an origin past the crawl cap; this plan was made before Knight checked the cap for the advisor; plan again")
     return problems
 
 

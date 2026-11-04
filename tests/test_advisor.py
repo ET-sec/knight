@@ -562,3 +562,19 @@ def test_a_crawl_of_an_origin_whose_crawl_kept_failing_is_dropped():
     # Once, it may still be proposed: the rule would plan it again too.
     once = plan.advisor_view(recorded(["a.lab.test"], nodes=HTTP_3000, failed=[dict(failed[0], failures=1)]))
     assert advisor.intake(json.dumps(answer(crawl_job(8080))), once, plan.load_weights())["dropped"] == []
+
+
+def test_the_plan_itself_refuses_an_advisor_crawl_of_an_origin_past_the_crawl_cap():
+    # Two crawls of one origin with other page budgets, each failed once: the cap counts the origin, as the rule does.
+    failed = [
+        {"lane": "web", "tool": "scrapling", "target": "a.lab.test", "inputs": {"scheme": "http", "port": 8080, "max_pages": pages}, "failures": 1, "causes": ["tool_exit"]}
+        for pages in (50, 7)
+    ]
+    crawl = taken(lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "http", "port": 8080, "max_pages": 9}, **{COST: "web/scrapling/http"})
+    rec = recorded(["a.lab.test"], nodes=HTTP_3000, failed=failed)
+    rec["advisor_proposals"] = [crawl]
+    with pytest.raises(plan.PlanError, match=r"^advisor proposal 1 crawls http port 8080, an origin whose crawl failed 2 times: past the crawl cap, so no plan holds it; plan again$"):
+        plan.compute(rec)
+    # Failed once, or another scheme on the port: the plan holds it.
+    for again in ({**rec, "failed": failed[:1]}, {**rec, "advisor_proposals": [crawl | {"inputs": {"scheme": "https", "port": 8080}, COST: "web/scrapling/https"}]}):
+        assert [c["origin"] for c in plan.compute(again)["candidates"]].count("advisor") == 1
