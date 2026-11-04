@@ -1125,7 +1125,7 @@ def _sched_words(data: dict[str, Any]) -> str:
 
 
 def _sched_explain(args: argparse.Namespace) -> int:
-    """Every sched entry about the call in chain order: its submission's admit, each deferral, each start, and each
+    """Every sched entry about the call in chain order: its submission's admit, each deferral written, each start, and each
     pause or continue of the engagement between the first of them and its last start."""
     call_id = _sched_call(args.call_id)
     entries = audit.entries(args.engagement)
@@ -2289,7 +2289,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sched_cmd = sub.add_parser("sched", help="read the scheduler's records of one call from the audit chain and the scheduler journal; asks knightd nothing and writes nothing")
     sched_sub = sched_cmd.add_subparsers(dest="action", required=True)
-    sx = sched_sub.add_parser("explain", help="list every scheduler entry about the call in plain words: its submission's admit, each deferral and its reason, any pause, and each start with its class, rule and runner-up")
+    sx = sched_sub.add_parser("explain", help="list every scheduler entry about the call in plain words: its submission's admit, each deferral the scheduler wrote with its reason, any pause, and each start with its class, rule and runner-up")
     sx.add_argument("engagement")
     sx.add_argument("call_id")
     sx.set_defaults(func=_sched_explain)

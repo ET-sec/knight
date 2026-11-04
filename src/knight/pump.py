@@ -4,7 +4,8 @@
 admit entry is in the chain and whose batch is not already running, the oldest first, and runs each on a thread of
 its own, so the submissions knightd has admitted run side by side. Every new row is admitted waiting
 `behind_submission` (queuestore.BEHIND_SUBMISSION); the pump clears that on a submission's rows as its thread hands
-them to the scheduler, which from then on records why each waits.
+them to the scheduler, which from then on records why a call waits when its reason changes, at most
+`sched.DEFER_WINDOW` calls a tick, those nearest to starting (sched.py).
 
 One scheduler (sched.py) serves every batch. Each submission's thread adds its queued rows to it, and each worker of
 its batch asks it, through the dispatcher's `pick` hook, which call of the submission it may take next. The
