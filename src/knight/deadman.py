@@ -144,7 +144,8 @@ def load() -> tuple[Receiver | None, str]:
         return _off(f"is over {MAX_BYTES} bytes")
     try:
         table = tomllib.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError):
+        # tomllib recurses once per nesting level, so a file nested past the recursion limit raises RecursionError.
         return _off("is not valid TOML in UTF-8")
     if set(table) != {TABLE} or not isinstance(table[TABLE], dict):
         return _off(f"must hold one table, [{TABLE}], and nothing else")

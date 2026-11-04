@@ -469,6 +469,15 @@ def test_an_http_address_or_an_unknown_key_turns_the_switch_off(text):
     assert not any(s in state for s in SECRETS)
 
 
+
+@pytest.mark.parametrize("nested", ["a = " + "[" * 4000, "a = " + "{b = " * 800], ids=["arrays", "inline-tables"])
+def test_an_alerts_toml_nested_past_the_recursion_limit_turns_the_switch_off(nested):
+    """tomllib raises RecursionError on a file nested this deep, read as a file that is not TOML."""
+    path = alerts("")
+    path.write_text(f"[deadman]\n{nested}\n", encoding="utf-8")
+    assert path.stat().st_size <= deadman.MAX_BYTES
+    assert deadman.load() == (None, f"off: {deadman.FILE} is not valid TOML in UTF-8")
+
 # --- knightd's loop -----------------------------------------------------------------------------
 
 
