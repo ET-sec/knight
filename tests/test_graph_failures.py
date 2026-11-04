@@ -10,10 +10,11 @@ every call.
 
 import copy
 
+import pytest
 from opabin import needs_opa
 from test_plan import TARGET, home, keys, scan, signed  # noqa: F401 - fixtures
 
-from knight import audit, cli, graph, plan, records, run
+from knight import audit, cli, graph, plan, profile, records, run
 
 CRAWL_INPUTS = {"max_pages": 50, "port": 3000, "scheme": "http"}
 
@@ -104,6 +105,44 @@ def test_a_failed_call_with_a_null_input_is_listed_as_the_run_read_it(home):
     failed_call("scout", "nmap", "rn1", inputs={"port_profile": "top1000", "ports": None})
     g = graph.build("lab-001", lanes=None)
     assert g["failed"] == [{"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top1000", "ports": []}, "failures": 1, "causes": ["tool_exit"]}]
+
+
+UNREAD = "a failed call whose null input its profile does not read today is not counted: "
+
+
+def test_a_failed_call_whose_null_input_its_profile_cannot_read_is_passed_over_with_a_note(home):
+    # A failed call only counts against a job: one with a null its profile cannot read is left out of the failed list,
+    # with a note naming its record, and the graph is still built.
+    scan("top100")
+    path = failed_call("scout", "nmap", "rn2", inputs={"port_profile": None})
+    g = graph.build("lab-001", lanes=None)
+    assert g["failed"] == []
+    (note,) = g["skipped"]
+    assert note["entry"] == path.name and note["why"].startswith(UNREAD), note
+    # A lane the build does not read gives no note, and a graph with nothing passed over says so.
+    assert graph.build("lab-001")["skipped"] == []
+    # A finished call with such a null is a fact the graph cannot list, so it is still refused, by one sentence.
+    call = {"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": None}}
+    with pytest.raises(graph.GraphError, match=r"^record r\.json holds a null input its profile does not read: port_profile None is not one of "):
+        graph._done_job(call, "r.json")
+
+
+@needs_opa
+def test_a_failed_call_with_a_null_input_never_blocks_a_plan_when_its_profile_changed(home, tmp_path, keys, monkeypatch):
+    scan("top100")
+    path = failed_call("scout", "nmap", "rn1", inputs={"port_profile": "top1000", "ports": None})
+    real = profile.load
+
+    def changed(lane, tool, *args, **kwargs):
+        # nmap's profile, as a later version might ship it, no longer reads the call's recorded inputs.
+        if (lane, tool) == ("scout", "nmap"):
+            raise profile.ProfileError("unknown input 'ports'")
+        return real(lane, tool, *args, **kwargs)
+
+    monkeypatch.setattr(profile, "load", changed)
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    assert doc["recorded"]["failed"] == []
+    assert graph.build("lab-001", lanes=None)["skipped"] == [{"entry": path.name, "why": UNREAD + "unknown input 'ports'"}]
 
 
 @needs_opa

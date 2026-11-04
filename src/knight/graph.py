@@ -107,6 +107,18 @@ def _asset(asset: Any, name: str) -> tuple[str, int, str]:
     return _address(asset.get("address"), name), port, protocol
 
 
+class _NullUnread(GraphError):
+    """A call's null input that the call's profile, as this checkout holds it, does not read; `why` is the profile's error."""
+
+    def __init__(self, message: str, why: str) -> None:
+        super().__init__(message)
+        self.why = why
+
+
+# The skipped note for a failed call passed over for a null input its profile does not read; the profile's error follows.
+UNREAD = "a failed call whose null input its profile does not read today is not counted: "
+
+
 def _done_job(call: dict[str, Any], name: str) -> dict[str, Any]:
     """The job a finished call did: lane, tool, canonical target and inputs, nothing a target wrote."""
     lane, tool, inputs = call.get("lane"), call.get("tool"), call.get("inputs") or {}
@@ -117,7 +129,7 @@ def _done_job(call: dict[str, Any], name: str) -> dict[str, Any]:
         try:
             values = profile.load(lane, tool, catalog_profile=call.get("profile") or None).values(inputs)
         except profile.ProfileError as exc:
-            raise GraphError(f"record {name} holds a null input its profile does not read: {exc}") from exc
+            raise _NullUnread(f"record {name} holds a null input its profile does not read: {exc}", str(exc)) from exc
         inputs = {k: values[k] if v is None else v for k, v in inputs.items()}
     # Profiles type their inputs: a crawl's port and page budget are whole numbers, a port profile is text.
     # A port list is a list of whole numbers.
@@ -212,7 +224,10 @@ def build(engagement: str, upto: int | None = None, lanes: tuple[str, ...] | Non
 
     `lanes` names the lanes whose failed calls go under `failed`: the web lane
     alone by default, as before any other lane was read, and every lane with
-    None. Nothing else in the graph depends on it.
+    None. Nothing else in the graph depends on it but `skipped`, a note for
+    each failed call in those lanes passed over because its profile, as this
+    checkout holds it, does not read a null input the call recorded, so a
+    later profile change never blocks a plan.
     """
     try:
         return _build(engagement, upto, lanes)
@@ -231,6 +246,7 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
     sources: list[str] = []
     done: dict[str, dict[str, Any]] = {}
     failed: dict[str, dict[str, Any]] = {}
+    skipped: list[dict[str, str]] = []
     for entry in entries:
         data = entry.get("data")
         if entry.get("kind") == "call" and isinstance(data, dict) and data.get("status") == "failed" and (lanes is None or data.get("lane") in lanes):
@@ -244,7 +260,11 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
             cause = body.get("failure")
             if cause not in COUNTED_FAILURES:
                 continue
-            job = _done_job(body["call"], data["record"])
+            try:
+                job = _done_job(body["call"], data["record"])
+            except _NullUnread as exc:
+                skipped.append({"entry": data["record"], "why": UNREAD + exc.why})
+                continue
             key = _hash(job)
             old = failed.get(key, {})
             failed[key] = {**job, "failures": old.get("failures", 0) + 1, "causes": sorted({*old.get("causes", []), cause})}
@@ -328,6 +348,7 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
         "done": done_jobs,
         "failed": failed_jobs,
         "sources": sorted(sources),
+        "skipped": skipped,
         "chain_head": head,
     }
 
