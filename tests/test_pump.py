@@ -1026,10 +1026,12 @@ def test_an_injection_pause_stops_the_batches_beside_it_before_the_batch_that_pa
 # change.
 
 
-def test_a_lease_that_raises_frees_its_slot_and_the_batch_ends_held_dispatch_failed(monkeypatch, signed):
+@pytest.mark.parametrize("fails", ["raises", "refuses"])
+def test_a_lease_that_raises_frees_its_slot_and_the_batch_ends_held_dispatch_failed(monkeypatch, signed, fails):
     """A worker that dies after the scheduler handed it a call frees the call's slot, the worker beside it waiting on
     the same target gives up, and the batch ends held `dispatch_failed`. Continue takes the submission up again and
-    the scheduler takes it as new: the batch that ended left nothing of it behind."""
+    the scheduler takes it as new: the batch that ended left nothing of it behind. The lease fails by raising, or by
+    answering that the call was no longer queued."""
     starts = stub(monkeypatch, Starts())
     with kf.running() as daemon:
         real = daemon.commit.lease
@@ -1038,6 +1040,8 @@ def test_a_lease_that_raises_frees_its_slot_and_the_batch_ends_held_dispatch_fai
         def lease(call_id: str) -> bool:
             if not raised:
                 raised.append(call_id)
+                if fails == "refuses":
+                    return False
                 raise commitsvc.CommitError("the drill's lease fails once")
             return real(call_id)
 
