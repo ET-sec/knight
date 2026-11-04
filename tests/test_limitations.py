@@ -880,3 +880,32 @@ def test_the_callback_docs_say_where_the_personal_fields_come_from() -> None:
                    "unwraps the key, so it never asks for the passphrase", "`--fields-fd N`", "never from its command line",
                    "A withdrawal in that format still withdraws", "erased from this disk only", "`knight engagement close` again"):
         assert phrase in note, phrase
+
+
+def test_the_callback_docs_say_what_the_command_prints_and_never_prints() -> None:
+    """The pages say `knight authorize check` says when it could not look for the
+    sealed details, that recording a call prints no personal field and never says a refused number back, that every
+    decision reads the signed statement, and that a later confirmation in the old format is named beside the withdrawal
+    that decides. Failed before: the pages listed only sealed, missing or erased and said nothing of what the command
+    prints."""
+    looked = "or that it could not look for them, and why, when the engagement's key files cannot be read"
+    printed = "The command prints the outcome and the audit chain entry, never who confirmed, and a refusal never says a number back"
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "officer's name")
+    for phrase in (looked, printed, "names that confirmation too, so record that call again"):
+        assert phrase in effect, f"the callback data row does not say {phrase!r}"
+    scope_md = (ROOT / "docs" / "scope.md").read_text()
+    callback_item = next(line for line in scope_md.splitlines() if line.startswith("- The phone callback:"))
+    for phrase in (looked, printed):
+        assert phrase in callback_item, phrase
+    threat = (ROOT / "docs" / "threat-model.md").read_text()
+    row = next(line for line in threat.splitlines() if "`letter_authority_ok`" in line and line.startswith("| Spoofing"))
+    for phrase in ("prints none of them, and a refusal never says a number back",
+                   "every decision reads the outcome, the call time and the summary from the verified statement, never the entry's unsigned data",
+                   "`test_a_signed_withdrawal_whose_data_says_confirmed_never_confirms`", "`test_the_callback_command_never_prints_the_officer_details`",
+                   "`test_a_refused_number_never_reaches_the_terminal`"):
+        assert phrase in row, phrase
+    note = next(line for line in (ROOT / "docs" / "decisions" / "0030-authority-and-policy.md").read_text().split("## Notes", 1)[1].splitlines()
+                if line.startswith("- Note, 2026-11-02:"))
+    for phrase in (looked, printed):
+        assert phrase in note, phrase
