@@ -668,6 +668,10 @@ def test_a_v2_statement_with_a_personal_field_in_clear_counts_for_nothing(tmp_pa
     # The same statement without it counts, so the field in clear alone refused it.
     whole = append(signed_fields())
     assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == whole["seq"]
+    # A withdrawal with the field in clear withdraws nothing, though its call time is later.
+    append(signed_fields(outcome="not_confirmed", when="2026-10-12T12:00:00+00:00", **{extra: FIELDS[extra]}))
+    assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == whole["seq"]
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is True
 
 
 # --- --- the officer's personal fields: where they come from and where they never show. Each test below failed before its fix. ------------------------------------------
@@ -729,7 +733,8 @@ def _descriptor(data: bytes, tmp_path) -> str:
 @pytest.mark.parametrize(("data", "said"), [
     (json.dumps({name: FIELDS[name] for name in PERSONAL} | {"when": FIELDS["when"]}).encode(), "must hold exactly confirmed_by, title, called_by, number, published_at"),
     (json.dumps({name: FIELDS[name] for name in PERSONAL if name != "title"}).encode(), "must hold exactly confirmed_by, title, called_by, number, published_at"),
-    (b"[]", "must hold exactly"),
+    # A list of exactly the five names has their key set, so only the check that it is an object refuses it.
+    (json.dumps(list(PERSONAL)).encode(), "must hold exactly"),
     (b"Example Officer", "are not a JSON object"),
     (b"\xff\xfe", "are not a JSON object"),
     (b" " * (65536 + 1), "are longer than 65536 bytes"),
@@ -1066,3 +1071,95 @@ def test_a_later_confirmation_in_the_old_format_is_named_beside_the_withdrawal_t
     # Recorded again in the current format, the later call decides.
     again = record(key, pub, verified, when="2026-10-12T13:00:00+00:00")
     assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": again["seq"], "at": "2026-10-12T13:00:00+00:00"}
+
+
+# --- --- more of what already holds: each pins what the code does and kills the mutant its comment names. -------------
+
+
+def test_a_v1_withdrawal_for_another_letter_is_never_named_as_a_record_for_another_summary(tmp_path):
+    # Kills counting a withdrawal in the old format as signed for the engagement at all (_newest's newest_any): the
+    # reason then named it as a record for another summary, which asks for nothing the operator can do.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    first = _v1(key, verified, "confirmed", "2026-10-12T09:31:00+00:00")
+    said = json.loads(first["data"]["statement"]) | {"letter_sha256": "b" * 64}
+    fields = said["authority_check"] | {"outcome": "not_confirmed", "when": "2026-10-12T10:00:00+00:00"}
+    other = audit.append("eng-1", callback.KIND, _sign_statement(key, said | {"authority_check": fields}, fields))
+    state = callback.standing(audit.entries("eng-1"), verified, pub)
+    assert state["confirmed"] is False
+    assert state["reason"].startswith(f"the phone callback recorded at audit chain entry {other['seq']} is in the old format"), state
+    assert "another summary" not in state["reason"]
+
+
+def _v1_withdrawal(verified, **more) -> dict:
+    """The statement of a withdrawal in the format before sealing, as Knight wrote it then, with `more` on top."""
+    return {"kind": callback.OLD_STATEMENT, "engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64,
+            "authority_check": FIELDS | {"outcome": "not_confirmed", "when": "2026-10-12T12:00:00+00:00"}, "operator": "op",
+            "time": "2026-10-12T12:01:00+00:00"} | more
+
+
+def test_a_v1_withdrawal_holding_a_key_knight_never_wrote_withdraws_nothing(tmp_path):
+    # Kills dropping the exact key set of _old_withdrawal: the withdrawal below then decided.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    ok = record(key, pub, verified)
+    said = _v1_withdrawal(verified, extra="x")
+    audit.append("eng-1", callback.KIND, _sign_statement(key, said, said["authority_check"]))
+    assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == ok["seq"]
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is True
+
+
+@pytest.mark.parametrize("purpose", [callback.OLD_STATEMENT, callback.STATEMENT], ids=["v1", "v2"])
+def test_a_withdrawal_signed_for_another_engagement_withdraws_nothing(tmp_path, purpose):
+    # Kills dropping the statement's engagement from _said: a withdrawal the operator signed for eng-2, appended to
+    # this engagement's chain, then withdrew this engagement's confirmation.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    ok = record(key, pub, verified)
+    base = _v1_withdrawal(verified) if purpose == callback.OLD_STATEMENT else json.loads(ok["data"]["statement"])
+    fields = base["authority_check"] | {"outcome": "not_confirmed", "when": "2026-10-12T12:00:00+00:00"}
+    audit.append("eng-1", callback.KIND, _sign_statement(key, base | {"engagement": "eng-2", "authority_check": fields}, fields))
+    assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == ok["seq"]
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is True
+
+
+def test_a_v1_statement_under_another_entry_kind_is_not_an_old_record(tmp_path):
+    # Kills dropping the entry kind from _old: a statement in the old format the operator's key signed, chained under
+    # another kind, was then named as a phone callback in the old format.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    said = _v1_withdrawal(verified, authority_check=FIELDS)
+    audit.append("eng-1", audit.ACKNOWLEDGED, _sign_statement(key, said, said["authority_check"]))
+    entries = audit.entries("eng-1")
+    assert callback.old(entries, verified, pub) is None and callback.held(entries, verified, pub) is None
+    assert callback.standing(entries, verified, pub)["reason"].startswith("the audit chain holds no phone callback record for this scope's summary")
+
+
+def test_the_fields_descriptor_is_closed_once_read(tmp_path, capsys):
+    # Kills os.fdopen(fd, closefd=False): the descriptor the operator handed over stayed open after the command.
+    path, key, pub = signed(tmp_path, letter())
+    argv = _callback_argv(path, key, pub)
+    fd = int(argv[argv.index("--fields-fd") + 1])
+    held = os.fstat(fd)
+    assert cli.main(argv) == 0
+    capsys.readouterr()
+    try:
+        after = os.fstat(fd)
+    except OSError:
+        return
+    # The number was taken again by something opened since; it is no longer the operator's file.
+    assert (after.st_dev, after.st_ino) != (held.st_dev, held.st_ino)
+
+
+def test_sealed_details_that_are_not_a_callbacks_object_are_refused(tmp_path):
+    # Kills dropping the isinstance check of records.callback_detail, and holding its key set only to a subset: a
+    # list of the names, a number, or the details with a key more were each returned as the details.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    first = record(key, pub, verified)
+    reader = records.open("eng-1")
+    body = reader.callback_detail(first["data"])
+    for doc in (["engagement", "salt", *PERSONAL], 5, body | {"extra": "x"}):
+        digest = records.store_evidence("eng-1", json.dumps(doc, sort_keys=True).encode())
+        with pytest.raises(records.RecordError, match="is not the details of a phone callback"):
+            reader.callback_detail({"fields": {**first["data"]["fields"], "personal_sha256": digest}})

@@ -2129,6 +2129,9 @@ def test_cli_check_says_the_details_were_erased_once_the_key_is_destroyed_and_th
     from knight import keystore, records
 
     path, pub, _, entry = _checked(tmp_path, world_cli)
+    # What a close that finished leaves: engagement_closed in the chain and the wrapped root gone (without the
+    # first, a check that looked for engagement_closed before the wrapped root went unseen).
+    audit.append("eng-1", audit.CLOSED, {"closed_by": "op"})
     keystore.PassphraseCustody().destroy("eng-1")
     records.forget()
     out = _check(path, pub, capsys, monkeypatch)
@@ -2217,6 +2220,7 @@ def test_cli_check_says_the_details_were_erased_only_here_when_time_machine_was_
     refused = f"{tmp_path}/example-store: tmutil exited 1: tmutil said no"
     monkeypatch.setattr(keystore, "exclude_from_backups", lambda targets: ([], [refused]))
     path, pub, _, entry = _checked(tmp_path, world_cli)
+    audit.append("eng-1", audit.CLOSED, {"closed_by": "op"})
     keystore.PassphraseCustody().destroy("eng-1")
     records.forget()
     out = _check(path, pub, capsys, monkeypatch)
@@ -2237,6 +2241,22 @@ def test_cli_check_says_a_close_cut_short_has_not_erased_the_details(tmp_path, c
     assert f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n{CLOSING_LINE}\n" in out
     assert ERASED_LINE not in out and SEALED_LINE not in out and MISSING_LINE not in out
     assert callback.personal_state(audit.entries("eng-1"), entry) == ("closing", "")
+
+
+def test_cli_check_says_the_details_were_erased_after_a_real_close_and_the_callback_still_confirms(tmp_path, capsys, monkeypatch, world_cli, idle_daemons):
+    # The erased line, after the close the operator runs rather than a shred done by hand, which left
+    # engagement_closed out of the chain. Kills a personal_state that looks for engagement_closed first: it said closing.
+    from knight import callback, close, keystore, records
+
+    path, pub, verified, entry = _checked(tmp_path, world_cli)
+    audit.halt("eng-1", "the test is over", "operator")
+    close.close("eng-1", verified["operator"], pub.parent / "op.key", pub, verified_scope=verified)
+    assert not (records.keys_dir("eng-1") / keystore.WRAPPED).exists() and audit.closed_entry(audit.entries("eng-1")) is not None
+    assert callback.personal_state(audit.entries("eng-1"), entry) == ("erased", "")
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": entry["seq"], "at": CALLBACK["when"]}
+    out = _check(path, pub, capsys, monkeypatch)
+    assert f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n{ERASED_LINE}\n" in out
+    assert CLOSING_LINE not in out and SEALED_LINE not in out and MISSING_LINE not in out
 
 
 # Each test below pins what the code already does and killed the mutant its comment
