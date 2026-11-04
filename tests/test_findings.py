@@ -1334,6 +1334,24 @@ def test_an_inconclusive_verdict_whose_first_call_never_reached_the_chain_moves_
         findings.collect(ENGAGEMENT)
 
 
+def test_an_inconclusive_verdict_with_no_replay_entries_lists_cleanly(home, capsys):
+    # A group whose calls none reached the chain, all refused before the run loop: knight verify writes replay_entries
+    # empty beside a replay_entry of None, and the finding lists as a candidate with no problem.
+    scan()
+    f = csp_at_root()
+    v = audit.append(ENGAGEMENT, "finding_replay_inconclusive", {
+        "finding": f["id"], "replay_entry": None, "replay_entries": [], "run_id": None, "record": None, "record_sha256": None, "evidence_sha256": None,
+        "request": request_of(f), "criteria": web.judge(f, []).criteria, "met": [], "result": "inconclusive",
+        "reason": "replay call 1 of 3 was refused, so it gave no replies to judge: run credential revoked: engagement halted",
+        "table_sha256": web.table().sha256, "by": dict(VERIFIER)})
+    got = by_id(f["id"])
+    assert got["status"] == "candidate" and got["verification"] is None and got["reproduce"] == {} and findings.problems(got) == []
+    assert [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]] == [v["seq"]]
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    assert f["id"] in capsys.readouterr().out
+
+
 def test_a_tester_rejection_of_a_verified_finding_keeps_its_three_replays(tmp_path, home, keys):
     path = signed(tmp_path, keys)
     scan()
