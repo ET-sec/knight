@@ -1,7 +1,10 @@
 """knightd's dead man's switch: a fixed ping to a receiver the owner runs, every `PING_SECONDS` while a call is unfinished.
 
-The receiver is a service outside Knight that expects a ping every 60 seconds and alerts the owner when none has come
-for a grace over 60 and under 120 seconds. A killed, hung or wedged knightd sends nothing, so the receiver alerts.
+The receiver is a service outside Knight that expects a ping every `PING_SECONDS` (the fact `deadman_ping_seconds`)
+and alerts the owner when none has come for a grace longer than one period and shorter than two. A killed knightd,
+and one whose loop is stuck, whose queue read fails or whose pump thread has died, sends nothing, so the receiver
+alerts. Those are the only faults the switch sees: a knightd whose loop, queue read and pump thread still work keeps
+pinging while anything else in it is stuck, a batch thread or a call that never ends included.
 
 The receiver file, `$KNIGHT_HOME/alerts.toml` (`path`), is the one place its address lives. It is never taken from an
 environment variable, a flag or knight.toml: knightd's environment is built from nothing (knightd.clean_env), and the
@@ -9,8 +12,11 @@ address is the owner's. `load` uses the file only when it is a regular file this
 bits, as the queue file is checked (queuestore._owner_only), opened with no link followed and at most `MAX_BYTES`
 long. It holds one table, `[deadman]`, with `url` (required) and `end_url` (optional), each an `https` address with a
 host; a key or a table beyond those, an `http` address, or any other fault turns the switch off with the reason. The
-state is `on`, `off: no receiver set`, or `off: <why the file cannot be used>`. knightd prints it at start and
-`knight status` prints it. Neither the state, a warning nor a `Receiver`'s repr ever holds the address.
+state is `on`, `off: no receiver set`, or `off: <why the file cannot be used>`. knightd reads the file only at start,
+prints the state and writes it to `run/deadman.json` (`record_state`). While that knightd runs, `knight status` shows
+its record, and only when the record's pid and start time are the lock holder's; with knightd down it shows what the
+file gives now, saying so; otherwise it says the state is not known (cli._switch_state). Neither the state, a warning
+nor a `Receiver`'s repr ever holds the address.
 
 `DeadMan.tick(active, healthy, now)` is called by knightd's own loop (`knightd.Daemon.serve`) after each poll.
 `active` is whether any engagement has an unfinished row, held, halted or closed ones included; `healthy` is whether
@@ -24,14 +30,18 @@ with no `end_url` nothing is sent and the receiver alerts after the run. An unhe
 
 The decision is the loop's alone. Each send runs on a one-shot daemon thread (`THREAD`), at most one at a time and
 never under a lock, so the loop never waits on a receiver; a pass that finds one in flight sends nothing and the next
-pass tries again. `https_sender` posts the body with `TIMEOUT_SECONDS` per network step, over TLS checked against the
-bundle Knight pins (trust.context), with no proxy and no redirect followed, and takes only a 2xx reply as sent. A
-failed send is one `knightd: warning:` line when the outcome changes, naming the exception's class and never its text
-or the address. `stop`, which knightd's close calls first, ends the switch: it sends nothing more, the end ping
-included. close waits for a send in flight (`wait`), at most `TIMEOUT_SECONDS`, only after it has let the lock go.
+pass tries again. `https_sender` posts the body over Transport Layer Security (TLS) checked against the bundle Knight
+pins (trust.context), with no proxy and no redirect followed, and takes only a 2xx reply as sent. `TIMEOUT_SECONDS`
+bounds the connect and each read; the name lookup before the connect has no timeout of its own, and since the send
+runs on its thread, a slow lookup only holds the next ping back. A send's outcome is logged only when it changes: a
+failure whose class differs from the last outcome is one `knightd: warning:` line naming the exception's class, never
+its text or the address, so failures of one kind in a row give one warning, and the first send taken after a failure
+logs one line saying the switch pings again. `stop`, which knightd's close calls before it closes anything, ends the
+switch: it sends nothing more, the end ping included. close waits for a send in flight (`wait`), at most
+`TIMEOUT_SECONDS`, only after it has let the lock go.
 
-The switch tells the receiver that pings stopped, never why, and no reason code goes with it; LIMITATIONS.md, Known
-gaps, says what else it leaves open, a sleeping machine and a stop with calls still queued among them.
+The switch tells the receiver only that pings stopped, with no reason code; LIMITATIONS.md, Known gaps, says what
+else it leaves open, a sleeping machine and a stop with calls still queued among them.
 """
 
 from __future__ import annotations
