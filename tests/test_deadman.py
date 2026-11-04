@@ -310,7 +310,8 @@ class Flaky(Sent):
 def test_a_failed_ping_is_retried_after_a_short_backoff_and_the_receivers_silence_stays_under_its_grace(capsys):
     """One failed send at T is tried again `RETRY_SECONDS` later, well before T+60,
     and the interval runs from the last ping the receiver got, so a receiver that alerts after 90 seconds of silence
-    (the contract: a grace over 60 and under 120 seconds) stays quiet through one lost ping."""
+    (the contract: a grace of at least PING_SECONDS + RETRY_SECONDS + TIMEOUT_SECONDS, 75 seconds) stays quiet
+    through one lost ping."""
     grace = 90.0
     send = Flaky({60.0})
     dm = watch(send)
@@ -324,7 +325,7 @@ def test_a_failed_ping_is_retried_after_a_short_backoff_and_the_receivers_silenc
     retry = tried[2]
     assert tried[:2] == [0.0, 60.0] and 60.0 < retry < 120.0, tried
     assert retry == 60.0 + deadman.RETRY_SECONDS and 5 <= deadman.RETRY_SECONDS <= 10
-    assert deadman.RETRY_SECONDS < grace - deadman.PING_SECONDS
+    assert deadman.PING_SECONDS + deadman.RETRY_SECONDS + deadman.TIMEOUT_SECONDS <= grace
     gaps = [b - a for a, b in zip(send.delivered, send.delivered[1:], strict=False)]
     assert max(gaps) < grace, gaps
     # Once the retry lands, the interval runs from it.
@@ -337,8 +338,9 @@ def test_a_failed_end_ping_is_tried_once_more_and_only_once():
     dm = watch(send, END_URL)
     ticked(dm, True, True, 0.0)
     send.fail = TimeoutError("the drill's receiver did not answer")
-    for second in range(1, 200):
-        ticked(dm, False, True, float(second))
+    # The retry waits RETRY_SECONDS from the first end ping's start, as an alive ping's does.
+    assert sent_on(dm, send, [(False, True, float(second)) for second in range(1, 200)]) == [
+        1.0, 1.0 + deadman.RETRY_SECONDS]
     assert send.bodies() == [(URL, deadman.ALIVE), (END_URL, deadman.END), (END_URL, deadman.END)]
     # A retry that lands ends it too: one more end ping at most, whatever the first one's outcome.
     send.fail = None
@@ -395,8 +397,13 @@ def test_a_send_whose_thread_cannot_start_warns_once_and_is_tried_again(capsys):
     with pytest.MonkeyPatch.context() as m:
         m.setattr(deadman.threading, "Thread", NoThread)
         dm.tick(False, True, 20.0)
+    # An end ping whose thread cannot start warns as an alive ping's does, once, and the one taken after it says so.
+    assert capsys.readouterr().err.splitlines() == [
+        "knightd: warning: the dead man's switch could not ping its receiver (RuntimeError); the receiver alerts if "
+        "this goes on"]
     ticked(dm, False, True, 20.1)
     assert send.bodies() == [(URL, deadman.ALIVE), (END_URL, deadman.END)], "the end ping waits for no backoff"
+    assert capsys.readouterr().err.splitlines() == ["knightd: the dead man's switch pings its receiver again"]
     ticked(dm, False, True, 20.2)
     # The end ping was taken, so the failed start leaves no second one behind it.
     ticked(dm, False, True, 20.0 + deadman.RETRY_SECONDS)
@@ -421,6 +428,45 @@ def test_an_end_ping_due_while_a_ping_is_in_flight_goes_once_that_ping_ends():
     ticked(dm, False, True, 2.0)
     ticked(dm, False, True, 3.0)
     assert send.bodies() == [(URL, deadman.ALIVE), (END_URL, deadman.END)]
+
+
+def test_an_end_ping_still_due_when_the_calls_come_back_is_dropped_and_the_next_run_ends_once():
+    """A run whose end ping could not start ends there; calls that come back start a new
+    run, which owes an end ping only once one of its own pings went out. Here the first run's end ping and the second
+    run's alive ping both find no thread, so the idle pass after them sends nothing. The third run pings, ends with one
+    end ping, and the idle passes after it send no second one."""
+    send = Sent()
+    dm = watch(send, END_URL)
+    ticked(dm, True, True, 0.0)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(deadman.threading, "Thread", NoThread)
+        dm.tick(False, True, 1.0)
+        dm.tick(True, True, 2.0)
+    ticked(dm, False, True, 3.0)
+    assert send.bodies() == [(URL, deadman.ALIVE)]
+    assert sent_on(dm, send, [(True, True, 20.0), (False, True, 21.0), (False, True, 22.0),
+                              (False, True, 21.0 + deadman.RETRY_SECONDS), (False, True, 200.0)]) == [20.0, 21.0]
+    assert send.bodies()[1:] == [(URL, deadman.ALIVE), (END_URL, deadman.END)]
+
+
+def test_a_run_that_starts_within_the_period_of_the_last_runs_ping_pings_at_once():
+    """The end of a run forgets when its last ping went, so the next run's first ping goes
+    on its first pass, however soon after the last ping that is."""
+    send = Sent()
+    dm = watch(send)
+    passes = [(True, True, 0.0), (False, True, 1.0), (False, True, 2.0), (True, True, 3.0)]
+    assert sent_on(dm, send, passes) == [0.0, 3.0]
+
+
+def test_a_run_that_starts_within_the_backoff_of_the_last_runs_failed_ping_pings_at_once():
+    """The end of a run forgets its failed ping too, so the next run's first ping waits
+    for no backoff."""
+    send = Sent(fail=TimeoutError("the drill's receiver did not answer"))
+    dm = watch(send)
+    ticked(dm, True, True, 0.0)
+    send.fail = None
+    assert sent_on(dm, send, [(False, True, 1.0), (True, True, 2.0)]) == [2.0]
+    assert send.bodies() == [(URL, deadman.ALIVE)] * 2
 
 
 def test_a_stopped_switch_sends_nothing_and_its_sender_ends_within_the_timeout(monkeypatch):
@@ -705,6 +751,15 @@ def switch_line(capsys) -> str:
 DOWN = "dead man's switch: knightd is down; from alerts.toml now: {} (knightd reads alerts.toml only when it starts)"
 
 
+def lock_let_go(run: Path) -> bool:
+    """Whether knightd has let its lock in `run` go. Release empties the lock file and then closes it, so a read
+    between the two finds the lock held with no pid in it, ClientError, which means not yet."""
+    try:
+        return intake.Client(run).holder() is None
+    except intake.ClientError:
+        return False
+
+
 def test_a_receiver_that_hangs_never_delays_knightds_shutdown(fast, monkeypatch):
     """Close stops the switch, then closes every service and lets the lock go while a send still
     hangs, and only then waits for that send, at most TIMEOUT_SECONDS. close returns once the send has ended."""
@@ -722,7 +777,7 @@ def test_a_receiver_that_hangs_never_delays_knightds_shutdown(fast, monkeypatch)
             wait_for(lambda: send.inside == 1)
         closer.start()
         began = time.monotonic()
-        wait_for(lambda: intake.Client(run).holder() is None, seconds=10)
+        wait_for(lambda: lock_let_go(run), seconds=10)
         let_go = time.monotonic() - began
         hanging = closer.is_alive() and send.inside == 1
     finally:
@@ -870,10 +925,31 @@ def test_knightds_switch_state_file_is_owner_only_names_its_process_and_never_th
         record = deadman.read_state()
         assert record is not None
         for forged in ({**record, "pid": os.getppid()}, {**record, "started": record["started"] + 1},
-                       {**record, "state": "on\x1b[2J"}, {**record, "state": "all clear"},
-                       {**record, "extra": 1}):
+                       {**record, "state": "on\x1b[2J"}, {**record, "state": "off: x\x1b[2J"},
+                       {**record, "state": "all clear"}, {**record, "v": 2}, {**record, "extra": 1}):
             paths.replace_volatile(path, json.dumps(forged).encode())
             assert switch_line(capsys) == "dead man's switch: not known: the running knightd's record of it cannot be read"
+        # A record with no start time is never taken, even when the holder's start time cannot be had either.
+        paths.replace_volatile(path, json.dumps({**record, "started": None}).encode())
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(knightd, "process_started", lambda pid: None)
+            line = switch_line(capsys)
+        assert line == "dead man's switch: not known: the running knightd's record of it cannot be read"
+        # A record another user owns is never taken: deadman, alone, sees itself as someone else.
+        paths.replace_volatile(path, json.dumps(record).encode())
+        assert switch_line(capsys) == "dead man's switch: on"
+
+        class OtherUser:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(os, name)
+
+            def geteuid(self) -> int:
+                return os.geteuid() + 1
+
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(deadman, "os", OtherUser())
+            line = switch_line(capsys)
+        assert line == "dead man's switch: not known: the running knightd's record of it cannot be read"
         path.unlink()
         os.mkfifo(path, 0o600)
         read: list[object] = []
@@ -889,6 +965,28 @@ def test_knightds_switch_state_file_is_owner_only_names_its_process_and_never_th
         path.unlink()
         assert switch_line(capsys) == "dead man's switch: not known: the running knightd's record of it cannot be read"
     assert send.sent == []
+
+
+def test_knightd_removes_its_switch_record_before_it_lets_its_lock_go(monkeypatch):
+    """The record goes while knightd still holds the lock, so a knightd that takes the lock
+    next never has its own record removed by the one before it."""
+    send = Sent()
+    monkeypatch.setattr(deadman, "https_sender", send.factory())
+    alerts(RECEIVER)
+    daemon = knightd.start()
+    path = paths.home() / "run" / deadman.STATE_FILE
+    present: list[bool] = []
+    real_release = daemon.held.release
+
+    def release() -> None:
+        present.append(path.exists())
+        real_release()
+
+    monkeypatch.setattr(daemon.held, "release", release)
+    assert path.exists()
+    daemon.close()
+    assert present == [False]
+    assert not path.exists()
 
 
 def test_the_address_never_appears_in_knightd_output_or_status(fast, monkeypatch, capsys):
