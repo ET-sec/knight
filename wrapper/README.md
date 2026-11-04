@@ -14,7 +14,7 @@ No image carries the wrapper yet. Orphans the tool leaves while it runs are reap
 ## Rules for this folder
 
 - Standard library only: `go.mod` lists no requirement, and no file imports `C`, so the binary builds with cgo off.
-- Go source lives only here and in `naabu/`, which holds a module file for the naabu build. `scripts/check_repo.py` `check_go_sources` fails a Go file or a module file anywhere else, a requirement or a toolchain line in `go.mod`, and an import of `C`; CI's required `repo-checks` job vets, race tests, fuzzes, scans and cross builds this module.
+- Go source lives only here and in `naabu/`, which holds a module file for the naabu build. `scripts/check_repo.py` `check_go_sources` fails a Go file or a module file anywhere else, a requirement or a toolchain line in `go.mod`, and an import of `C` in any form Go's parser reads; CI's required `repo-checks` job vets, race tests, fuzzes both readers, checks with `go list` that no file uses cgo, scans and cross builds this module.
 - A vector added under `tests/fixtures/frames/` gets a row in `goldenRows` in `frames/frames_test.go`; `tests/test_wrapper_vectors.py` fails until it has one.
 - A vector added under `tests/fixtures/wrapper/` gets an entry in that folder's `manifest.json`; `control/control_test.go` and `tests/test_wire.py` both fail until it has one. A constant in `control/control.go` and its twin in `src/knight/wire.py` change together; `tests/test_wire.py` compares them.
 
@@ -26,7 +26,7 @@ From this folder, with the Go release `go.mod` names and `GOTOOLCHAIN=local`, so
 go vet ./...
 go test -race ./...
 go test -run '^$' -fuzz FuzzRead -fuzztime 30s ./frames
-go test -run '^$' -fuzz FuzzRead -fuzztime 30s ./control
+go test -run '^$' -fuzz FuzzRead -fuzztime 15s ./control
 ```
 
 The supervise tests run real processes through `/bin/sh` and `perl`; the `prctl` test runs only on linux.

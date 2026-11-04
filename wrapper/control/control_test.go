@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -173,6 +174,33 @@ func TestALengthIsCheckedBeforeAnythingOfThatLengthIsRead(t *testing.T) {
 			}
 			if cr.largest > 8 {
 				t.Errorf("a buffer of %d bytes was asked for before the length was checked", cr.largest)
+			}
+		})
+	}
+}
+
+func TestARefusedLengthAllocatesNothingOfThatLength(t *testing.T) {
+	// The largest refused length a field can carry, so a buffer made before its check shows in the heap. A path
+	// buffer can be at most 64 KiB less one byte, so the bound is well below that.
+	const runs, bound = 20, 8 << 10
+	cases := map[string][]byte{
+		"path":  join([]byte(Magic), u64(1), u16(0xffff)),
+		"count": join(prefix(), u16(0xffff)),
+		"arg":   join(prefix(), u16(1), u32(1<<20)),
+	}
+	for name, stream := range cases {
+		t.Run(name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			for range runs {
+				if _, err := Read(bytes.NewReader(stream)); err == nil {
+					t.Fatal("the length was not refused")
+				}
+			}
+			runtime.ReadMemStats(&after)
+			if grew := (after.TotalAlloc - before.TotalAlloc) / runs; grew >= bound {
+				t.Fatalf("each refused read allocated %d bytes, want under %d", grew, bound)
 			}
 		})
 	}

@@ -1711,17 +1711,63 @@ def _names_evidence_folder(node: ast.AST) -> bool:
 GO_FOLDERS = ("wrapper", "naabu")
 WRAPPER_GO_MOD = "wrapper/go.mod"
 GO_MOD_DIRECTIVE = re.compile(r"^\s*(require|toolchain)\b")
-GO_IMPORT_ONE = re.compile(r'^import\s+(?:[\w.]+\s+)?["`]C["`]', re.MULTILINE)
-GO_IMPORT_BLOCK = re.compile(r"^import\s*\((.*?)^\)", re.MULTILINE | re.DOTALL)
-GO_IMPORT_C = re.compile(r'^[ \t]*(?:[\w.]+[ \t]+)?["`]C["`]', re.MULTILINE)
+# Go's lexical tokens as far as the import check needs them: comments, the three string forms, rune literals,
+# identifiers and any other single character. Comments are dropped, so an import with a comment inside is still read.
+GO_TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|`[^`]*`|\'(?:\\.|[^\'\\\n])*\'|[A-Za-z_]\w*|\S', re.DOTALL)
+
+
+def _go_string(token: str) -> str | None:
+    """The value of a Go string literal token, or None for any other token. Go's escapes read as Python's do here."""
+    if token.startswith("`"):
+        return token[1:-1]
+    if not token.startswith('"'):
+        return None
+    try:
+        value = ast.literal_eval(token)
+    except (SyntaxError, ValueError):
+        return token[1:-1]
+    return value if isinstance(value, str) else None
+
+
+def go_import_paths(text: str) -> list[tuple[str, int]]:
+    """Every import path in a Go source, with its line, as Go's parser reads the import declarations.
+
+    `import` is a keyword, so each one starts a declaration: either one spec (an optional name, then the path) or
+    a parenthesized list of specs split by semicolons or new lines. A comment anywhere is skipped, and a string
+    elsewhere in the file is never read as an import.
+    """
+    tokens = [(m.group(0), m.start()) for m in GO_TOKEN.finditer(text) if not m.group(0).startswith(("//", "/*"))]
+    found: list[tuple[str, int]] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i][0] != "import":
+            i += 1
+            continue
+        i += 1
+        if i < len(tokens) and tokens[i][0] == "(":
+            i += 1
+            while i < len(tokens) and tokens[i][0] != ")":
+                path = _go_string(tokens[i][0])
+                if path is not None:
+                    found.append((path, text.count("\n", 0, tokens[i][1]) + 1))
+                i += 1
+            continue
+        for j in range(i, min(i + 2, len(tokens))):
+            path = _go_string(tokens[j][0])
+            if path is not None:
+                found.append((path, text.count("\n", 0, tokens[j][1]) + 1))
+                break
+    return found
 
 
 def check_go_sources(errors: list[str]) -> None:
-    """Go lives only in wrapper/ and naabu/, and the in-image wrapper is standard library Go with cgo off (3.6, ADR 0041 item 9).
+    """Go lives only in wrapper/ and naabu/, and the in-image wrapper is standard library Go with cgo off (3.6, architecture decision record 0041 item 9).
 
     Fails a tracked `.go` file outside the folders GO_FOLDERS names, a `go.mod` anywhere but at the top of one of
     them, a `require` or `toolchain` line in wrapper/go.mod (a requirement is a dependency; a toolchain line lets Go
-    fetch another release), and a wrapper source that imports "C". Comments in go.mod are ignored.
+    fetch another release), and a wrapper source that imports "C" in any form Go's parser reads: one spec, a
+    parenthesized list, specs split by semicolons, or a comment between the keyword and the path. Comments in go.mod
+    are ignored.
     """
     names = tracked.files(ROOT)
     allowed_mods = {f"{folder}/go.mod" for folder in GO_FOLDERS}
@@ -1742,13 +1788,9 @@ def check_go_sources(errors: list[str]) -> None:
     for name in names:
         if not (name.startswith("wrapper/") and name.endswith(".go")):
             continue
-        text = (ROOT / name).read_text(encoding="utf-8")
-        found = {m.start() for m in GO_IMPORT_ONE.finditer(text)}
-        for block in GO_IMPORT_BLOCK.finditer(text):
-            found |= {block.start(1) + m.start() for m in GO_IMPORT_C.finditer(block.group(1))}
-        for at in sorted(found):
-            line = text.count("\n", 0, at) + 1
-            errors.append(f"{name}:{line}: imports \"C\"; the in-image wrapper builds with cgo off, standard library only")
+        for path, line in go_import_paths((ROOT / name).read_text(encoding="utf-8")):
+            if path == "C":
+                errors.append(f"{name}:{line}: imports \"C\"; the in-image wrapper builds with cgo off, standard library only")
 
 
 HOME_VARIABLE = "KNIGHT_HOME"

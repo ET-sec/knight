@@ -600,6 +600,21 @@ jobs:
         env:
           GOTOOLCHAIN: local
         run: go test -run '^$' -fuzz FuzzRead -fuzztime 30s ./frames
+      # The control reader's fuzz run starts from every control vector, for 15 seconds for the same reason.
+      - name: Fuzz the control reader for 15 seconds
+        working-directory: wrapper
+        env:
+          GOTOOLCHAIN: local
+        run: go test -run '^$' -fuzz FuzzRead -fuzztime 15s ./control
+      # go list reads imports as the Go parser does, so this catches an import of "C" that check_go_sources missed.
+      - name: No wrapper file uses cgo
+        working-directory: wrapper
+        env:
+          GOTOOLCHAIN: local
+          CGO_ENABLED: "1"
+        run: |
+          files="$(go list -f '{{join .CgoFiles " "}}' ./...)"
+          test -z "$files" || { echo "cgo files: $files"; exit 1; }
       # An exact release, which go install checks against the Go checksum database before it builds it.
       - name: Vulnerability scan of the wrapper
         working-directory: wrapper
@@ -680,4 +695,3 @@ jobs:
           cp -R .github "$RUNNER_TEMP/audit/.github"
           rm "$RUNNER_TEMP/audit/.github/workflows/workflow-guard.yml"
           "$RUNNER_TEMP/zizmor/bin/zizmor" --no-config --no-ignores --collect=all --strict-collection "$RUNNER_TEMP/audit/.github"
-

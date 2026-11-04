@@ -88,6 +88,31 @@ def test_a_cgo_import_in_the_wrapper_fails(tmp_path):
     assert all("imports \"C\"" in e for e in errors), errors
 
 
+def test_a_cgo_import_on_one_line_or_behind_a_comment_fails(tmp_path):
+    """The forms Go's parser reads as an import of "C" that a line based match misses."""
+    forms = {
+        "a": 'package supervise\n\nimport ("C")\n',
+        "b": 'package supervise\n\nimport ("fmt"; "C")\n\nvar _ = fmt.Sprint\n',
+        "c": 'package supervise\n\nimport "fmt"; import "C"\n\nvar _ = fmt.Sprint\n',
+        "d": 'package supervise\n\nimport /* x */ "C"\n',
+        "e": 'package supervise\n\nimport (\n\t"os" /* ) */\n\t"C"\n)\n',
+        "f": 'package supervise\n\nimport /* a */ /* b */ "C"\n',
+        "g": 'package supervise\n\nimport _ "C"\n',
+    }
+    errors = checked(tmp_path, base(**{f"wrapper__supervise__{k}.go": v for k, v in forms.items()}))
+    assert [e.split(": ", 1)[0] for e in errors] == ["wrapper/supervise/a.go:3", "wrapper/supervise/b.go:3",
+                                                    "wrapper/supervise/c.go:3", "wrapper/supervise/d.go:3",
+                                                    "wrapper/supervise/e.go:5", "wrapper/supervise/f.go:3",
+                                                    "wrapper/supervise/g.go:3"], errors
+    assert all("imports \"C\"" in e for e in errors), errors
+
+
+def test_a_c_that_is_no_import_passes(tmp_path):
+    commented = 'package supervise\n\n// import "C"\n/*\nimport "C"\n*/\nimport "os"\n\nvar _ = os.Args\n'
+    quoted = 'package supervise\n\nvar s = `\nimport "C"\n`\nvar r = \'"\'\nvar t = "import \\"C\\""\n'
+    assert checked(tmp_path, base(**{"wrapper__supervise__a.go": commented, "wrapper__supervise__b.go": quoted})) == []
+
+
 def test_the_repository_keeps_go_inside_its_two_folders():
     mod = load()
     errors: list[str] = []
