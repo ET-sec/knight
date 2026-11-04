@@ -13,9 +13,10 @@ import threading
 import time
 from collections import Counter
 
+import pytest
 from opabin import needs_opa
 
-from knight import audit, cli, decision, findings, gate, records, run, verifier
+from knight import audit, cli, credential, decision, failure, findings, gate, records, run, verifier
 from knight.verify import web
 from test_run import ZAP_JUICE_SHOP, ZAP_SCAN, docker, home, verified  # noqa: F401 - fixtures
 
@@ -850,5 +851,163 @@ def test_a_run_three_refused_first_calls_paused_makes_no_second_call_and_issues_
     assert paused["data"]["run_ids"] == ["v1"] and len(paused["data"]["refusals"]) == 3
     # The report keeps the first calls' pause, so the command still raises the alert.
     assert "ALERT: run paused as likely injection" in capsys.readouterr().err
-    not_made(found, REQUESTS[0], "the first calls left the run paused")
+    not_made(found, REQUESTS[0], f"the first calls left the run paused: run v1 is paused: audit chain entry {paused['seq']} (injection_suspected)")
     assert issued() == 1
+
+
+@needs_opa
+def test_a_pause_the_report_holds_alone_still_holds_the_second_pass(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    # The dispatcher's pause stands in its report even when the chain shows no pause for the run id, and it holds the
+    # second pass with its own reason, never as the count of the refusals that tripped it.
+    found = scanned(verified, docker, monkeypatch)
+    lead = leads()
+    gate_refuses(monkeypatch, {(lead[p], 1) for p in REQUESTS[1:4]})
+    monkeypatch.setattr(run, "pause_refusal", lambda *a, **k: None)
+    log = []
+    answer(docker, monkeypatch, OPEN, log=log)
+    assert verify(verified, "--workers", "1") == 1
+    assert [(path, ordinal) for _method, path, _host, _sends, ordinal in log] == [(REQUESTS[0], "1")]
+    not_made(found, REQUESTS[0], "the first calls left the run paused (run paused as likely injection)")
+    assert issued() == 1
+
+
+@needs_opa
+def test_a_halt_between_the_passes_starts_no_second_pass_and_issues_no_credential_on_the_halted_engagement(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    # The kill switch lands once every first call has finished. The second pass never starts, so no credential is issued
+    # on a halted engagement and no call is refused by the halt; each verdict names the halt as why call 2 was not made.
+    found = scanned(verified, docker, monkeypatch)
+    sent = answer(docker, monkeypatch, OPEN)
+    real = run.execute
+    firsts = []
+
+    def halt_after_the_last_first(call, *args, **kwargs):
+        result = real(call, *args, **kwargs)
+        if call["inputs"].get("ordinal") == 1:
+            firsts.append(result.status)
+            if len(firsts) == len(REQUESTS):
+                audit.halt(ENGAGEMENT, "drill", "tester")
+        return result
+
+    monkeypatch.setattr(run, "execute", halt_after_the_last_first)
+    assert verify(verified, "--workers", "1") == 3
+    assert firsts == ["done"] * len(REQUESTS)
+    assert sent == [("GET", path, "juice-shop.lab.test:3000") for path in REQUESTS]
+    assert [e["data"]["status"] for e in replay_calls()] == ["done"] * len(REQUESTS)
+    kinds = [e["kind"] for e in audit.entries(ENGAGEMENT)]
+    (halt,) = [n for n, kind in enumerate(kinds) if kind == "halt"]
+    assert kinds[halt + 1:] == ["finding_replay_inconclusive"] * 10
+    assert issued() == 1
+    for path in REQUESTS:
+        not_made(found, path, f"engagement '{ENGAGEMENT}' was halted before the second pass")
+    assert {f["status"] for f in findings.collect(ENGAGEMENT)} == {"candidate"}
+
+
+@needs_opa
+def test_a_halt_inside_the_first_pass_holds_the_second_and_names_the_halt(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    # The first calls after the halt are refused as the run stopped, which neither the pause nor the credential counts:
+    # the hold names the halt, never a count of refused calls.
+    found = scanned(verified, docker, monkeypatch)
+    sent = answer(docker, monkeypatch, OPEN)
+    real = run.execute
+
+    def halt_after_the_first(call, *args, **kwargs):
+        result = real(call, *args, **kwargs)
+        if call["inputs"].get("ordinal") == 1 and not audit.halted(ENGAGEMENT):
+            audit.halt(ENGAGEMENT, "drill", "tester")
+        return result
+
+    monkeypatch.setattr(run, "execute", halt_after_the_first)
+    assert verify(verified, "--workers", "1") == 3
+    assert sent == [("GET", REQUESTS[0], "juice-shop.lab.test:3000")]
+    assert [e["data"]["status"] for e in replay_calls()] == ["done"]
+    # The halt revoked the run credential too; the halt is named first.
+    assert "credential_revoke" in [e["kind"] for e in audit.entries(ENGAGEMENT)]
+    not_made(found, REQUESTS[0], f"engagement '{ENGAGEMENT}' was halted before the second pass")
+    assert not any("of the first calls" in e["data"]["reason"] for e in verdicts())
+    assert issued() == 1
+
+
+@needs_opa
+def test_a_credential_revoked_in_the_first_pass_with_no_refused_call_gets_no_second_credential(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    # A renewal revokes the first pass's credential (an owner's proof that stopped holding) while the last first call's
+    # tool runs, past its stop checks: every first call finishes and none is refused, yet the run id stays paused, so
+    # a second pass would only issue a fresh credential and have every call refused.
+    found = scanned(verified, docker, monkeypatch)
+    creds = []
+    real_init = credential.RunCredential.__init__
+
+    def init(self, *a, **k):
+        real_init(self, *a, **k)
+        creds.append(self)
+
+    monkeypatch.setattr(credential.RunCredential, "__init__", init)
+    firsts = []
+
+    def before():
+        firsts.append(1)
+        if len(firsts) == len(REQUESTS) and len(creds) == 1:
+            creds[0].revoke("the owner's proof stopped holding (renewal, for this test)")
+
+    log = []
+    answer(docker, monkeypatch, OPEN, before=before, log=log)
+    assert verify(verified, "--workers", "1") == 1
+    assert [(path, ordinal) for _method, path, _host, _sends, ordinal in log] == [(p, "1") for p in REQUESTS]
+    assert [e["data"]["status"] for e in replay_calls()] == ["done"] * len(REQUESTS)
+    kinds = [e["kind"] for e in audit.entries(ENGAGEMENT)]
+    assert issued() == 1 and kinds.index("credential_issue") < kinds.index("credential_revoke")
+    (revoke,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "credential_revoke"]
+    for path in REQUESTS:
+        not_made(found, path, f"the first calls left the run paused: run v1 is paused: audit chain entry {revoke['seq']} (credential_revoke)")
+
+
+@needs_opa
+def test_one_counted_refused_first_call_holds_the_second_pass(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    found = scanned(verified, docker, monkeypatch)
+    lead = leads()
+    gate_refuses(monkeypatch, {(lead[REQUESTS[1]], 1)})
+    log = []
+    answer(docker, monkeypatch, OPEN, log=log)
+    assert verify(verified, "--workers", "1") == 1
+    finished = [p for p in REQUESTS if p != REQUESTS[1]]
+    assert [(path, ordinal) for _method, path, _host, _sends, ordinal in log] == [(p, "1") for p in finished]
+    (refused,) = [e for e in replay_calls() if e["data"]["status"] == "refused"]
+    assert failure.counted(refused["data"])
+    for path in finished:
+        not_made(found, path, "1 of the first calls was refused, and a second pass would count its refusals afresh")
+    assert issued() == 1
+
+
+@needs_opa
+@pytest.mark.parametrize("mark", ["claim_refused", "family_untested"])
+def test_a_first_call_refused_with_a_mark_the_credential_never_counts_leaves_the_second_pass_to_the_others(mark, verified, home, docker, idle_daemons, monkeypatch, capsys):
+    # A policy refusal marked as a plan claim or an untested family: the run credential's renewal never counts it
+    # (failure.counted reads the marks in its chain entry), so it holds nothing, and every other request gets its three calls.
+    found = scanned(verified, docker, monkeypatch)
+    lead = leads()
+    chosen = (lead[REQUESTS[1]], 1)
+    gate_refuses(monkeypatch, {chosen}, run_wide=True)
+    real = run.write_record
+
+    def marked(result, extra, *args, **kwargs):
+        inputs = result.call.get("inputs") or {}
+        if result.status == "refused" and (inputs.get("finding"), inputs.get("ordinal")) == chosen:
+            extra[mark] = True
+        return real(result, extra, *args, **kwargs)
+
+    monkeypatch.setattr(run, "write_record", marked)
+    log = []
+    answer(docker, monkeypatch, OPEN, log=log)
+    assert verify(verified, "--workers", "1") == 1
+    finished = [p for p in REQUESTS if p != REQUESTS[1]]
+    assert [(path, ordinal) for _method, path, _host, _sends, ordinal in log] == [(p, "1") for p in finished] + [(p, o) for p in finished for o in ("2", "3")]
+    (refused,) = [e for e in replay_calls() if e["data"]["status"] == "refused"]
+    assert refused["data"][mark] is True and refused["data"]["failure_class"] == "policy" and not failure.counted(refused["data"])
+    assert issued() == 2
+    paths = {f["id"]: f["location"]["path"] for f in found}
+    got = verdicts()
+    assert len(got) == 10
+    for e in got:
+        if paths[e["data"]["finding"]] == REQUESTS[1]:
+            assert e["kind"] == "finding_replay_inconclusive" and e["data"]["reason"].startswith("replay call 1 of 3 was refused")
+        else:
+            assert e["kind"] == "finding_replayed" and len(e["data"]["replay_entries"]) == 3

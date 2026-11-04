@@ -20,10 +20,15 @@ The steps, in order:
    whose first call finished. A request the gate refuses is refused once, so
    one request never counts three times toward the dispatcher's injection
    pause, and the gap between a request's calls spaces its sends. The gate,
-   the guard and the argument hash judge each call as any other. The second
-   pass does not start when the first paused the run, when a first call
-   reached a flagged decoy and stopped its lane, or when any first call was
-   refused in a way the run credential counts (failure.counted): a lane stop,
+   the guard and the argument hash judge each call as any other. One guard
+   decides whether the second pass starts, reading in this order: the
+   engagement halted during the first pass, so the kill switch never leads to
+   a second run credential; the run id paused in the chain (run.pause_refusal:
+   the first pass's credential revoked, or the injection pause); a first call
+   that reached a flagged decoy and stopped its lane; the pause the first
+   dispatch reported; and a first call refused in a way the run credential
+   counts, read from its chain entry with its marks as the credential's
+   renewal reads it (failure.counted). Each names its own reason. A lane stop,
    the pause's count of refusals and the credential all last one dispatch, so
    a second one would start each of them clean. With none of those, the
    second pass runs as the rest of one batch would.
@@ -191,16 +196,14 @@ def verify(
     # the gate refuses counts once toward the injection pause, and one that failed or halted sends nothing more.
     firsts = execute([calls[0] for calls in planned])
     more = [n for n, result in enumerate(firsts) if result.status == "done"]
-    held = _held(firsts, report.paused)
+    held = _held(engagement, run_id, public_key, firsts, report.paused) if more else None
     rest = execute([c for n in more for c in planned[n][1:]]) if more and held is None else []
     made: list[list[Any]] = [[result, None, None] for result in firsts]
     for i, n in enumerate(more):
         made[n][1:] = rest[2 * i:2 * i + 2] if held is None else [NotMade(held), NotMade(held)]
     report.results = [r for three in made for r in three if r is not None and not isinstance(r, NotMade)]
     # Every call of the run as the chain holds it, and the records of the ones that ran, read back through the chain.
-    _head, entries = records.counted(engagement)
-    by_record = {e["data"]["record"]: e for e in entries
-                 if e.get("kind") == "call" and isinstance(e.get("data"), dict) and e["data"].get("run_id") == run_id and isinstance(e["data"].get("record"), str)}
+    by_record = _calls(engagement, run_id)
     _head, vouched = records.open(engagement).vouched_records(statuses=("done", "failed"), run_id=run_id)
     bodies = {data["record"]: body for _entry, data, body in vouched}
     for group, three in zip(groups, made, strict=True):
@@ -208,16 +211,35 @@ def verify(
     return report
 
 
-def _held(firsts: list[Any], paused: str | None) -> str | None:
+def _calls(engagement: str, run_id: str) -> dict[str, dict[str, Any]]:
+    """Every `call` entry of the run, by the name of its run record, from a verified read of the chain (records.counted)."""
+    _head, entries = records.counted(engagement)
+    return {e["data"]["record"]: e for e in entries
+            if e.get("kind") == "call" and isinstance(e.get("data"), dict) and e["data"].get("run_id") == run_id and isinstance(e["data"].get("record"), str)}
+
+
+def _held(engagement: str, run_id: str, public_key: Path, firsts: list[Any], paused: str | None) -> str | None:
     """Why the second pass must not start after the first calls, or None.
 
-    Each dispatch keeps its own lane stops, its own count toward the injection pause and its own run credential, so a
-    second one would forget a decoy, a pause or a refusal the first saw. It runs only after a first pass with none."""
-    if paused:
-        return f"the first calls left the run paused ({dispatch.PAUSED})"
+    Read in this order, each with its own reason: the engagement halted; the run id paused in the chain
+    (run.pause_refusal: its credential revoked, or the injection pause); a lane a first call stopped at a flagged
+    decoy; the pause the first dispatch reported; and refusals the run credential counts. Each dispatch keeps its own
+    lane stops, its own count toward the injection pause and its own run credential, so a second one would forget a
+    decoy, a pause or a refusal the first saw, and on a halted engagement it would only issue a credential the halt
+    then refuses. The refusals are counted as the credential's renewal counts them (credential.refused_since): from
+    each first call's chain entry, its marks included, so a first call with no entry counts none."""
+    if audit.halted(engagement):
+        return f"engagement {engagement!r} was halted before the second pass"
+    pause = run.pause_refusal(engagement, run_id, public_key)
+    if pause is not None:
+        return f"the first calls left the run paused: {pause[0]}" if pause[1] else pause[0]
     if any(result.stop_lane for result in firsts):
         return "a first call reached a flagged decoy and stopped its lane"
-    refused = sum(failure.counted({"status": result.status, "failure_class": result.failure_class}) for result in firsts)
+    if paused:
+        return f"the first calls left the run paused ({dispatch.PAUSED})"
+    by_record = _calls(engagement, run_id)
+    entries = [by_record.get(result.record.name) if getattr(result, "record", None) is not None else None for result in firsts]
+    refused = sum(failure.counted(entry["data"]) for entry in entries if entry is not None)
     if refused:
         return f"{refused} of the first calls {'was' if refused == 1 else 'were'} refused, and a second pass would count its refusals afresh"
     return None
