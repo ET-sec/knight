@@ -1437,6 +1437,55 @@ def test_a_call_handed_out_and_left_untaken_as_a_worker_dies_goes_back_to_the_sc
         assert starts.ids() == []
 
 
+@pytest.mark.parametrize("target", ["x.lab.test", "y.lab.test"], ids=["waits_for_its_slot", "own_slot"])
+def test_a_call_claimed_before_a_lane_stop_and_leased_after_it_is_refused_lane_stopped(monkeypatch, signed, target):
+    # Batch B's worker is handed b1 and its lease waits until batch A's decoy has stopped the lane, so
+    # b1 is claimed before the stop and leased after it. B's dispatcher never stopped the lane itself; b1 is refused for
+    # the pump's hold. On x.lab.test, whose dispatcher slot b0 holds, the pull's own lane check refuses b1 at once,
+    # with b0 still running; without it b1 would wait for the slot.
+    kf.scheduler_slots(4)
+    real_decide = sched.decide.decide
+
+    def wider(snapshot: Any, now: float) -> Any:
+        # The scheduler allows two calls a target, the dispatcher still one.
+        return real_decide(dataclasses.replace(
+            snapshot, items=tuple(dataclasses.replace(i, per_target=2) for i in snapshot.items),
+            running=tuple(dataclasses.replace(r, per_target=2) for r in snapshot.running)), now)
+
+    monkeypatch.setattr(sched.decide, "decide", wider)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: ["c1"])
+    starts = stub(monkeypatch, Gated(gated=("x.lab.test",), decoys=("lure.lab.test",)))
+    with kf.running() as daemon:
+        real_lease, real_finish = daemon.commit.lease, daemon.commit.finish
+        answers: dict[str, list[str]] = {}
+        claimed: list[str] = []
+
+        def lease(call_id: str) -> bool:
+            if by_id(stored())[call_id].idx == 1:
+                claimed.append(call_id)
+                wait_for(lambda: daemon.pump.lanes.held(ENG, "scout"), seconds=10, what="the lane stop")
+            return real_lease(call_id)
+
+        def finish(call_id: str, result: Any, outcome_seq: int | None = None) -> bool:
+            answers[call_id] = list(result.reasons)
+            return real_finish(call_id, result, outcome_seq)
+
+        monkeypatch.setattr(daemon.commit, "lease", lease)
+        monkeypatch.setattr(daemon.commit, "finish", finish)
+        b = submitted(signed, [call("x.lab.test", rank=1), call(target, rank=2)], workers=2, per_target=1)["admitted"]
+        wait_for(lambda: claimed == [b[1]] and "x.lab.test" in starts.running_targets(), seconds=10,
+                 what="b0 running and b1 claimed")
+        submitted(signed, [call("lure.lab.test", rank=1)], workers=1)
+        # b1 is answered while b0 still holds x.lab.test.
+        wait_for(lambda: by_id(stored())[b[1]].state == "refused", seconds=10, what="b1 refused")
+        assert "x.lab.test" in starts.running_targets()
+        starts.open()
+        wait_for(finished(daemon, 3), seconds=10, what="every call")
+    assert starts.targets() == ["x.lab.test", "lure.lab.test"]
+    assert answers[b[1]] == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
+    assert by_id(stored())[b[1]].lease_count == 1
+
+
 # --- A decoy stop holds its lane until knight continue (owner decision) ---
 
 
