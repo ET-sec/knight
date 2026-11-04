@@ -376,7 +376,10 @@ def test_a_stopped_switch_sends_nothing_and_its_sender_ends_within_the_timeout(m
     began = time.monotonic()
     try:
         dm.stop()
-        # The send still blocks, so stop gave up waiting on it after the timeout, which the test shortened.
+        # stop waits for nothing (knightd's close waits after it lets the lock go); the send still blocks, so wait
+        # gives up on it after the timeout, which the test shortened.
+        assert time.monotonic() - began < deadman.TIMEOUT_SECONDS
+        assert not dm.wait()
     finally:
         send.gate.set()
     assert time.monotonic() - began <= deadman.TIMEOUT_SECONDS + 1
@@ -614,6 +617,36 @@ def switch_line(capsys) -> str:
 
 
 DOWN = "dead man's switch: knightd is down; from alerts.toml now: {} (knightd reads alerts.toml only when it starts)"
+
+
+def test_a_receiver_that_hangs_never_delays_knightds_shutdown(fast, monkeypatch):
+    """Close stops the switch, then closes every service and lets the lock go while a send still
+    hangs, and only then waits for that send, at most TIMEOUT_SECONDS. close returns once the send has ended."""
+    monkeypatch.setattr(deadman, "TIMEOUT_SECONDS", 5)
+    unfinished_row()
+    send = Sent()
+    send.gate = threading.Event()
+    alerts(RECEIVER)
+    monkeypatch.setattr(deadman, "https_sender", send.factory())
+    run = paths.home() / "run"
+    daemon = knightd.start()
+    closer = threading.Thread(target=daemon.close, name="test-close")
+    try:
+        with serving(daemon):
+            wait_for(lambda: send.inside == 1)
+        closer.start()
+        began = time.monotonic()
+        wait_for(lambda: intake.Client(run).holder() is None, seconds=10)
+        let_go = time.monotonic() - began
+        hanging = closer.is_alive() and send.inside == 1
+    finally:
+        send.gate.set()
+        if not closer.is_alive() and closer.ident is None:
+            daemon.close()
+        closer.join(10)
+    assert let_go < 2, f"the lock was let go {let_go:.1f} seconds into close, behind the hanging send"
+    assert hanging, "close returned before the hanging send ended"
+    assert not closer.is_alive() and send.inside == 0
 
 
 def test_an_alerts_toml_added_after_knightd_started_shows_knightds_state_off(monkeypatch, capsys):

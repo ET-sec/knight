@@ -27,8 +27,8 @@ never under a lock, so the loop never waits on a receiver; a pass that finds one
 pass tries again. `https_sender` posts the body with `TIMEOUT_SECONDS` per network step, over TLS checked against the
 bundle Knight pins (trust.context), with no proxy and no redirect followed, and takes only a 2xx reply as sent. A
 failed send is one `knightd: warning:` line when the outcome changes, naming the exception's class and never its text
-or the address. `stop`, which knightd's close calls, ends the switch: it sends nothing more, the end ping included,
-and waits for a send in flight at most `TIMEOUT_SECONDS`.
+or the address. `stop`, which knightd's close calls first, ends the switch: it sends nothing more, the end ping
+included. close waits for a send in flight (`wait`), at most `TIMEOUT_SECONDS`, only after it has let the lock go.
 
 The switch tells the receiver that pings stopped, never why, and no reason code goes with it; LIMITATIONS.md, Known
 gaps, says what else it leaves open, a sleeping machine and a stop with calls still queued among them.
@@ -297,9 +297,8 @@ class DeadMan:
         return not thread.is_alive()
 
     def stop(self) -> None:
-        """Send nothing more, the end ping included, and wait for a send in flight at most `TIMEOUT_SECONDS`."""
+        """Send nothing more, the end ping included. A send in flight goes on; `wait` waits for it."""
         self._stopped = True
-        self.wait()
 
 
 def record_state(folder: Path, state: str, started: float | None) -> None:
