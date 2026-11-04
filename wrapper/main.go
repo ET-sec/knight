@@ -29,10 +29,32 @@ const statusRefused = 125
 // prepare is supervise.Prepare, a variable so a test off linux can stand in for it.
 var prepare = supervise.Prepare
 
+// window is the loss window: how long the wrapper waits for the control header, and for each heartbeat after it.
+var window = control.LossWindowMS * time.Millisecond
+
+// forwarded are the signals passed on to the tool's process group, which make the run's cause "term".
+var forwarded = []os.Signal{syscall.SIGTERM}
+
+// absorbed are the signals the wrapper takes and drops. Left to the Go runtime, each one a tool sends its parent
+// would end the wrapper with exit 2 and no final frame, even as process 1. They are caught on a channel that is
+// drained, since an ignored signal would stay ignored in the tool after exec.
+var absorbed = []os.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2}
+
 func main() {
+	os.Exit(serve())
+}
+
+// serve is main without the exit: it sets up the signals, then runs the wrapper on its own streams.
+func serve() int {
 	term := make(chan os.Signal, 1)
-	signal.Notify(term, syscall.SIGTERM)
-	os.Exit(run(os.Stdin, os.Stdout, os.Stderr, term, control.LossWindowMS*time.Millisecond))
+	signal.Notify(term, forwarded...)
+	dropped := make(chan os.Signal, 8)
+	signal.Notify(dropped, absorbed...)
+	go func() {
+		for range dropped {
+		}
+	}()
+	return run(os.Stdin, os.Stdout, os.Stderr, term, window)
 }
 
 type headerRead struct {

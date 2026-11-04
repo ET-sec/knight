@@ -9,9 +9,13 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -150,6 +154,55 @@ func TestADroppedMemberIsDeclaredAndNeverSent(t *testing.T) {
 	var fe *frames.Error
 	if !errors.As(err, &fe) || fe.Reason != "count" {
 		t.Fatalf("want the Python reader's count refusal for a member never sent, got %v", err)
+	}
+}
+
+// helperEnv makes the test binary act as the wrapper itself, for the tests that need a whole process.
+const helperEnv = "KNIGHT_WRAPPER_TEST_HELPER"
+
+// TestHelperWrapper is the wrapper when helperEnv is set, and is skipped otherwise.
+func TestHelperWrapper(t *testing.T) {
+	if os.Getenv(helperEnv) != "1" {
+		t.Skip("runs only as the wrapper of another test")
+	}
+	if runtime.GOOS != "linux" {
+		prepare = func() error { return nil }
+	}
+	os.Exit(serve())
+}
+
+func TestASignalFromTheToolLeavesTheWrapperToWriteItsFrames(t *testing.T) {
+	for _, sig := range []string{"INT", "HUP", "QUIT", "USR1", "USR2"} {
+		t.Run(sig, func(t *testing.T) {
+			head := header("/bin/sh", []string{"-c", "kill -" + sig + " $PPID; sleep 0.3; echo out"}, time.Now().Add(time.Minute), "out", 1024)
+			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperWrapper$")
+			cmd.Env = append(os.Environ(), helperEnv+"=1")
+			cmd.Stdin = beats(t, head)
+			var out, errs bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &errs
+			runErr := cmd.Run()
+			var got []frames.Member
+			end, err := frames.Read(&out, map[string]uint64{"out": 1024}, func(m frames.Member) error {
+				got = append(got, m)
+				return nil
+			})
+			if err != nil || runErr != nil || end.Status != 0 || len(got) != 1 || string(got[0].Data) != "out\n" {
+				t.Fatalf("SIG%s: wrapper %v, frames %v, status %d, members %v, stderr %q", sig, runErr, err, end.Status, got, errs.String())
+			}
+		})
+	}
+}
+
+func TestTheWindowAndTheSignalListsAreTheDocumentedOnes(t *testing.T) {
+	if window != 10*time.Second {
+		t.Errorf("loss window %v, want 10s", window)
+	}
+	if !reflect.DeepEqual(forwarded, []os.Signal{syscall.SIGTERM}) {
+		t.Errorf("forwarded %v, want SIGTERM only", forwarded)
+	}
+	want := []os.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2}
+	if !reflect.DeepEqual(absorbed, want) {
+		t.Errorf("absorbed %v, want %v", absorbed, want)
 	}
 }
 
