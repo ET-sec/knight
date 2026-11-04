@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, audit, commitsvc, control, credential, dispatch, failure, osint, passkey, paths, pump, queuestore, run, sched, scope
+from knight import admission, audit, commitsvc, control, credential, dispatch, failure, knightd, observe, osint, passkey, paths, pump, queuestore, run, sched, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -2136,3 +2136,363 @@ def test_each_go_carries_a_time_read_before_its_check(monkeypatch, signed):
         submitted(signed, [call(f"{n}.lab.test", rank=n + 1) for n in range(3)], workers=2)
         wait_for(lambda: len(goes) >= 6 and settled(daemon)(), what="three calls let go twice each")
     assert goes and late == [], late
+
+
+# The pump binds each call a worker takes to that worker thread (observe.bind) once its lease
+# succeeds, unbinds it once its result lands, and clears the batch's in-flight files when the batch ends.
+
+INSPECT = "docker image inspect"
+
+
+class Inspects(Gated):
+    """Gated, with each call's whole run named in flight as the docker image inspect, as images._labelled names its
+    inspect on the worker thread that took the call."""
+
+    def __call__(self, c: dict[str, Any], *args: Any, **kwargs: Any) -> run.Result:
+        with observe.in_flight(INSPECT):
+            return super().__call__(c, *args, **kwargs)
+
+
+class Observed:
+    """Every observe.bind and observe.unbind, and every in-flight file written, in order and each with the thread that
+    made it; a test adds its own marks (`mark`), such as a row's finish."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.lock = threading.Lock()
+        self.events: list[tuple[int, str, str | None]] = []
+        real_bind, real_unbind, real_write = observe.bind, observe.unbind, paths.replace_volatile
+
+        def bind(call_id: str, engagement: str) -> None:
+            self.mark("bind", call_id)
+            real_bind(call_id, engagement)
+
+        def unbind() -> None:
+            self.mark("unbind", None)
+            real_unbind()
+
+        def write(path: Path, data: bytes) -> None:
+            self.mark("write", path.stem)
+            real_write(path, data)
+
+        monkeypatch.setattr(observe, "bind", bind)
+        monkeypatch.setattr(observe, "unbind", unbind)
+        monkeypatch.setattr(paths, "replace_volatile", write)
+
+    def mark(self, what: str, call_id: str | None) -> None:
+        with self.lock:
+            self.events.append((threading.get_ident(), what, call_id))
+
+    def threads(self) -> list[list[tuple[str, str | None]]]:
+        """Each thread's events, the threads in the order of their first event. Each thread unbinds every call it
+        binds before it binds another, writes only the file of the call it has bound, and ends with none bound."""
+        with self.lock:
+            events = list(self.events)
+        seen: dict[int, list[tuple[str, str | None]]] = {}
+        for ident, what, call_id in events:
+            seen.setdefault(ident, []).append((what, call_id))
+        for each in seen.values():
+            bound: str | None = None
+            for what, call_id in each:
+                if what == "bind":
+                    assert bound is None, each
+                    bound = call_id
+                elif what == "unbind":
+                    assert bound is not None, each
+                    bound = None
+                elif what == "write":
+                    assert call_id == bound, each
+            assert bound is None, each
+        return list(seen.values())
+
+    def count(self, what: str) -> int:
+        with self.lock:
+            return sum(1 for _, done, _ in self.events if done == what)
+
+    def bound(self) -> list[str | None]:
+        with self.lock:
+            return [call_id for _, what, call_id in self.events if what == "bind"]
+
+    def written(self) -> list[str | None]:
+        with self.lock:
+            return [call_id for _, what, call_id in self.events if what == "write"]
+
+
+def inflight() -> list[str]:
+    """The names in run/inflight."""
+    folder = paths.home() / "run" / "inflight"
+    return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+
+
+def records() -> list[dict[str, Any]]:
+    found = observe.read()
+    assert found.skipped == 0
+    return found.records
+
+
+def marked(monkeypatch, observed: Observed, daemon, *names: str) -> None:
+    """Marks each call of the commit service named, on the thread that makes it, before it runs."""
+    for name in names:
+        real = getattr(daemon.commit, name)
+
+        def wrapped(call_id: str, *args: Any, _real: Any = real, _name: str = name) -> Any:
+            observed.mark(_name, call_id)
+            return _real(call_id, *args)
+
+        monkeypatch.setattr(daemon.commit, name, wrapped)
+
+
+def test_a_call_a_worker_takes_is_bound_to_its_in_flight_file_until_its_result_lands(monkeypatch, signed):
+    """The stub names the inspect in flight while it waits: the file holds the call's queue id, its engagement and
+    this knightd's pid and start time, and it is gone once the call ends. The worker binds once the lease is in and
+    unbinds only after the row is finished."""
+    starts = stub(monkeypatch, Inspects(gated=("a.lab.test",)))
+    observed = Observed(monkeypatch)
+    with kf.running() as daemon:
+        marked(monkeypatch, observed, daemon, "lease", "finish")
+        [only] = submitted(signed, [call("a.lab.test", rank=1)], workers=1)["admitted"]
+        wait_for(lambda: bool(records()), seconds=10, what="the in-flight record")
+        [record] = records()
+        assert record == {"v": 1, "call_id": only, "engagement": ENG, "label": INSPECT, "since": record["since"],
+                          "pid": os.getpid(), "started": knightd.process_started(os.getpid())}
+        assert abs(record["since"] - time.time()) < 60
+        assert inflight() == [f"{only}.json"]
+        starts.open()
+        wait_for(finished(daemon, 1), seconds=10, what="the call to finish")
+        wait_for(lambda: daemon.pump.running is None, seconds=10, what="the batch to end")
+        assert inflight() == []
+    assert observed.threads() == [[("lease", only), ("bind", only), ("write", only), ("finish", only),
+                                   ("unbind", None)]]
+
+
+def test_a_call_handed_back_unbinds_too(monkeypatch, signed):
+    """A leased call that waited for its target's slot while a pause landed is handed back (dispatch.HeldBack) and
+    put back to queued: its worker unbinds it all the same, and it wrote no file, since no command of it ran."""
+    real = sched.decide.decide
+
+    def wider(snapshot: Any, now: float) -> Any:
+        # The scheduler allows two calls a target, the dispatcher still one.
+        return real(dataclasses.replace(
+            snapshot, items=tuple(dataclasses.replace(i, per_target=2) for i in snapshot.items),
+            running=tuple(dataclasses.replace(r, per_target=2) for r in snapshot.running)), now)
+
+    monkeypatch.setattr(sched.decide, "decide", wider)
+    starts = stub(monkeypatch, Inspects(gated=("x.lab.test",)))
+    observed = Observed(monkeypatch)
+    with kf.running() as daemon:
+        marked(monkeypatch, observed, daemon, "finish", "put_back")
+        admitted = submitted(signed, [call("x.lab.test", rank=1), call("x.lab.test", rank=2)], workers=2,
+                             per_target=1)["admitted"]
+        wait_for(lambda: starts.count == 1, seconds=10, what="a call to start")
+        first = starts.ids()[0]
+        (other,) = set(admitted) - {first}
+        wait_for(lambda: by_id(stored())[other].state == "leased", seconds=10, what="the other call leased")
+        assert [r["call_id"] for r in records()] == [first]
+        assert _operator("pause")["refused"] == []
+        starts.open()
+        wait_for(lambda: by_id(stored())[first].state == "done", seconds=10, what="the running call to finish")
+        wait_for(settled(daemon), seconds=10, what="no call leased or started")
+        assert by_id(stored())[other].state == "queued"
+        wait_for(lambda: observed.count("unbind") == 2, seconds=10, what="both calls unbound")
+        assert inflight() == []
+        threads = observed.threads()
+        assert [("bind", other), ("put_back", other), ("unbind", None)] in threads
+        assert [("bind", first), ("write", first), ("finish", first), ("unbind", None)] in threads
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(finished(daemon, 2), seconds=10, what="the other call after continue")
+        wait_for(lambda: daemon.pump.running is None, seconds=10, what="the batch to end")
+    bound = observed.bound()
+    assert sorted(bound[:2]) == sorted([first, other]) and bound[2:] == [other]
+    assert observed.written() == [first, other]
+    assert inflight() == []
+
+
+@pytest.mark.parametrize("dies_in", ["lease", "finish"])
+def test_a_batch_leaves_no_in_flight_file_behind_when_a_worker_dies(monkeypatch, signed, dies_in):
+    """The worker dies on 2.4's B1 path, the next call's lease raising, or as the finish of the call it ran raises.
+    That call's own remove of its file failed, as a remove the file system refuses does, so the file is still there
+    when the worker dies: the batch removes it as it ends, held dispatch_failed. The call whose lease raised was never
+    bound, and the one whose finish raised was unbound all the same."""
+    starts = stub(monkeypatch, Inspects(gated=("a.lab.test",)))
+    observed = Observed(monkeypatch)
+    real_remove = observe._remove
+    refused: list[str] = []
+
+    def remove(call_id: str) -> None:
+        if not refused:
+            refused.append(call_id)
+            return
+        real_remove(call_id)
+
+    monkeypatch.setattr(observe, "_remove", remove)
+    with kf.running() as daemon:
+        real_lease, real_finish = daemon.commit.lease, daemon.commit.finish
+        fail: set[str] = set()
+
+        def lease(call_id: str) -> bool:
+            if dies_in == "lease" and call_id in fail:
+                raise commitsvc.CommitError("the drill's lease fails")
+            return real_lease(call_id)
+
+        def finish(call_id: str, *args: Any) -> bool:
+            if dies_in == "finish" and call_id in fail:
+                raise commitsvc.CommitError("the drill's finish fails")
+            return real_finish(call_id, *args)
+
+        monkeypatch.setattr(daemon.commit, "lease", lease)
+        monkeypatch.setattr(daemon.commit, "finish", finish)
+        # Marked before the drill's finish runs, so a finish that raises is marked too.
+        marked(monkeypatch, observed, daemon, "finish")
+        admitted = submitted(signed, [call("a.lab.test", rank=1), call("b.lab.test", rank=2)], workers=1)["admitted"]
+        fail.add(admitted[1] if dies_in == "lease" else admitted[0])
+        wait_for(lambda: bool(records()), seconds=10, what="the in-flight record")
+        starts.open()
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.DISPATCH_FAILED and daemon.pump.running is None,
+                 seconds=10, what="the batch to end held dispatch_failed")
+        assert refused == [admitted[0]]
+        assert inflight() == []
+        assert observed.bound() == [admitted[0]]
+        ran = [("bind", admitted[0]), ("write", admitted[0]), ("finish", admitted[0]), ("unbind", None)]
+        # A finish that raised is tried again as the batch ends (`_settle`), on the batch's own thread, bound to
+        # nothing.
+        assert observed.threads() == ([ran] if dies_in == "lease" else [ran, [("finish", admitted[0])]])
+    assert starts.ids() == [admitted[0]]
+
+
+def test_two_workers_of_one_batch_write_two_files(monkeypatch, signed):
+    kf.scheduler_slots(4)
+    starts = stub(monkeypatch, Inspects(gated=("a.lab.test", "b.lab.test")))
+    observed = Observed(monkeypatch)
+    with kf.running() as daemon:
+        admitted = submitted(signed, [call("a.lab.test", rank=1), call("b.lab.test", rank=2)], workers=2,
+                             per_target=1)["admitted"]
+        wait_for(lambda: len(records()) == 2, seconds=10, what="two in-flight records")
+        found = records()
+        assert sorted(r["call_id"] for r in found) == sorted(admitted)
+        assert {(r["engagement"], r["label"], r["pid"]) for r in found} == {(ENG, INSPECT, os.getpid())}
+        assert inflight() == sorted(f"{i}.json" for i in admitted)
+        starts.open()
+        wait_for(finished(daemon, 2), seconds=10, what="both calls to finish")
+        wait_for(lambda: daemon.pump.running is None, seconds=10, what="the batch to end")
+        assert inflight() == []
+    threads = observed.threads()
+    # One binding a worker: neither thread ever wrote the other's file.
+    assert sorted(each[0][1] or "" for each in threads) == sorted(admitted) and len(threads) == 2
+
+
+def _left_behind() -> list[str]:
+    """Files a knightd that died left in run/inflight: a record, a temp file and a name that is no call id."""
+    folder = paths.private_dir(paths.home() / "run" / "inflight")
+    names = ["0123456789abcdef0123456789abcdef.json", ".tmp-left", "notes.txt"]
+    for name in names:
+        (folder / name).write_bytes(b"{}")
+    return sorted(names)
+
+
+def test_knightd_start_removes_the_files_a_dead_knightd_left(monkeypatch):
+    monkeypatch.setattr(observe, "STARTED", None)
+    left = _left_behind()
+    assert inflight() == left
+    with kf.running():
+        assert inflight() == []
+        assert observe.STARTED == knightd.process_started(os.getpid()) is not None
+
+
+def test_a_knightd_refused_the_lock_removes_no_file_of_the_running_one(monkeypatch):
+    """The sweep comes once the lock is held, so a second knightd on the same home, which stops at the lock, leaves
+    the running one's files in place."""
+    monkeypatch.setattr(observe, "STARTED", None)
+    with kf.running():
+        left = _left_behind()
+        with pytest.raises(knightd.Locked):
+            knightd.start()
+        assert inflight() == left
+
+
+def test_a_call_refused_for_a_held_lane_is_bound_until_its_refusal_lands_and_writes_no_file(monkeypatch, signed):
+    """A scout call taken while a decoy holds the scout lane is leased, bound, refused for the lane and unbound; no
+    command of it ran, so it wrote no file. The web call beside it runs and writes its own."""
+    kf.scheduler_slots(3)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: ["c1"])
+    starts = stub(monkeypatch, Inspects(decoys=("lure.lab.test",)))
+    with kf.running() as daemon:
+        _stop_scout(monkeypatch, signed, daemon, starts)
+        observed = Observed(monkeypatch)
+        marked(monkeypatch, observed, daemon, "finish")
+        scout, web = _scout_and_web(signed, daemon, "b", 3)
+        wait_for(lambda: daemon.pump.running is None, seconds=10, what="the batch to end")
+        assert inflight() == []
+    rows = by_id(stored())
+    assert [rows[i].state for i in (scout, web)] == ["refused", "done"]
+    assert observed.threads() == [[("bind", scout), ("finish", scout), ("unbind", None),
+                                   ("bind", web), ("write", web), ("finish", web), ("unbind", None)]]
+
+
+def test_an_injection_pause_unbinds_every_call_and_leaves_no_in_flight_file(monkeypatch, signed):
+    """Three gate refusals pause the run as likely injection; the fourth call is refused for the pause and never runs.
+    Every call the batch took is unbound once its result lands, the paused one included, and no file is left."""
+    starts = stub(monkeypatch, Inspects(refused=("offscope.lab.test", "excluded.lab.test", "0x0a000001")))
+    observed = Observed(monkeypatch)
+    batch = [call(target, rank=n + 1) for n, target in enumerate(
+        ["offscope.lab.test", "excluded.lab.test", "0x0a000001", "a.lab.test"])]
+    with kf.running() as daemon:
+        marked(monkeypatch, observed, daemon, "finish")
+        admitted = submitted(signed, batch, workers=1)["admitted"]
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.INJECTION_SUSPECTED and daemon.pump.running is None,
+                 seconds=10, what="the batch to end held injection_suspected")
+        assert inflight() == []
+    assert starts.ids() == admitted[:3]
+    assert observed.written() == admitted[:3]
+    [steps] = observed.threads()
+    assert [s for s in steps if s[0] != "write"] == [
+        step for i in admitted for step in (("bind", i), ("finish", i), ("unbind", None))]
+
+
+def test_a_batch_that_ends_holding_an_untaken_call_never_binds_it(monkeypatch, signed):
+    """Worker B is handed b1 and A's lease of a0 raises before B takes it, so the batch ends
+    with b1 handed out and never taken. Neither call is bound and no file is left; after continue both run, each
+    bound to its own file."""
+    kf.scheduler_slots(4)
+    starts = stub(monkeypatch, Inspects())
+    b_picked, a_died = threading.Event(), threading.Event()
+    order: list[int | None] = []
+    lock = threading.Lock()
+
+    def pick(real: Callable[[], int | None]) -> int | None:
+        n = real()
+        with lock:
+            order.append(n)
+            second = len(order) == 2
+        if second:
+            b_picked.set()
+            assert a_died.wait(10), "A's worker never died"
+        return n
+
+    def on_died(real: Callable[[str], None], why: str) -> None:
+        a_died.set()
+        real(why)
+
+    _wrapped_hooks(monkeypatch, pick, on_died)
+    observed = Observed(monkeypatch)
+    with kf.running() as daemon:
+        real_lease = daemon.commit.lease
+
+        def lease(call_id: str) -> bool:
+            if not b_picked.is_set():
+                assert b_picked.wait(10), "B never picked"
+                raise commitsvc.CommitError("the drill's lease fails once")
+            return real_lease(call_id)
+
+        monkeypatch.setattr(daemon.commit, "lease", lease)
+        admitted = submitted(signed, [call("a0.lab.test", rank=1), call("b1.lab.test", rank=2)], workers=2,
+                             per_target=1)["admitted"]
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.DISPATCH_FAILED and daemon.pump.running is None,
+                 seconds=10, what="the batch to end held dispatch_failed")
+        assert observed.bound() == [] and inflight() == []
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(finished(daemon, 2), seconds=10, what="both calls after continue")
+        wait_for(lambda: daemon.pump.running is None, seconds=10, what="the batch to end")
+        assert inflight() == []
+    assert sorted(observed.bound()) == sorted(admitted)
+    assert sorted(observed.written()) == sorted(admitted)
+    assert sorted(starts.ids()) == sorted(observed.written())
+    observed.threads()

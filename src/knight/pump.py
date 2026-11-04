@@ -97,6 +97,15 @@ prover that cannot be had, a batch approval missing from its path included, hold
 named in run/knightd.log; knight status, which reads only files, does not show them. Continue lets them go as it lets a
 pause go.
 
+Each call a worker takes is bound to that worker's thread (`observe.bind`, with its queue call id and its
+engagement) once its lease is in, and unbound (`observe.unbind`) once its result lands, whatever the result: a call
+refused for a held lane or a run's pause, and one handed back, included. The dispatcher runs `on_take`, the call and
+`on_result` on that one thread, so a command the call waits on in flight (`observe.in_flight`, the docker image
+inspect of images.py) names itself in `run/inflight/<call id>.json` for knight status, and a thread with no call
+bound writes nothing. When the batch ends, before anything else, the pump removes the in-flight file of every call of
+the submission (`observe.clear`), so none outlives its batch, a worker that died and a remove that failed included.
+knightd removes every file a knightd before it left when it starts (`observe.sweep`), once it holds the lock.
+
 The pump never writes queue.db or the chain itself: every row change goes through the commit service, and the
 calls write their own entries as they do under `knight run --calls`. It passes neither `allow_rootful` nor a reader,
 since admission refuses both.
@@ -113,8 +122,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from knight import (admission, audit, authorize, batch, commitsvc, control, dispatch, failure, osint, queuestore, run,
-                    sched, scope)
+from knight import (admission, audit, authorize, batch, commitsvc, control, dispatch, failure, observe, osint, queuestore,
+                    run, sched, scope)
 from knight.output import terminal as t
 from knight.queuestore import Row, Submission
 
@@ -465,6 +474,8 @@ class Pump:
             with lock:
                 taken.add(n)
                 taking[threading.get_ident()] = n
+            # The call is this thread's until its result lands, so a command it waits on names itself in flight.
+            observe.bind(ids[n], sub.engagement)
             self.sched.took(ids[n])
             self._event("taken", ids[n])
 
@@ -490,6 +501,7 @@ class Pump:
                 # took it once, never takes it again, so the scheduler forgets it until the submission's next batch.
                 with lock:
                     freed.add(n)
+                observe.unbind()
                 self.sched.finished(ids[n])
             with lock:
                 answered.add(n)
@@ -522,6 +534,8 @@ class Pump:
                 failed.append(f"the dispatcher raised {type(exc).__name__}: {exc}")
         finally:
             try:
+                # Every worker has returned: no file of the batch's calls outlives it. observe.clear never raises.
+                observe.clear(ids)
                 self._release(sub, ids, handed - freed, taken)
                 self._settle(sub, ids, calls, taken - answered, results)
                 if failed:

@@ -7,6 +7,9 @@ What this module holds:
 - The lock (`lock`): `flock(LOCK_EX | LOCK_NB)` on `run/knightd.pid`, held for the process's whole life, with the
   pid and the process's start time written in after the lock is taken. A second knightd on the same home exits 2
   naming the pid in the file. The kernel drops the lock when the process ends, however it ends.
+- The in-flight files (observe.py), `run/inflight`: once the lock is held, every file a knightd before it left there
+  is removed (`observe.sweep`), and `observe.STARTED` takes this process's start time, which each record the pump's
+  workers write names beside the pid.
 - Its sockets (intake.py): `run/knightd.sock`, where calls are submitted, and `run/control.sock`, where an
   engagement is paused and continued (control.py). Both are bound owner-only on the main thread once the lock is held
   and before any thread starts, and each is served on threads of its own.
@@ -85,7 +88,8 @@ from types import FrameType
 from typing import Any
 
 import knight
-from knight import anchor, audit, commitsvc, control, intake, passkey, paths, pump, queuestore, reconcile, sched, tokens
+from knight import (anchor, audit, commitsvc, control, intake, observe, passkey, paths, pump, queuestore, reconcile, sched,
+                    tokens)
 from knight.output import terminal as t
 
 IDLE_SECONDS: float = 60
@@ -547,6 +551,10 @@ def start(stop: Stop | None = None) -> Daemon:
     server: intake.Intake | None = None
     runner: pump.Pump | None = None
     try:
+        # Once the lock is held, so a knightd refused it leaves the running one's files: the in-flight files a dead
+        # knightd left are its own no longer, and each record this one writes names its start time.
+        observe.sweep()
+        observe.STARTED = process_started(os.getpid())
         scheduler = sched.Scheduler(sched.configured_slots())
         # The sockets come before any thread: bind_sockets sets the umask, which every thread shares.
         places = [folder / intake.INTAKE_SOCKET, folder / intake.CONTROL_SOCKET]
