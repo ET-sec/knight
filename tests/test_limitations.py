@@ -580,6 +580,10 @@ def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
         assert claim not in today.lower(), claim
 
 
+# The one Known gaps row near the scheduler allowed a measured time (test_limitations_says_what_the_scheduler_builds_and_leaves_open).
+MEASURED_ROW = "A batch sees a pause at its workers' next look"
+
+
 def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
     """What exists today names the scheduler, its classes, its shares, its records and its two
     commands, the knightd text no longer says one submission runs at a time, and a Known gaps row says each thing the
@@ -639,10 +643,20 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
         for part in says:
             assert part in effect, (phrase, part)
         assert owed in closed, (phrase, closed)
-    # No capacity or latency figure stands before it is measured, and nothing that is not built is claimed.
-    rows_text = " ".join(" ".join(row) for row in rows if "scheduler" in " ".join(row) or "P4" in " ".join(row))
+    # No capacity or latency figure stands before it is measured, and nothing that is not built is claimed. One row is
+    # the named exception: the pump pause row gives the times a test measured on this machine with stub calls, says
+    # so, and says they are not bounds Knight keeps. The appends row says the exception is there.
+    rows_text = " ".join(" ".join(row) for row in rows if ("scheduler" in " ".join(row) or "P4" in " ".join(row))
+                         and MEASURED_ROW not in row[0])
     for claim in ("calls a second", "calls per second", "289 seconds", "0.58"):
         assert claim not in rows_text and claim not in today, claim
+    assert not re.findall(r"\d+\.\d+ seconds", rows_text), re.findall(r"\d+\.\d+ seconds", rows_text)
+    # By its gap column: the appends row quotes the measured row's name.
+    [(gap, effect, closed)] = [row for row in rows if row[0].strip() == MEASURED_ROW]
+    for part in ("measured on this machine with stub calls", "not bounds Knight keeps"):
+        assert part in effect, part
+    gap, effect, closed = _row_with(rows, "Each scheduler record is its own append")
+    assert f'except the measured times in the row "{MEASURED_ROW}"' in effect
 
 
 def test_limitations_says_what_the_tool_install_leaves_open() -> None:
@@ -718,17 +732,29 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
 
 def test_limitations_says_how_late_a_batch_may_see_a_pause_and_that_no_start_waits_on_it() -> None:
     """The pump pause fix: a batch sees a pause at its workers' next look, which waits on the commit thread and on a
-    running call, and Knight sets no bound on it. The row says no start depends on that look, names the test that
-    bounds it and its slowest measured value, and the pause section says a taken call asks the hold again."""
-    gap, effect, closed = _row_with(_gap_rows(), "A batch sees a pause at its workers' next look")
+    running call, and Knight sets no bound on it. The row says no start depends on that look, since a taken call and
+    then its lane ask the hold again up to the call's first chain write, names what lies between those asks and what
+    remains after the last one, and names the two tests that measure the look and that remaining window, with their
+    slowest measured values. The pause section says a taken call asks the hold again up to its first chain write."""
+    [(gap, effect, closed)] = [row for row in _gap_rows() if row[0].strip() == MEASURED_ROW]
     for part in ("as soon as the pause is asked", "wait on the commit thread", "as long as the call runs",
                  "Knight sets no bound on that time", "every call asks the hold again once it is taken",
                  "no call starts on a look from before the hold", "one a worker at most",
                  "`test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission` allows 10 seconds",
-                 "the slowest measured"):
+                 "the slowest measured", "in 20 runs at one-minute load averages of 10 to 45, was 3.13 seconds",
+                 "its lane asks again at each of its checks up to the call's first chain write",
+                 "the credential check", "a lookup's rate wait", "The last ask comes as the commit begins",
+                 "Docker starting the container", "`test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured`",
+                 "seconds for a call and", "seconds for a lookup"):
         assert part in effect, part
     assert "Accepted" in closed
     text = (ROOT / "LIMITATIONS.md").read_text()
-    assert "a call already taken goes back to queued without running when it asks the hold again" in text
+    assert ("a call already taken goes back to queued without running when it asks the hold again, once it holds its "
+            "target's slot and then at each of its lane's checks up to its first chain write") in text
+    for stale in ("just before it would start", "just before that call would start",
+                  "a call already taken and waiting for its target's slot",
+                  "a call waiting for its target's slot included"):
+        assert stale not in text, stale
     pump = (ROOT / "tests" / "test_pump.py").read_text()
     assert "SEES_PAUSE_SECONDS = 10.0" in pump
+    assert "def test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured(" in pump
