@@ -23,7 +23,7 @@ def failed_call(lane: str, tool: str, run_id: str, failure: str = "tool_exit", i
     call = {"engagement": "lab-001", "run_id": run_id, "lane": lane, "tool": tool, "target": TARGET, "resolved_address": "172.18.0.2", "inputs": inputs or {}}
     if profile is not None:
         call["profile"] = profile
-    run.write_record(run.Result(status="failed", call=call, reasons=["tool exited with 1"]), {"failure": failure})
+    return run.write_record(run.Result(status="failed", call=call, reasons=["tool exited with 1"]), {"failure": failure})
 
 
 def failures():
@@ -116,3 +116,15 @@ def test_a_scout_failure_missing_from_a_knight_plan_2_plan_is_named(home, tmp_pa
     rec = copy.deepcopy(doc["recorded"])
     rec["failed"] = []
     assert "the recorded failed jobs differ from those the audit chain gives at the plan's head" in plan.against_chain(plan._assemble("lab-001", rec))["problems"]
+
+
+@needs_opa
+def test_a_knight_plan_2_plan_is_checked_against_every_lanes_records(home, tmp_path, keys):
+    # A knight-plan/2 plan read failed calls of every lane, so its check reads them too, newer ones included: a scout
+    # failed call whose run record is gone leaves the chain unable to vouch for the plan.
+    scan("top100")
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    assert doc["format"] == plan.FORMAT and plan.against_chain(doc)["problems"] == []
+    failed_call("scout", "nmap", "rs5", inputs={"port_profile": "top1000"}).unlink()
+    problems = plan.against_chain(doc)["problems"]
+    assert len(problems) == 1 and problems[0].startswith("the audit chain cannot vouch for the plan's inputs: "), problems

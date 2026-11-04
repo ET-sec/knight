@@ -109,6 +109,25 @@ def test_check_validates_the_recorded_weights_with_the_set_the_plan_names(monkey
     assert problems[1].startswith("recorded inputs do not check out: PlanError: [planner] must hold exactly")
 
 
+def test_a_knight_plan_1_plan_naming_a_registered_set_is_recomputed_with_web_1(monkeypatch):
+    # knight-plan/1 plans were all made with web-1, so the id such a plan names never picks another set, even one
+    # this version holds.
+    register_stand_in(monkeypatch)
+    problems = plan.check(dict(frozen(), rules=STAND_IN), PUB)
+    assert problems == ["the plan's sha256 does not match its contents", "rules differs when recomputed", "the plan was made with rule set 'stand-in-1' and this version runs 'web-1'; make a new plan"]
+
+
+def test_a_knight_plan_1_plans_weights_are_held_to_web_1s_schema(monkeypatch):
+    # The stand-in's schema knows fuzz_depth; a knight-plan/1 plan naming the stand-in is still held to web-1's six keys.
+    register_stand_in(monkeypatch)
+    doc = copy.deepcopy(frozen())
+    doc["rules"] = STAND_IN
+    doc["recorded"]["weights"][SEVENTH] = 4
+    problems = plan.check(doc, PUB)
+    assert len(problems) == 2 and problems[0] == "the plan's sha256 does not match its contents"
+    assert problems[1].startswith("recorded inputs do not check out: PlanError: [planner] must hold exactly"), problems
+
+
 def test_web_1_still_refuses_a_key_it_does_not_know(monkeypatch, tmp_path):
     register_stand_in(monkeypatch)
     six = copy.deepcopy(plan.load_weights())

@@ -100,6 +100,46 @@ def test_the_frozen_fixture_writer_refuses_a_knight_plan_2_document(tmp_path, mo
     assert (FIXTURE.read_bytes(), PUB.read_bytes()) == before
 
 
+def refused_writes(tmp_path, monkeypatch, doc: dict[str, Any], pub: bytes, refusal: str) -> None:
+    """write_fixture refuses this pair with exactly this line, with the variable set and CI unset, and writes nothing.
+    The fixture's paths point under tmp_path, so a writer that fails to refuse writes there."""
+    before = (FIXTURE.read_bytes(), PUB.read_bytes())
+    with monkeypatch.context() as m:
+        for name, path in (("FOLDER", tmp_path), ("FIXTURE", tmp_path / FIXTURE.name), ("PUB", tmp_path / PUB.name)):
+            m.setitem(globals(), name, path)
+        m.setenv(WRITE, "1")
+        m.delenv("CI", raising=False)
+        with pytest.raises(AssertionError) as err:
+            write_fixture(doc, pub)
+        assert str(err.value) == refusal
+        assert list(tmp_path.iterdir()) == []
+    assert (FIXTURE.read_bytes(), PUB.read_bytes()) == before
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda d: d.update(selected=FROZEN_KEYS[1]),
+        lambda d: d.update(skipped=[{"entry": "juice-shop.lab.test", "why": "a note the frozen plan never held"}]),
+        lambda d: d["candidates"].reverse(),
+    ],
+)
+def test_the_frozen_fixture_writer_refuses_a_re_freeze_that_moves_the_plan(tmp_path, monkeypatch, change):
+    doc = copy.deepcopy(frozen())
+    change(doc)
+    refused_writes(tmp_path, monkeypatch, doc, PUB.read_bytes(), "a re-freeze must leave the candidates, selected and skipped as they were frozen")
+
+
+@pytest.mark.parametrize("where", ["plan", "key"])
+def test_the_frozen_fixture_writer_refuses_a_private_key(tmp_path, monkeypatch, where):
+    doc, pub = copy.deepcopy(frozen()), PUB.read_bytes()
+    if where == "plan":
+        doc["recorded"]["scope"]["note"] = "-----BEGIN PRIVATE KEY-----"
+    else:
+        pub = b"-----BEGIN PRIVATE KEY-----\n" + pub
+    refused_writes(tmp_path, monkeypatch, doc, pub, "the frozen plan holds no private key")
+
+
 def test_the_frozen_web_1_plan_still_checks():
     doc = frozen()
     assert (doc["format"], doc["rules"]) == ("knight-plan/1", "web-1")

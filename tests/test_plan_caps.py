@@ -172,3 +172,16 @@ def test_an_advisor_proposal_is_not_planned_past_the_failure_cap(monkeypatch):
     below = plan.compute(recorded([failure()]) | {"advisor_proposals": [proposal()]}, STAND_IN)
     assert sorted(c["origin"] for c in below["candidates"] if c["lane"] == "re") == ["advisor", "rule"]
     assert [c["origin"] for c in plan.compute(rec, "web-1")["candidates"] if c["lane"] == "re"] == ["advisor"]
+
+
+def test_the_cap_notes_come_after_the_rules_own_notes(monkeypatch):
+    # plan.compute sorts the skipped list, so the capped rule is called directly to pin the order it gives.
+    stand_in = register_stand_in(monkeypatch)
+    rec = recorded([])
+    crawl = failure(lane="web", tool="scrapling", failures=2, inputs={"max_pages": 50, "port": 3000, "scheme": "http"})
+    jobs, notes = stand_in.job_rule()(TARGET, rec["done"], rec["graph"]["nodes"], [crawl, failure(failures=2)])
+    assert not [j for j in jobs if j["lane"] in ("re", "web")]
+    assert notes == [
+        {"entry": TARGET, "why": "the crawl of http port 3000 failed 2 times (the crawler exited with an error), so no rule plans it again; run it by hand to retry"},
+        {"entry": TARGET, "why": "re/fuzzer-x/deep failed 2 times (tool_exit), at the cap of 2 this rule set sets, so no rule plans it again; run it by hand to retry"},
+    ]
