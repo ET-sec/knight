@@ -479,3 +479,30 @@ def test_replay_refuses_a_journal_file_that_is_a_fifo_or_too_large_without_readi
     (where / f"{bomb}.frame").write_bytes(zlib.compress(b"0" * (schedjournal.MAX_DATA + 1), 9))
     with pytest.raises(schedjournal.JournalError, match="uncompresses to more than"):
         schedjournal.recorded(bomb, where)
+
+
+def test_a_journal_file_another_user_owns_is_refused_and_no_read_uncompresses_past_the_limit(tmp_path, monkeypatch):
+    # The owner check and the bound on what one read uncompresses, each pinned on its own.
+    path = tmp_path / f"{'d' * 64}.frame"
+    path.write_bytes(zlib.compress(b"{}"))
+    asked: list[Any] = []
+    real = zlib.decompressobj
+
+    class Bounded:
+        def __init__(self) -> None:
+            self.inner = real()
+
+        def decompress(self, data: bytes, max_length: int = 0) -> bytes:
+            asked.append(max_length)
+            return self.inner.decompress(data, max_length)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    monkeypatch.setattr(schedjournal.zlib, "decompressobj", Bounded)
+    assert schedjournal._unpacked(path) == b"{}"
+    assert asked == [schedjournal.MAX_DATA + 1]
+    mine = os.geteuid()
+    monkeypatch.setattr(schedjournal.os, "geteuid", lambda: mine + 1)
+    with pytest.raises(schedjournal.JournalError, match="not a regular file this user owns"):
+        schedjournal._unpacked(path)
