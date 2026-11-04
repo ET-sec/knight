@@ -19,10 +19,12 @@ import http.server
 import ipaddress
 import json
 import os
+import socket
 import ssl
 import threading
 import time
 import urllib.error
+import urllib.request
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,7 +33,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import cli, commitsvc, deadman, intake, knightd, paths, queuestore, trust
+from knight import anchor, cli, commitsvc, deadman, intake, knightd, paths, queuestore, trust
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -402,6 +404,25 @@ def test_a_send_whose_thread_cannot_start_warns_once_and_is_tried_again(capsys):
     assert send.bodies() == [(URL, deadman.ALIVE), (END_URL, deadman.END)]
 
 
+def test_an_end_ping_due_while_a_ping_is_in_flight_goes_once_that_ping_ends():
+    """The first pass with nothing unfinished finds the last ping still in flight, so
+    the end ping cannot start then; it stays due and goes on the next pass after that ping ends, once."""
+    send = Sent()
+    send.gate = threading.Event()
+    dm = watch(send, END_URL)
+    try:
+        dm.tick(True, True, 0.0)
+        wait_for(lambda: send.inside == 1)
+        dm.tick(False, True, 1.0)
+        assert send.bodies() == [(URL, deadman.ALIVE)]
+    finally:
+        send.gate.set()
+    assert dm.wait(5)
+    ticked(dm, False, True, 2.0)
+    ticked(dm, False, True, 3.0)
+    assert send.bodies() == [(URL, deadman.ALIVE), (END_URL, deadman.END)]
+
+
 def test_a_stopped_switch_sends_nothing_and_its_sender_ends_within_the_timeout(monkeypatch):
     monkeypatch.setattr(deadman, "TIMEOUT_SECONDS", 0.3)
     send = Sent()
@@ -469,8 +490,9 @@ def test_an_alerts_toml_that_is_a_link_another_users_or_not_a_file_turns_the_swi
     real.chmod(0o600)
     link = paths.private_dir(paths.home()) / deadman.FILE
     link.symlink_to(real)
-    receiver, state = deadman.load()
-    assert receiver is None and state.startswith("off: ") and "link" in state
+    # The exact text: an open that fails for another reason says "cannot be opened" with the system's words, which
+    # for a link also name links.
+    assert deadman.load() == (None, "off: alerts.toml is a link; it must be a regular file")
     link.unlink()
     link.mkdir()
     receiver, state = deadman.load()
@@ -493,12 +515,13 @@ def test_an_alerts_toml_that_is_a_link_another_users_or_not_a_file_turns_the_swi
     '[deadman]\nurl = "https://"\n',
     '[deadman]\nurl = "https://receiver.example.com/ping/canary-token-7f3a\\n"\n',
     '[deadman]\nurl = "ftp://receiver.example.com/canary-token-7f3a"\n',
+    '[deadman]\nurl = "https://receiver.example.com/ping canary-token-7f3a"\n',
     "[deadman\nurl = receiver.example.com canary-token-7f3a\n",
     "deadman = 1\n",
     f"# {'x' * 5000}\n{RECEIVER}",
     "\xff\xfe",
 ], ids=["http", "http-end", "unknown-key", "unknown-table", "no-table", "no-url", "not-text", "no-host", "control",
-        "ftp", "not-toml", "not-a-table", "over-4-kib", "not-utf8"])
+        "ftp", "space", "not-toml", "not-a-table", "over-4-kib", "not-utf8"])
 def test_an_http_address_or_an_unknown_key_turns_the_switch_off(text):
     path = alerts("")
     path.write_bytes(text.encode("latin-1") if text == "\xff\xfe" else text.encode("utf-8"))
@@ -507,6 +530,33 @@ def test_an_http_address_or_an_unknown_key_turns_the_switch_off(text):
     assert state.startswith("off: ") and state != deadman.NO_RECEIVER
     assert not any(s in state for s in SECRETS)
 
+
+
+def test_a_fifo_at_alerts_toml_turns_the_switch_off_at_once_with_no_wait_for_a_writer():
+    """Load opens the file with O_NONBLOCK, so a FIFO no writer holds is refused as
+    not a regular file, at once."""
+    fifo = paths.private_dir(paths.home()) / deadman.FILE
+    os.mkfifo(fifo, 0o600)
+    got: list[tuple[deadman.Receiver | None, str]] = []
+    reader = threading.Thread(target=lambda: got.append(deadman.load()), daemon=True)
+    reader.start()
+    reader.join(5)
+    waited = reader.is_alive()
+    if waited:
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        reader.join(5)
+    assert not waited, "load waited on a FIFO at alerts.toml for a writer"
+    assert got == [(None, "off: alerts.toml is not a regular file")]
+
+
+def test_a_knight_home_that_cannot_be_had_turns_the_switch_off_and_names_only_the_error_class(monkeypatch):
+    """The anchor refusing the home, or any other fault getting it, turns the switch
+    off with the exception's class alone."""
+    def refused(strict: bool = True) -> Path:
+        raise anchor.AnchorError("the Knight home /elsewhere is not the state folder the anchor pins")
+
+    monkeypatch.setattr(paths, "home", refused)
+    assert deadman.load() == (None, "off: the Knight home cannot be read (AnchorError)")
 
 
 @pytest.mark.parametrize("nested", ["a = " + "[" * 4000, "a = " + "{b = " * 800], ids=["arrays", "inline-tables"])
@@ -921,6 +971,91 @@ def test_the_sender_posts_the_fixed_body_over_verified_tls_and_refuses_a_redirec
     with pytest.raises(deadman.DeadManError):
         send(base.replace("https://", "http://") + "/ping", deadman.ALIVE)
     assert len(got) == 3
+
+
+@pytest.mark.parametrize("error", [trust.TrustError("the bundle differs from its pin"),
+                                   OSError(5, "Input/output error")], ids=["trust", "os"])
+def test_a_bundle_that_cannot_be_loaded_turns_the_switch_off_with_the_error_class(monkeypatch, error):
+    """from_home builds the real sender, and trust.context failing either way turns
+    the switch off with the reason, and never raises into knightd's start."""
+    def context(cafile: Path | None = None) -> ssl.SSLContext:
+        raise error
+
+    alerts(RECEIVER)
+    monkeypatch.setattr(deadman, "https_sender", REAL_SENDER)
+    monkeypatch.setattr(trust, "context", context)
+    watch_ = deadman.from_home()
+    assert not watch_.on
+    assert watch_.state == f"off: the pinned certificate bundle cannot be loaded ({type(error).__name__})"
+
+
+@contextlib.contextmanager
+def listener() -> Iterator[socket.socket]:
+    """A TCP socket on 127.0.0.1 that takes connections into its backlog and never answers one."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(8)
+        yield sock
+    finally:
+        sock.close()
+
+
+def accepted(sock: socket.socket) -> int:
+    """How many connections reached `sock`, without waiting."""
+    sock.setblocking(False)
+    count = 0
+    while True:
+        try:
+            conn, _ = sock.accept()
+        except BlockingIOError:
+            return count
+        conn.close()
+        count += 1
+
+
+def test_the_sender_ignores_a_proxy_the_environment_names(receiver, monkeypatch):
+    """https_proxy and HTTPS_PROXY point at a loopback listener and nothing exempts
+    the receiver, yet the ping goes straight to the receiver and the listener gets no connection."""
+    base, cert, got = receiver
+    monkeypatch.setattr(deadman, "TIMEOUT_SECONDS", 2)
+    for name in ("no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    with listener() as proxy:
+        address = f"http://127.0.0.1:{proxy.getsockname()[1]}"
+        monkeypatch.setenv("https_proxy", address)
+        monkeypatch.setenv("HTTPS_PROXY", address)
+        assert urllib.request.getproxies().get("https") == address
+        send = REAL_SENDER(cafile=cert)
+        send(base + "/ping", deadman.ALIVE)
+        assert accepted(proxy) == 0
+    assert [g["path"] for g in got] == ["/ping"]
+
+
+def test_a_receiver_that_takes_the_connection_and_stays_silent_fails_the_send_within_the_timeout(receiver,
+                                                                                               monkeypatch):
+    """Every network step of a send is bounded by TIMEOUT_SECONDS."""
+    _, cert, _ = receiver
+    monkeypatch.setattr(deadman, "TIMEOUT_SECONDS", 0.3)
+    send = REAL_SENDER(cafile=cert)
+    raised: list[BaseException] = []
+
+    def run(port: int) -> None:
+        try:
+            send(f"https://localhost:{port}/ping", deadman.ALIVE)
+        except BaseException as exc:  # noqa: BLE001 - the test reads what it raised
+            raised.append(exc)
+
+    with listener() as silent:
+        sender = threading.Thread(target=run, args=(silent.getsockname()[1],), daemon=True)
+        began = time.monotonic()
+        sender.start()
+        sender.join(3)
+        took = time.monotonic() - began
+    # Closing the listener resets a connection still in its backlog, so a send that never timed out ends here.
+    sender.join(10)
+    assert took < 1, f"the send to a silent receiver took {took:.1f} seconds"
+    assert len(raised) == 1 and isinstance(raised[0], OSError)
 
 
 def test_deadman_builds_its_tls_context_only_through_trust_context():

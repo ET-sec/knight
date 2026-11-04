@@ -619,7 +619,13 @@ def held_one(signed: tuple[Path, Path], log: Path) -> None:
 
 
 def test_kill_9_of_a_real_knightd_stops_its_pings_within_one_interval(signed, tmp_path):
-    """Exit clause 1, the automatic half."""
+    """Exit clause 1, the automatic half.
+
+    Only the checks on the pings before the kill can fail: the gap checks, when a ping comes early, late or not at
+    all, and the check that the receiver was quiet up to the kill, when the last gap before it reached GRACE. The
+    checks after the kill cannot fail once the child is dead: a killed process sends nothing, and with every ping
+    before the kill, the last one is less than GRACE before `killed + 2 * INTERVAL` only if it came after the kill.
+    They state what the receiver sees, so a change to INTERVAL or GRACE that broke the clause would show there."""
     alerts_toml()
     log, out = tmp_path / "held.log", tmp_path / "child.out"
     with knightd_child("hold-ping", log, out) as child:
