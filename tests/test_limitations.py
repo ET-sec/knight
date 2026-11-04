@@ -625,6 +625,9 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
             ("A lane a decoy stopped reopens with the whole engagement",
              ("until the operator's `knight continue`", "across restarts", "every held lane of the engagement at once",
               "outside `knightd`", "`decoy_stop`"), "Slice 2.5"),
+            ("A call past its last stop check when a decoy stops its lane may still start its tool",
+             ("passed its last stop check before the stop", "add no window a single batch lacks",
+              "is not in that list and is not killed", "sweeps once", "No live test"), "Accepted"),
             ("An injection pause is held in memory", ("every other batch of that engagement",), "pull request 2"),
             ("`knight status` reads only files", ("`sched_unwritten`",), "pull request 2"),
             ("Admission checks only part of what a call needs", ("approval expiry",), "pull request 2")):
