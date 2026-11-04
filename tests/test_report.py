@@ -1193,6 +1193,8 @@ def test_sign_follows_the_scope_signer_policy(home, tmp_path, keys, monkeypatch,
 # --- the golden lab report pair ----------------------------------------------------------------------------------------
 
 GOLDEN = ROOT / "tests" / "fixtures" / "report"
+# Both tiers knight.report/1 renders for two chains: the bytes an older Knight rendered. They never move.
+MAIN_RENDERS = frozenset(f"report-1-{chain}-{tier}.md" for chain in ("one-entry", "three-entries") for tier in ("full", "sanitized"))
 NMAP_LAB = ROOT / "tests" / "fixtures" / "nmap" / "juice-shop.xml"
 NAABU_LAB = ROOT / "tests" / "fixtures" / "naabu" / "connect-scan.jsonl"
 
@@ -1217,16 +1219,41 @@ def held_clock(monkeypatch) -> None:
 
 
 def golden(name: str, raw: bytes) -> None:
-    """Compare `raw` with the committed golden file `name`, or write it when KNIGHT_PARITY_WRITE=1, as tests/parity.py does."""
+    """Compare `raw` with the committed golden file `name`, or write it when KNIGHT_PARITY_WRITE=1, as tests/parity.py does.
+    A knight.report/1 fixture in MAIN_RENDERS is compared even then and never written."""
     import parity
 
     path = GOLDEN / name
+    if name in MAIN_RENDERS:
+        assert raw == path.read_bytes(), f"{name} holds main's render of knight.report/1, which never moves, and the render now differs"
+        return
     if os.environ.get(parity.WRITE) == "1":
         if "CI" in os.environ:
             raise AssertionError(f"{parity.WRITE}=1 is refused while CI is set: a golden report is rewritten on a developer's machine and its diff reviewed")
         path.write_bytes(raw)
         return
     assert raw == path.read_bytes(), f"{name} differs from the report rendered now; rerun with {parity.WRITE}=1 and review the diff"
+
+
+def test_the_knight_report_1_fixtures_are_never_rewritten(tmp_path, monkeypatch):
+    # The four knight.report/1 fixtures hold main's renders, so KNIGHT_PARITY_WRITE=1 compares them and writes nothing,
+    # while it still writes any other golden.
+    import parity
+
+    for name in MAIN_RENDERS:
+        shutil.copyfile(GOLDEN / name, tmp_path / name)
+    (tmp_path / "golden-lab-full.md").write_bytes(b"old\n")
+    monkeypatch.setitem(globals(), "GOLDEN", tmp_path)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv(parity.WRITE, "1")
+    for name in MAIN_RENDERS:
+        kept = (tmp_path / name).read_bytes()
+        golden(name, kept)
+        with pytest.raises(AssertionError, match="main's render"):
+            golden(name, kept + b"moved\n")
+        assert (tmp_path / name).read_bytes() == kept, name
+    golden("golden-lab-full.md", b"new\n")
+    assert (tmp_path / "golden-lab-full.md").read_bytes() == b"new\n"
 
 
 def lab_engagement(signed, docker, monkeypatch) -> None:

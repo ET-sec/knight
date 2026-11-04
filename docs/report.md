@@ -47,6 +47,8 @@ The golden lab reports, `tests/fixtures/report/golden-lab-full.md` and `golden-l
 5. Review `git diff tests/fixtures/report/` against the changes the commit says it makes, and nothing else.
 6. Commit the pair with the code change. Never edit a golden by hand: the chain behind it is hash linked, so a hand edit cannot match a render.
 
+Four more fixtures in the same folder are compared by the `golden` helper in `tests/test_report.py` and are never regenerated: `report-1-one-entry-full.md`, `report-1-one-entry-sanitized.md`, `report-1-three-entries-full.md` and `report-1-three-entries-sanitized.md`. They hold the bytes main rendered for two chains before the `knight.report/2` renderer existed, which is what `knight.report/1` must still render, and they never move. It compares them even with `KNIGHT_PARITY_WRITE=1` set and never writes them, so a run with the variable over the whole file still leaves them as they are; a change that makes `knight.report/1` render other bytes fails their tests.
+
 ## Two tiers from one model
 
 `report.build` reads the chain once, up to the head, and makes one model: every line of the report with its values, each value keeping its kind (host, address, path, parameter, URL, free text). `report.sanitize` turns that model into the sanitized tier's model, line for line, so a claim has one id in both tiers.
