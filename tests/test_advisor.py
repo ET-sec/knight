@@ -554,10 +554,11 @@ def test_two_crawl_proposals_of_one_origin_are_one_proposal():
 
 def test_a_crawl_of_an_origin_whose_crawl_kept_failing_is_dropped():
     failed = [{"lane": "web", "tool": "scrapling", "target": "a.lab.test", "inputs": {"scheme": "http", "port": 8080, "max_pages": 50}, "failures": 2}]
-    v = advisor.view(recorded(["a.lab.test"], nodes=HTTP_3000, failed=failed))
+    # Built from a plan's recorded inputs the way consult and plan check build it, so the failed crawls reach the view only if they do there.
+    v = plan.advisor_view(recorded(["a.lab.test"], nodes=HTTP_3000, failed=failed))
     taken = advisor.intake(json.dumps(answer(crawl_job(8080, max_pages=7), crawl_job(8081))), v, plan.load_weights())
     assert [a["n"] for a in taken["accepted"]] == [2]
     assert taken["dropped"][0]["reasons"] == ["duplicate: proposal 1 repeats a crawl that failed 2 times"]
     # Once, it may still be proposed: the rule would plan it again too.
-    once = advisor.view(recorded(["a.lab.test"], nodes=HTTP_3000, failed=[dict(failed[0], failures=1)]))
+    once = plan.advisor_view(recorded(["a.lab.test"], nodes=HTTP_3000, failed=[dict(failed[0], failures=1)]))
     assert advisor.intake(json.dumps(answer(crawl_job(8080))), once, plan.load_weights())["dropped"] == []

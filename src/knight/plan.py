@@ -684,6 +684,17 @@ def _advisor_name(recorded: dict[str, Any]) -> str:
     return f"{rec.get('provider')}:{rec.get('model')}"
 
 
+def advisor_view(recorded: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
+    """The advisor's view of a plan's recorded inputs, before any proposal: built once here for asking the advisor, pricing its call and checking its reply.
+
+    It holds the failed crawls the rules read, so the advisor's crawl check
+    stops a crawl past the crawl cap just as rule web.first-crawl does.
+    """
+    from knight import advisor
+
+    return advisor.view({k: recorded[k] for k in ("scope", "graph", "done", "failed", "weights")} | {"advisor_proposals": []}, root)
+
+
 def _assemble(engagement: str, recorded: dict[str, Any]) -> dict[str, Any]:
     doc = {"format": FORMAT, "engagement": engagement, "rules": RULES, "advisor": _advisor_name(recorded), "inputs": _inputs(recorded), **compute(recorded)}
     return {**doc, "sha256": _hash(doc), "recorded": recorded}
@@ -1021,7 +1032,7 @@ def _advisor_replay(recorded: dict[str, Any]) -> list[str]:
     if not isinstance(text, str) or hashlib.sha256(text.encode("utf-8")).hexdigest() != rec.get("reply_sha256"):
         return ["the recorded advisor reply does not match its recorded sha256"]
     try:
-        v = advisor.view({k: recorded[k] for k in ("scope", "graph", "done", "weights")} | {"advisor_proposals": []})
+        v = advisor_view(recorded)
         again = advisor.intake(text, v, recorded["weights"])
     except Exception as exc:  # noqa: BLE001 - any failure to read the reply again is a reason the plan does not reproduce
         return [f"the recorded advisor reply cannot be read again: {type(exc).__name__}: {exc}"]
@@ -1110,7 +1121,7 @@ def _advisor_chain(entries: list[dict[str, Any]], recorded: dict[str, Any]) -> l
     from knight import advisor
 
     try:
-        now = advisor.prompt_hashes(advisor.view({k: recorded[k] for k in ("scope", "graph", "done", "weights")} | {"advisor_proposals": []}))
+        now = advisor.prompt_hashes(advisor_view(recorded))
     except Exception as exc:  # noqa: BLE001 - a prompt that cannot be built again is a reason the plan does not check out
         return [f"the plan's advisor prompt cannot be built again: {type(exc).__name__}: {exc}"]
     asked = call.get("data") or {}

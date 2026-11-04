@@ -177,7 +177,7 @@ def _model(doc: dict[str, Any], config: dict[str, Any], root: Path) -> dict[str,
 
     try:
         recorded = doc["recorded"]
-        prompt = advisor.messages(advisor.view({k: recorded[k] for k in ("scope", "graph", "done", "weights")} | {"advisor_proposals": []}, root))
+        prompt = advisor.messages(plan.advisor_view(recorded, root))
         size = sum(len(m["content"].encode("utf-8")) for m in prompt)
     except (advisor.AdvisorError, KeyError, TypeError):
         prompt, size = None, None

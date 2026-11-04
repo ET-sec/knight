@@ -22,6 +22,8 @@ from opabin import needs_opa
 
 from knight import advisor, audit, binding, cli, consult, decision, estimate, gate, notes, parse, plan, providers, records, run, scope
 from test_decision import docker, home  # noqa: F401 - fixtures
+from test_plan import scan as lab_scan
+from test_plan_web import failed_crawl
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -243,6 +245,69 @@ def test_a_proposal_repeating_an_earlier_one_is_dropped(tmp_path, keys):
     assert doc["recorded"]["advisor"]["dropped"][0]["reasons"] == ["duplicate: proposal 2 repeats proposal 1"]
 
 
+# --- the crawl cap holds for the advisor too ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "facts",
+    [
+        # Port 3000 open with no service named: no rule ever plans its crawl, so only the crawl cap stops the advisor's.
+        sweep,
+        # The frozen lab scan names HTTP on port 3000: rule web.first-crawl planned its crawl until the cap stopped it.
+        lambda: lab_scan("top1000"),
+    ],
+    ids=["naabu-sweep", "lab-nmap-scan"],
+)
+@needs_opa
+def test_an_advisor_crawl_of_an_origin_past_the_crawl_cap_is_dropped_and_the_plan_checks(tmp_path, keys, monkeypatch, capsys, facts):
+    facts()
+    failed_crawl()
+    failed_crawl(run_id="rf2")
+    views = []
+    real_view = advisor.view
+    monkeypatch.setattr(advisor, "view", lambda recorded, root=None: views.append(recorded.get("failed")) or real_view(recorded, root))
+    capped = job(lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "http", "port": 3000, "max_pages": 7}, why="3000 may serve a web app")
+    other = job(lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "https", "port": 8080}, why="8080 may serve a web app")
+    doc = make(tmp_path, keys, gemma_says(capped, other))
+    rec = doc["recorded"]
+    assert rec["failed"] == [{"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": {"max_pages": 50, "port": 3000, "scheme": "http"}, "failures": 2, "causes": ["tool_exit"]}]
+    # The advisor's crawl of the capped origin is dropped for the cap, whatever its page budget, and the other origin stands.
+    assert [d["reasons"] for d in rec["advisor"]["dropped"]] == [["duplicate: proposal 1 repeats a crawl that failed 2 times"]]
+    assert rec["advisor"]["accepted"] == [2]
+    assert [(c["inputs"]["scheme"], c["inputs"]["port"]) for c in advisor_candidates(doc)] == [("https", 8080)]
+    assert not [c for c in doc["candidates"] if c["tool"] == "scrapling" and c["inputs"]["port"] == 3000]
+    # Checking the plan reads the reply again from the same facts and drops the same proposal, with no model call.
+    path, _ = plan.write(doc)
+    decision.record_plan(doc, path.name, notes.for_plan(doc))
+    monkeypatch.setattr(providers, "send", no_model)
+    stored = records.read_plan(path)
+    assert plan.check(stored, keys[1]) == []
+    assert plan.against_chain(stored)["problems"] == []
+    assert cli.main(["plan", "--check", str(path), "--pub", str(keys[1])]) == 0
+    assert "reproduces" in capsys.readouterr().out
+    # Every view the advisor was built from, to ask it and to check its reply, held the failed crawls the rule saw.
+    assert len(views) >= 3 and all(f == rec["failed"] for f in views), views
+
+
+@needs_opa
+def test_an_advisor_plan_that_planned_a_crawl_past_the_cap_before_the_fix_does_not_check(tmp_path, keys, monkeypatch):
+    # LIMITATIONS.md says so; the plan is made with the view the advisor was asked from before the fix, which held no failed crawls.
+    gap = "An advisor plan made before the advisor read the failed crawls does not check"
+    assert sum(line.startswith(f"| {gap} |") for line in (ROOT / "LIMITATIONS.md").read_text().splitlines()) == 1
+    sweep()
+    failed_crawl()
+    failed_crawl(run_id="rf2")
+    real = plan.advisor_view
+    monkeypatch.setattr(plan, "advisor_view", lambda recorded, root=None: real({**recorded, "failed": []}, root))
+    capped = job(lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "http", "port": 3000}, why="3000 may serve a web app")
+    old = make(tmp_path, keys, gemma_says(capped))
+    assert [(c["inputs"]["scheme"], c["inputs"]["port"]) for c in advisor_candidates(old)] == [("http", 3000)]
+    monkeypatch.setattr(plan, "advisor_view", real)
+    monkeypatch.setattr(providers, "send", no_model)
+    problems = plan.check(old, keys[1])
+    assert any(p.startswith("the recorded advisor reply, read again, gives other proposals") for p in problems), problems
+
+
 @needs_opa
 def test_planted_text_the_model_follows_gives_no_candidate(tmp_path, keys):
     sweep()
@@ -434,7 +499,7 @@ def test_a_reply_written_in_after_the_call_fails_against_the_chain(tmp_path, key
     forged = copy.deepcopy(doc)
     text = json.dumps({"proposals": [job(inputs={"port_profile": "listed", "ports": [22]})]})
     forged["recorded"]["advisor"].update(reply=text, reply_sha256=consult._sha256(text))
-    forged["recorded"]["advisor_proposals"] = advisor.intake(text, advisor.view({k: doc["recorded"][k] for k in ("scope", "graph", "done", "weights")} | {"advisor_proposals": []}), doc["recorded"]["weights"])["accepted"]
+    forged["recorded"]["advisor_proposals"] = advisor.intake(text, plan.advisor_view(doc["recorded"]), doc["recorded"]["weights"])["accepted"]
     forged = {**forged, **plan._assemble("lab-001", forged["recorded"])}
     assert plan.check(forged, keys[1]) == []
     assert plan.against_chain(forged)["problems"] == ["the plan's advisor reply is not the one the audit chain recorded for its call"]

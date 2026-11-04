@@ -399,7 +399,7 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
     if why:
         return stop("key", why)
     try:
-        v = advisor.view({k: recorded[k] for k in ("scope", "graph", "done", "weights")} | {"advisor_proposals": []}, root)
+        v = plan.advisor_view(recorded, root)
         prompt = advisor.messages(v)
     except (advisor.AdvisorError, KeyError) as exc:
         return stop("view", f"the recorded inputs give no view for the advisor: {exc}")
