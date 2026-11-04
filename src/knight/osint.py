@@ -730,10 +730,12 @@ def execute(
     queue row holds (dispatch.execute_many `call_ids`). It must be 32 lowercase hex digits, else OsintError before any
     entry or lease. The call document never names it.
     `held`, when given, is the caller's hold, asked without waiting, as run.execute asks it: after the run and lane
-    stops once the gate passes the destination's name, and again once the rate wait ends, just before the lookup's
-    start entry, its first chain write of its own. A True answer ends the lookup there, with no query entry and no
-    start, in a Result marked `held_back`, which the dispatcher hands back. It is never asked once the start is
-    written: a hold that lands after it lets the fetch start (LIMITATIONS.md, Known gaps).
+    stops once the gate passes the destination's name, again once the images are ready, before the writer card and
+    the tool set, and again once the rate wait ends, just before the lookup's start entry, its first chain write of
+    its own. A True answer ends the lookup there, with no query entry and no start, in a Result marked `held_back`,
+    which the dispatcher hands back. It is never asked once the start is written: a hold that lands after it lets the
+    fetch start (LIMITATIONS.md, Known gaps). An RDAP redirect's second fetch asks it again as a lookup of its own; a
+    stop there cannot hand the lookup back, since its first fetch started, so that fetch is refused and recorded.
     """
     if call_id is None:
         call_id = secrets.token_hex(16)
@@ -1070,8 +1072,15 @@ def _execute(
             result.status, result.reasons, result.failure_class = "failed", [f"the registry redirected to {parse.clean(first['location'] or 'nowhere')}, which no bundled bootstrap file names"], failure.TOOL
             return result
         again = {k: call[k] for k in CALL_FIELDS}
-        # The next hop is a call of its own, checked like the first, and it follows the same run and lane stops.
-        return execute(again, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1, public_key=public_key)
+        # The next hop is a call of its own, checked like the first, and it follows the same run and lane stops and asks
+        # the caller's hold the same way.
+        hop = execute(again, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1, public_key=public_key, held=held)
+        if hop.held_back:
+            # The first fetch wrote its start and its query, so the lookup cannot go back to queued: the held hop is a
+            # refusal of its own, recorded, and the lookup finishes with it.
+            _query(again, call_id=call_id, sent=False, status="refused", reasons=[run.HELD_BEFORE_COMMIT], failure_class=failure.OPERATOR)
+            hop.held_back, hop.queries = False, 1
+        return hop
     return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result)
 
 

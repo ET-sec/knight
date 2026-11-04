@@ -98,12 +98,13 @@ every call does, and is refused when a decoy stopped its lane; only then
 does it ask `hold` again, whether or not it waited for the slot: False
 hands it back not run (`HeldBack`, recorded nowhere), so a hold that lands
 while `on_take` runs or while a call waits for its slot still stops it.
-Its lane then asks `hold` again, without waiting, at each of its checks up
-to the call's first chain write (run.execute and osint.execute `held`),
-after its own stops, and a stop there hands the call back the same way, so
-a hold that lands while the lane checks the call's image or waits for its
-source's rate stops it too. A hold that lands after that last ask lets the
-tool start.
+Its lane then asks `hold` again at each of its checks up to the call's
+first chain write (run.execute and osint.execute `held`), and a stop there
+hands the call back the same way, so a hold that lands while the lane checks
+the call's image or waits for its source's rate stops it too. A caller's
+hold must answer at once when a taken call asks it, as knightd's pump does,
+or the call waits there holding its target's slot. A hold that lands after
+that last ask lets the tool start.
 `on_take` is told the place of each call a worker takes, before the
 call's lane or run stop is read, and `on_result` is told each taken call's
 result once its lane stop and the pause count are done. A hook that raises

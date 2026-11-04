@@ -2860,3 +2860,42 @@ def test_a_hold_that_lands_while_the_lookup_waits_for_its_rate_hands_it_back_bef
     monkeypatch.setattr(osint, "wait_needed", lambda *a: [needed(*a), hold.arm()][0])
     _lookup_handed_back(go(box, call(), verified(signed), held=hold), box)
     assert hold.asked == 1
+
+
+def test_a_hold_that_lands_during_the_rate_wait_itself_hands_the_lookup_back(signed, box, monkeypatch):
+    # The lookup's last ask comes after the rate wait's sleep, so a hold that lands while it
+    # sleeps hands the lookup back.
+    allow_every_call(monkeypatch)
+    hold = Hold()
+    monkeypatch.setattr(osint, "wait_needed", lambda *a: 1.0)
+
+    class Sleeps(list):
+        def append(self, seconds):
+            super().append(seconds)
+            hold.arm()
+
+    box.sleeps = Sleeps()
+    _lookup_handed_back(go(box, call(), verified(signed), held=hold), box)
+    assert box.sleeps == [1.0] and hold.asked == 1
+
+
+def test_an_rdap_redirect_asks_the_callers_hold_again(signed, box, monkeypatch):
+    # The hop after a redirect is a fetch of its own, after a rate wait of its own, so it asks the
+    # caller's hold again before its start. The first fetch already wrote its start and its query, so a held hop is a
+    # recorded refusal and the lookup finishes; it never goes back to queued.
+    allow_every_call(monkeypatch)
+    box.outputs = [
+        envelope("ip 198.51.100.0/24", b"", status=302, location="https://rdap.db.ripe.net/ip/198.51.100.0/24"),
+        envelope("ip 198.51.100.0/24", fixture("rdap_ip_example.json")),
+    ]
+    result = go(box, call(tool="rdap", kind="ip_range", subject="198.51.100.0/24"), verified(signed), held=lambda: bool(box.cmds))
+    assert len(box.cmds) == 1, "the redirect hop's fetch started after the caller's hold said stop"
+    assert not result.held_back, "the first fetch ran, so the row must not go back to queued"
+    assert result.status == "refused" and result.reasons == [run.HELD_BEFORE_COMMIT], (result.status, result.reasons)
+    assert result.failure_class == failure.OPERATOR
+    entries = audit.read("lab-001")
+    started = [e for e in entries if e["kind"] == audit.CALL_STARTED]
+    queries = [e for e in entries if e["kind"] == osint.QUERY]
+    assert len(started) == 1, "the held hop wrote a start of its own"
+    assert queries and queries[-1]["data"]["sent"] is False, queries[-1:]
+    assert run.HELD_BEFORE_COMMIT in json.dumps(queries[-1]["data"]), queries[-1]

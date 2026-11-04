@@ -6801,3 +6801,23 @@ def test_a_hold_that_lands_once_a_name_off_the_lab_is_looked_up_hands_the_call_b
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=looked, held=hold)
     assert result.held_back and result.reasons == [run.HELD_BEFORE_COMMIT] and result.record is None, result.reasons
     assert hold.after == 1 and docker.calls == [] and _calls() == []
+
+
+def test_a_held_stop_whose_tool_guard_may_still_stand_is_recorded_unstopped(verified, home, monkeypatch):
+    # A hold that stops the call once its tool's guard is up hands the call back only when the
+    # guard is confirmed gone. A guard whose removal the daemon did not confirm may still stand under the name the
+    # call's next attempt would use, so the call is refused and recorded, as the name lookup's path records it.
+    fake = _held_scan(monkeypatch)
+    hold = Hold()
+
+    def armed(r):
+        if not r.resolving:
+            hold.arm()
+            fake.remove_fails = "the daemon stopped answering"
+
+    fake.on_guard_start = armed
+    result = run.execute(dict(SCAN), verified[0], verified[2], held=hold)
+    assert fake.tools == []
+    assert not result.held_back, "handed back with no record while its guard may still stand"
+    assert result.record is not None and "may not have been removed" in result.reasons[0], result.reasons
+    assert result.failure_class == failure.INFRA_TRANSIENT, result.failure_class

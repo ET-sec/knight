@@ -986,11 +986,12 @@ def execute(
     queue row holds (dispatch.execute_many `call_ids`). It must be 32 lowercase hex digits, else RunError before any
     entry or lease. The call document never names it.
     `held`, when given, is the caller's hold, asked without waiting (knightd's pump through dispatch.execute_many): True
-    when the caller has held the batch since it let this call go. It is asked after the halt and the run and lane
-    stops at every check before the commit, the pause check, the tool set, the check before the claim, every stop
-    asked before a guard starts and once it is up, and last as the commit begins, before the call's first chain write.
-    A True answer ends the call there, with no record and no chain entry, in a Result marked `held_back`, which the
-    dispatcher hands back. It is never asked once the commit is written: a hold that lands after it lets the tool
+    when the caller has held the batch since it let this call go. It is asked at every check before the commit, after
+    the halt and the run and lane stops wherever that check asks them: after the pause check, before the tool set, at
+    the check before the claim, at every stop asked before a guard starts and once it is up, and last as the commit
+    begins, before the call's first chain write. A True answer ends the call there, with no record and no chain entry,
+    in a Result marked `held_back`, which the dispatcher hands back, unless the tool's guard was up and its removal is
+    not confirmed: that call is refused and recorded, class infra_transient. It is never asked once the commit is written: a hold that lands after it lets the tool
     start (LIMITATIONS.md, Known gaps).
     """
     # The id of this attempt at the call, minted before any entry, so its commit, its outcome, its run record and its
@@ -1807,8 +1808,10 @@ def _execute(
         # A guard whose removal was not confirmed is named, as a stopped call names it.
         return halt(f"{said}: {outcome.stopped}" if outcome.unstopped else said, failure.POLICY, None)
     if outcome.stopped and held_said:
-        # The caller's hold said stop before the commit, which wrote nothing: the call is handed back.
-        return held_back()
+        # The caller's hold said stop before the commit, which wrote nothing: the call is handed back, once its guard is
+        # confirmed gone. A guard whose removal was not confirmed may still stand under the name the call's next attempt
+        # would use, so that call is refused and recorded, as the name lookup's path records it.
+        return refuse([outcome.stopped], failure.INFRA_TRANSIENT) if outcome.unstopped else held_back()
     if outcome.stopped:
         # A refusal the commit returned is the commit's, with its own class; any other is a stop.
         return refuse([outcome.stopped], commit_refused[0] if commit_refused else stop_class())

@@ -466,7 +466,8 @@ def test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured(monkeypa
     commit begins (run.execute) or once its rate wait ends (osint.execute), a pause that lands lets its tool start.
     Calls run through their real lanes on the fake daemon, so the window covers Knight's own work from that ask to the
     tool's start (the commit's append to the chain and its spend, the stop asked once more) and not the time Docker
-    takes to start a container. Each call's window runs from its last "go", stamped before its check, to its tool's
+    takes to start a container: the tool's for a call, and for a lookup its fetcher's guard and then its fetcher, with
+    the stop asked again between them. Each call's window runs from its last "go", stamped before its check, to its tool's
     start, and the longest of each lane goes in the test's report properties, with the load average it ran under."""
     fake = _real_lanes(monkeypatch)
     events: list[tuple[str, str, float]] = []
@@ -2107,3 +2108,31 @@ def test_a_loop_tokens_continue_is_refused_and_the_lane_stays_held(monkeypatch, 
     assert control.read_lanes(ENG).keys() == {"scout"}
     rows = by_id(stored())
     assert [rows[i].state for i in b] == ["refused", "done"]
+
+
+def test_each_go_carries_a_time_read_before_its_check(monkeypatch, signed):
+    # "go" names the time the pump read before it checked the hold, so a pause set while the
+    # check ran comes after it, and the 5000 call test's "no go at or after the pause" reads the check's own time.
+    stub(monkeypatch, Starts(asks=True))
+    checked = threading.local()
+    real = pump.Pump.held
+
+    def held(self, engagement):
+        checked.at = time.monotonic()
+        time.sleep(0.001)
+        return real(self, engagement)
+
+    monkeypatch.setattr(pump.Pump, "held", held)
+    late, goes = [], []
+
+    def note(kind, subject, at):
+        if kind == "go":
+            goes.append(subject)
+            if at > checked.at:
+                late.append((subject, at - checked.at))
+
+    with kf.running() as daemon:
+        daemon.pump.on_event = note
+        submitted(signed, [call(f"{n}.lab.test", rank=n + 1) for n in range(3)], workers=2)
+        wait_for(lambda: len(goes) >= 6 and settled(daemon)(), what="three calls let go twice each")
+    assert goes and late == [], late
