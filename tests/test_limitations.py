@@ -660,6 +660,10 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     assert "Spike P3" in closed and "removing the list is a required step of P3" in closed
     gap, effect, closed = _row_with(rows, "signs nothing")
     assert "SHA-256 the lock records" in effect and "digest" in effect and "Docker" in effect
+    # The Go build checks naabu's module against go.sum; the pinned database key waits for PR2.
+    for named in ("`go.sum`", "`-mod=readonly`", "checksum database's key", "not used yet"):
+        assert named in effect, named
+    assert "naabu's module against the Go checksum database" not in effect
     assert "pull request 2" in closed and "second source" in closed
     gap, effect, closed = _row_with(rows, "repository tier")
     assert "latest verified" in effect and "pull request 2" in closed and "GA-305b" in closed

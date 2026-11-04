@@ -8,7 +8,10 @@ until the milestone its catalog entry names. `knight tools build` builds the
 egress guard and every image of Knight's own a profile builds from a folder in
 this repository (images.py), so the first call does not wait for a build; a
 third-party tool's folder, one with a tool.lock, is built only by `knight tools
-install` (supply.install). `knight tools scan` scans those images (imagescan.py).
+install` (supply.install), and a call only asks the daemon for its tag's id and
+holds it against the manifest (images.ready). `knight tools scan` scans Knight's
+own images and each third-party image under the tag the manifest recorded, and
+passes over a third-party folder that is not installed (imagescan.py).
 """
 
 from __future__ import annotations

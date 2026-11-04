@@ -1,15 +1,19 @@
 """Images Knight builds from folders in this repository.
 
 A tool profile can name `build: <folder>` instead of a pinned image. Knight
-builds that folder with Docker the first time it is needed and tags it
+builds a folder of its own with Docker the first time it is needed and tags it
 `knight-<folder>:<hash>`, where the hash covers every file in the folder, so
 a changed Dockerfile, script or lock file always gives a new image and an old
 build is never reused by mistake. A third-party folder's tool.lock is
 replaced in the hashed and built context by the machine lock's row for its
 tool when the Knight home holds one (supply.effective_lock), so the hash and
 the image name the version installed on this machine. The folder pins its
-own base image by digest and its packages by hash; `knight tools build` builds every one ahead
-of time. The egress guard is built the same way. Each image is looked up and
+own base image by digest and its packages by hash. `knight tools build` builds
+Knight's own folders ahead of time; a third-party folder is built only by
+`knight tools install` (supply.install), and a call or a scan only asks the
+daemon for its tag's id and holds it against the manifest (`ready`,
+supply.installed_refusal). The egress guard is built the same way as Knight's
+own folders. Each image is looked up and
 built on the daemon the caller names (daemons.py), the one its containers
 will run on. A plain build never runs on knight-re, and no image is made
 there yet: `bake`, which has no caller until a later change wires one in,

@@ -45,10 +45,10 @@ on the issue (reopened or opened if needed, so a closed issue never reads as
 clean), and the run fails. The scan step has a time budget; a row it cannot
 start in time is an error too.
 
-OPA is the gate engine and is kept out of auto-update. When the OPA release
-src/knight/opa.py pins is older than the latest release the lookup found, the
-issue body opens with a heading that names both versions and says the bump is
-a pull request opened by hand.
+Open Policy Agent (OPA) is the gate engine and is kept out of auto-update.
+When the OPA release src/knight/opa.py pins is older than the latest release
+the lookup found, the issue body opens with a heading that names both versions
+and says the bump is a pull request opened by hand.
 
 "Newer" means a tag of the same shape as the pin: same prefix, same suffix,
 same number of version parts, so 3.12-slim-trixie is compared with
@@ -120,7 +120,7 @@ ALPINE_CDN = "https://dl-cdn.alpinelinux.org/alpine"
 ALPINE_REPOSITORIES = ("main", "community")
 ALPINE_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
 RELEASE_PAGES = 3  # of 100 releases each
-# OPA is the gate engine, so no update reaches it on its own. When the release Knight pins in
+# Open Policy Agent (OPA) is the gate engine, so no update reaches it on its own. When the release Knight pins in
 # src/knight/opa.py is older than the latest one the release lookup found, the issue opens with a heading that says
 # so, and the bump is a pull request opened by hand. The version is read as text, so the issue job runs without Knight.
 OPA_UPSTREAM = "open-policy-agent/opa"
