@@ -6651,3 +6651,20 @@ def test_tools_knight_cannot_name_refuse_only_a_call_that_runs_a_third_party_ima
         result = go()
         assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL, (result.status, result.reasons)
         assert "tools chain" in result.reasons[0] and len(docker.calls) == before
+
+
+def test_an_install_lock_planted_as_a_link_refuses_the_call_infra_fatal_and_runs_nothing(verified, home, docker, tmp_path):
+    # supply.call_hold opens install.lock with O_NOFOLLOW, so a link planted in its place raised
+    # ELOOP out of run.execute. It now refuses the call as infra_fatal, Knight's own state, which no run credential
+    # counts, before any entry, claim or container.
+    from knight import paths, supply
+
+    folder = paths.private_dir(supply.machine_lock_path().parent)
+    lock = folder / supply.INSTALL_LOCK
+    lock.unlink(missing_ok=True)
+    lock.symlink_to(tmp_path / "elsewhere")
+    before = _calls()
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert (result.status, result.failure_class) == ("refused", failure.INFRA_FATAL), result.reasons
+    assert f"the install lock {lock} cannot be opened" in result.reasons[0], result.reasons
+    assert _calls() == before and _claims() == [] and docker.calls == []

@@ -612,11 +612,16 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
     older folder or lock is not this install.
 
     A missing gpgv, a manifest Knight cannot read and an id that moved fail: an install cannot check nmap's signature,
-    and an image under an installed tag is not the one built. A tool not installed is a warning, as is a daemon that
-    does not answer; a tool whose trust row pins no identity and that is not exempt by name (supply.exempt) is named
-    as not installable yet.
+    and an image under an installed tag is not the one built. A tool not installed is a warning, as are a daemon that
+    does not answer and an install record left behind (supply.install_record_path), which names a pending install; a
+    tool whose trust row pins no identity and that is not exempt by name (supply.exempt) is named as not installable
+    yet.
     """
     failing, warning, notes = [], [], []
+    record = supply.install_record_path()
+    if os.path.lexists(record):
+        warning.append(f"an install was cut off, and its record {record} holds rows not yet written to the manifest "
+                       "and the machine lock; run knight tools install to settle it")
     if supply.gpgv_path() is None:
         failing.append(f"gpgv is not at any of {', '.join(supply.GPGV_PATHS)}, where knight tools install looks for it, "
                        "so it cannot check a release's signature; install GnuPG's gpgv")

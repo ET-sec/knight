@@ -1850,7 +1850,7 @@ def _live_credentials(entries: list[dict[str, Any]], now: datetime.datetime) -> 
 MANIFEST = "manifest.json"
 INSTALL_RECORD = "install.json"
 INSTALL_LOCK = "install.lock"
-STAGES = ("fetch", "verify", "build", "id", "record")
+STAGES = ("fetch", "verify", "build", "id", "record", "chain")
 MANIFEST_KEYS = ("tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built")
 IMAGE_TAG = re.compile(r"knight-[a-z0-9_-]+:(?P<short>[0-9a-f]{16})")
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
@@ -1984,6 +1984,16 @@ def _record(tool: str, row: ManifestRow, entry: dict[str, Any]) -> None:
     _write_both(made, rows)
 
 
+def _restore(made: dict[str, ManifestRow], rows: dict[str, dict[str, Any]]) -> None:
+    """Put the manifest and the machine lock back to `made` and `rows` as `_record` writes them, the record first, so a
+    reader sees the rows before the install or after it, whole, and never a mix."""
+    from knight import paths
+
+    record = {"manifest": {t: r.as_dict() for t, r in made.items()}, "lock": rows}
+    paths.replace_private(install_record_path(), canonical_lock_bytes(record))
+    _write_both(made, rows)
+
+
 def _settle() -> None:
     """Finish the writes of an install that was cut off, from its record; nothing when there is no record."""
     pending = _pending()
@@ -1997,15 +2007,13 @@ def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
     tool.
 
     A result is the manifest row with "status": "installed", or the tool, version, stage (one of STAGES) and reason
-    with "status": "failed" and "not_installable": True when the consent screen already said the install refuses it.
-    Raises ConsentError, having installed nothing, when another install or a call is running (`call_hold`),
-    `consented` refuses `entry`, a tool may be in use (`in_use`), or the checkout's trust table or catalog cannot be
-    read.
+    with "status": "failed" and "not_installable": True when the consent screen already said the install refuses it,
+    or with "status": "pending" when a record that failed could not be taken back (`_install_one`).
+    Raises ConsentError, having installed nothing, when the install lock cannot be opened, another install or a call
+    is running (`call_hold`), `consented` refuses `entry`, a tool may be in use (`in_use`), or the checkout's trust
+    table or catalog cannot be read.
     """
-    from knight import paths
-
-    folder = paths.private_dir(machine_lock_path().parent)
-    fd = os.open(folder / INSTALL_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = _open_install_lock(ConsentError)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2033,10 +2041,7 @@ def call_hold() -> Iterator[None]:
     """Hold INSTALL_LOCK shared for a call's whole run (run.execute): wait first while knight tools install holds it, so
     a call never reads a manifest an install is about to replace or runs an image it is building, and keep any install
     from starting until the call returns."""
-    from knight import paths
-
-    folder = paths.private_dir(machine_lock_path().parent)
-    fd = os.open(folder / INSTALL_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = _open_install_lock(HoldError)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH)
         yield
@@ -2044,17 +2049,66 @@ def call_hold() -> Iterator[None]:
         os.close(fd)
 
 
+class HoldError(Exception):
+    """The install lock a call holds cannot be opened (`call_hold`); run.execute refuses the call, infra_fatal."""
+
+
+def _open_install_lock(error: type[Exception]) -> int:
+    """INSTALL_LOCK opened, never through a link; raises `error` naming the file when it cannot be."""
+    from knight import paths
+
+    path = machine_lock_path().parent / INSTALL_LOCK
+    try:
+        folder = paths.private_dir(path.parent)
+        return os.open(folder / INSTALL_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise error(f"the install lock {path} cannot be opened: {exc}; it must be the file Knight made, not a link, "
+                    "so remove it and run the command again") from exc
+
+
 def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[str, TrustRow], repo: Path,
                  docker: Daemon, today: datetime.date | None) -> dict[str, Any]:
-    """Install one tool the consent lists; any failure is recorded and returned, and leaves its install as it was."""
-    from knight import daemons, images
+    """Install one tool the consent lists; any failure is returned, recorded in the tools chain when the chain takes
+    it, and leaves its install as it was: its manifest row, its machine lock row and the images on the daemon are what
+    they were before.
+
+    A record that fails once its first write is on disk is taken back before the failure is returned, and so is one
+    whose tool_installed entry the tools chain does not take, so no tool goes live that the chain does not hold.
+    Only when taking it back fails too, and the manifest no longer reads as it did, is the result "pending": the
+    install record names the rows the next install settles, and knight doctor names the record."""
+    from knight import audit, daemons, images
 
     tool, version = listed["tool"], listed["version"]
 
     def failed(stage: str, reason: str, not_installable: bool = False) -> dict[str, Any]:
         data = {"tool": tool, "version": version, "stage": stage, "reason": reason}
-        _tools_append(INSTALL_FAILED, data)
+        try:
+            _tools_append(INSTALL_FAILED, data)
+        except (audit.AuditError, OSError) as exc:
+            # The failure still stands, and the command still exits non-zero for it, whatever the screen said.
+            return {"status": "failed", "not_installable": False, **data,
+                    "reason": f"{reason}; the tools chain did not take the {INSTALL_FAILED} entry: {exc}"}
         return {"status": "failed", "not_installable": not_installable, **data}
+
+    def undone(stage: str, reason: str, before: tuple[dict[str, ManifestRow], dict[str, dict[str, Any]]] | None
+               ) -> dict[str, Any]:
+        """Take the record back to `before`, when one was being written, and fail at `stage`; pending when the record
+        cannot be taken back and the manifest and machine lock no longer read as `before`."""
+        if before is not None:
+            try:
+                _restore(*before)
+            except OSError as exc:
+                try:
+                    back = (manifest(), machine_lock()) == before
+                except (LockError, OSError):
+                    back = False
+                if not back:
+                    data = {"tool": tool, "version": version, "stage": stage,
+                            "reason": f"{reason}; taking the record back failed too ({exc}), so the install record "
+                                      f"{install_record_path()} or the manifest may hold {tool}'s new rows; run knight "
+                                      "doctor, then knight tools install again"}
+                    return {"status": "pending", "not_installable": False, **data}
+        return failed(stage, reason)
 
     row, name = rows.get(tool), folder_of.get(tool)
     if row is None or name is None:
@@ -2095,33 +2149,47 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
             return failed("verify", str(exc))
         except FetchError as exc:
             return failed("fetch", str(exc))
+        except OSError as exc:
+            # A folder, temp file or rename on this machine that failed while the artifacts were fetched and kept.
+            return failed("fetch", f"{tool}'s artifacts cannot be fetched and kept on this machine: {exc}")
     try:
         if context is None:
             context = images.source_sha256(name, repo, lock=lock)
         tag = images.ready(name, repo, daemon=docker, bound=images.build_ref(name, context), lock=lock,
                            artifacts=tuple(fetched), installing=True)
-    except (images.ImageError, daemons.DaemonError) as exc:
+    except (images.ImageError, daemons.DaemonError, OSError) as exc:
         return failed("build", str(exc))
     try:
         image = images.image_id(tag, daemon=docker)
-    except (images.ImageError, daemons.DaemonError) as exc:
+    except (images.ImageError, daemons.DaemonError, OSError) as exc:
         return failed("id", str(exc))
     if image is None:
         return failed("id", f"the Docker daemon {docker.name} has no image {tag} after it was built or found")
     made = ManifestRow(tool=tool, version=lock_entry["version"], lock_entry_sha256=lock_sha256(lock_entry),
                        context_sha256=context, tag=tag, image_id=image, docker={"name": docker.name, "host": docker.host},
                        built=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"))
+    before = None
     try:
-        held = manifest().get(tool)
+        rows_before, lock_before = manifest(), machine_lock()
+        held = rows_before.get(tool)
         if held is not None and held.as_dict() | {"built": made.built} == made.as_dict():
             # The same image, found on the daemon as it was installed: the row keeps the time it was built.
             made = held
-        if held != made or machine_lock().get(tool) != lock_entry:
+        if held != made or lock_before.get(tool) != lock_entry:
+            before = (rows_before, lock_before)
             _record(tool, made, lock_entry)
-    except (LockError, OSError) as exc:
-        # A manifest or machine lock Knight refuses, or a write that failed, fails this tool alone, as any stage does.
+    except LockError as exc:
+        # A manifest or machine lock Knight refuses fails this tool alone, before anything is written.
         return failed("record", f"{tool}'s image {tag} was built, and its install cannot be recorded: {exc}")
-    _tools_append(INSTALLED, made.as_dict() | ({"exempt": EXEMPT_BY_NAME} if exempt(row) else {}))
+    except OSError as exc:
+        # A write that failed: whatever reached the disk is taken back first.
+        return undone("record", f"{tool}'s image {tag} was built, and its install cannot be recorded: {exc}", before)
+    try:
+        # Chain before effect: the record is taken back unless the chain holds the install.
+        _tools_append(INSTALLED, made.as_dict() | ({"exempt": EXEMPT_BY_NAME} if exempt(row) else {}))
+    except (audit.AuditError, OSError) as exc:
+        return undone("chain", f"{tool}'s image {tag} was built and recorded, and the tools chain did not take its "
+                      f"{INSTALLED} entry, so its record is taken back: {exc}", before)
     return {"status": "installed", **made.as_dict()}
 
 

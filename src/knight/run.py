@@ -182,6 +182,7 @@ command of one call goes to the one daemon its backend names with `--host`
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import io
@@ -992,7 +993,14 @@ def execute(
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if dry_run or not isinstance(engagement, str) or not paths.safe_id(engagement):
         return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id)
-    with supply.call_hold(), reconcile.lease(engagement, call_id):
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(supply.call_hold())
+        except supply.HoldError as exc:
+            # An install lock Knight cannot open (a link planted in its place, ELOOP) is Knight's own state: nothing
+            # ran, nothing was written, and no run credential counts it.
+            return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_FATAL)
+        held.enter_context(reconcile.lease(engagement, call_id))
         return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id)
 
 

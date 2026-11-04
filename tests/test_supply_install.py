@@ -605,3 +605,174 @@ def test_a_manifest_knight_refuses_fails_each_tool_at_the_record_stage_and_the_i
     assert path.read_bytes() == good
     path.chmod(0o600)
     assert supply.machine_lock() == locked
+
+
+# --- install errors never crash and never go live unrecorded --------------------------
+
+
+def _reinstall_nmap(repo: Path) -> tuple[dict, dict]:
+    """Install every tool, then move nmap's folder so the next install builds and records nmap again; returns the
+    manifest and the machine lock as they were before that next install."""
+    install(repo)
+    (repo / "nmap" / "NOTE").write_text("a file the next build context holds\n", encoding="utf-8")
+    return supply.manifest(), supply.machine_lock()
+
+
+def _as_they_were(store, held: dict, locked: dict, images_before: dict) -> None:
+    assert supply.manifest() == held and supply.machine_lock() == locked
+    assert not os.path.lexists(supply.install_record_path())
+    for tag, (label, image) in images_before.items():
+        assert store.images[tag] == (label, image), tag
+
+
+def _enospc(name: str, times: int = 1):
+    """paths.replace_private as a stand-in that fails with ENOSPC the first `times` writes of the file `name`."""
+    import errno
+
+    real = paths.replace_private
+    left = [times]
+
+    def replace_private(path, data):
+        if Path(path).name == name and left[0] > 0:
+            left[0] -= 1
+            raise OSError(errno.ENOSPC, "No space left on device", str(path))
+        real(path, data)
+
+    return replace_private
+
+
+@pytest.mark.parametrize("name", ["install.json", "manifest.json", "lock.json"])
+def test_a_write_that_fails_on_a_full_disk_takes_the_record_back_and_fails_at_record(repo, store, monkeypatch, name):
+    # A replace that fails once install.json holds the new rows used to leave them there, so the
+    # manifest and the machine lock served an install that reported failure. The record is now taken back first: the
+    # tool fails at "record", its manifest row, machine lock row and image are as they were, and the next tools still
+    # install.
+    held, locked = _reinstall_nmap(repo)
+    images_before = dict(store.images)
+    monkeypatch.setattr(paths, "replace_private", _enospc(name))
+    found = install(repo)
+    refused = found["nmap"]
+    assert (refused["status"], refused["stage"]) == ("failed", "record"), refused
+    assert "No space left on device" in refused["reason"], refused["reason"]
+    _as_they_were(store, held, locked, images_before)
+    assert [e["data"]["stage"] for e in install_entries() if e["kind"] == supply.INSTALL_FAILED] == ["record"]
+    assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - {"nmap"}
+
+
+def test_a_record_that_cannot_be_taken_back_is_pending_and_doctor_names_it(repo, store, monkeypatch):
+    # When the manifest's replace fails and so does the write that would take the record back, the
+    # record holds nmap's new rows and the next install settles them: the tool is reported pending, not failed, the
+    # command exits non-zero, and knight doctor names the record.
+    from knight import doctor
+
+    held, locked = _reinstall_nmap(repo)
+    real = paths.replace_private
+    record_writes = []
+
+    def full(path, data):
+        if Path(path).name == "install.json":
+            record_writes.append(data)
+            if len(record_writes) > 1:
+                raise OSError(28, "No space left on device", str(path))
+        elif Path(path).name == "manifest.json":
+            raise OSError(28, "No space left on device", str(path))
+        real(path, data)
+
+    monkeypatch.setattr(paths, "replace_private", full)
+    found = install(repo)
+    assert found["nmap"]["status"] == "pending", found["nmap"]
+    assert str(supply.install_record_path()) in found["nmap"]["reason"], found["nmap"]["reason"]
+    assert os.path.lexists(supply.install_record_path())
+    assert supply.manifest()["nmap"] != held["nmap"]
+    monkeypatch.setattr(paths, "replace_private", real)
+    check = doctor.tools_installed(repo, daemons.lanes())
+    assert f"an install was cut off, and its record {supply.install_record_path()} holds rows" in check.detail, check
+
+
+@pytest.mark.parametrize("kind", [supply.INSTALLED, supply.INSTALL_FAILED])
+def test_a_tools_chain_that_cannot_take_an_entry_never_stops_the_install_or_leaves_a_tool_live(repo, store,
+                                                                                               monkeypatch, kind):
+    # An AuditError from the tools chain used to end the whole install, and at the installed entry
+    # it left a manifest row the chain did not hold. Chain before effect: a tool_installed entry the chain refuses
+    # takes the record back and fails the tool at "chain"; a tool_install_failed entry it refuses is reported with the
+    # failure. Either way the next tool is still tried, and nmap's rows and image are as they were.
+    from knight import audit
+
+    held, locked = _reinstall_nmap(repo)
+    images_before = dict(store.images)
+    before = len(install_entries())
+    if kind == supply.INSTALL_FAILED:
+        store.fail_build = "no network"
+    real = supply._tools_append
+
+    def refusing(entry_kind, data):
+        if entry_kind == kind and data["tool"] == "nmap":
+            raise audit.AuditError("the tools chain is locked by another process")
+        return real(entry_kind, data)
+
+    monkeypatch.setattr(supply, "_tools_append", refusing)
+    found = install(repo)
+    refused = found["nmap"]
+    assert refused["status"] == "failed" and refused["not_installable"] is False, refused
+    assert refused["stage"] == ("chain" if kind == supply.INSTALLED else "build"), refused
+    assert "the tools chain is locked by another process" in refused["reason"], refused["reason"]
+    _as_they_were(store, held, locked, images_before)
+    # The chain holds no entry it refused, and a tool_installed entry it refused is followed by nmap's failure.
+    taken = [(e["kind"], e["data"]["tool"]) for e in install_entries()[before:]]
+    nmap_failed = [(supply.INSTALL_FAILED, "nmap")] if kind == supply.INSTALLED else []
+    assert taken == nmap_failed + [(kind, t) for t in FOLDERS if t != "nmap"], taken
+    others = {t: r["status"] for t, r in found.items() if t != "nmap"}
+    assert others == dict.fromkeys(set(FOLDERS) - {"nmap"}, "failed" if kind == supply.INSTALL_FAILED else "installed")
+
+
+@pytest.mark.parametrize("where", ["private_dir", "mkstemp", "replace", "gpgv"])
+def test_an_os_error_while_nmap_is_kept_fails_it_at_fetch_and_the_install_goes_on(repo, store, monkeypatch, where):
+    # An OSError in the verified fetch (the artifacts folder, the temp file a body is written to,
+    # the rename that keeps an artifact, gpgv's own temp files) escaped as a traceback, with no tool_install_failed
+    # entry, and the tools after nmap were never tried. It now fails nmap at "fetch", and the rest install. The
+    # network is never reached: the signature and the body are stand-ins, and _verified does the rest.
+    import errno
+    import io
+    import tempfile
+
+    def broken(*args, **kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    def fetch(entry, row, *, today=None):
+        if row.tool != "nmap":
+            return keep()(entry, row, today=today)
+
+        def prepare():
+            folder = supply.artifact_path(entry["artifacts"][0]["sha256"]).parent
+            paths.private_dir(folder)
+            return folder
+
+        target = {"private_dir": (paths, "private_dir"), "mkstemp": (tempfile, "mkstemp"),
+                  "replace": (os, "replace"), "gpgv": (tempfile, "TemporaryDirectory")}[where]
+        with monkeypatch.context() as m:
+            m.setattr(supply, "gpgv_path", lambda: "/usr/bin/gpgv")
+            m.setattr(supply, "_download_bytes", lambda *a, **k: b"a detached signature")
+            m.setattr(supply, "_open", lambda *a, **k: io.BytesIO(BODY))
+            if where != "gpgv":
+                m.setattr(supply, "verify_openpgp", lambda signature, path, row: None)
+            m.setattr(*target, broken)
+            return supply._verified(entry["artifacts"], entry, row, prepare,
+                                    lambda artifact: supply.artifact_path(artifact["sha256"]))
+
+    monkeypatch.setattr(supply, "fetch", fetch)
+    found = install(repo)
+    refused = found["nmap"]
+    assert (refused["status"], refused["stage"]) == ("failed", "fetch"), refused
+    assert "Input/output error" in refused["reason"], refused["reason"]
+    assert "nmap" not in supply.manifest() and "nmap" not in supply.machine_lock()
+    assert [e["data"]["tool"] for e in install_entries() if e["kind"] == supply.INSTALL_FAILED] == ["nmap"]
+    assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - {"nmap"}
+
+
+def test_a_symlinked_install_lock_refuses_the_install_without_a_traceback(repo, store, tmp_path):
+    # os.open with O_NOFOLLOW raises ELOOP on a link planted as install.lock.
+    folder = paths.private_dir(supply.machine_lock_path().parent)
+    (folder / supply.INSTALL_LOCK).symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(supply.ConsentError, match="install lock"):
+        supply.install(consent(repo), repo, docker=daemons.lanes())
+    assert store.built() == [] and supply.manifest() == {}

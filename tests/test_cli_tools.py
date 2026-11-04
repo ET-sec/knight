@@ -197,3 +197,16 @@ def test_tools_scan_names_each_folder_it_did_not_scan_and_goes_on(monkeypatch, c
     out = capsys.readouterr().out.splitlines()
     assert out[0] == "nmap: not scanned: tool_not_installed: build folder nmap at 246e192e9c7e has no row in the manifest"
     assert out[1].startswith("guard: knight-guard:" + "c" * 16)
+
+
+def test_a_pending_tool_fails_the_command(monkeypatch, capsys, terminal, no_install):
+    # A tool whose record could not be taken back is pending, not failed: the command prints it as
+    # pending with its stage and reason and exits 1, beside a tool that installed.
+    pending = {"status": "pending", "not_installable": False, "tool": "naabu", "version": "2.7.0", "stage": "record",
+               "reason": "taking the record back failed too"}
+    answer(monkeypatch, "yes")
+    stand_in_install(monkeypatch, INSTALLED, pending)
+    assert cli.main(["tools", "install"]) == 1
+    out = capsys.readouterr().out
+    assert "naabu 2.7.0: pending, at the record stage: taking the record back failed too" in out
+    assert f"nmap 7.993: installed as knight-nmap:{'a' * 16}" in out

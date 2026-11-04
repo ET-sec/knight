@@ -1544,8 +1544,9 @@ def _tools_scan(args: argparse.Namespace) -> int:
 def _tools_install(args: argparse.Namespace) -> int:
     """Show the consent screen, record the answer in the tools chain, and on a yes install each tool (supply.install).
 
-    Exits 1 on a decline, or when a tool the screen did not already name as not installable failed; each failure is
-    printed with its stage and reason, and leaves that tool's previous install as it was."""
+    Exits 1 on a decline, when a tool the screen did not already name as not installable failed, or when one is
+    pending (its record could not be taken back); each is printed with its stage and reason, and a failure leaves that
+    tool's previous install as it was."""
     try:
         entry = supply.consent(at_terminal=_at_a_terminal(), confirm=_confirm, accept_lock=args.accept_lock, show=print)
         if entry["kind"] != supply.CONSENT:
@@ -1559,10 +1560,13 @@ def _tools_install(args: argparse.Namespace) -> int:
     for r in results:
         if r["status"] == "installed":
             print(f"{t(r['tool'])} {t(r['version'])}: installed as {t(r['tag'])}, image {t(r['image_id'][:19])}")
+        elif r["status"] == "pending":
+            print(f"{t(r['tool'])} {t(r['version'])}: pending, at the {r['stage']} stage: {t(r['reason'])}")
         else:
             print(f"{t(r['tool'])} {t(r['version'])}: not installed, at the {r['stage']} stage: {t(r['reason'])}")
     print(f"the image ids are recorded in {t(supply.manifest_path())}")
-    return 1 if any(r["status"] == "failed" and not r["not_installable"] for r in results) else 0
+    unsettled = (r["status"] == "pending" or (r["status"] == "failed" and not r["not_installable"]) for r in results)
+    return 1 if any(unsettled) else 0
 
 
 def _basis_label(basis: Any) -> str:
