@@ -451,6 +451,10 @@ func TestTheToolsStderrIsCopiedUpToItsCap(t *testing.T) {
 	if len(errs) != MaxStderr || !strings.HasPrefix(errs, "warn") {
 		t.Fatalf("stderr copy of %d bytes, want %d starting with warn", len(errs), MaxStderr)
 	}
+	// Every byte the tool wrote to stderr is counted, the dropped ones too.
+	if res.StderrBytes != MaxStderr+5004 {
+		t.Fatalf("stderr measured at %d bytes, want %d", res.StderrBytes, MaxStderr+5004)
+	}
 }
 
 func TestAnEscapedHolderOfStdoutDropsTheMemberAfterTheGrace(t *testing.T) {
@@ -463,5 +467,31 @@ func TestAnEscapedHolderOfStdoutDropsTheMemberAfterTheGrace(t *testing.T) {
 	}
 	if took > 3*time.Second {
 		t.Fatalf("the drain took %v", took)
+	}
+}
+
+// The wrapper sends an empty member with what it measured, so the run counts every byte it read from each pipe.
+func TestTheRunMeasuresWhatTheToolWroteToStdoutAndStderr(t *testing.T) {
+	cases := []struct {
+		script         string
+		output         string
+		stdout, stderr uint64
+		status         int32
+	}{
+		{"printf abc; printf 12345 >&2", "abc", 3, 5, 0},
+		{"true", "", 0, 0, 0},
+		{"printf warn >&2", "", 0, 4, 0},
+		{"exit 4", "", 0, 0, 4},
+	}
+	for _, c := range cases {
+		t.Run(c.script, func(t *testing.T) {
+			res, _, _ := run(t, shell(c.script, 1024, later()), beating(t, 20*time.Millisecond), 5*time.Second)
+			if res.Status != c.status || res.Cause != "" || string(res.Output) != c.output {
+				t.Fatalf("status %d cause %q output %q, want %d and %q", res.Status, res.Cause, res.Output, c.status, c.output)
+			}
+			if res.StdoutBytes != c.stdout || res.StderrBytes != c.stderr {
+				t.Fatalf("measured %d stdout and %d stderr bytes, want %d and %d", res.StdoutBytes, res.StderrBytes, c.stdout, c.stderr)
+			}
+		})
 	}
 }

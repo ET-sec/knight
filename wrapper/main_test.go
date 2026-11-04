@@ -139,21 +139,68 @@ func TestAToolsOutputIsWrittenAsFramesTheReaderAccepts(t *testing.T) {
 	}
 }
 
-func TestADroppedMemberIsDeclaredAndNeverSent(t *testing.T) {
+func TestAKilledToolsMemberIsDeclaredAndNeverSent(t *testing.T) {
 	prepared(t, nil)
-	head := header("/bin/sh", []string{"-c", "exit 4"}, time.Now().Add(time.Minute), "out", 1024)
+	head := header("/bin/sh", []string{"-c", "sleep 5"}, time.Now().Add(300*time.Millisecond), "out", 1024)
 	var out, errs bytes.Buffer
-	if code := run(beats(t, head), &out, &errs, nil, 5*time.Second); code != 4 {
-		t.Fatalf("exit %d, want 4", code)
+	if code := run(beats(t, head), &out, &errs, nil, 5*time.Second); code != 137 {
+		t.Fatalf("exit %d, want 137", code)
 	}
 	stream := out.Bytes()
-	if !bytes.HasSuffix(stream, []byte{frames.TypeFinal, 0, 0, 0, 4, 0, 0}) {
-		t.Fatalf("the stream does not end with a final frame of status 4 and count 0: % x", stream)
+	if !bytes.HasSuffix(stream, []byte{frames.TypeFinal, 0, 0, 0, 137, 0, 0}) {
+		t.Fatalf("the stream does not end with a final frame of status 137 and count 0: % x", stream)
 	}
 	_, err := frames.Read(bytes.NewReader(stream), map[string]uint64{"out": 1024}, func(frames.Member) error { return nil })
 	var fe *frames.Error
 	if !errors.As(err, &fe) || fe.Reason != "count" {
 		t.Fatalf("want the reader's count refusal for a member never sent, got %v", err)
+	}
+}
+
+// A tool that ended on its own and wrote nothing to stdout gets an empty frame with what the wrapper measured; the
+// reader accepts it only for a member the profile marks, and only when nothing was read and the tool exited 0.
+func TestAToolThatWritesNothingSendsAnEmptyFrameWithWhatWasMeasured(t *testing.T) {
+	cases := []struct {
+		script string
+		code   int
+		empty  string
+		check  string
+	}{
+		{"true", 0, "clean", ""},
+		{"echo warn >&2", 0, "spoke", ""},
+		{"exit 4", 4, "", "member 'out' is empty but the tool exited 4"},
+	}
+	for _, c := range cases {
+		t.Run(c.script, func(t *testing.T) {
+			prepared(t, nil)
+			head := header("/bin/sh", []string{"-c", c.script}, time.Now().Add(time.Minute), "out", 1024)
+			var out, errs bytes.Buffer
+			if code := run(beats(t, head), &out, &errs, nil, 5*time.Second); code != c.code {
+				t.Fatalf("exit %d, want %d", code, c.code)
+			}
+			var got []frames.Member
+			end, err := frames.ReadAllowing(bytes.NewReader(out.Bytes()), map[string]uint64{"out": 1024}, map[string]bool{"out": true},
+				func(m frames.Member) error {
+					got = append(got, m)
+					return nil
+				})
+			if c.check != "" {
+				var fe *frames.Error
+				if !errors.As(err, &fe) || fe.Reason != "empty" || !strings.Contains(err.Error(), c.check) {
+					t.Fatalf("want empty with %q, got %v", c.check, err)
+				}
+				return
+			}
+			if err != nil || end.Status != 0 || len(got) != 1 || got[0].Empty != c.empty || len(got[0].Data) != 0 {
+				t.Fatalf("want one %s empty member and status 0, got %v %+v %d", c.empty, err, got, end.Status)
+			}
+			// The same stream is refused for a member the profile does not mark.
+			_, err = frames.Read(bytes.NewReader(out.Bytes()), map[string]uint64{"out": 1024}, func(frames.Member) error { return nil })
+			var fe *frames.Error
+			if !errors.As(err, &fe) || fe.Reason != "empty" {
+				t.Fatalf("an unmarked member's empty frame must be refused as empty, got %v", err)
+			}
+		})
 	}
 }
 

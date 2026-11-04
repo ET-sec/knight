@@ -29,8 +29,16 @@ var goldenRows = []string{
 	"count_zero.bin",
 	"duplicate_decl.bin",
 	"duplicate_member.bin",
+	"empty_exit_nonzero.bin",
+	"empty_in_v1.bin",
+	"empty_not_marked.bin",
+	"empty_ok.bin",
+	"empty_spoke.bin",
+	"empty_stdout_read.bin",
+	"empty_truncated.bin",
 	"extra_member.bin",
 	"good.bin",
+	"good_v2.bin",
 	"name_control.bin",
 	"name_empty_header.bin",
 	"name_empty_member.bin",
@@ -57,15 +65,19 @@ var goldenRows = []string{
 // goodBodies holds the bodies of the vectors that read cleanly, in the order they were written, so the writer can
 // be held to their bytes. Each body is checked against the SHA-256 and size manifest.json gives.
 var goodBodies = map[string][]Body{
-	"good.bin":             {{"alpha", []byte("first body")}, {"beta", []byte("second body, a little longer")}},
-	"status_01020304.bin":  {{"alpha", []byte("first body")}},
-	"status_minus_two.bin": {{"alpha", []byte("first body")}},
+	"good.bin":             {{Name: "alpha", Data: []byte("first body")}, {Name: "beta", Data: []byte("second body, a little longer")}},
+	"status_01020304.bin":  {{Name: "alpha", Data: []byte("first body")}},
+	"status_minus_two.bin": {{Name: "alpha", Data: []byte("first body")}},
+	"good_v2.bin":          {{Name: "alpha", Data: []byte("first body")}},
+	"empty_ok.bin":         {{Name: "alpha", Empty: &Measured{}}},
+	"empty_spoke.bin":      {{Name: "alpha", Empty: &Measured{Stderr: 12}}},
 }
 
 type wantMember struct {
 	Name   string `json:"name"`
 	SHA256 string `json:"sha256"`
 	Size   int    `json:"size"`
+	Empty  string `json:"empty"`
 }
 
 type vector struct {
@@ -74,6 +86,17 @@ type vector struct {
 	Reason   string            `json:"reason"`
 	Members  []wantMember      `json:"members"`
 	Status   *int32            `json:"status"`
+	// MayBeEmpty names the members the profile marks may-be-empty, the only ones an empty frame may carry.
+	MayBeEmpty []string `json:"may_be_empty"`
+}
+
+// marked is the set of names a vector marks may-be-empty.
+func (v vector) marked() map[string]bool {
+	out := map[string]bool{}
+	for _, name := range v.MayBeEmpty {
+		out[name] = true
+	}
+	return out
 }
 
 func loadVectors(t *testing.T) map[string]vector {
@@ -100,8 +123,13 @@ func readVector(t *testing.T, name string) []byte {
 
 // readAll runs Read over data and collects every member it hands back.
 func readAll(r io.Reader, manifest map[string]uint64) ([]Member, End, error) {
+	return readMarked(r, manifest, nil)
+}
+
+// readMarked runs ReadAllowing with the names marked may-be-empty and collects every member it hands back.
+func readMarked(r io.Reader, manifest map[string]uint64, mayBeEmpty map[string]bool) ([]Member, End, error) {
 	var got []Member
-	end, err := Read(r, manifest, func(m Member) error {
+	end, err := ReadAllowing(r, manifest, mayBeEmpty, func(m Member) error {
 		got = append(got, m)
 		return nil
 	})
@@ -165,7 +193,7 @@ func TestEveryGoldenVectorReadsAsItsManifest(t *testing.T) {
 	for _, name := range goldenRows {
 		v := doc[name]
 		t.Run(name, func(t *testing.T) {
-			members, end, err := readAll(bytes.NewReader(readVector(t, name)), v.Manifest)
+			members, end, err := readMarked(bytes.NewReader(readVector(t, name)), v.Manifest, v.marked())
 			if v.Reason != "" {
 				var fe *Error
 				if !errors.As(err, &fe) {
@@ -193,7 +221,7 @@ func TestEveryGoldenVectorReadsAsItsManifest(t *testing.T) {
 			}
 			got := make([]wantMember, len(members))
 			for i, m := range members {
-				got[i] = wantMember{m.Name, m.SHA256, len(m.Data)}
+				got[i] = wantMember{m.Name, m.SHA256, len(m.Data), m.Empty}
 				sum := sha256.Sum256(m.Data)
 				if hex.EncodeToString(sum[:]) != m.SHA256 {
 					t.Errorf("member %s carries a hash that is not its body's", m.Name)
@@ -226,11 +254,12 @@ func TestTheWriterReproducesTheGoodVectors(t *testing.T) {
 					t.Fatalf("body %d of goodBodies is not the member manifest.json describes", i)
 				}
 			}
+			// The vector's magic names the version to write.
+			want := readVector(t, name)
 			var out bytes.Buffer
-			if err := Write(&out, bodies, *v.Status, v.Manifest); err != nil {
+			if err := WriteVersion(&out, string(want[:4]), bodies, *v.Status, v.Manifest); err != nil {
 				t.Fatalf("write: %v", err)
 			}
-			want := readVector(t, name)
 			if !bytes.Equal(out.Bytes(), want) {
 				t.Fatalf("the writer's bytes differ from %s\n got %x\nwant %x", name, out.Bytes(), want)
 			}
@@ -241,7 +270,7 @@ func TestTheWriterReproducesTheGoodVectors(t *testing.T) {
 func TestTheWriterDefaultsEachCapToItsBodyLength(t *testing.T) {
 	var out bytes.Buffer
 	body := []byte("first body")
-	if err := Write(&out, []Body{{"alpha", body}}, 0, nil); err != nil {
+	if err := Write(&out, []Body{{Name: "alpha", Data: body}}, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 	members, _, err := readAll(bytes.NewReader(out.Bytes()), map[string]uint64{"alpha": uint64(len(body))})
@@ -257,8 +286,8 @@ func TestTheWriterDefaultsEachCapToItsBodyLength(t *testing.T) {
 
 func TestTheWriterRefusesWhatTheFormatCannotCarry(t *testing.T) {
 	cases := map[string][]Body{
-		"a name that is not ASCII": {{"\u00e9", []byte("x")}},
-		"a name of 256 bytes":      {{strings.Repeat("a", 256), []byte("x")}},
+		"a name that is not ASCII": {{Name: "\u00e9", Data: []byte("x")}},
+		"a name of 256 bytes":      {{Name: strings.Repeat("a", 256), Data: []byte("x")}},
 		"more members than 65535":  make([]Body, 65536),
 	}
 	for what, members := range cases {
@@ -335,7 +364,7 @@ func TestADeclaredBodyIsReadAsItArrivesAndNeverAllocatedAhead(t *testing.T) {
 func TestNoReadAsksForMoreThanOneChunk(t *testing.T) {
 	big := bytes.Repeat([]byte("knight"), (3*Chunk)/6+11)
 	var out bytes.Buffer
-	if err := Write(&out, []Body{{"big.bin", big}, {"small", []byte("x")}}, 3, nil); err != nil {
+	if err := Write(&out, []Body{{Name: "big.bin", Data: big}, {Name: "small", Data: []byte("x")}}, 3, nil); err != nil {
 		t.Fatal(err)
 	}
 	c := &counter{r: bytes.NewReader(out.Bytes())}
@@ -467,7 +496,7 @@ func TestEachCheckRunsInThePythonReadersOrder(t *testing.T) {
 		{"a missing member with a byte after the final frame",
 			slices.Concat(header(entry{"alpha", 16}, entry{"beta", 16}), member("alpha", 1, []byte("x")), final(1), []byte{0}), "count"},
 		{"an unknown frame type at the end of a header",
-			slices.Concat(header(entry{"alpha", 16}), []byte{0x03}), "header"},
+			slices.Concat(header(entry{"alpha", 16}), []byte{0x04}), "header"},
 		{"a header cut inside its count", []byte(Magic + "\x00"), "header"},
 		{"a stream that ends after the header", header(entry{"alpha", 16}), "truncated"},
 	}
@@ -511,8 +540,9 @@ func FuzzRead(f *testing.F) {
 		f.Add(data)
 	}
 	manifest := map[string]uint64{"alpha": 1024, "beta": 1024}
+	marked := map[string]bool{"alpha": true}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		members, end, err := readAll(bytes.NewReader(data), manifest)
+		members, end, err := readMarked(bytes.NewReader(data), manifest, marked)
 		if err != nil {
 			var fe *Error
 			if !errors.As(err, &fe) || !slices.Contains(Reasons, fe.Reason) {
@@ -525,21 +555,27 @@ func FuzzRead(f *testing.F) {
 		}
 		bodies := make([]Body, len(members))
 		for i, m := range members {
-			if uint64(len(m.Data)) > manifest[m.Name] || len(m.Data) == 0 {
-				t.Fatalf("an accepted member of %d bytes", len(m.Data))
+			if uint64(len(m.Data)) > manifest[m.Name] || (len(m.Data) == 0) != (m.Empty != "") || (m.Empty != "" && !marked[m.Name]) {
+				t.Fatalf("an accepted member %s of %d bytes, empty %q", m.Name, len(m.Data), m.Empty)
 			}
-			bodies[i] = Body{m.Name, m.Data}
+			bodies[i] = Body{Name: m.Name, Data: m.Data}
+			if m.Empty != "" {
+				bodies[i].Empty = &Measured{}
+				if m.Empty == "spoke" {
+					bodies[i].Empty.Stderr = 1
+				}
+			}
 		}
 		var out bytes.Buffer
 		if err := Write(&out, bodies, end.Status, nil); err != nil {
 			t.Fatalf("write back: %v", err)
 		}
-		again, end2, err := readAll(bytes.NewReader(out.Bytes()), manifest)
+		again, end2, err := readMarked(bytes.NewReader(out.Bytes()), manifest, marked)
 		if err != nil || end2 != end || len(again) != len(members) {
 			t.Fatalf("the written stream does not read back: %v", err)
 		}
 		for i := range again {
-			if again[i].Name != members[i].Name || !bytes.Equal(again[i].Data, members[i].Data) {
+			if again[i].Name != members[i].Name || !bytes.Equal(again[i].Data, members[i].Data) || again[i].Empty != members[i].Empty {
 				t.Fatalf("member %d changed on the round trip", i)
 			}
 		}
@@ -549,20 +585,25 @@ func FuzzRead(f *testing.F) {
 func TestWriteDeclaredReproducesAMemberThatIsNeverSent(t *testing.T) {
 	var out bytes.Buffer
 	declared := []Declared{{"alpha", 1024}, {"beta", 1024}}
-	if err := WriteDeclared(&out, declared, []Body{{"alpha", []byte("first body")}}, 0); err != nil {
+	if err := WriteDeclared(&out, declared, []Body{{Name: "alpha", Data: []byte("first body")}}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(out.Bytes(), readVector(t, "never_sent.bin")) {
-		t.Fatalf("WriteDeclared does not reproduce never_sent.bin:\n% x", out.Bytes())
+	// never_sent.bin is a version 1 vector and WriteDeclared sends version 2, so the bytes after the magic are compared.
+	want := readVector(t, "never_sent.bin")
+	if got := out.Bytes(); string(got[:4]) != Magic || !bytes.Equal(got[4:], want[4:]) {
+		t.Fatalf("WriteDeclared does not reproduce never_sent.bin past its magic:\n% x", got)
 	}
 }
 
 func TestWriteDeclaredRefusesABodyItDidNotDeclareOrOverItsCap(t *testing.T) {
 	cases := map[string][]Body{
-		"undeclared": {{"gamma", []byte("x")}},
-		"oversize":   {{"alpha", []byte("too long")}},
-		"twice":      {{"alpha", []byte("a")}, {"alpha", []byte("b")}},
-		"empty":      {{"alpha", nil}},
+		"undeclared":              {{Name: "gamma", Data: []byte("x")}},
+		"oversize":                {{Name: "alpha", Data: []byte("too long")}},
+		"twice":                   {{Name: "alpha", Data: []byte("a")}, {Name: "alpha", Data: []byte("b")}},
+		"empty":                   {{Name: "alpha"}},
+		"twice, the second empty": {{Name: "alpha", Data: []byte("a")}, {Name: "alpha", Empty: &Measured{}}},
+		"undeclared and empty":    {{Name: "gamma", Empty: &Measured{}}},
+		"a body and a measure":    {{Name: "alpha", Data: []byte("a"), Empty: &Measured{}}},
 	}
 	for name, members := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -583,6 +624,134 @@ func TestCheckNameIsTheReadersNameRule(t *testing.T) {
 		var fe *Error
 		if ok != (err == nil) || (err != nil && (!errors.As(err, &fe) || fe.Reason != "name")) {
 			t.Errorf("CheckName(%q) = %v, want ok %v", raw, err, ok)
+		}
+	}
+}
+
+// empty builds an empty member frame by hand, as tests/test_frames.py _empty does: the type, the name, then the
+// stdout bytes read, the tool's exit and the stderr bytes the wrapper measured.
+func empty(name string, stdout uint64, exit int32, stderr uint64) []byte {
+	out := []byte{TypeEmpty, byte(len(name))}
+	out = append(out, name...)
+	out = append(out, capOf(stdout)...)
+	out = append(out, capOf(uint64(uint32(exit)))[4:]...)
+	return append(out, capOf(stderr)...)
+}
+
+func TestTheFormatIsVersion2AndAVersion1StreamStillReads(t *testing.T) {
+	if Magic != "KNF2" || MagicV1 != "KNF1" {
+		t.Fatalf("magic %q and %q, want KNF2 and KNF1", Magic, MagicV1)
+	}
+	var out bytes.Buffer
+	if err := Write(&out, []Body{{Name: "alpha", Data: []byte("x")}}, 0, nil); err != nil || !bytes.HasPrefix(out.Bytes(), []byte("KNF2")) {
+		t.Fatalf("Write must send version 2: %v % x", err, out.Bytes())
+	}
+	members, _, err := readAll(bytes.NewReader(readVector(t, "good.bin")), map[string]uint64{"alpha": 1024, "beta": 1024})
+	if err != nil || len(members) != 2 {
+		t.Fatalf("a version 1 stream must still read: %v", err)
+	}
+	old := slices.Concat([]byte(MagicV1), header(entry{"alpha", 64})[4:], empty("alpha", 0, 0, 0), final(1))
+	_, _, err = readMarked(bytes.NewReader(old), map[string]uint64{"alpha": 64}, map[string]bool{"alpha": true})
+	var fe *Error
+	if !errors.As(err, &fe) || fe.Reason != "header" || !strings.Contains(err.Error(), "unknown frame type byte 0x03") {
+		t.Fatalf("an empty frame in version 1 is an unknown type, got %v", err)
+	}
+	if err := WriteVersion(io.Discard, MagicV1, []Body{{Name: "alpha", Empty: &Measured{}}}, 0, nil); err == nil || !strings.Contains(err.Error(), "version 1") {
+		t.Fatalf("version 1 has no empty frame, so writing one must fail: %v", err)
+	}
+	if err := WriteVersion(io.Discard, "KNF3", []Body{{Name: "alpha", Data: []byte("x")}}, 0, nil); err == nil {
+		t.Fatal("WriteVersion wrote a magic the reader refuses")
+	}
+}
+
+func TestAnEmptyMemberIsAcceptedOnlyWhenMarkedAndMeasuredAsNothingReadAndExit0(t *testing.T) {
+	manifest := map[string]uint64{"alpha": 64, "beta": 64}
+	head := header(entry{"alpha", 64}, entry{"beta", 64})
+	tail := slices.Concat(member("beta", 1, []byte("x")), final(2))
+	marked := map[string]bool{"alpha": true}
+	members, _, err := readMarked(bytes.NewReader(slices.Concat(head, empty("alpha", 0, 0, 0), tail)), manifest, marked)
+	sum := sha256.Sum256(nil)
+	if err != nil || len(members) != 2 || members[0].Empty != "clean" || len(members[0].Data) != 0 ||
+		members[0].SHA256 != hex.EncodeToString(sum[:]) || members[1].Empty != "" {
+		t.Fatalf("a marked empty member measured clean: %v %+v", err, members)
+	}
+	cases := []struct {
+		what   string
+		frame  []byte
+		marked map[string]bool
+		check  string
+	}{
+		{"not marked", empty("alpha", 0, 0, 0), nil, "may not be empty"},
+		{"another member marked", empty("alpha", 0, 0, 0), map[string]bool{"beta": true}, "may not be empty"},
+		{"a byte read from stdout", empty("alpha", 1, 0, 0), marked, "1 bytes were read"},
+		{"exit 1", empty("alpha", 0, 1, 0), marked, "exited 1"},
+		{"exit -9", empty("alpha", 0, -9, 0), marked, "exited -9"},
+		{"a zero length body frame", member("alpha", 0, nil), marked, "zero length body"},
+	}
+	for _, c := range cases {
+		_, _, err := readMarked(bytes.NewReader(slices.Concat(head, c.frame, tail)), manifest, c.marked)
+		var fe *Error
+		if !errors.As(err, &fe) || fe.Reason != "empty" || !strings.Contains(err.Error(), c.check) {
+			t.Errorf("%s: want empty with %q, got %v", c.what, c.check, err)
+		}
+	}
+	spoke, _, err := readMarked(bytes.NewReader(slices.Concat(header(entry{"alpha", 64}), empty("alpha", 0, 0, 1), final(1))),
+		map[string]uint64{"alpha": 64}, marked)
+	if err != nil || len(spoke) != 1 || spoke[0].Empty != "spoke" {
+		t.Fatalf("an empty member whose tool wrote to stderr reads as spoke: %v %+v", err, spoke)
+	}
+}
+
+func TestAnEmptyFrameIsCheckedInTheMemberFramesOrder(t *testing.T) {
+	one := header(entry{"alpha", 64})
+	both := map[string]bool{"alpha": true, "beta": true}
+	cases := []struct {
+		what     string
+		stream   []byte
+		manifest map[string]uint64
+		marked   map[string]bool
+		want     string
+	}{
+		{"past the declared count with a bad name", slices.Concat(one, member("alpha", 1, []byte("x")), empty("Bad", 0, 0, 0)),
+			map[string]uint64{"alpha": 64}, nil, "extra"},
+		{"a bad name with a byte read", slices.Concat(one, empty("Bad", 1, 0, 0)), map[string]uint64{"alpha": 64}, nil, "name"},
+		{"undeclared with a byte read", slices.Concat(one, empty("beta", 1, 0, 0)), map[string]uint64{"alpha": 64, "beta": 64}, nil, "undeclared"},
+		{"sent twice", slices.Concat(header(entry{"alpha", 64}, entry{"beta", 64}), empty("alpha", 0, 0, 0), empty("alpha", 0, 0, 0)),
+			map[string]uint64{"alpha": 64, "beta": 64}, both, "duplicate"},
+		{"sent twice, unmarked, with a byte read", slices.Concat(header(entry{"alpha", 64}, entry{"beta", 64}), member("alpha", 1, []byte("x")), empty("alpha", 1, 0, 0)),
+			map[string]uint64{"alpha": 64, "beta": 64}, nil, "duplicate"},
+		{"a measurement cut short", slices.Concat(one, empty("alpha", 1, 0, 0)[:26]), map[string]uint64{"alpha": 64}, nil, "truncated"},
+		{"a type byte past 0x03", slices.Concat(one, []byte{0x04}), map[string]uint64{"alpha": 64}, nil, "header"},
+	}
+	for _, c := range cases {
+		_, _, err := readMarked(bytes.NewReader(c.stream), c.manifest, c.marked)
+		var fe *Error
+		if !errors.As(err, &fe) || fe.Reason != c.want {
+			t.Errorf("%s: want %q, got %v", c.what, c.want, err)
+		}
+	}
+}
+
+func TestWriteDeclaredSendsTheEmptyMemberAsMeasured(t *testing.T) {
+	// The wrapper sends what it measured; the reader, which holds the profile's marks, decides.
+	cases := []struct {
+		vector string
+		empty  Measured
+		status int32
+	}{
+		{"empty_ok.bin", Measured{}, 0},
+		{"empty_spoke.bin", Measured{Stderr: 12}, 0},
+		{"empty_stdout_read.bin", Measured{Stdout: 5}, 0},
+		{"empty_exit_nonzero.bin", Measured{Exit: 3}, 3},
+	}
+	for _, c := range cases {
+		var out bytes.Buffer
+		measured := c.empty
+		if err := WriteDeclared(&out, []Declared{{"alpha", 1024}}, []Body{{Name: "alpha", Empty: &measured}}, c.status); err != nil {
+			t.Fatalf("%s: %v", c.vector, err)
+		}
+		if !bytes.Equal(out.Bytes(), readVector(t, c.vector)) {
+			t.Errorf("WriteDeclared does not reproduce %s:\n% x", c.vector, out.Bytes())
 		}
 	}
 }

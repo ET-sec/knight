@@ -644,7 +644,8 @@ FRAME_CORRUPTIONS: dict[str, Callable[[list[tuple[str, bytes]], dict[str, int] |
     "overflow_cap": _corrupt(lambda h, p, f: [_whole(_set_u64(h, 7 + h[6], U64_MAX), p, f)]),
     "trailing": _corrupt(lambda h, p, f: [_whole(h, p, f) + b"\x00"]),
     "final_count": _corrupt(lambda h, p, f: [_whole(h, p, f[:-2] + (int.from_bytes(f[-2:], "big") + 1).to_bytes(2, "big"))]),
-    "frame_type": _corrupt(lambda h, p, f: [_whole(h, [b"\x03" + p[0][1:], *p[1:]], f)]),
+    # 0x04, since 0x03 is the empty member frame from format version 2.
+    "frame_type": _corrupt(lambda h, p, f: [_whole(h, [b"\x04" + p[0][1:], *p[1:]], f)]),
     # The header declares every member and the last one's frame is never sent; the final frame counts the members sent,
     # so only the check that every declared member arrived refuses it.
     "never_send_last": _corrupt(lambda h, p, f: [_whole(h, p[:-1], f[:-2] + (int.from_bytes(f[-2:], "big") - 1).to_bytes(2, "big"))]),
@@ -808,7 +809,7 @@ def frame_manifest(manifest: dict[str, int]) -> Callable[[str], Measurement]:
     def measure(value: str) -> Measurement:
         raw = bytes.fromhex(value)
         stream = Counted(raw)
-        declared = int.from_bytes(raw[4:6], "big") if len(raw) >= 6 and raw[:4] == frames.MAGIC else 0
+        declared = int.from_bytes(raw[4:6], "big") if len(raw) >= 6 and raw[:4] in (frames.MAGIC, frames.MAGIC_V1) else 0
         # A reader goes through the member frames in order, so the nth member it yields is the nth frame the stream carries.
         layout = _frame_layout(raw)
         spans = layout.spans

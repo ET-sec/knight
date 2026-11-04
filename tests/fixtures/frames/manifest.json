@@ -107,6 +107,87 @@
     },
     "reason": "duplicate"
   },
+  "empty_exit_nonzero.bin": {
+    "check": "member 'alpha' is empty but the tool exited 3",
+    "manifest": {
+      "alpha": 1024
+    },
+    "may_be_empty": [
+      "alpha"
+    ],
+    "reason": "empty"
+  },
+  "empty_in_v1.bin": {
+    "check": "unknown frame type byte 0x03",
+    "manifest": {
+      "alpha": 1024
+    },
+    "may_be_empty": [
+      "alpha"
+    ],
+    "reason": "header"
+  },
+  "empty_not_marked.bin": {
+    "check": "member 'alpha' may not be empty",
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "empty"
+  },
+  "empty_ok.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "may_be_empty": [
+      "alpha"
+    ],
+    "members": [
+      {
+        "empty": "clean",
+        "name": "alpha",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "size": 0
+      }
+    ],
+    "status": 0
+  },
+  "empty_spoke.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "may_be_empty": [
+      "alpha"
+    ],
+    "members": [
+      {
+        "empty": "spoke",
+        "name": "alpha",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "size": 0
+      }
+    ],
+    "status": 0
+  },
+  "empty_stdout_read.bin": {
+    "check": "member 'alpha' is empty but 5 bytes were read from the tool's stdout",
+    "manifest": {
+      "alpha": 1024
+    },
+    "may_be_empty": [
+      "alpha"
+    ],
+    "reason": "empty"
+  },
+  "empty_truncated.bin": {
+    "check": "truncated: wanted 20 bytes, got 10",
+    "manifest": {
+      "alpha": 1024
+    },
+    "may_be_empty": [
+      "alpha"
+    ],
+    "reason": "truncated"
+  },
   "extra_member.bin": {
     "check": "a member frame beyond the 1 the header declared",
     "manifest": {
@@ -129,6 +210,19 @@
         "name": "beta",
         "sha256": "526f93b6897a48f4874adb4b97aee664621d89e49d6818d09f96f993879e938e",
         "size": 28
+      }
+    ],
+    "status": 0
+  },
+  "good_v2.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "members": [
+      {
+        "name": "alpha",
+        "sha256": "920de5214f0d1366297d417e04180cfe6939c853d544ddfeea9e9c030ced9c41",
+        "size": 10
       }
     ],
     "status": 0

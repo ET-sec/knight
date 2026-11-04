@@ -475,7 +475,7 @@ def _broken_reader(
     """A copy of frames.read with one check or the chunk loop taken out, or one label changed, for the stand-ins below."""
 
     def read(stream: frames.Readable, manifest: Mapping[str, int]) -> Iterator[frames.Member | frames.End]:
-        declared = frames._read_header(stream, manifest)
+        _, declared = frames._read_header(stream, manifest)
         seen: set[str] = set()
         while True:
             head = stream.read(1)

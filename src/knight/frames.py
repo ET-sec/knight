@@ -6,10 +6,14 @@ no field is self describing beyond what is written here. All integers are unsign
 endian except the exit status, which is signed. "SHA-256" is the Secure Hash Algorithm
 256. "ASCII" is the American Standard Code for Information Interchange.
 
+The magic names the version. Version 2, b"KNF2", is what write() sends; it is version 1, b"KNF1", plus the empty
+member frame. The reader takes both, so a version 1 stream reads as it always did, and in version 1 the empty member
+frame's type byte is unknown. A stream with any other magic is refused.
+
 Layout, byte by byte:
 
 Header frame (once, first):
-  - 4 bytes  magic b"KNF1".
+  - 4 bytes  magic b"KNF2", or b"KNF1" for version 1.
   - 2 bytes  member count N, 1 to 64.
   - then N entries, each:
       - 1 byte   name length L, 1 to 64.
@@ -24,14 +28,28 @@ Member frame (one for each name the header declares, after the header):
   - body     the body length bytes.
   - 32 bytes the raw SHA-256 of the body.
 
+Empty member frame (version 2 only; in place of a member frame, for a member that arrived with no bytes):
+  - 1 byte   type 0x03.
+  - 1 byte   name length L, 1 to 64.
+  - L bytes  name.
+  - 8 bytes  the bytes the wrapper read from the tool's stdout.
+  - 4 bytes  the tool's exit status, signed.
+  - 8 bytes  the bytes the wrapper read from the tool's stderr.
+
 Final frame (once, last):
   - 1 byte   type 0x02.
   - 4 bytes  the exit status, signed.
   - 2 bytes  the writer's own member count.
 
-Any type byte other than 0x01 or 0x02 is refused. Nothing may follow the final frame.
+A type byte other than 0x01, 0x02 and, in version 2, 0x03 is refused. Nothing may follow the final frame.
 
-read(stream, manifest) is a generator over a binary stream, anything with read(n). It
+An empty member is measured, never assumed: the reader accepts an empty member frame only for a name the caller
+marks may-be-empty (a profile's output member with may_be_empty, profile.py), and only when it says no byte was
+read from stdout and the tool exited 0. It yields that member with an empty body, the SHA-256 of no bytes, and
+`empty` set to "clean", or to "spoke" when the tool wrote to stderr, so a tool that spoke is never read as a clean
+negative. A member frame with a zero length body is refused for every member.
+
+read(stream, manifest, may_be_empty) is a generator over a binary stream, anything with read(n). It
 yields one verified Member at a time, each only after that member's hash matches, then a
 final End with the exit status and the writer's count. It reads a body in chunks, hashing
 as it goes, and never asks the stream for more than 64 kibibytes (KiB) in one call;
@@ -40,7 +58,8 @@ at any point means the whole stream failed, so a caller collects every member be
 acts on any.
 
 largest_stream(manifest) is the size of the longest stream a manifest allows: every member declared
-and sent at its cap, with its framing. run.py refuses a call whose largest stream is over its output cap.
+and sent at its cap, with its framing. An empty member frame is shorter than a member frame with any body, so
+it never makes a stream longer. run.py refuses a call whose largest stream is over its output cap.
 
 Every refusal carries a FrameError whose reason is one short lower case code from REASONS:
   - header      bad magic, a member count outside 1 to 64 or over the manifest's size, a header
@@ -48,9 +67,10 @@ Every refusal carries a FrameError whose reason is one short lower case code fro
   - name        a name with a byte outside the allowed set, including a trailing newline, or a name length outside 1 to 64.
   - undeclared  a declared name absent from the manifest, or a member whose name the header did not declare.
   - duplicate   a name declared twice in the header, or a member sent twice.
-  - extra       a member frame after the header's declared count was reached.
+  - extra       a member frame or an empty member frame after the header's declared count was reached.
   - oversize    a body length, or a declared cap, over the cap it is checked against.
-  - empty       a zero length body.
+  - empty       a zero length body, or an empty member frame for a name not marked may-be-empty, with stdout
+                bytes read or with a non-zero exit.
   - hash        a body whose SHA-256 does not match the 32 bytes that follow it.
   - truncated   the stream ended after the header, before a member or the final frame was complete.
   - count       the final frame's count did not equal the members read, or a member the header declared never arrived.
@@ -63,12 +83,15 @@ a codec in another language must check in the same order:
     its name length and its name ("name"), then a name already declared ("duplicate"), a name
     absent from the manifest ("undeclared") and a cap over the manifest's ("oversize").
   - Each frame after the header: its type byte, where an end of stream is "truncated" and a byte
-    other than 0x01 or 0x02 is "header".
+    other than 0x01 or 0x02, or 0x03 in version 2, is "header".
   - A member frame: once the header's declared count of members has been read, the next member
     frame is "extra" before its name is read. Then its name length and its name ("name"), a name
     the header did not declare ("undeclared"), a name already sent ("duplicate"), a body length
     over its declared cap ("oversize"), a zero body length ("empty"), and last the body's SHA-256
     ("hash").
+  - An empty member frame: "extra", the name, "undeclared" and "duplicate" as for a member frame, then
+    its 20 measured bytes ("truncated" if they are cut short), then a name not marked may-be-empty, stdout
+    bytes read, and a non-zero exit, each "empty".
   - The final frame: its count against the members read, then a declared member that never
     arrived (both "count"), then a byte after it ("trailing").
 
@@ -81,13 +104,15 @@ from __future__ import annotations
 import hashlib
 import re
 import struct
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Protocol
 
-MAGIC = b"KNF1"
+MAGIC = b"KNF2"
+MAGIC_V1 = b"KNF1"
 MEMBER = 0x01
 FINAL = 0x02
+EMPTY = 0x03
 MAX_MEMBERS = 64
 MAX_NAME = 64
 CHUNK = 64 * 1024
@@ -135,11 +160,25 @@ class FrameError(Exception):
 
 @dataclass(frozen=True)
 class Member:
-    """A verified member: its name, its body and the body's SHA-256 as a hex string."""
+    """A verified member: its name, its body and the body's SHA-256 as a hex string.
+
+    `empty` is "" for a member frame, and for an accepted empty member frame "clean", or "spoke" when the tool wrote to
+    stderr.
+    """
 
     name: str
     data: bytes
     sha256: str
+    empty: str = ""
+
+
+@dataclass(frozen=True)
+class Measured:
+    """What the wrapper measured of a tool that sent a member no bytes, for write() to send as an empty member frame."""
+
+    stdout: int = 0
+    exit: int = 0
+    stderr: int = 0
 
 
 @dataclass(frozen=True)
@@ -171,10 +210,10 @@ def _check_name(raw: bytes) -> str:
     return name
 
 
-def _read_header(stream: Readable, manifest: Mapping[str, int]) -> dict[str, int]:
-    """Read and check the header frame; return the declared name to cap mapping."""
+def _read_header(stream: Readable, manifest: Mapping[str, int]) -> tuple[bytes, dict[str, int]]:
+    """Read and check the header frame; return the magic and the declared name to cap mapping."""
     magic = _exact(stream, 4, "header")
-    if magic != MAGIC:
+    if magic not in (MAGIC, MAGIC_V1):
         raise FrameError("header", f"bad magic {magic!r}")
     (count,) = _U16.unpack(_exact(stream, 2, "header"))
     if not 1 <= count <= MAX_MEMBERS:
@@ -195,12 +234,15 @@ def _read_header(stream: Readable, manifest: Mapping[str, int]) -> dict[str, int
         if cap > manifest[name]:
             raise FrameError("oversize", f"declared cap {cap} for {name!r} exceeds the manifest cap {manifest[name]}")
         declared[name] = cap
-    return declared
+    return magic, declared
 
 
-def read(stream: Readable, manifest: Mapping[str, int]) -> Iterator[Member | End]:
-    """Yield each verified Member, then a final End. See the module docstring for the layout and reasons."""
-    declared = _read_header(stream, manifest)
+def read(stream: Readable, manifest: Mapping[str, int], may_be_empty: Set[str] = frozenset()) -> Iterator[Member | End]:
+    """Yield each verified Member, then a final End. See the module docstring for the layout and reasons.
+
+    `may_be_empty` names the members the caller allows to arrive as an empty member frame; any other is refused.
+    """
+    magic, declared = _read_header(stream, manifest)
     seen: set[str] = set()
     while True:
         head = stream.read(1)
@@ -219,7 +261,7 @@ def read(stream: Readable, manifest: Mapping[str, int]) -> Iterator[Member | End
                 raise FrameError("trailing", "a byte follows the final frame")
             yield End(status, written)
             return
-        if kind != MEMBER:
+        if kind != MEMBER and not (kind == EMPTY and magic == MAGIC):
             raise FrameError("header", f"unknown frame type byte {kind:#04x}")
         if len(seen) >= len(declared):
             raise FrameError("extra", f"a member frame beyond the {len(declared)} the header declared")
@@ -231,6 +273,11 @@ def read(stream: Readable, manifest: Mapping[str, int]) -> Iterator[Member | End
             raise FrameError("undeclared", f"member {name!r} was not declared in the header")
         if name in seen:
             raise FrameError("duplicate", f"member {name!r} was sent twice")
+        if kind == EMPTY:
+            member = _read_empty(stream, name, may_be_empty)
+            seen.add(name)
+            yield member
+            continue
         (body_len,) = _U64.unpack(_exact(stream, 8, "truncated"))
         # The cap is checked before any body byte is read or allocated.
         if body_len > declared[name]:
@@ -252,6 +299,21 @@ def read(stream: Readable, manifest: Mapping[str, int]) -> Iterator[Member | End
         yield Member(name, bytes(body), digest.hexdigest())
 
 
+def _read_empty(stream: Readable, name: str, may_be_empty: Set[str]) -> Member:
+    """The rest of an empty member frame after its name: the measured stdout bytes, exit and stderr bytes, then the checks."""
+    raw = _exact(stream, _U64.size + _I32.size + _U64.size, "truncated")
+    (stdout,) = _U64.unpack(raw[:8])
+    (status,) = _I32.unpack(raw[8:12])
+    (stderr,) = _U64.unpack(raw[12:])
+    if name not in may_be_empty:
+        raise FrameError("empty", f"member {name!r} may not be empty")
+    if stdout != 0:
+        raise FrameError("empty", f"member {name!r} is empty but {stdout} bytes were read from the tool's stdout")
+    if status != 0:
+        raise FrameError("empty", f"member {name!r} is empty but the tool exited {status}")
+    return Member(name, b"", hashlib.sha256(b"").hexdigest(), "spoke" if stderr else "clean")
+
+
 def largest_stream(manifest: Mapping[str, int]) -> int:
     """The most bytes a stream that keeps to `manifest` can be: every member declared and sent with a body at its cap.
 
@@ -266,24 +328,33 @@ def largest_stream(manifest: Mapping[str, int]) -> int:
     return total
 
 
-def write(stream: Writable, members: Sequence[tuple[str, bytes]], status: int = 0,
-          caps: Mapping[str, int] | None = None) -> None:
+def write(stream: Writable, members: Sequence[tuple[str, bytes | Measured]], status: int = 0,
+          caps: Mapping[str, int] | None = None, magic: bytes = MAGIC) -> None:
     """Write the header, one member frame per entry and the final frame.
 
-    members is a sequence of (name, body). Each member's cap is its own body length unless
-    caps names one. This is for making vectors and test streams; the harness sends no input frame until the
-    in-image wrapper lands in a later change.
+    members is a sequence of (name, body), where a Measured body is sent as an empty member frame. Each member's cap is
+    its own body length, 0 for a Measured one, unless caps names one. magic is MAGIC, or MAGIC_V1 for a version 1
+    stream, which has no empty member frame. This is for making vectors and test streams; the harness sends no input
+    frame until the in-image wrapper lands in a later change.
     """
     caps = caps or {}
-    stream.write(MAGIC)
+    if magic not in (MAGIC, MAGIC_V1):
+        raise ValueError(f"magic {magic!r} is neither version 1 nor version 2")
+    if magic == MAGIC_V1 and any(isinstance(body, Measured) for _, body in members):
+        raise ValueError("version 1 has no empty member frame")
+    stream.write(magic)
     stream.write(_U16.pack(len(members)))
     for name, body in members:
         raw = name.encode("ascii")
         stream.write(struct.pack(">B", len(raw)))
         stream.write(raw)
-        stream.write(_U64.pack(caps.get(name, len(body))))
+        stream.write(_U64.pack(caps.get(name, 0 if isinstance(body, Measured) else len(body))))
     for name, body in members:
         raw = name.encode("ascii")
+        if isinstance(body, Measured):
+            stream.write(struct.pack(">BB", EMPTY, len(raw)) + raw)
+            stream.write(_U64.pack(body.stdout) + _I32.pack(body.exit) + _U64.pack(body.stderr))
+            continue
         stream.write(struct.pack(">B", MEMBER))
         stream.write(struct.pack(">B", len(raw)))
         stream.write(raw)

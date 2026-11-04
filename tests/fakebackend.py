@@ -160,8 +160,9 @@ def _write_manifest(rows: dict[str, Any]) -> None:
     paths.replace_private(supply.manifest_path(), supply.canonical_lock_bytes(rows))
 
 
-def framed(members: list[tuple[str, bytes]], status: int = 0, caps: dict[str, int] | None = None) -> bytes:
-    """What a tool that declares `output` writes to stdout: its members, each name with its body, in frames.
+def framed(members: list[tuple[str, bytes | frames.Measured]], status: int = 0, caps: dict[str, int] | None = None) -> bytes:
+    """What a tool that declares `output` writes to stdout: its members, each name with its body, in frames. A
+    frames.Measured body is an empty member frame.
 
     Each header cap is the member's own body length unless `caps` names one (frames.write).
     """

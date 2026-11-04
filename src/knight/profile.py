@@ -74,6 +74,9 @@ FAMILY_ARGS_KEYS = ("6",)
 # for one family never covers a call of the other, though approval.BOUND and batch.BOUND hold no family. A standing entry
 # holds no args_sha256: it covers whichever family its target matches, limited by the scope's address_families.
 FAMILY_MARKER = "knight:address_family=6"
+# The tools whose output member may arrive as an empty member frame (frames.py, version 2), as lane/tool: a run that
+# finds nothing writes nothing. Each other tool's member must carry a body.
+MAY_BE_EMPTY_TOOLS = frozenset({"scout/naabu"})
 # What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).
 ESTIMATE_KEYS = {"requests_at_least", "requests_at_most", "more_when", "bytes_out_per_request_max"}
 
@@ -173,6 +176,11 @@ class Profile:
         """The output members the tool declares, name to size cap in bytes, or None for a tool whose whole output is one blob."""
         output = self.data.get("output")
         return None if output is None else {name: spec["max_bytes"] for name, spec in output.items()}
+
+    @property
+    def may_be_empty(self) -> frozenset[str]:
+        """The output members the profile marks may_be_empty, which the frame reader accepts as an empty member frame."""
+        return frozenset(name for name, spec in (self.data.get("output") or {}).items() if spec.get("may_be_empty") is True)
 
     def mode(self, inputs: dict[str, Any]) -> str:
         return self.values(inputs)[self.data.get("mode_input", "port_profile")]
@@ -358,7 +366,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
         if not (isinstance(parser, str) and parser in parsers.REGISTRY and parsers.REGISTRY[parser].kind == "tool"):
             raise ProfileError(f"parser {parser!r} is not a registered tool parser")
     if "output" in data:
-        _validate_output(data["output"], "parser" in data)
+        _validate_output(data["output"], "parser" in data, f"{lane}/{tool}")
     if "cleanup" in data and not (isinstance(data["cleanup"], str) and data["cleanup"].strip()):
         raise ProfileError("cleanup must say in words how the step is undone")
     _validate_estimate(data.get("estimate"), specs, data["argv_by_profile"])
@@ -412,8 +420,9 @@ def _validate_family_args(family_args: Any, forbidden: set[str]) -> None:
                 raise ProfileError(f"family_args {family} argument {arg} is a forbidden flag")
 
 
-def _validate_output(output: Any, parsed: bool) -> None:
-    """The output manifest: member name to `{max_bytes: N}`, each name by the frame name rule (frames.py).
+def _validate_output(output: Any, parsed: bool, tool: str) -> None:
+    """The output manifest: member name to `{max_bytes: N}`, each name by the frame name rule (frames.py), and for a tool
+    in MAY_BE_EMPTY_TOOLS `may_be_empty: true` on a member that may arrive as an empty member frame.
 
     run.py checks each cap, and the caps summed with their framing (frames.largest_stream), against the call's own cap
     (binding.output_cap), never above container.MAX_OUTPUT, since container.py imports this module.
@@ -423,8 +432,13 @@ def _validate_output(output: Any, parsed: bool) -> None:
     for name, spec in output.items():
         if not (isinstance(name, str) and len(name) <= frames.MAX_NAME and frames.NAME_RE.fullmatch(name)):
             raise ProfileError(f"output member {name!r} must be at most {frames.MAX_NAME} characters matching {frames.NAME_RE.pattern}")
-        if not (isinstance(spec, dict) and set(spec) == {"max_bytes"} and type(spec["max_bytes"]) is int and spec["max_bytes"] >= 1):
-            raise ProfileError(f"output member {name} needs only a whole-number max_bytes of at least 1")
+        if not (isinstance(spec, dict) and set(spec) - {"may_be_empty"} == {"max_bytes"} and type(spec["max_bytes"]) is int and spec["max_bytes"] >= 1):
+            raise ProfileError(f"output member {name} needs a whole-number max_bytes of at least 1 and no key but max_bytes and may_be_empty")
+        if "may_be_empty" in spec:
+            if spec["may_be_empty"] is not True:
+                raise ProfileError(f"output member {name} may_be_empty must be true, or left out")
+            if tool not in MAY_BE_EMPTY_TOOLS:
+                raise ProfileError(f"only {', '.join(sorted(MAY_BE_EMPTY_TOOLS))} may mark an output member may_be_empty, not {tool}")
     # The parser reads the one verified member, so no rule has to choose among several.
     if parsed and len(output) != 1:
         raise ProfileError("a profile with a parser declares exactly one output member")

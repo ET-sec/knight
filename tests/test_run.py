@@ -2281,16 +2281,18 @@ MEMBER = NMAP_XML + MARKER
 HEADER, FINAL = 23, 7
 
 
-def _framed_nmap(monkeypatch, cap=1024, output=None):
+def _framed_nmap(monkeypatch, cap=1024, output=None, may_be_empty=()):
     """nmap's profile with an `output` key that declares one member, scan.xml, under `cap` bytes.
 
     With `output`, the profile declares those members instead and names no parser, as a framed tool with several
-    members must (profile.py).
+    members must (profile.py). Each name in `may_be_empty` is marked so after the profile is checked, since
+    profile.validate lets only naabu mark one.
     """
     data = dict(profile.load("scout", "nmap").data, output=output or {"scan.xml": {"max_bytes": cap}})
     if output is not None:
         del data["parser"]
     profile.validate(data, "scout", "nmap")
+    data["output"] = {name: dict(spec, may_be_empty=True) if name in may_be_empty else spec for name, spec in data["output"].items()}
     real_read = profile.read
     # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`.
     monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), f"profiles/{lane}/{tool}.yaml", yaml.safe_dump(data).encode()) if tool == "nmap" else real_read(lane, tool, root, catalog_profile))
@@ -2483,6 +2485,33 @@ def test_a_framed_tool_without_a_parser_that_sends_no_member_is_refused(verified
     assert result.reasons == ["the tool's output broke its declared manifest: header"]
     assert result.evidence_sha256 is None and "members" not in sealed.body(result.record)
     assert run.store_members("lab-001", []) == []
+
+
+@pytest.mark.parametrize("stderr, label", [(0, "clean"), (3, "spoke")])
+def test_an_empty_member_the_profile_marks_is_sealed_empty_and_says_whether_the_tool_spoke(verified, home, monkeypatch, stderr, label):
+    # A run that found nothing sends an empty frame the wrapper measured; one whose tool wrote to stderr is never a
+    # clean negative, so the record says which.
+    sent = [("b-2.txt", b"the member with a body " + MARKER), ("a", frames.Measured(stderr=stderr))]
+    fake = _framed_nmap(monkeypatch, output=TWO, may_be_empty=("a",))
+    fake.answers["nmap.service_scan"] = lambda r: fakebackend.framed(sent)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    empty = hashlib.sha256(b"").hexdigest()
+    first = hashlib.sha256(sent[0][1]).hexdigest()
+    assert sealed.body(result.record)["members"] == [
+        {"name": "b-2.txt", "sha256": first, "bytes": len(sent[0][1])},
+        {"name": "a", "sha256": empty, "bytes": 0, "empty": label},
+    ]
+    assert sealed.evidence_bytes("lab-001", empty) == b""
+
+
+def test_an_empty_member_the_profile_does_not_mark_is_refused(verified, home, monkeypatch):
+    fake = _framed_nmap(monkeypatch, output=TWO, may_be_empty=("b-2.txt",))
+    fake.answers["nmap.service_scan"] = lambda r: fakebackend.framed([("b-2.txt", b"body"), ("a", frames.Measured())])
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == "output_manifest"
+    assert result.reasons == ["the tool's output broke its declared manifest: empty"]
+    assert "members" not in sealed.body(result.record)
 
 
 def test_a_member_the_store_files_under_another_hash_is_knights_own_fault(monkeypatch):

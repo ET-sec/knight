@@ -68,15 +68,20 @@ type Config struct {
 // and every byte of its output was read within its cap; then Status is the tool's exit status, or 128 plus
 // the signal that ended it, and Output is its stdout, or nil when it wrote nothing. Otherwise Cause is
 // deadline, heartbeat, oversize, term or drain, Status is 137 and Output is nil; or Cause is missing,
-// unrunnable or pipe and Status is 127, 126 or 125, when the tool never started.
+// unrunnable or pipe and Status is 127, 126 or 125, when the tool never started. StdoutBytes and StderrBytes are
+// the bytes read from the tool's stdout and stderr, those past a cap included, so the wrapper sends an empty member
+// with what it measured.
 type Result struct {
-	Status int32
-	Output []byte
-	Cause  string
+	Status      int32
+	Output      []byte
+	Cause       string
+	StdoutBytes uint64
+	StderrBytes uint64
 }
 
 type stdout struct {
 	data     []byte
+	read     uint64
 	oversize bool
 	drained  bool
 }
@@ -131,7 +136,7 @@ func Run(cfg Config) Result {
 	leader := cmd.Process.Pid
 	over := make(chan struct{})
 	outDone := make(chan stdout, 1)
-	errDone := make(chan struct{})
+	errDone := make(chan uint64, 1)
 	go readStdout(outR, h.Members[0].Cap, over, outDone)
 	go copyStderr(errR, cfg.Stderr, errDone)
 	exited := make(chan struct{})
@@ -217,11 +222,12 @@ func Run(cfg Config) Result {
 		outR.Close()
 		out = <-outDone
 	}
+	var errBytes uint64
 	select {
-	case <-errDone:
+	case errBytes = <-errDone:
 	case <-time.After(time.Until(until)):
 		errR.Close()
-		<-errDone
+		errBytes = <-errDone
 	}
 	outR.Close()
 	errR.Close()
@@ -233,13 +239,14 @@ func Run(cfg Config) Result {
 	case !out.drained:
 		cause = "drain"
 	}
-	if cause != "" {
-		return Result{Status: statusKilled, Cause: cause}
+	res := Result{Status: status, StdoutBytes: out.read, StderrBytes: errBytes}
+	switch {
+	case cause != "":
+		res.Status, res.Cause = statusKilled, cause
+	case len(out.data) > 0:
+		res.Output = out.data
 	}
-	if len(out.data) == 0 {
-		return Result{Status: status}
-	}
-	return Result{Status: status, Output: out.data}
+	return res
 }
 
 // readStdout holds the tool's stdout up to limit bytes. At the first byte past it, it drops what it held,
@@ -250,6 +257,7 @@ func readStdout(r io.Reader, limit uint64, over chan<- struct{}, done chan<- std
 	var total uint64
 	for {
 		n, err := r.Read(buf)
+		out.read += uint64(n)
 		if n > 0 && !out.oversize {
 			total += uint64(n)
 			if total > limit {
@@ -268,11 +276,25 @@ func readStdout(r io.Reader, limit uint64, over chan<- struct{}, done chan<- std
 	}
 }
 
-// copyStderr copies the first MaxStderr bytes of r to w and reads the rest to the end.
-func copyStderr(r io.Reader, w io.Writer, done chan<- struct{}) {
-	_, _ = io.Copy(w, io.LimitReader(r, MaxStderr))
-	_, _ = io.Copy(io.Discard, r)
-	close(done)
+// copyStderr copies the first MaxStderr bytes of r to w, reads the rest to the end, and sends the count of every
+// byte it read from r.
+func copyStderr(r io.Reader, w io.Writer, done chan<- uint64) {
+	c := &counted{r: r}
+	_, _ = io.Copy(w, io.LimitReader(c, MaxStderr))
+	_, _ = io.Copy(io.Discard, c)
+	done <- c.n
+}
+
+// counted is a reader that counts the bytes it hands back.
+type counted struct {
+	r io.Reader
+	n uint64
+}
+
+func (c *counted) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += uint64(n)
+	return n, err
 }
 
 func exitStatus(s *os.ProcessState) int32 {

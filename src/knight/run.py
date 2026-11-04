@@ -384,9 +384,10 @@ def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]
     Raises frames.FrameError for any violation the reader finds, and with the harness's own reason `status` when the
     final frame's exit status is not the process's exit code. _execute reads the frames of a tool that exited 0 only.
     The list is never empty: a header declares at least one member and the reader refuses a stream in which a declared
-    member never arrived (`count`).
+    member never arrived (`count`). A member arrives with no bytes only when the profile marks it may_be_empty and the
+    wrapper measured nothing read from stdout and exit 0 (frames.py, version 2).
     """
-    items = list(frames.read(io.BytesIO(proc.stdout), prof.output_manifest or {}))
+    items = list(frames.read(io.BytesIO(proc.stdout), prof.output_manifest or {}, prof.may_be_empty))
     end = items[-1]
     if not isinstance(end, frames.End) or end.status != proc.returncode:
         claimed = end.status if isinstance(end, frames.End) else None
@@ -397,14 +398,18 @@ def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]
 def store_members(engagement: str, members: list[frames.Member]) -> list[dict[str, Any]]:
     """Seal each verified member to the engagement's key as evidence, streamed into the store as a whole output is
     (store_evidence); returns the record's `members` list, in stream order. The caller has verified every member
-    before this stores the first."""
+    before this stores the first. An empty member's entry says `empty`: "clean", or "spoke" when its tool wrote to
+    stderr, so a run that found nothing is told from one whose tool complained."""
     listed: list[dict[str, Any]] = []
     for member in members:
         stored = store_evidence(engagement, member.data)
         if stored != member.sha256:
             # The store hashes the same bytes the reader verified, so a difference is Knight's own fault.
             raise RuntimeError(f"member {member.name} was stored under {stored}, not the {member.sha256} its frame verified")
-        listed.append({"name": member.name, "sha256": stored, "bytes": len(member.data)})
+        entry: dict[str, Any] = {"name": member.name, "sha256": stored, "bytes": len(member.data)}
+        if member.empty:
+            entry["empty"] = member.empty
+        listed.append(entry)
     return listed
 
 

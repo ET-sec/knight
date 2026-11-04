@@ -7,6 +7,11 @@
 // anything of that length is allocated, a body is read a chunk of at most Chunk bytes at a time, and a byte
 // after the final frame is refused. SHA-256 is the Secure Hash Algorithm 256.
 //
+// The format is at version 2 (Magic): version 1 (MagicV1) plus the empty member frame, which carries what the
+// wrapper measured of a tool that wrote nothing to stdout. Write and WriteDeclared send version 2, and the reader
+// takes both versions, as the Python reader does. ReadAllowing accepts an empty member frame only for a member the
+// caller marks may-be-empty, and only when no stdout byte was read and the tool exited 0.
+//
 // This package is standard library only and reads no file.
 package frames
 
@@ -24,9 +29,11 @@ import (
 
 // The format's constants, as src/knight/frames.py names them.
 const (
-	Magic      = "KNF1"
+	Magic      = "KNF2"
+	MagicV1    = "KNF1"
 	TypeMember = 0x01
 	TypeFinal  = 0x02
+	TypeEmpty  = 0x03
 	MaxMembers = 64
 	MaxName    = 64
 	Chunk      = 64 * 1024
@@ -59,11 +66,13 @@ func fail(reason, format string, args ...any) error {
 	return &Error{Reason: reason, Message: fmt.Sprintf(format, args...)}
 }
 
-// Member is a verified member: its name, its body and the body's SHA-256 as lower case hex.
+// Member is a verified member: its name, its body and the body's SHA-256 as lower case hex. Empty is "" for a
+// member frame, and for an accepted empty member frame "clean", or "spoke" when the tool wrote to stderr.
 type Member struct {
 	Name   string
 	Data   []byte
 	SHA256 string
+	Empty  string
 }
 
 // End is the final frame: the writer's exit status and its own member count.
@@ -72,10 +81,19 @@ type End struct {
 	Count  uint16
 }
 
-// Body is one member to write: its name and its bytes.
+// Body is one member to write: its name and its bytes, or, with Empty set and no bytes, an empty member frame.
 type Body struct {
-	Name string
-	Data []byte
+	Name  string
+	Data  []byte
+	Empty *Measured
+}
+
+// Measured is what the wrapper measured of a tool that sent a member no bytes: the bytes it read from the tool's
+// stdout, the tool's exit status and the bytes it read from the tool's stderr.
+type Measured struct {
+	Stdout uint64
+	Exit   int32
+	Stderr uint64
 }
 
 // exact fills buf from r. An end of stream before buf is full is an Error with reason; any other read
@@ -146,70 +164,76 @@ func checkName(raw []byte) (string, error) {
 	return string(raw), nil
 }
 
-// readHeader reads and checks the header frame and returns the declared name to cap mapping.
-func readHeader(r io.Reader, manifest map[string]uint64) (map[string]uint64, error) {
+// readHeader reads and checks the header frame and returns the magic and the declared name to cap mapping.
+func readHeader(r io.Reader, manifest map[string]uint64) (string, map[string]uint64, error) {
 	var magic [4]byte
 	if err := exact(r, magic[:], "header"); err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	if string(magic[:]) != Magic {
-		return nil, fail("header", "bad magic %s", repr("b", magic[:]))
+	if string(magic[:]) != Magic && string(magic[:]) != MagicV1 {
+		return "", nil, fail("header", "bad magic %s", repr("b", magic[:]))
 	}
 	var two [2]byte
 	if err := exact(r, two[:], "header"); err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	count := int(binary.BigEndian.Uint16(two[:]))
 	if count < 1 || count > MaxMembers {
-		return nil, fail("header", "member count %d is outside 1..%d", count, MaxMembers)
+		return "", nil, fail("header", "member count %d is outside 1..%d", count, MaxMembers)
 	}
 	if count > len(manifest) {
-		return nil, fail("header", "header declares %d members, the manifest allows %d", count, len(manifest))
+		return "", nil, fail("header", "header declares %d members, the manifest allows %d", count, len(manifest))
 	}
 	declared := make(map[string]uint64, count)
 	for range count {
 		var one [1]byte
 		if err := exact(r, one[:], "header"); err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		length := int(one[0])
 		if length < 1 || length > MaxName {
-			return nil, fail("name", "name length %d is outside 1..%d", length, MaxName)
+			return "", nil, fail("name", "name length %d is outside 1..%d", length, MaxName)
 		}
 		raw := make([]byte, length)
 		if err := exact(r, raw, "header"); err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		name, err := checkName(raw)
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		var eight [8]byte
 		if err := exact(r, eight[:], "header"); err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		limit := binary.BigEndian.Uint64(eight[:])
 		if _, twice := declared[name]; twice {
-			return nil, fail("duplicate", "name %s declared twice in the header", quoted(name))
+			return "", nil, fail("duplicate", "name %s declared twice in the header", quoted(name))
 		}
 		allowed, listed := manifest[name]
 		if !listed {
-			return nil, fail("undeclared", "name %s is not in the manifest", quoted(name))
+			return "", nil, fail("undeclared", "name %s is not in the manifest", quoted(name))
 		}
 		if limit > allowed {
-			return nil, fail("oversize", "declared cap %d for %s exceeds the manifest cap %d", limit, quoted(name), allowed)
+			return "", nil, fail("oversize", "declared cap %d for %s exceeds the manifest cap %d", limit, quoted(name), allowed)
 		}
 		declared[name] = limit
 	}
-	return declared, nil
+	return string(magic[:]), declared, nil
 }
 
 // Read reads one frame stream from r against manifest, the name to cap mapping the caller allows. It hands
 // each member to each only after that member's hash matches, then returns the final frame. Any error means
 // the whole stream failed, so a caller collects every member before it acts on any. A format error is an
-// *Error; an error from r or from each is returned as it is.
+// *Error; an error from r or from each is returned as it is. Read marks no member may-be-empty, so it refuses
+// every empty member frame.
 func Read(r io.Reader, manifest map[string]uint64, each func(Member) error) (End, error) {
-	declared, err := readHeader(r, manifest)
+	return ReadAllowing(r, manifest, nil, each)
+}
+
+// ReadAllowing is Read with mayBeEmpty, the members the caller allows to arrive as an empty member frame.
+func ReadAllowing(r io.Reader, manifest map[string]uint64, mayBeEmpty map[string]bool, each func(Member) error) (End, error) {
+	magic, declared, err := readHeader(r, manifest)
 	if err != nil {
 		return End{}, err
 	}
@@ -226,13 +250,13 @@ func Read(r io.Reader, manifest map[string]uint64, each func(Member) error) (End
 		if kind == TypeFinal {
 			return readFinal(r, declared, seen)
 		}
-		if kind != TypeMember {
+		if kind != TypeMember && !(kind == TypeEmpty && magic == Magic) {
 			return End{}, fail("header", "unknown frame type byte 0x%02x", kind)
 		}
 		if len(seen) >= len(declared) {
 			return End{}, fail("extra", "a member frame beyond the %d the header declared", len(declared))
 		}
-		member, err := readMember(r, declared, seen)
+		member, err := readMember(r, kind, declared, seen, mayBeEmpty)
 		if err != nil {
 			return End{}, err
 		}
@@ -243,8 +267,9 @@ func Read(r io.Reader, manifest map[string]uint64, each func(Member) error) (End
 	}
 }
 
-// readMember reads one member frame after its type byte, checking each field before the next is read.
-func readMember(r io.Reader, declared map[string]uint64, seen map[string]bool) (Member, error) {
+// readMember reads one member frame, or one empty member frame, after its type byte, checking each field before
+// the next is read.
+func readMember(r io.Reader, kind byte, declared map[string]uint64, seen map[string]bool, mayBeEmpty map[string]bool) (Member, error) {
 	var one [1]byte
 	if err := exact(r, one[:], "truncated"); err != nil {
 		return Member{}, err
@@ -267,6 +292,9 @@ func readMember(r io.Reader, declared map[string]uint64, seen map[string]bool) (
 	}
 	if seen[name] {
 		return Member{}, fail("duplicate", "member %s was sent twice", quoted(name))
+	}
+	if kind == TypeEmpty {
+		return readEmpty(r, name, mayBeEmpty)
 	}
 	var eight [8]byte
 	if err := exact(r, eight[:], "truncated"); err != nil {
@@ -305,6 +333,33 @@ func readMember(r io.Reader, declared map[string]uint64, seen map[string]bool) (
 	return Member{Name: name, Data: body, SHA256: hex.EncodeToString(sum)}, nil
 }
 
+// readEmpty reads the rest of an empty member frame after its name: the measured stdout bytes, exit and stderr
+// bytes, then the checks in the Python reader's order.
+func readEmpty(r io.Reader, name string, mayBeEmpty map[string]bool) (Member, error) {
+	var raw [8 + 4 + 8]byte
+	if err := exact(r, raw[:], "truncated"); err != nil {
+		return Member{}, err
+	}
+	stdout := binary.BigEndian.Uint64(raw[:8])
+	exit := int32(binary.BigEndian.Uint32(raw[8:12]))
+	stderr := binary.BigEndian.Uint64(raw[12:])
+	if !mayBeEmpty[name] {
+		return Member{}, fail("empty", "member %s may not be empty", quoted(name))
+	}
+	if stdout != 0 {
+		return Member{}, fail("empty", "member %s is empty but %d bytes were read from the tool's stdout", quoted(name), stdout)
+	}
+	if exit != 0 {
+		return Member{}, fail("empty", "member %s is empty but the tool exited %d", quoted(name), exit)
+	}
+	label := "clean"
+	if stderr != 0 {
+		label = "spoke"
+	}
+	sum := sha256.Sum256(nil)
+	return Member{Name: name, Data: []byte{}, SHA256: hex.EncodeToString(sum[:]), Empty: label}, nil
+}
+
 // readFinal reads the final frame after its type byte, then checks the counts and that nothing follows.
 func readFinal(r io.Reader, declared map[string]uint64, seen map[string]bool) (End, error) {
 	var four [4]byte
@@ -340,11 +395,21 @@ func readFinal(r io.Reader, declared map[string]uint64, seen map[string]bool) (E
 	return end, nil
 }
 
-// Write writes the header, one member frame per body in order, and the final frame with status. Each
-// member's cap is its own body length unless caps names one. It produces the bytes frames.write produces
-// for the same members, status and caps, and refuses what the format cannot carry: more than 65535
-// members, a name that is not ASCII or one over 255 bytes.
+// Write writes a version 2 stream: the header, one member frame per body in order, or an empty member frame for a
+// body with Empty set, and the final frame with status. Each member's cap is its own body length unless caps names
+// one. It produces the bytes frames.write produces for the same members, status and caps, and refuses what the
+// format cannot carry: more than 65535 members, a name that is not ASCII or one over 255 bytes, a body with both
+// bytes and a measure.
 func Write(w io.Writer, members []Body, status int32, caps map[string]uint64) error {
+	return WriteVersion(w, Magic, members, status, caps)
+}
+
+// WriteVersion is Write with the version's magic, Magic or MagicV1. Version 1 has no empty member frame, so a body
+// with Empty set is refused in it.
+func WriteVersion(w io.Writer, magic string, members []Body, status int32, caps map[string]uint64) error {
+	if magic != Magic && magic != MagicV1 {
+		return fmt.Errorf("frames: magic %q is neither version 1 nor version 2", magic)
+	}
 	if len(members) > 0xffff {
 		return fmt.Errorf("frames: %d members, the count field holds at most 65535", len(members))
 	}
@@ -357,9 +422,15 @@ func Write(w io.Writer, members []Body, status int32, caps map[string]uint64) er
 				return errors.New("frames: a name must be ASCII")
 			}
 		}
+		if m.Empty != nil && magic == MagicV1 {
+			return errors.New("frames: version 1 has no empty member frame")
+		}
+		if m.Empty != nil && len(m.Data) > 0 {
+			return fmt.Errorf("frames: %s has both bytes and a measure", quoted(m.Name))
+		}
 	}
 	var head bytes.Buffer
-	head.WriteString(Magic)
+	head.WriteString(magic)
 	head.Write(binary.BigEndian.AppendUint16(nil, uint16(len(members))))
 	for _, m := range members {
 		limit, ok := caps[m.Name]
@@ -391,11 +462,13 @@ type Declared struct {
 	Cap  uint64
 }
 
-// WriteDeclared writes a header that declares every entry of declared in order, one member frame per body in
-// order, and the final frame with status and the count of bodies sent. A declared member with no body is never
-// sent, so a reader refuses the stream with "count"; the wrapper writes that when it holds no output to send.
-// It refuses, before it writes a byte, what the reader would refuse without its manifest: a declared count
-// outside 1 to MaxMembers, a bad or repeated name, a body that was not declared, sent twice, empty or over its cap.
+// WriteDeclared writes a version 2 stream: a header that declares every entry of declared in order, one member
+// frame per body in order, or an empty member frame for a body with Empty set, and the final frame with status and
+// the count of bodies sent. A declared member with no body is never sent, so a reader refuses the stream with
+// "count"; the wrapper writes that when it withholds the output. An empty member frame is written as measured, since
+// only the reader holds the profile's may-be-empty marks. It refuses, before it writes a byte, what the reader
+// would refuse without its manifest: a declared count outside 1 to MaxMembers, a bad or repeated name, a body that
+// was not declared, sent twice, empty with no measure, both bytes and a measure, or over its cap.
 func WriteDeclared(w io.Writer, declared []Declared, members []Body, status int32) error {
 	if len(declared) < 1 || len(declared) > MaxMembers {
 		return fmt.Errorf("frames: %d declared members, the reader takes 1 to %d", len(declared), MaxMembers)
@@ -424,8 +497,10 @@ func WriteDeclared(w io.Writer, declared []Declared, members []Body, status int3
 			return fmt.Errorf("frames: %s was not declared", quoted(m.Name))
 		case sent[m.Name]:
 			return fmt.Errorf("frames: %s sent twice", quoted(m.Name))
-		case len(m.Data) == 0:
-			return fmt.Errorf("frames: %s has an empty body", quoted(m.Name))
+		case len(m.Data) == 0 && m.Empty == nil:
+			return fmt.Errorf("frames: %s has an empty body and no measure", quoted(m.Name))
+		case len(m.Data) > 0 && m.Empty != nil:
+			return fmt.Errorf("frames: %s has both bytes and a measure", quoted(m.Name))
 		case uint64(len(m.Data)) > limit:
 			return fmt.Errorf("frames: %s is %d bytes, over its cap %d", quoted(m.Name), len(m.Data), limit)
 		}
@@ -437,9 +512,21 @@ func WriteDeclared(w io.Writer, declared []Declared, members []Body, status int3
 	return writeBodies(w, members, status)
 }
 
-// writeBodies writes one member frame per body in order, then the final frame with status and the count of bodies.
+// writeBodies writes one member frame per body in order, or an empty member frame for a body with Empty set, then
+// the final frame with status and the count of bodies.
 func writeBodies(w io.Writer, members []Body, status int32) error {
 	for _, m := range members {
+		if m.Empty != nil {
+			frame := []byte{TypeEmpty, byte(len(m.Name))}
+			frame = append(frame, m.Name...)
+			frame = binary.BigEndian.AppendUint64(frame, m.Empty.Stdout)
+			frame = binary.BigEndian.AppendUint32(frame, uint32(m.Empty.Exit))
+			frame = binary.BigEndian.AppendUint64(frame, m.Empty.Stderr)
+			if _, err := w.Write(frame); err != nil {
+				return err
+			}
+			continue
+		}
 		var frame bytes.Buffer
 		frame.WriteByte(TypeMember)
 		frame.WriteByte(byte(len(m.Name)))

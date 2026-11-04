@@ -30,11 +30,13 @@ HARNESS_REASONS = {"status"}
 # Every vector, by file name, so a vector removed from both the folder and manifest.json still fails.
 VECTORS = {
     "bad_magic.bin", "count_over_64.bin", "count_over_manifest.bin", "count_zero.bin", "duplicate_decl.bin",
-    "duplicate_member.bin", "extra_member.bin", "good.bin", "name_control.bin", "name_empty_header.bin",
-    "name_empty_member.bin", "name_length_65.bin", "name_nul.bin", "never_sent.bin", "oversize.bin",
-    "oversize_body_under_manifest.bin", "oversize_header_cap.bin", "oversize_u64_max.bin", "status_01020304.bin",
-    "status_minus_two.bin", "trailing.bin", "truncated.bin", "truncated_header.bin", "undeclared_header.bin",
-    "undeclared_member.bin", "unknown_type.bin", "wrong_count.bin", "wrong_hash.bin", "zero_length.bin",
+    "duplicate_member.bin", "empty_exit_nonzero.bin", "empty_in_v1.bin", "empty_not_marked.bin", "empty_ok.bin",
+    "empty_spoke.bin", "empty_stdout_read.bin", "empty_truncated.bin", "extra_member.bin", "good.bin", "good_v2.bin",
+    "name_control.bin", "name_empty_header.bin", "name_empty_member.bin", "name_length_65.bin", "name_nul.bin",
+    "never_sent.bin", "oversize.bin", "oversize_body_under_manifest.bin", "oversize_header_cap.bin",
+    "oversize_u64_max.bin", "status_01020304.bin", "status_minus_two.bin", "trailing.bin", "truncated.bin",
+    "truncated_header.bin", "undeclared_header.bin", "undeclared_member.bin", "unknown_type.bin", "wrong_count.bin",
+    "wrong_hash.bin", "zero_length.bin",
 }
 
 
@@ -46,9 +48,11 @@ def _cases() -> list[tuple[str, dict[str, Any]]]:
 def _run(name: str, case: dict[str, Any]) -> tuple[list[frames.Member], frames.End | None]:
     manifest = {n: int(cap) for n, cap in case["manifest"].items()}
     stream = io.BytesIO((FIXTURES / name).read_bytes())
+    # A member the profile marks may-be-empty is listed under may_be_empty; the reader refuses an empty frame for any other.
+    may_be_empty = frozenset(case.get("may_be_empty", []))
     members: list[frames.Member] = []
     end: frames.End | None = None
-    for item in frames.read(stream, manifest):
+    for item in frames.read(stream, manifest, may_be_empty):
         if isinstance(item, frames.End):
             end = item
         else:
@@ -74,8 +78,8 @@ def test_every_golden_vector_reads_as_its_manifest() -> None:
             assert case["check"] in str(caught.value), (name, case["check"], str(caught.value))
         else:
             members, end = _run(name, case)
-            got = [(m.name, len(m.data), m.sha256) for m in members]
-            want = [(m["name"], int(m["size"]), m["sha256"]) for m in case["members"]]
+            got = [(m.name, len(m.data), m.sha256, m.empty) for m in members]
+            want = [(m["name"], int(m["size"]), m["sha256"], m.get("empty", "")) for m in case["members"]]
             assert got == want, name
             assert end is not None and end.status == int(case["status"]), name
 
@@ -305,3 +309,83 @@ def test_the_largest_stream_counts_the_framing_byte_by_byte() -> None:
     # One member named "scan.xml" (8 bytes): the header is 4 + 2 + (1 + 8 + 8), the member frame 1 + 1 + 8 + 8 + body
     # + 32, the final frame 1 + 4 + 2.
     assert frames.largest_stream({"scan.xml": 100}) == 23 + 50 + 100 + 7
+
+
+def _empty(raw: bytes, stdout: int = 0, status: int = 0, stderr: int = 0) -> bytes:
+    """An empty member frame: the type, the name, then what the wrapper measured of the tool."""
+    return bytes([frames.EMPTY, len(raw)]) + raw + stdout.to_bytes(8, "big") + status.to_bytes(4, "big", signed=True) + stderr.to_bytes(8, "big")
+
+
+def _read(raw: bytes, manifest: dict[str, int], may_be_empty: frozenset[str] = frozenset()) -> list[frames.Member]:
+    return [m for m in frames.read(io.BytesIO(raw), manifest, may_be_empty) if isinstance(m, frames.Member)]
+
+
+def test_the_format_is_version_2_and_a_version_1_stream_still_reads() -> None:
+    # The magic names the version: write sends version 2, and the reader keeps reading version 1, which has no empty frame.
+    assert frames.MAGIC == b"KNF2" and frames.MAGIC_V1 == b"KNF1"
+    out = io.BytesIO()
+    frames.write(out, [("alpha", b"first body")])
+    assert out.getvalue()[:4] == b"KNF2"
+    v1 = (FIXTURES / "good.bin").read_bytes()
+    assert v1[:4] == b"KNF1"
+    assert [m.name for m in _read(v1, {"alpha": 1024, "beta": 1024})] == ["alpha", "beta"]
+    old = frames.MAGIC_V1 + _header([(b"alpha", 64)])[4:] + _empty(b"alpha") + _final(1)
+    assert _reason(old, {"alpha": 64}) == "header"
+    with pytest.raises(frames.FrameError, match="unknown frame type byte 0x03"):
+        _read(old, {"alpha": 64}, frozenset({"alpha"}))
+
+
+def test_an_empty_member_is_accepted_only_when_marked_and_measured_as_nothing_read_and_exit_0() -> None:
+    manifest = {"alpha": 64, "beta": 64}
+    head = _header([(b"alpha", 64), (b"beta", 64)])
+    tail = _member(b"beta", b"x") + _final(2)
+    marked = frozenset({"alpha"})
+    (alpha, beta) = _read(head + _empty(b"alpha") + tail, manifest, marked)
+    assert (alpha.name, alpha.data, alpha.sha256, alpha.empty) == ("alpha", b"", hashlib.sha256(b"").hexdigest(), "clean")
+    assert beta.empty == ""
+    # Not marked, or marked for another member: refused, as is any zero length body frame.
+    assert _reason(head + _empty(b"alpha") + tail, manifest) == "empty"
+    with pytest.raises(frames.FrameError, match="may not be empty"):
+        _read(head + _empty(b"alpha") + tail, manifest, frozenset({"beta"}))
+    # Bytes read from stdout, or a non-zero exit, refuse the frame even for a marked member.
+    for raw, check in [(_empty(b"alpha", stdout=1), "1 bytes were read"), (_empty(b"alpha", status=1), "exited 1"),
+                       (_empty(b"alpha", status=-9), "exited -9")]:
+        with pytest.raises(frames.FrameError) as caught:
+            _read(head + raw + tail, manifest, marked)
+        assert caught.value.reason == "empty" and check in str(caught.value), str(caught.value)
+    assert _reason(head + _member(b"alpha", b"") + tail, manifest) == "empty"
+
+
+def test_an_empty_member_whose_tool_wrote_to_stderr_reads_as_spoke() -> None:
+    raw = _header([(b"alpha", 64)]) + _empty(b"alpha", stderr=1) + _final(1)
+    (alpha,) = _read(raw, {"alpha": 64}, frozenset({"alpha"}))
+    assert alpha.empty == "spoke" and alpha.data == b""
+
+
+def test_an_empty_frame_is_checked_in_the_member_frames_order() -> None:
+    # extra before the name, then the name, undeclared, duplicate, a short measurement, and last the marks and measures.
+    marked = frozenset({"alpha", "beta"})
+    one = _header([(b"alpha", 64)])
+    assert _reason(one + _member(b"alpha", b"x") + _empty(b"Bad"), {"alpha": 64}) == "extra"
+    assert _reason(one + _empty(b"Bad", stdout=1), {"alpha": 64}) == "name"
+    assert _reason(one + _empty(b"beta", stdout=1), {"alpha": 64, "beta": 64}) == "undeclared"
+    two = _header([(b"alpha", 64), (b"beta", 64)])
+    assert _reason(two + _member(b"alpha", b"x") + _empty(b"alpha", stdout=1), {"alpha": 64, "beta": 64}) == "duplicate"
+    with pytest.raises(frames.FrameError) as caught:
+        _read(two + _empty(b"alpha") + _empty(b"alpha"), {"alpha": 64, "beta": 64}, marked)
+    assert caught.value.reason == "duplicate"
+    assert _reason(one + _empty(b"alpha", stdout=1)[:-1], {"alpha": 64}) == "truncated"
+    # A type byte past 0x03 is unknown in version 2.
+    assert _reason(one + bytes([0x04]), {"alpha": 64}) == "header"
+
+
+def test_write_sends_a_measured_empty_member_and_refuses_one_in_version_1() -> None:
+    out = io.BytesIO()
+    frames.write(out, [("alpha", frames.Measured(stderr=12))], caps={"alpha": 1024})
+    assert out.getvalue() == (FIXTURES / "empty_spoke.bin").read_bytes()
+    with pytest.raises(ValueError, match="version 1"):
+        frames.write(io.BytesIO(), [("alpha", frames.Measured())], magic=frames.MAGIC_V1)
+    v1 = io.BytesIO()
+    frames.write(v1, [("alpha", b"first body"), ("beta", b"second body, a little longer")], caps={"alpha": 1024, "beta": 1024},
+                 magic=frames.MAGIC_V1)
+    assert v1.getvalue() == (FIXTURES / "good.bin").read_bytes()

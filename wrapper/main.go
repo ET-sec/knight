@@ -3,7 +3,8 @@
 // itself undumpable, reads the control header from stdin within the loss window, runs the tool the header names
 // under supervision (package supervise), and writes the tool's stdout to its own stdout as frames (package
 // frames): a header that declares the member, the member when the tool's output was read whole and within its
-// cap, and a final frame whose status is the wrapper's own exit code.
+// cap, an empty member frame with the bytes read from stdout and stderr and the exit status when the tool ended on
+// its own and wrote nothing to stdout, and a final frame whose status is the wrapper's own exit code.
 //
 // Exit codes: 125 with no frame when the wrapper cannot prepare itself or the control header is refused or never
 // arrives, and 125 with a final frame when it cannot make the tool's pipes; 126 and 127 when the tool cannot run
@@ -97,8 +98,14 @@ func run(in io.Reader, out, errs io.Writer, term <-chan os.Signal, window time.D
 	}
 	member := h.Members[0]
 	var bodies []frames.Body
-	if res.Output != nil {
+	switch {
+	case res.Output != nil:
 		bodies = []frames.Body{{Name: member.Name, Data: res.Output}}
+	case res.Cause == "":
+		// The tool ended on its own and wrote nothing: the member goes as an empty frame with what was measured, and
+		// the reader, which holds the profile's may-be-empty marks, decides.
+		measured := frames.Measured{Stdout: res.StdoutBytes, Exit: res.Status, Stderr: res.StderrBytes}
+		bodies = []frames.Body{{Name: member.Name, Empty: &measured}}
 	}
 	declared := []frames.Declared{{Name: member.Name, Cap: member.Cap}}
 	if err := frames.WriteDeclared(out, declared, bodies, res.Status); err != nil {

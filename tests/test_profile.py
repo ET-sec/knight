@@ -270,6 +270,32 @@ def test_a_bad_output_manifest_is_refused(output):
         profile.validate(data, "scout", "nmap")
 
 
+def _naabu():
+    return yaml.safe_load((ROOT / "profiles" / "scout" / "naabu.yaml").read_text())
+
+
+def test_only_naabus_output_member_may_be_marked_may_be_empty():
+    # A run that finds nothing writes nothing, so naabu's member may arrive as an empty frame (frames.py, version 2);
+    # every other tool's member must carry a body.
+    data = _naabu()
+    data["output"] = {"ports.json": {"max_bytes": 1024, "may_be_empty": True}}
+    profile.validate(data, "scout", "naabu")
+    assert profile.Profile(data).output_manifest == {"ports.json": 1024}
+    assert profile.Profile(data).may_be_empty == frozenset({"ports.json"})
+    data["output"] = {"ports.json": {"max_bytes": 1024}}
+    profile.validate(data, "scout", "naabu")
+    assert profile.Profile(data).may_be_empty == frozenset()
+    assert profile.Profile(_nmap()).may_be_empty == frozenset()
+    for bad in ("yes", 1, False, None):
+        data["output"] = {"ports.json": {"max_bytes": 1024, "may_be_empty": bad}}
+        with pytest.raises(profile.ProfileError, match="output member ports.json may_be_empty must be true"):
+            profile.validate(data, "scout", "naabu")
+    nmap = _nmap()
+    nmap["output"] = {"scan.xml": {"max_bytes": 1024, "may_be_empty": True}}
+    with pytest.raises(profile.ProfileError, match=r"only scout/naabu may mark an output member may_be_empty, not scout/nmap"):
+        profile.validate(nmap, "scout", "nmap")
+
+
 def test_a_parsed_profile_declares_one_output_member():
     # The parser gets the one verified member, so no rule picks among several.
     data = _nmap()
