@@ -1051,11 +1051,12 @@ def _status(args: argparse.Namespace) -> int:
     return 0
 
 
-# knight sched explain and replay. Both read the engagement's chain and the scheduler journal, and explain reads
-# queue.db read only to find the call's submission; neither asks knightd, needs a token or writes a file.
+# knight sched explain and replay. Both read the engagement's chain and the scheduler journal, and explain opens
+# queue.db read only to find the call's submission. Neither asks knightd, needs a token or writes a record; SQLite
+# leaves a queue.db-shm and an empty queue.db-wal beside queue.db when explain opens it and they are not there yet.
 # What each deferral reason and start rule means, in the words explain prints.
 SCHED_WAITED = {
-    decide.HELD: "its engagement was held, by a pause or a stop",
+    decide.HELD: "its engagement was held (knight status and run/knightd.log name the hold)",
     decide.SUBMISSION_WORKERS: "its submission already ran as many calls as it has workers",
     decide.TARGET_SLOT_BUSY: "its target already ran as many calls as its per-target limit allows",
     decide.CAPACITY: "every slot was taken",
@@ -1115,7 +1116,7 @@ def _sched_words(data: dict[str, Any]) -> str:
         why, runner_up = data.get("why"), data.get("runner_up")
         behind = (f"the next call of its engagement in line, {runner_up}, waited" if runner_up
                   else "no call of its engagement waited behind it")
-        return (f"started as class {data.get('class')} by {SCHED_RULE.get(why, 'a rule this knight does not know')} "
+        return (f"was given a slot as class {data.get('class')} by {SCHED_RULE.get(why, 'a rule this knight does not know')} "
                 f"({why}); {behind}")
     if op == "pause":
         return f"the engagement was paused by {kind}: {data.get('reason')}"
@@ -1125,8 +1126,8 @@ def _sched_words(data: dict[str, Any]) -> str:
 
 
 def _sched_explain(args: argparse.Namespace) -> int:
-    """Every sched entry about the call in chain order: its submission's admit, each deferral written, each start, and each
-    pause or continue of the engagement between the first of them and its last start."""
+    """Every sched entry about the call in chain order: its submission's admit, each deferral written, each time it was
+    given a slot, and each pause or continue of the engagement between the first of them and the last slot given."""
     call_id = _sched_call(args.call_id)
     entries = audit.entries(args.engagement)
     sched = _sched_entries(entries)
@@ -2287,9 +2288,9 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
     rep.set_defaults(func=_audit_repair)
 
-    sched_cmd = sub.add_parser("sched", help="read the scheduler's records of one call from the audit chain and the scheduler journal; asks knightd nothing and writes nothing")
+    sched_cmd = sub.add_parser("sched", help="read the scheduler's records of one call from the audit chain and the scheduler journal; asks knightd nothing and writes no record, though explain leaves queue.db-shm and an empty queue.db-wal beside queue.db when they are not there")
     sched_sub = sched_cmd.add_subparsers(dest="action", required=True)
-    sx = sched_sub.add_parser("explain", help="list every scheduler entry about the call in plain words: its submission's admit, each deferral the scheduler wrote with its reason, any pause, and each start with its class, rule and runner-up")
+    sx = sched_sub.add_parser("explain", help="list every scheduler entry about the call in plain words: its submission's admit, each deferral the scheduler wrote with its reason, any pause, and each time the call was given a slot, with its class, rule and runner-up; its start is the call's own call_started entry")
     sx.add_argument("engagement")
     sx.add_argument("call_id")
     sx.set_defaults(func=_sched_explain)

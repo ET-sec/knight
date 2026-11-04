@@ -133,11 +133,11 @@ def test_explain_lists_every_decision_about_a_call_with_its_reason_in_plain_word
     lines = out[1:]
     expected = [
         f"admitted in submission {run.p3_sub} with 2 calls, sent by operator",
-        "waited: its engagement was held, by a pause or a stop (held)",
+        "waited: its engagement was held (knight status and run/knightd.log name the hold) (held)",
         "waited: every slot was taken (capacity)",
         "the engagement was paused by operator: operator",
         "the engagement was taken up again by operator",
-        "started as class P3 by the share of the free slots that P3 and P4 split (share); no call of its engagement "
+        "was given a slot as class P3 by the share of the free slots that P3 and P4 split (share); no call of its engagement "
         "waited behind it",
     ]
     assert len(lines) == len(expected)
@@ -154,7 +154,7 @@ def test_explain_lists_every_decision_about_a_call_with_its_reason_in_plain_word
     assert cli.main(["sched", "explain", ENG, run.p2]) == 0
     out = capsys.readouterr().out.splitlines()
     assert out[1].endswith(f"admitted in submission {run.p2_sub} with 1 calls, sent by operator")
-    assert out[-1].endswith(f"started as class P2 by its class, plan rank and enqueue order, as P1 and P2 calls go "
+    assert out[-1].endswith(f"was given a slot as class P2 by its class, plan rank and enqueue order, as P1 and P2 calls go "
                             f"first (class_rank); the next call of its engagement in line, {run.p3[0]}, waited")
 
 
