@@ -22,7 +22,8 @@ from opabin import needs_opa
 
 from knight import audit, cli, credential, decision, findings, parse, passkey, records, run, scope
 from knight.verify import web as verify_web
-from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, replay_one, scan, three, three_verdict, verdict
+from test_findings import (APPROVED, ENGAGEMENT, REPLIES, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, replay_one, request_of, scan, three, three_verdict,
+                           verdict)
 from test_run import docker, home, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -453,6 +454,48 @@ def test_a_verdict_with_one_replay_entry_renders_as_it_did(home, signed, monkeyp
     assert b"Replay 1 of" not in full and b"Replay 1 of" not in clean
     at_main = [(GOLDEN / f"report-1-one-entry-{tier}.md").read_bytes() for tier in report.TIERS]
     assert [steady(full), steady(clean)] == [steady(raw) for raw in at_main]
+
+
+def replay_sends(finding, fixture, lines, run_id, ordinal):
+    """One replay call of the finding's request that asked for `len(lines)` sends, whose record holds those lines of a
+    fixture as its replies, sends 1 onward; its chain entry. replay_one writes the one-send call."""
+    loc, sha256 = finding["location"], request_of(finding)["request_sha256"]
+    rows = (REPLIES / fixture).read_text().splitlines()
+    out = b"".join(json.dumps({**json.loads(rows[n]), "send": k, "request_sha256": sha256}).encode() + b"\n" for k, n in enumerate(lines, 1))
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, out)
+    named = {"finding": finding["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256}
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "replay", "profile": "request", "target": SCAN["target"],
+            "inputs": {"finding": finding["id"], "scheme": loc["scheme"], "port": loc["port"], "sends": len(lines), "ordinal": ordinal},
+            "resolved_address": APPROVED, "replay_of": named}
+    run.write_record(run.Result("done", call, evidence_sha256=ev, responses=[{"target": SCAN["target"], **r} for r in parse.replay_v1(out)]), {})
+    return last_call()
+
+
+def test_replay_calls_of_one_and_two_sends_verify_nothing_and_section_6_cites_both(home, signed):
+    # findings admits replay calls of any sends adding up to three, and the verifier's judge
+    # calls every split other than one call of three or three calls of one inconclusive. So a verified finding's
+    # "Replay k of n" lines, which print only for several calls, always say sends 1; this pins that premise. Under
+    # knight.report/2 the inconclusive verdict cites both calls, and a verdict that calls the split reproduced
+    # renders nothing.
+    scan()
+    f = csp_at_root()
+    reps = [replay_one(f, "10038-positive.jsonl", 0, "v1", 1), replay_sends(f, "10038-positive.jsonl", [1, 2], "v2", 2)]
+    stuck = three_verdict("finding_replay_inconclusive", f, reps)
+    assert stuck["data"]["result"] == "inconclusive" and "from 2 calls" in stuck["data"]["reason"], stuck["data"]["reason"]
+    (block,) = [b for b in findings.collect(ENGAGEMENT) if b["id"] == f["id"]]
+    assert block["status"] == "candidate"
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    raw = report.render(model, "full")
+    assert b"Replay 1 of" not in raw
+    (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
+    assert {stuck["seq"], reps[0]["seq"], reps[1]["seq"]} <= seqs_of(raw, row[1])
+    kept, _entry = report.write(model, "full", raw)
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == []
+    three_verdict("finding_replayed", f, reps, result="reproduced")
+    with pytest.raises(findings.FindingError, match="does not hold when its replay is judged again"):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
 
 
 def test_hostile_alert_text_renders_inert(home, signed):

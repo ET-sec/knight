@@ -153,15 +153,20 @@ def test_a_flipped_byte_only_the_evidence_index_rests_on_fails_rule_4(home, sign
 
 
 def test_one_flipped_byte_in_the_second_replay_evidence_fails_rule_4(home, signed):
-    # Slice 6.3: a finding verified on three replay calls cites each of them in section 4, with a claim of its own
-    # that names the call's record and evidence hashes, so rule 4 rehashes every one of them and a flip in the second
-    # call's evidence names that entry.
+    # A finding verified on three replay calls cites each of them in section 4, with a claim of its own
+    # that names the call's record and evidence hashes. The three replies are fixture lines 0 to 2, so each call's
+    # evidence differs, and a flip in the second call's evidence fails rule 4 for that entry alone. Rule 4 names the
+    # first claim in index order that rests on the entry, which is section 1's "Finished calls" claim, and that claim
+    # cited every done call in older reports; so the lint half of this test passes at main too, and the section 4
+    # half, the Replay 2 line's own claim, is what came with knight.report/2.
     from test_findings import csp_at_root, three, three_verdict
+    from test_report import rows_with
 
     scan()
     f = csp_at_root()
     reps = three(f, "10038-positive.jsonl")
     three_verdict("finding_replayed", f, reps)
+    assert len({r["data"]["evidence_sha256"] for r in reps}) == 3
     full, _clean = models(signed)
     raw = report().render(full, "full")
     kept = recorded(full, "full", raw)
@@ -176,9 +181,12 @@ def test_one_flipped_byte_in_the_second_replay_evidence_fails_rule_4(home, signe
     assert row.split(" | ")[2] == str(second["seq"]) and digest in row
     flip(digest)
     problems = lint(kept, signed)
-    # Rule 3 fails too, since the reader judges the replies again; rule 4 names the entry and a claim resting on it.
-    rule4 = re.compile(rf"audit entry {second['seq']}, which claim c[0-9]+ rests on: evidence {digest} cited by record {re.escape(record)} no longer matches its hash, or was not sealed for this engagement \(.+\)")
+    # Rule 3 fails too, since the reader judges the replies again; rule 4 names the second entry, and no other, with
+    # the "Finished calls" claim.
+    (finished,) = rows_with(raw, 1, "Finished calls: ")
+    rule4 = re.compile(rf"audit entry {second['seq']}, which claim {finished[1]} rests on: evidence {digest} cited by record {re.escape(record)} no longer matches its hash, or was not sealed for this engagement \(.+\)")
     assert [p for p in problems if rule4.fullmatch(p)], problems
+    assert {int(m[1]) for p in problems if (m := re.match(r"audit entry ([0-9]+), which claim ", p))} == {second["seq"]}, problems
 
 
 def test_an_edited_osint_record_fails_rule_4(home, signed):
