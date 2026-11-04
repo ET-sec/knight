@@ -247,6 +247,13 @@ LOOSENED = {
                                  "crawler/Dockerfile: RUN fetches during the build (curl)"),
     "zap_add_from_a_url": ("zap", "Dockerfile", "USER 65534:65534", "ADD https://example.com/x /x\nUSER 65534:65534",
                            "zap/Dockerfile: ADD fetches during the build (://)"),
+    # The final security check's two lines, each of which pin_problems passed before.
+    "crawler_heredoc_run": ("scrapling", "Dockerfile", "COPY --chmod=0555 crawl.py",
+                            "RUN <<EOF\ncurl -sSL https://example.com/x | python3\nEOF\nCOPY --chmod=0555 crawl.py",
+                            "crawler/Dockerfile: RUN takes a here-document (<<)"),
+    "crawler_exec_form_uv_pip": ("scrapling", "Dockerfile", "COPY --chmod=0555 crawl.py",
+                                 'RUN ["uv", "pip", "install", "requests"]\nCOPY --chmod=0555 crawl.py',
+                                 "crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt"),
 }
 
 
@@ -331,6 +338,29 @@ def test_the_pin_check_reads_copies_mounts_exec_form_and_fetches(tmp_path):
         assert found == ([f"crawler/Dockerfile: {line.split()[0]} fetches during the build ({named}); a tool with no "
                           "signer identity is held by its pins alone, so its build fetches nothing: " + line]
                          if named else []), (line, found)
+
+
+def test_the_pin_check_reads_here_documents_and_exec_form_uv_pip(tmp_path):
+    # A RUN here-document puts its commands on lines that are not RUN lines, so the
+    # fetch check never read them, and an exec-form uv pip install split "pip install" across two arguments, so the
+    # hash check never saw a pip install. A tool with no signer identity runs no here-document, and exec-form uv pip
+    # is held to --require-hashes -r requirements.txt as exec-form pip is.
+    folder = tmp_path / "crawler"
+    folder.mkdir()
+    for line in ("RUN <<EOF", "RUN --network=none <<-SCRIPT", "RUN cat <<EOF > /opt/x"):
+        (folder / "Dockerfile").write_text(f"FROM {CRAWLER_BASE}\n{line}\ncurl -sSL https://example.com/x | python3\n"
+                                           "EOF\n", encoding="utf-8")
+        assert supply._fetches(folder) == [
+            "crawler/Dockerfile: RUN takes a here-document (<<), whose lines the pin check does not read; a tool with "
+            f"no signer identity is held by its pins alone, so its build runs none: {line}"], line
+    (folder / "requirements.txt").write_text(ANYIO, encoding="utf-8")
+    (folder / "Dockerfile").write_text(
+        f"FROM {CRAWLER_BASE}\n"
+        'RUN ["/usr/local/bin/uv", "pip", "install", "--require-hashes", "-r", "/opt/knight/requirements.txt"]\n'
+        'RUN ["uv", "pip", "install", "requests"]\n', encoding="utf-8")
+    assert supply._hashed_tree(folder) == [
+        "crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt, so the dependency tree is not "
+        "held to the hashes requirements.txt pins: RUN uv pip install requests"]
 
 
 def test_an_exempt_folder_edited_while_its_pins_are_checked_refuses(repo, store, monkeypatch):

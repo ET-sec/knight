@@ -631,9 +631,9 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
     ADD fetching anything during the build; for gosumdb the module line of go.sum and go.mod; for registry_digest the
     Dockerfile's base; and for pypi_hash a hash requirements.txt pins for the same version. A folder whose kind pins
     no signer identity is held by its pins alone, so for registry_digest and pypi_hash every base the Dockerfile builds
-    from is pinned by digest (`_digest_bases`), the build fetches nothing of its own (`_fetches`), and for pypi_hash
-    the whole dependency tree installs through pip --require-hashes from a requirements.txt that pins every
-    requirement by version and hash (`_hashed_tree`). These checks read the common forms of each instruction; they
+    from is pinned by digest (`_digest_bases`), the build fetches nothing of its own and runs no here-document
+    (`_fetches`), and for pypi_hash the whole dependency tree installs through pip --require-hashes from a
+    requirements.txt that pins every requirement by version and hash (`_hashed_tree`). These checks read the common forms of each instruction; they
     guard against drift, and review of the repository stays the control against a writer of the checkout.
     """
     shown = f"{path.name}/{LOCK}"
@@ -685,6 +685,9 @@ PIP_INSTALL = re.compile(r"\bpip3? install\b")
 # The program of an exec-form RUN that is pip: pip, pip3 or pip3.12, by name or path. An exec-form RUN names pip
 # too when it runs python -m pip, or hands a shell a pip install.
 PIP_PROGRAM = re.compile(r"(?:\S*/)?pip[0-9.]*")
+# The program of an exec-form RUN that is uv, by name or path: uv pip install takes pip's arguments, so an exec-form
+# ["uv", "pip", ...] is held as pip is.
+UV_PROGRAM = re.compile(r"(?:\S*/)?uv")
 # What a build of a tool with no signer identity must never name in a RUN or ADD: an address, or a program that fetches.
 FETCHES = re.compile(r"://|(?<![\w.-])(?:curl|wget|apt-get|apk)(?![\w.-])")
 # A git address ADD fetches from, user@host:path.
@@ -792,13 +795,19 @@ def _exec_form(line: str) -> list[str] | None:
 
 def _fetches(path: Path) -> list[str]:
     """A build of a tool with no signer identity fetches nothing of its own: no RUN or ADD line of the Dockerfile at
-    `path` names an address or curl, wget, apt-get or apk, and no ADD takes a git address. Its pinned base and its
-    hashed requirements are all it pulls."""
+    `path` names an address or curl, wget, apt-get or apk, no ADD takes a git address, and no RUN takes a
+    here-document, whose lines are not RUN lines and so would go unread. Its pinned base and its hashed requirements
+    are all it pulls."""
     found = []
     for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8")):
         words = line.split(" ")
         if words[0].upper() not in ("RUN", "ADD"):
             continue
+        if words[0].upper() == "RUN" and "<<" in line:
+            # A here-document's body follows on lines of its own, which this check reads as other
+            # instructions.
+            found.append(f"{path.name}/Dockerfile: RUN takes a here-document (<<), whose lines the pin check does not "
+                         f"read; a tool with no signer identity is held by its pins alone, so its build runs none: {line}")
         named = FETCHES.search(line)
         what = named.group(0) if named is not None else None
         if what is None and words[0].upper() == "ADD" and any(GIT_ADDRESS.fullmatch(w) for w in words[1:]):
@@ -827,6 +836,7 @@ def _hashed_tree(path: Path) -> list[str]:
     for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8")):
         argv = _exec_form(line)
         if argv and (PIP_PROGRAM.fullmatch(argv[0]) or argv[1:3] == ["-m", "pip"]
+                     or (UV_PROGRAM.fullmatch(argv[0]) and argv[1:2] == ["pip"])
                      or any(PIP_INSTALL.search(a) for a in argv)):
             # An exec-form RUN that names pip runs it with no shell, and pip installs what its arguments name.
             commands.append(" ".join(["RUN", *argv]))
