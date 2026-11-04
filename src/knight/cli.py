@@ -22,7 +22,8 @@ themselves; `knight run --detach` and `knight continue` leave that to knightd,
 which runs the calls they hand it or let go.
 
 `knight run --detach` hands a calls file to knightd, the daemon of this Knight home, starting it when none runs;
-`knight status` reads the queue knightd keeps, read only, and `knight pause` and `knight continue` steer an
+`knight status` reads the queue knightd keeps, read only, with the in-flight files the running calls leave
+(observe.py), and `knight pause` and `knight continue` steer an
 engagement's place in it. `knight run --detach` verifies nothing itself before it submits, so it records none of the
 passkey state a foreground run records when it verifies the scope; knightd verifies read only, and refuses a scope
 that still needs that state (`scope_unrecorded`) until `knight scope verify` records it.
@@ -53,7 +54,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, decide, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, intake, knightd, lab, notes, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, decide, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, intake, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -1134,15 +1135,48 @@ def _lane_state(engagement: str) -> str | None:
     return "lanes held: " + ", ".join(f"{lane} ({control.DECOY_STOP})" for lane in sorted(lanes))
 
 
+def _in_flight(engagement: str, rows: list[queuestore.Row], found: list[dict[str, Any]]) -> list[str]:
+    """One line for each listed row of `engagement` that has an in-flight record (observe.py), in the rows' order.
+
+    A record counts as the running knightd's only when its pid is the lock holder's and its start time is that
+    process's (knightd.process_started); the line then names the command and how long it has run by observe.clock,
+    in whole seconds under a minute and minutes and seconds above. Any other record, and every record with knightd
+    down, reads as stale: a dead knightd, or a later process given its pid, left it. A record under another
+    engagement is passed over. Only the checked label and times are printed, never a target or an argument.
+    """
+    records = {r["call_id"]: r for r in found if r["engagement"] == engagement}
+    listed = [(row.call_id, records[row.call_id]) for row in rows if row.call_id in records]
+    if not listed:
+        return []
+    try:
+        holder = _knightd_client().holder()
+    except intake.ClientError:
+        holder = None
+    started = knightd.process_started(holder) if holder is not None else None
+    lines = []
+    for call_id, record in listed:
+        if started is None or record["pid"] != holder or record["started"] != started:
+            lines.append("    " + t(f"{call_id[:8]} in flight record is not the running knightd's (stale)"))
+            continue
+        age = max(0, int(observe.clock() - record["since"]))
+        shown = f"{age}s" if age < 60 else f"{age // 60}m{age % 60}s"
+        lines.append("    " + t(f"{call_id[:8]} in flight: {record['label']}, {shown}"))
+    return lines
+
+
 @_knightd_errors
 def _status(args: argparse.Namespace) -> int:
     """knightd's state, then each engagement's pause, its counts by state and its waiting calls, from queue.db read
-    only, the lock file and the pause flags. It opens no socket, so it works, and says the same, with knightd down."""
+    only, the lock file and the pause flags; under the calls listed, the command each running one has in flight and
+    for how long, from the in-flight files (observe.py). It opens no socket, so it works, and says the same, with
+    knightd down."""
     if args.engagement is not None:
         control.pause_path(args.engagement)
     path = queuestore.queue_path()
     store = queuestore.SqliteQueue(path) if path.exists() else None
     try:
+        # Read once, so each engagement's lines come from the same files; a file observe.read refuses is passed over.
+        found = observe.read().records if store is not None else []
         print(f"knightd: {t(_knightd_state(store))}")
         if store is None:
             print("no queue yet: nothing has been submitted to knightd on this Knight home")
@@ -1170,6 +1204,8 @@ def _status(args: argparse.Namespace) -> int:
                       f"{t(row.wait_reason or '-')}")
             if len(rows) > STATUS_ROWS:
                 print(f"  and {len(rows) - STATUS_ROWS} more waiting calls")
+            for line in _in_flight(name, rows[:STATUS_ROWS], found):
+                print(line)
     finally:
         if store is not None:
             store.close()

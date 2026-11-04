@@ -29,7 +29,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import cli, control, intake, knightd, paths, queuestore
+from knight import cli, control, intake, knightd, observe, paths, queuestore
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -336,3 +336,163 @@ def test_detach_interactive_and_background_set_the_request_keys_and_refuse_each_
                          str(calls_file(tmp_path, 1)), flag]) == 2
         err = capsys.readouterr().err
         assert flag in err and "--detach" in err
+
+
+# knight status names the command each running call has in flight (observe.py) and for how long,
+# and says when that record is not the running knightd's. The records are written here as a knightd in this process
+# writes them, so each case can be set exactly; tests/test_status_stuck.py has the pump write one for real.
+INSPECT = "docker image inspect"
+STALE = "in flight record is not the running knightd's (stale)"
+
+
+def place(call_id: str, *, raw: bytes | None = None, **over: Any) -> None:
+    """Write the in-flight record of `call_id` as the knightd in this process would, with `over` in place of its
+    fields, or `raw` as the whole file."""
+    record = {"v": 1, "call_id": call_id, "engagement": ENG, "label": INSPECT, "since": 1000.0, "pid": os.getpid(),
+              "started": knightd.process_started(os.getpid()), **over}
+    path = observe.folder() / f"{call_id}.json"
+    path.write_bytes(json.dumps(record).encode("utf-8") if raw is None else raw)
+    os.chmod(path, 0o600)
+
+
+def listed(shown: str) -> list[str]:
+    """The call ids, cut to 8 characters, of the rows status listed, in its order."""
+    return [line.split()[0] for line in shown.splitlines()
+            if line.startswith("  ") and line.split()[-2:-1] == ["queued"]]
+
+
+def flights(shown: str) -> list[str]:
+    return [line for line in shown.splitlines() if " in flight" in line]
+
+
+def status(capsys, *more: str) -> str:
+    assert cli.main(["status", *more]) == 0
+    return capsys.readouterr().out
+
+
+def queued(signed: tuple[Path, Path], tmp_path: Path, daemon: knightd.Daemon, count: int, capsys) -> list[str]:
+    """Hold the engagement, detach `count` calls to it, and give their full call ids in the order status lists them."""
+    assert cli.main(["pause", ENG]) == 0
+    wait_for(lambda: daemon.holds.held(ENG))
+    assert detach(signed, calls_file(tmp_path, count)) == 0
+    capsys.readouterr()
+    full = {r.call_id[:8]: r.call_id for r in stored()}
+    ids = [full[short] for short in listed(status(capsys))]
+    assert len(ids) == count
+    return ids
+
+
+def test_status_names_the_command_a_running_call_has_in_flight_and_for_how_long(signed, tmp_path, monkeypatch,
+                                                                                 capsys):
+    """A record of the running knightd (the lock holder's pid and that process's start time) under a listed row adds
+    one line under the engagement's table: the row's call id cut to 8 characters, the command and how long it has
+    run, by observe.clock. Every other line is as before, status opens no socket, and STATUS_ROWS still bounds the
+    rows listed, their lines included."""
+    monkeypatch.setattr(observe, "clock", lambda: 1130.5)
+    tried: list[Any] = []
+
+    def refused(self: Any, *args: Any, **kwargs: Any) -> Any:
+        tried.append(args)
+        raise AssertionError(f"knight status connected to a socket: {args!r}")
+
+    with kf.running() as daemon:
+        ids = queued(signed, tmp_path, daemon, 3, capsys)
+        before = status(capsys)
+        place(ids[0])
+        place(ids[2], since=1129.0)
+        with monkeypatch.context() as m:
+            m.setattr(socket.socket, "connect", refused)
+            m.setattr(socket.socket, "connect_ex", refused)
+            shown = status(capsys)
+            named = status(capsys, ENG)
+            m.setattr(cli, "STATUS_ROWS", 2)
+            bounded = status(capsys)
+    assert not tried
+    lines = [f"    {ids[0][:8]} in flight: {INSPECT}, 2m10s", f"    {ids[2][:8]} in flight: {INSPECT}, 1s"]
+    assert flights(before) == []
+    assert shown.splitlines() == before.splitlines() + lines
+    assert named == shown
+    assert bounded.splitlines()[-2:] == ["  and 1 more waiting calls", lines[0]]
+    assert ids[2][:8] not in bounded
+
+
+def test_status_marks_a_record_stale_when_knightd_is_down_or_is_another_process(signed, tmp_path, monkeypatch, capsys):
+    """A record counts as the running knightd's only when its pid is the lock holder's and its start time is that
+    process's. A record with another live process's pid, one with that pid and this process's start time, one
+    with this pid and another start time (the pid reused), one with no start time, and every record once the
+    knightd that wrote them has stopped each read as stale, with no command and no age."""
+    monkeypatch.setattr(observe, "clock", lambda: 1130.5)
+    me, parent = os.getpid(), os.getppid()
+    started = knightd.process_started(me)
+    assert started is not None and knightd.process_started(parent) is not None
+    cases = [{"pid": parent, "started": knightd.process_started(parent)}, {"pid": parent},
+             {"started": started + 1}, {"started": None}]
+    with kf.running() as daemon:
+        ids = queued(signed, tmp_path, daemon, 4, capsys)
+        for call_id, over in zip(ids, cases, strict=True):
+            place(call_id, **over)
+        shown = status(capsys)
+    stale = [f"    {call_id[:8]} {STALE}" for call_id in ids]
+    assert flights(shown) == stale
+    for call_id in ids:
+        # Each record exactly as the knightd that has now stopped wrote it.
+        place(call_id)
+    assert not lock_held()
+    down = status(capsys)
+    assert "knightd: down" in down
+    assert flights(down) == stale
+    assert INSPECT not in shown + down and "2m10s" not in shown + down
+
+
+def test_status_prints_no_in_flight_line_when_no_record_exists_and_its_other_lines_are_unchanged(signed, tmp_path,
+                                                                                                capsys):
+    """With no in-flight folder, an empty one, or records only for calls it does not list (a call id in no row, and
+    a listed call's id under another engagement), status prints the same lines, and makes no folder."""
+    with kf.running() as daemon:
+        queued_ids = queued(signed, tmp_path, daemon, 2, capsys)
+        folder = paths.home() / "run" / "inflight"
+        assert not folder.exists()
+        before = status(capsys)
+        assert not folder.exists()
+        observe.folder()
+        empty = status(capsys)
+        place("f" * 32)
+        place(queued_ids[0], engagement="other-001")
+        others = status(capsys)
+    assert flights(before) == []
+    assert empty == before and others == before
+
+
+def test_status_skips_a_record_with_a_label_outside_the_vocabulary_or_over_4_kib(signed, tmp_path, capsys):
+    """Status takes only what observe.read passed: a record whose label is outside observe.LABELS, one padded past
+    4 KiB, and one whose label carries a terminal escape print nothing, and no text of theirs reaches the terminal.
+    A good record beside them still gets its line."""
+    with kf.running() as daemon:
+        ids = queued(signed, tmp_path, daemon, 4, capsys)
+        place(ids[0], label="curl -s http://canary.lab.test")
+        good = json.dumps({"v": 1, "call_id": ids[1], "engagement": ENG, "label": INSPECT, "since": 1000.0,
+                           "pid": os.getpid(), "started": knightd.process_started(os.getpid())}).encode("ascii")
+        place(ids[1], raw=good + b" " * (observe.MAX_BYTES + 1 - len(good)))
+        place(ids[2], label=INSPECT + "\x1b[2J")
+        place(ids[3], since=observe.clock() - 5)
+        shown = status(capsys)
+        assert observe.read().skipped == 3
+    [line] = flights(shown)
+    assert line.startswith(f"    {ids[3][:8]} in flight: {INSPECT}, ")
+    assert "curl" not in shown and "canary" not in shown and "\x1b" not in shown
+
+
+def test_an_age_reads_as_seconds_or_minutes_and_seconds(signed, tmp_path, monkeypatch, capsys):
+    """Whole seconds under a minute, minutes and seconds from a minute up, never hours, rounded down; a clock behind
+    the record reads 0s."""
+    now = [0.0]
+    monkeypatch.setattr(observe, "clock", lambda: now[0])
+    ages = {0: "0s", 12.9: "12s", 59.99: "59s", 60: "1m0s", 130: "2m10s", 3725: "62m5s", -5: "0s"}
+    seen: dict[float, list[str]] = {}
+    with kf.running() as daemon:
+        [call_id] = queued(signed, tmp_path, daemon, 1, capsys)
+        place(call_id)
+        for seconds in ages:
+            now[0] = 1000.0 + seconds
+            seen[seconds] = flights(status(capsys))
+    assert seen == {seconds: [f"    {call_id[:8]} in flight: {INSPECT}, {age}"] for seconds, age in ages.items()}
