@@ -120,3 +120,24 @@ def test_a_plan_names_the_rule_set_it_was_assembled_with(monkeypatch):
     other = plan._assemble(frozen["engagement"], frozen["recorded"], "stand-in-1", plan.FORMAT_1)
     assert other["rules"] == "stand-in-1"
     assert other["candidates"] == frozen["candidates"] and other["sha256"] != frozen["sha256"]
+
+
+def capped_rule_sets() -> list[str]:
+    """The ids of the registered rule sets that declare a failure cap."""
+    from knight import rules
+
+    return sorted(id for id, rule_set in rules.RULE_SETS.items() if rule_set.failure_cap is not None)
+
+
+def test_no_registered_rule_set_declares_a_failure_cap_until_the_advisor_honours_it():
+    # The advisor's view and intake read web-1 whatever set a plan names, so its own checks ignore a set's cap until
+    # 4.0 PR2 (LIMITATIONS, "The advisor does not read a rule set's failure cap"). No set ships a cap before then; PR2
+    # replaces this guard with a test that the advisor honours the cap.
+    assert capped_rule_sets() == []
+
+
+def test_the_failure_cap_guard_names_a_capped_set(monkeypatch):
+    from test_plan_caps import STAND_IN, register_stand_in
+
+    register_stand_in(monkeypatch)
+    assert capped_rule_sets() == [STAND_IN]

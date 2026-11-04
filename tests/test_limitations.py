@@ -999,6 +999,8 @@ def test_limitations_says_what_rule_sets_leave_open():
              "Not yet scheduled"),
             ("Parts of the rule set design are not built",
              ("`inputs.verification`", "`inputs.knowledge_base`", "`--rules`", "`rules_sha256`"), "pull request 2"),
+            ("The advisor does not read a rule set's failure cap", ("`web-1`", "until slice 4.0 pull request 2", "a test fails if one does"),
+             "pull request 2"),
             ("outside the type check", ("`src/knight/naming.py`", "`src/knight/rules/`"), "`pyproject.toml`")):
         gap, effect, closed = _row_with(rows, phrase)
         for part in says:
