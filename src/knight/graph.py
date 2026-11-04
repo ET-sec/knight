@@ -192,20 +192,24 @@ def _page(page: Any, target: str, name: str) -> dict[str, Any]:
     }
 
 
-def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
+def build(engagement: str, upto: int | None = None, lanes: tuple[str, ...] | None = ("web",)) -> dict[str, Any]:
     """Build the engagement's graph. Raises GraphError rather than build from records it cannot trust.
 
     With `upto`, only chain entries up to and including that sequence number
     count, so a plan can be checked against the chain as it stood when the
     plan was made. `chain_head` names the last entry counted.
+
+    `lanes` names the lanes whose failed calls go under `failed`: the web lane
+    alone by default, as before any other lane was read, and every lane with
+    None. Nothing else in the graph depends on it.
     """
     try:
-        return _build(engagement, upto)
+        return _build(engagement, upto, lanes)
     except records.RecordError as exc:
         raise GraphError(str(exc)) from exc
 
 
-def _build(engagement: str, upto: int | None) -> dict[str, Any]:
+def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("web",)) -> dict[str, Any]:
     """build's work: records and evidence come through records.py, whose RecordError build turns into a GraphError."""
     head, entries = records.counted(engagement, upto)
     reader = records.open(engagement)
@@ -218,10 +222,13 @@ def _build(engagement: str, upto: int | None) -> dict[str, Any]:
     failed: dict[str, dict[str, Any]] = {}
     for entry in entries:
         data = entry.get("data")
-        if entry.get("kind") == "call" and isinstance(data, dict) and data.get("status") == "failed" and data.get("lane") == "web":
-            # A crawl that failed: the job, how often and why, so the selector can stop proposing an origin that keeps
-            # failing. Only the target's doing counts: the tool's own exit and output the parser refused. Docker's own
+        if entry.get("kind") == "call" and isinstance(data, dict) and data.get("status") == "failed" and (lanes is None or data.get("lane") in lanes):
+            # A job that failed, in a lane asked for: the job, how often and why, so the selector can stop proposing a job
+            # that keeps failing. Only the target's doing counts: the tool's own exit and output the parser refused. Docker's own
             # exits, Knight's output cap, a kill at Knight's timeout and a harness error do not.
+            if "record" not in data:
+                # knight run writes a run record for every call it records (run._record_call), so this entry is damaged.
+                raise GraphError(f"audit chain entry {entry.get('seq')} records a failed call with no run record, which knight run writes for every call; the chain is damaged or was not written by knight run")
             body = reader.read_record(data)
             cause = body.get("failure")
             if cause not in COUNTED_FAILURES:

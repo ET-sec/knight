@@ -86,7 +86,7 @@ def test_the_plan_docs_say_what_the_plan_code_does():
         assert "refuses while claimed work is still running, before it asks the advisor or writes anything" in text
         assert "a plan for an engagement with no key yet is refused at once" in text
         assert "the first plan is refused" not in text
-        assert "a done call or a failed web call" in text and "has finished calls" not in text
+        assert "a done call or a failed call in any lane" in text and "a failed web call" not in text and "has finished calls" not in text
         assert "administrator range entry lands after it" in text
     for text in (decides, limits):
         for step in ("cannot be read or is not a regular file", "a chain that is missing or broken" if text is decides

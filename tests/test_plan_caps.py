@@ -1,0 +1,133 @@
+"""A rule set may cap how often a failed job is proposed again; web-1 keeps its own crawl cap and its wording.
+
+The catalog holds no fuzz class, so the capped job here comes from a stand-in set registered inside each test and
+never shipped: web-1's rules plus one job in lane `re` with a made-up tool, a cap of two, failures grouped by lane,
+tool and target with the inputs ignored. Everything runs through `plan.compute` on the frozen lab plan's recorded
+inputs, which is pure, so no gate, chain or container is needed.
+"""
+
+import copy
+import dataclasses
+
+import pytest
+from test_plan_frozen import frozen
+
+from knight import graph, plan, rules
+from knight.rules import caps, web_1
+
+TARGET = "juice-shop.lab.test"
+OTHER = "other.lab.test"
+STAND_IN = "stand-in-1"
+FUZZ = "re/fuzzer-x/deep"
+WHY = "a stand-in fuzz job, proposed once per target"
+
+
+def fuzz_jobs(target, done, nodes, failed):
+    """web-1's jobs for the target and one fuzz job, whatever has failed: the cap, never the rule, drops it."""
+    jobs, notes = web_1._rule_jobs(target, done, nodes, failed)
+    fuzz = {"rule": "re.stand-in-fuzz", "lane": "re", "tool": "fuzzer-x", "profile": None, "mode": "deep", "inputs": {"depth": 3}, "suffix": "", "why": WHY}
+    return [*jobs, fuzz], notes
+
+
+def by_lane_tool_target(job):
+    return (job["lane"], job["tool"], job["target"])
+
+
+def register_stand_in(monkeypatch, cap: int = 2) -> rules.RuleSet:
+    monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
+    stand_in = dataclasses.replace(rules.get("web-1"), id=STAND_IN, jobs=fuzz_jobs, failure_cap=cap, cap_key=by_lane_tool_target)
+    rules.register(stand_in)
+    return stand_in
+
+
+def recorded(failed, targets=(TARGET,)):
+    """The frozen lab plan's inputs with these failed jobs, the scope's targets, and a cost for the fuzz job."""
+    rec = copy.deepcopy(frozen()["recorded"])
+    rec["failed"] = failed
+    rec["scope"]["targets"] = list(targets)
+    rec["weights"]["cost"][FUZZ] = 6
+    return rec
+
+
+def failure(target=TARGET, failures=1, causes=("tool_exit",), inputs=None, lane="re", tool="fuzzer-x"):
+    return {"lane": lane, "tool": tool, "target": target, "inputs": inputs if inputs is not None else {"depth": 3}, "failures": failures, "causes": list(causes)}
+
+
+def fuzz_keys(doc):
+    return [c["key"] for c in doc["candidates"] if c["lane"] == "re"]
+
+
+def test_a_fuzz_job_is_not_reproposed_past_its_failure_cap(monkeypatch):
+    register_stand_in(monkeypatch)
+    assert fuzz_keys(plan.compute(recorded([]), STAND_IN)) == [f"{FUZZ}/{TARGET}"]
+    # Two failed records of the job, with other inputs each: the cap groups by lane, tool and target alone.
+    two = [failure(inputs={"depth": 3}), failure(inputs={"depth": 5}, causes=("parser",))]
+    doc = plan.compute(recorded(two), STAND_IN)
+    assert fuzz_keys(doc) == []
+    why = "re/fuzzer-x/deep failed 2 times (parser, tool_exit), at the cap of 2 this rule set sets, so no rule plans it again; run it by hand to retry"
+    assert doc["skipped"] == [{"entry": TARGET, "why": why}]
+    # web-1's own candidates are untouched by the stand-in's cap.
+    web = plan.compute(recorded(two), "web-1")
+    assert [c["key"] for c in doc["candidates"]] == [c["key"] for c in web["candidates"]] == [c["key"] for c in frozen()["candidates"]]
+
+
+def test_one_failure_below_the_cap_is_still_proposed(monkeypatch):
+    register_stand_in(monkeypatch)
+    doc = plan.compute(recorded([failure()]), STAND_IN)
+    assert fuzz_keys(doc) == [f"{FUZZ}/{TARGET}"] and doc["skipped"] == []
+    # A cap of three lets two failures through and stops three.
+    rules.RULE_SETS.pop(STAND_IN)
+    register_stand_in(monkeypatch, cap=3)
+    assert fuzz_keys(plan.compute(recorded([failure(failures=2)]), STAND_IN)) == [f"{FUZZ}/{TARGET}"]
+    assert fuzz_keys(plan.compute(recorded([failure(failures=3)]), STAND_IN)) == []
+
+
+def test_a_failure_on_another_target_does_not_count(monkeypatch):
+    register_stand_in(monkeypatch)
+    doc = plan.compute(recorded([failure(target=OTHER, failures=2)], targets=(TARGET, OTHER)), STAND_IN)
+    assert fuzz_keys(doc) == [f"{FUZZ}/{TARGET}"]
+    assert [s["entry"] for s in doc["skipped"]] == [OTHER]
+    # Another lane or tool on the same target is another job.
+    for other in (failure(lane="scout", failures=2), failure(tool="fuzzer-y", failures=2)):
+        assert fuzz_keys(plan.compute(recorded([other]), STAND_IN)) == [f"{FUZZ}/{TARGET}"]
+    # The cap counts one target's failures even for a key that leaves the target out.
+    rules.RULE_SETS.pop(STAND_IN)
+    rules.register(dataclasses.replace(rules.get("web-1"), id=STAND_IN, jobs=fuzz_jobs, failure_cap=2, cap_key=lambda j: (j["lane"], j["tool"])))
+    doc = plan.compute(recorded([failure(target=OTHER, failures=2)], targets=(TARGET, OTHER)), STAND_IN)
+    assert fuzz_keys(doc) == [f"{FUZZ}/{TARGET}"] and [s["entry"] for s in doc["skipped"]] == [OTHER]
+
+
+@pytest.mark.parametrize("causes", [("docker",), ("output_cap",), ("knight_timeout",), ("harness",), ("output_manifest",), ("sandbox_violation",), ("docker", "tool_exit"), ()])
+def test_only_counted_causes_reach_the_cap(monkeypatch, causes):
+    register_stand_in(monkeypatch)
+    doc = plan.compute(recorded([failure(failures=5, causes=causes)]), STAND_IN)
+    assert fuzz_keys(doc) == [f"{FUZZ}/{TARGET}"] and doc["skipped"] == []
+
+
+def test_the_cap_counts_the_causes_the_graph_counts():
+    assert caps.COUNTED == graph.COUNTED_FAILURES == ("tool_exit", "parser")
+
+
+def test_web_1_crawl_cap_text_is_unchanged(monkeypatch):
+    web = rules.get("web-1")
+    assert (web.failure_cap, web.cap_key) == (None, None) and web_1.CRAWL_MAX_FAILURES == 2
+    crawl = failure(lane="web", tool="scrapling", failures=2, causes=("parser", "tool_exit"), inputs={"max_pages": 50, "port": 3000, "scheme": "http"})
+    doc = plan.compute(recorded([crawl]), "web-1")
+    why = "the crawl of http port 3000 failed 2 times (the parser refused its output, or the crawler exited with an error), so no rule plans it again; run it by hand to retry"
+    assert doc["skipped"] == [{"entry": TARGET, "why": why}]
+    assert [c["key"] for c in doc["candidates"]] == ["scout/naabu/top1000/juice-shop.lab.test"]
+    # A failed job of another lane, which a knight-plan/2 plan now records, changes nothing web-1 plans.
+    others = [failure(failures=9), failure(lane="scout", tool="nmap", failures=9, inputs={"port_profile": "top100"})]
+    assert plan.compute(recorded(others), "web-1") == plan.compute(recorded([]), "web-1")
+    # The stand-in caps its fuzz job and leaves web-1's crawl note as web-1 writes it.
+    register_stand_in(monkeypatch)
+    assert {"entry": TARGET, "why": why} in plan.compute(recorded([crawl]), STAND_IN)["skipped"]
+
+
+@pytest.mark.parametrize(("cap", "key"), [(2, None), (None, by_lane_tool_target), (0, by_lane_tool_target), (True, by_lane_tool_target), ("2", by_lane_tool_target)])
+def test_a_cap_needs_a_whole_number_and_a_key(monkeypatch, cap, key):
+    monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
+    bad = dataclasses.replace(rules.get("web-1"), id=STAND_IN, failure_cap=cap, cap_key=key)
+    with pytest.raises(rules.RuleSetError, match="^rule set 'stand-in-1' needs both a failure cap of at least 1 and a cap key, or neither$"):
+        rules.register(bad)
+    assert STAND_IN not in rules.RULE_SETS

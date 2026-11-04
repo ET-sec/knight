@@ -1,0 +1,98 @@
+"""Failed jobs in the graph: web only by default, every lane when asked, and a knight-plan/1 plan keeps the web-only list.
+
+`graph.build` lists a failed call under `failed` only when its run record names a cause the target produced
+(graph.COUNTED_FAILURES). By default it reads the web lane alone, as it always has, so every caller that names no
+lanes sees the same list and the same `failed_sha256`. `plan.make` asks for every lane, so a knight-plan/2 plan
+records a failed job of any lane; `plan.against_chain` rebuilds a knight-plan/1 plan's list from the web lane alone,
+as that plan was made. A failed call entry with no run record is refused by name, since knight run writes one for
+every call.
+"""
+
+import copy
+
+from opabin import needs_opa
+from test_plan import TARGET, home, keys, scan, signed  # noqa: F401 - fixtures
+
+from knight import audit, cli, graph, plan, records, run
+
+CRAWL_INPUTS = {"max_pages": 50, "port": 3000, "scheme": "http"}
+
+
+def failed_call(lane: str, tool: str, run_id: str, failure: str = "tool_exit", inputs: dict | None = None, profile: str | None = None):
+    """Record a failed call the way `knight run` does: its run record names the cause, its chain entry the record."""
+    call = {"engagement": "lab-001", "run_id": run_id, "lane": lane, "tool": tool, "target": TARGET, "resolved_address": "172.18.0.2", "inputs": inputs or {}}
+    if profile is not None:
+        call["profile"] = profile
+    run.write_record(run.Result(status="failed", call=call, reasons=["tool exited with 1"]), {"failure": failure})
+
+
+def failures():
+    """A finished scan, then failures in two lanes: two scout, one crawl, and one scout failure Knight caused."""
+    scan("top100")
+    failed_call("scout", "nmap", "rs1", inputs={"port_profile": "top1000"})
+    failed_call("scout", "nmap", "rs2", failure="parser", inputs={"port_profile": "top1000"})
+    failed_call("scout", "nmap", "rs3", failure="docker", inputs={"port_profile": "top100"})
+    failed_call("web", "scrapling", "rw1", inputs=CRAWL_INPUTS, profile="fetch")
+
+
+SCOUT = {"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top1000"}, "failures": 2, "causes": ["parser", "tool_exit"]}
+WEB = {"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": CRAWL_INPUTS, "failures": 1, "causes": ["tool_exit"]}
+
+
+def test_graph_failed_is_web_only_by_default(home):
+    failures()
+    g = graph.build("lab-001")
+    assert g["failed"] == [WEB]
+    assert g["failed_sha256"] == graph._hash([WEB])
+    # Naming the web lane is the default, byte for byte.
+    assert graph.build("lab-001", lanes=("web",)) == g
+
+
+def test_graph_failed_covers_every_lane_when_asked(home):
+    failures()
+    g = graph.build("lab-001", lanes=None)
+    # Sorted by target, lane and tool; the docker exit is Knight's own failure and never counts.
+    assert g["failed"] == [SCOUT, WEB]
+    assert g["failed_sha256"] == graph._hash([SCOUT, WEB])
+    assert graph.build("lab-001", lanes=("scout",))["failed"] == [SCOUT]
+    # Only the failed list depends on the lanes: facts, jobs done and the head are the same.
+    web = graph.build("lab-001")
+    assert {k: v for k, v in g.items() if k not in ("failed", "failed_sha256")} == {k: v for k, v in web.items() if k not in ("failed", "failed_sha256")}
+
+
+@needs_opa
+def test_a_knight_plan_1_plan_is_checked_against_the_web_only_failed_list(home, tmp_path, keys):
+    failures()
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    # A knight-plan/2 plan records the failed jobs of every lane, and the chain agrees.
+    assert doc["format"] == plan.FORMAT and doc["recorded"]["failed"] == [SCOUT, WEB]
+    assert plan.against_chain(doc)["problems"] == []
+    # A knight-plan/1 plan made from the same chain recorded the web lane's failures alone, and still agrees.
+    rec = copy.deepcopy(doc["recorded"])
+    rec["failed"] = [WEB]
+    old = plan._assemble("lab-001", rec, plan.FORMAT_1_RULES, plan.FORMAT_1)
+    assert old["format"] == plan.FORMAT_1
+    assert plan.against_chain(old)["problems"] == []
+    # A scout failure after the plan's head changes neither list at the head.
+    failed_call("scout", "naabu", "rs4", inputs={"port_profile": "top100"})
+    assert plan.against_chain(old)["problems"] == []
+    assert plan.against_chain(doc)["problems"] == []
+    # Each list is held to its own lanes: the every-lane list in a knight-plan/1 plan, or the web-only list in a
+    # knight-plan/2 plan, is a problem.
+    wrong_1 = plan._assemble("lab-001", doc["recorded"], plan.FORMAT_1_RULES, plan.FORMAT_1)
+    wrong_2 = plan._assemble("lab-001", rec)
+    for wrong in (wrong_1, wrong_2):
+        assert "the recorded failed crawls differ from those the audit chain gives at the plan's head" in plan.against_chain(wrong)["problems"]
+
+
+@needs_opa
+def test_knight_plan_refuses_a_failed_call_entry_with_no_record_and_names_it(home, tmp_path, keys, capsys):
+    # knight run writes a run record for every call it records, so a failed call entry without one is a damaged chain
+    # or a Knight bug. Planning reads failed calls of every lane, so it refuses and names the entry.
+    scan("top100")
+    path = signed(tmp_path, keys)
+    entry = audit.append("lab-001", "call", {"status": "failed", "run_id": "rs9", "lane": "scout", "tool": "nmap", "target": TARGET})
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
+    err = capsys.readouterr().err
+    assert f"refuse: audit chain entry {entry['seq']} records a failed call with no run record" in err
+    assert [p for p in records.plans_dir("lab-001").glob("*.plan")] == []

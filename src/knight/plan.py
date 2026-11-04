@@ -208,7 +208,7 @@ def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str
             nodes = (recorded.get("graph") or {}).get("nodes") or []
             failed = recorded.get("failed") or []
             hashes = recorded.get("exec_sha256")
-            return common._rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [], failed if isinstance(failed, list) else [], hashes if isinstance(hashes, dict) else {}, jobs=rule_set.jobs, score=rule_set.score)
+            return common._rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [], failed if isinstance(failed, list) else [], hashes if isinstance(hashes, dict) else {}, jobs=rule_set.job_rule(), score=rule_set.score)
     except graph.GraphError as exc:
         # A scope entry the graph cannot put in canonical form, such as a non-ASCII name.
         raise PlanError(str(exc)) from exc
@@ -348,7 +348,8 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         g: dict[str, Any] = {"nodes": [], "edges": [], "done": [], "failed": [], "chain_head": None}
     else:
         try:
-            g = graph.build(engagement)
+            # A knight-plan/2 plan records the failed jobs of every lane, so a rule set can cap any of them.
+            g = graph.build(engagement, lanes=None)
         except graph.GraphError as exc:
             raise PlanError(str(exc)) from exc
     recorded: dict[str, Any] = {
@@ -684,11 +685,13 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
     """
     engagement, recorded = doc["engagement"], doc["recorded"]
     head = recorded["chain_head"]
+    # The failed jobs a plan recorded: the web lane's alone in a knight-plan/1 plan, as it was made, every lane's after.
+    lanes: tuple[str, ...] | None = ("web",) if doc.get("format") == FORMAT_1 else None
     if not audit.chain_path(engagement).exists():
         return None
     try:
         # Every record the chain names, including newer ones, must still check out.
-        graph.build(engagement)
+        graph.build(engagement, lanes=lanes)
     except graph.GraphError as exc:
         return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     try:
@@ -706,7 +709,7 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(head, dict) or type(head.get("seq")) is not int:
         return {"problems": ["the plan's chain head is not a sequence number and hash"], "behind": 0, "newer": []}
     try:
-        g = graph.build(engagement, upto=head["seq"])
+        g = graph.build(engagement, upto=head["seq"], lanes=lanes)
     except graph.GraphError as exc:
         return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     problems = []

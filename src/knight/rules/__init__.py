@@ -16,7 +16,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable
 
-from knight.rules import web_1
+from knight.rules import caps, web_1
+from knight.rules.caps import CapKey
 from knight.rules.common import COST_KEY, TIERS, JobRule, PlanError, Score, _decimal, _whole
 
 # A rule set's weights schema: the planner table the set reads, in canonical form, or PlanError. Unknown keys are
@@ -39,6 +40,16 @@ class RuleSet:
     weights: Weights
     # Each declared module's SHA-256 when the set was frozen, by module name.
     frozen: dict[str, str]
+    # How many times a job may fail, for a cause the target produced, before the set stops proposing it, and which
+    # failed jobs count together (rules/caps.py). Both or neither; web-1 sets neither, its crawl cap is its own code.
+    failure_cap: int | None = None
+    cap_key: CapKey | None = None
+
+    def job_rule(self) -> JobRule:
+        """The set's job rule, with its failure cap applied when it declares one."""
+        if self.failure_cap is None or self.cap_key is None:
+            return self.jobs
+        return caps.capping(self.jobs, self.failure_cap, self.cap_key)
 
 
 RULE_SETS: dict[str, RuleSet] = {}
@@ -49,9 +60,12 @@ PLANNER_TABLE_SET = "web-1"
 
 
 def register(rule_set: RuleSet) -> None:
-    """Hold a rule set under its id, or RuleSetError when a set already holds that id."""
+    """Hold a rule set under its id, or RuleSetError when a set already holds that id or declares a failure cap without a key or below 1."""
     if rule_set.id in RULE_SETS:
         raise RuleSetError(f"rule set {rule_set.id!r} is already registered")
+    cap = rule_set.failure_cap
+    if (cap is None) != (rule_set.cap_key is None) or (cap is not None and (type(cap) is not int or cap < 1)):
+        raise RuleSetError(f"rule set {rule_set.id!r} needs both a failure cap of at least 1 and a cap key, or neither")
     RULE_SETS[rule_set.id] = rule_set
 
 

@@ -822,7 +822,11 @@ def test_a_claim_whose_call_was_not_stopped_stays_open_until_a_halt(home, tmp_pa
     # still run, so a new plan could fire the same job again while the first container ran.
     path, doc, _ = planned(tmp_path, keys, capsys)
     claimed = committed(doc["sha256"], 1, 1)
-    audit.append("lab-001", "call", {"status": "failed", "unstopped": True, "plan": {"sha256": doc["sha256"], "rank": 1, "entry": 1}, "start_entry": claimed["seq"]})
+    # The call's outcome as knight run records it: a sealed run record, and a call entry that names it and its lane.
+    # A Docker failure is Knight's own, so it counts against no job.
+    call = {"engagement": "lab-001", "run_id": "r9", "lane": "scout", "tool": "naabu", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}
+    run.write_record(run.Result(status="failed", call=call, reasons=["the container could not be stopped"]),
+                     {"failure": "docker", "unstopped": True, "plan": {"sha256": doc["sha256"], "rank": 1, "entry": 1}, "start_entry": claimed["seq"], "daemon": DAEMON})
     assert [c["seq"] for c in decision.open_claims(audit.read("lab-001"))] == [claimed["seq"]]
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
     assert f"claimed work is still running (entry {claimed['seq']})" in capsys.readouterr().err
