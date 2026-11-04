@@ -740,7 +740,7 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
     if g["done"] != recorded["done"]:
         problems.append("the recorded jobs done differ from those the audit chain gives at the plan's head")
     if g["failed"] != recorded["failed"]:
-        problems.append("the recorded failed crawls differ from those the audit chain gives at the plan's head")
+        problems.append("the recorded failed jobs differ from those the audit chain gives at the plan's head")
     try:
         # The whole chain and the head: moved checks the head against the chain before it counts.
         behind = len(decision.moved(entries, head))

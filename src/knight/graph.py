@@ -46,7 +46,7 @@ trailing slash, dot segments and query order are left alone.
 
 Jobs that failed are listed too, by job, with how many times each failed and
 why, under `failed` with its own hash `failed_sha256`, so the selector can stop
-proposing a job that keeps failing. `build` lists the web lane's failed crawls
+proposing a job that keeps failing. `build` lists the web lane's failed jobs
 by default, as `knight graph` shows them; `knight plan` asks for every lane for
 a knight-plan/2 plan, and a failed call entry that names no run record is
 refused, since knight run writes one for every call.

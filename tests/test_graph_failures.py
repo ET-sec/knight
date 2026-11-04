@@ -82,7 +82,7 @@ def test_a_knight_plan_1_plan_is_checked_against_the_web_only_failed_list(home, 
     wrong_1 = plan._assemble("lab-001", doc["recorded"], plan.FORMAT_1_RULES, plan.FORMAT_1)
     wrong_2 = plan._assemble("lab-001", rec)
     for wrong in (wrong_1, wrong_2):
-        assert "the recorded failed crawls differ from those the audit chain gives at the plan's head" in plan.against_chain(wrong)["problems"]
+        assert "the recorded failed jobs differ from those the audit chain gives at the plan's head" in plan.against_chain(wrong)["problems"]
 
 
 @needs_opa
@@ -104,3 +104,15 @@ def test_a_failed_call_with_a_null_input_is_listed_as_the_run_read_it(home):
     failed_call("scout", "nmap", "rn1", inputs={"port_profile": "top1000", "ports": None})
     g = graph.build("lab-001", lanes=None)
     assert g["failed"] == [{"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top1000", "ports": []}, "failures": 1, "causes": ["tool_exit"]}]
+
+
+@needs_opa
+def test_a_scout_failure_missing_from_a_knight_plan_2_plan_is_named(home, tmp_path, keys):
+    scan("top100")
+    failed_call("scout", "nmap", "rs1", inputs={"port_profile": "top1000"})
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    assert doc["format"] == plan.FORMAT and [f["lane"] for f in doc["recorded"]["failed"]] == ["scout"]
+    # The same plan, consistent with itself, with the scout failure left out of its recorded list.
+    rec = copy.deepcopy(doc["recorded"])
+    rec["failed"] = []
+    assert "the recorded failed jobs differ from those the audit chain gives at the plan's head" in plan.against_chain(plan._assemble("lab-001", rec))["problems"]

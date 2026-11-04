@@ -320,7 +320,7 @@ def test_failed_crawls_are_checked_against_the_chain(home, tmp_path, keys):
     again = plan._assemble("lab-001", forged["recorded"])
     again["recorded"]["gate_preflight"] = doc["recorded"]["gate_preflight"]
     assert plan.check(again, keys[1]) == []
-    assert "the recorded failed crawls differ from those the audit chain gives at the plan's head" in plan.against_chain(again)["problems"]
+    assert "the recorded failed jobs differ from those the audit chain gives at the plan's head" in plan.against_chain(again)["problems"]
 
 
 
