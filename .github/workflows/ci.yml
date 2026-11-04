@@ -346,7 +346,7 @@ jobs:
           SEMGREP_ENABLE_VERSION_CHECK: "0"
         run: |
           "$RUNNER_TEMP/semgrep/bin/semgrep" --test --metrics=off scripts/semgrep/
-          "$RUNNER_TEMP/semgrep/bin/semgrep" scan --metrics=off --error --disable-nosem --json-output "$RUNNER_TEMP/semgrep.json" --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
+          "$RUNNER_TEMP/semgrep/bin/semgrep" scan --metrics=off --error --disable-nosem --max-target-bytes=0 --json-output "$RUNNER_TEMP/semgrep.json" --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
           python scripts/semgrep_clean.py "$RUNNER_TEMP/semgrep.json"
       # Step 3B/3 (decision B7): the one automated sudo, on a hosted runner, where sudo asks for no password. The runner
       # installs a real root-owned /etc/knight/anchor.toml by piping the command knight anchor init --print-only
