@@ -648,7 +648,7 @@ class ApkPin:
 
 
 def alpine_branch(ref: str) -> str:
-    """The Alpine branch an image is built on, from its tag: alpine:3.24.2 and golang:1.26.9-alpine3.24 give v3.24."""
+    """The Alpine branch an image is built on, from its tag: alpine:3.24.2 and golang:1.27.3-alpine3.24 give v3.24."""
     _, repository, tag, _ = parse_image(ref)
     if repository == "library/alpine":
         if tag == "edge":
