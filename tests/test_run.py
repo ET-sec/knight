@@ -6626,8 +6626,9 @@ def test_a_call_waits_while_knight_tools_install_runs(verified, home, docker):
 def test_tools_knight_cannot_name_refuse_only_a_call_that_runs_a_third_party_image(verified, home, docker, monkeypatch):
     # When the tools in force cannot be named (here a tools chain that does not verify), a call on
     # Knight's own images goes on with no tool_set entry: a replay on the approved address runs the replay image alone,
-    # with no resolver. A call that runs a third-party image still refuses as Knight's own state, before any container:
-    # a scan with nmap, and a replay on the lab name, which nmap's image resolves.
+    # with no resolver. A call that runs a third-party image still refuses before any container: a scan with nmap, and
+    # a replay on the lab name, which nmap's image resolves. A tools chain that exists and does not verify is supply
+    # state Knight cannot trust, so the refusal is tool_state_untrusted, policy, counted.
     body = zap_report(("GET", "/ftp")).replace(b"http://juice-shop.lab.test:3000", b"http://172.18.0.2:3000")
     (ftp,) = zap_findings(verified, docker, monkeypatch, body)
     docker.stdout = zap_report(("GET", "/rest"))
@@ -6649,7 +6650,8 @@ def test_tools_knight_cannot_name_refuse_only_a_call_that_runs_a_third_party_ima
     for go in (lambda: run.execute(dict(SCAN, run_id="r9", target="172.18.0.2"), verified[0], verified[2]),
                lambda: replay(verified, docker, named["id"], run_id="v2")):
         result = go()
-        assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL, (result.status, result.reasons)
+        assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+        assert result.reasons[0].startswith(f"{run.supply.UNTRUSTED}: "), result.reasons
         assert "tools chain" in result.reasons[0] and len(docker.calls) == before
 
 

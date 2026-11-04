@@ -14,7 +14,7 @@ from opabin import needs_opa
 
 import fakebackend
 from knight import audit, decision, failure, paths, run, supply
-from test_run import SCAN, TEST_TAG, _claims, docker, home, verified  # noqa: F401 - fixtures
+from test_run import SCAN, TEST_TAG, _calls, _claims, docker, home, verified  # noqa: F401 - fixtures
 
 ENGAGEMENT = SCAN["engagement"]
 
@@ -132,24 +132,49 @@ def test_tool_set_points_at_the_tools_chain_head(verified, home, docker):
 
 
 @needs_opa
-@pytest.mark.parametrize("why", ["over the cap", "tools chain broken"])
-def test_a_call_whose_tool_set_cannot_be_recorded_refuses_before_any_claim(verified, home, docker, monkeypatch, why):
-    # A tool_set over its cap, or one whose tools chain does not verify, is never written: the call refuses as Knight's
-    # own state, which no run credential counts, before any claim and any container.
-    if why == "over the cap":
-        monkeypatch.setattr(supply, "MAX_TOOL_SET", 64)
-        said = "longer than"
-    else:
-        head = supply.consent(at_terminal=True, confirm=lambda _: False, accept_lock=None, show=lambda _: None)
-        chain = supply.tools_chain()
-        chain.write_text(chain.read_text(encoding="utf-8").replace(head["hash"], "0" * 64), encoding="utf-8")
-        said = "tools chain"
+def test_a_call_whose_tool_set_cannot_be_recorded_refuses_before_any_claim(verified, home, docker, monkeypatch):
+    # A tool_set over its cap is never written: the call refuses as Knight's own state, which no run credential
+    # counts, before any claim and any container.
+    monkeypatch.setattr(supply, "MAX_TOOL_SET", 64)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL, (result.status, result.reasons)
-    assert said in result.reasons[0], result.reasons
+    assert "longer than" in result.reasons[0], result.reasons
     assert tool_sets() == [] and _claims() == [] and docker.calls == []
     assert [e["kind"] for e in audit.read(ENGAGEMENT)].count(audit.CALL_STARTED) == 0
     assert json.loads(json.dumps(result.reasons))  # the reason is plain text a record keeps
+
+
+@needs_opa
+@pytest.mark.parametrize("why", ["broken", "others_read", "link"])
+def test_a_tools_chain_knight_cannot_trust_refuses_tool_state_untrusted_and_a_run_credential_counts_it(
+        verified, home, docker, why):
+    # With no install record, the run-time check never reads the tools chain, so a chain
+    # that exists and cannot be trusted reached the tool_set as ToolSetError and refused infra_fatal, uncounted, while
+    # every other supply state Knight cannot trust refuses tool_state_untrusted as counted policy. A chain whose hashes
+    # do not verify, one other users may read, and a link in its place now refuse that way, before any claim.
+    from knight import credential
+
+    head = supply.consent(at_terminal=True, confirm=lambda _: False, accept_lock=None, show=lambda _: None)
+    cred = credential.RunCredential(ENGAGEMENT, {"r1"}, lambda: verified[0], verified[0])
+    chain = supply.tools_chain()
+    if why == "broken":
+        chain.write_text(chain.read_text(encoding="utf-8").replace(head["hash"], "0" * 64), encoding="utf-8")
+    elif why == "others_read":
+        chain.chmod(0o644)
+    else:
+        held = chain.parent / "elsewhere.jsonl"
+        paths.replace_private(held, chain.read_bytes())
+        chain.unlink()
+        chain.symlink_to(held)
+    assert not supply.install_record_path().exists()
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+    (said,) = result.reasons
+    assert said.startswith(f"{supply.UNTRUSTED}: ") and "tools chain" in said, said
+    entry = _calls()[-1]
+    assert entry["failure_class"] == failure.POLICY and failure.counted(entry), entry
+    assert cred._refused_since_renewal() == 1
+    assert tool_sets() == [] and _claims() == [] and docker.calls == []
 
 
 def test_a_closed_engagement_takes_no_tool_set(home):

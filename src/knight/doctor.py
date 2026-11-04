@@ -625,7 +625,7 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
                        "and the machine lock; run knight tools install to settle it")
         try:
             loose = supply.unheld()
-        except (supply.LockError, audit.AuditError, OSError) as exc:
+        except (supply.LockError, audit.AuditError, OSError, UnicodeDecodeError, ValueError) as exc:
             failing.append(f"the install record {record} cannot be checked against the tools chain: {exc}")
         else:
             if loose:

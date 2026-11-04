@@ -1869,10 +1869,12 @@ def _live_credentials(entries: list[dict[str, Any]], now: datetime.datetime) -> 
 # The manifest and the machine lock move together through an install record, `install_record_path`: the new contents
 # of both are written to it first, then each file is replaced, and the record is removed once the tools chain holds
 # the tool's tool_installed entry. A reader that finds the record reads both from it (`manifest`, `machine_lock`), so
-# an install cut off at any point leaves the two as they were or as that install meant them, and the next install
-# finishes the writes before it does anything else. While the record holds a row the chain does not (`unheld`), that
-# tool's calls refuse UNTRUSTED; the next install writes the missing entry before the row counts as installed, or rolls
-# the row back when the chain does not take it (`_settle`, D2).
+# an install cut off at any point leaves the two as they were or as that install meant them, and the next install,
+# once its consent and the in_use recheck pass, finishes the writes before it installs anything. While the record holds
+# a row the chain does not (`unheld`), that tool's calls refuse UNTRUSTED; the next install writes the missing entry
+# before the row counts as installed, or rolls the row back when the chain does not take it and reports that tool
+# failed at "chain" (`_settle`, D2 and commit H, R2). Taking a record back keeps it while it holds such
+# a row (`_restore`).
 
 MANIFEST = "manifest.json"
 INSTALL_RECORD = "install.json"
@@ -2026,12 +2028,22 @@ def _record(tool: str, row: ManifestRow, entry: dict[str, Any]) -> None:
 
 def _restore(made: dict[str, ManifestRow], rows: dict[str, dict[str, Any]]) -> None:
     """Put the manifest and the machine lock back to `made` and `rows` as `_record` writes them, the record first, so a
-    reader sees the rows before the install or after it, whole, and never a mix."""
-    from knight import paths
+    reader sees the rows before the install or after it, whole, and never a mix.
+
+    The record goes only once the tools chain holds every row in `made`, as on an install's success path: rows put
+    back can include one a pending tool left, which stays refused until the next install settles it, and the record
+    stays when the chain cannot be read."""
+    from knight import audit, paths
 
     record = {"manifest": {t: r.as_dict() for t, r in made.items()}, "lock": rows}
     paths.replace_private(install_record_path(), canonical_lock_bytes(record))
-    _write_both(made, rows)
+    _write_files(made, rows)
+    try:
+        loose = _held(made, tools_entries())
+    except (audit.AuditError, OSError, UnicodeDecodeError, ValueError):
+        return
+    if not loose:
+        _finish()
 
 
 def _held(made: dict[str, ManifestRow], entries: list[dict[str, Any]]) -> list[str]:
@@ -2055,31 +2067,34 @@ def unheld() -> list[str]:
     return _held(pending[0], tools_entries())
 
 
-def _settle(root: Path | None = None) -> None:
-    """Finish the writes of an install that was cut off, from its record; nothing when there is no record.
+def _settle(root: Path | None = None) -> list[dict[str, Any]]:
+    """Finish the writes of an install that was cut off, from its record; returns the failure of each tool it rolled
+    back, empty when there is no record.
 
     Each row the record holds that the tools chain does not (`unheld`) gets its tool_installed entry first, so it
     counts as installed only once the chain holds it; a row whose entry the chain does not take is rolled back, taken
-    out of the manifest and the machine lock, so that tool is not installed (D2). Raises ConsentError
-    when the tools chain cannot be read or a write fails, and the record then stays."""
+    out of the manifest and the machine lock, so that tool is not installed, and it is reported
+    failed at "chain" with a tool_install_failed entry when the chain takes one, so the command exits 1.
+    Raises ConsentError when the tools chain cannot be read or a write fails, and the record then
+    stays."""
     from knight import audit
 
     path = install_record_path()
     pending = _pending()
     if pending is None:
-        return
+        return []
     made, rows = pending
     try:
         loose = _held(made, tools_entries())
         trusted = {row.tool: row for row in trust_rows(_repo(root))} if loose else {}
-        dropped = []
+        dropped: dict[str, str] = {}
         for tool in loose:
             row = trusted.get(tool)
             marker = {"exempt": EXEMPT_BY_NAME} if row is not None and exempt(row) else {}
             try:
                 _tools_append(INSTALLED, made[tool].as_dict() | marker)
-            except (audit.AuditError, OSError):
-                dropped.append(tool)
+            except (audit.AuditError, OSError) as exc:
+                dropped[tool] = str(exc)
         if dropped:
             _restore({t: r for t, r in made.items() if t not in dropped},
                      {t: r for t, r in rows.items() if t not in dropped})
@@ -2091,19 +2106,39 @@ def _settle(root: Path | None = None) -> None:
     except TrustRootError as exc:
         raise ConsentError(f"the install record {path} cannot be settled while the checkout's trust table cannot be "
                            f"read, so nothing is installed: {exc}") from exc
+    return [_failed(tool, made[tool].version, "chain",
+                    f"the install record {path} held {tool}'s row, and the tools chain did not take its {INSTALLED} "
+                    f"entry, so the row was rolled back and {tool} is not installed by it: {why}")
+            for tool, why in dropped.items()]
+
+
+def _failed(tool: str, version: str, stage: str, reason: str, not_installable: bool = False) -> dict[str, Any]:
+    """A tool's failed install result at `stage`, after its tool_install_failed entry; when the tools chain does not
+    take the entry, the result says so and never counts as not installable, so the command still exits non-zero."""
+    from knight import audit
+
+    data = {"tool": tool, "version": version, "stage": stage, "reason": reason}
+    try:
+        _tools_append(INSTALL_FAILED, data)
+    except (audit.AuditError, OSError) as exc:
+        # The failure still stands, and the command still exits non-zero for it, whatever the screen said.
+        return {"status": "failed", "not_installable": False, **data,
+                "reason": f"{reason}; the tools chain did not take the {INSTALL_FAILED} entry: {exc}"}
+    return {"status": "failed", "not_installable": not_installable, **data}
 
 
 def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
             today: datetime.date | None = None) -> list[dict[str, Any]]:
     """Install each tool consent `entry` lists, in its order, on the Docker daemon `docker`; returns one result per
-    tool.
+    tool, after a "failed" result at "chain" for each tool whose row settling an earlier install's record rolled back
+    (`_settle`).
 
     A result is the manifest row with "status": "installed", or the tool, version, stage (one of STAGES) and reason
     with "status": "failed" and "not_installable": True when the consent screen already said the install refuses it,
     or with "status": "pending" when a record that failed could not be taken back (`_install_one`).
     Raises ConsentError, having installed nothing, when the install lock cannot be opened, another install or a call
-    is running (`call_hold`), `consented` refuses `entry`, a tool may be in use (`in_use`), or the checkout's trust
-    table or catalog cannot be read.
+    is running (`call_hold`), `consented` refuses `entry`, a tool may be in use (`in_use`), an earlier install's record
+    cannot be settled, or the checkout's trust table or catalog cannot be read.
     """
     fd = _open_install_lock(ConsentError)
     try:
@@ -2112,18 +2147,19 @@ def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
         except BlockingIOError as exc:
             raise ConsentError("another knight tools install or a call is running, so this one installs nothing; "
                                "wait for it to finish") from exc
-        _settle(root)
         consented(entry, root)
         busy = in_use()
         if busy:
             raise ConsentError("a tool may be in use, so knight tools install installs nothing: " + "; ".join(busy))
+        # Only once the consent and the in_use recheck pass, so an install that refuses writes nothing.
+        dropped = _settle(root)
         repo = _repo(root)
         try:
             folder_of = {tool: name for name, tool in locked_folders(repo).items()}
             rows = {row.tool: row for row in trust_rows(repo)}
         except (TrustRootError, LockError) as exc:
             raise ConsentError(f"the checkout's tools cannot be read, so nothing is installed: {exc}") from exc
-        return [_install_one(tool, folder_of, rows, repo, docker, today) for tool in entry["data"]["tools"]]
+        return dropped + [_install_one(tool, folder_of, rows, repo, docker, today) for tool in entry["data"]["tools"]]
     finally:
         os.close(fd)
 
@@ -2173,14 +2209,7 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
     tool, version = listed["tool"], listed["version"]
 
     def failed(stage: str, reason: str, not_installable: bool = False) -> dict[str, Any]:
-        data = {"tool": tool, "version": version, "stage": stage, "reason": reason}
-        try:
-            _tools_append(INSTALL_FAILED, data)
-        except (audit.AuditError, OSError) as exc:
-            # The failure still stands, and the command still exits non-zero for it, whatever the screen said.
-            return {"status": "failed", "not_installable": False, **data,
-                    "reason": f"{reason}; the tools chain did not take the {INSTALL_FAILED} entry: {exc}"}
-        return {"status": "failed", "not_installable": not_installable, **data}
+        return _failed(tool, version, stage, reason, not_installable)
 
     def undone(stage: str, reason: str, before: tuple[dict[str, ManifestRow], dict[str, dict[str, Any]]] | None
                ) -> dict[str, Any]:
@@ -2353,7 +2382,8 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
         return f"{UNTRUSTED}: {shown} cannot be checked against the manifest: {exc}; nothing was run"
     try:
         loose = unheld()
-    except (ManifestError, audit.AuditError, OSError) as exc:
+    except (ManifestError, audit.AuditError, OSError, UnicodeDecodeError, ValueError) as exc:
+        # A chain with a byte that is not UTF-8, or a line that is not JSON, cannot be trusted either.
         return (f"{UNTRUSTED}: {shown} cannot be checked against the tools chain {tools_chain()} while the install "
                 f"record {install_record_path()} is there: {exc}; nothing was run, so run knight tools install")
     if any(r.tool in loose and r.tag.startswith(f"knight-{folder}:") for r in rows.values()):
@@ -2379,8 +2409,8 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
 # `record_tool_set` through audit.append before a call's claim or spend (run._execute) and before a lookup's start
 # (osint._execute), whenever the chain's last `tool_set` names another lock hash or another image id for any tool, or
 # there is none. When the tools in force cannot be named (ToolSetError: a machine lock, manifest or tools chain Knight
-# cannot read), a call that runs a third-party image refuses (`locked_build`), and a lookup and a call on Knight's own
-# images go on with no entry. That covers only this entry: a call whose exec_sha256 holds a third-party member, the
+# cannot read), a call that runs a third-party image refuses (`locked_build`), as UNTRUSTED when the tools chain exists
+# and cannot be trusted, and a lookup and a call on Knight's own images go on with no entry. That covers only this entry: a call whose exec_sha256 holds a third-party member, the
 # nmap resolver that a profile with no resolve step of its own carries included (so the replay and OSINT profiles),
 # depends on that member's supply state, and binding.members refuses it UNTRUSTED when the machine lock or an install
 # record cannot be trusted. Its data is
@@ -2395,7 +2425,8 @@ MAX_TOOL_SET = (16 << 10) - 1
 
 class ToolSetError(LockError):
     """The tools in force cannot be named: a lock, the machine lock, the manifest or the tools chain cannot be read,
-    or the entry's chain line would be longer than MAX_TOOL_SET."""
+    or the entry's chain line would be longer than MAX_TOOL_SET. Its message starts with UNTRUSTED when the tools chain
+    exists and cannot be trusted, and run._execute then refuses as policy."""
 
 
 class _Current(Exception):
@@ -2423,7 +2454,16 @@ def tool_set(root: Path | None = None) -> dict[str, Any]:
         raise ToolSetError(f"the tools in force cannot be named, so no call runs: {exc}") from exc
     try:
         chain = tools_entries()
-    except (audit.AuditError, OSError, UnicodeDecodeError, ValueError) as exc:
+    except audit.LockTimeout as exc:
+        # Held by another writer: Knight's own state, and the refusal carries the LockTimeout's class.
+        raise ToolSetError(f"the tools chain {tools_chain()} cannot be read, so the tools in force cannot be named and no "
+                           f"call runs: {exc}") from exc
+    except (audit.AuditError, UnicodeDecodeError, ValueError) as exc:
+        # A chain that exists and cannot be trusted (a link, a mode or owner others could use, a break, a line that is
+        # not text or JSON) is supply state Knight cannot trust, UNTRUSTED, as at every other site.
+        raise ToolSetError(f"{UNTRUSTED}: the tools chain {tools_chain()} cannot be trusted, so the tools in force "
+                           f"cannot be named and no call runs: {exc}") from exc
+    except OSError as exc:
         raise ToolSetError(f"the tools chain {tools_chain()} cannot be read, so the tools in force cannot be named and no "
                            f"call runs: {exc}") from exc
     tools: dict[str, dict[str, Any]] = {}

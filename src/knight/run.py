@@ -1417,17 +1417,20 @@ def _execute(
         # Before any claim or spend, the chain names the tools in force when its last `tool_set` names another lock hash
         # or image id (GA-305a). Tools Knight cannot name are its own state, infra_fatal, which no run credential counts,
         # and here refuse only a call that runs a third-party image, its own or the resolver's: a call on Knight's own
-        # images goes on with no entry. That is this entry alone: a call whose exec_sha256 holds a
-        # third-party member, the nmap resolver of a profile with no resolve step included, already depends on that
-        # member's machine lock and install record through binding.members above. A chain that cannot
-        # take the entry refuses as the chain's other checks do, and a lock that stayed held carries its class.
+        # images goes on with no entry. A tools chain that exists and cannot be trusted is
+        # supply.UNTRUSTED and policy, counted, as at every other site. That is this
+        # entry alone: a call whose exec_sha256 holds a third-party member, the nmap resolver of a profile with no
+        # resolve step included, already depends on that member's machine lock and install record through
+        # binding.members above. A chain that cannot take the entry refuses as the chain's other checks
+        # do, and a lock that stayed held carries its class.
         third_party = supply.locked_build(bound["image"]) or bool(
             resolve_image and bound["resolver"] is not None and supply.locked_build(bound["resolver"]["image"]))
         try:
             supply.record_tool_set(call["engagement"])
         except supply.ToolSetError as exc:
             if third_party:
-                return refuse([str(exc)], failure.of_error(exc, failure.INFRA_FATAL))
+                untrusted = str(exc).startswith(f"{supply.UNTRUSTED}: ")
+                return refuse([str(exc)], failure.of_error(exc, failure.POLICY if untrusted else failure.INFRA_FATAL))
         except (audit.AuditError, UnicodeDecodeError) as exc:
             return refuse([f"the audit chain cannot take the tool set, so no call runs: {exc}"], failure.of_error(exc, failure.POLICY))
         # The call's budget before its commit starts now, the builds done: every step from here to the commit waits

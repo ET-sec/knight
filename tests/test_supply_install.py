@@ -860,6 +860,125 @@ def test_a_pending_row_stays_refused_while_the_tools_after_it_install(repo, stor
     assert _refusal(repo, rows["naabu"]) is None
 
 
+@pytest.mark.parametrize("stage", ["chain", "record"])
+def test_a_pending_row_stays_refused_when_a_later_tool_is_taken_back(repo, store, monkeypatch, stage):
+    # nmap ends pending: its manifest replace fails, then so does the write that would
+    # take its record back. naabu then records, and either the tools chain refuses its tool_installed entry or its
+    # machine lock replace fails, so naabu's record is taken back to the rows before it, nmap's pending row included.
+    # Taking a record back removed install.json whatever it held, which left nmap's row in manifest.json with no
+    # tool_installed entry and no record to name it, so nmap's calls ran. The record now stays while it holds a row the
+    # tools chain does not, and nmap refuses until an install settles it.
+    from knight import audit
+
+    held, _ = _reinstall_nmap(repo)
+    real = paths.replace_private
+    writes = {"install.json": 0, "manifest.json": 0, "lock.json": 0}
+    failing = {("install.json", 2), ("manifest.json", 1)} | ({("lock.json", 1)} if stage == "record" else set())
+
+    def full(path, data):
+        name = Path(path).name
+        if name in writes:
+            writes[name] += 1
+            if (name, writes[name]) in failing:
+                raise OSError(28, "No space left on device", str(path))
+        real(path, data)
+
+    monkeypatch.setattr(paths, "replace_private", full)
+    real_append = supply._tools_append
+
+    def refusing(kind, data):
+        if stage == "chain" and kind == supply.INSTALLED and data["tool"] == "naabu":
+            raise audit.AuditError("the tools chain is locked by another process")
+        return real_append(kind, data)
+
+    monkeypatch.setattr(supply, "_tools_append", refusing)
+    (repo / "naabu" / "NOTE").write_text("a file the next build context holds\n", encoding="utf-8")
+    found = install(repo)
+    assert found["nmap"]["status"] == "pending", found["nmap"]
+    assert (found["naabu"]["status"], found["naabu"]["stage"]) == ("failed", stage), found["naabu"]
+    rows = supply.manifest()
+    assert rows["nmap"] != held["nmap"] and rows["naabu"] == held["naabu"]
+    assert os.path.lexists(supply.install_record_path()) and supply.unheld() == ["nmap"]
+    assert (_refusal(repo, rows["nmap"]) or "").startswith(f"{supply.UNTRUSTED}: the install record "), _refusal(
+        repo, rows["nmap"])
+    # The next install settles nmap's row: its entry first, then the record goes.
+    monkeypatch.setattr(paths, "replace_private", real)
+    monkeypatch.setattr(supply, "_tools_append", real_append)
+    found = install(repo)
+    assert {t: r["status"] for t, r in found.items()} == dict.fromkeys(FOLDERS, "installed"), found
+    assert not os.path.lexists(supply.install_record_path()) and supply.unheld() == []
+
+
+def test_a_row_settling_rolls_back_is_reported_failed_at_chain(repo, store, monkeypatch):
+    # A row the settle rolled back, because the tools chain did not take its
+    # tool_installed entry, was dropped with no word: the install then reported nmap installed and exited 0. Each
+    # dropped tool is now reported failed at "chain", with a tool_install_failed entry, so the command exits 1, before
+    # this install's own result for it.
+    from knight import audit
+
+    _killed_before_the_entry(repo, monkeypatch)
+    real = supply._tools_append
+    refused = []
+
+    def refusing_once(kind, data):
+        if kind == supply.INSTALLED and data["tool"] == "nmap" and not refused:
+            refused.append(data)
+            raise audit.AuditError("the tools chain is locked by another process")
+        return real(kind, data)
+
+    monkeypatch.setattr(supply, "_tools_append", refusing_once)
+    results = supply.install(consent(repo), repo, docker=daemons.lanes())
+    first = results[0]
+    assert (first["tool"], first["status"], first["stage"], first["not_installable"]) == ("nmap", "failed", "chain",
+                                                                                         False), results
+    assert "the tools chain is locked by another process" in first["reason"], first["reason"]
+    assert [r["tool"] for r in results[1:]] == list(FOLDERS) and {r["status"] for r in results[1:]} == {"installed"}
+    failures = [e["data"] for e in install_entries() if e["kind"] == supply.INSTALL_FAILED]
+    assert [(d["tool"], d["stage"]) for d in failures] == [("nmap", "chain")], failures
+
+
+@pytest.mark.parametrize("why", ["in_use", "not_newest"])
+def test_an_install_its_consent_or_in_use_refuses_leaves_the_record_unsettled(repo, store, monkeypatch, why):
+    # The settle ran before the consent check and the in_use recheck, so an install that
+    # then refused had already written tool_installed entries and rewritten the manifest. It now settles only once
+    # both pass: a refused install leaves the record, and the chain, as they were.
+    from knight import audit
+
+    _killed_before_the_entry(repo, monkeypatch)
+    given = consent(repo)
+    if why == "in_use":
+        daemon = {"name": "lanes", "host": "unix:///tmp/test.sock", "id": "test-daemon"}
+        audit.append("eng-open", "call_started", {"run_id": "r1", "daemon": daemon})
+        said = "a tool may be in use"
+    else:
+        consent(repo)
+        said = "is not the newest answer"
+    chain = supply.tools_chain().read_bytes()
+    record = supply.install_record_path().read_bytes()
+    with pytest.raises(supply.ConsentError, match=said):
+        supply.install(given, repo, docker=daemons.lanes())
+    assert supply.tools_chain().read_bytes() == chain and supply.install_record_path().read_bytes() == record
+    assert supply.unheld() == ["nmap"] and install_entries() == [] and store.built() == []
+
+
+def test_a_tools_chain_that_is_not_text_refuses_the_call_and_fails_doctor_without_a_traceback(repo, store,
+                                                                                               monkeypatch):
+    # With an install record there, the run-time check reads the tools chain, and a byte
+    # that is not UTF-8 raised UnicodeDecodeError out of installed_refusal, so out of images.ready and run._execute, and
+    # knight doctor crashed. The call now refuses tool_state_untrusted and doctor fails its tools row.
+    from knight import doctor
+
+    rows = _killed_before_the_entry(repo, monkeypatch)
+    with open(supply.tools_chain(), "ab") as fh:
+        fh.write(b"\xff\xfe not text\n")
+    why = _refusal(repo, rows["nmap"])
+    assert (why or "").startswith(f"{supply.UNTRUSTED}: "), why
+    assert "cannot be checked against the tools chain" in why, why
+    check = doctor.tools_installed(repo, daemons.lanes())
+    assert check.status == doctor.FAIL, check
+    assert "cannot be checked against the tools chain" in check.detail, check
+
+
 @pytest.mark.parametrize("kind", [supply.INSTALLED, supply.INSTALL_FAILED])
 def test_a_tools_chain_that_cannot_take_an_entry_never_stops_the_install_or_leaves_a_tool_live(repo, store,
                                                                                                monkeypatch, kind):
