@@ -216,6 +216,31 @@ def test_knightd_runs_a_submission_in_rank_order_under_its_queue_ids(monkeypatch
         assert row.wait_reason is None
 
 
+def test_the_pump_orders_every_batch_by_its_scheduler_so_a_loops_ranks_never_order_its_calls(monkeypatch, signed):
+    """2e follow-up 3: the pump always hands execute_many its `pick`, so the dispatcher's own order by the ranks in
+    the call documents never orders a knightd batch. A loop's ranks are ignored at admission and its calls start in
+    the order sent, where execute_many with no pick would start them by those ranks."""
+    starts = stub(monkeypatch, Starts())
+    picks: list[bool] = []
+    real = dispatch.execute_many
+
+    def execute_many(*args: Any, **kwargs: Any) -> Any:
+        picks.append(callable(kwargs.get("pick")))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "execute_many", execute_many)
+    batch = [call(f"h{n}.lab.test", rank=5 - n) for n in range(5)]
+    with kf.running() as daemon:
+        loop = daemon.tokens.issue("loop")
+        found = kf.ask(kf.submit(signed, batch, loop, workers=1), timeout=300)
+        assert found["refused"] == [] and len(found["admitted"]) == 5
+        submitted(signed, [call("op.lab.test", rank=1)], workers=1)
+        wait_for(finished(daemon, 6), what="both submissions to finish")
+    assert picks == [True, True]
+    loops = [(target, i) for target, i in zip(starts.targets(), starts.ids(), strict=True) if target != "op.lab.test"]
+    assert loops == [(f"h{n}.lab.test", found["admitted"][n]) for n in range(5)]
+
+
 def test_a_decoy_through_knightd_stops_its_lane_and_writes_one_record(monkeypatch, signed):
     starts = stub(monkeypatch, Starts(decoys=("lure.lab.test",)))
     killed: list[tuple[str, str | None]] = []
