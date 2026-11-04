@@ -654,9 +654,10 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     gap, effect, closed = _row_with(rows, "install with no signer identity")
     assert "ZAP" in gap and "crawler" in gap
     for named in ("pin no identity", "`NO_IDENTITY_EXEMPT`", "digest", "wheel hashes", "exempt by name",
-                  "refused at the fetch stage"):
+                  "refused at the fetch stage", "`@sha256`", "whole dependency tree", "`pip --require-hashes`",
+                  "no signer identity, pinned hash only", "`image_id_moved`", "extends the list"):
         assert named in effect, named
-    assert "Spike P3" in closed
+    assert "Spike P3" in closed and "removing the list is a required step of P3" in closed
     gap, effect, closed = _row_with(rows, "signs nothing")
     assert "SHA-256 the lock records" in effect and "digest" in effect and "Docker" in effect
     assert "pull request 2" in closed and "second source" in closed

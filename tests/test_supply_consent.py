@@ -136,12 +136,13 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     naabu = block(text, "naabu")
     assert "sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8" in naabu
     assert "Artifact module: github.com/projectdiscovery/naabu/v2 v2.7.0, h1:" in naabu
-    # The rows that pin no identity say so plainly, and install as the tools exempt by name (D-A).
+    # The rows that pin no identity say so plainly, and install as the tools exempt by name (D-A, with
+    # 2e's limit c: the screen says "no signer identity, pinned hash only").
     for tool in ("zap", "scrapling"):
         found = block(text, tool)
         assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock" in found
-        assert f"No signer identity: {tool} installs exempt by name until spike P3 pins one; the install checks this " \
-               "lock against the pins its build folder builds from" in found
+        assert f"Exempt by name: no signer identity, pinned hash only. {tool} installs without one until spike P3 pins " \
+               "one; the install checks this lock against the pins its build folder builds from" in found
         assert "Not installed yet" not in found and "License note" not in found
     assert "Artifact image: ghcr.io/zaproxy/zaproxy:2.17.0@sha256:" in block(text, "zap")
     assert "180463 bytes" in block(text, "scrapling")

@@ -210,6 +210,99 @@ def test_a_tool_exempt_by_name_whose_lock_disagrees_with_its_folder_refuses(repo
     assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - {tool}
 
 
+ZAP_BASE = "ghcr.io/zaproxy/zaproxy:2.17.0@sha256:030d3df57735dacbb83464854758e674dd9ad01d79d12a129a8e58b1fd384238"
+CRAWLER_BASE = "python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159"
+ANYIO = ("anyio==4.15.1 \\\n    --hash=sha256:6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826173efc7ed101 \\\n"
+         "    --hash=sha256:9f28306018cbd6d329e64a36d58256edff76dd996fe423bc957326e578b82a94\n")
+# Each way an exempt tool's folder can loosen what holds its build: (tool, file, text, replaced by, the refusal says).
+LOOSENED = {
+    "crawler_pip_without_require_hashes": ("scrapling", "Dockerfile", "--require-hashes ", "",
+                                           "crawler/Dockerfile: pip installs without --require-hashes"),
+    "crawler_dependency_without_hash": ("scrapling", "requirements.txt", ANYIO, "anyio==4.15.1\n",
+                                        "crawler/requirements.txt: anyio==4.15.1 is not pinned by version and hash"),
+    "crawler_dependency_by_range": ("scrapling", "requirements.txt", "anyio==4.15.1 \\", "anyio>=4 \\",
+                                    "crawler/requirements.txt: anyio>=4 is not pinned by version and hash"),
+    "crawler_base_by_tag": ("scrapling", "Dockerfile", CRAWLER_BASE, "python:3.12-slim-trixie",
+                            "crawler/Dockerfile: base python:3.12-slim-trixie is not pinned by digest"),
+    "zap_stage_by_tag": ("zap", "Dockerfile", f"FROM {ZAP_BASE}", f"FROM busybox:1.36 AS helper\nFROM {ZAP_BASE}",
+                         "zap/Dockerfile: base busybox:1.36 is not pinned by digest"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(LOOSENED))
+def test_a_tool_exempt_by_name_whose_folder_does_not_pin_its_whole_build_refuses(repo, store, monkeypatch, case):
+    # To 2e's D-A (a, b). With no signer, the pins are all that holds an exempt tool's build. The
+    # crawler's whole dependency tree installs through pip --require-hashes from requirements.txt, where every
+    # requirement is pinned by version and hash, on a base pinned by digest; every base ZAP's Dockerfile builds from is
+    # pinned by @sha256, never a tag. A folder that loosens one, after the consent is checked as in the test above,
+    # fails that tool at the verify stage, naming what is loose, and builds nothing; the others install.
+    tool, name, old, new, said = LOOSENED[case]
+    folder = FOLDERS[tool]
+    real = supply.consented
+
+    def then_loosened(entry, root=None):
+        held = real(entry, root)
+        replace(repo / folder / name, old, new)
+        return held
+
+    monkeypatch.setattr(supply, "consented", then_loosened)
+    found = install(repo)
+    refused = found[tool]
+    assert (refused["status"], refused["stage"], refused["not_installable"]) == ("failed", "verify", False), refused
+    assert said in refused["reason"], refused["reason"]
+    assert not [t for t in store.built() if t.startswith(f"knight-{folder}:")]
+    assert tool not in supply.manifest() and tool not in supply.machine_lock()
+    assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - {tool}
+
+
+def test_the_whole_build_checks_read_stages_and_whole_lines(tmp_path):
+    # To 2e's D-A (a, b), the edges the folders above do not reach. A later stage built FROM an
+    # earlier stage of the same file names no image, so only the first needs a digest, and stage names match in any
+    # case, as Docker matches them. A requirement line holds its name, version and hashes and nothing else, since an
+    # option there changes what pip installs. A Dockerfile with no pip install at all holds no tree to its hashes.
+    folder = tmp_path / "crawler"
+    folder.mkdir()
+    (folder / "Dockerfile").write_text(f"FROM {CRAWLER_BASE} AS Build\nFROM build\nRUN true\n", encoding="utf-8")
+    assert supply._digest_bases(folder) == []
+    (folder / "requirements.txt").write_text(ANYIO.rstrip("\n") + " \\\n    --no-deps\n", encoding="utf-8")
+    found = supply._hashed_tree(folder)
+    assert len(found) == 2, found
+    assert found[0].startswith("crawler/requirements.txt: anyio==4.15.1 is not pinned by version and hash"), found
+    assert found[1].startswith("crawler/Dockerfile: no pip install from requirements.txt"), found
+    # A pip install that checks hashes but names its packages on the command line takes them from no pinned file.
+    (folder / "Dockerfile").write_text(f"FROM {CRAWLER_BASE}\nRUN pip install --require-hashes scrapling\n",
+                                       encoding="utf-8")
+    assert supply._hashed_tree(folder)[1:] == [
+        "crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt, so the dependency tree is not "
+        "held to the hashes requirements.txt pins: RUN pip install --require-hashes scrapling"]
+
+
+def test_the_exempt_list_is_one_constant_that_nothing_extends():
+    # To 2e's D-A (e). The list is supply.NO_IDENTITY_EXEMPT, a frozenset literal, and the daily
+    # scan reads that same constant (tests/test_tool_freshness.py). Nothing in Knight or its scripts binds the name
+    # again or extends it, and supply.exempt reads no flag, environment variable or file: a tool joins the list only by
+    # an edit to supply.py, reviewed as code.
+    import ast
+    import inspect
+
+    root = Path(__file__).resolve().parents[1]
+    bound = []
+    for path in sorted([*(root / "src" / "knight").rglob("*.py"), *(root / "scripts").rglob("*.py")]):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            targets = (node.targets if isinstance(node, ast.Assign) else [node.target]
+                       if isinstance(node, (ast.AugAssign, ast.AnnAssign)) else [])
+            for target in targets:
+                if getattr(target, "id", getattr(target, "attr", None)) == "NO_IDENTITY_EXEMPT":
+                    bound.append((path.relative_to(root).as_posix(), ast.unparse(node.value) if node.value else None))
+            if isinstance(node, ast.Call) and getattr(node.func, "attr", None) in {"add", "update", "union", "__or__"} \
+                    and getattr(node.func.value, "attr", getattr(node.func.value, "id", None)) == "NO_IDENTITY_EXEMPT":
+                bound.append((path.relative_to(root).as_posix(), ast.unparse(node)))
+    assert bound == [("src/knight/supply.py", "frozenset({'zap', 'scrapling'})")], bound
+    assert type(supply.NO_IDENTITY_EXEMPT) is frozenset
+    body = inspect.getsource(supply.exempt)
+    assert not any(word in body for word in ("environ", "getenv", "open(", "read_", "argv", "config")), body
+
+
 def test_install_builds_even_when_a_labelled_image_already_holds_the_tag(repo, store):
     # An image under the tag with the folder's full hash in its knight.src label is no proof it was
     # built from the verified artifacts: anyone who can run Docker can plant one. The install builds from the verified

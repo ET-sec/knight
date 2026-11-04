@@ -629,7 +629,10 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
     The lock names its row's tool and signer, every address it names is on one of the row's hosts, and each artifact
     is the one the folder builds today: for openpgp a file the Dockerfile copies from the verified artifacts, with no
     ADD fetching anything during the build; for gosumdb the module line of go.sum and go.mod; for registry_digest the
-    Dockerfile's base; and for pypi_hash a hash requirements.txt pins for the same version.
+    Dockerfile's base; and for pypi_hash a hash requirements.txt pins for the same version. A folder whose kind pins
+    no signer identity is held by its pins alone, so for registry_digest and pypi_hash every base the Dockerfile builds
+    from is pinned by digest (`_digest_bases`), and for pypi_hash the whole dependency tree installs through pip
+    --require-hashes from a requirements.txt that pins every requirement by version and hash (`_hashed_tree`).
     """
     shown = f"{path.name}/{LOCK}"
     found: list[str] = []
@@ -653,9 +656,9 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
         elif row.kind == "gosumdb":
             found.extend(_modules(path, shown, entry))
         elif row.kind == "registry_digest":
-            found.extend(_bases(path, shown, entry))
+            found.extend(_bases(path, shown, entry) + _digest_bases(path))
         elif row.kind == "pypi_hash":
-            found.extend(_wheels(path, shown, entry))
+            found.extend(_wheels(path, shown, entry) + _hashed_tree(path) + _digest_bases(path))
     except (OSError, UnicodeDecodeError) as exc:
         found.append(f"{shown}: cannot read the pins in {path.name}: {exc}")
     return found
@@ -672,7 +675,11 @@ def _logical_lines(text: str) -> list[str]:
 
 # A file the build copies from the verified artifacts Knight places beside the Dockerfile (supply.fetch).
 COPY_ARTIFACT = re.compile(r"COPY (?:--\S+ )*artifacts/(?P<name>\S+) \S+")
-FROM_LINE = re.compile(r"FROM (?:--platform=\S+ )?(?P<ref>\S+)(?: AS \S+)?", re.IGNORECASE)
+FROM_LINE = re.compile(r"FROM (?:--platform=\S+ )?(?P<ref>\S+)(?: AS (?P<stage>\S+))?", re.IGNORECASE)
+# An image named by its digest, with or without a tag before it.
+DIGEST_REF = re.compile(r"\S+@sha256:[0-9a-f]{64}")
+# A pip install in a Dockerfile's RUN line, as pip, pip3 or python -m pip.
+PIP_INSTALL = re.compile(r"\bpip3? install\b")
 
 
 def _copied(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
@@ -716,6 +723,51 @@ def _bases(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
         match = IMAGE_REF.fullmatch(a["ref"])
         if match is not None and match["tag"] != entry["version"]:
             found.append(f"{shown}: version {entry['version']} is not the tag of the image it names, {match['tag']}")
+    return found
+
+
+def _digest_bases(path: Path) -> list[str]:
+    """Every base the Dockerfile at `path` builds from, other than an earlier stage of the same file, is pinned by digest
+    (@sha256): a tag alone lets the build pull another image under it."""
+    stages: set[str] = set()
+    found = []
+    for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8")):
+        match = FROM_LINE.fullmatch(line)
+        if match is None:
+            continue
+        if match["ref"].lower() not in stages and not DIGEST_REF.fullmatch(match["ref"]):
+            found.append(f"{path.name}/Dockerfile: base {match['ref']} is not pinned by digest (@sha256), so the build can "
+                         "pull another image under its tag")
+        if match["stage"]:
+            stages.add(match["stage"].lower())
+    return found
+
+
+def _hashed_tree(path: Path) -> list[str]:
+    """The whole dependency tree of the folder at `path` is held by hash: each requirement line of requirements.txt is
+    name==version and a --hash=sha256 for each file, nothing else, and each pip install in the Dockerfile runs with
+    --require-hashes and -r requirements.txt, so pip refuses any file, and any dependency, the file does not pin."""
+    found = []
+    for line in _logical_lines((path / "requirements.txt").read_text(encoding="utf-8")):
+        words = line.split(" ")
+        if not words[0] or words[0].startswith("#"):
+            continue
+        hashes = [w for w in words[1:] if w.startswith("--hash=sha256:") and SHA256.fullmatch(w.removeprefix("--hash=sha256:"))]
+        if REQUIREMENT.fullmatch(words[0]) is None or not hashes or len(hashes) != len(words) - 1:
+            found.append(f"{path.name}/requirements.txt: {words[0]} is not pinned by version and hash (name==version and "
+                         "a --hash=sha256 for each file, nothing else on the line), so pip --require-hashes does not "
+                         "hold the whole dependency tree")
+    commands = [part.strip() for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8"))
+                for part in re.split(r"&&|\|\||;|\|", line) if PIP_INSTALL.search(part)]
+    if not commands:
+        found.append(f"{path.name}/Dockerfile: no pip install from requirements.txt, so nothing holds the dependency tree "
+                     "to its hashes")
+    for command in commands:
+        words = command.split()
+        if "--require-hashes" not in words or not any(a == "-r" and b.endswith("requirements.txt")
+                                                       for a, b in zip(words, words[1:], strict=False)):
+            found.append(f"{path.name}/Dockerfile: pip installs without --require-hashes -r requirements.txt, so the "
+                         f"dependency tree is not held to the hashes requirements.txt pins: {command}")
     return found
 
 
@@ -1434,8 +1486,8 @@ def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, An
     if refusal is not None:
         lines.append(f"  Not installed yet: {refusal}")
     elif exempt(row):
-        lines.append(f"  No signer identity: {tool} installs exempt by name until spike P3 pins one; the install checks "
-                     "this lock against the pins its build folder builds from")
+        lines.append(f"  Exempt by name: no signer identity, pinned hash only. {tool} installs without one until spike P3 "
+                     "pins one; the install checks this lock against the pins its build folder builds from")
     lines.append(f"  Build folder: {entry['folder']}/ (Knight builds the image on this machine and never ships the "
                  "tool)")
     for artifact in entry["artifacts"]:

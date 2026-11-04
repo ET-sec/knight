@@ -6305,6 +6305,22 @@ def test_an_uninstalled_tool_refuses_as_operator_and_no_run_credential_counts_it
     assert cred.renew(), cred.revoked_reason
 
 
+@pytest.mark.parametrize("tool, folder", [("zap", "zap"), ("scrapling", "crawler")])
+def test_a_tool_exempt_by_name_meets_image_id_moved_as_any_tool_does(home, docker, tool, folder):
+    # To 2e's D-A (d). A tool installed exempt by name is held to the image id the manifest
+    # recorded at install, as nmap is: the id recorded runs, and any other id the daemon gives refuses image_id_moved,
+    # naming both, through the same supply.installed_refusal.
+    from knight import images, supply
+
+    assert tool in supply.NO_IDENTITY_EXEMPT
+    bound = images.build_ref(folder, images.source_sha256(folder))
+    row = supply.manifest()[tool]
+    assert supply.installed_refusal(bound, row.image_id) is None
+    moved = "sha256:" + "a" * 64
+    why = supply.installed_refusal(bound, moved)
+    assert why is not None and why.startswith("image_id_moved: ") and moved in why and row.image_id in why, why
+
+
 @needs_opa
 def test_a_moved_image_id_stays_a_policy_refusal_a_run_credential_counts(verified, home, docker, monkeypatch):
     # Owner answers of 2026-11-03, third set: an image whose id moved since install can mean tampering, so its refusal
