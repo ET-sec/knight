@@ -22,7 +22,7 @@ from opabin import needs_opa
 
 from knight import audit, cli, credential, decision, findings, parse, passkey, records, run, scope
 from knight.verify import web as verify_web
-from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, scan, three, three_verdict, verdict
+from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, replay_one, scan, three, three_verdict, verdict
 from test_run import docker, home, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -218,21 +218,147 @@ def test_a_verified_finding_reaches_section_4_citing_its_replay_and_verdict_entr
     assert others and not any(o in four for o in others)
 
 
-def test_a_finding_verified_on_three_replay_calls_cites_only_the_last_of_them(home, signed):
-    # How the report cites a three-call verdict today (LIMITATIONS, "The report cites one replay entry of three"): the
-    # verdict and the last replay entry, never the first two. Slice 6.3, commit 1, makes it cite each, and this test
-    # changes with it.
+def verified_three():
+    """A scan, three one-send replay calls of the CSP finding at / and the verdict on all three that moves it to
+    verified, as knight verify writes them; the finding, the three replay entries and the verdict."""
     scan()
     f = csp_at_root()
     reps = three(f, "10038-positive.jsonl")
     v = three_verdict("finding_replayed", f, reps)
+    return f, reps, v
+
+
+def entries_said(seqs: list[int]) -> str:
+    """How a line names several replay entries: "a, b and c"."""
+    return ", ".join(str(s) for s in seqs[:-1]) + f" and {seqs[-1]}"
+
+
+def test_a_verified_finding_names_each_of_its_three_replay_entries(home, signed):
+    # The verdict rests on three replay calls, and the report cites each of them, with a line of
+    # its own in the full tier, where 6.2 left it citing the last of them only.
+    f, reps, v = verified_three()
+    seqs = [r["seq"] for r in reps]
+    # The finding the reader lists carries the three entries in reproduce.replays, which the report reads.
+    (got,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert [e["chain_seq"] for e in got["reproduce"]["replays"]] == seqs
+    full, clean = both_tiers(signed)
+    rows = index_rows(full)
+    for k, r in enumerate(reps, 1):
+        d = r["data"]
+        (line,) = rows_with(full, 4, f"Replay {k} of 3:")
+        assert line[0] == f"Replay {k} of 3: run {d['run_id']}, entry {r['seq']}, evidence {d['evidence_sha256']}, sends 1."
+        assert seqs_of(full, line[1]) == {r["seq"]}
+        assert rows[line[1]][1] == "`call`" and d["record_sha256"] in rows[line[1]][4] and d["evidence_sha256"] in rows[line[1]][4]
+    # The "Reproduced by" line keeps its text, and its claim names every replay entry with its record and evidence hashes.
+    (by,) = rows_with(full, 4, "Reproduced by")
+    assert seqs_of(full, by[1]) == set(seqs)
+    assert all(r["data"]["record_sha256"] in rows[by[1]][4] and r["data"]["evidence_sha256"] in rows[by[1]][4] for r in reps)
+    # The "Verified" line names the three entries in both tiers, and its claim names them with the verdict.
+    for raw in (full, clean):
+        (ver,) = rows_with(raw, 4, "Verified: ")
+        assert f"at audit chain entry {v['seq']}, written " in ver[0]
+        assert f", judged on replay entries {entries_said(seqs)}: all 3 replies" in ver[0]
+        assert seqs_of(raw, ver[1]) == {v["seq"], *seqs}
+    # The per-entry lines are full tier only.
+    assert "Replay " not in text_of(section(clean, 4).encode())
+
+
+def test_a_later_verdict_on_three_replay_entries_names_them_under_reproduced_again(home, signed):
+    # A verdict on a finding a verdict already moved moves nothing and is listed under it; it too names each replay entry.
+    f, _reps, v = verified_three()
+    again = three(f, "10038-positive.jsonl", run="w")
+    later = three_verdict("finding_replayed", f, again)
+    seqs = [r["seq"] for r in again]
     raw = rendered(signed)
-    four = section(raw, 4)
-    seqs = cited(raw, four)
-    assert {v["seq"], reps[-1]["seq"]} <= seqs
-    assert not {r["seq"] for r in reps[:-1]} & seqs
-    shown = text_of(four.encode())
-    assert f"at audit chain entry {v['seq']}, written " in shown and f", judged on replay entry {reps[-1]['seq']}: all 3 replies" in shown
+    (row,) = rows_with(raw, 4, "Reproduced again: ")
+    assert row[0] == f"Reproduced again: verdict at audit chain entry {later['seq']}, judged on replay entries {entries_said(seqs)}, result reproduced."
+    assert seqs_of(raw, row[1]) == {later["seq"], *seqs}
+
+
+def test_a_dropped_finding_in_section_6_cites_all_three_replay_entries(home, signed):
+    scan()
+    f = csp_at_root()
+    reps = three(f, "10038-negative.jsonl")
+    drop = three_verdict("finding_dropped", f, reps)
+    assert drop["data"]["result"] == "not_reproduced"
+    raw = rendered(signed)
+    (row,) = rows_with(raw, 6, f["id"])
+    assert row[0].startswith(f"Dropped: finding {f['id']}, ") and f"at audit chain entry {drop['seq']}: " in row[0]
+    assert {drop["seq"], *(r["seq"] for r in reps)} <= seqs_of(raw, row[1])
+
+
+def test_an_inconclusive_verdict_in_section_6_cites_the_entries_that_finished(home, signed):
+    # The second call failed and the third was never made: the verdict names the two calls that reached the chain,
+    # the failed one as its replay entry, and the line cites both with the verdict.
+    scan()
+    f = csp_at_root()
+    one, failed = replay_one(f, "10038-positive.jsonl", 0, "v1", 1), replay_one(f, "error.jsonl", 1, "v2", 2, status="failed")
+    v = three_verdict("finding_replay_inconclusive", f, [one, failed], replay_entry=failed["seq"], result="inconclusive",
+                      reason="replay call 2 of 3 failed, so it gave no replies to judge: tool", failure="tool")
+    assert v["data"]["replay_entries"] == [one["seq"], failed["seq"]]
+    raw = rendered(signed)
+    (row,) = rows_with(raw, 6, f["id"])
+    assert row[0].endswith(f": the verifier could not decide at audit chain entry {v['seq']}: {v['data']['reason']}.")
+    assert {v["seq"], one["seq"], failed["seq"]} <= seqs_of(raw, row[1])
+
+
+def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, signed, monkeypatch):
+    # The renderer rises to knight.report/2 and knight.report/1 stays readable, so a
+    # report rendered before the rise renders again as it was and still lints.
+    held_clock(monkeypatch)
+    f, reps, v = verified_three()
+    seqs = [r["seq"] for r in reps]
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    notes = report.load_notes(NOTES)
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2") and report.RENDERER == "knight.report/2"
+    old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
+    raw = report.render(old, "full")
+    assert b"Renderer\\: `knight.report/1`" in raw
+    # The same bytes main rendered for this chain before the rise (main 3cab1c7b, under the held clock).
+    assert hashlib.sha256(raw).hexdigest() == THREE_ENTRIES_AT_MAIN
+    (ver,) = rows_with(raw, 4, "Verified: ")
+    assert f", judged on replay entry {seqs[-1]}: all 3 replies" in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], seqs[-1]}
+    assert "Replay 1 of" not in raw.decode()
+    for model, tier in ((old, "full"), (report.sanitize(old, ENGAGEMENT), "sanitized")):
+        kept, entry = report.write(model, tier, report.render(model, tier))
+        assert entry["data"]["renderer"] == "knight.report/1"
+        assert report.lint(kept, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
+    # The same chain under knight.report/2 names the three entries, and lints too.
+    new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
+    raw = report.render(new, "full")
+    assert b"Renderer\\: `knight.report/2`" in raw
+    (ver,) = rows_with(raw, 4, "Verified: ")
+    assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
+    kept, entry = report.write(new, "full", raw)
+    assert entry["data"]["renderer"] == "knight.report/2"
+    assert report.lint(kept, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
+    # A renderer this version does not hold renders nothing.
+    with pytest.raises(report.ReportError, match="knight.report/3"):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/3")
+
+
+def steady(raw: bytes) -> str:
+    """The SHA-256 of a rendered tier with the renderer its header names put back to one text, so two versions compare."""
+    return hashlib.sha256(re.sub(rb"`knight\.report/[0-9]+`", b"`knight.report/N`", raw, count=1)).hexdigest()
+
+
+# Both tiers of verified_csp under the held clock, as main 3cab1c7b rendered them before slice 6.3, through `steady`;
+# and the full tier of verified_three as main rendered it, which knight.report/1 must still give.
+ONE_ENTRY_AT_MAIN = ("e1dd86af5ea7bfc4c77f74575dbf9ee2e433fe83ca8f0e08ceccf79289b1bb0f", "1517b3ca4ed850febe0c5eb09e506375f3de41071851a43fe3924f0a5b00873a")
+THREE_ENTRIES_AT_MAIN = "232b82227baeb0707d2927fc49d953ed9b55dd8c05798cfd32591e647a0e578f"
+
+
+def test_a_verdict_with_one_replay_entry_renders_as_it_did(home, signed, monkeypatch):
+    # Compatibility pin: a chain written the old way, one replay call carrying the three sends and a verdict
+    # with no replay_entries, renders the bytes main rendered, apart from the renderer its header names.
+    held_clock(monkeypatch)
+    f, rep, v = verified_csp()
+    full, clean = both_tiers(signed)
+    (ver,) = rows_with(full, 4, "Verified: ")
+    assert f", judged on replay entry {rep['seq']}: " in ver[0] and seqs_of(full, ver[1]) == {v["seq"], rep["seq"]}
+    assert b"Replay 1 of" not in full and b"Replay 1 of" not in clean
+    assert (steady(full), steady(clean)) == ONE_ENTRY_AT_MAIN
 
 
 def test_hostile_alert_text_renders_inert(home, signed):
@@ -275,7 +401,7 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     (copy,) = [p for p in out.iterdir() if "-full-" in p.name]
     entry = entries[0]
     d = entry["data"]
-    assert d["tier"] == "full" and d["renderer"] == "knight.report/1"
+    assert d["tier"] == "full" and d["renderer"] == "knight.report/2"
     assert d["at"] == {"seq": plan_entry["seq"], "hash": plan_entry["hash"]}
     assert d["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
     assert d["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
@@ -665,7 +791,7 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     assert set(said) == {"engagement", "at", "renderer", "tiers", "verified", "dropped", "candidates", "not_tested_sha256", "notes_sha256",
                          "tester", "operator", "time"}
     assert data["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
-    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/1", sha)
+    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/2", sha)
     # The statement names findings by their keyed ids, so neither signature file carries a raw id.
     keyed = importlib.import_module("knight.report").keyed_id
     assert said["verified"] == [keyed(ENGAGEMENT, f["id"])] and said["dropped"] == [keyed(ENGAGEMENT, others[0]["id"])]
@@ -1004,6 +1130,35 @@ def test_the_golden_lab_reports_match(home, tmp_path, keys, signed, docker, monk
     # The sanitized golden names no target, address or path the full one does.
     assert b"juice-shop.lab.test" in full.read_bytes() and b"juice-shop.lab.test" not in clean.read_bytes()
     assert APPROVED.encode() not in clean.read_bytes() and b"/ftp" not in clean.read_bytes()
+
+
+def test_the_golden_names_three_replay_entries_per_verified_finding():
+    # 06-build-review 6.3's exit, the committed golden: each verified finding of the lab cites the three replay calls
+    # knight verify made of its request, one "Replay k of 3" line each in the full tier, and its "Verified" line names
+    # the same three entries in both tiers.
+    full, clean = (GOLDEN / "golden-lab-full.md").read_bytes(), (GOLDEN / "golden-lab-sanitized.md").read_bytes()
+    judged = re.compile(r", judged on replay entries ([0-9]+), ([0-9]+) and ([0-9]+): ")
+    verified, replays, requests, entries = 0, 0, set(), set()
+    pending: list[int] = []
+    for shown, _cid in fact_lines(full, 4):
+        if m := re.fullmatch(r"Replay ([1-3]) of 3: run \S+, entry ([0-9]+), evidence [0-9a-f]{64}, sends 1\.", shown):
+            assert int(m[1]) == len(pending) + 1, shown
+            pending.append(int(m[2]))
+            replays += 1
+        elif shown.startswith("Reproduced by "):
+            requests.add(re.search(r"request SHA-256 ([0-9a-f]{64})", shown)[1])
+        elif shown.startswith("Verified: "):
+            m = judged.search(shown)
+            assert m and [int(s) for s in m.groups()] == pending, shown
+            entries |= set(pending)
+            pending = []
+            verified += 1
+    assert verified and replays == 3 * verified and not pending
+    # Two findings that share a request share its three entries.
+    assert len(entries) == 3 * len(requests)
+    lines = fact_lines(clean, 4)
+    assert not [shown for shown, _cid in lines if shown.startswith("Replay ")]
+    assert len([shown for shown, _cid in lines if shown.startswith("Verified: ") and judged.search(shown)]) == verified
 
 
 def _docs_row(path: Path, first_cell: str) -> str:

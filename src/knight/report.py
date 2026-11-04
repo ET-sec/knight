@@ -31,7 +31,14 @@ Section 4 lists only findings `findings.collect` gives as `verified` at the
 head and no `finding_rejected` entry names; a candidate never reaches it. A
 proof of ownership reads "verified by Knight" only when the proof held and
 Knight checked it itself, by a DNS record or a served file; an attested proof
-reads "attested by the operator" (GA-212).
+reads "attested by the operator" (GA-212). A verified finding cites each
+replay entry its verdict rests on (`_replay_entries`, from the finding's
+`reproduce.replays`): the "Reproduced by" claim and the "Verified" line name
+every one of them, and with more than one the full tier gives each its own
+"Replay k of n" line, a call claim on that entry's record and evidence, so
+lint rehashes each. A finding with one replay entry renders as it did under
+`knight.report/1`, which `build` still renders for a report that names it:
+that version cites only the last replay entry of a verdict.
 
 Section 6 lists every finding that is not in section 4: a dropped one with
 the verifier's or the tester's reason, and a candidate with its latest
@@ -181,7 +188,9 @@ from knight.verify import VerifyError
 from knight.verify import web as verify_web
 from knight.output import markdown_cell, markdown_code, markdown_text, terminal
 
-RENDERER = "knight.report/1"
+RENDERER = "knight.report/2"
+# The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
+CITES_ONE_REPLAY = "knight.report/1"
 TIERS = ("full", "sanitized")
 RENDERED = "report_rendered"
 SIGNED = "report_signed"
@@ -261,6 +270,8 @@ class Model:
     # The target side values the chain holds up to the head and the scope lists, whether or not a line renders them
     # (`_hidden`). Only the full model holds them, and only the sanitized tier's token table reads them.
     hidden: tuple[Value, ...] = ()
+    # The renderer version the model was built for, one of RENDERERS; `render` names it in the header.
+    renderer: str = RENDERER
 
 
 def notes_schema(root: Path | None = None) -> dict[str, Any]:
@@ -329,8 +340,11 @@ def _plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
-def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes: Notes) -> Model:
-    """The report model for `engagement` at chain entry `at` (the current head when None), from the chain and the records it vouches for."""
+def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes: Notes, renderer: str = RENDERER) -> Model:
+    """The report model for `engagement` at chain entry `at` (the current head when None), from the chain and the records it vouches for,
+    with the lines renderer version `renderer` gives (lint passes the version a report names)."""
+    if renderer not in RENDERERS:
+        raise ReportError(f"renderer {renderer!r} is not one this version of Knight renders ({', '.join(RENDERERS)})")
     if not isinstance(verified_scope, dict) or (verified_scope.get("authorization") or {}).get("signature_verified") is not True:
         raise ReportError("the scope's signature was not verified")
     if verified_scope.get("engagement") != engagement:
@@ -357,23 +371,23 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     scope_claim = Claim("scope", (), (scope_sha,))
     verified = [f for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)]
     candidates = [f for f in found if f["status"] == "candidate"]
-    six, criteria = _not_verified(chain, found, life)
+    six, criteria = _not_verified(chain, found, life, renderer)
     nine, classes = _cleanup(chain, calls)
     sections = (
-        _summary(chain, calls, verified, candidates, osint, notes),
+        _summary(chain, calls, verified, candidates, osint, notes, renderer),
         _scope(chain, verified_scope, scope_sha, scope_claim),
         _methodology(chain, calls),
-        _findings(chain, verified, life, notes),
+        _findings(chain, verified, life, notes, renderer),
         Section(5, "Detection results", (_text("Detection scoring comes in milestone M4; this report holds no detection results."),)),
         six,
         _not_tested(chain, verified_scope, calls, failed, notes),
         _stops(chain),
         nine,
-        _machine_only(chain, calls, candidates, osint),
+        _machine_only(chain, calls, candidates, osint, renderer),
         _tester(notes),
     )
     return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
-                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=_hidden(entries, verified_scope))
+                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=_hidden(entries, verified_scope), renderer=renderer)
 
 
 # The fields of each entry kind that hold a target side value, with the kind the sanitized tier gives it. A refused or
@@ -422,27 +436,39 @@ def _call_hashes(calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any
 
 
 def _summary(chain: _Chain, calls: list[Any], verified: list[dict[str, Any]], candidates: list[dict[str, Any]],
-             osint: list[dict[str, Any]], notes: Notes) -> Section:
+             osint: list[dict[str, Any]], notes: Notes, renderer: str) -> Section:
     proofs = [e["seq"] for e in chain.entries if e.get("kind") == PROOF]
     targets = sorted({str(data.get("target")) for _entry, data, _body in calls})
     lines = [
         _prose(str(notes.data["summary"])),
         _fact(chain.claim("call", _done(calls), _call_hashes(calls)), f"Finished calls: {len(calls)}, on {_plural(len(targets), 'target', 'targets')}."),
-        _fact(chain.claim("finding", _finding_seqs(verified), _finding_hashes(verified)), f"Verified findings: {len(verified)}."),
-        _fact(chain.claim("finding", _finding_seqs(candidates), _finding_hashes(candidates)), f"Candidate findings no second tool has reproduced: {len(candidates)}."),
+        _fact(chain.claim("finding", _finding_seqs(verified, renderer), _finding_hashes(verified)), f"Verified findings: {len(verified)}."),
+        _fact(chain.claim("finding", _finding_seqs(candidates, renderer), _finding_hashes(candidates)), f"Candidate findings no second tool has reproduced: {len(candidates)}."),
         _fact(chain.claim("osint_facts", [r["seq"] for r in osint], [_osint_sha(chain, r) for r in osint]), f"OSINT facts records: {len(osint)}."),
         _fact(chain.claim(PROOF, proofs), f"Checks of the owner's proof: {len(proofs)}."),
     ]
     return Section(1, "Summary", tuple(lines))
 
 
-def _finding_seqs(rows: list[dict[str, Any]]) -> list[int]:
+def _replay_entries(rep: dict[str, Any], renderer: str) -> list[tuple[int, Any, Any, Any]]:
+    """The replay entries a finding's reproduce block rests on, in chain order, as (chain_seq, run_id, evidence_sha256,
+    sends): its `replays` when it holds them, and otherwise the one call the block names, which carried every send a
+    verdict needs (a knight.finding/1 document). `knight.report/1` takes that one call, the last, in every case. A block
+    with no replay, as a candidate's is, gives none."""
+    if rep.get("chain_seq") is None:
+        return []
+    replays = rep.get("replays")
+    if renderer != CITES_ONE_REPLAY and isinstance(replays, list) and replays and all(isinstance(e, dict) and type(e.get("chain_seq")) is int for e in replays):
+        return [(e["chain_seq"], e.get("run_id"), e.get("evidence_sha256"), e.get("sends")) for e in replays]
+    return [(rep["chain_seq"], rep.get("run_id"), rep.get("evidence_sha256"), verify_web.SENDS)]
+
+
+def _finding_seqs(rows: list[dict[str, Any]], renderer: str) -> list[int]:
     seqs = []
     for f in rows:
         seqs += [s["chain_seq"] for s in f["sources"]]
         # A candidate the tester rejected has a verification block and no replay.
-        if f["reproduce"].get("chain_seq") is not None:
-            seqs.append(f["reproduce"]["chain_seq"])
+        seqs += [seq for seq, _run, _evidence, _sends in _replay_entries(f["reproduce"], renderer)]
         if f.get("verification"):
             seqs.append(f["verification"]["chain_seq"])
     return seqs
@@ -530,7 +556,7 @@ def _methodology(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any]
     return Section(3, "Methodology", tuple(lines))
 
 
-def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], notes: Notes) -> Section:
+def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], notes: Notes, renderer: str) -> Section:
     if not verified:
         return Section(4, "Findings", (_text(f"No finding was verified as of audit chain entry {chain.head['seq']}."),))
     lines: list[Line] = [_text("Only findings a second tool reproduced appear here.")]
@@ -558,17 +584,29 @@ def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, lis
             lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
                                "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
         req = rep["request"]
-        replay = chain.claim("call", [rep["chain_seq"]], [_record_sha(chain, rep["chain_seq"]), rep.get("evidence_sha256")])
+        ran = _replay_entries(rep, renderer)
+        cites = [seq for seq, _run, _evidence, _sends in ran]
+        replay = chain.claim("call", cites, [h for seq, _run, evidence, _sends in ran for h in (_record_sha(chain, seq), evidence)])
         lines.append(_fact(replay, "Reproduced by lane ", _v(rep["lane"], "name"), ", tool ", _v(rep["tool"], "name"), ", profile ", _v(rep["profile"], "name"),
                            ", run ", _v(rep["run_id"], "id"), ": ", _v(req["method"], "name"), " ", _v(req["url"], "url"), ", request SHA-256 ",
                            _v(req["request_sha256"], "hash"), ", evidence ", _v(rep.get("evidence_sha256"), "hash"), ".", full_only=True))
+        if len(ran) > 1:
+            # One line per replay call, each a claim on that entry's record and evidence alone, so lint rehashes every one.
+            for k, (seq, run_id, evidence, sends) in enumerate(ran, 1):
+                lines.append(_fact(chain.claim("call", [seq], [_record_sha(chain, seq), evidence]), f"Replay {k} of {len(ran)}: run ", _v(run_id, "id"),
+                                   f", entry {seq}, evidence ", _v(evidence, "hash"), f", sends {sends}.", full_only=True))
         lines.append(_fact(replay, "Criteria the replies were judged by: ", _v(json.dumps(rep.get("criteria"), sort_keys=True), "text"), ".", full_only=True))
-        lines.append(_fact(chain.claim("finding", [ver["chain_seq"], rep["chain_seq"]], [ver.get("evidence_sha256")]),
+        lines.append(_fact(chain.claim("finding", [ver["chain_seq"], *cites], [ver.get("evidence_sha256")]),
                            "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
-                           _v(ver["time"], "time"), ", judged on replay entry ", f"{rep['chain_seq']}: ", _v(ver["reason"], "text"), "."))
+                           _v(ver["time"], "time"), f", judged on {_entries_named(cites)}: ", _v(ver["reason"], "text"), "."))
         for e in life.get(f["id"], []):
             d = e.get("data") or {}
             if e.get("kind") != "finding_replayed" or e["seq"] == ver["chain_seq"]:
+                continue
+            again = d.get("replay_entries")
+            if renderer != CITES_ONE_REPLAY and isinstance(again, list) and again and all(type(n) is int for n in again):
+                lines.append(_fact(chain.claim("finding", [e["seq"], *again], [d.get("evidence_sha256")]),
+                                   f"Reproduced again: verdict at audit chain entry {e['seq']}, judged on {_entries_named(again)}, result ", _v(d.get("result"), "name"), "."))
                 continue
             lines.append(_fact(chain.claim("finding", [e["seq"], d.get("replay_entry", e["seq"])], [d.get("evidence_sha256")]),
                                f"Reproduced again: verdict at audit chain entry {e['seq']}, judged on replay entry {d.get('replay_entry')}, result ",
@@ -598,6 +636,13 @@ def _record_sha(chain: _Chain, seq: int) -> str | None:
     data = chain.by_seq.get(seq, {}).get("data") or {}
     sha = data.get("record_sha256")
     return sha if isinstance(sha, str) else None
+
+
+def _entries_named(seqs: list[int]) -> str:
+    """How a line names the replay entries a verdict was judged on: "replay entry 9", or "replay entries 7, 8 and 9"."""
+    if len(seqs) == 1:
+        return f"replay entry {seqs[0]}"
+    return "replay entries " + ", ".join(str(s) for s in seqs[:-1]) + f" and {seqs[-1]}"
 
 
 def _profile(data: dict[str, Any]) -> str | None:
@@ -640,7 +685,7 @@ def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], di
     return Section(9, "Cleanup", tuple(lines)), read
 
 
-def _machine_only(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]], candidates: list[dict[str, Any]], osint: list[dict[str, Any]]) -> Section:
+def _machine_only(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]], candidates: list[dict[str, Any]], osint: list[dict[str, Any]], renderer: str) -> Section:
     lines: list[Line] = [_text("Results Knight produced that no person validated. These are not findings and carry no severity.")]
     for f in candidates:
         said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], "text"), " at ", _v(f["location"]["url"], "url"), ", ZAP risk ",
@@ -649,7 +694,7 @@ def _machine_only(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any
             said += [", excerpt ", _v(f["evidence_excerpt"], "excerpt")]
         if f.get("attack"):
             said += [", attack ", _v(f["attack"], "excerpt")]
-        lines.append(_fact(chain.claim("finding", _finding_seqs([f]), _finding_hashes([f])), *said, ".", full_only=True))
+        lines.append(_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, ".", full_only=True))
     for entry, data, body in calls:
         parts: list[Part] = ["Run ", _v(data.get("run_id"), "id"), ", record ", _v(data.get("record"), "name"), ": lane ", _v(data.get("lane"), "name"), ", tool ",
                              _v(data.get("tool"), "name"), ", profile ", _v(data.get("profile"), "name"), " on ", _v(data.get("target"), "host")]
@@ -736,7 +781,7 @@ def _covers(entry: str, target: str) -> bool:
         return False
 
 
-def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]]) -> tuple[Section, str | None]:
+def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[Section, str | None]:
     """Section 6: every finding that was not verified, or was dropped after it, with the reason the chain gives (ADR 0019);
     and the SHA-256 of the verifier's criteria table when a line printed it."""
     lines: list[Line] = [_text("Every finding a scanner reported that is not in section 4, and why. A finding the verifier could not reproduce is a "
@@ -751,7 +796,7 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
     used = False
     for f in rows:
         named = life.get(f["id"], [])
-        seqs = _finding_seqs([f])
+        seqs = _finding_seqs([f], renderer)
         head: list[Part] = [" finding ", _v(f["id"], "id"), ", ", _v(f["title"], "text"), " at ", _v(f["location"]["url"], "url"), ": "]
         rejected = _rejection(f["id"], chain.entries)
         ver = f.get("verification")
@@ -763,7 +808,7 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
             said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _v(rejected["data"].get("reason"), "text"), "."]
             seqs.append(rejected["seq"])
         else:
-            said, more = _why_candidate(chain, f, named, table)
+            said, more = _why_candidate(chain, f, named, table, renderer)
             said = ["Not verified:", *head, *said]
             seqs += more
             used = used or Value(table, "hash") in said
@@ -776,7 +821,7 @@ def _rejection(fid: str, entries: list[dict[str, Any]]) -> dict[str, Any] | None
     return named[-1] if named else None
 
 
-def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]], table: str) -> tuple[list[Part], list[int]]:
+def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]], table: str, renderer: str) -> tuple[list[Part], list[int]]:
     """Why a candidate is still one: its latest verdict that moved nothing, a replay with no verdict, or what the verifier would do."""
     verdicts = [e for e in named if e.get("kind") in findings.VERDICTS]
     replays = [e for e in named if e.get("kind") == "call"]
@@ -784,6 +829,10 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
         last = verdicts[-1]
         d = last.get("data") or {}
         cited = [last["seq"], *([d["replay_entry"]] if type(d.get("replay_entry")) is int else [])]
+        entries = d.get("replay_entries")
+        if renderer != CITES_ONE_REPLAY and isinstance(entries, list) and all(type(n) is int for n in entries):
+            # Every replay call the verdict names, in chain order: each call of its request that reached the chain.
+            cited = [last["seq"], *entries, *cited[1:]]
         if last["kind"] == "finding_replay_inconclusive":
             return [f"the verifier could not decide at audit chain entry {last['seq']}: ", _v(d.get("reason"), "text"), "."], cited
         return [f"the verdict at audit chain entry {last['seq']} moved nothing, since its replay was older than a source the finding had."], cited
@@ -1175,7 +1224,7 @@ def sanitize(model: Model, engagement: str) -> Model:
                 lines.append(Line(line.style, tuple(clean(p) for p in line.parts), line.claim))
         sections.append(Section(sec.number, sec.title, tuple(lines), sec.full_only))
     return Model(model.engagement, model.head, model.head_time, model.scope_sha256, model.notes_sha256, tuple(sections), sanitized=True,
-                 catalog_sha256=model.catalog_sha256, criteria_sha256=model.criteria_sha256)
+                 catalog_sha256=model.catalog_sha256, criteria_sha256=model.criteria_sha256, renderer=model.renderer)
 
 
 # --- rendering --------------------------------------------------------------------
@@ -1226,7 +1275,7 @@ def render(model: Model, tier: str) -> bytes:
     out = [
         "# " + markdown_text("Findings report for engagement ") + markdown_code(model.engagement),
         "",
-        markdown_text(f"Tier: {tier}. Renderer: ") + markdown_code(RENDERER) + markdown_text("."),
+        markdown_text(f"Tier: {tier}. Renderer: ") + markdown_code(model.renderer) + markdown_text("."),
         "",
         *([markdown_text(SANITIZED_NOTE), ""] if tier == "sanitized" else []),
         markdown_text(f"As of audit chain entry {model.head['seq']}, hash ") + markdown_code(model.head["hash"])
@@ -1301,7 +1350,7 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
         "tier": tier,
         "at": {"seq": model.head["seq"], "hash": model.head["hash"]},
         "sha256": hashlib.sha256(raw).hexdigest(),
-        "renderer": RENDERER,
+        "renderer": model.renderer,
         "notes_sha256": model.notes_sha256,
         "scope_sha256": model.scope_sha256,
         "by_design_sha256": BY_DESIGN_SHA256,
@@ -1315,7 +1364,7 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
 
 
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (RENDERER,)
+RENDERERS = (CITES_ONE_REPLAY, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")
@@ -1544,7 +1593,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
         problems.append("the report names no audit chain entry it is pinned at")
     if problems and (tier not in TIERS or renderer not in RENDERERS or not isinstance(at, dict) or type(at.get("seq")) is not int):
         return problems
-    assert isinstance(at, dict) and isinstance(tier, str)
+    assert isinstance(at, dict) and isinstance(tier, str) and isinstance(renderer, str)
 
     # Rule 2: the chain verified as it was read; the head the report is pinned at is in it with its hash.
     seq = at["seq"]
@@ -1564,7 +1613,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
         problems.append("the notes file given is not the one the report was rendered with: its SHA-256 differs")
     model: Model | None = None
     try:
-        model = build(engagement, verified, seq, loaded)
+        model = build(engagement, verified, seq, loaded, renderer)
         again = render(sanitize(model, engagement) if tier == "sanitized" else model, tier)
     except (ReportError, findings.FindingError, VerifyError) as exc:
         problems.append(f"the report cannot be rendered again at audit chain entry {seq}: {exc}")

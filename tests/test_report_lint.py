@@ -152,6 +152,35 @@ def test_a_flipped_byte_only_the_evidence_index_rests_on_fails_rule_4(home, sign
                         problems[0]), problems
 
 
+def test_one_flipped_byte_in_the_second_replay_evidence_fails_rule_4(home, signed):
+    # Slice 6.3: a finding verified on three replay calls cites each of them in section 4, with a claim of its own
+    # that names the call's record and evidence hashes, so rule 4 rehashes every one of them and a flip in the second
+    # call's evidence names that entry.
+    from test_findings import csp_at_root, three, three_verdict
+
+    scan()
+    f = csp_at_root()
+    reps = three(f, "10038-positive.jsonl")
+    three_verdict("finding_replayed", f, reps)
+    full, _clean = models(signed)
+    raw = report().render(full, "full")
+    kept = recorded(full, "full", raw)
+    assert lint(kept, signed) == []
+    second = reps[1]
+    digest, record = second["data"]["evidence_sha256"], second["data"]["record"]
+    # Section 4's line for the second call rests on that entry alone and names its evidence.
+    lines = lines_of(raw)
+    own = [re.search(r"<!--claim:(c[0-9]+)-->$", line)[1] for line in section(raw, 4).splitlines() if line.startswith(f"- Replay 2 of 3\\: run `{second['data']['run_id']}`")]
+    assert len(own) == 1, section(raw, 4)
+    (row,) = [line for line in lines if line.startswith(f"| {own[0]} |")]
+    assert row.split(" | ")[2] == str(second["seq"]) and digest in row
+    flip(digest)
+    problems = lint(kept, signed)
+    # Rule 3 fails too, since the reader judges the replies again; rule 4 names the entry and a claim resting on it.
+    rule4 = re.compile(rf"audit entry {second['seq']}, which claim c[0-9]+ rests on: evidence {digest} cited by record {re.escape(record)} no longer matches its hash, or was not sealed for this engagement \(.+\)")
+    assert [p for p in problems if rule4.fullmatch(p)], problems
+
+
 def test_an_edited_osint_record_fails_rule_4(home, signed):
     lab()
     full, _clean = models(signed)
@@ -764,8 +793,8 @@ def test_a_renderer_or_tier_this_version_does_not_render_fails_rule_1(home, tmp_
     # Rule 1: lint renders again only with a renderer and a tier this version holds, and stops when the entry names
     # another, or names no head.
     lab()
-    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/1", "knight.report/2"), renderer="knight.report/2")
-    assert lint(path, signed) == ["the report was rendered by 'knight.report/2', which this version of Knight does not render (knight.report/1)"]
+    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/2", "knight.report/3"), renderer="knight.report/3")
+    assert lint(path, signed) == ["the report was rendered by 'knight.report/3', which this version of Knight does not render (knight.report/1, knight.report/2)"]
     path, _entry = forged(signed, tmp_path, None, ("Tier", "full", "summary"), tier="summary")
     assert lint(path, signed) == ["the report names no tier this version renders (full, sanitized)"]
     path, entry = forged(signed, tmp_path, None, at=None)
