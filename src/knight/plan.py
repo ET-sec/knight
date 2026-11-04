@@ -63,7 +63,7 @@ import stat
 import sys
 import tomllib
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import InvalidOperation, localcontext
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
@@ -74,8 +74,7 @@ from knight import audit, authorize, binding, decision, gate, graph, opa, paths,
 from knight import rules as rulesets
 from knight.gate import repo_root
 from knight.rules import common, hashing, web_1
-from knight.rules.common import CONTEXT, COST_KEY, TIERS, PlanError, _decimal, _hash, _whole
-from knight.rules.web_1 import TIER_MAX, WEIGHT_KEYS
+from knight.rules.common import CONTEXT, PlanError, _hash
 
 # The format `make` writes. A knight-plan/2 plan records the SHA-256 of each module its rule set declares
 # (rules/hashing.py), so `check` names a module edited since the plan was made. A knight-plan/1 plan records none, was
@@ -133,36 +132,62 @@ sys.modules[__name__].__class__ = _Forwarding
 # --- weights ---------------------------------------------------------------------
 
 
-def validate_weights(doc: Any) -> dict[str, Any]:
-    """The planner weights in canonical form, or PlanError. Unknown keys are refused, never ignored."""
-    planner = doc.get("planner") if isinstance(doc, dict) else None
-    if not isinstance(planner, dict):
-        raise PlanError("weights have no [planner] table")
-    if set(planner) != WEIGHT_KEYS:
-        raise PlanError(f"[planner] must hold exactly {sorted(WEIGHT_KEYS)}, found {sorted(planner)}")
-    tiers, cost = planner["tiers"], planner["cost"]
-    if not isinstance(tiers, dict) or set(tiers) != set(TIERS):
-        raise PlanError(f"[planner.tiers] must hold exactly {list(TIERS)}")
-    if not isinstance(cost, dict) or not all(isinstance(k, str) and COST_KEY.fullmatch(k) for k in cost):
-        raise PlanError("[planner.cost] keys must read lane/tool/profile")
-    one = Decimal(1)
-    return {
-        "exploration_weight": _decimal(planner["exploration_weight"], "exploration_weight", Decimal(0), one),
-        "unreached_hops": _whole(planner["unreached_hops"], "unreached_hops", 100),
-        "recon_likelihood": _decimal(planner["recon_likelihood"], "recon_likelihood", Decimal(0), one),
-        "recon_confidence": _decimal(planner["recon_confidence"], "recon_confidence", Decimal(0), one),
-        "tiers": {t: _decimal(tiers[t], f"tiers.{t}", Decimal(0), TIER_MAX) for t in TIERS},
-        "cost": {k: _whole(cost[k], f"cost.{k}", 1_000_000) for k in sorted(cost)},
-    }
+def _rule_set(rules: str) -> rulesets.RuleSet:
+    """The rule set registered under this exact id, or PlanError naming the ids this version holds."""
+    try:
+        return rulesets.get(rules)
+    except rulesets.RuleSetError as exc:
+        raise PlanError(str(exc)) from exc
 
 
-def load_weights(path: Path | None = None) -> dict[str, Any]:
+def validate_weights(doc: Any, rules: str = rulesets.DEFAULT) -> dict[str, Any]:
+    """The named rule set's planner weights in canonical form, or PlanError. Unknown keys are refused, never ignored.
+
+    The set reads its own table (`rules.weights_table`: `[planner]` for web-1, `[rules."<id>".planner]` for any other)
+    and holds it to its own schema, so a key another set adds is refused here, never accepted for this set.
+    """
+    rule_set = _rule_set(rules)
+    table = doc
+    for name in rulesets.weights_table(rule_set.id):
+        table = table.get(name) if isinstance(table, dict) else None
+    if not isinstance(table, dict):
+        raise PlanError(f"weights have no {rulesets.weights_table_name(rule_set.id)} table")
+    return rule_set.weights(table)
+
+
+def _rule_tables(doc: dict[str, Any]) -> None:
+    """Refuse a `[rules]` table that names a set this version does not hold, web-1's own id (web-1 reads `[planner]`),
+    or a set table that holds anything but its planner table."""
+    if "rules" not in doc:
+        return
+    sets = doc["rules"]
+    if not isinstance(sets, dict):
+        raise PlanError("[rules] must be a table of rule set tables")
+    for id, table in sets.items():
+        name = f'[rules."{id}"]'
+        if id == rulesets.PLANNER_TABLE_SET:
+            raise PlanError(f"{id} reads its weights from [planner], so a {name} table is refused")
+        if id not in rulesets.RULE_SETS:
+            raise PlanError(f"{name} names a rule set this version does not hold; it holds {', '.join(sorted(rulesets.RULE_SETS))}")
+        if not isinstance(table, dict) or set(table) - {"planner"}:
+            found = sorted(table) if isinstance(table, dict) else type(table).__name__
+            raise PlanError(f"{name} may hold only a planner table, found {found}")
+
+
+def load_weights(path: Path | None = None, rules: str = rulesets.DEFAULT) -> dict[str, Any]:
+    """The named rule set's weights from a weights file (config/knight.toml by default), in canonical form.
+
+    Only the planner tables are read: `[planner]` and `[rules]`. Every `[rules."<id>"]` table must name a set this
+    version holds and hold only its planner table, whichever set is asked for; the named set's table must then pass
+    its schema. Other tables of the file, such as `[authorization]` and `[advisor]`, are left to their own readers.
+    """
     path = path or repo_root() / "config" / "knight.toml"
     try:
         doc = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise PlanError(f"cannot read weights {path}: {exc}") from exc
-    return validate_weights(doc)
+    _rule_tables(doc)
+    return validate_weights(doc, rules)
 
 
 # --- candidates ------------------------------------------------------------------
@@ -523,8 +548,17 @@ def check(doc: Any, pub: Path) -> list[str]:
         return [*problems, "the plan holds no recorded inputs"]
     if "exec_sha256" not in recorded:
         return [*problems, "the plan records no exec_sha256 by job, so it was made before plans bound what a call runs; plan again"]
+    named = doc.get("rules")
+    if fmt == FORMAT_1:
+        rules = FORMAT_1_RULES
+    else:
+        rules = named if isinstance(named, str) and named in rulesets.RULE_SETS else rulesets.DEFAULT
     try:
-        weights = validate_weights({"planner": recorded["weights"]})
+        # The recorded weights are held to the schema of the set the plan is recomputed with, put back in its table.
+        table: Any = recorded["weights"]
+        for name in reversed(rulesets.weights_table(rules)):
+            table = {name: table}
+        weights = validate_weights(table, rules)
         if weights != recorded["weights"]:
             problems.append("the recorded weights are not in canonical form")
         signature = base64.b64decode(recorded["scope_signature"], validate=True)
@@ -538,11 +572,6 @@ def check(doc: Any, pub: Path) -> list[str]:
         problems.append(f"the recorded scope does not match the scope schema: {p}")
     if recorded["scope"].get("engagement") != doc.get("engagement"):
         problems.append("the recorded scope is for another engagement")
-    named = doc.get("rules")
-    if fmt == FORMAT_1:
-        rules = FORMAT_1_RULES
-    else:
-        rules = named if isinstance(named, str) and named in rulesets.RULE_SETS else rulesets.DEFAULT
     try:
         again = _assemble(doc["engagement"], recorded, rules, fmt)
     except (PlanError, KeyError, TypeError, AttributeError) as exc:

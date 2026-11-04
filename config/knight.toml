@@ -4,6 +4,14 @@
 #
 # Numbers are read as exact decimals, never as binary floating point, and every
 # score is rounded to six decimal places, so a ranking is the same on any machine.
+#
+# Each rule set reads its own weights table and holds it to its own keys.
+# Rule set web-1, the only one this version holds, reads [planner] with
+# [planner.tiers] and [planner.cost] below, and refuses a key it does not know.
+# Any other rule set reads [rules."<id>".planner] with its own .tiers and .cost
+# tables, so a key one set adds never reaches web-1 or a plan made with it. A
+# [rules] table for an id this version does not hold is refused, and so is a
+# [rules."web-1"] table.
 
 [planner]
 # A job on an asset with no finding yet (recon) takes the asset's reach times
