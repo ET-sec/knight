@@ -47,7 +47,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import approval, audit, daemons, parse, supply
+from knight import approval, audit, daemons, observe, parse, supply
 from knight.gate import repo_root
 
 FOLDER = re.compile(r"[a-z0-9_-]+")
@@ -296,7 +296,9 @@ def _labelled(wanted: str, full: str, *, daemon: daemons.Daemon) -> bool:
     # a stale build is rebuilt. Anyone who can run Docker here can still plant an image with a matching label;
     # Docker access is root on this machine, which the threat model treats as already compromised.
     try:
-        have = subprocess.run(daemon.argv("image", "inspect", "--format", "{{index .Config.Labels \"knight.src\"}}", wanted), capture_output=True, text=True, timeout=daemons.INSPECT_SECONDS, check=False, env=daemon.env())
+        # A call bound to this thread (observe.bind, knightd's pump) is named as waiting on the inspect while it runs.
+        with observe.in_flight("docker image inspect"):
+            have = subprocess.run(daemon.argv("image", "inspect", "--format", "{{index .Config.Labels \"knight.src\"}}", wanted), capture_output=True, text=True, timeout=daemons.INSPECT_SECONDS, check=False, env=daemon.env())
     except subprocess.TimeoutExpired as exc:
         raise ImageError(f"inspecting {wanted} took longer than {daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
     return have.returncode == 0 and have.stdout.strip() == full

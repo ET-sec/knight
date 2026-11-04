@@ -1,5 +1,6 @@
 """images.ensure on a Docker daemon that stops answering, and the local scan record and waiver it reads."""
 
+import contextlib
 import hashlib
 import io
 import json
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,7 +18,7 @@ import yaml
 
 import dockerargv
 import fakebackend
-from knight import audit, container, daemons, decision, doctor, guard, images, imagescan, profile, tools
+from knight import audit, container, daemons, decision, doctor, guard, images, imagescan, observe, paths, profile, tools
 
 REPO = Path(__file__).resolve().parents[1]
 IMAGE_ID = "sha256:" + "a" * 64
@@ -1233,3 +1235,121 @@ def test_nmaps_scripts_check_runs_on_the_installed_tree_the_image_copies():
     assert build.index("make install DESTDIR=/out") < build.index("script.db")
     assert "COPY --from=build /out/usr/share/nmap /usr/share/nmap\n" in final
     assert "script.db" not in final
+
+
+# The docker image inspect a call waits on is named in flight (observe.py), on the worker thread
+# the call is bound to, and only there.
+CALL_ID = "0123456789abcdef0123456789abcdef"
+
+
+@contextlib.contextmanager
+def _bound(engagement="eng-1"):
+    """Bind CALL_ID on this thread for the block, and unbind it after, whatever the block does."""
+    observe.bind(CALL_ID, engagement)
+    try:
+        yield
+    finally:
+        observe.unbind()
+
+
+def _canary_box(tmp_path):
+    (tmp_path / "canarybox").mkdir(exist_ok=True)
+    (tmp_path / "canarybox" / "Dockerfile").write_text("FROM scratch\n")
+
+
+@pytest.mark.usefixtures("threads_end_with_their_test")
+def test_docker_image_inspect_is_named_in_flight_for_a_bound_thread_while_it_runs(tmp_path, monkeypatch):
+    _canary_box(tmp_path)
+    full = images.source_sha256("canarybox", tmp_path)
+    inside, release = threading.Event(), threading.Event()
+
+    def hung(cmd, **kw):
+        assert dockerargv.sub(cmd) == "image"
+        inside.set()
+        assert release.wait(10), "the test never let the inspect go"
+        return subprocess.CompletedProcess(cmd, 0, stdout=full + "\n", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", hung)
+    got = []
+
+    def worker():
+        with _bound():
+            got.append(images.ready("canarybox", tmp_path, daemon=daemons.lanes()))
+
+    thread = threading.Thread(target=worker, name="images-worker")
+    thread.start()
+    try:
+        assert inside.wait(10)
+        found = observe.read()
+        assert found.skipped == 0
+        assert [(r["call_id"], r["engagement"], r["label"], r["pid"]) for r in found.records] == [
+            (CALL_ID, "eng-1", "docker image inspect", os.getpid())]
+    finally:
+        release.set()
+        thread.join(10)
+    assert got == [f"knight-canarybox:{full[:16]}"]
+    assert observe.read() == observe.Found([], 0)
+
+
+def test_the_in_flight_file_is_gone_when_the_inspect_times_out_and_the_image_error_is_unchanged(tmp_path, monkeypatch):
+    _canary_box(tmp_path)
+    seen = []
+
+    def hung(cmd, **kw):
+        seen.append([r["label"] for r in observe.read().records])
+        if kw.get("timeout") is None:
+            raise AssertionError(f"docker {dockerargv.sub(cmd)} has no time limit and would hang")
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", hung)
+    wanted = images.tag("canarybox", tmp_path)
+    with _bound(), pytest.raises(images.ImageError) as caught:
+        images.ready("canarybox", tmp_path, daemon=daemons.lanes())
+    assert str(caught.value) == (f"inspecting {wanted} took longer than {daemons.INSPECT_SECONDS} seconds; check that the "
+                                 "Docker daemon answers, then run knight doctor")
+    assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)
+    assert seen == [["docker image inspect"]]
+    assert observe.read() == observe.Found([], 0)
+    assert list((paths.home() / "run" / "inflight").iterdir()) == []
+
+
+def test_an_unbound_thread_writes_no_file_for_the_inspect(tmp_path, monkeypatch):
+    _canary_box(tmp_path)
+    full = images.source_sha256("canarybox", tmp_path)
+    calls = []
+
+    def answers(cmd, **kw):
+        calls.append(dockerargv.sub(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=full + "\n", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", answers)
+    monkeypatch.setattr(paths, "replace_volatile", lambda *a: pytest.fail("an unbound inspect wrote an in-flight file"))
+    assert images.ready("canarybox", tmp_path, daemon=daemons.lanes()) == f"knight-canarybox:{full[:16]}"
+    assert calls == ["image"]
+    assert not (paths.home() / "run").exists()
+
+
+def test_the_inspect_file_holds_no_argument_of_the_command(tmp_path, monkeypatch):
+    _canary_box(tmp_path)
+    full = images.source_sha256("canarybox", tmp_path)
+    raws, argvs = [], []
+
+    def answers(cmd, **kw):
+        argvs.append(list(cmd))
+        raws.append((paths.home() / "run" / "inflight" / f"{CALL_ID}.json").read_bytes())
+        return subprocess.CompletedProcess(cmd, 0, stdout=full + "\n", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", answers)
+    with _bound():
+        images.ready("canarybox", tmp_path, daemon=daemons.lanes())
+    [raw], [argv] = raws, argvs
+    assert set(json.loads(raw)) == {"v", "call_id", "engagement", "label", "since", "pid", "started"}
+    # Every word of the command but the two its label names, the folder, its path and the hash among them.
+    words = [w for w in argv if w not in ("image", "inspect")] + [full, full[:16], "canarybox", str(tmp_path)]
+    assert "--format" in words and any("knight-canarybox:" in w for w in words)
+    for word in words:
+        assert word.encode() not in raw, word
