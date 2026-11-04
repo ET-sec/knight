@@ -54,6 +54,7 @@ rules:
           # A loader built by hand and driven with get_single_data or get_data reads the same tags as yaml.load with
           # it, so building one from an unsafe class, or from a class in the same file that subclasses one, is caught.
           # Each class is named as yaml exports it and as its own module, yaml.loader or yaml.cyaml, defines it.
+          # A loader put together from PyYAML's parts runs code through an unsafe constructor, so those count as a base.
           - pattern: yaml.Loader(...)
           - pattern: yaml.UnsafeLoader(...)
           - pattern: yaml.FullLoader(...)
@@ -87,6 +88,9 @@ rules:
                     - pattern: yaml.cyaml.CLoader
                     - pattern: yaml.cyaml.CUnsafeLoader
                     - pattern: yaml.cyaml.CFullLoader
+                    - pattern: yaml.constructor.UnsafeConstructor
+                    - pattern: yaml.constructor.FullConstructor
+                    - pattern: yaml.constructor.Constructor
       - pattern-not: pickle.dump(...)
       - pattern-not: pickle.dumps(...)
       - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)

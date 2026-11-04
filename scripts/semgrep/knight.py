@@ -81,13 +81,13 @@ yaml.cyaml.CFullLoader(text)
 yaml.SafeLoader(text).get_single_data()
 # ok: knight.unsafe-load
 yaml.CSafeLoader(text)
+# ok: knight.unsafe-load
+yaml.loader.SafeLoader(text)
+# ok: knight.unsafe-load
+yaml.cyaml.CSafeLoader(text)
 
 
 class _PlainLoader(yaml.Loader):
-    pass
-
-
-class _FastLoader(yaml.CFullLoader):
     pass
 
 
@@ -95,11 +95,11 @@ class _UnsafeLoader(yaml.UnsafeLoader):
     pass
 
 
-class _FullLoader(yaml.loader.FullLoader):
+class _FullLoader(yaml.FullLoader):
     pass
 
 
-class _CLoader(yaml.cyaml.CLoader):
+class _CLoader(yaml.CLoader):
     pass
 
 
@@ -107,14 +107,68 @@ class _CUnsafeLoader(yaml.CUnsafeLoader):
     pass
 
 
+class _CFullLoader(yaml.CFullLoader):
+    pass
+
+
+class _ModLoader(yaml.loader.Loader):
+    pass
+
+
+class _ModUnsafeLoader(yaml.loader.UnsafeLoader):
+    pass
+
+
+class _ModFullLoader(yaml.loader.FullLoader):
+    pass
+
+
+class _ModCLoader(yaml.cyaml.CLoader):
+    pass
+
+
+class _ModCUnsafeLoader(yaml.cyaml.CUnsafeLoader):
+    pass
+
+
+class _ModCFullLoader(yaml.cyaml.CFullLoader):
+    pass
+
+
 class _Loader(yaml.SafeLoader):
+    pass
+
+
+class _ModSafeLoader(yaml.loader.SafeLoader):
+    pass
+
+
+class _ModCSafeLoader(yaml.cyaml.CSafeLoader):
+    pass
+
+
+class _MixedUnsafe(yaml.reader.Reader, yaml.scanner.Scanner, yaml.parser.Parser, yaml.composer.Composer,
+        yaml.constructor.UnsafeConstructor, yaml.resolver.Resolver):
+    pass
+
+
+class _MixedFull(yaml.reader.Reader, yaml.scanner.Scanner, yaml.parser.Parser, yaml.composer.Composer,
+        yaml.constructor.FullConstructor, yaml.resolver.Resolver):
+    pass
+
+
+class _MixedPlain(yaml.reader.Reader, yaml.scanner.Scanner, yaml.parser.Parser, yaml.composer.Composer,
+        yaml.constructor.Constructor, yaml.resolver.Resolver):
+    pass
+
+
+class _MixedSafe(yaml.reader.Reader, yaml.scanner.Scanner, yaml.parser.Parser, yaml.composer.Composer,
+        yaml.constructor.SafeConstructor, yaml.resolver.Resolver):
     pass
 
 
 # ruleid: knight.unsafe-load
 _PlainLoader(text).get_single_data()
-# ruleid: knight.unsafe-load
-_FastLoader(text)
 # ruleid: knight.unsafe-load
 _UnsafeLoader(text)
 # ruleid: knight.unsafe-load
@@ -123,8 +177,34 @@ _FullLoader(text)
 _CLoader(text)
 # ruleid: knight.unsafe-load
 _CUnsafeLoader(text)
+# ruleid: knight.unsafe-load
+_CFullLoader(text)
+# ruleid: knight.unsafe-load
+_ModLoader(text)
+# ruleid: knight.unsafe-load
+_ModUnsafeLoader(text)
+# ruleid: knight.unsafe-load
+_ModFullLoader(text)
+# ruleid: knight.unsafe-load
+_ModCLoader(text)
+# ruleid: knight.unsafe-load
+_ModCUnsafeLoader(text)
+# ruleid: knight.unsafe-load
+_ModCFullLoader(text)
+# ruleid: knight.unsafe-load
+_MixedUnsafe(text)
+# ruleid: knight.unsafe-load
+_MixedFull(text)
+# ruleid: knight.unsafe-load
+_MixedPlain(text)
 # ok: knight.unsafe-load
 _Loader(text).get_single_data()
+# ok: knight.unsafe-load
+_ModSafeLoader(text)
+# ok: knight.unsafe-load
+_ModCSafeLoader(text)
+# ok: knight.unsafe-load
+_MixedSafe(text)
 
 with tarfile.open("tool.tar") as tar:
     # ruleid: knight.archive-extract
