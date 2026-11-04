@@ -1486,6 +1486,42 @@ def test_a_call_claimed_before_a_lane_stop_and_leased_after_it_is_refused_lane_s
     assert by_id(stored())[b[1]].lease_count == 1
 
 
+def test_a_batch_whose_worker_waits_for_a_slot_gets_no_call_from_the_slot_an_injection_pause_frees(monkeypatch,
+                                                                                                    signed):
+    # Batch B's second worker waits in the scheduler for a slot when batch A's call that pauses the run
+    # finishes and frees one. The pump parks B before that slot frees, so the scheduler's tick gives y2 nothing: no
+    # dispatch entry names it, it holds no slot and it is never leased. A has no call left waiting, so y2 is the one
+    # call that slot could start.
+    kf.scheduler_slots(3)
+    starts = stub(monkeypatch, Gated(gated=("slow.lab.test", "0x0a000001", "y1.lab.test"),
+                                     refused=("offscope.lab.test", "excluded.lab.test", "0x0a000001")))
+    paused = [call(target, rank=n + 1) for n, target in enumerate(
+        ["slow.lab.test", "offscope.lab.test", "excluded.lab.test", "0x0a000001"])]
+    with kf.running() as daemon:
+        first = submitted(signed, paused, workers=2, per_target=1)["admitted"]
+        wait_for(lambda: starts.running_targets() == {"slow.lab.test", "0x0a000001"}
+                 and daemon.commit.counts(ENG)["refused"] == 2, seconds=10, what="A holding two slots")
+        later = submitted(signed, [call("y1.lab.test", rank=1, run_id="r2"), call("y2.lab.test", rank=2, run_id="r2")],
+                          workers=2, per_target=1)["admitted"]
+        wait_for(lambda: starts.running_targets() == {"slow.lab.test", "0x0a000001", "y1.lab.test"}, seconds=10,
+                 what="y1 in the last slot")
+        time.sleep(0.3)
+        starts.open("0x0a000001")
+        wait_for(lambda: daemon.commit.counts(ENG)["refused"] == 3, seconds=10, what="the call that pauses the run")
+        suspected = next(e["seq"] for e in audit.entries(ENG) if e["kind"] == "injection_suspected")
+        time.sleep(0.5)
+        dispatched = [e["data"]["call_id"] for e in audit.entries(ENG)
+                      if e["kind"] == commitsvc.SCHED and e["data"].get("op") == "dispatch" and e["seq"] > suspected]
+        assert later[1] not in dispatched
+        assert later[1] not in {r.call_id for r in daemon.pump.sched.snapshot().running}
+        assert by_id(stored())[later[1]].lease_count == 0
+        starts.open()
+        wait_for(lambda: by_id(stored())[first[0]].state == "done", seconds=10, what="the batch that paused to end")
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.INJECTION_SUSPECTED, seconds=10, what="the hold")
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(lambda: by_id(stored())[later[1]].state == "done", seconds=10, what="y2 after continue")
+
+
 # --- A decoy stop holds its lane until knight continue (owner decision) ---
 
 
