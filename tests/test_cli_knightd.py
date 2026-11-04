@@ -527,6 +527,28 @@ def test_status_skips_a_record_with_a_label_outside_the_vocabulary_or_over_4_kib
     assert "curl" not in shown and "canary" not in shown and "\x1b" not in shown
 
 
+def test_status_with_an_in_flight_file_nested_past_the_recursion_limit_skips_it_and_exits_0(signed, tmp_path,
+                                                                                            monkeypatch, capsys):
+    """Python 3.11's JSON scanner raises RecursionError on an in-flight file of 2000
+    open and 2000 close brackets. Status passes the file over as observe.read does any file it cannot read, prints
+    no in-flight line for it, and exits 0. json.loads is made to fail on that text alone, as 3.11's does."""
+    nested = b"[" * 2000 + b"]" * 2000
+    real = json.loads
+
+    def loads(text: Any, *args: Any, **kwargs: Any) -> Any:
+        if text == nested.decode("ascii"):
+            raise RecursionError("maximum recursion depth exceeded while decoding a JSON array from a unicode string")
+        return real(text, *args, **kwargs)
+
+    with kf.running() as daemon:
+        [call_id] = queued(signed, tmp_path, daemon, 1, capsys)
+    place(call_id, raw=nested)
+    monkeypatch.setattr(observe.json, "loads", loads)
+    shown = status(capsys)
+    assert listed(shown) == [call_id[:8]]
+    assert flights(shown) == []
+
+
 def test_an_age_reads_as_seconds_or_minutes_and_seconds(signed, tmp_path, monkeypatch, capsys):
     """Whole seconds under a minute, minutes and seconds from a minute up, never hours, rounded down; a clock behind
     the record reads 0s."""

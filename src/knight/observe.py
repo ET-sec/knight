@@ -226,7 +226,9 @@ def read() -> Found:
                 record = _read_one(name, fd)
             except FileNotFoundError:
                 continue
-            except (OSError, ValueError):
+            # RecursionError: Python 3.11's JSON scanner stops at the recursion limit, so a file of 2000 nested
+            # brackets, under MAX_BYTES, raises it there; 3.12 and later read that file as a list, which fails _valid.
+            except (OSError, ValueError, RecursionError):
                 record = None
             if record is None:
                 skipped += 1

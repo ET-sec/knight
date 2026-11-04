@@ -229,6 +229,34 @@ def test_a_record_of_another_user_is_skipped(monkeypatch):
     assert observe.read() == observe.Found([], 1)
 
 
+NESTED = b"[" * 2000 + b"]" * 2000
+
+
+def nested_fails(monkeypatch):
+    """Make json.loads raise RecursionError on an in-flight file nested 2000 deep, as Python 3.11's scanner does at
+    the recursion limit (3.12 and later read it as a list, a file read() already passes over); any other text is
+    read as before."""
+    real = json.loads
+
+    def loads(text, *args, **kwargs):
+        if text == NESTED.decode("ascii"):
+            raise RecursionError("maximum recursion depth exceeded while decoding a JSON array from a unicode string")
+        return real(text, *args, **kwargs)
+
+    monkeypatch.setattr(observe.json, "loads", loads)
+
+
+def test_a_record_nested_past_the_recursion_limit_is_skipped_and_counted(monkeypatch):
+    """A file of 2000 open and 2000 close brackets, 4000 bytes and under MAX_BYTES,
+    stops 3.11's JSON scanner with RecursionError; read() counts it skipped and still returns the good record."""
+    good = {"v": 1, "call_id": CALL, "engagement": "eng-1", "label": LABEL, "since": 5.0, "pid": 42, "started": None}
+    _write(f"{CALL}.json", good, observe.folder())
+    _write(f"{OTHER}.json", NESTED, observe.folder())
+    assert len(NESTED) <= observe.MAX_BYTES
+    nested_fails(monkeypatch)
+    assert observe.read() == observe.Found([good], 1)
+
+
 def test_a_missing_folder_reads_as_nothing_and_is_not_made():
     assert observe.read() == observe.Found([], 0)
     assert not (paths.home() / "run").exists()
