@@ -438,11 +438,12 @@ def test_a_stuck_call_past_the_listed_rows_still_gets_its_in_flight_line(signed,
     assert flights(shown) == [f"    {stuck[:8]} in flight: {INSPECT}, 1s"]
 
 
-def test_status_with_a_lock_file_it_cannot_read_marks_every_record_stale_and_exits_0(signed, tmp_path, monkeypatch,
-                                                                                    capsys):
+def test_status_with_a_lock_file_it_cannot_read_says_not_known_for_every_record_and_exits_0(signed, tmp_path,
+                                                                                           monkeypatch, capsys):
     """When the lock file cannot be read (intake.ClientError), status says knightd
-    is not checked, says it cannot tell the switch's state from knightd and gives alerts.toml's, marks every
-    in-flight record stale and still exits 0."""
+    is not checked, says it cannot tell the switch's state from knightd and gives alerts.toml's, and still exits 0.
+    Each in-flight record then reads as not known, with its command and age, never
+    as stale, since the knightd that wrote it may be the one running."""
     monkeypatch.setattr(observe, "clock", lambda: 1130.5)
     with kf.running() as daemon:
         ids = queued(signed, tmp_path, daemon, 2, capsys)
@@ -458,7 +459,9 @@ def test_status_with_a_lock_file_it_cannot_read_marks_every_record_stale_and_exi
     assert shown.splitlines()[1] == ("dead man's switch: not known: knightd's lock file cannot be read; from "
                                      "alerts.toml now: off: no receiver set (knightd reads alerts.toml only when it "
                                      "starts)")
-    assert flights(shown) == [f"    {call_id[:8]} {STALE}" for call_id in ids]
+    assert flights(shown) == [f"    {call_id[:8]} in flight: {INSPECT}, 2m10s (not known whether the running "
+                              "knightd's: its lock file cannot be read)" for call_id in ids]
+    assert "stale" not in shown
 
 
 def test_status_marks_a_record_stale_when_knightd_is_down_or_is_another_process(signed, tmp_path, monkeypatch, capsys):

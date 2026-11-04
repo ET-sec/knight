@@ -1141,27 +1141,33 @@ def _in_flight(engagement: str, rows: list[queuestore.Row], found: list[dict[str
 
     A record counts as the running knightd's only when its pid is the lock holder's and its start time is that
     process's (knightd.process_started); the line then names the command and how long it has run by observe.clock,
-    in whole seconds under a minute and minutes and seconds above. Any other record, and every record with knightd
-    down, reads as stale: a dead knightd, or a later process given its pid, left it. A record under another
+    in whole seconds under a minute and minutes and seconds above. When the lock file cannot be read
+    (intake.ClientError) no record can be tied to knightd or ruled out, so each line names the command and age and
+    says that it is not known whether the record is the running knightd's. Any other record, and every record with
+    knightd down, reads as stale: a dead knightd, or a later process given its pid, left it. A record under another
     engagement is passed over. Only the checked label and times are printed, never a target or an argument.
     """
     records = {r["call_id"]: r for r in found if r["engagement"] == engagement}
     listed = [(row.call_id, records[row.call_id]) for row in rows if row.call_id in records]
     if not listed:
         return []
+    unknown = False
     try:
         holder = _knightd_client().holder()
     except intake.ClientError:
-        holder = None
+        holder, unknown = None, True
     started = knightd.process_started(holder) if holder is not None else None
     lines = []
     for call_id, record in listed:
-        if started is None or record["pid"] != holder or record["started"] != started:
-            lines.append("    " + t(f"{call_id[:8]} in flight record is not the running knightd's (stale)"))
-            continue
         age = max(0, int(observe.clock() - record["since"]))
         shown = f"{age}s" if age < 60 else f"{age // 60}m{age % 60}s"
-        lines.append("    " + t(f"{call_id[:8]} in flight: {record['label']}, {shown}"))
+        if unknown:
+            lines.append("    " + t(f"{call_id[:8]} in flight: {record['label']}, {shown} (not known whether the "
+                                  "running knightd's: its lock file cannot be read)"))
+        elif started is None or record["pid"] != holder or record["started"] != started:
+            lines.append("    " + t(f"{call_id[:8]} in flight record is not the running knightd's (stale)"))
+        else:
+            lines.append("    " + t(f"{call_id[:8]} in flight: {record['label']}, {shown}"))
     return lines
 
 
