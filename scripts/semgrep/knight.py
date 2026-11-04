@@ -65,6 +65,22 @@ yaml.CLoader(text)
 yaml.CUnsafeLoader(text)
 # ruleid: knight.unsafe-load
 yaml.CFullLoader(text)
+# ruleid: knight.unsafe-load
+yaml.loader.Loader(text)
+# ruleid: knight.unsafe-load
+yaml.loader.UnsafeLoader(text)
+# ruleid: knight.unsafe-load
+yaml.loader.FullLoader(text)
+# ruleid: knight.unsafe-load
+yaml.cyaml.CLoader(text)
+# ruleid: knight.unsafe-load
+yaml.cyaml.CUnsafeLoader(text)
+# ruleid: knight.unsafe-load
+yaml.cyaml.CFullLoader(text)
+# ok: knight.unsafe-load
+yaml.SafeLoader(text).get_single_data()
+# ok: knight.unsafe-load
+yaml.CSafeLoader(text)
 
 
 class _PlainLoader(yaml.Loader):
@@ -72,6 +88,22 @@ class _PlainLoader(yaml.Loader):
 
 
 class _FastLoader(yaml.CFullLoader):
+    pass
+
+
+class _UnsafeLoader(yaml.UnsafeLoader):
+    pass
+
+
+class _FullLoader(yaml.loader.FullLoader):
+    pass
+
+
+class _CLoader(yaml.cyaml.CLoader):
+    pass
+
+
+class _CUnsafeLoader(yaml.CUnsafeLoader):
     pass
 
 
@@ -83,6 +115,14 @@ class _Loader(yaml.SafeLoader):
 _PlainLoader(text).get_single_data()
 # ruleid: knight.unsafe-load
 _FastLoader(text)
+# ruleid: knight.unsafe-load
+_UnsafeLoader(text)
+# ruleid: knight.unsafe-load
+_FullLoader(text)
+# ruleid: knight.unsafe-load
+_CLoader(text)
+# ruleid: knight.unsafe-load
+_CUnsafeLoader(text)
 # ok: knight.unsafe-load
 _Loader(text).get_single_data()
 
