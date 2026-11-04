@@ -88,6 +88,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `sched_p4_quantum` | 1 | `src/knight/decide.py` `P4_QUANTUM` |
 | `deadman_ping_seconds` | 60 | `src/knight/deadman.py` `PING_SECONDS` |
 | `deadman_timeout_seconds` | 5 | `src/knight/deadman.py` `TIMEOUT_SECONDS` |
+| `deadman_retry_seconds` | 10 | `src/knight/deadman.py` `RETRY_SECONDS` |
 | `crawler_output_cap_mb` | 8 | `crawler/crawl.py` `MAX_OUTPUT` |
 | `crawler_links_per_page` | 256 | `crawler/crawl.py` `MAX_LINKS` |
 | `crawler_rate_cap` | 10 | `crawler/crawl.py` |

@@ -153,6 +153,7 @@ def fast(monkeypatch):
     monkeypatch.setattr(knightd, "POLL_SECONDS", 0.02)
     monkeypatch.setattr(knightd, "IDLE_SECONDS", 600)
     monkeypatch.setattr(deadman, "PING_SECONDS", 0.2)
+    monkeypatch.setattr(deadman, "RETRY_SECONDS", 0.2)
 
 
 # --- the switch, with its clock and its sender injected ----------------------------------------
@@ -286,6 +287,82 @@ def test_a_failed_ping_warns_once_naming_the_exception_class_and_never_the_addre
     ticked(dm, True, True, 240.0)
     err = capsys.readouterr().err
     assert err.startswith("knightd: warning: ") and "TimeoutError" in err and not any(s in err for s in SECRETS)
+
+
+class Flaky(Sent):
+    """A sender whose sends fail at the times in `failing`, by the time each pass gives it through `now`."""
+
+    def __init__(self, failing: set[float]) -> None:
+        super().__init__()
+        self.failing = failing
+        self.now = 0.0
+        self.delivered: list[float] = []
+
+    def __call__(self, url: str, body: bytes) -> None:
+        self.fail = TimeoutError("the drill's receiver did not answer") if self.now in self.failing else None
+        super().__call__(url, body)
+        self.delivered.append(self.now)
+
+
+def test_a_failed_ping_is_retried_after_a_short_backoff_and_the_receivers_silence_stays_under_its_grace(capsys):
+    """One failed send at T is tried again `RETRY_SECONDS` later, well before T+60,
+    and the interval runs from the last ping the receiver got, so a receiver that alerts after 90 seconds of silence
+    (the contract: a grace over 60 and under 120 seconds) stays quiet through one lost ping."""
+    grace = 90.0
+    send = Flaky({60.0})
+    dm = watch(send)
+    tried = []
+    for second in range(0, 301):
+        send.now = float(second)
+        before = len(send.sent)
+        ticked(dm, True, True, float(second))
+        if len(send.sent) > before:
+            tried.append(float(second))
+    retry = tried[2]
+    assert tried[:2] == [0.0, 60.0] and 60.0 < retry < 120.0, tried
+    assert retry == 60.0 + deadman.RETRY_SECONDS and 5 <= deadman.RETRY_SECONDS <= 10
+    assert deadman.RETRY_SECONDS < grace - deadman.PING_SECONDS
+    gaps = [b - a for a, b in zip(send.delivered, send.delivered[1:], strict=False)]
+    assert max(gaps) < grace, gaps
+    # Once the retry lands, the interval runs from it.
+    assert tried[3:] == [retry + 60.0 * n for n in range(1, len(tried) - 2)]
+    assert capsys.readouterr().err.count("knightd: warning: ") == 1
+
+
+def test_a_failed_end_ping_is_tried_once_more_and_only_once():
+    send = Sent()
+    dm = watch(send, END_URL)
+    ticked(dm, True, True, 0.0)
+    send.fail = TimeoutError("the drill's receiver did not answer")
+    for second in range(1, 200):
+        ticked(dm, False, True, float(second))
+    assert send.bodies() == [(URL, deadman.ALIVE), (END_URL, deadman.END), (END_URL, deadman.END)]
+    # A retry that lands ends it too: one more end ping at most, whatever the first one's outcome.
+    send.fail = None
+    send.sent.clear()
+    ticked(dm, True, True, 300.0)
+    send.fail = OSError("the drill's receiver did not answer")
+    ticked(dm, False, True, 301.0)
+    send.fail = None
+    for second in range(302, 400):
+        ticked(dm, False, True, float(second))
+    assert send.bodies() == [(URL, deadman.ALIVE), (END_URL, deadman.END), (END_URL, deadman.END)]
+
+
+def test_a_ping_of_an_earlier_run_that_lands_late_leaves_the_next_runs_first_ping_at_once():
+    send = Sent()
+    send.gate = threading.Event()
+    dm = watch(send)
+    dm.tick(True, True, 0.0)
+    wait_for(lambda: send.inside == 1)
+    try:
+        # The run ends while its ping is still in flight; the ping lands after.
+        dm.tick(False, True, 1.0)
+    finally:
+        send.gate.set()
+    assert dm.wait(5)
+    ticked(dm, True, True, 2.0)
+    assert send.bodies() == [(URL, deadman.ALIVE)] * 2
 
 
 def test_a_stopped_switch_sends_nothing_and_its_sender_ends_within_the_timeout(monkeypatch):

@@ -15,10 +15,12 @@ state is `on`, `off: no receiver set`, or `off: <why the file cannot be used>`. 
 `DeadMan.tick(active, healthy, now)` is called by knightd's own loop (`knightd.Daemon.serve`) after each poll.
 `active` is whether any engagement has an unfinished row, held, halted or closed ones included; `healthy` is whether
 that pass's queue read answered and the pump thread is alive. On a pass with both, a ping goes out when none has gone
-out yet or `PING_SECONDS` have passed since the last, so the first goes at once. The body is the fixed bytes `ALIVE`;
-it names no engagement, call, target or count. When `active` turns false on a healthy pass after a ping went out and
-`end_url` is set, one ping with the fixed body `END` goes there, and the switch starts over; with no `end_url`
-nothing is sent and the receiver alerts after the run. An unhealthy pass sends nothing at all.
+out yet or `PING_SECONDS` have passed since the start of the last one the receiver took, so the first goes at once.
+A ping that failed is tried again `RETRY_SECONDS` after it began, and so on until one is taken, so one lost ping never
+leaves the receiver silent past its grace. The body is the fixed bytes `ALIVE`; it names no engagement, call, target
+or count. When `active` turns false on a healthy pass after a ping went out and `end_url` is set, one ping with the
+fixed body `END` goes there, tried once more `RETRY_SECONDS` after it began when it fails, and the switch starts over;
+with no `end_url` nothing is sent and the receiver alerts after the run. An unhealthy pass sends nothing at all.
 
 The decision is the loop's alone. Each send runs on a one-shot daemon thread (`THREAD`), at most one at a time and
 never under a lock, so the loop never waits on a receiver; a pass that finds one in flight sends nothing and the next
@@ -54,6 +56,10 @@ from knight import paths, trust
 # The ping's period and each send's network timeout, in seconds.
 PING_SECONDS: float = 60
 TIMEOUT_SECONDS: float = 5
+# How long after a failed send's start the next one is tried, in seconds: under the receiver's grace (over 60 and under
+# 120 seconds) less the period, so one lost ping never reads as silence, and over TIMEOUT_SECONDS, so the failed send
+# has ended.
+RETRY_SECONDS: float = 10
 FILE = "alerts.toml"
 MAX_BYTES = 4096
 TABLE = "deadman"
@@ -179,8 +185,17 @@ class DeadMan:
         self.clock = clock
         self.receiver = receiver if send is not None else None
         self.state = state if state is not None else (ON if self.receiver is not None else NO_RECEIVER)
+        # When the last ping the receiver took was started; a failed one leaves it as it was.
         self._last: float | None = None
+        # When the last ping was started, if it failed: the next is tried RETRY_SECONDS after it.
+        self._failed_at: float | None = None
+        # Whether a ping went out since the last call ended; each run of unfinished calls counts its own, so a send
+        # of an earlier run that lands late changes nothing.
+        self._began = False
+        self._run = 0
         self._end_due = False
+        # When the end ping was started, if it failed: it is tried once more RETRY_SECONDS after it.
+        self._end_failed_at: float | None = None
         self._stopped = False
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -198,28 +213,48 @@ class DeadMan:
             return
         at = self.clock() if now is None else now
         if not active:
-            if self._last is not None:
-                self._last = None
+            if self._began:
+                with self._lock:
+                    self._began = False
+                    self._run += 1
+                    self._last = self._failed_at = self._end_failed_at = None
                 self._end_due = receiver.end_url is not None
-            if self._end_due and receiver.end_url is not None and self._launch(receiver.end_url, END):
-                self._end_due = False
+            if receiver.end_url is None:
+                return
+            if self._end_due:
+                if self._launch(receiver.end_url, END, at, retry=True):
+                    self._end_due = False
+                return
+            with self._lock:
+                failed = self._end_failed_at
+            if failed is not None and at - failed >= RETRY_SECONDS and self._launch(receiver.end_url, END, at):
+                with self._lock:
+                    self._end_failed_at = None
             return
         self._end_due = False
-        if self._last is not None and at - self._last < PING_SECONDS:
+        with self._lock:
+            self._end_failed_at = None
+            last, failed = self._last, self._failed_at
+        if failed is not None:
+            if at - failed < RETRY_SECONDS:
+                return
+        elif last is not None and at - last < PING_SECONDS:
             return
-        if self._launch(receiver.url, ALIVE):
-            self._last = at
+        if self._launch(receiver.url, ALIVE, at):
+            self._began = True
 
-    def _launch(self, url: str, body: bytes) -> bool:
-        """Start one send on its own thread; False, sending nothing, when one is still in flight."""
+    def _launch(self, url: str, body: bytes, at: float, retry: bool = False) -> bool:
+        """Start one send, begun at `at`, on its own thread; False, sending nothing, when one is still in flight.
+        `retry` is for the first end ping, which is tried once more when it fails."""
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
-            self._thread = threading.Thread(target=self._send, args=(url, body), name=THREAD, daemon=True)
+            self._thread = threading.Thread(target=self._send, args=(url, body, at, self._run, retry), name=THREAD,
+                                            daemon=True)
             self._thread.start()
             return True
 
-    def _send(self, url: str, body: bytes) -> None:
+    def _send(self, url: str, body: bytes, at: float, run: int, retry: bool) -> None:
         assert self.send is not None
         try:
             self.send(url, body)
@@ -228,6 +263,13 @@ class DeadMan:
         else:
             outcome = ""
         with self._lock:
+            if run == self._run and body == ALIVE:
+                if outcome:
+                    self._failed_at = at
+                else:
+                    self._last, self._failed_at = at, None
+            elif body == END and outcome and retry:
+                self._end_failed_at = at
             before, self._outcome = self._outcome, outcome
         if outcome == before:
             return
