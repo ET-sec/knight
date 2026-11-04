@@ -129,6 +129,17 @@ def _frame_sha(frame: schedjournal.Frame) -> str:
     return frame.sha
 
 
+def _ranked(payload: bytes | None) -> bool:
+    """True when the stored call document holds a rank admission would read, by admission's own rule."""
+    from knight import admission  # admission imports this module
+
+    try:
+        call = json.loads(payload) if payload is not None else None
+    except ValueError:
+        return False
+    return isinstance(call, dict) and admission._rank(call) is not None
+
+
 def check_sched(data: dict[str, Any]) -> dict[str, Any]:
     """Raise CommitError unless `data` can be a sched entry: a known client, no list or mapping but the client, and
     small enough that the whole entry stays under 16 KiB. A field is a string, a whole number, true or false, or None."""
@@ -411,7 +422,8 @@ class CommitService:
 
     def recover_admit(self, sub_id: str, seq: int | None) -> int:
         """Record the admit entry of a submission whose `admit_seq` was never set: the entry at `seq` when the chain
-        holds one for it, or else a new one marked recovered, written now. Return the entry's sequence."""
+        holds one for it, or else a new one marked recovered, written now, which counts the ranks admission ignored as
+        `admit` does. Return the entry's sequence."""
 
         def recover() -> int:
             store = self._held()
@@ -422,10 +434,13 @@ class CommitService:
                 return sub.admit_seq
             found = seq
             if found is None:
-                count = sum(1 for r in store.rows(sub.engagement) if r.sub_id == sub_id)
+                rows = [r for r in store.rows(sub.engagement) if r.sub_id == sub_id]
+                # The count of ranks ignored, as admission gave it (admission.admit), read from the stored documents.
+                ignored = 0 if sub.client_kind == "operator" else sum(1 for r in rows if _ranked(r.payload))
                 found = self._append(sub.engagement, {
-                    "op": "admit", "sub_id": sub_id, "count": count, "payload_sha256": sub.payload_sha256,
-                    "client": self._me(), "submitted_by": sub.client_kind, "recovered": True})["seq"]
+                    "op": "admit", "sub_id": sub_id, "count": len(rows), "payload_sha256": sub.payload_sha256,
+                    "client": self._me(), "submitted_by": sub.client_kind, "recovered": True,
+                    **({"ranks_ignored": ignored} if ignored else {})})["seq"]
             store.admit_seq(sub_id, found)
             return found
 

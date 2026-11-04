@@ -27,6 +27,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -301,6 +302,32 @@ def test_a_crash_between_the_rows_and_the_admit_entry_records_the_entry_at_resta
         assert proceed()["refused"] == []
         wait_for(lambda: counted("done") == 4, what="both submissions to run")
     assert sorted(seen.ids) == sorted(ids)
+
+
+def test_a_recovered_admit_entry_counts_the_ranks_a_loop_submission_sent_and_admission_ignored(monkeypatch, signed):
+    monkeypatch.setattr(run, "execute", Seen())
+    paths.private_dir(paths.home())
+    calls = kf.calls(3)
+    calls[1]["rank"] = 0
+    calls[2]["rank"] = "2"
+    with writer() as store:
+        assert store.bump_epoch() == 1
+        loop = Submission(sub_id=secrets.token_hex(8), engagement=ENG, run_ids=("r1",), scope_path=str(signed[0]),
+                          pub_path=str(signed[1]), batch_path=None, workers=1, per_target=1, client_kind="loop",
+                          payload_sha256=secrets.token_hex(32), admitted_at="2026-11-03T00:00:00+00:00")
+        mine = replace(loop, sub_id=secrets.token_hex(8), client_kind="operator")
+        for sub in (loop, mine):
+            # Admission stores no rank on a loop row, and the document keeps the one the loop sent.
+            new = [Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=n, engagement=ENG, run_id="r1",
+                       lane="scout", tool="nmap", rank=None, payload=json.dumps(c).encode())
+                   for n, c in enumerate(calls)]
+            assert store.enqueue(sub, new, 1000) == 3
+    # Both died before their admit entries. Only the first of the loop's three ranks is one admission counts.
+    with kf.running():
+        admits = {e["data"]["sub_id"]: e["data"] for e in sched("admit")}
+        assert admits[loop.sub_id]["ranks_ignored"] == 1
+        assert admits[loop.sub_id]["recovered"] is True
+        assert "ranks_ignored" not in admits[mine.sub_id]
 
 
 def test_a_chain_that_does_not_verify_keeps_its_engagement_paused_and_names_knight_audit_repair(monkeypatch, signed, capsys):
