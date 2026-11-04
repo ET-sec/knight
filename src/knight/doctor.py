@@ -607,6 +607,10 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
     each installed image the id the manifest recorded (supply.install). It asks the lanes daemon, or `daemon`, for ids
     alone and builds nothing.
 
+    A tool counts as installed only when the manifest holds a row at the build context its folder hashes to now, with
+    the machine lock in force (supply.effective_lock), as a call holds it (supply.installed_refusal): a row for an
+    older folder or lock is not this install.
+
     A missing gpgv, a manifest Knight cannot read and an id that moved fail: an install cannot check nmap's signature,
     and an image under an installed tag is not the one built. A tool not installed is a warning, as is a daemon that
     does not answer; a tool whose trust row pins no identity and that is not exempt by name (supply.exempt) is named
@@ -619,11 +623,21 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
     try:
         listed = [tool["tool"] for tool in supply.screen(root).tools]
         rows = {row.tool: row for row in supply.trust_rows(root)}
-        installed = supply.manifest()
-    except (supply.ConsentError, supply.TrustRootError, supply.LockError) as exc:
+        held = supply.manifest()
+        later = [tool for tool in listed if tool not in rows or supply.unfetchable(rows[tool]) is not None]
+        wanted = [tool for tool in listed if tool not in later]
+        # Each wanted tool's row at the context its folder hashes to now, as a call names its image (binding).
+        installed: dict[str, supply.ManifestRow] = {}
+        for folder, tool in supply.locked_folders(root).items():
+            if tool not in wanted:
+                continue
+            context = images.source_sha256(folder, root, lock=supply.effective_lock(folder, root))
+            tag = f"knight-{folder}:{context[:16]}"
+            row = next((r for r in held.values() if r.context_sha256 == context and r.tag == tag), None)
+            if row is not None:
+                installed[tool] = row
+    except (supply.ConsentError, supply.TrustRootError, supply.LockError, images.ImageError, OSError) as exc:
         return Check("tools", FAIL, "; ".join([*failing, f"cannot read the installed tools: {exc}"]))
-    later = [tool for tool in listed if tool not in rows or supply.unfetchable(rows[tool]) is not None]
-    wanted = [tool for tool in listed if tool not in later]
     missing = [tool for tool in wanted if tool not in installed]
     moved, elsewhere, here = [], [], []
     try:

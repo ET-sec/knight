@@ -924,3 +924,38 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     assert row.status == doctor.FAIL, row
     assert f"nmap's image {rows['nmap']['tag']} has id {'sha256:' + 'f' * 12}" in row.detail
     assert "run knight tools install" in row.detail
+
+
+def test_the_tools_row_counts_an_install_only_at_the_build_context_in_force(tmp_path, monkeypatch):
+    # A call runs a third-party tool only when the manifest holds a row at the context the folder
+    # hashes to now (supply.installed_refusal), so the row counts an install the same way: a row for nmap at another
+    # context, an install of an older nmap folder, is not installed, though its tag still has the recorded id.
+    from knight import daemons, images, paths, supply
+    from test_supply_lock import copy_repo, lock
+
+    repo = copy_repo(tmp_path / "repo")
+    daemon = daemons.lanes()
+    held: dict[str, str] = {}
+    monkeypatch.setattr(images, "image_id", lambda wanted, *, daemon: held.get(wanted))
+    gpgv = tmp_path / "bin" / "gpgv"
+    gpgv.parent.mkdir()
+    gpgv.write_text("#!/bin/sh\nexit 0\n")
+    gpgv.chmod(0o755)
+    monkeypatch.setattr(supply, "GPGV_PATHS", (str(gpgv),))
+    rows = {}
+    for folder, tool in supply.locked_folders(repo).items():
+        entry = lock(repo, folder)
+        context = images.source_sha256(folder, repo, lock=supply.effective_lock(folder, repo))
+        if tool == "nmap":
+            context = "0" * 64
+        tag = f"knight-{folder}:{context[:16]}"
+        held[tag] = "sha256:" + hashlib.sha256(tool.encode()).hexdigest()
+        rows[tool] = {"tool": tool, "version": entry["version"], "lock_entry_sha256": supply.lock_sha256(entry),
+                      "context_sha256": context, "tag": tag, "image_id": held[tag],
+                      "daemon": {"name": daemon.name, "host": daemon.host}, "built": "2026-11-03T09:00:00+00:00"}
+    paths.private_dir(supply.manifest_path().parent)
+    paths.replace_private(supply.manifest_path(), json.dumps(rows).encode())
+    row = doctor.tools_installed(repo, daemon)
+    assert row.status == doctor.WARN, row
+    assert "not installed: nmap; run knight tools install" in row.detail, row
+    assert "naabu, zap, scrapling installed" in row.detail, row
