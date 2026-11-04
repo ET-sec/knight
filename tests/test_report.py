@@ -302,6 +302,60 @@ def test_an_inconclusive_verdict_in_section_6_cites_the_entries_that_finished(ho
     assert {v["seq"], one["seq"], failed["seq"]} <= seqs_of(raw, row[1])
 
 
+@pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2"])
+@pytest.mark.parametrize("case", ["stopped", "first_failed", "none_reached", "verified_then_inconclusive", "verified_then_old_again"])
+def test_each_way_a_replay_ends_cites_its_entries_and_lints_under_both_renderers(home, signed, renderer, case):
+    # knight verify stopped after two of its three calls and wrote no verdict ("stopped"); the
+    # first call failed; no call reached the chain; an inconclusive verdict came after the verdict that verified the
+    # finding; a later verdict was written before replay_entries existed. Each line cites the replay entries it rests
+    # on, knight.report/1 the last replay call only, as main did, and both tiers lint under either renderer.
+    report = importlib.import_module("knight.report")
+    scan()
+    f = csp_at_root()
+    one_entry = renderer == "knight.report/1"
+    if case == "stopped":
+        calls = [replay_one(f, "10038-positive.jsonl", n, f"v{n + 1}", n + 1) for n in range(2)]
+        where, words = 6, f": replayed at audit chain entry {calls[-1]['seq']}, and no verdict was recorded as of audit chain entry "
+        want, absent = ({calls[-1]["seq"]}, {calls[0]["seq"]}) if one_entry else ({c["seq"] for c in calls}, set())
+    elif case == "first_failed":
+        failed = replay_one(f, "error.jsonl", 0, "v1", 1, status="failed")
+        v = three_verdict("finding_replay_inconclusive", f, [failed], replay_entry=failed["seq"], result="inconclusive",
+                          reason="replay call 1 of 3 failed, so it gave no replies to judge: tool", failure="tool")
+        where, words = 6, f": the verifier could not decide at audit chain entry {v['seq']}: {v['data']['reason']}."
+        want, absent = {v["seq"], failed["seq"]}, set()
+    elif case == "none_reached":
+        stray = replay_one(f, "10038-positive.jsonl", 0, "v1", 1)
+        v = three_verdict("finding_replay_inconclusive", f, [stray], replay_entry=None, replay_entries=[], result="inconclusive",
+                          reason="replay call 1 of 3 was refused", failure="refused")
+        where, words = 6, f": the verifier could not decide at audit chain entry {v['seq']}: {v['data']['reason']}."
+        want, absent = {v["seq"]}, {stray["seq"]}
+    elif case == "verified_then_inconclusive":
+        reps = three(f, "10038-positive.jsonl")
+        v = three_verdict("finding_replayed", f, reps)
+        failed = replay_one(f, "error.jsonl", 0, "w1", 1, status="failed")
+        three_verdict("finding_replay_inconclusive", f, [failed], replay_entry=failed["seq"], result="inconclusive",
+                      reason="replay call 1 of 3 failed, so it gave no replies to judge: tool", failure="tool")
+        where, words = 4, f"Verified: result reproduced by knight verify at audit chain entry {v['seq']}, "
+        want, absent = ({v["seq"], reps[-1]["seq"]}, {reps[0]["seq"], reps[1]["seq"]}) if one_entry else ({v["seq"], *(r["seq"] for r in reps)}, set())
+        absent |= {failed["seq"]}
+    else:
+        reps = three(f, "10038-positive.jsonl")
+        three_verdict("finding_replayed", f, reps)
+        rep = replay(f, "10038-positive.jsonl", run_id="w")
+        later = verdict("finding_replayed", f, rep)
+        where, words = 4, f"Reproduced again: verdict at audit chain entry {later['seq']}, judged on replay entry {rep['seq']}, result reproduced."
+        want, absent = {later["seq"], rep["seq"]}, set()
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        (row,) = rows_with(raw, where, words)
+        got = seqs_of(raw, row[1])
+        assert want <= got and not absent & got, (tier, got)
+        kept, entry = report.write(m, tier, raw)
+        assert entry["data"]["renderer"] == renderer
+        assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+
+
 def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, signed, monkeypatch):
     # The renderer rises to knight.report/2 and knight.report/1 stays readable, so a
     # report rendered before the rise renders again as it was and still lints.

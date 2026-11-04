@@ -838,7 +838,9 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
         return [f"the verdict at audit chain entry {last['seq']} moved nothing, since its replay was older than a source the finding had."], cited
     if replays:
         last = replays[-1]
-        return [f"replayed at audit chain entry {last['seq']}, and no verdict was recorded as of audit chain entry {chain.head['seq']}."], [last["seq"]]
+        # Every replay call that names the finding, as a verifier stopped between calls leaves them; knight.report/1 cites the last.
+        calls = [last["seq"]] if renderer == CITES_ONE_REPLAY else [e["seq"] for e in replays]
+        return [f"replayed at audit chain entry {last['seq']}, and no verdict was recorded as of audit chain entry {chain.head['seq']}."], calls
     try:
         why = verify_web.replayable(f)
     except VerifyError as exc:
