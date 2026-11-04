@@ -268,6 +268,17 @@ facts:
   sched_p4_quantum:
     source: {python: src/knight/decide.py, name: P4_QUANTUM}
 
+  # knightd's dead man's switch: how often it pings while a call is unfinished, and each send's timeout.
+  deadman_ping_seconds:
+    source: {python: src/knight/deadman.py, name: PING_SECONDS}
+    untagged:
+      - 'then every (\d+) seconds while any call'
+      - 'pings? (?:its receiver )?every (\d+) seconds'
+  deadman_timeout_seconds:
+    source: {python: src/knight/deadman.py, name: TIMEOUT_SECONDS}
+    untagged:
+      - 'ping waits at most (\d+) seconds'
+
   # Crawler
   crawler_output_cap_mb:
     source: {python: crawler/crawl.py, name: MAX_OUTPUT, divide_by: 1048576}

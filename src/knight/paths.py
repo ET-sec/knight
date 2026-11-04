@@ -19,7 +19,8 @@ raises its own error with its own wording when the check fails.
 `write_private` and `replace_private` flush each file and its folder to the
 drive, since a decision rests on what they hold. `replace_volatile` swaps a
 small file in whole with no flush at all: it is for state a crash may lose
-and nobody decides from, such as the command a call has in flight.
+and nobody decides from, such as the command a call has in flight
+(observe.py), which only knight status reads.
 """
 
 from __future__ import annotations

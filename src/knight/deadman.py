@@ -27,6 +27,9 @@ bundle Knight pins (trust.context), with no proxy and no redirect followed, and 
 failed send is one `knightd: warning:` line when the outcome changes, naming the exception's class and never its text
 or the address. `stop`, which knightd's close calls, ends the switch: it sends nothing more, the end ping included,
 and waits for a send in flight at most `TIMEOUT_SECONDS`.
+
+The switch tells the receiver that pings stopped, never why, and no reason code goes with it; LIMITATIONS.md, Known
+gaps, says what else it leaves open, a sleeping machine and a stop with calls still queued among them.
 """
 
 from __future__ import annotations

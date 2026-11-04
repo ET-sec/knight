@@ -106,6 +106,9 @@ bound writes nothing. When the batch ends, before anything else, the pump remove
 the submission (`observe.clear`), so none outlives its batch, a worker that died and a remove that failed included.
 knightd removes every file a knightd before it left when it starts (`observe.sweep`), once it holds the lock.
 
+`Pump.alive` is whether the pump thread runs. knightd's loop pings the dead man's switch (deadman.py) only while it
+does, so a knightd that lost its pump stops pinging and the receiver alerts.
+
 The pump never writes queue.db or the chain itself: every row change goes through the commit service, and the
 calls write their own entries as they do under `knight run --calls`. It passes neither `allow_rootful` nor a reader,
 since admission refuses both.

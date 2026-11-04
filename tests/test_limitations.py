@@ -909,3 +909,43 @@ def test_the_callback_docs_say_what_the_command_prints_and_never_prints() -> Non
                 if line.startswith("- Note, 2026-11-02:"))
     for phrase in (looked, printed):
         assert phrase in note, phrase
+
+
+def test_known_gaps_names_the_observability_limits() -> None:
+    """The knightd section says what the in-flight record and the dead man's switch do, and a
+    Known gaps row says each thing the pull request leaves open. Nothing names a receiver service or claims an alert
+    for anything but stopped pings."""
+    text = (ROOT / "LIMITATIONS.md").read_text()
+    today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+    for phrase in ("`run/inflight/<call id>.json`", "`docker image inspect`", "no drive flush", "(stale)",
+                   "dead man's switch", "`$KNIGHT_HOME/alerts.toml`", "`[deadman]`", "`end_url`", '`{"event":"alive"}`',
+                   '`{"event":"end"}`', "60<!--fact:deadman_ping_seconds--> seconds",
+                   "5<!--fact:deadman_timeout_seconds--> seconds", "pinned certificate bundle", "follows no redirect",
+                   "pump thread is alive", "never the address"):
+        assert phrase in today, phrase
+    rows = _gap_rows()
+    for phrase, says, owed in (
+            ("The in-flight record names one command", ("`docker image inspect`", "no stage", "shows no"),
+             "pull request 2"),
+            ("The in-flight record and status are the operator's own view",
+             ("volatile", "unsigned", "same user", "only mislead `knight status`", "never a decision"), "Accepted"),
+            ("The dead man's switch says that pings stopped, not why", ("receiver the owner runs", "cannot tell"),
+             "pull request 3"),
+            ("The dead man's switch pings only while a call is unfinished",
+             ("paused or halted engagement", "Without an `end_url`", "after each run"), "By design"),
+            ("A stop with calls still queued ends the pings", ("sends no end ping",), "By design"),
+            ("A sleeping machine stops the pings", ("no sleep or wake detection",), "Not scheduled"),
+            ("The ping tells the receiver that a Knight home is active", ("when", "owner's network address"),
+             "Accepted"),
+            ("The receiver address lives only in `alerts.toml`",
+             ("environment variable", "`knight.toml`", "group or other bits", "turns the switch off"), "pull request 2"),
+            ("No log file, reason-coded alert, heartbeat file, `--json` or `--watch` yet",
+             ("JSON lines log", "reason code", "heartbeat file", "`--json`", "`--watch`"), "pull requests 2 and 3")):
+        gap, effect, closed = _row_with(rows, phrase)
+        for part in says:
+            assert part in effect, (phrase, part)
+        assert owed in closed, (phrase, closed)
+    observability = " ".join(" ".join(row) for row in rows if "ping" in " ".join(row) or "in-flight" in " ".join(row))
+    for claim in ("Healthchecks", "Cronitor", "Dead Man's Snitch", "UptimeRobot", "PagerDuty", "alerts when a call fails",
+                  "calls a second", "milliseconds"):
+        assert claim not in observability and claim not in today, claim

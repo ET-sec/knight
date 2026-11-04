@@ -51,6 +51,9 @@ What this module holds:
   stops the start, naming the file.
 - The pump (pump.py), started last: one thread that takes up every admitted submission and runs each beside the others
   through `dispatch.execute_many`, under the one scheduler, leasing and finishing its rows through the commit service.
+- The dead man's switch (deadman.py), set up from `$KNIGHT_HOME/alerts.toml` once the pump runs: knightd prints its
+  state, never the address. `Daemon.serve` ticks it after each poll, so it pings only from a loop whose queue read
+  answered and whose pump is alive, and `Daemon.close` stops it before anything else.
 - The environment a knightd is started with (`clean_env`): built from nothing in the caller's environment, so a
   variable an agent planted there never reaches it (decision B10). Its PATH is the fixed `SAFE_PATH` and the folder
   of this Python, so a docker installed elsewhere is not found. The knight command starts it as

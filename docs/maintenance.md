@@ -86,6 +86,8 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `queue_cap_max` | 10000 | `src/knight/admission.py` `QUEUE_CAP_MAX` |
 | `sched_p3_quantum` | 9 | `src/knight/decide.py` `P3_QUANTUM` |
 | `sched_p4_quantum` | 1 | `src/knight/decide.py` `P4_QUANTUM` |
+| `deadman_ping_seconds` | 60 | `src/knight/deadman.py` `PING_SECONDS` |
+| `deadman_timeout_seconds` | 5 | `src/knight/deadman.py` `TIMEOUT_SECONDS` |
 | `crawler_output_cap_mb` | 8 | `crawler/crawl.py` `MAX_OUTPUT` |
 | `crawler_links_per_page` | 256 | `crawler/crawl.py` `MAX_LINKS` |
 | `crawler_rate_cap` | 10 | `crawler/crawl.py` |
