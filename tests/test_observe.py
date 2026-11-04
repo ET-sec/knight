@@ -1,0 +1,312 @@
+"""observe.py: the command a call has in flight, named in a small file under run/inflight for as long as it runs.
+
+The file holds the call id, the engagement id, a label from a fixed vocabulary, the start time and knightd's pid and
+start time, and nothing else: never an argument, a target or a call document. A thread with no call bound writes
+nothing, and a write that fails never fails the call it observes.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import threading
+from pathlib import Path
+
+import pytest
+
+from knight import observe, paths
+
+pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
+
+REPO = Path(__file__).resolve().parents[1]
+CALL = "0123456789abcdef0123456789abcdef"
+OTHER = "fedcba9876543210fedcba9876543210"
+CANARY = "canary.lab.test"
+KEYS = {"v", "call_id", "engagement", "label", "since", "pid", "started"}
+LABEL = "docker image inspect"
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch):
+    """Each test starts unbound with no warning printed yet, and leaves the main thread unbound."""
+    monkeypatch.setattr(observe, "_warned", False)
+    monkeypatch.setattr(observe, "clock", lambda: 1000.5)
+    observe.unbind()
+    yield
+    observe.unbind()
+
+
+def _files():
+    folder = paths.home() / "run" / "inflight"
+    return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+
+
+def _record(call=CALL):
+    return json.loads((paths.home() / "run" / "inflight" / f"{call}.json").read_bytes())
+
+
+def test_a_bound_thread_writes_its_label_and_since_and_removes_the_file_when_the_command_ends(monkeypatch):
+    monkeypatch.setattr(observe, "STARTED", 1234.25)
+    observe.bind(CALL, "eng-1")
+    with observe.in_flight(LABEL):
+        assert _files() == [f"{CALL}.json"]
+        assert _record() == {"v": 1, "call_id": CALL, "engagement": "eng-1", "label": LABEL, "since": 1000.5,
+                             "pid": os.getpid(), "started": 1234.25}
+        assert observe.read().records == [_record()]
+    assert _files() == []
+    assert observe.read() == observe.Found([], 0)
+
+
+def test_an_unbound_thread_writes_nothing(monkeypatch):
+    monkeypatch.setattr(paths, "replace_volatile", lambda *a: pytest.fail("an unbound thread wrote an in-flight file"))
+    ran = []
+    with observe.in_flight(LABEL):
+        ran.append(1)
+    observe.bind(CALL, "eng-1")
+    observe.unbind()
+    with observe.in_flight(LABEL):
+        ran.append(2)
+    assert ran == [1, 2]
+    assert not (paths.home() / "run").exists()
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_a_label_outside_the_vocabulary_is_refused_before_a_write(monkeypatch, bound):
+    monkeypatch.setattr(paths, "replace_volatile", lambda *a: pytest.fail("a label outside the vocabulary was written"))
+    if bound:
+        observe.bind(CALL, "eng-1")
+    for label in (f"nmap -sV {CANARY}", CANARY, f"{LABEL} {CANARY}", LABEL.upper(), ""):
+        with pytest.raises(observe.ObserveError) as caught:
+            with observe.in_flight(label):
+                pytest.fail("the body ran under a label outside the vocabulary")
+        assert CANARY not in str(caught.value)
+    assert _files() == []
+
+
+def test_bind_takes_only_a_call_id_of_32_lowercase_hex_and_a_safe_engagement_id():
+    for call, engagement in ((CANARY, "eng-1"), (CALL.upper(), "eng-1"), (CALL[:31], "eng-1"), (CALL + "0", "eng-1"),
+                             (CALL, f"{CANARY}/x"), (CALL, ".."), (CALL, ""), (CALL, f"eng {CANARY}"), (7, "eng-1"),
+                             (CALL, None)):
+        with pytest.raises(observe.ObserveError) as caught:
+            observe.bind(call, engagement)
+        assert CANARY not in str(caught.value)
+    with observe.in_flight(LABEL):
+        pass
+    assert _files() == []
+
+
+def test_two_threads_bound_to_two_calls_write_two_files_and_never_share_a_binding(monkeypatch):
+    inside = threading.Barrier(3)
+    leave = threading.Event()
+    errors = []
+    writes = []
+    real = paths.replace_volatile
+
+    def counted(path, data):
+        writes.append((threading.current_thread().name, path.name))
+        real(path, data)
+
+    monkeypatch.setattr(paths, "replace_volatile", counted)
+
+    def worker(call, engagement):
+        try:
+            observe.bind(call, engagement)
+            with observe.in_flight(LABEL):
+                inside.wait(10)
+                leave.wait(10)
+            observe.unbind()
+        except BaseException as exc:  # reported on the main thread
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(CALL, "eng-1"), name="observe-a"),
+               threading.Thread(target=worker, args=(OTHER, "eng-2"), name="observe-b")]
+    for thread in threads:
+        thread.start()
+    try:
+        inside.wait(10)
+        assert _files() == sorted([f"{CALL}.json", f"{OTHER}.json"])
+        assert (_record(CALL)["engagement"], _record(OTHER)["engagement"]) == ("eng-1", "eng-2")
+        # The main thread was never bound: its command writes nothing beside the two.
+        with observe.in_flight(LABEL):
+            assert len(_files()) == 2
+    finally:
+        leave.set()
+        for thread in threads:
+            thread.join(10)
+    assert errors == []
+    assert _files() == []
+    # Each worker wrote its own call's file once, and the main thread wrote none.
+    assert sorted(writes) == [("observe-a", f"{CALL}.json"), ("observe-b", f"{OTHER}.json")]
+
+
+def test_nested_commands_restore_the_outer_label(monkeypatch):
+    times = iter([10.0, 20.0])
+    monkeypatch.setattr(observe, "clock", lambda: next(times))
+    observe.bind(CALL, "eng-1")
+    with observe.in_flight(LABEL):
+        assert _record()["since"] == 10.0
+        with observe.in_flight(LABEL):
+            assert _record()["since"] == 20.0
+        # The outer command is in flight again, with its own start time.
+        assert _record()["since"] == 10.0
+        assert _record()["label"] == LABEL
+    assert _files() == []
+
+
+def test_the_file_holds_only_the_seven_keys_and_no_target_argument_or_call_document():
+    document = {"tool": "nmap", "target": CANARY, "args": ["-sV", CANARY], "engagement": "eng-1"}
+    observe.bind(CALL, document["engagement"])
+    with observe.in_flight(LABEL):
+        raw = (paths.home() / "run" / "inflight" / f"{CALL}.json").read_bytes()
+    record = json.loads(raw)
+    assert set(record) == KEYS
+    assert record["label"] in observe.LABELS
+    for word in (CANARY, "nmap", "-sV", "target", "args", "tool"):
+        assert word.encode() not in raw
+    assert observe.LABELS == (LABEL,)
+
+
+def _write(name, body, folder):
+    (folder / name).write_bytes(body if isinstance(body, bytes) else json.dumps(body).encode())
+
+
+def test_a_file_over_4_kib_a_link_a_wrong_key_or_a_label_outside_the_vocabulary_is_skipped_and_counted(tmp_path):
+    elsewhere = tmp_path / "elsewhere.json"
+    folder = observe.folder()
+    good = {"v": 1, "call_id": CALL, "engagement": "eng-1", "label": LABEL, "since": 5.0, "pid": 42, "started": None}
+    _write(f"{CALL}.json", good, folder)
+    bad = {
+        "a" * 32: dict(good, call_id="a" * 32, engagement="x" * 128) | {"pad": " " * 4096},
+        "b" * 32: dict(good, call_id="b" * 32, extra=1),
+        "c" * 32: {k: v for k, v in dict(good, call_id="c" * 32).items() if k != "pid"},
+        "d" * 32: dict(good, call_id="d" * 32, label=f"nmap {CANARY}"),
+        "e" * 32: dict(good, call_id="e" * 32, pid="42"),
+        "f" * 32: dict(good, call_id="f" * 32, since=True),
+        "1" * 32: dict(good, call_id="2" * 32),
+        "3" * 32: dict(good, call_id="3" * 32, engagement=f"{CANARY}/x"),
+        "4" * 32: dict(good, call_id="4" * 32, v=2),
+        "5" * 32: dict(good, call_id="5" * 32, started="soon"),
+    }
+    for name, body in bad.items():
+        _write(f"{name}.json", body, folder)
+    # Exactly 4 KiB is read; one byte more is skipped.
+    big = json.dumps(dict(good, call_id="6" * 32)).encode()
+    _write(f"{'6' * 32}.json", big + b" " * (4096 - len(big) + 1), folder)
+    exact = json.dumps(dict(good, call_id="7" * 32)).encode()
+    _write(f"{'7' * 32}.json", exact + b" " * (4096 - len(exact)), folder)
+    _write(f"{'8' * 32}.json", b"\xff not json", folder)
+    _write(f"{'9' * 32}.json", b"[1, 2]", folder)
+    _write(f"{CANARY}.json", dict(good), folder)
+    # A link to a record that would pass on its own, kept outside the folder.
+    elsewhere.write_bytes(json.dumps(dict(good, call_id="0" * 32)).encode())
+    (folder / f"{'0' * 32}.json").symlink_to(elsewhere)
+    # A first-in, first-out pipe that a writer holds open with a record that would pass waiting in it.
+    os.mkfifo(folder / f"{'ab' * 16}.json")
+    pipe = os.open(folder / f"{'ab' * 16}.json", os.O_RDWR | os.O_NONBLOCK)
+    os.write(pipe, json.dumps(dict(good, call_id="ab" * 16)).encode())
+    # One that no writer holds, which a read that waited would wait on forever.
+    os.mkfifo(folder / f"{'ef' * 16}.json")
+    (folder / f"{'cd' * 16}.json").mkdir()
+    # A temp file a write leaves for an instant is neither read nor counted.
+    _write(f".{CALL}.json.xyz.tmp", good, folder)
+    try:
+        found = observe.read()
+    finally:
+        os.close(pipe)
+    assert sorted(r["call_id"] for r in found.records) == [CALL, "7" * 32]
+    # Ten bad records, the oversized one, two that are not records, the canary name, the link, two pipes, the folder.
+    assert found.skipped == len(bad) + 1 + 2 + 1 + 1 + 2 + 1
+    assert all(set(r) == KEYS and r["label"] in observe.LABELS for r in found.records)
+
+
+def test_a_record_of_another_user_is_skipped(monkeypatch):
+    good = {"v": 1, "call_id": CALL, "engagement": "eng-1", "label": LABEL, "since": 5.0, "pid": 42, "started": None}
+    _write(f"{CALL}.json", good, observe.folder())
+    assert observe.read() == observe.Found([good], 0)
+    other = os.geteuid() + 1
+    monkeypatch.setattr(observe.os, "geteuid", lambda: other)
+    assert observe.read() == observe.Found([], 1)
+
+
+def test_a_missing_folder_reads_as_nothing_and_is_not_made():
+    assert observe.read() == observe.Found([], 0)
+    assert not (paths.home() / "run").exists()
+
+
+def test_a_write_that_fails_warns_once_and_never_raises_into_the_caller(monkeypatch, capsys):
+    def full(*_args):
+        raise OSError(28, "No space left on device", f"/x/{CANARY}")
+
+    monkeypatch.setattr(paths, "replace_volatile", full)
+    observe.bind(CALL, "eng-1")
+    ran = []
+    for n in range(3):
+        with observe.in_flight(LABEL):
+            ran.append(n)
+    assert ran == [0, 1, 2]
+    err = capsys.readouterr().err
+    assert [line for line in err.splitlines() if line.startswith("knightd: warning: ")] == err.splitlines()
+    assert len(err.splitlines()) == 1
+    assert "No space left on device" in err
+    assert CANARY not in err
+
+
+def test_a_remove_that_fails_never_raises_into_the_caller(monkeypatch, capsys):
+    observe.bind(CALL, "eng-1")
+    real = os.unlink
+
+    def stuck(path, *args, **kwargs):
+        if str(path).endswith(f"{CALL}.json"):
+            raise PermissionError(13, "Permission denied")
+        return real(path, *args, **kwargs)
+
+    with observe.in_flight(LABEL):
+        monkeypatch.setattr(os, "unlink", stuck)
+        monkeypatch.setattr(Path, "unlink", lambda self, missing_ok=False: stuck(self))
+    assert capsys.readouterr().err.startswith("knightd: warning: ")
+
+
+def test_clear_and_sweep_remove_files():
+    good = {"v": 1, "engagement": "eng-1", "label": LABEL, "since": 5.0, "pid": 42, "started": None}
+    for call in (CALL, OTHER):
+        _write(f"{call}.json", dict(good, call_id=call), observe.folder())
+    assert _files() == sorted([f"{CALL}.json", f"{OTHER}.json"])
+    observe.clear([CALL, "f" * 32, CANARY])
+    assert _files() == [f"{OTHER}.json"]
+    (observe.folder() / "stray").write_bytes(b"x")
+    (observe.folder() / f".{CALL}.json.abc.tmp").write_bytes(b"x")
+    observe.sweep()
+    assert _files() == []
+    # Neither raises on a folder that is not there.
+    (paths.home() / "run" / "inflight").rmdir()
+    observe.clear([CALL])
+    observe.sweep()
+
+
+def test_the_folder_is_owner_only():
+    folder = observe.folder()
+    assert folder == paths.home() / "run" / "inflight"
+    assert folder.stat().st_mode & 0o777 == 0o700
+
+
+FORBIDDEN = {"knight.knightd", "knight.run", "knight.audit", "sqlite3", "knight.dispatch", "knight.images", "subprocess",
+             "socket", "ssl", "urllib", "http", "asyncio", "importlib", "knight.commitsvc", "knight.queuestore"}
+
+
+def test_observe_imports_nothing_that_writes_the_chain_or_runs_a_command():
+    tree = ast.parse((REPO / "src" / "knight" / "observe.py").read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            imported.add(base)
+            imported |= {f"{base}.{alias.name}" for alias in node.names}
+    reached = {name for name in imported if any(name == f or name.startswith(f + ".") for f in FORBIDDEN)}
+    assert reached == set()
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    attrs = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    assert not {"__import__", "exec", "eval"} & names
+    assert not {"replace_private", "write_private", "system", "popen", "spawn", "execv", "execve"} & attrs
