@@ -64,12 +64,48 @@ def test_an_import_inside_a_function_joins_the_closure(tmp_path, monkeypatch):
     assert hashing.closure(WEB_1[:1]) == {*WEB_1, "knight.failure"}
 
 
-@pytest.mark.parametrize("line", ["import importlib\nimportlib.import_module('knight.graph')\n", "__import__('knight.graph')\n"])
-def test_an_import_named_only_at_run_time_is_refused(tmp_path, monkeypatch, line):
+RUN_TIME = r"^rule module knight\.naming imports a module named only at run time"
+
+
+def outside(module: str) -> str:
+    return rf"^rule module knight\.naming imports {re.escape(module)} \(line \d+\), which is neither a knight module nor a standard library module a rule may import"
+
+
+@pytest.mark.parametrize(
+    ("line", "refusal"),
+    [
+        ("import importlib\nimportlib.import_module('knight.graph')\n", RUN_TIME),
+        ("__import__('knight.graph')\n", RUN_TIME),
+        ("from importlib import import_module as load\nload('knight.graph')\n", RUN_TIME),
+        ("import pkgutil\npkgutil.resolve_name('knight.graph')\n", outside("pkgutil")),
+        ("import sys\nsys.modules['knight.graph']\n", RUN_TIME),
+        ("import importlib\ngetattr(importlib, 'import_module')('knight.graph')\n", outside("importlib")),
+    ],
+)
+def test_an_import_named_only_at_run_time_is_refused(tmp_path, monkeypatch, line, refusal):
     text = (SRC / "naming.py").read_text(encoding="utf-8") + "\n" + line
     point_at(monkeypatch, "knight.naming", copy_of(tmp_path, "naming.py", text))
-    with pytest.raises(hashing.ModuleSourceError, match=r"^rule module knight\.naming imports a module named only at run time"):
+    with pytest.raises(hashing.ModuleSourceError, match=refusal):
         hashing.closure(WEB_1)
+
+
+@pytest.mark.parametrize("name", ["__import__", "import_module", "exec", "eval", "compile", "globals", "vars", "__builtins__"])
+def test_a_name_that_can_import_at_run_time_is_refused_even_uncalled(tmp_path, monkeypatch, name):
+    text = (SRC / "naming.py").read_text(encoding="utf-8") + f"\n_kept = {name}\n"
+    point_at(monkeypatch, "knight.naming", copy_of(tmp_path, "naming.py", text))
+    with pytest.raises(hashing.ModuleSourceError, match=rf"{RUN_TIME} or names {re.escape(name)}, which can \(line \d+\)"):
+        hashing.imports("knight.naming")
+
+
+def test_a_rule_module_imports_only_knight_and_the_standard_library_modules_web_1_reads(tmp_path, monkeypatch):
+    # Every rule module web-1 and a capped set declare stays inside the list, so the list is no wider than needed.
+    for name in (*WEB_1, "knight.rules.caps"):
+        hashing.imports(name)
+    for line, module in (("import os\n", "os"), ("from os import path\n", "os.path"), ("import collections\n", "collections")):
+        text = (SRC / "naming.py").read_text(encoding="utf-8") + "\n" + line
+        point_at(monkeypatch, "knight.naming", copy_of(tmp_path, "naming.py", text))
+        with pytest.raises(hashing.ModuleSourceError, match=outside(module)):
+            hashing.imports("knight.naming")
 
 
 def test_web_1_modules_match_the_frozen_table(tmp_path, monkeypatch):

@@ -8,8 +8,10 @@ anywhere else is a ModuleSourceError naming it. The module names come from the r
 `closure` walks each module's imports with the abstract syntax tree (AST), at module level and inside functions, and
 follows every knight module it finds, so a test can hold a set's declared list to what its code reads. The parent
 packages Python runs on the way in are left out: knight's own holds the version, and knight.rules is the registry,
-which grows with every set. An import whose module is named only at run time (`__import__`, `import_module`) cannot
-be followed, so the walk refuses it.
+which grows with every set. An import whose module is named only at run time cannot be followed, so the walk refuses
+any reference, called or not, to a name that can make one (RUN_TIME, and `sys.modules`), and refuses an import of
+any module but knight's own and the standard library modules in STDLIB, the ones web-1 reads, which import nothing a
+rule could reach a knight module through.
 """
 
 from __future__ import annotations
@@ -29,7 +31,11 @@ if TYPE_CHECKING:
 
 # This checkout's knight package: the only folder a module hash reads from.
 PACKAGE = Path(__file__).resolve().parents[1]
-DYNAMIC = ("__import__", "import_module")
+# The names through which code can import a module named only at run time, or reach one already imported. A reference
+# to any of them, called or not, is refused: `compile` as a bare name only, since re.compile is a pattern.
+RUN_TIME = ("__import__", "import_module", "exec", "eval", "compile", "globals", "vars", "__builtins__")
+# The standard library modules a rule module may import, by full name: those web-1's modules read.
+STDLIB = ("__future__", "typing", "decimal", "ipaddress", "hashlib", "json", "re", "dataclasses", "collections.abc")
 
 
 class ModuleSourceError(RuleSetError):
@@ -105,24 +111,44 @@ def imports(name: str) -> set[str]:
     except (SyntaxError, ValueError) as exc:
         raise ModuleSourceError(f"rule module {name} cannot be parsed: {exc}") from exc
     package = name if path.name == "__init__.py" else name.rpartition(".")[0]
+    # First every name that can import at run time, wherever it sits, so such an import is named as one.
+    for node in ast.walk(tree):
+        named = _run_time_name(node)
+        if named is not None:
+            raise ModuleSourceError(f"rule module {name} imports a module named only at run time or names {named}, which can (line {getattr(node, 'lineno', '?')}), so its closure cannot be read")
     found: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            found.update(alias.name for alias in node.names)
+            modules = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
             if node.level:
                 parts = package.split(".")
                 base = ".".join(parts[: len(parts) - node.level + 1])
                 module = f"{base}.{module}" if module else base
-            for alias in node.names:
-                # A submodule counts as the module it names; any other name counts as the module it comes from.
-                found.add(f"{module}.{alias.name}" if _is_module(f"{module}.{alias.name}") else module)
-        elif isinstance(node, ast.Call):
-            called = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else None
-            if called in DYNAMIC:
-                raise ModuleSourceError(f"rule module {name} imports a module named only at run time (line {node.lineno}), so its closure cannot be read")
+            # A submodule counts as the module it names; any other name counts as the module it comes from.
+            modules = [f"{module}.{alias.name}" if _is_module(f"{module}.{alias.name}") else module for alias in node.names]
+        else:
+            continue
+        for module in modules:
+            if module not in STDLIB and module != "knight" and not module.startswith("knight."):
+                raise ModuleSourceError(f"rule module {name} imports {module} (line {node.lineno}), which is neither a knight module nor a standard library module a rule may import ({', '.join(STDLIB)}), so its closure cannot be read")
+        found.update(modules)
     return {m for m in found if m == "knight" or m.startswith("knight.")}
+
+
+def _run_time_name(node: ast.AST) -> str | None:
+    """The name in RUN_TIME, or `sys.modules`, this node refers to, as a name, an attribute or an imported name."""
+    if isinstance(node, ast.Name) and node.id in RUN_TIME:
+        return node.id
+    if isinstance(node, ast.Attribute):
+        if node.attr in RUN_TIME and node.attr != "compile":
+            return node.attr
+        if node.attr == "modules" and isinstance(node.value, ast.Name) and node.value.id == "sys":
+            return "sys.modules"
+    if isinstance(node, ast.alias) and node.name.rpartition(".")[2] in RUN_TIME:
+        return node.name
+    return None
 
 
 def closure(modules: Iterable[str]) -> set[str]:
