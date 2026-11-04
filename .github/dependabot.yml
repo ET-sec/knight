@@ -27,6 +27,12 @@ updates:
     directory: /naabu
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+  # The in-image wrapper's module (wrapper/README.md). It lists no requirement today, so this entry proposes
+  # nothing until one is added, and check_repo.py fails a requirement there.
+  - package-ecosystem: gomod
+    directory: /wrapper
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
   - package-ecosystem: npm
     directory: /
     schedule: { interval: weekly }

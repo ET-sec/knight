@@ -573,6 +573,49 @@ jobs:
       - run: pip install --require-hashes -r scripts/requirements.txt
       - name: Docs, catalog, scope schema, diagram and workflow pin checks
         run: python scripts/check_repo.py ${{ github.event_name == 'schedule' && '--strict-freshness' || '' }}
+      # The in-image wrapper (wrapper/): Go, standard library only, which check_go_sources above enforces. Its checks
+      # are steps of this job because every ci.yml job is a required check. Like setup-python, setup-go checks no
+      # hash; GOTOOLCHAIN=local keeps Go from fetching a release other than the one it pins.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: 1.27.3
+          cache: false
+      - name: The Go release on the path is the pinned one
+        env:
+          GOTOOLCHAIN: local
+        run: go version | grep -F ' go1.27.3 '
+      - name: Vet the wrapper
+        working-directory: wrapper
+        env:
+          GOTOOLCHAIN: local
+        run: go vet ./...
+      - name: Race tests of the wrapper, including every golden frame vector under tests/fixtures/frames/
+        working-directory: wrapper
+        env:
+          GOTOOLCHAIN: local
+        run: go test -race ./...
+      # The fuzz run starts from every golden vector, for a fixed 30 seconds so the job stays inside its timeout.
+      - name: Fuzz the frame codec for 30 seconds
+        working-directory: wrapper
+        env:
+          GOTOOLCHAIN: local
+        run: go test -run '^$' -fuzz FuzzRead -fuzztime 30s ./frames
+      # An exact release, which go install checks against the Go checksum database before it builds it.
+      - name: Vulnerability scan of the wrapper
+        working-directory: wrapper
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+      - name: Static builds of the wrapper for linux amd64 and arm64
+        working-directory: wrapper
+        env:
+          GOTOOLCHAIN: local
+          CGO_ENABLED: "0"
+        run: |
+          GOOS=linux GOARCH=amd64 go build ./...
+          GOOS=linux GOARCH=arm64 go build ./...
 
   secrets:
     runs-on: ubuntu-latest
@@ -637,3 +680,4 @@ jobs:
           cp -R .github "$RUNNER_TEMP/audit/.github"
           rm "$RUNNER_TEMP/audit/.github/workflows/workflow-guard.yml"
           "$RUNNER_TEMP/zizmor/bin/zizmor" --no-config --no-ignores --collect=all --strict-collection "$RUNNER_TEMP/audit/.github"
+

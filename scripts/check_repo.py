@@ -1707,6 +1707,50 @@ def _names_evidence_folder(node: ast.AST) -> bool:
     return False
 
 
+# The folders that may hold Go: the in-image wrapper's module, and the module file naabu's image builds from.
+GO_FOLDERS = ("wrapper", "naabu")
+WRAPPER_GO_MOD = "wrapper/go.mod"
+GO_MOD_DIRECTIVE = re.compile(r"^\s*(require|toolchain)\b")
+GO_IMPORT_ONE = re.compile(r'^import\s+(?:[\w.]+\s+)?["`]C["`]', re.MULTILINE)
+GO_IMPORT_BLOCK = re.compile(r"^import\s*\((.*?)^\)", re.MULTILINE | re.DOTALL)
+GO_IMPORT_C = re.compile(r'^[ \t]*(?:[\w.]+[ \t]+)?["`]C["`]', re.MULTILINE)
+
+
+def check_go_sources(errors: list[str]) -> None:
+    """Go lives only in wrapper/ and naabu/, and the in-image wrapper is standard library Go with cgo off (3.6, ADR 0041 item 9).
+
+    Fails a tracked `.go` file outside the folders GO_FOLDERS names, a `go.mod` anywhere but at the top of one of
+    them, a `require` or `toolchain` line in wrapper/go.mod (a requirement is a dependency; a toolchain line lets Go
+    fetch another release), and a wrapper source that imports "C". Comments in go.mod are ignored.
+    """
+    names = tracked.files(ROOT)
+    allowed_mods = {f"{folder}/go.mod" for folder in GO_FOLDERS}
+    for name in names:
+        top = name.split("/", 1)[0]
+        if name.endswith(".go") and ("/" not in name or top not in GO_FOLDERS):
+            errors.append(f"{name}: a Go source file outside {' and '.join(f + '/' for f in GO_FOLDERS)}; Knight's own Go is the "
+                          "in-image wrapper, standard library only, in wrapper/")
+        if PurePosixPath(name).name == "go.mod" and name not in allowed_mods:
+            errors.append(f"{name}: a Go module file outside {' and '.join(sorted(allowed_mods, reverse=True))}; "
+                          "a Go module of its own would escape the wrapper's standard library rule")
+    if WRAPPER_GO_MOD in names:
+        for n, line in enumerate((ROOT / WRAPPER_GO_MOD).read_text(encoding="utf-8").splitlines(), 1):
+            m = GO_MOD_DIRECTIVE.match(line.split("//", 1)[0])
+            if m:
+                errors.append(f"{WRAPPER_GO_MOD}:{n}: a {m.group(1)} line; the in-image wrapper is standard library only, "
+                              "with no requirement and no toolchain line")
+    for name in names:
+        if not (name.startswith("wrapper/") and name.endswith(".go")):
+            continue
+        text = (ROOT / name).read_text(encoding="utf-8")
+        found = {m.start() for m in GO_IMPORT_ONE.finditer(text)}
+        for block in GO_IMPORT_BLOCK.finditer(text):
+            found |= {block.start(1) + m.start() for m in GO_IMPORT_C.finditer(block.group(1))}
+        for at in sorted(found):
+            line = text.count("\n", 0, at) + 1
+            errors.append(f"{name}:{line}: imports \"C\"; the in-image wrapper builds with cgo off, standard library only")
+
+
 HOME_VARIABLE = "KNIGHT_HOME"
 PATHS_MODULE = "src/knight/paths.py"
 
@@ -2109,6 +2153,7 @@ def run(args: argparse.Namespace) -> int:
     check_opa_versions(errors)
     check_container_logs(errors)
     check_evidence_paths(errors)
+    check_go_sources(errors)
     check_home_reads(errors)
     check_anchor_enforce(errors)
     check_knightd_writers(errors)

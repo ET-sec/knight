@@ -7,7 +7,7 @@ What is here today is the frame codec, in `frames/`. It reads and writes the for
 ## Rules for this folder
 
 - Standard library only: `go.mod` lists no requirement, and no file imports `C`, so the binary builds with cgo off.
-- Go source lives only here and in `naabu/`, which holds a module file for the naabu build.
+- Go source lives only here and in `naabu/`, which holds a module file for the naabu build. `scripts/check_repo.py` `check_go_sources` fails a Go file or a module file anywhere else, a requirement or a toolchain line in `go.mod`, and an import of `C`; CI's required `repo-checks` job vets, race tests, fuzzes, scans and cross builds this module.
 - A vector added under `tests/fixtures/frames/` gets a row in `goldenRows` in `frames/frames_test.go`; `tests/test_wrapper_vectors.py` fails until it has one.
 
 ## Checks
