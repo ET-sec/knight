@@ -44,9 +44,12 @@ one path that RFC 3986 section 6.2.2 calls equal (an escaped unreserved
 character, or an escape in lower-case hexadecimal) are one page; case, a
 trailing slash, dot segments and query order are left alone.
 
-Crawls that failed are listed too, by job, with how many times each failed,
-under `failed` with its own hash `failed_sha256`, so the selector can stop
-proposing an origin whose crawl keeps failing.
+Jobs that failed are listed too, by job, with how many times each failed and
+why, under `failed` with its own hash `failed_sha256`, so the selector can stop
+proposing a job that keeps failing. `build` lists the web lane's failed crawls
+by default, as `knight graph` shows them; `knight plan` asks for every lane for
+a knight-plan/2 plan, and a failed call entry that names no run record is
+refused, since knight run writes one for every call.
 
 The graph also lists the jobs already done: the lane, tool, canonical target
 and inputs of every finished call the chain vouches for, whether or not it
@@ -80,7 +83,8 @@ FORM_METHODS = ("get", "post", "put", "patch", "delete", "other")
 MAX_TECHNOLOGIES = 16
 # Pages one web app keeps across all its crawls: one crawl's own cap (parse.MAX_PAGES).
 MAX_APP_PAGES = 500
-# The failures a failed crawl record names (its `failure` field, run.FAILURES) that count against its origin.
+# The failures a failed call's record names (its `failure` field, run.FAILURES) that count against its job; a rule
+# set's failure cap counts the same two (rules/caps.py COUNTED).
 COUNTED_FAILURES = ("tool_exit", "parser")
 ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")

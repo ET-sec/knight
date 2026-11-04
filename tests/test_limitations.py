@@ -986,3 +986,21 @@ def test_known_gaps_names_the_observability_limits() -> None:
     for claim in ("Healthchecks", "Cronitor", "Dead Man's Snitch", "UptimeRobot", "PagerDuty", "alerts when a call fails",
                   "calls a second", "milliseconds"):
         assert claim not in observability and claim not in today, claim
+
+
+def test_limitations_says_what_rule_sets_leave_open():
+    """Slice 4.0: a row for each limit of the rule set registry, knight-plan/2 and the failure cap."""
+    rows = _gap_rows()
+    for phrase, says, owed in (
+            ("records no rule module hash", ("`knight-plan/1`", "`web-1`", "without naming the module"), "Not yet scheduled"),
+            ("changes nothing that runs", ("whole source file", "`knight-plan/2`", "frozen table test"), "new rule set"),
+            ("LF line endings", ("CRLF as LF",), "Accepted"),
+            ("A failure cap counts only the causes the target produced", ("`tool_exit` or `parser`", "caps crawls only"),
+             "Not yet scheduled"),
+            ("Parts of the rule set design are not built",
+             ("`inputs.verification`", "`inputs.knowledge_base`", "`--rules`", "`rules_sha256`"), "pull request 2"),
+            ("outside the type check", ("`src/knight/naming.py`", "`src/knight/rules/`"), "`pyproject.toml`")):
+        gap, effect, closed = _row_with(rows, phrase)
+        for part in says:
+            assert part in effect, (phrase, part)
+        assert owed in closed, (phrase, closed)

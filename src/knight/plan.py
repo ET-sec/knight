@@ -7,8 +7,9 @@ rules/common.py. This module picks the set by id, ranks with it, and makes, writ
 Given the same inputs, `make` returns the same plan, byte for byte, on any
 machine (docs/decisions/0010-deterministic-selector.md). The inputs are the
 signed scope, the attack graph, the jobs already done, the planner weights in
-`config/knight.toml`, the rule version, the advisor's proposals and, for each
-candidate's job key, the exec_sha256 of what its call runs (binding.py), which
+`config/knight.toml` (each rule set reads its own table), the rule set's id and,
+for a knight-plan/2 plan, the hash of each module its rules import, the
+advisor's proposals and, for each candidate's job key, the exec_sha256 of what its call runs (binding.py), which
 `make` reads from this checkout's profiles, catalog and image folders once the
 candidates are known; a claim recomputes it and refuses a call whose hash
 moved since (decision.py, decision 0021). Those hashes are this machine's:
@@ -48,9 +49,12 @@ audit chain entry it was built up to. The scope signature and the chain head
 are recorded but left out of the plan hash, because they differ between
 machines and keys while the decision does not. `check` re-verifies the scope signature
 and the scope schema, re-hashes the inputs and recomputes the plan from them;
-any difference, down to one rank, fails it. `against_chain` then rebuilds the
-graph and the jobs done from the local audit chain as it stood at that entry,
-so a forged `done` list or graph fails too. The weights are the operator's
+any difference, down to one rank, fails it, and for a knight-plan/2 plan it
+names each rule module whose hash differs. `against_chain` then rebuilds the
+graph, the jobs done and the failed jobs from the local audit chain as it
+stood at that entry (the failed jobs of every lane for a knight-plan/2 plan,
+the web lane's for a knight-plan/1 plan), so a forged `done` or `failed` list
+or graph fails too. The weights are the operator's
 own file and are not signed: a plan proves which weights it used, not that
 they were the defaults.
 """

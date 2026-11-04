@@ -96,3 +96,19 @@ def test_the_plan_docs_say_what_the_plan_code_does():
     assert "refuses a plan whose chain is missing or broken" in threat
     # The long row split: the plan clause no longer runs into the --log-driver clause.
     assert "for the graph, and every container Knight starts" not in limits
+
+
+def test_the_rule_set_docs_say_what_the_registry_does():
+    """The docs describe the rule set registry, what a knight-plan/2 plan records and the failure cap, and
+    claim nothing pull request 2 builds."""
+    decides = (ROOT / "docs" / "how-knight-decides.md").read_text()
+    arch = (ROOT / "docs" / "architecture.md").read_text()
+    for part in ("`knight-plan/2`", "`rule_modules`", "`rules_sha256`", "a change belongs in a new rule set",
+                 "`[rules.\"<id>\".planner]`", "`failure_cap`", "`cap_key`", "`knight-plan/1`", "every lane"):
+        assert part in decides, part
+    assert "The candidate rule version is a field of the hashed plan" not in decides
+    assert "The graph lists failed crawls by job" not in decides
+    assert "rule set registry" in arch and "`knight-plan/2`" in arch and "Failed jobs" in arch
+    assert "Today the only planner rule set" not in arch and "**Failed crawls.**" not in arch
+    for text in (decides, arch):
+        assert "knight plan --rules" not in text and "`--rules`" not in text
