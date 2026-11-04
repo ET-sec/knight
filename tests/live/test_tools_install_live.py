@@ -11,7 +11,7 @@ with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstatio
    with its version, official source, license, what its upstream signs, its build folder and the lock hash, which the
    test reads from the screen.
 2. `knight tools install --accept-lock <that hash>` consents in continuous integration (CI) mode, records one
-   `tool_consent` entry with "how": "flag", then one entry per tool in the tools chain. nmap (OpenPGP signature
+   `tool_consent` entry with "how": "ci_marker", then one entry per tool in the tools chain. nmap (OpenPGP signature
    checked with gpgv against the pinned key) and naabu (Go checksum database) are fetched, verified, built and written
    to the manifest with the id the Docker daemon gives each image. ZAP and Scrapling have no pinned signer identity
    yet (spike P3) and install exempt by name (supply.NO_IDENTITY_EXEMPT): each lock is held to its build folder's
@@ -69,7 +69,7 @@ def ci_mode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
     anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home(), admin="false"))
-    anchorfix.ci_runner(tmp_path)
+    anchorfix.ci_runner(tmp_path, supply.screen().lock_sha256)
     monkeypatch.setattr(credential, "_ISSUED", [])
 
 
@@ -102,7 +102,7 @@ def test_a_clean_runner_installs_every_debut_tool_on_consent_and_a_scout_call_ru
     assert code == 0, out + err
     chain = supply.tools_entries()
     consent = chain[0]
-    assert consent["kind"] == supply.CONSENT and consent["data"]["how"] == "flag", consent
+    assert consent["kind"] == supply.CONSENT and consent["data"]["how"] == "ci_marker", consent
     assert consent["data"]["lock_sha256"] == lock_hash
     assert [t["tool"] for t in consent["data"]["tools"]] == [tool for tool, *_ in SHOWN]
     results = {e["data"]["tool"]: e for e in chain[1:]}

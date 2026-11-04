@@ -131,7 +131,7 @@ def test_accept_lock_with_another_hash_refuses(monkeypatch, capsys, no_terminal,
     given = stand_in_install(monkeypatch, INSTALLED)
     assert cli.main(["tools", "install", "--accept-lock", shown.lock_sha256]) == 0
     (entry,) = supply.tools_entries()
-    assert entry["kind"] == "tool_consent" and entry["data"]["how"] == "flag"
+    assert entry["kind"] == "tool_consent" and entry["data"]["how"] == "ci_marker"
     assert given == [entry]
 
 

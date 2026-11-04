@@ -44,12 +44,12 @@ def install(tmp_path: Path, monkeypatch, body: str) -> Path:
     return path
 
 
-def ci_runner(tmp_path: Path) -> Path:
-    """Write the CI runner marker beside the anchor `install` wrote, mode 0644, standing in for the root-owned
-    /etc/knight/ci-runner the CI job writes with sudo (ci.marker_path)."""
+def ci_runner(tmp_path: Path, lock_sha256: str) -> Path:
+    """Write the CI runner marker beside the anchor `install` wrote, holding `lock_sha256` and a newline, mode 0644,
+    standing in for the root-owned /etc/knight/ci-runner the CI job writes with sudo (ci.marker_path)."""
     folder = tmp_path / "etc-knight"
     folder.mkdir(mode=0o755, exist_ok=True)
     path = folder / "ci-runner"
-    path.write_bytes(b"")
+    path.write_bytes(f"{lock_sha256}\n".encode("ascii"))
     path.chmod(0o644)
     return path

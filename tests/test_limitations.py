@@ -668,7 +668,8 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     assert "running as the user" in effect and "daemon's own word" in effect and "`image_id_moved`" in effect
     gap, effect, closed = _row_with(rows, "`--accept-lock`")
     for named in ("`GITHUB_EVENT_NAME`", "`GITHUB_EVENT_PATH`", "anchor", "admin mode off", "run credential",
-                  "`src/knight/ci.py` `mode_refusal`", "exact", "`/etc/knight/ci-runner`", "owned by root", "sudo"):
+                  "`src/knight/ci.py` `mode_refusal`", "exact", "`/etc/knight/ci-runner`", "owned by root", "sudo",
+                  "holds the one lock hash it accepts", "lock change needs root again", "`\"how\": \"ci_marker\"`"):
         assert named in effect, named
     # `knight ci` runs its tools from the job's install now, so no row says the repository lock still waits for GA-305a.
     assert not any("waits for GA-305a" in " ".join(row) for row in rows)

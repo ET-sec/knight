@@ -96,9 +96,12 @@ JOB_KEYS = frozenset({"lane", "tool", "profile", "target", "inputs", FOCUS})
 IGNORED_SHOWN = 20
 VERIFY_SUFFIX = ".verify"
 # The CI runner marker's file name, beside the anchor: /etc/knight/ci-runner. The CI job writes it with sudo, root
-# owned, mode 0644 and empty, before Knight runs; `mode_refusal` holds it to the checks the anchor is held to. It is
-# what tells a runner from the owner's machine, where a process can set GITHUB_EVENT_NAME and an anchor is installed.
+# owned and mode 0644, before Knight runs, holding the one lock hash it accepts (`marker_lock`); `mode_refusal` holds
+# it to the checks the anchor is held to. It is what tells a runner from the owner's machine, where a process can set
+# GITHUB_EVENT_NAME and an anchor is installed, and a marker left on a machine accepts that one lock only.
 CI_MARKER = "ci-runner"
+# The CI runner marker's whole content: a lock hash, 64 lower-case hexadecimal digits, and at most one newline.
+MARKER_LOCK = re.compile(rb"([0-9a-f]{64})\n?")
 # The notes the model is built with when no notes file is given. The SARIF document reads none of them.
 NOTES: dict[str, Any] = {
     "tester": {
@@ -339,6 +342,19 @@ def marker_path() -> Path:
     return anchor.anchor_path().parent / CI_MARKER
 
 
+def marker_lock(marker: Path) -> str | None:
+    """The lock hash the CI runner marker at `marker` holds, or None when it holds anything else (MARKER_LOCK).
+
+    It is opened without following a symbolic link. OSError when it cannot be read. `mode_refusal` checks who can write
+    it first; supply.consent takes the flag only when the flag, this hash and the current lock hash are the same.
+    """
+    fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as fh:
+        raw = fh.read(66)
+    found = MARKER_LOCK.fullmatch(raw)
+    return found.group(1).decode("ascii") if found else None
+
+
 def mode_refusal(environ: Mapping[str, str]) -> str | None:
     """Why this process is not in CI mode; None when it is. supply.consent asks it before `--accept-lock` consents.
 
@@ -347,7 +363,8 @@ def mode_refusal(environ: Mapping[str, str]) -> str | None:
     fork), under an installed root-owned anchor with admin mode off. Any process running as the user can set the
     event's values, and the owner's machine has such an anchor, so CI mode also takes the CI runner marker
     (`marker_path`), which the CI job writes as root: a regular file, no symbolic link, owned by root and writable by
-    no group and no one else, as are the folders above it (anchor.root_owned_problem)."""
+    no group and no one else, as are the folders above it (anchor.root_owned_problem), holding a lock hash
+    (`marker_lock`). Which lock hash is supply.consent's check, against the flag and the lock in force."""
     if environ.get("GITHUB_EVENT_NAME") is None:
         return "GITHUB_EVENT_NAME is not set, so this is no GitHub Actions job"
     why = event_refusal(environ)
@@ -369,6 +386,13 @@ def mode_refusal(environ: Mapping[str, str]) -> str | None:
                 "the GitHub Actions event and the anchor alone can be found on any machine")
     if problem is not None:
         return f"the CI runner marker cannot be trusted: {problem}"
+    try:
+        held = marker_lock(marker)
+    except OSError as exc:
+        return f"the CI runner marker {marker} cannot be read ({exc.strerror or exc})"
+    if held is None:
+        return (f"the CI runner marker {marker} holds no lock hash: root writes the one lock hash it accepts into it, "
+                "64 lower-case hexadecimal digits")
     return None
 
 

@@ -1328,8 +1328,9 @@ def _keyring(key: bytes) -> bytes:
 # hash shown consents (plan, Stop and ask 8). The flag consents only in CI mode, as knight ci detects its job
 # (ci.mode_refusal: a GitHub Actions job named by GITHUB_EVENT_NAME, for an event knight ci runs under and from no
 # fork, under an installed anchor with admin mode off and the root-owned CI runner marker beside it, ci.marker_path),
-# only with the current lock hash exactly, and only from an operator command: never in a process that made a run
-# credential (credential.issued_here), which is the run loop's.
+# only with the current lock hash exactly, which the marker must hold too (ci.marker_lock), and only from an operator
+# command: never in a process that made a run credential (credential.issued_here), which is the run loop's. Such a
+# consent is recorded with "how": "ci_marker" and the marker's path and lock hash.
 # `consent` records the answer, `tool_consent` or `tool_declined`, and an install proceeds only on the newest answer
 # being a consent for the lock hash the checkout holds then (`consented`).
 #
@@ -1492,8 +1493,8 @@ def consent(*, at_terminal: bool, confirm: Callable[[str], bool], accept_lock: s
     """Show the consent screen through `show`, take the answer, and record it in the tools chain; returns its entry.
 
     It refuses first, asking nothing, while a tool may be in use (`in_use`). Then `accept_lock`, when given, is refused
-    in a process that made a run credential and outside CI mode, must be the lock hash shown, and records a consent
-    with "how": "flag"; otherwise at a terminal `confirm` asks the person, and a yes records `tool_consent` and
+    in a process that made a run credential and outside CI mode, must be the lock hash shown, which the CI runner
+    marker must hold too, and records a consent with "how": "ci_marker" and the marker's path and lock hash; otherwise at a terminal `confirm` asks the person, and a yes records `tool_consent` and
     anything else `tool_declined`, each with "how": "terminal". Without a terminal and without `accept_lock` it refuses. Every refusal raises ConsentError and records nothing.
     """
     busy = in_use()
@@ -1503,6 +1504,7 @@ def consent(*, at_terminal: bool, confirm: Callable[[str], bool], accept_lock: s
                            "credential has expired")
     shown = screen(root)
     show(shown.text)
+    extra: dict[str, Any] = {}
     if accept_lock is not None:
         from knight import ci, credential
 
@@ -1521,7 +1523,18 @@ def consent(*, at_terminal: bool, confirm: Callable[[str], bool], accept_lock: s
         if accept_lock != shown.lock_sha256:
             raise ConsentError(f"--accept-lock names {accept_lock}, and the lock hash shown is {shown.lock_sha256}; a "
                                "consent covers one lock hash, so nothing was recorded or installed")
-        how, yes = "flag", True
+        marker = ci.marker_path()
+        try:
+            held = ci.marker_lock(marker)
+        except OSError as exc:
+            raise ConsentError(f"the CI runner marker {marker} cannot be read ({exc.strerror or exc}); nothing was "
+                               "recorded or installed") from None
+        if held != shown.lock_sha256:
+            raise ConsentError(f"the CI runner marker {marker} names lock hash {held}, and the lock hash shown is "
+                               f"{shown.lock_sha256}: root writes the marker for one lock hash, so a lock that moved "
+                               "needs root to write it again; nothing was recorded or installed")
+        how, yes = "ci_marker", True
+        extra["marker"] = {"path": str(marker), "lock_sha256": held}
     elif at_terminal:
         how, yes = "terminal", confirm(QUESTION)
     else:
@@ -1529,7 +1542,7 @@ def consent(*, at_terminal: bool, confirm: Callable[[str], bool], accept_lock: s
                            "read the screen above and run knight tools install --accept-lock with the lock hash it "
                            "shows")
     data = {"lock_sha256": shown.lock_sha256, "screen_sha256": shown.screen_sha256,
-            "tools": [dict(tool) for tool in shown.tools], "how": how, "pid": os.getpid()}
+            "tools": [dict(tool) for tool in shown.tools], "how": how, "pid": os.getpid()} | extra
     return _tools_append(CONSENT if yes else DECLINED, data)
 
 

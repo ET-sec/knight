@@ -10,8 +10,10 @@ consent covers the lock hash it names and nothing else.
 No test here reaches the network: every fetch and build function fails the test if it is called.
 
 `--accept-lock` consents only in CI mode, as knight ci detects its job (ci.mode_refusal), only with the current lock
-hash exactly, only from a process that holds no run credential (the operator's command, never the run loop), and is
-recorded as "how": "flag" (owner answers of 2026-11-03, third set).
+hash exactly, and only from a process that holds no run credential (the operator's command, never the run loop)
+(owner answers of 2026-11-03, third set). (S1, 2e's D-B), CI mode also takes the root-owned CI
+runner marker, which holds the one lock hash it accepts, and a consent by the flag is recorded as "how": "ci_marker"
+with the marker's path and that hash.
 """
 
 import ast
@@ -64,11 +66,13 @@ def holds_no_run_credential(monkeypatch):
 @pytest.fixture
 def ci_mode(monkeypatch, tmp_path):
     """CI mode as knight ci detects its job: a GitHub Actions push event, under an installed anchor with admin mode off
-    and the root-owned CI runner marker beside it, in a process that made no run credential."""
+    and the root-owned CI runner marker beside it, holding this checkout's lock hash, in a process that made no run
+    credential. Returns a function that writes the marker again for another lock hash."""
     github_job(monkeypatch, tmp_path)
     anchor_installed(monkeypatch, tmp_path)
-    anchorfix.ci_runner(tmp_path)
+    anchorfix.ci_runner(tmp_path, supply.screen().lock_sha256)
     holds_no_run_credential(monkeypatch)
+    return lambda lock_sha256: anchorfix.ci_runner(tmp_path, lock_sha256)
 
 
 @pytest.fixture
@@ -177,8 +181,8 @@ def test_the_tools_chain_verifies_with_audit_rules(ci_mode, no_install):
     assert lines[1]["prev"] == lines[0]["hash"]
     for e in lines:
         assert e["engagement"] == supply.TOOLS_CHAIN_ID and e["sync"] == "full" and e["hash"] == audit._digest(e)
-        assert set(e["data"]) == ANSWER_KEYS
-    assert lines[0]["data"]["how"] == "terminal" and lines[1]["data"]["how"] == "flag"
+    assert set(lines[0]["data"]) == ANSWER_KEYS and set(lines[1]["data"]) == ANSWER_KEYS | {"marker"}
+    assert lines[0]["data"]["how"] == "terminal" and lines[1]["data"]["how"] == "ci_marker"
     # No engagement chain was written.
     assert not (paths.home() / "audit").exists()
     # An edited line breaks the chain for audit's verify and for the tools chain's own reader, and takes no entry.
@@ -228,6 +232,7 @@ def test_a_consent_for_one_lock_does_not_install_another(repo, ci_mode, no_insta
         return supply.install(given, repo, docker=daemons.lanes())
 
     before = supply.screen(repo)
+    ci_mode(before.lock_sha256)
     entry = supply.consent(at_terminal=False, confirm=never, accept_lock=before.lock_sha256, show=quiet, root=repo)
     assert entry["kind"] == "tool_consent" and entry["data"]["lock_sha256"] == before.lock_sha256
     assert supply.consented(entry, repo) == entry
@@ -310,7 +315,7 @@ def test_accept_lock_refuses_outside_ci_mode(monkeypatch, tmp_path, no_install, 
     if outside != "no_anchor":
         anchor_installed(monkeypatch, tmp_path, admin=outside == "admin_mode")
     if outside != "no_marker":
-        anchorfix.ci_runner(tmp_path)
+        anchorfix.ci_runner(tmp_path, supply.screen().lock_sha256)
     shown = supply.screen()
     with pytest.raises(supply.ConsentError, match="only in CI mode") as refused:
         supply.consent(at_terminal=at_terminal, confirm=never, accept_lock=shown.lock_sha256, show=quiet)
@@ -343,10 +348,10 @@ def _marker_problem(monkeypatch, tmp_path, problem):
     """Leave the CI runner marker in place with one thing wrong, and return the message ci.mode_refusal must give."""
     marker = tmp_path / "etc-knight" / "ci-runner"
     if problem == "group_writable":
-        anchorfix.ci_runner(tmp_path).chmod(0o664)
+        anchorfix.ci_runner(tmp_path, supply.screen().lock_sha256).chmod(0o664)
         return f"{marker} is writable by its group or by everyone"
     if problem == "world_writable":
-        anchorfix.ci_runner(tmp_path).chmod(0o646)
+        anchorfix.ci_runner(tmp_path, supply.screen().lock_sha256).chmod(0o646)
         return f"{marker} is writable by its group or by everyone"
     if problem == "symlink":
         real = tmp_path / "elsewhere" / "ci-runner"
@@ -361,7 +366,7 @@ def _marker_problem(monkeypatch, tmp_path, problem):
     if problem == "user_owned":
         # The marker this user wrote, with root back as root: the anchor is read once while this user stands in for
         # root (anchorfix.install), and that reading is what the check gets.
-        anchorfix.ci_runner(tmp_path)
+        anchorfix.ci_runner(tmp_path, supply.screen().lock_sha256)
         loaded = anchor.load()
         assert loaded is not None and os.getuid() != 0
         monkeypatch.setattr(anchor, "load", lambda *args, **kwargs: loaded)
@@ -391,6 +396,30 @@ def test_a_ci_runner_marker_root_could_not_have_written_refuses(monkeypatch, tmp
     assert supply.tools_entries() == [] and not supply.tools_chain().exists()
 
 
+@pytest.mark.parametrize("held", ["another_lock", "empty", "prefix", "upper_case", "two_lines"])
+def test_a_ci_runner_marker_for_another_lock_hash_refuses(monkeypatch, tmp_path, no_install, held):
+    # Root writes the one lock hash the marker accepts into it, and the flag consents
+    # only when the flag, the marker and the lock the checkout holds now name the same hash: a marker left on a machine
+    # accepts that one lock, and a lock change needs root again. A marker for another lock, or one holding anything but
+    # a lock hash and at most one newline, refuses with the exact current hash as the flag and records nothing.
+    github_job(monkeypatch, tmp_path)
+    anchor_installed(monkeypatch, tmp_path)
+    holds_no_run_credential(monkeypatch)
+    shown = supply.screen()
+    other = hashlib.sha256(b"another lock").hexdigest()
+    marker = anchorfix.ci_runner(tmp_path, shown.lock_sha256)
+    marker.write_text({"another_lock": f"{other}\n", "empty": "", "prefix": shown.lock_sha256[:63],
+                       "upper_case": shown.lock_sha256.upper(), "two_lines": f"{shown.lock_sha256}\n{other}\n"}[held],
+                      encoding="ascii")
+    with pytest.raises(supply.ConsentError) as refused:
+        supply.consent(at_terminal=False, confirm=never, accept_lock=shown.lock_sha256, show=quiet)
+    why = str(refused.value)
+    expected = (f"the CI runner marker {marker} names lock hash {other}, and the lock hash shown is {shown.lock_sha256}"
+                if held == "another_lock" else f"the CI runner marker {marker} holds no lock hash")
+    assert expected in why and "nothing was recorded or installed" in why, why
+    assert supply.tools_entries() == [] and not supply.tools_chain().exists()
+
+
 def test_accept_lock_takes_only_the_current_lock_hash_exactly(repo, ci_mode, no_install):
     # Limit (b): the flag must equal the SHA-256 of the lock the checkout holds now, byte for byte. A stale hash, from
     # before the nmap lock moved, refuses, and so do a prefix, a hash in upper or mixed case, and one with a space, a
@@ -400,6 +429,7 @@ def test_accept_lock_takes_only_the_current_lock_hash_exactly(repo, ci_mode, no_
     lock["artifacts"][0]["size"] = 13_000_000
     (repo / "nmap" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(lock))
     current = supply.screen(repo).lock_sha256
+    ci_mode(current)
     assert current != before.lock_sha256 and current.upper() != current
     letter = next(n for n, c in enumerate(current) if c.isalpha())
     mixed = current[:letter] + current[letter].upper() + current[letter + 1:]
@@ -413,13 +443,14 @@ def test_accept_lock_takes_only_the_current_lock_hash_exactly(repo, ci_mode, no_
     assert supply.consented(entry, repo) == entry
 
 
-def test_accept_lock_is_recorded_as_how_flag_in_the_tools_chain(ci_mode, no_install):
-    # Limit (c): a consent by the flag is a tool_consent entry with "how": "flag", even with a terminal there, and
-    # nobody is asked.
+def test_accept_lock_is_recorded_as_how_ci_marker_in_the_tools_chain(ci_mode, no_install):
+    # A consent by the flag is a tool_consent entry with "how":
+    # "ci_marker" naming the marker's path and the lock hash it holds, even with a terminal there, and nobody is asked.
     shown = supply.screen()
     entry = supply.consent(at_terminal=True, confirm=never, accept_lock=shown.lock_sha256, show=quiet)
     assert entry["kind"] == "tool_consent" and entry["engagement"] == supply.TOOLS_CHAIN_ID
-    assert entry["data"]["how"] == "flag" and set(entry["data"]) == ANSWER_KEYS
+    assert entry["data"]["how"] == "ci_marker" and set(entry["data"]) == ANSWER_KEYS | {"marker"}
+    assert entry["data"]["marker"] == {"path": str(ci.marker_path()), "lock_sha256": shown.lock_sha256}
     assert entry["data"]["lock_sha256"] == shown.lock_sha256 and entry["data"]["screen_sha256"] == shown.screen_sha256
     assert supply.tools_entries() == [entry] and audit.verify(supply.tools_chain()) == 1
     assert supply.consented(entry) == entry
