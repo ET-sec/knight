@@ -499,8 +499,9 @@ def test_an_age_reads_as_seconds_or_minutes_and_seconds(signed, tmp_path, monkey
 
 
 def test_status_prints_the_switch_state_and_never_the_address(capsys, monkeypatch):
-    """Status names the dead man's switch's state from alerts.toml alone, with knightd down or
-    up, and never prints the receiver address. It sends nothing."""
+    """Status names the dead man's switch's state and never prints the receiver address. It
+    sends nothing. With knightd down the state is alerts.toml's now, and the line says knightd reads the file only
+    when it starts; with knightd up it is knightd's own (tests/test_deadman.py has the cases)."""
 
     built: list[Any] = []
 
@@ -514,24 +515,25 @@ def test_status_prints_the_switch_state_and_never_the_address(capsys, monkeypatc
     # knightd builds the one sender at start; status builds none.
     monkeypatch.setattr(deadman, "https_sender", sender)
     url = "https://receiver.example.com/ping/canary-token-7f3a"
+    down = "dead man's switch: knightd is down; from alerts.toml now: {} (knightd reads alerts.toml only when it starts)"
     assert cli.main(["status"]) == 0
-    assert "dead man's switch: off: no receiver set" in capsys.readouterr().out
+    assert down.format("off: no receiver set") in capsys.readouterr().out.splitlines()
     path = paths.private_dir(paths.home()) / "alerts.toml"
     path.write_text(f'[deadman]\nurl = "{url}"\n', encoding="utf-8")
     path.chmod(0o600)
     assert cli.main(["status"]) == 0
     shown = capsys.readouterr().out
-    assert shown.splitlines()[:2] == ["knightd: down", "dead man's switch: on"]
+    assert shown.splitlines()[:2] == ["knightd: down", down.format("on")]
     assert built == []
     with kf.running():
         assert cli.main(["status"]) == 0
         up = capsys.readouterr().out
-    assert "dead man's switch: on" in up and len(built) == 1
+    assert "dead man's switch: on" in up.splitlines() and len(built) == 1
     path.chmod(0o640)
     assert cli.main(["status"]) == 0
     off = capsys.readouterr().out
     [line] = [x for x in off.splitlines() if x.startswith("dead man's switch: ")]
-    assert line.startswith("dead man's switch: off: ") and "group or other" in line
+    assert line.startswith("dead man's switch: knightd is down; from alerts.toml now: off: ") and "group or other" in line
     path.chmod(0o600)
     plain_url = url.replace("https://", "http://")
     path.write_text(f'[deadman]\nurl = "{plain_url}"\n', encoding="utf-8")

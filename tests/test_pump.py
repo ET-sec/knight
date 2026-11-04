@@ -2171,7 +2171,9 @@ class Observed:
             real_unbind()
 
         def write(path: Path, data: bytes) -> None:
-            self.mark("write", path.stem)
+            # Only the in-flight files: knightd also writes its dead man's switch record (deadman.record_state).
+            if path.parent.name == "inflight":
+                self.mark("write", path.stem)
             real_write(path, data)
 
         monkeypatch.setattr(observe, "bind", bind)

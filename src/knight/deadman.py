@@ -39,6 +39,8 @@ from __future__ import annotations
 import dataclasses
 import errno
 import http.client
+import json
+import math
 import os
 import stat
 import sys
@@ -69,6 +71,11 @@ END = b'{"event":"end"}'
 ON = "on"
 NO_RECEIVER = "off: no receiver set"
 THREAD = "knightd-deadman"
+# knightd's own record of its switch's state, in its run folder; knight status shows it.
+STATE_FILE = "deadman.json"
+STATE_KEYS = ("v", "state", "pid", "started")
+STATE_MAX = 512
+OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 
 Send = Callable[[str, bytes], None]
 
@@ -292,6 +299,53 @@ class DeadMan:
         """Send nothing more, the end ping included, and wait for a send in flight at most `TIMEOUT_SECONDS`."""
         self._stopped = True
         self.wait()
+
+
+def record_state(folder: Path, state: str, started: float | None) -> None:
+    """Write knightd's switch state to `folder`/STATE_FILE, owner-only and volatile (paths.replace_volatile), with
+    this process's pid and its start time `started`, so knight status can tell the running knightd's record from one
+    a knightd before it left. The state never holds the address. A failed write is a warning and never stops knightd."""
+    record = {"v": 1, "state": state, "pid": os.getpid(), "started": started}
+    try:
+        paths.replace_volatile(folder / STATE_FILE, json.dumps(record, sort_keys=True).encode("ascii"))
+    except OSError as exc:
+        print(f"knightd: warning: the dead man's switch's state could not be written to {STATE_FILE} "
+              f"({exc.strerror or type(exc).__name__}); knight status cannot show it", file=sys.stderr)
+
+
+def _number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def read_state() -> dict[str, object] | None:
+    """knightd's record of its switch (`record_state`), or None when it is missing or fails a check: a regular file
+    of this user of at most STATE_MAX bytes, opened with no link followed and no wait on a FIFO, holding exactly
+    STATE_KEYS with `v` 1, a printable state that is on or off, a pid and a finite start time or none."""
+    try:
+        fd = os.open(paths.home() / "run" / STATE_FILE, OPEN_FLAGS)
+    except Exception:  # noqa: BLE001 - a record that cannot be had is not known
+        return None
+    try:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid() or found.st_size > STATE_MAX:
+            return None
+        raw = os.read(fd, STATE_MAX + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        record = json.loads(raw.decode("utf-8")) if len(raw) <= STATE_MAX else None
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(record, dict) or sorted(record) != sorted(STATE_KEYS):
+        return None
+    state, pid, started = record["state"], record["pid"], record["started"]
+    if (type(record["v"]) is not int or record["v"] != 1 or type(state) is not str or not state.isprintable()
+            or not (state == ON or state.startswith("off: ")) or type(pid) is not int or pid <= 0
+            or not (started is None or _number(started))):
+        return None
+    return record
 
 
 def from_home() -> DeadMan:

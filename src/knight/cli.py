@@ -1164,6 +1164,25 @@ def _in_flight(engagement: str, rows: list[queuestore.Row], found: list[dict[str
     return lines
 
 
+def _switch_state() -> str:
+    """The dead man's switch line's state. While a knightd runs it is that knightd's own record (deadman.read_state),
+    since knightd reads alerts.toml only at start: taken only when the record's pid is the lock holder's and its start
+    time is that process's, and otherwise not known. With knightd down it is what alerts.toml gives now, and says
+    that knightd reads the file only when it starts. Never the address."""
+    try:
+        holder = _knightd_client().holder()
+    except intake.ClientError:
+        holder = None
+    if holder is None:
+        return (f"knightd is down; from {deadman.FILE} now: {deadman.load()[1]} (knightd reads {deadman.FILE} only "
+                "when it starts)")
+    record = deadman.read_state()
+    if (record is None or record["pid"] != holder or record["started"] is None
+            or record["started"] != knightd.process_started(holder)):
+        return "not known: the running knightd's record of it cannot be read"
+    return str(record["state"])
+
+
 @_knightd_errors
 def _status(args: argparse.Namespace) -> int:
     """knightd's state, then each engagement's pause, its counts by state and its waiting calls, from queue.db read
@@ -1178,8 +1197,8 @@ def _status(args: argparse.Namespace) -> int:
         # Read once, so each engagement's lines come from the same files; a file observe.read refuses is passed over.
         found = observe.read().records if store is not None else []
         print(f"knightd: {t(_knightd_state(store))}")
-        # From alerts.toml alone, read here as knightd reads it at start; the state never holds the address.
-        print(f"dead man's switch: {t(deadman.load()[1])}")
+        # knightd's own state while it runs, alerts.toml's with it down; never the address.
+        print(f"dead man's switch: {t(_switch_state())}")
         if store is None:
             print("no queue yet: nothing has been submitted to knightd on this Knight home")
         if args.engagement is not None:

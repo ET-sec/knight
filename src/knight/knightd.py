@@ -608,6 +608,8 @@ def start(stop: Stop | None = None) -> Daemon:
         # refusal can no longer come before it.
         watch = deadman.from_home()
         print(f"knightd: dead man's switch: {t(watch.state)}", file=sys.stderr)
+        # knight status shows this record, never alerts.toml, while this knightd runs: the file is read only here.
+        deadman.record_state(folder, watch.state, observe.STARTED)
     except BaseException:
         try:
             if runner is not None:

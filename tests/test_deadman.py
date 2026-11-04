@@ -17,6 +17,7 @@ import ast
 import contextlib
 import http.server
 import ipaddress
+import json
 import os
 import ssl
 import threading
@@ -592,6 +593,85 @@ def test_a_stop_with_calls_still_queued_sends_no_end_ping(fast, monkeypatch):
     daemon.watch.tick(False, True, 10_000.0)
     daemon.watch.tick(True, True, 20_000.0)
     assert daemon.watch.wait(5) and len(send.sent) == count
+
+
+# --- knightd's own state, as knight status shows it (docs M1) ---------
+
+
+def switch_line(capsys) -> str:
+    assert cli.main(["status"]) == 0
+    [line] = [x for x in capsys.readouterr().out.splitlines() if x.startswith("dead man's switch: ")]
+    return line
+
+
+DOWN = "dead man's switch: knightd is down; from alerts.toml now: {} (knightd reads alerts.toml only when it starts)"
+
+
+def test_an_alerts_toml_added_after_knightd_started_shows_knightds_state_off(monkeypatch, capsys):
+    """knightd reads alerts.toml once, at start. A file the owner adds while it runs pings nothing, so status shows
+    knightd's own state, off, and never the file's; once knightd is down it shows the file's, saying so."""
+    send = Sent()
+    monkeypatch.setattr(deadman, "https_sender", send.factory())
+    with kf.running():
+        capsys.readouterr()
+        alerts(RECEIVER)
+        assert switch_line(capsys) == "dead man's switch: off: no receiver set"
+    assert switch_line(capsys) == DOWN.format("on")
+    assert send.sent == []
+
+
+def test_a_pinned_bundle_that_fails_at_start_shows_off_with_the_reason_in_status(monkeypatch, capsys):
+    def broken(cafile: Path | None = None) -> Any:
+        raise trust.TrustError("the drill's bundle differs from its pin")
+
+    alerts(RECEIVER)
+    monkeypatch.setattr(deadman, "https_sender", broken)
+    with kf.running() as daemon:
+        assert not daemon.watch.on
+        capsys.readouterr()
+        line = switch_line(capsys)
+    assert line == "dead man's switch: off: the pinned certificate bundle cannot be loaded (TrustError)"
+    assert switch_line(capsys) == DOWN.format("on")
+
+
+def test_knightds_switch_state_file_is_owner_only_names_its_process_and_never_the_address(monkeypatch, capsys):
+    """The file under run/ is knightd's own: owner-only, the state and the pid and start time of the knightd that
+    wrote it, so status takes it only from the running one. One another process left, or one that cannot be read,
+    reads as not known while knightd runs."""
+    send = Sent()
+    monkeypatch.setattr(deadman, "https_sender", send.factory())
+    alerts(f'{RECEIVER}end_url = "{END_URL}"\n')
+    with kf.running():
+        path = paths.home() / "run" / deadman.STATE_FILE
+        assert path.stat().st_mode & 0o777 == 0o600
+        raw = path.read_bytes()
+        for secret in SECRETS:
+            assert secret.encode() not in raw
+        assert deadman.read_state() == {"v": 1, "state": "on", "pid": os.getpid(),
+                                        "started": knightd.process_started(os.getpid())}
+        assert switch_line(capsys) == "dead man's switch: on"
+        record = deadman.read_state()
+        assert record is not None
+        for forged in ({**record, "pid": os.getppid()}, {**record, "started": record["started"] + 1},
+                       {**record, "state": "on\x1b[2J"}, {**record, "state": "all clear"},
+                       {**record, "extra": 1}):
+            paths.replace_volatile(path, json.dumps(forged).encode())
+            assert switch_line(capsys) == "dead man's switch: not known: the running knightd's record of it cannot be read"
+        path.unlink()
+        os.mkfifo(path, 0o600)
+        read: list[object] = []
+        reader = threading.Thread(target=lambda: read.append(deadman.read_state()), daemon=True)
+        reader.start()
+        reader.join(5)
+        waited = reader.is_alive()
+        if waited:
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            reader.join(5)
+        assert not waited, "a FIFO in place of the record must be refused at once, with no wait for a writer"
+        assert read == [None]
+        path.unlink()
+        assert switch_line(capsys) == "dead man's switch: not known: the running knightd's record of it cannot be read"
+    assert send.sent == []
 
 
 def test_the_address_never_appears_in_knightd_output_or_status(fast, monkeypatch, capsys):
