@@ -209,7 +209,8 @@ def execute_many(
     lane_stop: Callable[[str], str | None] | None = None,
     on_lane_stop: Callable[[str, str], None] | None = None,
 ) -> Results:
-    """Run every call in priority order; results come back in the order the calls were given.
+    """Run the calls, in priority order unless `pick` is given, when the caller chooses which call each worker takes
+    next; results come back in the order the calls were given.
 
     One `prover` serves the whole run, so an owner's proof is checked before the first call to its
     target and reused for `Prover.after(scope)`; `recheck` should check it again (Prover.recheck).
