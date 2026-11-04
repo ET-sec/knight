@@ -6670,3 +6670,134 @@ def test_an_install_lock_planted_as_a_link_refuses_the_call_infra_fatal_and_runs
     assert (result.status, result.failure_class) == ("refused", failure.INFRA_FATAL), result.reasons
     assert f"the install lock {lock} cannot be opened" in result.reasons[0], result.reasons
     assert _calls() == before and _claims() == [] and docker.calls == []
+
+
+# --- the caller's hold, asked at every check up to the call's commit ------------------
+# knightd's pump passes its hold to the lane (dispatch.execute_many), so a pause it sees while a call prepares hands the
+# call back with nothing written for it. Each test below says stop at one of the lane's asks, and failed with that ask
+# taken out (a mutant in a copy): the call went on to a guard, a lookup or its tool, or wrote its refusal.
+
+
+class Hold:
+    """The caller's hold as the lane asks it: True (held) once `arm` was called and `skip` more asks have passed."""
+
+    def __init__(self, armed: bool = False, skip: int = 0) -> None:
+        self.armed, self.skip, self.after = armed, skip, 0
+
+    def arm(self, *_: object) -> None:
+        self.armed = True
+
+    def __call__(self) -> bool:
+        if not self.armed:
+            return False
+        self.after += 1
+        return self.after > self.skip
+
+
+def _held_scan(monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    return fake
+
+
+def _handed_back(result, fake) -> None:
+    """The call came back held, unrecorded: no record, no `call` or start entry, no tool, every guard removed."""
+    assert result.held_back and (result.status, result.reasons) == ("refused", [run.HELD_BEFORE_COMMIT]), result.reasons
+    assert result.failure_class == failure.OPERATOR and result.record is None
+    assert fake.tools == []
+    chain = audit.chain_path("lab-001")
+    written = [e["kind"] for e in audit.read("lab-001")] if chain.exists() else []
+    assert "call" not in written and audit.CALL_STARTED not in written, written
+    folder = records.run_dir("lab-001", "r1")
+    assert not folder.exists() or list(folder.iterdir()) == []
+    started = [e[1] for e in fake.events if e[0] == "start" and e[1].endswith("-guard")]
+    assert sorted(started) == sorted(e[1] for e in fake.events if e[0] == "remove" and e[1].endswith("-guard"))
+
+
+def test_a_hold_already_said_hands_the_call_back_before_its_image_check(verified, home, monkeypatch):
+    fake = _held_scan(monkeypatch)
+    checked = []
+    image = fake.image
+    monkeypatch.setattr(fake, "image", lambda *a, **k: checked.append(a) or image(*a, **k))
+    _handed_back(run.execute(dict(SCAN), verified[0], verified[2], held=Hold(armed=True)), fake)
+    assert checked == [] and fake.runs == []
+
+
+def test_a_hold_that_lands_while_the_image_is_checked_hands_the_call_back_before_the_tool_set(verified, home, monkeypatch):
+    fake = _held_scan(monkeypatch)
+    hold, recorded = Hold(), []
+    image = fake.image
+    monkeypatch.setattr(fake, "image", lambda *a, **k: hold.arm() or image(*a, **k))
+    monkeypatch.setattr(run.supply, "record_tool_set", lambda engagement, root=None: recorded.append(engagement))
+    _handed_back(run.execute(dict(SCAN), verified[0], verified[2], held=hold), fake)
+    assert recorded == [] and fake.runs == []
+
+
+def test_a_hold_that_lands_as_the_tool_set_is_written_hands_the_call_back_before_its_lookup(verified, home, monkeypatch):
+    fake = _held_scan(monkeypatch)
+    hold = Hold()
+    record_tool_set = run.supply.record_tool_set
+    monkeypatch.setattr(run.supply, "record_tool_set", lambda engagement, root=None: [record_tool_set(engagement, root), hold.arm()][0])
+    _handed_back(run.execute(dict(SCAN), verified[0], verified[2], held=hold), fake)
+    assert fake.runs == []
+
+
+def test_a_hold_that_lands_once_the_lookups_guard_is_up_hands_the_call_back_before_its_lookup(verified, home, monkeypatch):
+    fake = _held_scan(monkeypatch)
+    hold = Hold()
+    fake.on_guard_start = lambda r: hold.arm() if r.resolving else None
+    _handed_back(run.execute(dict(SCAN), verified[0], verified[2], held=hold), fake)
+    (lookup,) = fake.runs
+    assert lookup.resolving and lookup.tool_box is None
+
+
+def test_a_hold_that_lands_once_the_name_is_looked_up_hands_the_call_back_before_the_tools_guard(verified, home, monkeypatch):
+    fake = _held_scan(monkeypatch)
+    hold = Hold()
+    resolve = run.resolve
+    monkeypatch.setattr(run, "resolve", lambda *a, **k: [resolve(*a, **k), hold.arm()][0])
+    _handed_back(run.execute(dict(SCAN), verified[0], verified[2], held=hold), fake)
+    assert [r.guard_box for r in fake.runs if not r.resolving] in ([], [None])
+
+
+@pytest.mark.parametrize("skip", [0, 1], ids=["guard up", "commit"])
+def test_a_hold_that_lands_once_the_tools_guard_is_up_hands_the_call_back_before_its_commit(verified, home, monkeypatch, skip):
+    # Asked once the guard is up, then once more as the commit begins: skip 1 lets the first of the two pass.
+    fake = _held_scan(monkeypatch)
+    hold = Hold(skip=skip)
+    fake.on_guard_start = lambda r: None if r.resolving else hold.arm()
+    _handed_back(run.execute(dict(SCAN), verified[0], verified[2], held=hold), fake)
+    assert hold.after == skip + 1
+
+
+def test_a_hold_that_lands_after_the_commit_lets_the_tool_start(verified, home, monkeypatch):
+    # The window LIMITATIONS.md names: once the commit is written the call's start must close, so the hold is no
+    # longer asked and the tool runs.
+    fake = _held_scan(monkeypatch)
+    hold = Hold(skip=2)
+    fake.on_guard_start = lambda r: None if r.resolving else hold.arm()
+    result = run.execute(dict(SCAN), verified[0], verified[2], held=hold)
+    assert result.status == "done" and not result.held_back, result.reasons
+    assert hold.after == 2 and len(fake.tools) == 1
+
+
+@needs_opa
+def test_a_hold_that_lands_while_a_name_off_the_lab_is_looked_up_hands_the_call_back(home, docker, quiet_host):
+    # Asked with the stops before each request over DNS over HTTPS; the second request never goes.
+    world = world_of("203.0.113.7")
+    result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world.prover(), held=lambda: world.queries() > 0)
+    assert result.held_back and result.reasons == [run.HELD_BEFORE_COMMIT] and result.record is None, result.reasons
+    assert world.queries() == 1 and docker.calls == [] and _calls() == []
+
+
+@needs_opa
+def test_a_hold_that_lands_once_a_name_off_the_lab_is_looked_up_hands_the_call_back_before_the_claim(home, docker, quiet_host):
+    world = world_of("203.0.113.7")
+    looked = world.prover()
+    target_address = looked.target_address
+    hold = Hold()
+    looked.target_address = lambda *a, **k: [target_address(*a, **k), hold.arm()][0]
+    result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=looked, held=hold)
+    assert result.held_back and result.reasons == [run.HELD_BEFORE_COMMIT] and result.record is None, result.reasons
+    assert hold.after == 1 and docker.calls == [] and _calls() == []

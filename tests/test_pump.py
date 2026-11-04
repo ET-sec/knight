@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import shutil
 import threading
 import time
@@ -27,7 +28,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, audit, commitsvc, control, credential, dispatch, passkey, paths, pump, queuestore, run, sched, scope
+from knight import admission, audit, commitsvc, control, credential, dispatch, failure, osint, passkey, paths, pump, queuestore, run, sched, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -41,11 +42,16 @@ SEES_PAUSE_SECONDS = 10.0
 class Starts:
     """Stands in for run.execute: notes when each call starts, in this process's monotonic clock, under which call id,
     and answers each as the gate would. `decoys` are refused with the gate's stop_lane, `refused` as out of scope by
-    the gate, and a call whose target is in `blocked` waits for `release` first."""
+    the gate, and a call whose target is in `blocked` waits for `release` first.
+
+    With `asks`, it asks the caller's `held` once its `seconds` of preparation are over, as a lane asks it last before
+    the call's commit (run.execute), hands the call back if held, and otherwise notes the tool's start in `tools`."""
 
     def __init__(self, seconds: float = 0.0, decoys: tuple[str, ...] = (), refused: tuple[str, ...] = (),
-                 blocked: tuple[str, ...] = ()) -> None:
+                 blocked: tuple[str, ...] = (), asks: bool = False) -> None:
         self.seconds = seconds
+        self.asks = asks
+        self.tools: list[tuple[float, str | None]] = []
         self.decoys = set(decoys)
         self.refused = set(refused)
         self.blocked = set(blocked)
@@ -65,6 +71,13 @@ class Starts:
             if c["target"] in self.blocked:
                 assert self.release.wait(30), "the test never released the call"
             time.sleep(self.seconds)
+            held = kwargs.get("held")
+            if self.asks and held is not None:
+                if held():
+                    return run.Result("refused", dict(c), reasons=[run.HELD_BEFORE_COMMIT], failure_class=failure.OPERATOR,
+                                      held_back=True)
+                with self.lock:
+                    self.tools.append((time.monotonic(), call_id))
             if c["target"] in self.decoys:
                 return run.Result("refused", dict(c), reasons=[f'target "{c["target"]}" is flagged as a decoy, lane stops'],
                                   stop_lane=True, gate_refused=True)
@@ -154,18 +167,21 @@ def test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission(
     moment knightd has set the engagement's hold, which the pause does before it answers.
 
     Every call that starts is let go ("go") by the hold, asked again once the call's row is leased and the scheduler
-    counts it taken ("taken"), so the lease and the scheduler's tick, which wait on the commit thread, all come before
-    the pump's last word on the call, and nothing of the pump's runs between that word and the start. So no call
-    starts on a look at the hold that the pump took before it leased the call, and no call starts after the pump
-    has seen the pause unless its last look came before the hold. A call let go before the hold may still start
-    after it: one a worker at most, and none more than the exit clause's one second after it, with no margin added.
+    counts it taken ("taken"), and then by the call's lane last before its commit: the stub stands in for run.execute,
+    takes its preparation time, asks the hold as the lane does and notes its tool's start (`Starts.tools`). So the
+    lease, the scheduler's tick and the lane's preparation all come before the last word on the call. Each "go"
+    carries the time read before its check, so every one must come before the hold: a check begun after it finds the
+    engagement held. A call let go before the hold may still start after it, at run.execute's entry or at its tool:
+    one a worker at most, and none more than the exit clause's one second after the hold, at either point, with no
+    margin added. The stub starts its tool straight after its last ask; the real lanes' window from that ask to the
+    tool process start is measured on its own (LIMITATIONS.md, Known gaps).
 
     Only the time from the hold to a batch of the pump first seeing it ("held") is bounded with room for a loaded
     machine, `SEES_PAUSE_SECONDS`, since it waits for a worker's next look, behind the commit thread (LIMITATIONS.md,
     Known gaps). Each measured interval goes in the test's report properties."""
     paths.private_dir(paths.home())
     (paths.home() / "knight.toml").write_text("[queue]\ncap = 10000\n", encoding="utf-8")
-    starts = stub(monkeypatch, Starts(seconds=0.002))
+    starts = stub(monkeypatch, Starts(seconds=0.002, asks=True))
     held_at: list[float] = []
     hold = control.Holds.hold
 
@@ -201,28 +217,43 @@ def test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission(
                  what="a batch of the pump to see the pause")
         # Watch past the bound, so a start late by more than a second would be seen.
         time.sleep(max(0.0, paused_at + 1.5 - time.monotonic()))
-        seen = starts.count
         with noted:
             log = list(events)
         with starts.lock:
             begun = [(at, call_id) for at, call_id, _ in starts.seen]
+            tools = list(starts.tools)
+        seen = len(tools)
         sees = next(at for kind, subject, at in log if kind == "held" and subject == ENG)
         taken = {subject: i for i, (kind, subject, _) in enumerate(log) if kind == "taken"}
-        went = {subject: at for i, (kind, subject, at) in enumerate(log)
-                if kind == "go" and i > taken.get(subject, len(log))}
+        # Each call's first go after its lease is the dispatcher's re-ask; the stub's lane asks again after the start.
+        went: dict[str, float] = {}
+        for i, (kind, subject, at) in enumerate(log):
+            if kind == "go" and i > taken.get(subject, len(log)):
+                went.setdefault(subject, at)
         after = [at - paused_at for at, _ in begun if at > paused_at]
+        tools_after = [at - paused_at for at, _ in tools if at > paused_at]
         record_property("sees_pause_seconds", round(sees - paused_at, 6))
         record_property("starts_after_the_hold", len(after))
         record_property("last_start_after_the_hold_seconds", round(max(after, default=0.0), 6))
         record_property("starts_after_the_pump_saw_it", sum(at > sees for at, _ in begun))
         record_property("longest_go_to_start_seconds", round(max((at - went[i] for at, i in begun if i in went),
                                                                  default=0.0), 6))
+        record_property("tools_started_after_the_hold", len(tools_after))
+        record_property("last_tool_start_after_the_hold_seconds", round(max(tools_after, default=0.0), 6))
+        # Every check that let a call go began before the hold was in place: none found the engagement free after it.
+        late_go = [at - paused_at for kind, _, at in log if kind == "go" and at >= paused_at]
+        assert late_go == [], f"the hold let calls go {late_go} seconds after it was set"
         # The pump's last word on each call that started came after its lease and the scheduler's tick, and every
         # call it let go started.
         assert {call_id for _, call_id in begun} == set(went), "a call started with no go after its lease"
         assert sees - paused_at <= SEES_PAUSE_SECONDS, f"the pump saw the pause {sees - paused_at} seconds after it"
         assert all(late <= 1.0 for late in after), f"calls started {sorted(after)} seconds after the pause"
         assert len(after) <= workers, f"{len(after)} calls started after the pause, with {workers} workers"
+        # The same bounds at the lane, where the call's last ask before its commit sits: every tool that started had a
+        # go after its lease.
+        assert {call_id for _, call_id in tools} <= set(went), "a tool started with no go after its lease"
+        assert all(late <= 1.0 for late in tools_after), f"tools started {sorted(tools_after)} seconds after the pause"
+        assert len(tools_after) <= workers, f"{len(tools_after)} tools started after the pause, with {workers} workers"
         assert seen < 5000
         counts = daemon.commit.counts(ENG)
         assert counts["done"] == seen and counts["queued"] == 5000 - seen
@@ -236,7 +267,7 @@ def test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission(
     # A call a worker took on a look before the pause, and asked the hold about again after it, went back with its one
     # lease, one a worker at most.
     assert all(r.lease_count <= 1 for r in queued) and sum(r.lease_count for r in queued) <= workers
-    assert set(starts.ids()) == {r.call_id for r in rows if r.state == "done"}
+    assert {call_id for _, call_id in tools} == {r.call_id for r in rows if r.state == "done"}
 
 
 def test_a_call_whose_lease_waits_while_the_pump_sees_a_pause_goes_back_to_queued_and_never_starts(monkeypatch, signed):
@@ -263,6 +294,10 @@ def test_a_call_whose_lease_waits_while_the_pump_sees_a_pause_goes_back_to_queue
         admitted = submitted(signed, batch, workers=2)["admitted"]
         wait_for(lambda: entered.is_set() and starts.in_flight() == [admitted[0]], what="a running and b's lease waiting")
         assert not events or all(kind != "held" for kind, _, _ in events)
+        # a was let go only once it was taken, and b is not taken while its lease waits.
+        order = [(kind, subject) for kind, subject, _ in events]
+        assert order.index(("taken", admitted[0])) < order.index(("go", admitted[0])), order
+        assert ("taken", admitted[1]) not in order, order
         assert _operator("pause")["refused"] == []
         # a ends, and its worker finds the engagement held before it asks for another call.
         starts.release.set()
@@ -272,6 +307,9 @@ def test_a_call_whose_lease_waits_while_the_pump_sees_a_pause_goes_back_to_queue
         wait_for(lambda: by_id(stored())[admitted[1]].lease_count == 1 and settled(daemon)(),
                  what="b leased and then settled")
         assert starts.ids() == [admitted[0]], "a call leased while the pause landed started after the pump saw it"
+        # b was taken once its lease went through, and its re-ask found the engagement held, so the hold never let it go.
+        order = [(kind, subject) for kind, subject, _ in events]
+        assert ("taken", admitted[1]) in order and ("go", admitted[1]) not in order, order
         with starts.lock:
             assert [at - seen for at, _, _ in starts.seen if at > seen] == []
         rows = by_id(stored())
@@ -280,6 +318,195 @@ def test_a_call_whose_lease_waits_while_the_pump_sees_a_pause_goes_back_to_queue
         assert (b.state, b.lease_count) == ("queued", 1) and b.payload is not None
         assert (c.state, c.lease_count) == ("queued", 0) and c.payload is not None
         assert daemon.holds.held(ENG)
+
+
+# --- the hold asked by the lanes up to the call's first chain write -----------------
+# Each test below runs a call through its real lane on tests/fakebackend.py, with the gate saying yes, and failed
+# before its change: the pump's last look at the hold came before the lane prepared the call, so a pause the pump saw
+# while the call prepared still let its tool start.
+
+LAB = "juice-shop.lab.test"
+# A global unicast IPv6 address stands in for a lookup's public endpoint, as in tests/test_osint.py.
+PUBLIC = "2606:2800:220:1::1"
+
+
+def _real_lanes(monkeypatch) -> Any:
+    """The run and osint lanes as they run, on a fake daemon, with the gate saying yes to every call."""
+    import fakebackend
+
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={LAB: "172.18.0.2"}))
+    monkeypatch.setattr(run.gate, "ask", lambda c, s, **k: run.gate.Decision(True, []))
+    monkeypatch.setattr(osint, "_ask_resolver", lambda host, family, left: [PUBLIC])
+    monkeypatch.setattr(osint.authorize, "host_networks", lambda: [])
+    fake.answers = {"nmap.service_scan": lambda r: b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/></host></nmaprun>',
+                    "crtsh.names": lambda r: (json.dumps({
+                        "question": "certificates for %.example.com", "method": "GET", "path": "/", "status": 200,
+                        "started": "2026-10-16T00:00:00.000000Z", "request_bytes": 120, "response_bytes": 2,
+                        "body_b64": "W10="}) + "\n").encode()}
+    return fake
+
+
+def _until_held(events: list[tuple[str, str, float]], entered: threading.Event) -> None:
+    """Called once from the step under test: tells the test, then waits until the pump has seen the pause."""
+    entered.set()
+    deadline = time.monotonic() + 30
+    while not any(kind == "held" for kind, _, _ in list(events)):
+        assert time.monotonic() < deadline, "the pump never saw the pause"
+        time.sleep(0.01)
+
+
+def _held_back_unrecorded(daemon, fake, admitted: list[str]) -> None:
+    """The first call went back to queued with its one lease, its tool never started and the chain names it nowhere;
+    the second, which waited behind it for its slot, was never taken."""
+
+    def answered() -> bool:
+        row = by_id(stored())[admitted[0]]
+        return row.lease_count >= 1 and row.state not in ("leased", "started")
+
+    wait_for(answered, what="the first call's outcome")
+    assert fake.tools == [], "a tool started after the pump saw the pause"
+    named = [e["kind"] for e in audit.entries(ENG) if isinstance(e.get("data"), dict) and e["data"].get("call_id") == admitted[0]
+             and e["kind"] != commitsvc.SCHED]
+    assert named == [], f"the chain names the call held back: {named}"
+    rows = by_id(stored())
+    first, second = rows[admitted[0]], rows[admitted[1]]
+    assert (first.state, first.lease_count) == ("queued", 1) and first.payload is not None
+    assert (second.state, second.lease_count) == ("queued", 0) and second.payload is not None
+
+
+def test_a_pause_the_pump_sees_while_a_let_go_call_prepares_stops_its_tool(monkeypatch, signed):
+    """The pump lets the first call go, and the pause lands while its lane checks its image. Another worker, waiting
+    for the target's slot, sees the pause. The lane asks the pump's hold again before the call's commit, so the call
+    goes back to queued with its one lease, no chain entry names it and its tool never starts."""
+    fake = _real_lanes(monkeypatch)
+    events: list[tuple[str, str, float]] = []
+    entered = threading.Event()
+    image = fake.image
+
+    def checked(prof: Any, engagement: str | None = None, **more: Any) -> str:
+        if not entered.is_set():
+            _until_held(events, entered)
+        return image(prof, engagement, **more)
+
+    monkeypatch.setattr(fake, "image", checked)
+    batch = [dict(call(LAB, rank=n + 1), inputs={"port_profile": "top100"}) for n in range(2)]
+    with kf.running() as daemon:
+        daemon.pump.on_event = lambda kind, subject, at: events.append((kind, subject, at))
+        admitted = submitted(signed, batch, workers=2, per_target=1)["admitted"]
+        assert entered.wait(60), "the first call never reached its image check"
+        assert _operator("pause")["refused"] == []
+        _held_back_unrecorded(daemon, fake, admitted)
+        assert daemon.holds.held(ENG)
+
+
+def test_a_pause_the_pump_sees_while_a_let_go_lookup_waits_for_its_rate_stops_its_fetch(monkeypatch, signed):
+    """The osint twin: the pause lands while the lookup waits for its source's rate. The lane asks the pump's hold
+    again once the wait ends, before the lookup's start entry, so the lookup goes back to queued with its one lease,
+    no chain entry names it and its fetch never starts."""
+    fake = _real_lanes(monkeypatch)
+    events: list[tuple[str, str, float]] = []
+    entered = threading.Event()
+    needed = osint.wait_needed
+
+    def waited(*args: Any) -> float:
+        if not entered.is_set():
+            _until_held(events, entered)
+        return needed(*args)
+
+    monkeypatch.setattr(osint, "wait_needed", waited)
+    batch = [{"engagement": ENG, "run_id": "r1", "lane": "osint", "tool": "crtsh", "subject_kind": "domain",
+              "subject": "example.com", "rank": n + 1} for n in range(2)]
+    with kf.running() as daemon:
+        daemon.pump.on_event = lambda kind, subject, at: events.append((kind, subject, at))
+        admitted = submitted(signed, batch, workers=2, per_target=1)["admitted"]
+        assert entered.wait(60), "the first lookup never reached its rate wait"
+        assert _operator("pause")["refused"] == []
+        _held_back_unrecorded(daemon, fake, admitted)
+        assert daemon.holds.held(ENG)
+
+
+def test_a_call_beside_an_injection_pause_that_prepares_as_the_pause_lands_never_starts_its_tool(monkeypatch, signed):
+    """The pause need not be the operator's: once another batch of the engagement finds its run paused as likely
+    injection, the pump holds the batches beside it (`_paused_beside`) while the batch that paused still runs. A call
+    of a batch beside it, let go before the pause and preparing as it lands, goes back to queued with its one lease,
+    no chain entry names it and its tool never starts, before the engagement itself is held."""
+    fake = _real_lanes(monkeypatch)
+    pausing = Gated(gated=("slow.lab.test",), refused=("offscope.lab.test", "excluded.lab.test", "0x0a000001"))
+    lane = run.execute
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: lane(c, *a, **k) if c["target"] == LAB else pausing(c, *a, **k))
+    events: list[tuple[str, str, float]] = []
+    entered = threading.Event()
+    image = fake.image
+
+    def checked(prof: Any, engagement: str | None = None, **more: Any) -> str:
+        if not entered.is_set():
+            _until_held(events, entered)
+        return image(prof, engagement, **more)
+
+    monkeypatch.setattr(fake, "image", checked)
+    beside = [dict(call(LAB, rank=n + 1, run_id="r2"), inputs={"port_profile": "top100"}) for n in range(2)]
+    paused = [call(target, rank=n + 1) for n, target in enumerate(
+        ["slow.lab.test", "offscope.lab.test", "excluded.lab.test", "0x0a000001"])]
+    with kf.running() as daemon:
+        daemon.pump.on_event = lambda kind, subject, at: events.append((kind, subject, at))
+        admitted = submitted(signed, beside, workers=2, per_target=1)["admitted"]
+        assert entered.wait(60), "the first call never reached its image check"
+        first = submitted(signed, paused, workers=2, per_target=1)["admitted"]
+        _held_back_unrecorded(daemon, fake, admitted)
+        # The batch that paused still runs, so only the batch beside it held the call back.
+        assert "slow.lab.test" in pausing.running_targets()
+        assert not daemon.holds.held(ENG)
+        pausing.open("slow.lab.test")
+        wait_for(lambda: by_id(stored())[first[0]].state == "done", what="the batch that paused to end")
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.INJECTION_SUSPECTED, what="the hold")
+
+
+def test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured(monkeypatch, signed, record_property):
+    """The window LIMITATIONS.md names in Known gaps: once a call's lane has asked the hold for the last time, as its
+    commit begins (run.execute) or once its rate wait ends (osint.execute), a pause that lands lets its tool start.
+    Calls run through their real lanes on the fake daemon, so the window covers Knight's own work from that ask to the
+    tool's start (the commit's append to the chain and its spend, the stop asked once more) and not the time Docker
+    takes to start a container. Each call's window runs from its last "go", stamped before its check, to its tool's
+    start, and the longest of each lane goes in the test's report properties, with the load average it ran under."""
+    fake = _real_lanes(monkeypatch)
+    events: list[tuple[str, str, float]] = []
+    noted = threading.Lock()
+    tools: dict[str, float] = {}
+
+    def note(kind: str, subject: str, at: float) -> None:
+        with noted:
+            events.append((kind, subject, at))
+
+    def started(r: Any) -> None:
+        if not r.resolving:
+            # The tool's container is named knight-<call id>-<attempt> (run.py, osint.py).
+            tools[r.name.split("-")[1]] = time.monotonic()
+
+    fake.on_tool = started
+    scans = [dict(call(LAB, rank=n + 1), inputs={"port_profile": "top100"}) for n in range(20)]
+    lookups = [{"engagement": ENG, "run_id": "r2", "lane": "osint", "tool": "crtsh", "subject_kind": "domain",
+                "subject": "example.com", "rank": 1}]
+    with kf.running() as daemon:
+        daemon.pump.on_event = note
+        ran = submitted(signed, scans, workers=2, per_target=1)["admitted"]
+        looked = submitted(signed, lookups, workers=1)["admitted"]
+        wait_for(lambda: all(by_id(stored())[i].state not in ("queued", "leased", "started") for i in ran + looked),
+                 seconds=120, what="every call to finish")
+        rows = by_id(stored())
+        assert all(rows[i].state == "done" for i in ran + looked), [(n, rows[i].state) for n, i in enumerate(ran + looked)
+                                                                     if rows[i].state != "done"]
+    with noted:
+        log = list(events)
+    windows: dict[str, float] = {}
+    for call_id in ran + looked:
+        went = [at for kind, subject, at in log if kind == "go" and subject == call_id]
+        # The dispatcher's second ask, then the lane's own up to its last, all before the tool's start.
+        assert len(went) >= 2, (call_id, went)
+        assert max(went) < tools[call_id], "a tool started before its lane's last ask"
+        windows[call_id] = tools[call_id] - max(went)
+    record_property("load_average_1min", round(os.getloadavg()[0], 2))
+    record_property("longest_run_last_ask_to_tool_seconds", round(max(windows[i] for i in ran), 6))
+    record_property("longest_osint_last_ask_to_fetch_seconds", round(max(windows[i] for i in looked), 6))
 
 
 def test_knightd_runs_a_submission_in_rank_order_under_its_queue_ids(monkeypatch, signed):

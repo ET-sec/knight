@@ -98,6 +98,12 @@ every call does, and is refused when a decoy stopped its lane; only then
 does it ask `hold` again, whether or not it waited for the slot: False
 hands it back not run (`HeldBack`, recorded nowhere), so a hold that lands
 while `on_take` runs or while a call waits for its slot still stops it.
+Its lane then asks `hold` again, without waiting, at each of its checks up
+to the call's first chain write (run.execute and osint.execute `held`),
+after its own stops, and a stop there hands the call back the same way, so
+a hold that lands while the lane checks the call's image or waits for its
+source's rate stops it too. A hold that lands after that last ask lets the
+tool start.
 `on_take` is told the place of each call a worker takes, before the
 call's lane or run stop is read, and `on_result` is told each taken call's
 result once its lane stop and the pause count are done. A hook that raises
@@ -178,12 +184,13 @@ class Results(list):
     paused: str | None = None
 
 
-# Why a call the caller's hold stopped, once it held its target's slot, was not run.
+# Why a call the caller's hold stopped, once it held its target's slot or as its lane prepared it, was not run.
 HELD_BACK = "not run: the caller held the batch after this call was taken"
 
 
 class HeldBack(run.Result):
-    """A call handed back not run: the caller's hold, asked again once the call held its target's slot, said stop.
+    """A call handed back not run: the caller's hold, asked again once the call held its target's slot or by its lane
+    up to the call's first chain write, said stop.
     Nothing Knight checks refused it and nothing records it, so the caller may run it later."""
 
 
@@ -324,6 +331,9 @@ def execute_many(
             # check passed, so a call in a lane a decoy stopped is refused for it, never handed back.
             if hold is not None and not hold():
                 return HeldBack("refused", dict(call), reasons=[HELD_BACK], failure_class=failure.OPERATOR)
+            # The lane asks the hold once more at each of its checks up to the call's first chain write, after its own
+            # stops, so a hold that lands while the call prepares hands it back too, with nothing written for it.
+            held = (lambda: not hold()) if hold is not None else None
             if cred is not None:
                 try:
                     cred.check()
@@ -336,13 +346,14 @@ def execute_many(
                     # The lookup is held to this read: under admin mode its start says so, as a call's commit does.
                     pinned = anchor.require("recon")
                     # The run's stops, asked by the lane before it resolves, after its rate wait and around its guard.
-                    return osint.execute(_lookup(call), verified_scope, lane_stopped=check, run_stopped=run_stopped, public_key=public_key, pinned=pinned, **given)
+                    looked = osint.execute(_lookup(call), verified_scope, lane_stopped=check, run_stopped=run_stopped, public_key=public_key, pinned=pinned, held=held, **given)
                 except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                     return raised(call, exc)
+                return HeldBack("refused", dict(call), reasons=[HELD_BACK], failure_class=failure.OPERATOR) if looked.held_back else looked
             if batch_doc is not None and approval_doc is not None:
                 return run.Result("refused", dict(call), reasons=["the call carries its own approval and the run has a batch approval; give one"], failure_class=failure.POLICY)
             try:
-                return run.execute(
+                ran = run.execute(
                     call,
                     verified_scope,
                     public_key,
@@ -356,10 +367,12 @@ def execute_many(
                     run_killed=cred.killed if cred is not None else None,
                     per_target=per_target,
                     reader=reader,
+                    held=held,
                     **given,
                 )
             except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                 return raised(call, exc)
+            return HeldBack("refused", dict(call), reasons=[HELD_BACK], failure_class=failure.OPERATOR) if ran.held_back else ran
         finally:
             slot.release()
 

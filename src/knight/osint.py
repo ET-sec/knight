@@ -155,6 +155,9 @@ class Result:
     withheld: bool = False
     # Why the lookup did not run or did not finish (failure.py), as run.Result carries it; written into its query entry.
     failure_class: str | None = None
+    # Set only when the caller's `held` callback said stop before the lookup's start entry (execute), as run.Result's:
+    # nothing recorded the lookup, and the dispatcher hands it back to the caller not run.
+    held_back: bool = False
 
 
 # --- where things live ----------------------------------------------------------
@@ -710,6 +713,7 @@ def execute(
     public_key: Path | None = None,
     pinned: anchor.Anchor | None = None,
     call_id: str | None = None,
+    held: Callable[[], bool] | None = None,
 ) -> Result:
     """Check and run one osint call, record every query, and keep what it found as candidate facts.
 
@@ -725,6 +729,11 @@ def execute(
     `call_id`, when given, is the id the lookup runs under in place of a new one: knightd hands each lookup the id its
     queue row holds (dispatch.execute_many `call_ids`). It must be 32 lowercase hex digits, else OsintError before any
     entry or lease. The call document never names it.
+    `held`, when given, is the caller's hold, asked without waiting, as run.execute asks it: after the run and lane
+    stops once the gate passes the destination's name, and again once the rate wait ends, just before the lookup's
+    start entry, its first chain write of its own. A True answer ends the lookup there, with no query entry and no
+    start, in a Result marked `held_back`, which the dispatcher hands back. It is never asked once the start is
+    written: a hold that lands after it lets the fetch start (LIMITATIONS.md, Known gaps).
     """
     if call_id is None:
         call_id = secrets.token_hex(16)
@@ -733,10 +742,10 @@ def execute(
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
         return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id,
-                        pinned=pinned)
+                        pinned=pinned, held=held)
     with reconcile.lease(engagement, call_id):
         return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id,
-                        pinned=pinned)
+                        pinned=pinned, held=held)
 
 
 def _execute(
@@ -753,6 +762,7 @@ def _execute(
     public_key: Path | None,
     call_id: str,
     pinned: anchor.Anchor | None = None,
+    held: Callable[[], bool] | None = None,
 ) -> Result:
     """Check and run one osint call under the call id `call_id` (execute), record every query, and keep what it found.
 
@@ -805,14 +815,19 @@ def _execute(
         why = lane_stopped() if lane_stopped else None
         return (why, "lane_stopped") if why else None
 
+    def held_back() -> Result:
+        # Asked after the run and lane stops: the caller held the batch, and nothing of the lookup is in the chain.
+        result.status, result.reasons, result.failure_class, result.held_back = "refused", [run.HELD_BEFORE_COMMIT], failure.OPERATOR, True
+        return result
+
     listed = recordable(verified_scope, kind, call["subject"])
     # Nothing built from a subject the scope does not list is written, whatever refuses the lookup.
     call["subject"] = canonical_subject(kind, call["subject"]) if listed else WITHHELD
     # A pause outlives the process that wrote it. A lookup refused by it only follows it, so it counts neither as
     # withheld nor at renewal.
-    held = run.pause_refusal(call["engagement"], call["run_id"], public_key)
-    if held is not None:
-        return refuse([held[0]], cls=held[2], run_stopped=held[1])
+    paused = run.pause_refusal(call["engagement"], call["run_id"], public_key)
+    if paused is not None:
+        return refuse([paused[0]], cls=paused[2], run_stopped=paused[1])
     if not listed:
         # Refused before the gate: the gate would refuse it too.
         result.withheld = True
@@ -853,6 +868,8 @@ def _execute(
     stop = run_or_lane()
     if stop:
         return refuse([stop[0]], cls=failure.MARKS[stop[1]], **{stop[1]: True})
+    if held is not None and held():
+        return held_back()
     try:
         call["destination_address"] = resolver(call["destination"])
     except OsintError as exc:
@@ -899,6 +916,10 @@ def _execute(
     refused, _ = run.rootless_refusal(prof, ident, allow_rootful=False)
     if refused:
         return refuse([refused], cls=failure.POLICY)
+    # The images can take minutes to make ready: a hold that landed meanwhile ends the lookup before the writer card
+    # and the tool set, which may write to the chain.
+    if held is not None and held():
+        return held_back()
     # The facts record and the evidence are sealed to the engagement's key, so the writer card comes before the start;
     # a lookup that cannot have one is refused infra_fatal, which renewal never counts (keystore.ensure).
     try:
@@ -933,7 +954,7 @@ def _execute(
     # From reading the chain for the rate to recording the reply, one holder per source, across processes.
     with contextlib.ExitStack() as holding:
         try:
-            held = holding.enter_context(source_lock(call["tool"]))
+            lock = holding.enter_context(source_lock(call["tool"]))
         except audit.LockTimeout as exc:
             # Nothing was read for the rate and nothing sent: Knight's own lock, so the refusal is never counted.
             return refuse([str(exc)], "failed", cls=exc.failure_class)
@@ -947,7 +968,7 @@ def _execute(
         # The longer of two waits: from this engagement's last query, and from the last send by any engagement.
         at = now()
         wait = wait_needed(entries, call["tool"], interval, at)
-        last = held.last_sent(at.timestamp())
+        last = lock.last_sent(at.timestamp())
         if last is not None:
             wait = max(wait, interval - (at.timestamp() - last))
         if wait > 0:
@@ -957,6 +978,10 @@ def _execute(
         stop = run_or_lane()
         if stop:
             return refuse([stop[0]], cls=failure.MARKS[stop[1]], **{stop[1]: True})
+        # The last ask of the caller's hold, just before the start entry: a hold that landed during the wait hands the
+        # lookup back with nothing sent and nothing written, and the lock stamps no send.
+        if held is not None and held():
+            return held_back()
         # The start is this lookup's commit: no claim, no spend and no address slot in this lane, whose slot is the
         # source's lock held here. Its hard deadline counts from now: the profile's timeout plus
         # commit.TOOL_GRACE_SECONDS, never past the window end; the fetcher and its guard carry it as a label.
@@ -986,7 +1011,7 @@ def _execute(
             # container ran, so questions may have gone out, whatever came of it: `ran` stamps the send.
             outcome = box.run(
                 prof, argv, image, isolation, name=f"knight-{call_id}-{ATTEMPT}", timeout=prof.timeout_seconds, stopped=stopped,
-                ran=lambda: held.sent(now().timestamp()), deadline=hard, clock=now,
+                ran=lambda: lock.sent(now().timestamp()), deadline=hard, clock=now,
             )
         except (guard.GuardError, daemons.DaemonError) as exc:
             return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)

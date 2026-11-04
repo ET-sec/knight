@@ -237,6 +237,9 @@ PARSER_REFUSED, FOREIGN_ADDRESSES, FOREIGN_ORIGINS = "parser_refused", "foreign_
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
+# Why a call the caller's `held` callback stopped before its commit did not run (execute). Never written anywhere: the
+# dispatcher hands the call back to its caller (dispatch.HeldBack).
+HELD_BEFORE_COMMIT = "not run: the caller held the batch before this call's commit"
 
 
 class NotResolvedError(RunError):
@@ -269,6 +272,9 @@ class Result:
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
     reason_code: str | None = None
+    # Set only when the caller's `held` callback said stop before the call's first chain write (execute): nothing
+    # recorded the call, and the dispatcher hands it back to the caller not run.
+    held_back: bool = False
 
 
 def knight_home() -> Path:
@@ -956,6 +962,7 @@ def execute(
     reader: records.Reader | None = None,
     *,
     call_id: str | None = None,
+    held: Callable[[], bool] | None = None,
 ) -> Result:
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None.
 
@@ -978,6 +985,13 @@ def execute(
     `call_id`, when given, is the id this attempt runs under in place of a new one: knightd hands each call the id its
     queue row holds (dispatch.execute_many `call_ids`). It must be 32 lowercase hex digits, else RunError before any
     entry or lease. The call document never names it.
+    `held`, when given, is the caller's hold, asked without waiting (knightd's pump through dispatch.execute_many): True
+    when the caller has held the batch since it let this call go. It is asked after the halt and the run and lane
+    stops at every check before the commit, the pause check, the tool set, the check before the claim, every stop
+    asked before a guard starts and once it is up, and last as the commit begins, before the call's first chain write.
+    A True answer ends the call there, with no record and no chain entry, in a Result marked `held_back`, which the
+    dispatcher hands back. It is never asked once the commit is written: a hold that lands after it lets the tool
+    start (LIMITATIONS.md, Known gaps).
     """
     # The id of this attempt at the call, minted before any entry, so its commit, its outcome, its run record and its
     # containers' names and labels all name it, and a call refused before its commit names one too. The call's lease
@@ -992,16 +1006,16 @@ def execute(
         raise RunError("call_id must be 32 lowercase hex digits")
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if dry_run or not isinstance(engagement, str) or not paths.safe_id(engagement):
-        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id)
-    with contextlib.ExitStack() as held:
+        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held)
+    with contextlib.ExitStack() as kept:
         try:
-            held.enter_context(supply.call_hold())
+            kept.enter_context(supply.call_hold())
         except supply.HoldError as exc:
             # An install lock Knight cannot open (a link planted in its place, ELOOP) is Knight's own state: nothing
             # ran, nothing was written, and no run credential counts it.
             return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_FATAL)
-        held.enter_context(reconcile.lease(engagement, call_id))
-        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id)
+        kept.enter_context(reconcile.lease(engagement, call_id))
+        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held)
 
 
 def _refuse_a_call_too_deep_to_record(call: dict[str, Any]) -> None:
@@ -1032,6 +1046,7 @@ def _execute(
     reader: records.Reader | None = None,
     *,
     call_id: str,
+    held: Callable[[], bool] | None = None,
 ) -> Result:
     """execute's body, run under the lease of the call id execute minted."""
     if approval_doc is not None and batch_doc is not None:
@@ -1242,8 +1257,22 @@ def _execute(
         # A refusal that follows a stop: a lane stop a decoy caused, or the run's own stop or the halt.
         return failure.DECOY if extra.get("lane_stopped") and not extra.get("run_stopped") else failure.POLICY
 
-    # Built from the call, its record's extra fields and the two stop callbacks alone, so the name lookup and the
-    # tool ask the same questions, each before its guard starts and again once the guard is up.
+    # Whether the caller's hold said stop, asked by every check before the commit after its own stops (execute). Never
+    # once the commit is written, which sets start_entry: from there the call's outcome must close its start.
+    held_said: list[str] = []
+
+    def holding() -> bool:
+        if held is None or "start_entry" in extra or not held():
+            return False
+        held_said.append(HELD_BEFORE_COMMIT)
+        return True
+
+    def held_back() -> Result:
+        # Nothing of the call is in the chain and nothing is recorded: the dispatcher hands it back to the caller.
+        return Result("refused", call, reasons=[HELD_BEFORE_COMMIT], argv=template, failure_class=failure.OPERATOR, held_back=True)
+
+    # Built from the call, its record's extra fields, the two stop callbacks and the caller's hold alone, so the name
+    # lookup and the tool ask the same questions, each before its guard starts and again once the guard is up.
     def stopped(guard_up: bool) -> str | None:
         why = _stopped(guard_up)
         if why:
@@ -1265,7 +1294,7 @@ def _execute(
                 # The decoy stop was counted once, at the call that reached the decoy; this one only follows it.
                 extra["lane_stopped"] = True
                 return stopped_why
-            return None
+            return HELD_BEFORE_COMMIT if holding() else None
         # Starting the guard can take a while; a halt, a run stop or a lane stop in that time still stops the tool.
         halted_why = run_stopped() if run_stopped else None
         stopped_why = lane_stopped() if lane_stopped else None
@@ -1273,16 +1302,18 @@ def _execute(
             extra["run_stopped"] = bool(halted_why)
             extra["lane_stopped"] = bool(stopped_why) and not halted_why
             return halted_why or stopped_why or "engagement halted by kill switch before the tool started"
-        return None
+        return HELD_BEFORE_COMMIT if holding() else None
 
     # A pause outlives the process that wrote it: the run id stays refused until the operator acknowledges it. The same
     # read counts the chain's halts, so the commit can tell a halt that came and went while the call prepared.
-    held, halts_seen = pause_check(call["engagement"], call["run_id"], public_key)
-    if held is not None:
+    paused, halts_seen = pause_check(call["engagement"], call["run_id"], public_key)
+    if paused is not None:
         # A pause was counted once, when it was written; a call refused by it only follows it.
-        if held[1]:
+        if paused[1]:
             extra["run_stopped"] = True
-        return refuse([held[0]], held[2])
+        return refuse([paused[0]], paused[2])
+    if holding():
+        return held_back()
 
     if ref is not None:
         # What the call runs moved since its plan was made, or the plan predates the hash: the claim's own refusal,
@@ -1425,6 +1456,9 @@ def _execute(
         # do, and a lock that stayed held carries its class.
         third_party = supply.locked_build(bound["image"]) or bool(
             resolve_image and bound["resolver"] is not None and supply.locked_build(bound["resolver"]["image"]))
+        # The image check and a build can take minutes: a hold that landed meanwhile ends the call before the tool set.
+        if holding():
+            return held_back()
         try:
             supply.record_tool_set(call["engagement"])
         except supply.ToolSetError as exc:
@@ -1475,6 +1509,8 @@ def _execute(
         if halted_why:
             extra["run_stopped"] = True
             return refuse([halted_why], failure.POLICY)
+        if holding():
+            return held_back()
         if family == 6 and network == lab.NETWORK:
             # Judged before the lab lookup, so a lab name on a lab network with no IPv6 subnet is recorded untested,
             # never a failed lookup a run credential would count.
@@ -1511,6 +1547,8 @@ def _execute(
             # starts nothing (decision 0023). The call's stops are asked before every request, and stopped(False)
             # marks a run or lane stop itself, so the run credential skips it.
             found = prover.target_address(call["target"], family=family, stopped=lambda: stopped(False))
+            if held_said:
+                return held_back()
             try:
                 # Every answer of a lookup every resolver answered meets the decoys and exclusions, picked or not.
                 # Knight's own networks are read on the daemon this call runs on, the one its identity named, and only
@@ -1540,7 +1578,7 @@ def _execute(
             # halt, a run stop or a lane stop that came meanwhile refuses here, before the claim and the spend.
             stopped_why = stopped(False)
             if stopped_why:
-                return refuse([stopped_why], stop_class())
+                return held_back() if held_said else refuse([stopped_why], stop_class())
         expect = batch_doc.get("plan_entry") if batch_doc is not None else None
         expect_entry = expect if type(expect) is int else None
         if ref is not None:
@@ -1606,8 +1644,10 @@ def _execute(
                 return refuse([str(exc)], failure.INFRA_TRANSIENT)
             return failed_run(exc, template)
         except (RunError, guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
-            # A stop the lookup asked about refuses as that stop; anything else is the guard or the daemon failing, or
-            # the call's budget running out before its commit.
+            # A stop the lookup asked about refuses as that stop, and the caller's hold hands the call back; anything
+            # else is the guard or the daemon failing, or the call's budget running out before its commit.
+            if held_said:
+                return held_back()
             return refuse([str(exc)], stop_class() if stop_said else failure.INFRA_TRANSIENT)
         call["resolved_address"] = address
         # A name's owner can point it anywhere, so in letter mode, and in internal mode outside the free ranges, the address needs its owner's proof too.
@@ -1633,6 +1673,9 @@ def _execute(
         def commit_call() -> str | None:
             # The call's one chain entry, its claim, spend and start (commit.py), called by box.run once the tool's guard
             # is up and the stop asked again, just before the tool. It returns why the call may not start, or None.
+            # The caller's hold is asked here last, before the passkey settings and the start, the call's first writes.
+            if holding():
+                return HELD_BEFORE_COMMIT
             data: dict[str, Any] = {}
             spent_by: dict[str, Any] | None = None
             # The class of a refusal the check gave one, a busy address's infra_transient; any other is policy.
@@ -1763,6 +1806,9 @@ def _execute(
         said = f"the engagement window ended at {verified_scope['window']['end']} before the tool started"
         # A guard whose removal was not confirmed is named, as a stopped call names it.
         return halt(f"{said}: {outcome.stopped}" if outcome.unstopped else said, failure.POLICY, None)
+    if outcome.stopped and held_said:
+        # The caller's hold said stop before the commit, which wrote nothing: the call is handed back.
+        return held_back()
     if outcome.stopped:
         # A refusal the commit returned is the commit's, with its own class; any other is a stop.
         return refuse([outcome.stopped], commit_refused[0] if commit_refused else stop_class())

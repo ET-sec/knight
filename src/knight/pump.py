@@ -32,16 +32,19 @@ target slots stay as the backstop behind the scheduler's. It hands the dispatche
   waits on the pump's stop event `HOLD_SECONDS` at a time, so a worker sees a pause before its next call and a
   continue within `HOLD_SECONDS`. It returns False once knightd is stopping, or once the engagement is halted or
   closed, and the worker takes no more calls.
-  Asked again by every taken call once it holds its target's slot, just before it starts (dispatch.py), it never
-  waits: it says stop while the engagement is held or knightd is stopping, and the dispatcher hands that call back
-  not run. So a pause that lands while a worker leases its call, which goes through the commit thread and then the
-  scheduler's tick, both slow on a loaded machine, still stops that call.
+  Asked again by every taken call once it holds its target's slot (dispatch.py), then by the call's lane at each of
+  its checks up to the call's first chain write (run.py and osint.py `held`), it never waits: it says stop while the
+  engagement is held or knightd is stopping, and the dispatcher hands that call back not run, with nothing written
+  for it. So a pause that lands while a worker leases its call, which goes through the commit thread and then the
+  scheduler's tick, both slow on a loaded machine, or while the lane checks the call's image or waits for its
+  source's rate, still stops that call. A pause that lands after the last ask still lets the tool start: the window
+  from that ask to the tool process starting is in LIMITATIONS.md, Known gaps.
 - `on_take`: leases the row through the commit service before the call's stops are read.
 - `on_result`: finishes the row in the state its result names (done, failed, halted or refused), which drops its
   call document. A call handed back (`dispatch.HeldBack`) is put back to queued instead, with its document, so a
-  pause or a stop that lands after a call is taken and before it starts never starts it and never finishes it as
-  refused. Either way the scheduler frees the call's slot (`finished`); a call handed back runs in the submission's
-  next batch.
+  pause or a stop that lands after a call is taken and before its first chain write never starts it and never
+  finishes it as refused. Either way the scheduler frees the call's slot (`finished`); a call handed back runs in the
+  submission's next batch.
 - `pick`: asks the scheduler for the submission's next call (`Scheduler.pick_for`), giving up while the engagement is
   held or knightd is stopping. An assignment that arrives as a hold lands goes back to the scheduler, and the worker
   waits as `hold` waits; a halt, a close or a stop ends it. When the batch returns, every call the scheduler handed
@@ -65,9 +68,10 @@ pump when it looks at a submission or a worker asks `hold`, and by knightd's pol
 rows, so an engagement with a submission the pump has not taken up yet is held within one poll, and a halt lifted
 before the pump reaches it still needs knight continue. No submission of a halted engagement is taken up. A halt or a close
 ends every batch of that engagement under way: `hold` and `pick` say stop, so no worker takes another call, a call
-waiting for its slot goes back to queued, and each dispatcher returns before a renewal of its run credential can
-revoke it under the halt. The batches of other engagements run on. The calls
-not started stay queued, and none is refused. knight continue refuses while the halt stands; once `knight resume`
+taken goes back to queued when it asks the hold again, once it holds its slot or at its lane's next check before its
+first chain write, unless that check finds the halt first and refuses the call for it as knight run --calls does, and
+each dispatcher returns before a renewal of its run credential can revoke it under the halt. The batches of other
+engagements run on. The calls not yet taken stay queued, and none of them is refused. knight continue refuses while the halt stands; once `knight resume`
 lifts it, continue lets the hold go and the pump takes the submission up again under a new run credential. Nothing
 lifts a close, so a closed engagement's calls stay queued while the other engagements' submissions run.
 
@@ -186,9 +190,10 @@ class Pump:
     def _warn(self, why: str) -> None:
         print(f"knightd: warning: {t(why)}", file=sys.stderr)
 
-    def _event(self, kind: str, subject: str) -> None:
+    def _event(self, kind: str, subject: str, at: float | None = None) -> None:
+        # `at` is a time read before the check the event reports, so a test can order the event against another one.
         if self.on_event is not None:
-            self.on_event(kind, subject, time.monotonic())
+            self.on_event(kind, subject, time.monotonic() if at is None else at)
 
     def _unwritten(self, engagement: str, why: str) -> None:
         """The scheduler could not record a decision of `engagement`'s: hold it and say so. Called under the
@@ -398,10 +403,12 @@ class Pump:
             with lock:
                 n = taking.get(threading.get_ident())
             if n is not None:
-                # Asked again by a call holding its target's slot: never waits, so a held call goes back to queued.
+                # Asked again by a call holding its target's slot, and by its lane up to its first chain write: never
+                # waits, so a held call goes back to queued. The go carries the time read before the check.
+                asked = time.monotonic()
                 if self._stop.is_set() or held():
                     return False
-                self._event("go", ids[n])
+                self._event("go", ids[n], asked)
                 return True
             while held():
                 if failed:

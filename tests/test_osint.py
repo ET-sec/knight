@@ -34,7 +34,7 @@ import dockerinfo
 import fakebackend
 import gitrepo
 import sealed
-from knight import audit, cli, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, keystore, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope, supply
+from knight import audit, cli, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, images, keystore, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope, supply
 from knight.schema import check_scope
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
@@ -2807,3 +2807,56 @@ def test_a_lookup_goes_on_when_the_tools_in_force_cannot_be_named(signed, box):
     result = go(box, call(), verified(signed))
     assert result.status == "done", result.reasons
     assert entries(supply.TOOL_SET) == []
+
+
+# --- the caller's hold, asked by the lookup up to its start entry ----------------------
+# knightd's pump passes its hold to the lane (dispatch.execute_many), so a pause it sees while a lookup prepares hands
+# the lookup back with nothing written for it. Each test below says stop at one of the lane's asks, and failed with that
+# ask taken out (a mutant in a copy): the lookup went on to resolve, to the writer card or to its start, or wrote its
+# refusal.
+
+
+class Hold:
+    """The caller's hold as the lane asks it: True (held) once `arm` was called."""
+
+    def __init__(self, armed: bool = False) -> None:
+        self.armed, self.asked = armed, 0
+
+    def arm(self, *_: object) -> None:
+        self.armed = True
+
+    def __call__(self) -> bool:
+        self.asked += self.armed
+        return self.armed
+
+
+def _lookup_handed_back(result, box) -> None:
+    assert result.held_back and (result.status, result.reasons) == ("refused", [run.HELD_BEFORE_COMMIT]), result.reasons
+    assert result.failure_class == failure.OPERATOR and box.guards == []
+    written = [e["kind"] for e in audit.read("lab-001")] if audit.chain_path("lab-001").exists() else []
+    assert osint.QUERY not in written and audit.CALL_STARTED not in written, written
+
+
+def test_a_hold_already_said_hands_the_lookup_back_before_its_destination_resolves(signed, box, monkeypatch):
+    allow_every_call(monkeypatch)
+    _lookup_handed_back(go(box, call(), verified(signed), held=Hold(armed=True)), box)
+    assert "resolved" not in box.__dict__
+
+
+def test_a_hold_that_lands_while_the_images_are_made_ready_hands_the_lookup_back_before_the_writer_card(signed, box, monkeypatch):
+    allow_every_call(monkeypatch)
+    hold, ensured = Hold(), []
+    made = images.ensure
+    monkeypatch.setattr(images, "ensure", lambda name, root=None, **k: [made(name, root, **k), hold.arm()][0])
+    monkeypatch.setattr(osint.keystore, "ensure", lambda engagement, **k: ensured.append(engagement))
+    _lookup_handed_back(go(box, call(), verified(signed), held=hold), box)
+    assert box.resolved == ["crt.sh"] and ensured == [] and hold.asked == 1
+
+
+def test_a_hold_that_lands_while_the_lookup_waits_for_its_rate_hands_it_back_before_its_start(signed, box, monkeypatch):
+    allow_every_call(monkeypatch)
+    hold = Hold()
+    needed = osint.wait_needed
+    monkeypatch.setattr(osint, "wait_needed", lambda *a: [needed(*a), hold.arm()][0])
+    _lookup_handed_back(go(box, call(), verified(signed), held=hold), box)
+    assert hold.asked == 1

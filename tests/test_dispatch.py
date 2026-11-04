@@ -1025,6 +1025,25 @@ def test_a_hold_that_says_stop_takes_no_more_calls_and_reports_none_of_them(monk
     assert results[1].failure_class == "infra_fatal"
 
 
+def test_a_call_in_a_lane_a_decoy_stopped_is_refused_for_the_stop_even_when_the_hold_then_says_stop(monkeypatch, home):
+    # The lane check comes before the hold's second ask, for a call whose target's slot was free too, so the call is
+    # refused for the lane stop, as a call that waited for its slot is, and never handed back to run again later.
+    rec = Recorder(decoys={"lure.lab.test"})
+    monkeypatch.setattr(run, "execute", rec)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    # Go before each take and at the lure's second ask. The next answer, stop, is the one the second call would get
+    # if its second ask came before its lane check.
+    answers = [True, True, True, False]
+    calls = [ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1,
+                                    hold=lambda: answers.pop(0) if answers else False)
+    assert rec.started == ["r0"]
+    second = results[1]
+    assert not isinstance(second, dispatch.HeldBack) and second.reasons != [dispatch.HELD_BACK], second.reasons
+    assert second.status == "refused" and second.failure_class == failure.DECOY
+    assert "lane" in second.reasons[0] and "stopped" in second.reasons[0], second.reasons
+
+
 def test_on_take_and_on_result_see_each_taken_call_once(monkeypatch, home):
     rec = Recorder(decoys={"lure.lab.test"})
     monkeypatch.setattr(run, "execute", rec)
