@@ -60,7 +60,8 @@ def admitted(svc: CommitService, count: int, priority_class: str) -> tuple[Submi
                        tool="nmap", rank=None, payload=queue_rows.document(ENG, call_id, call),
                        priority_class=priority_class))
     assert svc.admit(sub, new, cap=10_000, client=CLIENT).admitted
-    return sub, svc.queued(sub.sub_id, 10_000)
+    # The scheduler is handed each document opened, in memory, as the pump hands it (pump.Pump._open).
+    return sub, queue_rows.in_memory(svc.queued(sub.sub_id, 10_000))
 
 
 @dataclasses.dataclass

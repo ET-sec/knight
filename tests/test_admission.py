@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, audit, cli, commitsvc, dispatch, gate, osint, passkey, paths, queuestore, run, scope
+from knight import admission, audit, cli, commitsvc, dispatch, gate, keystore, osint, passkey, paths, queuestore, records, run, scope
 from knight.commitsvc import CommitService
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
@@ -119,7 +119,7 @@ def test_a_batch_that_fits_is_admitted_whole_with_one_row_per_call(service, sign
     rows = stored()
     assert [r.call_id for r in rows] == found["admitted"]
     assert [r.idx for r in rows] == list(range(20)) and {r.state for r in rows} == {"queued"}
-    assert [json.loads(r.payload or b"") for r in rows] == batch
+    assert [opened(r) for r in rows] == batch
     assert [r.rank for r in rows] == list(range(1, 21)) and {(r.lane, r.tool, r.run_id) for r in rows} == {("scout", "nmap", "r1")}
     sub = service.submission(found["sub_id"])
     assert sub is not None and sub.scope_path == str(signed[0]) and sub.pub_path == str(signed[1])
@@ -283,7 +283,7 @@ def test_a_caller_cannot_choose_a_call_id(service, signed):
                  "approval": {"nonce": "n1"}}
     found = admission.submit(request(signed, batch), CLIENT, service)
     assert found["refused"] == [] and chosen not in found["admitted"]
-    first = json.loads(stored()[0].payload or b"")
+    first = opened(stored()[0])
     # The harness's fields go as run.py drops them; the call's own approval stays for the dispatcher to hand on.
     assert first == {**kf.calls(1)[0], "approval": {"nonce": "n1"}}
     # Sent again, the same document gets new ids, so no caller can name a row.
@@ -320,6 +320,8 @@ def test_a_scope_that_would_write_its_pin_is_refused_scope_unrecorded_until_the_
     assert _pin_and_chain() == before and passkey.pinned(kf.ENGAGEMENT) is None
     assert cli.main(["scope", "verify", str(signed[0]), "--pub", str(signed[1])]) == 0
     assert passkey.pinned(kf.ENGAGEMENT) is not None
+    # The foreground run that pins the scope makes the evidence key too (run.py); here the test makes it.
+    kf.evidence_key(*signed)
     found = admission.submit(request(signed, kf.calls(3)), CLIENT, service)
     assert found["refused"] == [] and len(found["admitted"]) == 3
 
@@ -644,7 +646,7 @@ def test_a_rank_a_client_that_is_not_the_operator_sends_is_ignored_and_its_admit
         assert [rows[i].rank for i in found["admitted"]] == [None, None, None], kind
         # The call document keeps what was sent, which a batch approval matches on; the scheduler reads no rank from
         # it for this client (sched.py).
-        assert json.loads(rows[found["admitted"][0]].payload or b"")["rank"] == 1
+        assert opened(rows[found["admitted"][0]])["rank"] == 1
         entry = [e for e in sched() if e["op"] == "admit"][-1]
         assert (entry["sub_id"], entry["client"]["kind"], entry["ranks_ignored"]) == (found["sub_id"], kind, 2)
     # The operator's ranks are kept, and its admit entry names no rank ignored.
@@ -714,3 +716,107 @@ def test_the_cost_is_the_profile_timeout_and_osint_costs_thirty(service, signed,
     assert admission.OSINT_SECONDS == 30
     # The profile's own timeout, as estimate.py reads it for knight plan --estimate.
     assert by_id[found["admitted"][0]] == admission.profile.load("scout", "naabu").timeout_seconds
+
+
+# --- Each document is sealed under the engagement's payload key ------------------
+# Each failed before its change, as admission stored the call document in plaintext and read no card.
+
+CANARY = "c4nary" + "7f3e9a1d"
+
+
+def opened(row: queuestore.Row, engagement: str = kf.ENGAGEMENT) -> dict[str, Any]:
+    """The call document a row holds, opened with the engagement's card as the pump opens it."""
+    assert row.payload is not None
+    found = json.loads(records.open_payload(records.queue_card(engagement), row.call_id, row.payload))
+    assert isinstance(found, dict)
+    return found
+
+
+def keyless_scope(folder: Path) -> tuple[Path, Path]:
+    """The lab scope, signed with a throwaway key made in `folder`, for an engagement that has no evidence key yet."""
+    path = folder / "lab.yaml"
+    path.write_text(kf.EXAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
+    private, public = folder / "op.key", folder / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return path, public
+
+
+@pytest.mark.usefixtures("short_home")
+def test_a_submitted_call_leaves_no_plaintext_under_the_home(tmp_path):
+    """Map row 2.3/5. The engagement is paused first, so the call waits in the queue; then no file under the home, the
+    queue file with its write-ahead log and shared memory, the scheduler's journal, the run folder and every chain
+    among them, holds a byte of the call's target, inputs or subject."""
+    signed = kf.signed_scope(tmp_path)
+    doc = {**kf.calls(1)[0], "target": f"{CANARY}-target.lab.test", "inputs": {"note": f"{CANARY}-input"},
+           "subject": f"{CANARY}-subject"}
+    with kf.running() as daemon:
+        assert kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": kf.ENGAGEMENT},
+                      kf.control_path())["refused"] == []
+        found = kf.ask(kf.submit(signed, [doc], kf.operator_token()))
+        assert found["refused"] == [] and len(found["admitted"]) == 1
+        assert daemon.commit.counts(kf.ENGAGEMENT)["queued"] == 1
+        home = paths.home()
+        files = [p for p in home.rglob("*") if p.is_file() and not p.is_symlink()]
+        names = {p.relative_to(home).as_posix() for p in files}
+        assert "queue/queue.db" in names and "queue/queue.db-wal" in names, sorted(names)
+        assert any(n.startswith("audit/") for n in names), sorted(names)
+        held = [p.relative_to(home).as_posix() for p in files if CANARY.encode() in p.read_bytes()]
+        assert held == [], f"plaintext of the call under the home: {held}"
+        (row,) = stored()
+    assert opened(row) == doc
+
+
+def test_an_admitted_row_holds_a_sealed_document_its_alias_and_its_dedup_key(service, signed):
+    plan = "a" * 64
+    planned = {**kf.calls(1)[0], "plan_sha256": plan, "rank": 3}
+    approved = {**kf.calls(1)[0], "target": "h1.lab.test", "approval": {"nonce": "n-approved"}}
+    recon = {**kf.calls(1)[0], "target": "H1.lab.test."}
+    again = {**recon, "rank": 9}
+    batch = [planned, approved, recon, again, LOOKUP]
+    found = admission.submit(request(signed, batch), CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 5
+    rows = {r.call_id: r for r in stored()}
+    got = [rows[i] for i in found["admitted"]]
+    card = records.queue_card(kf.ENGAGEMENT)
+    for row, doc in zip(got, batch, strict=True):
+        assert row.payload is not None and row.payload.startswith(queuestore.SEALED_PREFIX)
+        assert b"lab.test" not in row.payload and b"example.com" not in row.payload
+        assert opened(row) == doc
+        # The alias is the keyed name of the dispatcher's own slot key.
+        assert row.target_alias == records.queue_alias(card, dispatch._key(doc))
+    # A sealed document opens only as the call it was sealed for.
+    with pytest.raises(records.RecordError, match=got[1].call_id):
+        records.open_payload(card, got[1].call_id, got[0].payload or b"")
+    # The slot key folds case and a trailing dot, so the three calls on h1 share an alias, and the lookup has its own.
+    assert len({got[1].target_alias, got[2].target_alias, got[3].target_alias}) == 1
+    assert got[4].target_alias == records.queue_alias(card, f"osint:{LOOKUP['tool']}") != got[0].target_alias
+
+    def content(doc: dict[str, Any]) -> str:
+        kept = {k: v for k, v in doc.items() if k not in ("rank", "approval", "run_id")}
+        canonical = json.dumps(kept, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    assert got[0].dedup_key == records.queue_dedup(card, {"plan": plan, "rank": 3})
+    assert got[1].dedup_key == records.queue_dedup(card, {"nonce": "n-approved"})
+    assert got[2].dedup_key == records.queue_dedup(card, {"run_id": "r1", "content_sha256": content(recon)})
+    # The same recon call in the same run is one call whatever its rank.
+    assert got[3].dedup_key == got[2].dedup_key
+    assert got[4].dedup_key == records.queue_dedup(card, {"run_id": "r1", "content_sha256": content(LOOKUP)})
+    assert all(queuestore.KEYED_NAME.fullmatch(r.dedup_key or "") for r in got)
+
+
+def test_an_engagement_with_no_evidence_key_is_refused_no_evidence_key(service, tmp_path):
+    signed = keyless_scope(tmp_path)
+    found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+    assert codes(found) == ["no_evidence_key"] and found["refused"][0]["index"] is None and stored() == []
+    reason = found["refused"][0]["reason"]
+    # Under file custody a detached run makes the key first, as a run in the foreground does.
+    assert kf.ENGAGEMENT in reason and "knight run --detach" in reason and "knight evidence migrate" not in reason
+    assert [d["reason"] for d in sched() if d["op"] == "refuse"] == ["no_evidence_key"]
+    write_toml('[evidence]\ncustody = "passphrase"\n')
+    found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+    assert codes(found) == ["no_evidence_key"] and stored() == []
+    assert records.migrate_command(kf.ENGAGEMENT) in found["refused"][0]["reason"]
+    # knightd never makes a key: the chain names none.
+    assert keystore.KEY not in {e["kind"] for e in audit.entries(kf.ENGAGEMENT)}

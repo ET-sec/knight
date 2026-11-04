@@ -20,8 +20,10 @@ TESTS = Path(__file__).resolve().parent
 # Their rows go to `sched.Scheduler` and `schedjournal` alone, never to a store.
 SCHEDULER_FILES = frozenset({"sched_sim.py", "test_sched.py", "test_sched_scenarios.py", "test_schedjournal.py"})
 
-# Tests in other files whose rows go straight to the scheduler's `add`, never to a store or the pump's queue.
+# Tests in other files whose rows go straight to the scheduler's `add`, never to a store or the pump's queue; and
+# queue_rows.py `in_memory`, which opens stored rows as the pump does before it hands them to the scheduler.
 SCHEDULER_TESTS = {
+    "queue_rows.py": frozenset({"in_memory"}),
     "test_pump.py": frozenset({
         "test_a_hold_the_scheduler_places_while_the_holds_are_read_is_not_undone_by_that_read",
         "test_the_pump_shows_the_scheduler_the_admission_order_of_the_queued_submissions",

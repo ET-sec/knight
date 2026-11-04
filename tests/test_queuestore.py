@@ -452,17 +452,22 @@ def test_a_purged_row_leaves_no_byte_of_its_document_in_the_file_or_its_log() ->
     assert store.enqueue(theirs, rows(theirs, 2), cap=100) == 2
     path = queuestore.queue_path()
     files = [path.parent / n for n in (path.name, path.name + "-wal", path.name + "-shm")]
-    assert any(marker in f.read_bytes() for f in files if f.exists())
+    # The queue holds each document sealed, so the marker never reaches it and the bytes to lose are the sealed ones:
+    # 32 byte slices of each, taken every 997 bytes, so a part left on any overflow page is found. A sealed document
+    # starts on its row's own page, so its first slice is there whole before the purge.
+    blobs = [r.payload or b"" for r in new]
+    pieces = [blob[k:k + 32] for blob in blobs for k in range(0, len(blob) - 32, 997)]
+    assert all(any(blob[:32] in f.read_bytes() for f in files if f.exists()) for blob in blobs)
     assert store.purge(ENGAGEMENT) == (3, [])
     assert store.checkpoint()
     for found in files:
         if found.exists():
-            assert marker not in found.read_bytes(), found.name
+            assert not [p for p in pieces if p in found.read_bytes()], found.name
     assert len(store.rows(engagement=queue_contract.OTHER)) == 2
     store.close()
     for found in files:
         if found.exists():
-            assert marker not in found.read_bytes(), found.name
+            assert not [p for p in pieces if p in found.read_bytes()], found.name
 
 
 def _tmutil(monkeypatch, status=0):

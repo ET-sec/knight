@@ -27,7 +27,7 @@ from typing import Any
 
 import pytest
 
-from knight import knightd, passkey, paths, queuestore, scope
+from knight import keystore, knightd, passkey, paths, queuestore, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -108,13 +108,22 @@ def ask(request: Any, path: Path | None = None, timeout: float = 30) -> dict[str
 
 
 def signed_scope(folder: Path) -> tuple[Path, Path]:
-    """The lab scope signed with a throwaway key made in `folder`, as tests/test_dispatch.py `signed` does."""
+    """The lab scope signed with a throwaway key made in `folder`, as tests/test_dispatch.py `signed` does, and the
+    engagement's evidence key made under it (`evidence_key`), as a first foreground run would."""
     path = folder / "lab.yaml"
     shutil.copy(EXAMPLE, path)
     private, public = folder / "op.key", folder / "op.pub"
     scope.generate_key(private, public)
     scope.sign(path, private)
+    evidence_key(path, public)
     return path, public
+
+
+def evidence_key(path: Path, public: Path) -> None:
+    """Make the evidence key of the engagement the scope at `path` names, under file custody, as `knight run` makes
+    it before a first call: knightd never makes one, and admission refuses an engagement with none."""
+    verified = scope.verify(path, public, read_only=True)
+    keystore.ensure(verified["engagement"], scope=verified)
 
 
 def unpinned_passkey_scope(folder: Path) -> tuple[Path, Path]:

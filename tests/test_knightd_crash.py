@@ -317,10 +317,12 @@ def test_a_recovered_admit_entry_counts_the_ranks_a_loop_submission_sent_and_adm
         assert store.bump_epoch() == 1
         loop = Submission(sub_id=secrets.token_hex(8), engagement=ENG, run_ids=("r1",), scope_path=str(signed[0]),
                           pub_path=str(signed[1]), batch_path=None, workers=1, per_target=1, client_kind="loop",
-                          payload_sha256=secrets.token_hex(32), admitted_at="2026-11-03T00:00:00+00:00")
-        mine = replace(loop, sub_id=secrets.token_hex(8), client_kind="operator")
+                          payload_sha256=secrets.token_hex(32), admitted_at="2026-11-03T00:00:00+00:00",
+                          ranks_ignored=1)
+        mine = replace(loop, sub_id=secrets.token_hex(8), client_kind="operator", ranks_ignored=0)
         for sub in (loop, mine):
-            # Admission stores no rank on a loop row, and the document keeps the one the loop sent.
+            # Admission stores no rank on a loop row, and the document keeps the one the loop sent sealed; the count
+            # of ranks it ignored goes on the submission, since recovery cannot read a sealed document.
             new = [Row(call_id=(call_id := secrets.token_hex(16)), sub_id=sub.sub_id, idx=n, engagement=ENG, run_id="r1",
                        lane="scout", tool="nmap", rank=None, payload=queue_rows.document(ENG, call_id, c))
                    for n, c in enumerate(calls)]

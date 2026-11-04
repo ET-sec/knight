@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import secrets
 import threading
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -75,6 +76,10 @@ class Done:
 
 
 def test_only_the_commit_thread_writes(monkeypatch):
+    # Each engagement's evidence key is made first, as a foreground run makes it, so no client thread races to make
+    # one and its key entry is not a write the watch below sees.
+    for engagement in ("eng-0", "eng-1", ENGAGEMENT):
+        queue_rows.card(engagement)
     seen: dict[str, set[str]] = {}
 
     def watch(name, real):
@@ -303,15 +308,16 @@ def test_the_chain_readers_take_knightd_entries(service, capsys):
 
 
 def marked(sub: Submission, count: int) -> tuple[list[Row], list[bytes]]:
-    """`count` new rows, each call document holding a mark of its own that nothing else in the queue holds."""
-    marks = [f"wal-mark-{secrets.token_hex(12)}".encode() for _ in range(count)]
-    ids = [secrets.token_hex(16) for _ in marks]
+    """`count` new rows and the bytes each stores: its sealed document, which nothing else in the queue holds. The
+    plaintext never reaches the queue, so the sealed bytes are what the file and its log must lose."""
+    ids = [secrets.token_hex(16) for _ in range(count)]
     out = [Row(call_id=call_id, sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1", lane="recon",
                tool="nmap", rank=i + 1,
                payload=queue_rows.document(sub.engagement, call_id, {"engagement": sub.engagement, "tool": "nmap",
-                                                                     "target": TARGETS[i % 2], "args": [mark.decode()]}))
-           for i, (call_id, mark) in enumerate(zip(ids, marks, strict=True))]
-    return out, marks
+                                                                     "target": TARGETS[i % 2],
+                                                                     "args": [f"wal-mark-{secrets.token_hex(12)}"]}))
+           for i, call_id in enumerate(ids)]
+    return out, [r.payload or b"" for r in out]
 
 
 def on_disk(path) -> bytes:
@@ -337,3 +343,37 @@ def test_a_finished_call_document_leaves_no_copy_in_the_write_ahead_log(service)
     assert on_disk(wal) == b""
     assert not [m for m in marks[:10] if m in on_disk(db)]
     assert all(m in on_disk(db) for m in marks[10:])
+
+
+# --- The commit service reads no sealed document --------------------------------
+
+
+def test_a_recovered_admit_entry_counts_ignored_ranks_from_the_submission():
+    """Failed before its change, as the count was read from the stored documents, which are sealed now and hold no
+    rank the service can read: the submission carries the count admission gave it."""
+    store = SqliteQueue(queuestore.queue_path(), writer=True)
+    try:
+        loop = replace(submission(), client_kind="loop", ranks_ignored=2)
+        mine = replace(submission(), client_kind="operator")
+        for sub in (loop, mine):
+            assert store.enqueue(sub, rows(sub, 3), 1_000) == 3
+    finally:
+        store.close()
+    svc = CommitService()
+    svc.start()
+    try:
+        for sub in (loop, mine):
+            assert svc.submission(sub.sub_id).admit_seq is None
+            svc.recover_admit(sub.sub_id, None)
+    finally:
+        svc.stop()
+    admits = {d["data"]["sub_id"]: d["data"] for d in sched() if d["data"]["op"] == "admit"}
+    assert admits[loop.sub_id]["ranks_ignored"] == 2 and admits[loop.sub_id]["recovered"] is True
+    assert "ranks_ignored" not in admits[mine.sub_id]
+
+
+def test_an_admitted_submission_keeps_the_ranks_admission_ignored(service):
+    sub = replace(submission(), client_kind="loop")
+    assert service.admit(sub, rows(sub, 2), cap=1_000, client={"kind": "loop", "pid": 4243}, ranks_ignored=2).admitted
+    found = service.submission(sub.sub_id)
+    assert found is not None and found.ranks_ignored == 2

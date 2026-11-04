@@ -33,6 +33,15 @@
 7. `knight.toml` `[queue]`, which must be a table knightd can use (`config_invalid`, below).
 8. The engagement's queue cap (`queue_cap`): its unfinished calls and these past `queue_cap()`. The commit service
    checks it again inside the transaction that inserts the rows, so two submissions cannot pass it together.
+9. The engagement's evidence key (`no_evidence_key`): the writer card is read once (records.queue_card), matched to
+   the `evidence_key` entry of the verified chain, and nothing is unwrapped. An engagement with none is refused,
+   naming `knight run --detach` under file custody and `knight evidence migrate` under passphrase custody: knightd
+   never makes a key. Each call document is then sealed for its call id under the payload key the card derives
+   (records.seal_payload), and its row carries the keyed name of the dispatcher's slot key as its target alias
+   (`dispatch._key`, records.queue_alias) and the keyed name of `dedup_identity` as its dedup key
+   (records.queue_dedup), so queue.db holds no call document, target or subject in plaintext. The submission
+   carries the count of ranks admission ignored (`ranks_ignored`), which the commit service cannot read from a
+   sealed document.
 
 The cap is `QUEUE_CAP`, which `knight.toml` `[queue] cap` sets to a whole number from 1 to `QUEUE_CAP_MAX`; an unknown
 key or a value out of range refuses every submission (`config_invalid`), naming the file, as `daemons.context_name`
@@ -67,7 +76,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePath
 from typing import Any
 
-from knight import audit, dispatch, gate, osint, paths, profile, queuestore, run, scope
+from knight import audit, decision, dispatch, gate, keystore, osint, paths, profile, queuestore, records, run, scope
 from knight.commitsvc import CommitService
 from knight.queuestore import Row, Submission
 
@@ -86,6 +95,9 @@ REQUEST_KEYS = {"scope", "pub", "batch", "workers", "per_target", "allow_rootful
 OSINT_SECONDS = 30
 CLASS_NOT_ALLOWED = "class_not_allowed"
 FILE_REFUSED = "file_refused"
+NO_EVIDENCE_KEY = "no_evidence_key"
+# What a call's content hash leaves out, so the same work in the same run has one dedup key whatever its rank.
+NOT_CONTENT = ("rank", "approval", "run_id")
 # The most knightd reads of a scope, its signature, its passkey signature or a public key: 256 KiB (kibibytes). The
 # largest real scope, examples/scope/lab.yaml, is 1,730 bytes, so a scope a hundred times its size still fits.
 SCOPE_FILE_MAX = 256 * 1024
@@ -472,11 +484,55 @@ def submit(request: Any, client: dict[str, Any], commit: CommitService, now: dat
     if unfinished + len(kept) > cap:
         return check.answer([Refusal("queue_cap", f"engagement {engagement} has {unfinished} unfinished calls, and these "
                                      f"{len(kept)} would pass its queue cap of {cap}")])
-    return admit(check, kept, engagement, cap)
+    try:
+        card = records.queue_card(engagement)
+    except records.RecordError as exc:
+        return check.answer([Refusal(NO_EVIDENCE_KEY, no_key_reason(engagement, exc))])
+    return admit(check, kept, engagement, cap, card)
 
 
-def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int) -> dict[str, Any]:
-    """Hand the rows to the commit service, which checks the cap again inside the insert."""
+def no_key_reason(engagement: str, exc: Exception) -> str:
+    """Why a submission for an engagement with no evidence key here is refused, naming what makes the key under the
+    custody kind knight.toml names: `knight run --detach` under file custody, `knight evidence migrate` under
+    passphrase custody, and both when the kind cannot be read. knightd never makes a key itself."""
+    migrate = records.migrate_command(engagement)
+    try:
+        kind: str | None = keystore.configured().kind
+    except keystore.KeystoreError:
+        kind = None
+    if kind == keystore.FileCustody.kind:
+        how = "under file custody, submit with knight run --detach, which makes it first as a run in the foreground does"
+    elif kind == keystore.PassphraseCustody.kind:
+        how = f"under passphrase custody, make it with the operator there: {migrate}"
+    else:
+        how = f"under file custody, submit with knight run --detach; under passphrase custody, run {migrate}"
+    return (f"engagement {engagement} has no evidence key its call documents can be sealed under, and knightd never "
+            f"makes one ({exc}); {how}")
+
+
+def dedup_identity(call: dict[str, Any]) -> dict[str, Any]:
+    """What makes two submissions the same call (design section 5.1): the plan and rank of a call
+    `decision.plan_ref` names; else the nonce of the call's own approval; else its run id and the hash of its
+    document without `NOT_CONTENT`, in canonical JSON. A plan reference of the wrong shape is no plan reference here:
+    the run refuses it."""
+    try:
+        ref = decision.plan_ref(call)
+    except decision.DecisionError:
+        ref = None
+    if ref is not None:
+        return {"plan": ref["sha256"], "rank": ref["rank"]}
+    approval = call.get("approval")
+    if isinstance(approval, dict) and isinstance(approval.get("nonce"), str) and approval["nonce"]:
+        return {"nonce": approval["nonce"]}
+    content = {k: v for k, v in call.items() if k not in NOT_CONTENT}
+    canonical = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return {"run_id": call["run_id"], "content_sha256": hashlib.sha256(canonical).hexdigest()}
+
+
+def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int,
+          card: keystore.WriterCard) -> dict[str, Any]:
+    """Seal each call document under `card` and hand the rows to the commit service, which checks the cap again inside
+    the insert."""
     req: dict[str, Any] = check.request
     sub_id = secrets.token_hex(16)
     profiles: dict[tuple[Any, Any, Any], int] = {}
@@ -485,18 +541,24 @@ def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int) -
     # keeps the rank, which a batch approval matches on.
     operator = check.client.get("kind") == "operator"
     ignored = 0 if operator else sum(1 for call in kept if _rank(call) is not None)
-    rows = [Row(call_id=secrets.token_hex(16), sub_id=sub_id, idx=n, engagement=engagement, run_id=call["run_id"],
-                lane=call["lane"], tool=call["tool"], rank=_rank(call) if operator else None,
-                payload=json.dumps(call, sort_keys=True).encode("utf-8"),
-                # Every new row waits until the pump takes its submission up and hands it to the scheduler.
-                wait_reason=queuestore.BEHIND_SUBMISSION,
-                priority_class=priority_class(call, req, check.client), cost=call_cost(call, profiles))
-            for n, call in enumerate(kept)]
+    rows = []
+    for n, call in enumerate(kept):
+        call_id = secrets.token_hex(16)
+        rows.append(Row(
+            call_id=call_id, sub_id=sub_id, idx=n, engagement=engagement, run_id=call["run_id"], lane=call["lane"],
+            tool=call["tool"], rank=_rank(call) if operator else None,
+            # The document as JSON with sorted keys, sealed for this call: queue.db never holds it in plaintext.
+            payload=records.seal_payload(card, call_id, json.dumps(call, sort_keys=True).encode("utf-8")),
+            # Every new row waits until the pump takes its submission up and hands it to the scheduler.
+            wait_reason=queuestore.BEHIND_SUBMISSION,
+            priority_class=priority_class(call, req, check.client), cost=call_cost(call, profiles),
+            target_alias=records.queue_alias(card, dispatch._key(call)),
+            dedup_key=records.queue_dedup(card, dedup_identity(call))))
     sub = Submission(sub_id=sub_id, engagement=engagement, run_ids=tuple(sorted({r.run_id for r in rows})),
                      scope_path=req["scope"], pub_path=req["pub"], batch_path=req.get("batch"),
                      workers=req.get("workers", dispatch.DEFAULT_WORKERS),
                      per_target=req.get("per_target", dispatch.DEFAULT_PER_TARGET), client_kind=check.client["kind"],
-                     payload_sha256=check.sha, admitted_at="")
+                     payload_sha256=check.sha, admitted_at="", ranks_ignored=ignored)
     answer = check.commit.admit(sub, rows, cap, check.client, ranks_ignored=ignored)
     if not answer.admitted:
         # The commit service wrote the refusal's entry, when it could; nothing more is written here.

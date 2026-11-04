@@ -41,9 +41,14 @@ one transaction (`UPGRADE_1`), and every row keeps its state, lease count and pa
 0. Schema version 3 adds each row's target alias, dedup key and approval expiry and each submission's ignored ranks.
 The writer upgrades a version 1 or 2 file to version 3 in one transaction (`UPGRADE_1`, then `UPGRADE_2`), and every
 row reads the new fields as None and every submission 0. A reader opens versions 1 and 2 as they are, changing
-nothing, and reads their rows the same way. A file of any other version refuses to open. Until the sealed payload store, the rows hold call documents in plaintext, so the writer asks
-Time Machine to leave the folder and the file out of backups each time it opens (`tmutil addexclusion`, or the
-backup exclusion attribute when tmutil cannot); what it could not exclude is in `not_excluded` for the caller.
+nothing, and reads their rows the same way. A file of any other version refuses to open.
+
+A new row's call document is sealed under its engagement's payload key (records.seal_payload) and starts with
+`SEALED_PREFIX`; `check_new` refuses a row whose document does not, so no store takes a document in plaintext. This
+module never seals or opens one. A row an older knightd queued may still hold its document in plaintext, so the
+writer still asks Time Machine to leave the folder and the file out of backups each time it opens (`tmutil
+addexclusion`, or the backup exclusion attribute when tmutil cannot); what it could not exclude is in `not_excluded`
+for the caller.
 
 This module never writes the audit chain and never imports audit.py; the commit service records what the queue did.
 """
@@ -125,7 +130,7 @@ EXPIRY_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 # The states purge takes away: a queued row and a final one. A leased or started row is a worker's and stays.
 PURGED = ("queued", *sorted(FINAL))
 # The first bytes of a call document sealed under its engagement's payload key (records.seal_payload). This module
-# never seals or opens a document; it only names the format's prefix, once.
+# never seals or opens a document; it names the format's prefix, once, and `check_new` refuses a new row without it.
 SEALED_PREFIX = b"KNQP\x01"
 # Rows go in this many at a time, all inside the submission's one transaction.
 CHUNK = 500
@@ -319,6 +324,9 @@ def check_new(submission: Submission, rows: Sequence[Row]) -> None:
             raise QueueError(f"row {n} is not a new row: it is {row.state} with lease count {row.lease_count}")
         if not isinstance(row.payload, bytes):
             raise QueueError(f"row {n} holds no call document")
+        if not row.payload.startswith(SEALED_PREFIX):
+            raise QueueError(f"row {n}: its call document is not sealed under its engagement's payload key, and the "
+                             "queue takes no document in plaintext")
         if not (isinstance(row.priority_class, str) and row.priority_class in PRIORITY_CLASSES):
             raise QueueError(f"row {n}: class {row.priority_class!r} is not one of {', '.join(PRIORITY_CLASSES)}")
         if type(row.cost) is not int or row.cost < 0:

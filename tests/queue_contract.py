@@ -447,6 +447,24 @@ class QueueContract:
             (None, None, None), ("0123456789abcdef" * 4, "f" * 64, "2026-02-28T00:00:00Z")), strict=True)]
         assert store.enqueue(sub, good, cap=100) == 2
 
+    def test_a_row_whose_call_document_is_not_sealed_is_refused(self) -> None:
+        """Failed before its change, as a store took a document in plaintext."""
+        store = self.make()
+        sealed = queue_rows.document(ENGAGEMENT, "a" * 32, {"idx": 0})
+        unsealed = (b'{"idx":0}', b"", queuestore.SEALED_PREFIX[:-1] + sealed[len(queuestore.SEALED_PREFIX):],
+                    b"knqp\x01" + sealed[len(queuestore.SEALED_PREFIX):], b"\x00" + sealed)
+        for bad in unsealed:
+            sub = submission()
+            new = rows(sub, 2)
+            # Built by hand on purpose, past tests/test_queue_rows.py's check: this is the document a store refuses.
+            new[1] = replace(new[1], **{"payload": bad})
+            with pytest.raises(QueueError, match="not sealed"):
+                store.enqueue(sub, new, cap=100)
+            assert store.submission(sub.sub_id) is None, bad
+        assert store.rows() == []
+        sub = submission()
+        assert store.enqueue(sub, rows(sub, 2), cap=100) == 2
+
     def test_purge_takes_the_engagements_queued_and_final_rows_and_names_the_leased_and_started_ones(self) -> None:
         store = self.make()
         first, a = self.admitted(store, 3 + len(FINAL))

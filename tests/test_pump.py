@@ -28,7 +28,8 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, audit, commitsvc, control, credential, dispatch, failure, knightd, observe, osint, passkey, paths, pump, queuestore, run, sched, scope
+from knight import admission, audit, commitsvc, control, credential, dispatch, failure, keystore, knightd, observe, osint, passkey, paths, pump, queuestore, run, sched, scope
+from knight import records as knight_records
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -843,6 +844,8 @@ def test_a_renewal_recheck_that_would_write_passkey_state_writes_nothing(monkeyp
     # The foreground verify pins the scope's approvers, so knightd admits it and the pump sets it up.
     scope.verify(*signed)
     assert passkey.pinned(ENG) is not None
+    # That run makes the evidence key too, so admission can seal the call.
+    kf.evidence_key(*signed)
     seen: list[str] = []
 
     def renewal(calls, verified, pub, *, recheck, **more):
@@ -948,7 +951,7 @@ def test_a_finish_that_raises_once_settles_its_row_and_holds_dispatch_failed(mon
 
 
 def _signed_for(folder: Path, engagement: str) -> tuple[Path, Path]:
-    """The lab scope for `engagement`, signed with a throwaway key made in `folder`."""
+    """The lab scope for `engagement`, signed with a throwaway key made in `folder`, and its evidence key made."""
     folder.mkdir()
     path = folder / "lab.yaml"
     path.write_text(kf.EXAMPLE.read_text(encoding="utf-8").replace(f"engagement: {ENG}", f"engagement: {engagement}"),
@@ -956,6 +959,7 @@ def _signed_for(folder: Path, engagement: str) -> tuple[Path, Path]:
     private, public = folder / "op.key", folder / "op.pub"
     scope.generate_key(private, public)
     scope.sign(path, private)
+    kf.evidence_key(path, public)
     return path, public
 
 
@@ -2510,3 +2514,39 @@ def test_the_pump_is_alive_only_while_its_thread_runs():
     finally:
         runner.stop()
     assert runner.alive is False
+
+
+# --- The pump opens each sealed document in memory only ------------------------
+
+
+def test_a_document_that_does_not_open_holds_the_engagement_and_runs_nothing(monkeypatch, signed, capsys):
+    """Failed before its change, as the pump read the stored document as plaintext and ran every call. The card goes
+    after admission: the pump holds the engagement payload_unreadable, names the call in knightd's log, runs nothing
+    and keeps every row queued and sealed; with the card back, continue takes the calls up as after any pump hold."""
+    starts = stub(monkeypatch, Starts())
+    card = keystore.writer_card(ENG)
+    path = knight_records.keys_dir(ENG) / keystore.CARD
+    with kf.running() as daemon:
+        assert _operator("pause")["refused"] == []
+        admitted = submitted(signed, kf.calls(3), workers=1)["admitted"]
+        kept = path.read_bytes()
+        path.unlink()
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(lambda: daemon.holds.reason(ENG) == "payload_unreadable" or starts.count > 0,
+                 what="the pump to hold the engagement")
+        time.sleep(0.3)
+        assert starts.count == 0, starts.ids()
+        assert daemon.holds.reason(ENG) == pump.PAYLOAD_UNREADABLE == "payload_unreadable"
+        rows = by_id(stored())
+        assert [rows[i].state for i in admitted] == ["queued"] * 3
+        for call_id in admitted:
+            blob = rows[call_id].payload
+            assert blob is not None and blob.startswith(queuestore.SEALED_PREFIX) and b"lab.test" not in blob
+            assert json.loads(knight_records.open_payload(card, call_id, blob))["engagement"] == ENG
+        err = capsys.readouterr().err
+        assert f"({pump.PAYLOAD_UNREADABLE})" in err and admitted[0] in err and "lab.test" not in err, err
+        assert audit.CALL_STARTED not in kinds()
+        paths.write_private(path, kept)
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(finished(daemon, 3), what="the three calls to run once the card is back")
+    assert sorted(starts.ids()) == sorted(admitted)

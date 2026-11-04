@@ -93,9 +93,17 @@ the rows it had leased, and holds the engagement (`dispatch_failed`) so it is no
 continues it. A file admission would refuse now (`file_refused`), a scope that no longer verifies, a scope that needs
 passkey state written (which knightd never writes; `knight scope verify` in the foreground does), or a batch approval or
 prover that cannot be had, a batch approval missing from its path included, holds the engagement too (`file_refused`,
-`scope_invalid`, `scope_unrecorded`, `setup_failed`), with every row left queued. These holds live in memory and are
-named in run/knightd.log; knight status, which reads only files, does not show them. Continue lets them go as it lets a
-pause go.
+`scope_invalid`, `scope_unrecorded`, `setup_failed`), with every row left queued.
+
+Each row's call document is sealed in queue.db under the engagement's payload key (records.seal_payload). The pump
+reads the engagement's card once per batch (records.queue_card) and opens each document in memory
+(records.open_payload); the scheduler and the dispatcher are handed the plaintext in memory alone, and the pump
+itself writes none of it. A card that cannot be read, or a document that does not open as a call, holds the
+engagement `payload_unreadable`, names the call id in run/knightd.log and runs nothing of the batch, every row left
+queued and sealed.
+
+These holds live in memory and are named in run/knightd.log; knight status, which reads only files, does not show
+them. Continue lets them go as it lets a pause go.
 
 Each call a worker takes is bound to that worker's thread (`observe.bind`, with its queue call id and its
 engagement) once its lease is in, and unbound (`observe.unbind`) once its result lands, whatever the result: a call
@@ -126,7 +134,7 @@ from pathlib import Path
 from typing import Any
 
 from knight import (admission, audit, authorize, batch, commitsvc, control, dispatch, failure, observe, osint, queuestore,
-                    run, sched, scope)
+                    records, run, sched, scope)
 from knight.output import terminal as t
 from knight.queuestore import Row, Submission
 
@@ -147,6 +155,8 @@ HALTED = "halted"
 INJECTION_SUSPECTED = "injection_suspected"
 # A decision of the scheduler's could not be recorded, so nothing of the engagement starts (sched.py).
 SCHED_UNWRITTEN = "sched_unwritten"
+# A queued call document did not open under the engagement's payload key, or the card was not there to open it.
+PAYLOAD_UNREADABLE = "payload_unreadable"
 
 
 class PumpError(Exception):
@@ -360,6 +370,28 @@ class Pump:
         self._warn(f"{why}; engagement {sub.engagement} is held, its calls stay queued, and knight continue takes it "
                    "up again")
 
+    def _open(self, sub: Submission, rows: list[Row]) -> list[tuple[bytes, dict[str, Any]]] | None:
+        """Each row's call document, opened in memory with the engagement's card (records.queue_card), read once for
+        the batch, and the call it holds. When the card cannot be read or a document does not open as a call, the
+        engagement is held `payload_unreadable`, run/knightd.log names the call, and None is returned: every row stays
+        queued and sealed, and continue takes the submission up again."""
+        call_id = rows[0].call_id
+        try:
+            card = records.queue_card(sub.engagement)
+            out: list[tuple[bytes, dict[str, Any]]] = []
+            for row in rows:
+                call_id = row.call_id
+                plain = records.open_payload(card, row.call_id, row.payload or b"")
+                call = json.loads(plain)
+                if not isinstance(call, dict):
+                    raise ValueError("it holds no JSON object")
+                out.append((plain, call))
+        except (records.RecordError, ValueError) as exc:
+            self._hold(sub, PAYLOAD_UNREADABLE, f"submission {sub.sub_id} cannot start ({PAYLOAD_UNREADABLE}): the "
+                       f"queued document of call {call_id} cannot be opened: {exc}")
+            return None
+        return out
+
     def run_submission(self, sub: Submission) -> None:
         """Run the submission's queued calls through the dispatcher under the scheduler, leasing and finishing each row
         it takes."""
@@ -371,7 +403,12 @@ class Pump:
             return
         verified, batch_doc, prover = found
         scope_path, pub = Path(sub.scope_path), Path(sub.pub_path)
-        calls = [json.loads(r.payload or b"null") for r in rows]
+        opened = self._open(sub, rows)
+        if opened is None:
+            return
+        # The scheduler is handed each row with its document in plaintext, in memory only; queue.db keeps it sealed.
+        rows = [dataclasses.replace(r, payload=plain) for r, (plain, _) in zip(rows, opened, strict=True)]
+        calls = [call for _, call in opened]
         ids = [r.call_id for r in rows]
         lock = threading.Lock()
         taken: set[int] = set()

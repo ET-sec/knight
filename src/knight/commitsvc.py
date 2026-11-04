@@ -130,9 +130,12 @@ def _frame_sha(frame: schedjournal.Frame) -> str:
 
 
 def _ranked(payload: bytes | None) -> bool:
-    """True when the stored call document holds a rank admission would read, by admission's own rule."""
+    """True when a call document an older knightd stored in plaintext holds a rank admission would read, by admission's
+    own rule. A sealed document is never read here: the count of a submission admitted sealed is on the submission."""
     from knight import admission  # admission imports this module
 
+    if payload is None or payload.startswith(queuestore.SEALED_PREFIX):
+        return False
     try:
         call = json.loads(payload) if payload is not None else None
     except ValueError:
@@ -276,7 +279,8 @@ class CommitService:
               ranks_ignored: int = 0) -> Answer:
         """Insert the submission and its rows, append its admit entry, then record that entry's sequence. A
         `ranks_ignored` above 0, the ranks admission ignored as a client other than the operator sent them, goes in
-        the admit entry."""
+        the admit entry, and the submission keeps it, so a restart that records the entry (`recover_admit`) reads it
+        there and not from the sealed documents."""
         who = check_client(client)
         if type(ranks_ignored) is not int or ranks_ignored < 0:
             raise CommitError(f"the count of ranks ignored {ranks_ignored!r} is not a whole number")
@@ -284,7 +288,7 @@ class CommitService:
 
         def admit() -> Answer:
             store = self._held()
-            sub = replace(submission, admitted_at=self._clock().isoformat())
+            sub = replace(submission, admitted_at=self._clock().isoformat(), ranks_ignored=ranks_ignored)
             count = len(rows)
             base = {"count": count, "payload_sha256": sub.payload_sha256, "client": who}
             if store.enqueue(sub, rows, cap) is None:
@@ -423,7 +427,7 @@ class CommitService:
     def recover_admit(self, sub_id: str, seq: int | None) -> int:
         """Record the admit entry of a submission whose `admit_seq` was never set: the entry at `seq` when the chain
         holds one for it, or else a new one marked recovered, written now, which counts the ranks admission ignored as
-        `admit` does. Return the entry's sequence."""
+        `admit` does, from the submission. Return the entry's sequence."""
 
         def recover() -> int:
             store = self._held()
@@ -435,8 +439,11 @@ class CommitService:
             found = seq
             if found is None:
                 rows = [r for r in store.rows(sub.engagement) if r.sub_id == sub_id]
-                # The count of ranks ignored, as admission gave it (admission.admit), read from the stored documents.
-                ignored = 0 if sub.client_kind == "operator" else sum(1 for r in rows if _ranked(r.payload))
+                # The count of ranks ignored, as admission gave it (admission.admit): the submission keeps it, as the
+                # documents are sealed. A submission an older knightd queued keeps 0 and its documents in plaintext,
+                # so their ranks are counted from them (`_ranked`).
+                legacy = 0 if sub.client_kind == "operator" else sum(1 for r in rows if _ranked(r.payload))
+                ignored = sub.ranks_ignored + legacy
                 found = self._append(sub.engagement, {
                     "op": "admit", "sub_id": sub_id, "count": len(rows), "payload_sha256": sub.payload_sha256,
                     "client": self._me(), "submitted_by": sub.client_kind, "recovered": True,
