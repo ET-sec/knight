@@ -1,4 +1,6 @@
-"""The control stream the harness sends the in-image wrapper on its stdin: one header, then heartbeats.
+"""The control stream the harness is to send the in-image wrapper on its stdin: one header, then heartbeats.
+
+This module writes the header only. Nothing in the harness sends the stream or its heartbeats yet.
 
 The vectors under tests/fixtures/wrapper/ are this format's one source, and the wrapper's Go reader
 (wrapper/control/control.go) reads the same bytes. Every integer is unsigned, fixed width and big endian.
@@ -6,14 +8,16 @@ The vectors under tests/fixtures/wrapper/ are this format's one source, and the 
 Layout, field by field, in the order the wrapper checks it:
   - 4 bytes  magic b"KNC1".
   - 8 bytes  the deadline: Unix time in milliseconds after which the wrapper kills the tool, 1 to MAX_DEADLINE_MS.
-  - 2 bytes  the tool's path length, 1 to MAX_PATH; then the path, absolute, UTF-8, with no NUL byte.
+  - 2 bytes  the tool's path length, 1 to MAX_PATH; then the path, absolute, with no NUL byte. The harness
+             writes it as 8-bit Unicode Transformation Format (UTF-8); the wrapper does not check that.
   - 2 bytes  the argument count, at most MAX_ARGS; then each argument as a 4 byte length of at most MAX_ARG
-             and its UTF-8 bytes, with no NUL byte. The path is the tool's argv[0]; these follow it.
+             and its bytes, with no NUL byte, written as UTF-8 and not checked as such by the wrapper. The path
+             is the tool's argv[0]; these follow it.
   - 1 byte   the member count, MEMBERS: the one member the wrapper fills from the tool's stdout.
   - then each member: a 1 byte name length and the name, by the frame format's name rule (frames.NAME_RE,
     1 to frames.MAX_NAME bytes), and an 8 byte cap, 1 to MAX_CAP.
 
-After the header every byte is HEARTBEAT. The harness sends one every INTERVAL_SECONDS, and the wrapper
+After the header every byte is HEARTBEAT. The harness is to send one every INTERVAL_SECONDS, and the wrapper
 kills the tool when none has come for LOSS_WINDOW_SECONDS or the stream ends, so a harness that dies takes
 its tool with it. The wrapper refuses a header for one reason code from REASONS: "header" for a bad magic,
 "truncated" for a stream cut inside the header, "heartbeat" for a byte after it that is not a heartbeat, and

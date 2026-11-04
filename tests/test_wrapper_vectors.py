@@ -3,7 +3,7 @@
 tests/fixtures/frames/ and its manifest.json are the frame format's one source (src/knight/frames.py). The Go
 test in wrapper/frames/frames_test.go reads each vector through that manifest, and names each one once in its
 goldenRows table, as tests/test_frames.py names them in VECTORS. This test holds the table to the manifest and
-the folder, so a vector added without a Go row fails here, in the Python suite, as well as in the Go job.
+the folder, so a vector added without a Go row fails here, in the Python suite, as well as in the Go steps of the repo-checks job.
 """
 
 from __future__ import annotations

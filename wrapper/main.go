@@ -1,12 +1,16 @@
-// Command wrapper is the in-image wrapper: the first process in the container of a tool whose profile declares
-// output. It makes itself undumpable, reads the control header from stdin within the loss window, runs the
-// tool the header names under supervision (package supervise), and writes the tool's stdout to its own stdout
-// as frames (package frames): a header that declares the member, the member when the tool's output was read
-// whole and within its cap, and a final frame whose status is the wrapper's own exit code.
+// Command wrapper is the in-image wrapper. It is to run as the first process in the container of a tool whose
+// profile declares output; no image carries it yet, and the harness sends it no control stream yet. It makes
+// itself undumpable, reads the control header from stdin within the loss window, runs the tool the header names
+// under supervision (package supervise), and writes the tool's stdout to its own stdout as frames (package
+// frames): a header that declares the member, the member when the tool's output was read whole and within its
+// cap, and a final frame whose status is the wrapper's own exit code.
 //
-// Exit codes: 125 when the wrapper cannot prepare itself or the control header is refused or never arrives,
-// with no frame written; 126 and 127 when the tool cannot run or is not there; otherwise the tool's exit
-// status, or 128 plus the signal that ended it. It opens no network socket and reads no file.
+// Exit codes: 125 with no frame when the wrapper cannot prepare itself or the control header is refused or never
+// arrives, and 125 with a final frame when it cannot make the tool's pipes; 126 and 127 when the tool cannot run
+// or is not there; 137, with the member withheld, when the deadline had passed before the tool could start or the
+// tool was killed for any cause (the deadline, a lost heartbeat or control stream, output over its cap, a
+// forwarded SIGTERM, or stdout still held after the grace); otherwise the tool's exit status, or 128 plus the
+// signal that ended it. It opens no network socket and reads no file.
 package main
 
 import (

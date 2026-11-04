@@ -118,7 +118,7 @@ func TestAFailedPrepareExits125BeforeTheHeaderIsRead(t *testing.T) {
 	}
 }
 
-func TestAToolsOutputIsWrittenAsFramesThePythonReaderAccepts(t *testing.T) {
+func TestAToolsOutputIsWrittenAsFramesTheReaderAccepts(t *testing.T) {
 	prepared(t, nil)
 	head := header("/bin/sh", []string{"-c", "echo hi; exit 3"}, time.Now().Add(time.Minute), "out", 1024)
 	var out, errs bytes.Buffer
@@ -153,7 +153,7 @@ func TestADroppedMemberIsDeclaredAndNeverSent(t *testing.T) {
 	_, err := frames.Read(bytes.NewReader(stream), map[string]uint64{"out": 1024}, func(frames.Member) error { return nil })
 	var fe *frames.Error
 	if !errors.As(err, &fe) || fe.Reason != "count" {
-		t.Fatalf("want the Python reader's count refusal for a member never sent, got %v", err)
+		t.Fatalf("want the reader's count refusal for a member never sent, got %v", err)
 	}
 }
 

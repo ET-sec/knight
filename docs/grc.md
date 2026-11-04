@@ -79,7 +79,7 @@ The roles below come from [architecture.md sections 5 and 17](architecture.md#5-
 | Proposal | A pull request against `policy/`, `catalog/` or any other path. A new tool enters the catalog as `status: proposed`, which the gate refuses until it has a tool profile, a policy test and a lab fixture | [maintenance.md](maintenance.md), "Swapping or adding a tool" |
 | Required checks | Five<!--fact:required_checks--> CI jobs must pass: `policy`, `repo-checks`, `secrets`, `workflow-audit` and `lab` | [.github/workflows/ci.yml](../.github/workflows/ci.yml) |
 | Coverage | Every gate rule and every refusal reason has a test, and CI fails if any line of the gate is uncovered | `policy` job, `--coverage --threshold 100` |
-| Review | CODEOWNERS names the maintainer on `policy/`, `catalog/`, `.github/` and the security checklist | [.github/CODEOWNERS](../.github/CODEOWNERS) |
+| Review | CODEOWNERS names the maintainer on `policy/`, `catalog/`, `.github/`, `wrapper/` and the security checklist | [.github/CODEOWNERS](../.github/CODEOWNERS) |
 | Protected `main` | The branch ruleset blocks deletion and force pushes, requires linear history and requires the five<!--fact:required_checks--> checks. It does not require owner review; that review is manual ([security-checklist.md](security-checklist.md), section 8) | Repository ruleset `protect-main` |
 | Merge | By rebase, so `main` stays linear | [CONTRIBUTING.md](../CONTRIBUTING.md) |
 

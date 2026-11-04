@@ -79,7 +79,7 @@ type Body struct {
 }
 
 // exact fills buf from r. An end of stream before buf is full is an Error with reason; any other read
-// error is returned as it is, since it is a broken stream and not a broken format.
+// error is returned as it is, since the stream itself failed before the format could be checked.
 func exact(r io.Reader, buf []byte, reason string) error {
 	n, err := io.ReadFull(r, buf)
 	if err == nil {
@@ -91,7 +91,8 @@ func exact(r io.Reader, buf []byte, reason string) error {
 	return err
 }
 
-// repr quotes ASCII bytes the way Python's repr does, so a message reads as the Python reader's.
+// repr quotes American Standard Code for Information Interchange (ASCII) bytes the way Python's repr does, so
+// a message reads as the Python reader's.
 func repr(prefix string, b []byte) string {
 	quote := byte('\'')
 	if bytes.IndexByte(b, '\'') >= 0 && bytes.IndexByte(b, '"') < 0 {
@@ -393,7 +394,7 @@ type Declared struct {
 // WriteDeclared writes a header that declares every entry of declared in order, one member frame per body in
 // order, and the final frame with status and the count of bodies sent. A declared member with no body is never
 // sent, so a reader refuses the stream with "count"; the wrapper writes that when it holds no output to send.
-// It refuses, before it writes a byte, a stream the reader would refuse for any other reason: a declared count
+// It refuses, before it writes a byte, what the reader would refuse without its manifest: a declared count
 // outside 1 to MaxMembers, a bad or repeated name, a body that was not declared, sent twice, empty or over its cap.
 func WriteDeclared(w io.Writer, declared []Declared, members []Body, status int32) error {
 	if len(declared) < 1 || len(declared) > MaxMembers {
