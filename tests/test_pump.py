@@ -1348,3 +1348,200 @@ def test_two_batches_pausing_at_once_neither_parks_the_other():
     assert runner._paused_beside(ENG, c)
     runner.sync_held()
     assert runner.sched._parked == frozenset({c})
+
+
+# --- A decoy stop holds its lane until knight continue (owner decision) ---
+
+
+def _hidden_until(monkeypatch, daemon, shown: set[str], let_go: threading.Event) -> None:
+    """Keeps the pump from taking up any submission whose id is not in `shown` until `let_go` is set."""
+    real = daemon.commit.queued_submissions
+    monkeypatch.setattr(daemon.commit, "queued_submissions",
+                        lambda: real() if let_go.is_set() else [s for s in real() if s in shown])
+
+
+def _stop_scout(monkeypatch, signed, daemon, starts: Starts) -> None:
+    """A batch of its own reaches a decoy in the scout lane and ends."""
+    submitted(signed, [call("lure.lab.test", rank=1)], workers=1)
+    wait_for(lambda: "lane_stopped" in kinds(), seconds=10, what="the lane stop")
+    wait_for(lambda: daemon.pump.running is None, seconds=10, what="the decoy's batch to end")
+
+
+def _scout_and_web(signed, daemon, name: str, count: int) -> list[str]:
+    """A submission of one scout call and one web call, run to its end; its call ids."""
+    found = submitted(signed, [call(f"{name}0.lab.test", rank=1), call(f"{name}w.lab.test", rank=2, lane="web")],
+                      workers=1)["admitted"]
+    wait_for(finished(daemon, count), seconds=10, what=f"submission {name}")
+    return found
+
+
+def test_a_batch_taken_up_before_a_lane_stop_but_still_in_setup_refuses_the_lane(monkeypatch, signed):
+    """Failed before: batch B is taken up and still verifying its
+    scope when batch A of the same engagement reaches a decoy, and A ends before B registers. The lane is held, so b0
+    never starts and is refused for the lane. Failed before its change: b0 ran, at a seq after the lane_stopped
+    entry."""
+    kf.scheduler_slots(3)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: ["c1"])
+    starts = stub(monkeypatch, Sequenced(decoys=("lure.lab.test",)))
+    gate = threading.Event()
+    in_setup = threading.Event()
+    calls_seen: list[str] = []
+    with kf.running() as daemon:
+        real = daemon.pump._setup
+
+        def setup(sub: queuestore.Submission) -> Any:
+            calls_seen.append(sub.sub_id)
+            if len(calls_seen) == 1:
+                in_setup.set()
+                assert gate.wait(20)
+            return real(sub)
+
+        monkeypatch.setattr(daemon.pump, "_setup", setup)
+        b = submitted(signed, [call("b0.lab.test", rank=1)], workers=1)["admitted"]
+        assert in_setup.wait(10)
+        submitted(signed, [call("lure.lab.test", rank=1)], workers=1)
+        wait_for(lambda: "lane_stopped" in kinds(), seconds=10, what="the lane stop")
+        wait_for(lambda: len(daemon.pump._batches) == 1, seconds=10, what="A to end")
+        gate.set()
+        wait_for(finished(daemon, 2), seconds=10, what="every call")
+    stop = _lane_stop_seq()
+    late = [(target, seq) for target, seq in starts.at if seq >= stop]
+    rows = by_id(stored())
+    assert late == [] and rows[b[0]].state == "refused", (late, rows[b[0]].state)
+
+
+def test_a_submission_admitted_before_a_lane_stop_and_taken_up_after_its_batch_ends_refuses_the_lane(
+        monkeypatch, signed):
+    """(f) of the owner decision, admitted before and taken up after: B is admitted while A runs and before A reaches
+    a decoy, and is taken up only once A has ended. Its scout call is refused for the lane and its web call runs.
+    Failed before its change: b0 ran with the lane open."""
+    kf.scheduler_slots(3)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: ["c1"])
+    starts = stub(monkeypatch, Sequenced(gated=("lure.lab.test",), decoys=("lure.lab.test",)))
+    let_go = threading.Event()
+    with kf.running() as daemon:
+        shown: set[str] = set()
+        _hidden_until(monkeypatch, daemon, shown, let_go)
+        a = submitted(signed, [call("lure.lab.test", rank=1)], workers=1)["admitted"]
+        shown.add(by_id(stored())[a[0]].sub_id)
+        wait_for(lambda: "lure.lab.test" in starts.targets(), seconds=10, what="the decoy call")
+        b = submitted(signed, [call("b0.lab.test", rank=1), call("w0.lab.test", rank=2, lane="web")],
+                      workers=1)["admitted"]
+        starts.open()
+        wait_for(lambda: "lane_stopped" in kinds(), seconds=10, what="the lane stop")
+        wait_for(lambda: daemon.pump.running is None, seconds=10, what="A to end")
+        let_go.set()
+        wait_for(finished(daemon, 3), seconds=10, what="every call")
+    rows = by_id(stored())
+    assert starts.targets() == ["lure.lab.test", "w0.lab.test"]
+    assert [rows[i].state for i in b] == ["refused", "done"]
+
+
+def test_a_submission_admitted_after_a_lane_stop_is_refused_the_lane_while_the_engagement_runs_on(
+        monkeypatch, signed, capsys):
+    """(d) and (e) of the owner decision, admitted after the stop: once every batch has ended, a submission admitted
+    later still has its scout call refused for the lane, and its web call runs. knight status, with knightd down,
+    names the held lane with reason decoy_stop. Failed before its change: b0 ran with the lane open."""
+    kf.scheduler_slots(3)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: ["c1"])
+    starts = stub(monkeypatch, Sequenced(decoys=("lure.lab.test",)))
+    with kf.running() as daemon:
+        _stop_scout(monkeypatch, signed, daemon, starts)
+        b = _scout_and_web(signed, daemon, "b", 3)
+    rows = by_id(stored())
+    assert starts.targets() == ["lure.lab.test", "bw.lab.test"]
+    assert [rows[i].state for i in b] == ["refused", "done"]
+    from knight import cli
+    capsys.readouterr()
+    assert cli.main(["status"]) == 0
+    assert f"  lanes held: scout ({control.DECOY_STOP})" in capsys.readouterr().out.splitlines()
+
+
+def test_a_lane_stop_is_held_again_from_the_chain_after_a_restart_of_knightd(monkeypatch, signed):
+    """(b) of the owner decision: the lane_stopped entry, with no continue after it, holds the lane in the next
+    knightd though its lane flag is gone, and the flag is written again."""
+    kf.scheduler_slots(3)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: ["c1"])
+    starts = stub(monkeypatch, Sequenced(decoys=("lure.lab.test",)))
+    with kf.running() as daemon:
+        _stop_scout(monkeypatch, signed, daemon, starts)
+    assert control.read_lanes(ENG).keys() == {"scout"}
+    control.lane_path(ENG).unlink()
+    with kf.running() as daemon:
+        b = _scout_and_web(signed, daemon, "b", 3)
+    rows = by_id(stored())
+    assert starts.targets() == ["lure.lab.test", "bw.lab.test"]
+    assert [rows[i].state for i in b] == ["refused", "done"]
+    assert control.read_lanes(ENG).keys() == {"scout"}
+
+
+def test_a_lane_stop_whose_entry_was_never_written_is_held_after_a_restart_by_its_lane_flag(monkeypatch, signed):
+    """(a) and (b) of the owner decision: the lane is held, and its flag written, when the batch tells the pump,
+    before the sweep and the lane_stopped entry. A knightd that dies before the entry leaves the flag, which holds the
+    lane in the next one."""
+    kf.scheduler_slots(3)
+    flagged: list[dict[str, str]] = []
+    monkeypatch.setattr(audit, "stop_containers",
+                        lambda engagement, lane=None: flagged.append(control.read_lanes(engagement)) or ["c1"])
+    real = audit.append
+
+    def append(engagement: str, kind: str, *args: Any, **kwargs: Any) -> Any:
+        if kind == "lane_stopped":
+            raise audit.AuditError("drill: knightd died before the entry")
+        return real(engagement, kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", append)
+    starts = stub(monkeypatch, Sequenced(decoys=("lure.lab.test",)))
+    with kf.running() as daemon:
+        submitted(signed, [call("lure.lab.test", rank=1)], workers=1)
+        wait_for(lambda: daemon.pump.running is None and finished(daemon, 1)(), seconds=10, what="the decoy's batch")
+    monkeypatch.setattr(audit, "append", real)
+    assert [list(f) for f in flagged] == [["scout"]]
+    assert "lane_stopped" not in kinds()
+    with kf.running() as daemon:
+        b = _scout_and_web(signed, daemon, "b", 3)
+    rows = by_id(stored())
+    assert starts.targets() == ["lure.lab.test", "bw.lab.test"]
+    assert [rows[i].state for i in b] == ["refused", "done"]
+
+
+def test_the_operators_continue_reopens_a_held_lane_and_its_entry_names_the_lane(monkeypatch, signed):
+    """(c) of the owner decision: only the operator's continue reopens the lane. Its sched continue entry names the
+    lanes it reopened, the lane flag is gone, and a scout call then runs; a knightd started after it holds nothing."""
+    kf.scheduler_slots(3)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: ["c1"])
+    starts = stub(monkeypatch, Sequenced(decoys=("lure.lab.test",)))
+    with kf.running() as daemon:
+        _stop_scout(monkeypatch, signed, daemon, starts)
+        b = _scout_and_web(signed, daemon, "b", 3)
+        answer = _operator("continue", presence="terminal")
+        assert answer["refused"] == [] and answer["lanes"] == ["scout"]
+        assert not control.lane_path(ENG).exists() and daemon.pump.lanes.held(ENG, "scout") is None
+        c = _scout_and_web(signed, daemon, "c", 5)
+    (cont,) = [e["data"] for e in audit.entries(ENG) if e["kind"] == commitsvc.SCHED and e["data"]["op"] == "continue"]
+    assert cont["lanes"] == "scout" and cont["client"]["kind"] == "operator"
+    with kf.running() as daemon:
+        d = submitted(signed, [call("d0.lab.test", rank=1)], workers=1)["admitted"]
+        wait_for(finished(daemon, 6), seconds=10, what="submission d")
+    rows = by_id(stored())
+    assert [rows[i].state for i in b + c + d] == ["refused", "done", "done", "done", "done"]
+
+
+def test_a_loop_tokens_continue_is_refused_and_the_lane_stays_held(monkeypatch, signed):
+    """(c) of the owner decision: a continue from a loop token is refused verb_not_allowed, and writes nothing; the
+    lane stays held, so the next scout call is refused."""
+    kf.scheduler_slots(3)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: ["c1"])
+    starts = stub(monkeypatch, Sequenced(decoys=("lure.lab.test",)))
+    with kf.running() as daemon:
+        _stop_scout(monkeypatch, signed, daemon, starts)
+        loop = daemon.tokens.issue("loop")
+        before = len(audit.entries(ENG))
+        answer = kf.ask({"verb": "continue", "token": loop, "engagement": ENG, "presence": "terminal"},
+                        kf.control_path())
+        assert [r["reason_code"] for r in answer["refused"]] == ["verb_not_allowed"]
+        assert len(audit.entries(ENG)) == before
+        b = _scout_and_web(signed, daemon, "b", 3)
+    assert control.read_lanes(ENG).keys() == {"scout"}
+    rows = by_id(stored())
+    assert [rows[i].state for i in b] == ["refused", "done"]

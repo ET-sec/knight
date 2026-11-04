@@ -25,13 +25,21 @@ first, then the frame, then the token, the verb and presence (`Tokens.check`). T
   then hand the entry to the commit service, so the answer never waits on the chain, the commit service or the
   intake. When the flag cannot be written, the engagement is still held, in memory only, the pause is refused
   `flag_unwritten`, and a line in run/knightd.log names the hold, since knight status reads only the flags.
+- The lanes a decoy stopped (`LaneHolds`): the pump holds a lane when a batch reaches a decoy in it, before the
+  sweep and the `lane_stopped` entry, in memory and in `$KNIGHT_HOME/lanestop/<engagement>.json` (`lane_path`),
+  `{"lanes": {lane: why}}`, written as a pause flag is. A knightd reads an engagement's held lanes from that flag and
+  from its chain, each `lane_stopped` entry with no operator continue after it, at start for every engagement with
+  unfinished rows or a lane flag, and before any batch of it runs. Only continue reopens them. `knight status` names
+  each held lane with reason `decoy_stop`.
 - `continue`, for the operator present at the terminal: refused while the engagement is halted (a halt is lifted by
   `knight resume` alone) or while its chain does not verify (`knight audit repair` mends it). An engagement whose
   restart could not settle what the last knightd left (`chain_broken`, `reconcile_failed`, knightd.py) has that
   restart run again first, and the continue is refused with its reason while it still fails. Otherwise the
-  continue is recorded first, `sched` `{"op": "continue", "client", "presence"}`, then the flag is cleared and the
-  hold released, so no call starts because of a continue the chain does not hold. A pause that lands while the
-  continue is being recorded keeps the engagement paused.
+  continue is recorded first, `sched` `{"op": "continue", "client", "presence"}`, with `lanes`, the held lanes it
+  reopens joined by commas, when there are any, then the flag is cleared, the lanes reopened and the hold released,
+  so no call starts because of a continue the chain does not hold. An engagement with a held lane and no pause can
+  be continued too. A pause that lands while the continue is being recorded keeps the engagement paused, and a lane
+  held after the continue read the lanes stays held.
 - `submit` is refused `wrong_socket`, since it belongs to the intake. A loop or a viewer can neither pause nor
   continue, and `escalate`, `dlq_retry` and `cancel` are only answered: `Tokens.check` refuses them before anything
   here runs.
@@ -73,6 +81,13 @@ UNREADABLE = "flag_unreadable"
 FLAG_KEYS = {"reason", "client", "pid", "time", "nonce"}
 FLAG_MAX = 64 * 1024
 NONCE = re.compile(r"[0-9a-f]{32}")
+# The lanes a decoy stopped under knightd, one flag per engagement (`lane_path`), held until knight continue.
+LANE_FOLDER = "lanestop"
+# The reason a held lane carries. Slice 2.5 raises an alert of the same code for it: reserved here, raised by nothing
+# yet.
+DECOY_STOP = "decoy_stop"
+# A lane name a lane flag and a continue entry hold: a catalog folder name.
+LANE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
 class ControlError(Exception):
@@ -186,6 +201,149 @@ def clear_pause(engagement: str) -> bool:
     return True
 
 
+def lane_path(engagement: object) -> Path:
+    """The lane flag of `engagement`, checked as its pause flag is (`pause_path`)."""
+    pause_path(engagement)
+    return paths.home() / LANE_FOLDER / f"{engagement}{SUFFIX}"
+
+
+def read_lanes(engagement: str) -> dict[str, str]:
+    """The lanes `engagement`'s lane flag holds, each with why; empty when there is no flag. ControlError when one is
+    there and cannot be read, which holds every lane of the engagement until knight continue clears it."""
+    path = lane_path(engagement)
+    try:
+        raw = _flag_bytes(path)
+    except OSError as exc:
+        raise ControlError(f"the lane flag {path} cannot be read: {exc}") from None
+    if raw is None:
+        return {}
+    try:
+        if len(raw) > FLAG_MAX:
+            raise ValueError(f"it is over {FLAG_MAX} bytes")
+        doc = json.loads(raw)
+        lanes = doc.get("lanes") if isinstance(doc, dict) and set(doc) == {"lanes"} else None
+        if not (isinstance(lanes, dict) and all(isinstance(k, str) and LANE.fullmatch(k) and isinstance(v, str)
+                                                 for k, v in lanes.items())):
+            raise ValueError("a lane flag holds lanes, each a lane name with why it is held")
+        return dict(lanes)
+    except (ValueError, RecursionError) as exc:
+        raise ControlError(f"the lane flag {path} cannot be read: {exc}") from None
+
+
+def write_lanes(engagement: str, lanes: dict[str, str]) -> None:
+    """Write `engagement`'s lane flag whole, owner-only; take it away when no lane is held."""
+    path = lane_path(engagement)
+    if not lanes:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+        paths.fsync_dir(path.parent)
+        return
+    paths.private_dir(path.parent)
+    paths.replace_private(path, json.dumps({"lanes": lanes}, sort_keys=True).encode("utf-8"))
+
+
+def chain_lanes(entries: list[dict[str, Any]]) -> dict[str, str]:
+    """The lanes the chain holds stopped: each with a `lane_stopped` entry after the operator's last continue."""
+    held: dict[str, str] = {}
+    for e in entries:
+        data = e.get("data")
+        if not isinstance(data, dict):
+            continue
+        if (e.get("kind") == commitsvc.SCHED and data.get("op") == "continue" and isinstance(data.get("client"), dict)
+                and data["client"].get("kind") == "operator"):
+            held.clear()
+        elif e.get("kind") == "lane_stopped" and isinstance(data.get("lane"), str) and LANE.fullmatch(data["lane"]):
+            held[data["lane"]] = (f"lane {data['lane']} stopped: a decoy was reached ({data.get('target')}); it stays "
+                                  f"held ({DECOY_STOP}) until knight continue")
+    return held
+
+
+class LaneHolds:
+    """The lanes a decoy stopped, by engagement, each with why, held until the operator's knight continue. Each hold
+    is kept in memory and in the engagement's lane flag, and a knightd rebuilds an engagement's holds from its flag and
+    its chain (`chain_lanes`) before any batch of it runs (`ensure`), so a restart or a crash reopens no lane."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._held: dict[str, dict[str, str]] = {}
+        self._loaded: set[str] = set()
+        # Taken while a lane flag is read and written, so two writes never cross.
+        self._writing = threading.Lock()
+
+    def hold(self, engagement: str, lane: str, why: str) -> Exception | None:
+        """Hold `lane` of `engagement`, in memory first, then in its flag; return what stopped the flag being
+        written, or None. The hold in memory stands either way, and the chain's lane_stopped entry rebuilds it."""
+        with self._lock:
+            self._held.setdefault(engagement, {})[lane] = why
+        try:
+            if not LANE.fullmatch(lane):
+                raise ControlError(f"lane {lane!r} cannot be named in a lane flag")
+            with self._writing:
+                on_disk = read_lanes(engagement)
+                if lane not in on_disk:
+                    write_lanes(engagement, {**on_disk, lane: why})
+        except (ControlError, OSError) as exc:
+            return exc
+        return None
+
+    def ensure(self, engagement: str) -> None:
+        """Hold every lane `engagement`'s flag or chain holds, once per knightd. Raises ControlError for a flag that
+        cannot be read, and audit.AuditError or ValueError for a chain that does not verify; neither marks it read."""
+        with self._lock:
+            if engagement in self._loaded:
+                return
+        found = {**chain_lanes(audit.entries(engagement)), **read_lanes(engagement)}
+        with self._lock:
+            mine = self._held.setdefault(engagement, {})
+            for lane, why in found.items():
+                mine.setdefault(lane, why)
+            self._loaded.add(engagement)
+            if not mine:
+                del self._held[engagement]
+            wanted = dict(mine)
+        if wanted:
+            with self._writing:
+                try:
+                    write_lanes(engagement, {**read_lanes(engagement), **wanted})
+                except (ControlError, OSError):
+                    # The holds stand in memory, and the chain gives them again.
+                    pass
+
+    def held(self, engagement: str, lane: str) -> str | None:
+        """Why `lane` of `engagement` is held, or None."""
+        with self._lock:
+            return self._held.get(engagement, {}).get(lane)
+
+    def lanes(self, engagement: str) -> dict[str, str]:
+        with self._lock:
+            return dict(self._held.get(engagement, {}))
+
+    def snapshot(self) -> dict[str, dict[str, str]]:
+        with self._lock:
+            return {e: dict(lanes) for e, lanes in self._held.items()}
+
+    def release(self, engagement: str, lanes: set[str]) -> None:
+        """Reopen `lanes` of `engagement`: its flag first, then memory. A flag that cannot be read is taken away
+        whole, and a lane held after the continue read the holds stays held. Raises OSError when the flag cannot be
+        written or taken away, with every hold as it was."""
+        with self._writing:
+            try:
+                left = {k: v for k, v in read_lanes(engagement).items() if k not in lanes}
+            except ControlError:
+                left = {}
+            with self._lock:
+                left.update({k: v for k, v in self._held.get(engagement, {}).items() if k not in lanes})
+            write_lanes(engagement, left)
+            with self._lock:
+                mine = self._held.get(engagement, {})
+                for lane in lanes:
+                    mine.pop(lane, None)
+                if not mine:
+                    self._held.pop(engagement, None)
+
+
 class Holds:
     """The engagements knightd holds in memory, each with the reason it is held."""
 
@@ -221,9 +379,10 @@ class Control(intake.Intake):
 
     def __init__(self, listener: socket.socket, path: Path, held: tokens.Tokens, commit: commitsvc.CommitService,
                  holds: Holds, recover: Callable[[str], str | None] | None = None,
-                 unrecovered: set[str] | None = None) -> None:
+                 unrecovered: set[str] | None = None, lanes: LaneHolds | None = None) -> None:
         super().__init__(listener, path, held, commit)
         self.holds = holds
+        self.lanes = lanes if lanes is not None else LaneHolds()
         # The restart of one engagement (knightd.recover_engagement, held and not paused again): None once settled,
         # else the reason it is not. Run by continue for each engagement in `unrecovered`, one at a time.
         self._recover = recover
@@ -384,7 +543,14 @@ class Control(intake.Intake):
             before = _flag_bytes(path)
         except OSError as exc:
             return refusal("flag_unreadable", f"the pause flag {path} cannot be read: {exc}", "continue")
-        if before is None and not self.holds.held(engagement):
+        try:
+            self.lanes.ensure(engagement)
+        except (ControlError, audit.AuditError, ValueError, OSError):
+            # A chain that does not verify is refused below; a lane flag that cannot be read is taken away below.
+            pass
+        lanes = set(self.lanes.lanes(engagement))
+        lane_flag = os.path.lexists(lane_path(engagement))
+        if before is None and not self.holds.held(engagement) and not lanes and not lane_flag:
             return refusal("not_paused", f"engagement {engagement} is not paused", "continue")
         try:
             if audit.halted(engagement):
@@ -398,8 +564,12 @@ class Control(intake.Intake):
         unsettled = self.settle(engagement)
         if unsettled is not None:
             return unsettled
+        data: dict[str, Any] = {"op": "continue", "client": client, "presence": tokens.TERMINAL}
+        if lanes:
+            # The lanes this continue reopens, by name; a sched field holds no list.
+            data["lanes"] = ",".join(sorted(lanes))
         try:
-            self.commit.record(engagement, {"op": "continue", "client": client, "presence": tokens.TERMINAL})
+            self.commit.record(engagement, data)
         except (commitsvc.CommitError, audit.AuditError, queuestore.QueueError, OSError) as exc:
             return refusal("chain_unwritten", f"the continue could not be recorded, so {engagement} stays paused: {exc}",
                            "continue")
@@ -409,11 +579,16 @@ class Control(intake.Intake):
                     return refusal("paused_again", f"a pause of {engagement} landed while the continue was recorded, so "
                                    "it stays paused", "continue")
                 clear_pause(engagement)
+                if lanes or lane_flag:
+                    self.lanes.release(engagement, lanes)
             except (ControlError, OSError) as exc:
-                return refusal("flag_uncleared", f"the pause flag of {engagement} could not be cleared, so it stays "
-                               f"paused: {exc}", "continue")
+                return refusal("flag_uncleared", f"the pause flag or the lane flag of {engagement} could not be "
+                               f"cleared, so it stays paused: {exc}", "continue")
             self.holds.release(engagement)
-        return {"verb": "continue", "engagement": engagement, "paused": False, "refused": []}
+        answer: dict[str, Any] = {"verb": "continue", "engagement": engagement, "paused": False, "refused": []}
+        if lanes:
+            answer["lanes"] = sorted(lanes)
+        return answer
 
     def settle(self, engagement: str) -> dict[str, Any] | None:
         """Run the restart again for an engagement knightd could not settle when it started; None once it is settled

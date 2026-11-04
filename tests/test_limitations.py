@@ -622,8 +622,9 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
              ("`approval_infeasible`", "`window_too_short`", "item 2.3/6", "`approval.verify`", "`run.execute`",
               "30<!--fact:approval_ttl_max--> minutes", "class `policy`", "`failure.counted`",
               "counted refusals the scheduler caused", "revoke a run"), "made uncounted"),
-            ("A lane stop lasts while its batches run", ("every batch of the engagement under way", "lane open again"),
-             "pull request 2"),
+            ("A lane a decoy stopped reopens with the whole engagement",
+             ("until the operator's `knight continue`", "across restarts", "every held lane of the engagement at once",
+              "outside `knightd`", "`decoy_stop`"), "Slice 2.5"),
             ("An injection pause is held in memory", ("every other batch of that engagement",), "pull request 2"),
             ("`knight status` reads only files", ("`sched_unwritten`",), "pull request 2"),
             ("Admission checks only part of what a call needs", ("approval expiry",), "pull request 2")):

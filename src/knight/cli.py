@@ -992,9 +992,9 @@ def _knightd_state(store: queuestore.SqliteQueue | None) -> str:
     return f"running, pid {pid}, epoch {epoch}" if epoch else f"running, pid {pid}"
 
 
-def _flagged() -> list[str]:
-    """The engagements a pause flag names."""
-    folder = control.pause_folder()
+def _flagged(folder: Path | None = None) -> list[str]:
+    """The engagements a pause flag names, or a lane flag when `folder` is the lane folder."""
+    folder = folder or control.pause_folder()
     if not folder.is_dir():
         return []
     names = (e.name[: -len(control.SUFFIX)] for e in folder.iterdir()
@@ -1013,6 +1013,17 @@ def _pause_state(engagement: str) -> str:
     return "no pause flag"
 
 
+def _lane_state(engagement: str) -> str | None:
+    """The lanes a decoy stopped in the engagement, held until knight continue, from its lane flag; None when none."""
+    try:
+        lanes = control.read_lanes(engagement)
+    except control.ControlError:
+        return f"every lane held ({control.DECOY_STOP}): its lane flag cannot be read; knight continue clears it"
+    if not lanes:
+        return None
+    return "lanes held: " + ", ".join(f"{lane} ({control.DECOY_STOP})" for lane in sorted(lanes))
+
+
 @_knightd_errors
 def _status(args: argparse.Namespace) -> int:
     """knightd's state, then each engagement's pause, its counts by state and its waiting calls, from queue.db read
@@ -1028,11 +1039,15 @@ def _status(args: argparse.Namespace) -> int:
         if args.engagement is not None:
             names = [args.engagement]
         else:
-            names = sorted({*(store.unfinished_engagements() if store else []), *_flagged()})
+            names = sorted({*(store.unfinished_engagements() if store else []), *_flagged(),
+                            *_flagged(paths.home() / control.LANE_FOLDER)})
             if not names and store is not None:
                 print("no engagement has a call waiting or a pause")
         for name in names:
             print(f"{t(name)}: {t(_pause_state(name))}")
+            lanes = _lane_state(name)
+            if lanes is not None:
+                print(f"  {t(lanes)}")
             if store is None:
                 continue
             print("  " + ", ".join(f"{n} {state}" for state, n in store.counts(name).items()))
@@ -1121,7 +1136,8 @@ def _sched_words(data: dict[str, Any]) -> str:
     if op == "pause":
         return f"the engagement was paused by {kind}: {data.get('reason')}"
     if op == "continue":
-        return f"the engagement was taken up again by {kind}"
+        lanes = data.get("lanes")
+        return f"the engagement was taken up again by {kind}" + (f", reopening lanes {lanes}" if lanes else "")
     return f"{op}"
 
 
@@ -1245,6 +1261,8 @@ def _continue(args: argparse.Namespace) -> int:
             print(f"  - {line}", file=sys.stderr)
         return 2
     print(f"continued {t(engagement)}: knightd starts its queued calls again")
+    if answer.get("lanes"):
+        print(f"reopened the lanes a decoy stopped: {t(', '.join(str(lane) for lane in answer['lanes']))}")
     return 0
 
 

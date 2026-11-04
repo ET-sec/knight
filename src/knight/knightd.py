@@ -36,6 +36,9 @@ What this module holds:
   Every step reads the queue and the chain again, so a knightd that dies during the restart leaves what the next
   one settles in the same way. An engagement the restart could not settle is settled by knight continue, which runs
   it again first (control.py). Whether a call started is read from the chain alone, never from a clock.
+- The lanes a decoy stopped (`rebuild_lanes`, control.LaneHolds), once the restart is done: held again from each lane
+  flag and each chain's `lane_stopped` entries with no operator continue after them, so neither a restart nor a crash
+  reopens a lane.
 - The epoch's tokens (tokens.py): the operator's is written to `run/operator.token` once the epoch is known.
 - The pauses (control.py): before either socket is served, every pause flag in `$KNIGHT_HOME/pause` holds its
   engagement and is recorded once; `Daemon.serve` reads the folder again every `POLL_SECONDS`, so a flag written
@@ -510,6 +513,25 @@ def recover(commit: commitsvc.CommitService, holds: control.Holds) -> set[str]:
     return {e for e in commit.unfinished_engagements() if recover_engagement(commit, e, holds) is not None}
 
 
+def rebuild_lanes(commit: commitsvc.CommitService, lanes: control.LaneHolds) -> None:
+    """Hold again each lane a decoy stopped and no continue reopened, from the lane flags and the chains, for every
+    engagement with unfinished rows or a lane flag. One that cannot be read is read again, and holds its engagement,
+    when the pump takes up a submission of it."""
+    folder = paths.home() / control.LANE_FOLDER
+    try:
+        flagged = {n[: -len(control.SUFFIX)] for n in os.listdir(folder)
+                   if n.endswith(control.SUFFIX) and not n.startswith(".")} if folder.is_dir() else set()
+    except OSError as exc:
+        _warn(f"the lane folder {folder} cannot be read ({exc}); each engagement's lanes are read when it runs")
+        flagged = set()
+    for engagement in sorted({*commit.unfinished_engagements(), *(e for e in flagged if paths.safe_id(e))}):
+        try:
+            lanes.ensure(engagement)
+        except (control.ControlError, audit.AuditError, ValueError, OSError) as exc:
+            _warn(f"the lanes a decoy stopped in {engagement} cannot be read ({exc}); no call of it starts until "
+                  "they can")
+
+
 def start(stop: Stop | None = None) -> Daemon:
     """Check the run folder, take the lock, read the scheduler's slots, bind the sockets, start the commit service,
     which takes a new epoch, settle and pause what a dead knightd left (`recover`), write the epoch's operator token,
@@ -533,6 +555,8 @@ def start(stop: Stop | None = None) -> Daemon:
         commit.start()
         holds = control.Holds()
         unrecovered = recover(commit, holds)
+        lanes = control.LaneHolds()
+        rebuild_lanes(commit, lanes)
         held_tokens = tokens.Tokens(commit.epoch, folder)
         settle = commit
 
@@ -540,12 +564,12 @@ def start(stop: Stop | None = None) -> Daemon:
             return recover_engagement(settle, engagement, holds, pause=False)
 
         steer = control.Control(bound[1][0], bound[1][1], held_tokens, commit, holds, recover=again,
-                                unrecovered=unrecovered)
+                                unrecovered=unrecovered, lanes=lanes)
         steer.poll()
         steer.start()
         server = intake.Intake(bound[0][0], bound[0][1], held_tokens, commit, stop.event)
         server.start()
-        runner = pump.Pump(commit, steer.holds, scheduler)
+        runner = pump.Pump(commit, steer.holds, scheduler, lanes=steer.lanes)
         runner.start()
     except BaseException:
         try:

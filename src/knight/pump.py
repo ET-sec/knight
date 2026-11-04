@@ -44,13 +44,16 @@ target slots stay as the backstop behind the scheduler's. It hands the dispatche
   waits as `hold` waits; a halt, a close or a stop ends it. When the batch returns, every call the scheduler handed
   out and the batch never took goes back to it, and the scheduler forgets the submission's waiting calls (`ended`),
   which stay queued.
-- `lane_stop` and `on_lane_stop`: a decoy that stops a lane in one batch stops it in every batch of the engagement.
-  The batch that reached the decoy tells the pump before its containers are swept and its `lane_stopped` entry is
-  written; from then on every batch of the engagement under way, and every one taken up before the last of those
-  ends, refuses each call of that lane it takes, a call handed out or leased before the stop included, for the lane
-  and never runs it, as the dispatcher refuses the lane's calls in the batch that stopped it. A call that passed its
-  last check before the stop is killed by the sweep, as in one batch. Once every batch that ran under the stop has
-  ended, a submission taken up after it runs with the lane open, as a new `knight run --calls` does.
+- `lane_stop` and `on_lane_stop`: a decoy that stops a lane in one batch holds that lane of the engagement until the
+  operator's knight continue (control.LaneHolds). The batch that reached the decoy tells the pump before its
+  containers are swept and its `lane_stopped` entry is written, and the pump holds the lane at once, in memory and
+  then in the engagement's lane flag. From then on every batch of the engagement, one still in `_setup` and one
+  taken up later included, refuses each call of that lane it takes, a call handed out or leased before the stop
+  included, for the lane and never runs it, as the dispatcher refuses the lane's calls in the batch that stopped it;
+  the engagement's other lanes run on. Batches ending release nothing. `_setup` reads the lanes held before this
+  knightd started, from the lane flag and from each `lane_stopped` entry with no operator continue after it, before
+  any call of the engagement runs. A call that passed its last check before the stop is killed by the sweep, as in
+  one batch.
 
 An engagement whose halt file or closed marker is on disk (`audit.halted`) is held too, with reason `halted`: by the
 pump when it looks at a submission or a worker asks `hold`, and by knightd's poll for every engagement with unfinished
@@ -132,9 +135,11 @@ class Pump:
     `dispatch.execute_many` under one scheduler."""
 
     def __init__(self, commit: commitsvc.CommitService, holds: control.Holds,
-                 scheduler: sched.Scheduler | None = None) -> None:
+                 scheduler: sched.Scheduler | None = None, lanes: control.LaneHolds | None = None) -> None:
         self.commit = commit
         self.holds = holds
+        # The lanes a decoy stopped, held until knight continue (control.LaneHolds), shared with the control socket.
+        self.lanes = lanes if lanes is not None else control.LaneHolds()
         self.sched = scheduler if scheduler is not None else sched.Scheduler(dispatch.MAX_WORKERS)
         if commit is not None:
             self.sched.record(commit, self._unwritten)
@@ -149,9 +154,6 @@ class Pump:
         self._pausing: set[tuple[str, str]] = set()
         # The engagement of each submission whose batch is under way in `run_submission`.
         self._live: dict[str, str] = {}
-        # Each lane a decoy stopped, by (engagement, lane): why, and the submissions of the engagement's batches that
-        # have run under the stop. It lasts until the last of them ends.
-        self._lane_stops: dict[tuple[str, str], tuple[str, set[str]]] = {}
 
     @property
     def running(self) -> str | None:
@@ -304,6 +306,14 @@ class Pump:
         except Exception as exc:  # noqa: BLE001 - nothing runs without its approval and its prover
             self._hold(sub, SETUP_FAILED, f"submission {sub.sub_id} cannot start: {exc}")
             return None
+        try:
+            # The lanes a decoy stopped before this knightd started, from the lane flag and the chain, held before any
+            # call of the engagement runs.
+            self.lanes.ensure(sub.engagement)
+        except Exception as exc:  # noqa: BLE001 - lanes that cannot be read hold the whole engagement
+            self._hold(sub, SETUP_FAILED, f"submission {sub.sub_id} cannot start: the lanes a decoy stopped in "
+                       f"{sub.engagement} cannot be read ({exc})")
+            return None
         return verified, batch_doc, prover
 
     def _hold(self, sub: Submission, reason: str, why: str) -> None:
@@ -455,11 +465,7 @@ class Pump:
                 answered.add(n)
 
         with self._lock:
-            # A batch taken up while a lane of its engagement is stopped runs under the stop too.
             self._live[sub.sub_id] = sub.engagement
-            for (engagement, _), (_, under) in self._lane_stops.items():
-                if engagement == sub.engagement:
-                    under.add(sub.sub_id)
         results: dispatch.Results | None = None
         try:
             try:
@@ -502,24 +508,19 @@ class Pump:
                 with self._lock:
                     self._pausing.discard((sub.engagement, sub.sub_id))
                     self._live.pop(sub.sub_id, None)
-                    for key, (_, under) in list(self._lane_stops.items()):
-                        under.discard(sub.sub_id)
-                        if not under:
-                            del self._lane_stops[key]
 
     def _stop_lane(self, engagement: str, lane: str, why: str) -> None:
-        """A decoy stopped `lane` in a batch of `engagement`: every batch of the engagement under way now, or taken up
-        before the last of them ends, refuses the lane's calls from here on (dispatch's `lane_stop`)."""
-        with self._lock:
-            if (engagement, lane) not in self._lane_stops:
-                under = {s for s, e in self._live.items() if e == engagement}
-                self._lane_stops[(engagement, lane)] = (why, under)
+        """A decoy stopped `lane` in a batch of `engagement`: the lane is held, in memory at once and then in its lane
+        flag, until the operator's knight continue, so every batch of the engagement refuses its calls from here on
+        (dispatch's `lane_stop`)."""
+        unwritten = self.lanes.hold(engagement, lane, why)
+        if unwritten is not None:
+            self._warn(f"the lane flag of {engagement} could not be written ({unwritten}); lane {lane} is held in "
+                       "memory, and its lane_stopped entry holds it after a restart")
 
     def _lane_stopped(self, engagement: str, lane: str) -> str | None:
-        """Why a decoy stopped `lane` in a batch of `engagement`, or None."""
-        with self._lock:
-            found = self._lane_stops.get((engagement, lane))
-        return None if found is None else found[0]
+        """Why `lane` of `engagement` is held, or None."""
+        return self.lanes.held(engagement, lane)
 
     def _paused_beside(self, engagement: str, sub_id: str | None) -> bool:
         """Whether a batch of `engagement` other than `sub_id`'s found its run paused and has not yet ended. Never
