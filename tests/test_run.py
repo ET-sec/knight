@@ -1331,6 +1331,7 @@ def test_a_failing_tool_is_recorded_as_failed(verified, home, docker):
 
 @needs_opa
 def test_oversized_output_is_discarded(verified, home, docker, monkeypatch):
+    _without_output(monkeypatch)
     monkeypatch.setattr(run.container, "MAX_OUTPUT", 10)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed"
@@ -1859,6 +1860,7 @@ def test_a_failed_call_records_whether_the_tool_or_docker_failed(verified, home,
 
 @needs_opa
 def test_knights_own_output_cap_is_its_own_kind_of_failure(verified, home, docker, monkeypatch):
+    _without_output(monkeypatch)
     monkeypatch.setattr(run.container, "MAX_OUTPUT", 10)
     assert _failure(run.execute(dict(SCAN), verified[0], verified[2])) == "output_cap"
 
@@ -2471,10 +2473,9 @@ def test_a_failed_member_leaves_no_file_under_knight_home_or_temp(verified, home
 
 
 def test_a_profile_without_output_keeps_the_whole_output_path_and_says_unwrapped(verified, home, monkeypatch):
-    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
-    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake = _unwrapped_nmap(monkeypatch)
     fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
-    assert profile.load("scout", "nmap").output_manifest is None
+    assert profile.read("scout", "nmap")[0].output_manifest is None
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
     assert result.evidence_sha256 == hashlib.sha256(NMAP_XML).hexdigest()
@@ -2659,8 +2660,7 @@ def test_a_framed_call_halted_at_the_window_end_records_as_before(verified, home
 def test_a_halted_unwrapped_call_still_keeps_what_its_tool_wrote(verified, home, monkeypatch, cause):
     # A pin beside the test above: a profile with no `output` key keeps what its halted tool wrote, as before, and its
     # record names no `output`.
-    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
-    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake = _unwrapped_nmap(monkeypatch)
     written = NMAP_XML + HALT_CANARY
     result = run.execute(dict(SCAN), verified[0], verified[2], **_halt_while_the_tool_runs(monkeypatch, fake, cause, written))
     assert result.status == "halted", result.reasons
@@ -2682,7 +2682,24 @@ def _catalog_max_output_mb(monkeypatch, mb=1):
     return raw
 
 
+def _without_output(monkeypatch, tool="nmap"):
+    """The scout profile of `tool` as the checkout has it with no `output` key, so its calls run their tool unwrapped
+    whatever the shipped profile declares; for a test of the unwrapped path. The harness reads a profile once
+    (profile.read) and hashes those bytes, so the stand-in is the bytes of the stripped profile."""
+    real_read = profile.read
+    data = {key: value for key, value in real_read("scout", tool)[0].data.items() if key != "output"}
+    profile.validate(data, "scout", tool)
+
+    def read(lane, name, root=None, catalog_profile=None):
+        if lane == "scout" and name == tool and catalog_profile is None:
+            return profile.Profile(data), f"profiles/{lane}/{name}.yaml", yaml.safe_dump(data).encode()
+        return real_read(lane, name, root, catalog_profile)
+
+    monkeypatch.setattr(profile, "read", read)
+
+
 def _unwrapped_nmap(monkeypatch):
+    _without_output(monkeypatch)
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     return fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
 

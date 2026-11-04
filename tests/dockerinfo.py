@@ -38,15 +38,31 @@ def reply(engine_id: Any = ENGINE_ID, options: list[str] | None = None, **more: 
     return json.dumps(doc).encode()
 
 
+class Sink(io.BytesIO):
+    """A process's stdin pipe: it takes what the bounded reader's feed writes and keeps it in `written` once closed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.written = b""
+
+    def close(self) -> None:
+        if not self.closed:
+            self.written = self.getvalue()
+        super().close()
+
+
 class Process:
     """What Popen hands the bounded reader: the reply as two streams, an exit code, and a wait that can hang.
 
     `waited` keeps the time limit the reader gave wait, so a test can check that the limit reached it. A hanging
-    process waited on with no limit fails the test: a real one would hold its caller for good.
+    process waited on with no limit fails the test: a real one would hold its caller for good. `stdin` is the Popen
+    keyword the stand-in was given: with subprocess.PIPE, as a wrapped tool's docker run asks, the process has a
+    stdin Sink for the feed to write; with anything else it has none, as a real Popen.
     """
 
-    def __init__(self, cmd: list[str], out: bytes, err: bytes, code: int, hang: bool) -> None:
+    def __init__(self, cmd: list[str], out: bytes, err: bytes, code: int, hang: bool, stdin: Any = None) -> None:
         self.args = cmd
+        self.stdin = Sink() if stdin is subprocess.PIPE else None
         self.stdout, self.stderr = io.BytesIO(out), io.BytesIO(err)
         self.code, self.hang = code, hang
         self.killed = False

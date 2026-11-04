@@ -48,9 +48,10 @@ NEEDS_SIGNATURE = "\"metasploit\" is exploit class and needs a signed approval: 
 
 
 def copy_root(tmp_path: Path) -> Path:
-    """A copy of what the hash reads: the catalog, the profiles and every build folder."""
+    """A copy of what the hash reads: the catalog, the profiles, every build folder and the wrapper tree that nmap's
+    and naabu's folders build in (images.WRAPPED)."""
     root = tmp_path / "repo"
-    folders = ["catalog", "profiles"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile"))
+    folders = ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile"))
     for name in folders:
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     return root

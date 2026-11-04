@@ -443,7 +443,7 @@ def test_the_lookup_runs_the_resolver_profile_the_hash_covers(verified, home, do
     # The scout lane's nmap profile is read once, before the hash: an edit to its resolve step after the gate is not
     # what the lookup runs.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "nmap", "crawler"):
+    for name in ("catalog", "profiles", "guard", "nmap", "wrapper", "crawler"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     hashed = binding.exec_sha256("web", "scrapling", "fetch", CRAWL["inputs"])

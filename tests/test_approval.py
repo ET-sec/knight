@@ -208,7 +208,7 @@ def test_the_summary_names_the_exec_hash(signed):
 def test_an_approval_signed_before_a_memory_edit_is_refused(tmp_path, keys, monkeypatch):
     # A memory edit leaves the command line, and so args_sha256, alone; the approval still refuses the call.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "nmap", "zap"):
+    for name in ("catalog", "profiles", "guard", "nmap", "wrapper", "zap"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     lab_scope = scope.load(EXAMPLE)

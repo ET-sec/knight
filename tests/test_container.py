@@ -35,6 +35,8 @@ from knight import authorize, binding, container, daemons, guard, images, profil
 REAL_RUN = subprocess.run
 REAL_WHICH = shutil.which
 PROF = profile.load("scout", "nmap")
+# nmap's profile with no `output` key, for a test of the unwrapped path whatever the shipped profile declares.
+UNWRAPPED = profile.Profile({key: value for key, value in PROF.data.items() if key != "output"})
 ARGV = ["nmap", "-sT", "--top-ports", "100", "172.18.0.2"]
 GUARDED = container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="knight-guard:test")
 NAME = "knight-contract"
@@ -381,7 +383,7 @@ def test_docker_captures_at_most_the_calls_own_output_cap(monkeypatch, cap, kept
     box, _ = other_daemon(monkeypatch)
     handed = []
     real = daemons.bounded
-    monkeypatch.setattr(daemons, "bounded", lambda cmd, timeout, limits, over, env: handed.append(limits) or real(cmd, timeout, limits, over, env))
+    monkeypatch.setattr(daemons, "bounded", lambda cmd, timeout, limits, over, env, **kw: handed.append(limits) or real(cmd, timeout, limits, over, env, **kw))
     box.run(PROF, ARGV, "knight-nmap:test", replace(GUARDED, max_output=cap), name=NAME, timeout=7)
     assert handed == [(kept, container.MAX_STDERR)]
 
@@ -392,7 +394,7 @@ def test_the_fake_keeps_at_most_the_calls_own_output_cap_and_one_byte_as_docker_
     # spec's cap and one byte, with the tool killed by name only when more than that arrived.
     fake = fakebackend.FakeBackend()
     fake.answers = {"nmap.service_scan": lambda r: b"x" * written}
-    outcome = fake.run(PROF, ARGV, "knight-nmap:test", replace(GUARDED, max_output=binding.MIB), name=NAME)
+    outcome = fake.run(UNWRAPPED, ARGV, "knight-nmap:test", replace(GUARDED, max_output=binding.MIB), name=NAME)
     assert outcome.proc is not None and outcome.proc.stdout == b"x" * back
     assert (("kill_name", NAME) in fake.events) is killed
 
@@ -1009,7 +1011,8 @@ def other_daemon(monkeypatch, out: bytes = b"<nmaprun/>", hang: bool = False, ki
             log.append(("ps", cmd[:3], dockerargv.args(cmd)))
             return dockerinfo.Process(list(cmd), listed or b"", b"", 0, listed is None)
         log.append(("run", cmd[:3]))
-        return dockerinfo.Process(list(cmd), out, b"", 0, hang)
+        # A wrapped tool's docker run asks for a stdin pipe, which its feed writes.
+        return dockerinfo.Process(list(cmd), out, b"", 0, hang, stdin=kwargs.get("stdin"))
 
     def run(cmd, **kwargs):
         if kwargs.get("timeout") is None:
@@ -1673,18 +1676,18 @@ def test_a_resolve_lookup_keeps_the_tool_as_its_entrypoint(monkeypatch):
 def test_an_unwrapped_call_argv_is_unchanged(monkeypatch):
     # A profile with no `output` key keeps today's argv byte for byte, and the bounded reader gets no feed, so its
     # Popen keeps no stdin pipe (tests/test_daemons.py pins that call).
-    assert not container.wrapped(PROF, GUARDED)
+    assert not container.wrapped(UNWRAPPED, GUARDED)
     for spec in (GUARDED, none_spec()):
-        assert not container.wrapped(PROF, spec)
+        assert not container.wrapped(UNWRAPPED, spec)
     words = container_argv_words(daemons.lanes())
-    assert dockerargv.args(container.container_argv(PROF, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes(), wrapped=False)) == words
-    assert words[-(len(ARGV) + 2):] == ["--entrypoint", PROF.binary, "knight-nmap:test", *ARGV[1:]] and "-i" not in words
+    assert dockerargv.args(container.container_argv(UNWRAPPED, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes(), wrapped=False)) == words
+    assert words[-(len(ARGV) + 2):] == ["--entrypoint", UNWRAPPED.binary, "knight-nmap:test", *ARGV[1:]] and "-i" not in words
     box, _ = other_daemon(monkeypatch)
     calls = fed(monkeypatch, b"<nmaprun/>")
-    box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
     (call,) = calls
     assert dockerargv.args(call["cmd"]) == words and call["keywords"] == [] and call["sent"] is None
     fake = fakebackend.FakeBackend()
     fake.answers = {"nmap.service_scan": lambda r: b"<nmaprun/>"}
-    assert fake.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME).proc.stdout == b"<nmaprun/>"
+    assert fake.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME).proc.stdout == b"<nmaprun/>"
     assert fake.runs[-1].header is None

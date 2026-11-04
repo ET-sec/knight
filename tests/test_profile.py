@@ -227,7 +227,8 @@ def test_args_sha256_changes_with_the_pinned_hash():
 
 
 def test_a_profile_may_declare_its_output_members():
-    data = _nmap()
+    # From nmap's profile with no `output` key, whatever the shipped one declares.
+    data = {key: value for key, value in _nmap().items() if key != "output"}
     assert profile.Profile(data).output_manifest is None
     data["output"] = {"scan.xml": {"max_bytes": 1024}}
     profile.validate(data, "scout", "nmap")

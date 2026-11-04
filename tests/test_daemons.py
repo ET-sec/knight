@@ -51,10 +51,15 @@ INFO = json.dumps({"ID": "4f1e7c0a-9a1b-4c2d-8e3f-5a6b7c8d9e0f", "ServerVersion"
 
 
 class Container:
-    """What subprocess.Popen hands the bounded reader for one tool container."""
+    """What subprocess.Popen hands the bounded reader for one tool container.
 
-    def __init__(self, cmd, out: bytes, hang: bool) -> None:
+    `stdin` is the Popen keyword the stand-in was given: with subprocess.PIPE, as a wrapped tool's docker run asks,
+    the container has a stdin for the feed to write (dockerinfo.Sink); with anything else it has none, as a real Popen.
+    """
+
+    def __init__(self, cmd, out: bytes, hang: bool, stdin=None) -> None:
         self.args = cmd
+        self.stdin = dockerinfo.Sink() if stdin is subprocess.PIPE else None
         self.stdout, self.stderr = io.BytesIO(out), io.BytesIO(b"")
         self.hang = hang
 
@@ -133,7 +138,7 @@ class FakeDaemon:
             return Container(cmd, (json.dumps(doc) + "\n").encode(), False)
         if "knight.run=flood" in cmd:
             return Container(cmd, b"x" * (128 * 1024), False)
-        return Container(cmd, NMAP_XML, "knight.run=hang" in cmd)
+        return Container(cmd, NMAP_XML, "knight.run=hang" in cmd, stdin=kwargs.get("stdin"))
 
 
 @pytest.fixture
