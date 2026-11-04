@@ -2,7 +2,7 @@
 fails on a planted call.
 
 The scan test needs Semgrep, found through KNIGHT_SEMGREP or on the path. It skips on a machine without it and fails
-under CI, where the policy job installs it from scripts/requirements-semgrep.txt.
+under CI, where the unit test shards install it from scripts/requirements-semgrep.txt.
 """
 
 import os

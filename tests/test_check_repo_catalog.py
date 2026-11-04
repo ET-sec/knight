@@ -101,7 +101,7 @@ def test_each_runnable_profile_needs_its_file(check):
 # The tools that ran without a profile when the list was made: nine then. A tool leaves the list when its milestone
 # builds its lane and none ever joins it, so this copy and CEILING_SIZE exist only to be edited downward, in the same
 # commit that takes a name off GRANDFATHER_CEILING. The catalog from before the list cannot stand in for them: it has
-# no grandfathered key, and the policy job's shallow clone does not hold that commit.
+# no grandfathered key, and the shallow clone the unit test shards check out does not hold that commit.
 GRANDFATHERED = frozenset({"playwright", "garak", "pyrit", "mcp-scan", "jwt_tool", "nuclei", "metasploit", "tshark", "zeek"})
 CEILING_SIZE = 9
 

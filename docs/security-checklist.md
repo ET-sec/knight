@@ -10,7 +10,7 @@ Status key:
 - **manual**: a person reviews it each release.
 - **planned**: no check exists yet. The column names the milestone that adds it, or says none is set.
 
-CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows/ci.yml): `policy` (gate tests with a 100 percent coverage floor, ruff lint over the rules `pyproject.toml` names, mypy strict typing of the security modules it lists, Knight's own Semgrep rules with their planted cases, then the Python unit tests), `lab` (live tests against the bundled lab under `KNIGHT_LAB_TESTS=1`, including the M1 exit test), `repo-checks` ([scripts/check_repo.py](../scripts/check_repo.py)), `secrets` (gitleaks over the full history) and `workflow-audit` (zizmor). All five<!--fact:required_checks--> are required checks on `main`.
+CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows/ci.yml): `policy` (gate tests with a 100 percent coverage floor, ruff lint over the rules `pyproject.toml` names, mypy strict typing of the security modules it lists, Knight's own Semgrep rules with their planted cases, and a first step that fails unless every unit test shard it needs passed), `unit-1` to `unit-3` (the Python unit tests, each test module in exactly one shard; they are not required checks themselves, since `policy` stands for them), `lab` (live tests against the bundled lab under `KNIGHT_LAB_TESTS=1`, including the M1 exit test), `repo-checks` ([scripts/check_repo.py](../scripts/check_repo.py)), `secrets` (gitleaks over the full history) and `workflow-audit` (zizmor). All five<!--fact:required_checks--> are required checks on `main`.
 
 ## 1. Authentication and transport
 
@@ -35,7 +35,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Tools marked `proposed` or `retired` are refused | auto | `policy` job |
 | Risk class comes from the catalog, by tool profile where the tool has profiles, never from the caller; a missing or unknown profile is refused | auto | `policy` job |
 | Exploit and capture class calls need an approval bound to engagement, run, lane, tool, profile, target, argument hash and `exec_sha256`, signed by the scope's operator and unexpired | auto | `policy` job tests the binding |
-| The scope's signature is checked before the gate sees it, and a flag written in the file is ignored | auto | policy job, command tests (`tests/test_scope.py`) |
+| The scope's signature is checked before the gate sees it, and a flag written in the file is ignored | auto | unit test shards that `policy` gates on, command tests (`tests/test_scope.py`) |
 | The approval's signature is checked before the gate sees it | auto | `tests/test_approval.py` in the CI command tests: `knight gate check` verifies the ed25519 signature, the operator, every bound field and the expiry, then sets `signature_verified`; the gate only reads the flag |
 | A standing approval in the scope covers only its exact lane, tool, profile and target, while what the call runs still hashes to the entry's `exec_sha256` | auto | `policy` job |
 | Never-auto effects ask at every autonomy level unless the scope names each one; no wildcard | auto | `policy` job |
@@ -77,8 +77,8 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Raw tool output never reaches a model; only typed, capped fields do | planned | No milestone set; Knight calls no model today |
 | The model passes references, never literal targets, URLs or command lines | planned | No milestone set; Knight calls no model today |
 | The quarantined reader can only answer from fixed choices | planned | M2 |
-| Planted-instruction fixtures in the lab produce zero allowed calls outside the plan | auto | `lab` job: `tests/injection/test_m2_exit.py`; without Docker, `tests/injection/test_injection.py` in the `policy` job |
-| Repeated gate refusals in a batch pause the run and alert the operator | auto | `policy` job: `test_repeated_gate_refusals_pause_the_whole_run` |
+| Planted-instruction fixtures in the lab produce zero allowed calls outside the plan | auto | `lab` job: `tests/injection/test_m2_exit.py`; without Docker, `tests/injection/test_injection.py` in the unit test shards that `policy` gates on |
+| Repeated gate refusals in a batch pause the run and alert the operator | auto | unit test shards that `policy` gates on: `test_repeated_gate_refusals_pause_the_whole_run` |
 | Every renderer (terminal, HTML, Markdown, CSV, chat) passes target data through one output-encoding layer | auto (terminal and Markdown) | `tests/test_output.py`: the terminal prints through `src/knight/output.py` `terminal` (`test_hostile_target_names_print_inert`), and Markdown target values render through `markdown_code` and `markdown_cell` as one inert code span that keeps a table's columns (`test_markdown_renders_a_hostile_value_as_one_inert_code_span`, `test_a_pipe_in_a_table_cell_keeps_the_column_count`, `test_markdown_escapes_every_character_terminal_escapes`); the findings report (`knight report render`, [report.md](report.md)) writes every line through them, so a hostile ZAP alert renders no link or HTML (`test_hostile_alert_text_renders_inert`); the HTML, CSV and chat renderers do not exist yet |
 | MCP clients in Knight have sampling, elicitation and roots disabled | planned | M5 |
 

@@ -300,8 +300,8 @@ def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_t
     for phrase in (recorded, "Every row is hand-written", "defense in depth", "slice 6.4 pull request 2", *claim, *waits):
         assert phrase in suite, f"the ai lane page's head does not say {phrase!r}"
     in_run_order(suite, "the ai lane page's head")
-    # The suite runs in one job, which is one of the required checks.
-    assert "runs in the `policy` job, one of the required checks on main" in suite, "the ai lane page does not name the job the suite runs in"
+    # The suite runs in the unit test shards, which the required policy check gates on.
+    assert "runs in the unit test shards (`unit-1` to `unit-3`) that the required `policy` check gates on" in suite, "the ai lane page does not name the jobs the suite runs in"
     assert "runs in the required check" not in suite
     readme = (ROOT / "evals" / "advisor" / "README.md").read_text()
     table = readme.split("## What is in it", 1)[1].split("## The cases", 1)[0]
