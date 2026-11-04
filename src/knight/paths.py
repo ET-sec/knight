@@ -15,6 +15,11 @@ Engagement and run ids become folder and file names, so every module that
 reads or writes by id checks it with `safe_id`: letters, digits, dot, dash
 or underscore, 1 to 128 characters, and never `.` or `..`. Each caller
 raises its own error with its own wording when the check fails.
+
+`write_private` and `replace_private` flush each file and its folder to the
+drive, since a decision rests on what they hold. `replace_volatile` swaps a
+small file in whole with no flush at all: it is for state a crash may lose
+and nobody decides from, such as the command a call has in flight.
 """
 
 from __future__ import annotations
@@ -148,6 +153,28 @@ def replace_private(path: Path, data: bytes) -> None:
         tmp.unlink(missing_ok=True)
         raise
     fsync_dir(path.parent)
+
+
+def replace_volatile(path: Path, data: bytes) -> None:
+    """Replace `path` with `data`, owner-only, through a temp file beside it, and flush neither the file nor its folder.
+
+    For small files a crash may lose and nobody decides from, such as the in-flight record observe.py keeps. The temp
+    file is made as `replace_private` makes its own (tempfile.mkstemp: a new name nobody can predict, O_CREAT and
+    O_EXCL, mode 0600), so a link planted beside `path` is never followed, and it is removed when any step fails. The
+    folder must exist; the caller makes it with `private_dir`. Never use it for evidence, chain entries, queue rows,
+    pause flags or any file a decision rests on: those take `write_private` or `replace_private`.
+    """
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(name)
+    try:
+        try:
+            _write_all(fd, data)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def shared(folder: Path) -> bool:
