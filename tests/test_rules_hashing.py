@@ -44,10 +44,13 @@ def test_the_import_closure_of_web_1_equals_its_declared_modules():
 
 
 def test_an_import_inside_a_function_joins_the_closure(tmp_path, monkeypatch):
-    text = (SRC / "naming.py").read_text(encoding="utf-8") + "\n\ndef _late():\n    from knight import graph\n\n    return graph\n"
+    # The planted import names a leaf outside web-1 whose own closure is static: knight.failure reads the standard
+    # library alone, so the walk adds it and stops there.
+    assert "knight.failure" not in WEB_1 and hashing.closure(("knight.failure",)) == {"knight.failure"}
+    text = (SRC / "naming.py").read_text(encoding="utf-8") + "\n\ndef _late():\n    from knight import failure\n\n    return failure\n"
     point_at(monkeypatch, "knight.naming", copy_of(tmp_path, "naming.py", text))
-    assert "knight.graph" in hashing.imports("knight.naming")
-    assert "knight.graph" in hashing.closure(WEB_1[:1])
+    assert "knight.failure" in hashing.imports("knight.naming")
+    assert hashing.closure(WEB_1[:1]) == {*WEB_1, "knight.failure"}
 
 
 @pytest.mark.parametrize("line", ["import importlib\nimportlib.import_module('knight.graph')\n", "__import__('knight.graph')\n"])
