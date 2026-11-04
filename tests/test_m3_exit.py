@@ -38,9 +38,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shutil
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -51,7 +53,7 @@ import witness
 import yaml
 from knight import audit, authenticator, cli, daemons, findings, images, lab, records, report, run, scope
 from softauth import SoftAuthenticator
-from test_report import render_sign_lint
+from test_report import render_sign_lint, section, text_of
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -311,3 +313,22 @@ def test_a_lab_report_lints(tmp_path, monkeypatch):
     (signed,) = [e for e in audit.entries(eng) if e["kind"] == "report_signed"]
     assert json.loads(signed["data"]["statement"])["verified"] == [report.keyed_id(eng, fid) for fid in verified]
     assert b"juice-shop.lab.test" in full.read_bytes() and b"juice-shop.lab.test" not in clean.read_bytes()
+    # Each verified finding cites the three replay calls knight verify made of its request: in the full tier a
+    # "Replay k of 3" line names each entry of its reproduce.replays before its "Verified" line, which names the same
+    # three entries; the sanitized tier holds no such line.
+    got = {f["id"]: f for f in findings.collect(eng) if f["status"] == "verified"}
+    blocks = {b.split("`", 2)[1]: b for b in section(full.read_bytes(), 4).split("\n### ") if b.startswith("Finding `")}
+    for fid in verified:
+        seqs = [r["chain_seq"] for r in got[fid]["reproduce"]["replays"]]
+        shown = [text_of(line.encode()).strip() for line in blocks[fid].splitlines() if line.startswith("- ")]
+        replays = [(i, m) for i, line in enumerate(shown) if (m := re.match(r"Replay ([1-3]) of 3: run \S+, entry ([0-9]+), ", line))]
+        (judged,) = [i for i, line in enumerate(shown) if line.startswith("Verified: ")]
+        assert len(seqs) == 3 and [int(m[2]) for _i, m in replays] == seqs, (fid, seqs, shown)
+        assert [m[1] for _i, m in replays] == ["1", "2", "3"] and all(i < judged for i, _m in replays), shown
+        assert f", judged on replay entries {seqs[0]}, {seqs[1]} and {seqs[2]}: " in shown[judged], shown[judged]
+    assert not re.search(r"Replay [0-9]+ of ", text_of(section(clean.read_bytes(), 4).encode()))
+    # The chain holds three done replay calls of each distinct request the verified findings rest on.
+    done = Counter(e["data"]["replay_of"]["request_sha256"] for e in audit.entries(eng) if e["kind"] == "call"
+                   and e["data"].get("tool") == "replay" and e["data"].get("status") == "done")
+    requests = {f["reproduce"]["request"]["request_sha256"] for f in got.values()}
+    assert {sha: done[sha] for sha in requests} == dict.fromkeys(requests, 3), done
