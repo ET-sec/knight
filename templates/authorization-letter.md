@@ -28,14 +28,14 @@ The person signing for the Client confirms that:
 
 ### Phone callback
 
-Before testing starts, the Tester confirms the signer's authority by calling the Client back on a number published by the Client, never one taken from this letter or from the person who sent it, and records the call here. The Tester also records it in the engagement's audit chain with `knight authorize callback`, signed with the operator's key, and Knight runs no letter mode call until, of the records for the signed scope, the one with the latest call time confirms the signer's authority. A record of a later call that does not confirm it stops the run, and when two records give the same call time the authority is not confirmed. The flag for each field is in the last column.
+Before testing starts, the Tester confirms the signer's authority by calling the Client back on a number published by the Client, never one taken from this letter or from the person who sent it, and records the call here. The Tester also records it in the engagement's audit chain with `knight authorize callback`, signed with the operator's key, and Knight runs no letter mode call until, of the records for the signed scope, the one with the latest call time confirms the signer's authority. A record of a later call that does not confirm it stops the run, and when two records give the same call time the authority is not confirmed. The last column names the flag for the call time, the channel and the outcome, and for each of the other fields the key of the JSON object `knight authorize callback` reads from `--fields-fd N`; without that option the command asks for each on the terminal. Those fields name or reach a person, so they never go on the command line, which shell history and process listings keep, and Knight seals them under the engagement's evidence key.
 
-| Field | Entry | Flag |
+| Field | Entry | Flag or key |
 |-------|-------|------|
-| Who confirmed (name and title at the Client) | [name], [title] | `--confirmed-by`, `--title` |
-| Who called (name, for the Tester) | [name] | `--called-by` |
-| Number called | [number: digits, spaces and `+ - ( ) .`, 6 to 20 characters] | `--number` |
-| Where the number was published (never this letter) | [for example the Client's website contact page or a public register, with its address or reference] | `--published-at` |
+| Who confirmed (name and title at the Client) | [name], [title] | `confirmed_by`, `title` |
+| Who called (name, for the Tester) | [name] | `called_by` |
+| Number called | [number: digits, spaces and `+ - ( ) .`, 6 to 20 characters] | `number` |
+| Where the number was published (never this letter) | [for example the Client's website contact page or a public register, with its address or reference] | `published_at` |
 | When | [date and time with time zone offset, such as 2026-10-12T09:30:00+00:00] | `--when` |
 | Channel | [voice, video, in_person or other] | `--channel` |
 | Outcome | [authority confirmed / not confirmed] | `--outcome confirmed` or `--outcome not_confirmed` |

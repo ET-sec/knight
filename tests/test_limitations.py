@@ -827,3 +827,56 @@ def test_the_callback_docs_say_the_personal_fields_are_sealed() -> None:
     index = (decisions / "README.md").read_text()
     row = next(line for line in index.splitlines() if line.startswith("| [0030](0030-authority-and-policy.md) |"))
     assert "slice 3A pull request 3 (note of 2026-11-02)" in row
+
+
+def test_the_callback_docs_say_where_the_personal_fields_come_from() -> None:
+    """The pages say the personal fields come from a file descriptor or the
+    terminal and never the command line, that a withdrawal in the old format still withdraws while a confirmation in it
+    is recorded again, what `knight authorize check` says when backups or a close cut short keep the details, and that
+    the key is made before the call. Failed before: docs/scope.md and the letter template named the five fields as
+    flags, the pages said every record in the old format counts for nothing, decision 0030 still rejected sealing
+    among its alternatives, and the scope worksheet named no key step."""
+    flags = ("--confirmed-by", "--title", "--called-by", "--number", "--published-at")
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "officer's name")
+    for phrase in ("`--fields-fd N`", "never from its command line, which shell history and process listings keep",
+                   "A confirmation in that format counts for nothing: record the call again with `knight authorize callback`",
+                   "A withdrawal in that format still withdraws", "erased from this disk only", "`knight engagement close` again"):
+        assert phrase in effect, f"the callback data row does not say {phrase!r}"
+
+    scope_md = (ROOT / "docs" / "scope.md").read_text()
+    callback_item = next(line for line in scope_md.splitlines() if line.startswith("- The phone callback:"))
+    for phrase in ("`--fields-fd N`", "never go on the command line", "A withdrawal in that format still withdraws"):
+        assert phrase in callback_item, phrase
+    threat = (ROOT / "docs" / "threat-model.md").read_text()
+    row = next(line for line in threat.splitlines() if "`letter_authority_ok`" in line and line.startswith("| Spoofing"))
+    for phrase in ("never from its command line", "a withdrawal in that format still withdraws", "`test_a_withdrawal_in_the_v1_format_still_withdraws`",
+                   "`test_the_personal_fields_never_come_from_the_command_line`"):
+        assert phrase in row, phrase
+
+    kit = (ROOT / "templates" / "README.md").read_text()
+    step = next(line for line in kit.splitlines() if line.startswith("6. "))
+    assert ("`knight evidence migrate <engagement> --scope <scope> --pub <key>` (under passphrase custody, the default, which asks for the "
+            "passphrase that guards the key; letter mode refuses file custody)") in step
+    assert "`--fields-fd N`" in step and "never on the command line" in step
+    worksheet = (ROOT / "templates" / "scope-worksheet.md").read_text()
+    assert "Before the call, make the engagement's evidence key with `knight evidence migrate ENGAGEMENT --scope SCOPE --pub ...`." in worksheet
+    assert ("The record is kept in the audit chain, not in the scope file, and who confirmed, their title, who called, the number and where it "
+            "is published are sealed under that key and erased at close.") in worksheet
+    assert "`--fields-fd N`" in worksheet
+    letter = (ROOT / "templates" / "authorization-letter.md").read_text()
+    assert "`--fields-fd N`" in letter and "never go on the command line" in letter
+    for page, text in (("docs/scope.md", scope_md), ("templates/README.md", kit), ("templates/scope-worksheet.md", worksheet),
+                       ("templates/authorization-letter.md", letter)):
+        for flag in flags:
+            assert f"`{flag}`" not in text and f"{flag}," not in text, f"{page} names the removed flag {flag}"
+
+    adr = (ROOT / "docs" / "decisions" / "0030-authority-and-policy.md").read_text()
+    alternative = next(line for line in adr.splitlines() if line.startswith("**Seal the officer's details under the engagement key.**"))
+    assert alternative.endswith("Taken by owner decision B on 2026-11-02, in slice 3A pull request 3: see the note of that date.")
+    note = next(line for line in adr.split("## Notes", 1)[1].splitlines() if line.startswith("- Note, 2026-11-02:"))
+    assert "asks for the engagement's key" not in note
+    for phrase in ("`knight authorize callback` reads the engagement's writer card (`keystore.ensure`) before anything is signed and never "
+                   "unwraps the key, so it never asks for the passphrase", "`--fields-fd N`", "never from its command line",
+                   "A withdrawal in that format still withdraws", "erased from this disk only", "`knight engagement close` again"):
+        assert phrase in note, phrase
