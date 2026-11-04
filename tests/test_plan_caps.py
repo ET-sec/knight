@@ -236,13 +236,21 @@ def test_an_edit_to_the_registry_package_cannot_lift_a_cap(monkeypatch):
     assert plan.compute(rec, STAND_IN) == capped
     # Neither the registry nor the planner, which no plan hashes, imports or names the code that applies a cap. A
     # local called `capped` (plan._advisor_replay holds one) is not that code, so a bare `capped` counts only when
-    # imported.
+    # imported or read as an attribute. Every part of a dotted import counts, so `import knight.rules.caps as _k`
+    # names caps, and a star import counts its module's parts.
     for path in (SRC / "rules" / "__init__.py", SRC / "plan.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         names = {n.attr if isinstance(n, ast.Attribute) else n.id for n in ast.walk(tree) if isinstance(n, (ast.Attribute, ast.Name))}
-        imported = {x for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names for x in (a.name, a.asname)}
+        attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        imported: set[str | None] = set()
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                for a in n.names:
+                    imported.update((*a.name.split("."), a.asname))
+                    if a.name == "*":
+                        imported.update((getattr(n, "module", None) or "").split("."))
         assert names & {"caps", "capped_advisor", "capping"} == set(), path
-        assert imported & {"caps", "capped", "capped_advisor", "capping"} == set(), path
+        assert (imported | attrs) & {"caps", "capped", "capped_advisor", "capping"} == set(), path
 
 
 def test_capped_advisor_numbers_the_ranks_again_and_selects_the_first_candidate_left():
