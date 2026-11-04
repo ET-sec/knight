@@ -2,13 +2,13 @@
 """Knight's replay tool, run inside the hardened replay image.
 
 One run resends one request a scanner observed, a GET or a HEAD, to the one
-address and port the gate approved, --sends times (the profile fixes three),
---gap seconds apart, and prints what came back. One request may also be
-replayed as several runs of one send each: --ordinal says which of them this
-run is, and a run whose ordinal is above 1 waits --gap seconds before its
-first send, so the sends stay spaced as one run spaces them. The verifier
-judges the replies against a fixed table of criteria per scanner rule;
-nothing here judges anything.
+address and port the gate approved, --sends times (the profile's sends input,
+3 by default), --gap seconds apart, and prints what came back. One request may
+also be replayed as several runs of one send each: --ordinal says which of
+them this run is, and a run whose ordinal is above 1 waits --gap seconds
+before its first send, so the sends stay spaced as one run spaces them. The
+verifier judges the replies against a fixed table of criteria per scanner
+rule; nothing here judges anything.
 
 What it sends is fixed and fully known, so the harness can hash it before the
 run: the request line, then exactly these headers in this order and nothing
@@ -21,13 +21,14 @@ else, no cookie and no body:
 
 The Host header comes from --host-header, which the harness builds from the
 approved target name or address, never from the scanner's report. The tool
-checks it too: the header's host, without the brackets of an IPv6 address,
-must be --target as the gate spells it (lower case, one trailing dot removed,
-an address written canonically) or --address, or the run is refused. The path
-must be in origin form: exactly one leading slash, every character printable
-ASCII (0x21 to 0x7e), and no backslash or #, so it can never name another
-host. Anything out of form is refused with exit 2 before any connection. It
-follows no redirect: a 3xx is printed like any other reply. For https it sets
+checks it too: the header's host, without the brackets of an Internet Protocol
+version 6 (IPv6) address, must be --target as the gate spells it (lower case,
+one trailing dot removed, an address written canonically) or --address, or
+the run is refused. The path must be in origin form: exactly one leading
+slash, every character printable ASCII (0x21 to 0x7e), and no backslash or #,
+so it can never name another host. Anything out of form is refused with exit 2
+before any connection. It follows no redirect: a 3xx is printed like any
+other reply. For https it sets
 Server Name Indication to the host name and does not check the certificate,
 as Knight's crawler does, since a lab or test target rarely has one a public
 authority signed.

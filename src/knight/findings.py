@@ -629,10 +629,13 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     `replay_entry` and is read exactly as it was. One that carries
     `replay_entries` names one to three replay calls in chain order, each
     checked as the one call is, with `replay_entry` the last of them, or, for
-    an inconclusive verdict on a call that did not finish, that call. Each
-    finished call's record holds as many replies as its `sends` input asked
-    for (three when the input is left out), and the replies of all of them,
-    in chain order, are judged again as one replay (web.judge_replays).
+    an inconclusive verdict on a call that did not finish, that call. An
+    inconclusive verdict whose `replay_entry` is None, since its first call
+    never reached the chain, may name none; the ones it names are held to the
+    same order. Each finished call's record holds as many replies as its
+    `sends` input asked for (three when the input is left out), and the
+    replies of all of them, in chain order, are judged again as one replay
+    (web.judge_replays).
 
     None for an inconclusive verdict on a call that did not finish, which
     has no replies to judge again, and for a verdict whose first replay entry
@@ -654,7 +657,8 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     refs = data["replay_entries"] if several else [ref]
     if several and not (isinstance(refs, list) and (1 if ref is not None or not inconclusive else 0) <= len(refs) <= web.SENDS
                         and all(type(n) is int and 0 <= n < seq for n in refs) and all(a < b for a, b in zip(refs, refs[1:], strict=False))):
-        raise FindingError(f"{where} names replay entries {refs!r}, which are not one to three entries before it in ascending chain order")
+        raise FindingError(f"{where} names replay entries {refs!r}, which are not one to three entries before it in ascending chain order, "
+                           "or none for an inconclusive verdict that names no replay entry")
     if inconclusive and ref is None:
         # The first call of the replay was refused or halted before it had a chain entry; nothing to judge, and the verdict moves nothing.
         return None

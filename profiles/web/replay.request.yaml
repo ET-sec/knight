@@ -55,6 +55,7 @@ memory: 128m
 pids: 16
 parser: replay_v1
 evidence: [stdout_jsonl]
-# What `knight plan --estimate` counts (decision 0017): the three sends, and nothing more.
+# What `knight plan --estimate` counts (decision 0017): the call's sends input, three when it is left out, and nothing
+# more. The floor below is used only when a call carries no sends value.
 estimate:
   requests_at_least: {http: 3, https: 3}

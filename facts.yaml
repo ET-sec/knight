@@ -314,7 +314,7 @@ facts:
     source: {python: src/knight/parse.py, name: MAX_URL}
   # Replay (web lane verifier)
   replay_sends:
-    # Replies one replay call gets back, and the number a verdict needs.
+    # Replies a verdict needs, from one call of that many sends or that many calls of one send each.
     format: word
     source: {python: src/knight/verify/web.py, name: SENDS}
     copies:
