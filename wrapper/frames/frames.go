@@ -238,6 +238,8 @@ func ReadAllowing(r io.Reader, manifest map[string]uint64, mayBeEmpty map[string
 		return End{}, err
 	}
 	seen := make(map[string]bool, len(declared))
+	// The exit each accepted empty member frame measured, in arrival order, checked against the final frame's status.
+	var exits []emptyExit
 	for {
 		var head [1]byte
 		if _, err := io.ReadFull(r, head[:]); err != nil {
@@ -248,7 +250,7 @@ func ReadAllowing(r io.Reader, manifest map[string]uint64, mayBeEmpty map[string
 		}
 		kind := head[0]
 		if kind == TypeFinal {
-			return readFinal(r, declared, seen)
+			return readFinal(r, declared, seen, exits)
 		}
 		if kind != TypeMember && !(kind == TypeEmpty && magic == Magic) {
 			return End{}, fail("header", "unknown frame type byte 0x%02x", kind)
@@ -256,7 +258,7 @@ func ReadAllowing(r io.Reader, manifest map[string]uint64, mayBeEmpty map[string
 		if len(seen) >= len(declared) {
 			return End{}, fail("extra", "a member frame beyond the %d the header declared", len(declared))
 		}
-		member, err := readMember(r, kind, declared, seen, mayBeEmpty)
+		member, err := readMember(r, kind, declared, seen, mayBeEmpty, &exits)
 		if err != nil {
 			return End{}, err
 		}
@@ -268,8 +270,8 @@ func ReadAllowing(r io.Reader, manifest map[string]uint64, mayBeEmpty map[string
 }
 
 // readMember reads one member frame, or one empty member frame, after its type byte, checking each field before
-// the next is read.
-func readMember(r io.Reader, kind byte, declared map[string]uint64, seen map[string]bool, mayBeEmpty map[string]bool) (Member, error) {
+// the next is read. An accepted empty member frame's exit is appended to exits.
+func readMember(r io.Reader, kind byte, declared map[string]uint64, seen map[string]bool, mayBeEmpty map[string]bool, exits *[]emptyExit) (Member, error) {
 	var one [1]byte
 	if err := exact(r, one[:], "truncated"); err != nil {
 		return Member{}, err
@@ -294,7 +296,7 @@ func readMember(r io.Reader, kind byte, declared map[string]uint64, seen map[str
 		return Member{}, fail("duplicate", "member %s was sent twice", quoted(name))
 	}
 	if kind == TypeEmpty {
-		return readEmpty(r, name, mayBeEmpty)
+		return readEmpty(r, name, mayBeEmpty, exits)
 	}
 	var eight [8]byte
 	if err := exact(r, eight[:], "truncated"); err != nil {
@@ -335,7 +337,7 @@ func readMember(r io.Reader, kind byte, declared map[string]uint64, seen map[str
 
 // readEmpty reads the rest of an empty member frame after its name: the measured stdout bytes, exit and stderr
 // bytes, then the checks in the Python reader's order.
-func readEmpty(r io.Reader, name string, mayBeEmpty map[string]bool) (Member, error) {
+func readEmpty(r io.Reader, name string, mayBeEmpty map[string]bool, exits *[]emptyExit) (Member, error) {
 	var raw [8 + 4 + 8]byte
 	if err := exact(r, raw[:], "truncated"); err != nil {
 		return Member{}, err
@@ -352,6 +354,7 @@ func readEmpty(r io.Reader, name string, mayBeEmpty map[string]bool) (Member, er
 	if exit != 0 {
 		return Member{}, fail("empty", "member %s is empty but the tool exited %d", quoted(name), exit)
 	}
+	*exits = append(*exits, emptyExit{name, exit})
 	label := "clean"
 	if stderr != 0 {
 		label = "spoke"
@@ -360,8 +363,15 @@ func readEmpty(r io.Reader, name string, mayBeEmpty map[string]bool) (Member, er
 	return Member{Name: name, Data: []byte{}, SHA256: hex.EncodeToString(sum[:]), Empty: label}, nil
 }
 
-// readFinal reads the final frame after its type byte, then checks the counts and that nothing follows.
-func readFinal(r io.Reader, declared map[string]uint64, seen map[string]bool) (End, error) {
+// emptyExit is the exit an accepted empty member frame measured.
+type emptyExit struct {
+	name string
+	exit int32
+}
+
+// readFinal reads the final frame after its type byte, then checks the counts, each empty member's exit against the
+// final frame's status, and that nothing follows.
+func readFinal(r io.Reader, declared map[string]uint64, seen map[string]bool, exits []emptyExit) (End, error) {
 	var four [4]byte
 	if err := exact(r, four[:], "truncated"); err != nil {
 		return End{}, err
@@ -383,6 +393,11 @@ func readFinal(r io.Reader, declared map[string]uint64, seen map[string]bool) (E
 	if len(missing) > 0 {
 		sort.Strings(missing)
 		return End{}, fail("count", "the header declared [%s], which never arrived", strings.Join(missing, ", "))
+	}
+	for _, e := range exits {
+		if e.exit != end.Status {
+			return End{}, fail("empty", "member %s is empty with exit %d but the final frame's status is %d", quoted(e.name), e.exit, end.Status)
+		}
 	}
 	var one [1]byte
 	n, err := io.ReadFull(r, one[:])

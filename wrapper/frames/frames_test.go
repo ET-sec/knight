@@ -30,6 +30,7 @@ var goldenRows = []string{
 	"duplicate_decl.bin",
 	"duplicate_member.bin",
 	"empty_exit_nonzero.bin",
+	"empty_exit_vs_final.bin",
 	"empty_in_v1.bin",
 	"empty_not_marked.bin",
 	"empty_ok.bin",
@@ -743,6 +744,7 @@ func TestWriteDeclaredSendsTheEmptyMemberAsMeasured(t *testing.T) {
 		{"empty_spoke.bin", Measured{Stderr: 12}, 0},
 		{"empty_stdout_read.bin", Measured{Stdout: 5}, 0},
 		{"empty_exit_nonzero.bin", Measured{Exit: 3}, 3},
+		{"empty_exit_vs_final.bin", Measured{}, 3},
 	}
 	for _, c := range cases {
 		var out bytes.Buffer
@@ -753,5 +755,43 @@ func TestWriteDeclaredSendsTheEmptyMemberAsMeasured(t *testing.T) {
 		if !bytes.Equal(out.Bytes(), readVector(t, c.vector)) {
 			t.Errorf("WriteDeclared does not reproduce %s:\n% x", c.vector, out.Bytes())
 		}
+	}
+}
+
+// The final frame carries the wrapper's exit status, and an empty member carries the exit the wrapper measured; a
+// stream where they differ is refused, after the final frame's counts and before the check for a trailing byte.
+func TestAnEmptyMembersExitMustEqualTheFinalFramesStatus(t *testing.T) {
+	manifest := map[string]uint64{"alpha": 64}
+	marked := map[string]bool{"alpha": true}
+	finalWith := func(status int32, count byte) []byte {
+		return []byte{TypeFinal, byte(uint32(status) >> 24), byte(uint32(status) >> 16), byte(uint32(status) >> 8), byte(status), 0, count}
+	}
+	head := header(entry{"alpha", 64})
+	cases := []struct {
+		what   string
+		stream []byte
+		want   string
+		check  string
+	}{
+		{"final status 3", slices.Concat(head, empty("alpha", 0, 0, 0), finalWith(3, 1)), "empty", "is empty with exit 0 but the final frame's status is 3"},
+		{"final status -9", slices.Concat(head, empty("alpha", 0, 0, 0), finalWith(-9, 1)), "empty", "the final frame's status is -9"},
+		{"a wrong count first", slices.Concat(head, empty("alpha", 0, 0, 0), finalWith(3, 2)), "count", "final count 2"},
+		{"before a trailing byte", slices.Concat(head, empty("alpha", 0, 0, 0), finalWith(3, 1), []byte{0}), "empty", "final frame's status is 3"},
+	}
+	for _, c := range cases {
+		_, _, err := readMarked(bytes.NewReader(c.stream), manifest, marked)
+		var fe *Error
+		if !errors.As(err, &fe) || fe.Reason != c.want || !strings.Contains(err.Error(), c.check) {
+			t.Errorf("%s: want %s with %q, got %v", c.what, c.want, c.check, err)
+		}
+	}
+	// A member with a body under a non-zero final status is the harness's to judge (its status check), not the reader's.
+	members, end, err := readMarked(bytes.NewReader(slices.Concat(head, member("alpha", 1, []byte("x")), finalWith(3, 1))), manifest, marked)
+	if err != nil || len(members) != 1 || end.Status != 3 {
+		t.Fatalf("a body member under status 3 must still read: %v %+v", err, members)
+	}
+	members, _, err = readMarked(bytes.NewReader(slices.Concat(head, empty("alpha", 0, 0, 0), finalWith(0, 1))), manifest, marked)
+	if err != nil || len(members) != 1 || members[0].Empty != "clean" {
+		t.Fatalf("an empty member under status 0 must read: %v %+v", err, members)
 	}
 }

@@ -70,7 +70,7 @@ Every refusal carries a FrameError whose reason is one short lower case code fro
   - extra       a member frame or an empty member frame after the header's declared count was reached.
   - oversize    a body length, or a declared cap, over the cap it is checked against.
   - empty       a zero length body, or an empty member frame for a name not marked may-be-empty, with stdout
-                bytes read or with a non-zero exit.
+                bytes read or with a non-zero exit, or whose exit differs from the final frame's exit status.
   - hash        a body whose SHA-256 does not match the 32 bytes that follow it.
   - truncated   the stream ended after the header, before a member or the final frame was complete.
   - count       the final frame's count did not equal the members read, or a member the header declared never arrived.
@@ -93,7 +93,8 @@ a codec in another language must check in the same order:
     its 20 measured bytes ("truncated" if they are cut short), then a name not marked may-be-empty, stdout
     bytes read, and a non-zero exit, each "empty".
   - The final frame: its count against the members read, then a declared member that never
-    arrived (both "count"), then a byte after it ("trailing").
+    arrived (both "count"), then each empty member's measured exit against the final
+    frame's exit status, in the order they arrived ("empty"), then a byte after it ("trailing").
 
 This module reads no file and no Knight home; it names no evidence folder and imports no
 records. It is standard library only.
@@ -244,6 +245,8 @@ def read(stream: Readable, manifest: Mapping[str, int], may_be_empty: Set[str] =
     """
     magic, declared = _read_header(stream, manifest)
     seen: set[str] = set()
+    # The exit each accepted empty member frame measured, checked against the final frame's status.
+    exits: dict[str, int] = {}
     while True:
         head = stream.read(1)
         if not head:
@@ -257,6 +260,9 @@ def read(stream: Readable, manifest: Mapping[str, int], may_be_empty: Set[str] =
             missing = set(declared) - seen
             if missing:
                 raise FrameError("count", f"the header declared {sorted(missing)!r}, which never arrived")
+            for name, measured in exits.items():
+                if measured != status:
+                    raise FrameError("empty", f"member {name!r} is empty with exit {measured} but the final frame's status is {status}")
             if stream.read(1):
                 raise FrameError("trailing", "a byte follows the final frame")
             yield End(status, written)
@@ -274,7 +280,7 @@ def read(stream: Readable, manifest: Mapping[str, int], may_be_empty: Set[str] =
         if name in seen:
             raise FrameError("duplicate", f"member {name!r} was sent twice")
         if kind == EMPTY:
-            member = _read_empty(stream, name, may_be_empty)
+            member = _read_empty(stream, name, may_be_empty, exits)
             seen.add(name)
             yield member
             continue
@@ -299,8 +305,11 @@ def read(stream: Readable, manifest: Mapping[str, int], may_be_empty: Set[str] =
         yield Member(name, bytes(body), digest.hexdigest())
 
 
-def _read_empty(stream: Readable, name: str, may_be_empty: Set[str]) -> Member:
-    """The rest of an empty member frame after its name: the measured stdout bytes, exit and stderr bytes, then the checks."""
+def _read_empty(stream: Readable, name: str, may_be_empty: Set[str], exits: dict[str, int]) -> Member:
+    """The rest of an empty member frame after its name: the measured stdout bytes, exit and stderr bytes, then the checks.
+
+    An accepted frame's exit goes into `exits`, for the check against the final frame's status.
+    """
     raw = _exact(stream, _U64.size + _I32.size + _U64.size, "truncated")
     (stdout,) = _U64.unpack(raw[:8])
     (status,) = _I32.unpack(raw[8:12])
@@ -311,6 +320,7 @@ def _read_empty(stream: Readable, name: str, may_be_empty: Set[str]) -> Member:
         raise FrameError("empty", f"member {name!r} is empty but {stdout} bytes were read from the tool's stdout")
     if status != 0:
         raise FrameError("empty", f"member {name!r} is empty but the tool exited {status}")
+    exits[name] = status
     return Member(name, b"", hashlib.sha256(b"").hexdigest(), "spoke" if stderr else "clean")
 
 

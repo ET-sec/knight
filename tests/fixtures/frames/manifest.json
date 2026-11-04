@@ -117,6 +117,16 @@
     ],
     "reason": "empty"
   },
+  "empty_exit_vs_final.bin": {
+    "check": "member 'alpha' is empty with exit 0 but the final frame's status is 3",
+    "manifest": {
+      "alpha": 1024
+    },
+    "may_be_empty": [
+      "alpha"
+    ],
+    "reason": "empty"
+  },
   "empty_in_v1.bin": {
     "check": "unknown frame type byte 0x03",
     "manifest": {

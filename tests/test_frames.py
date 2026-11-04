@@ -30,7 +30,7 @@ HARNESS_REASONS = {"status"}
 # Every vector, by file name, so a vector removed from both the folder and manifest.json still fails.
 VECTORS = {
     "bad_magic.bin", "count_over_64.bin", "count_over_manifest.bin", "count_zero.bin", "duplicate_decl.bin",
-    "duplicate_member.bin", "empty_exit_nonzero.bin", "empty_in_v1.bin", "empty_not_marked.bin", "empty_ok.bin",
+    "duplicate_member.bin", "empty_exit_nonzero.bin", "empty_exit_vs_final.bin", "empty_in_v1.bin", "empty_not_marked.bin", "empty_ok.bin",
     "empty_spoke.bin", "empty_stdout_read.bin", "empty_truncated.bin", "extra_member.bin", "good.bin", "good_v2.bin",
     "name_control.bin", "name_empty_header.bin", "name_empty_member.bin", "name_length_65.bin", "name_nul.bin",
     "never_sent.bin", "oversize.bin", "oversize_body_under_manifest.bin", "oversize_header_cap.bin",
@@ -389,3 +389,25 @@ def test_write_sends_a_measured_empty_member_and_refuses_one_in_version_1() -> N
     frames.write(v1, [("alpha", b"first body"), ("beta", b"second body, a little longer")], caps={"alpha": 1024, "beta": 1024},
                  magic=frames.MAGIC_V1)
     assert v1.getvalue() == (FIXTURES / "good.bin").read_bytes()
+
+
+def test_an_empty_members_exit_must_equal_the_final_frames_status() -> None:
+    # The final frame carries the wrapper's exit status and an empty member the exit it measured; a stream where they
+    # differ is refused, after the final frame's counts and before the check for a trailing byte.
+    manifest = {"alpha": 64}
+    marked = frozenset({"alpha"})
+    head = _header([(b"alpha", 64)])
+    with pytest.raises(frames.FrameError, match=r"is empty with exit 0 but the final frame's status is 3") as caught:
+        _read(head + _empty(b"alpha") + _final(1, status=3), manifest, marked)
+    assert caught.value.reason == "empty"
+    with pytest.raises(frames.FrameError, match=r"the final frame's status is -9"):
+        _read(head + _empty(b"alpha") + _final(1, status=-9), manifest, marked)
+    with pytest.raises(frames.FrameError, match="final count 2") as caught:
+        _read(head + _empty(b"alpha") + _final(2, status=3), manifest, marked)
+    assert caught.value.reason == "count"
+    with pytest.raises(frames.FrameError, match=r"the final frame's status is 3") as caught:
+        _read(head + _empty(b"alpha") + _final(1, status=3) + b"\x00", manifest, marked)
+    assert caught.value.reason == "empty"
+    # A member with a body under a non-zero final status is the harness's to judge (run.py's status check), not the reader's.
+    assert [m.data for m in _read(head + _member(b"alpha", b"x") + _final(1, status=3), manifest, marked)] == [b"x"]
+    assert [m.empty for m in _read(head + _empty(b"alpha") + _final(1), manifest, marked)] == ["clean"]
