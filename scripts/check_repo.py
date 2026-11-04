@@ -1065,6 +1065,63 @@ def check_lab_list(errors: list[str]) -> None:
         errors.append(f"{CI}: the lab job's live test step names {n}, which is not a tracked test module with a {livemods.LAB} marker")
 
 
+SHARD_RUN = ("python", "-m", "pytest", "-q", "-n", "auto")
+
+
+def is_test_module(name: str) -> bool:
+    """A file pytest collects under tests/: its default patterns test_*.py and *_test.py."""
+    base = PurePosixPath(name).name
+    return name.startswith("tests/") and base.endswith(".py") and (base.startswith("test_") or base.endswith("_test.py"))
+
+
+def check_shards(errors: list[str]) -> None:
+    """The unit tests run in the shard jobs the policy job needs, and each tracked test module is in exactly one.
+
+    Each shard names its modules one by one, so a new module no shard names would never run in CI and its tests
+    would pass review unrun (the pytest shards, 2026-11-04). The policy job's gate over the shards is held by
+    scripts/facts.py `gate_errors`, reported here too.
+    """
+    if CI not in tracked.files(ROOT):
+        errors.append(f"{CI}: missing or not tracked; its shard jobs run the unit tests")
+        return
+    ci = yaml.safe_load((ROOT / CI).read_text(encoding="utf-8"))
+    errors.extend(facts.gate_errors(ci))
+    shards = facts.gate_needs(ci)
+    if not shards:
+        errors.append(f"{CI}: the {facts.GATE} job needs no unit test shard, so no job runs the unit tests")
+        return
+    seen: dict[str, list[str]] = {}
+    for shard in shards:
+        job = (ci.get("jobs") or {}).get(shard)
+        if not isinstance(job, dict):
+            continue  # gate_errors names a need that is not a job
+        steps = [s for s in job.get("steps") or [] if isinstance(s, dict) and "-m pytest" in str(s.get("run", ""))]
+        if len(steps) != 1:
+            errors.append(f"{CI}: shard {shard} needs exactly one pytest step, found {len(steps)}")
+            continue
+        # A job that may fail reports success to the job that needs it, and a step with an if may never run, so the
+        # shard would pass with its tests unrun or failed.
+        if "continue-on-error" in job or not set(steps[0]) <= {"name", "env", "run"}:
+            errors.append(f"{CI}: shard {shard} has no continue-on-error, and its pytest step has only a name, env and run")
+            continue
+        runs = [str(steps[0]["run"])]
+        words = shlex.split(runs[0])
+        files = words[len(SHARD_RUN):]
+        if tuple(words[:len(SHARD_RUN)]) != SHARD_RUN or not files or not all(is_test_module(w) for w in files):
+            errors.append(f"{CI}: shard {shard} runs pytest some other way; a shard runs `{' '.join(SHARD_RUN)}` followed only by test modules")
+            continue
+        for name in files:
+            seen.setdefault(name, []).append(shard)
+    modules = {n for n in tracked.files(ROOT) if is_test_module(n)}
+    for name in sorted(modules - seen.keys()):
+        errors.append(f"{name}: no unit test shard in {CI} runs it; add it to the list of one shard the {facts.GATE} job needs")
+    for name, where in sorted(seen.items()):
+        if name not in modules:
+            errors.append(f"{CI}: shard {where[0]} names {name}, which is not a tracked test module")
+        elif len(where) > 1:
+            errors.append(f"{name}: runs in {len(where)} unit test shards in {CI} ({', '.join(where)}); list it in one")
+
+
 def check_docker_calls(errors: list[str]) -> None:
     """Every docker command under src/knight is built by daemons.py, so each names its daemon with --host (06-build-review).
 
@@ -1598,6 +1655,7 @@ def run(args: argparse.Namespace) -> int:
     check_benchmark_suites(warnings)
     check_workflows(errors)
     check_lab_list(errors)
+    check_shards(errors)
     check_docker_calls(errors)
     check_opa_calls(errors)
     check_opa_versions(errors)

@@ -22,10 +22,262 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The unit tests, split three ways so each part runs on a runner of its own. Each shard names its test modules,
+  # and every tracked test module is in exactly one list (scripts/check_repo.py check_shards); a new module goes on
+  # one of them. The lists were balanced by the number of tests in each module. Each shard has the setup the tests
+  # need: the pinned OPA checked against its hash for the tests that run the gate, and Semgrep in an environment of
+  # its own for tests/test_semgrep.py. The shards are not required checks: the policy job needs them and fails
+  # unless each one passed.
+  unit-1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
+        with:
+          version: 1.22.0
+      - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
+        run: |
+          want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
+          test "$(printf '%s\n' "$want" | grep -cE '^[0-9a-f]{64}$')" -eq 1
+          echo "$want  $(command -v opa)" | sha256sum --check --strict -
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Install Semgrep in an environment of its own (version and hashes pinned)
+        run: |
+          python -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
+      - name: Python unit tests, shard 1 of 3
+        env:
+          PYTHONPATH: src
+          KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
+        run: >-
+          python -m pytest -q -n auto
+          tests/injection/test_pipeline.py
+          tests/injection/test_required_checks.py
+          tests/live/test_ipv6_live.py
+          tests/test_admission.py
+          tests/test_advisor.py
+          tests/test_advisor_eval.py
+          tests/test_approvals_v2_exit.py
+          tests/test_authenticator.py
+          tests/test_batch.py
+          tests/test_check_repo_authorization.py
+          tests/test_check_repo_catalog.py
+          tests/test_check_repo_docker.py
+          tests/test_check_repo_home.py
+          tests/test_check_repo_parsers.py
+          tests/test_check_repo_quality.py
+          tests/test_check_repo_supply.py
+          tests/test_commitsvc.py
+          tests/test_crawler.py
+          tests/test_credential.py
+          tests/test_decide.py
+          tests/test_estimate.py
+          tests/test_evidence.py
+          tests/test_findings.py
+          tests/test_frames_exit.py
+          tests/test_gate.py
+          tests/test_graph.py
+          tests/test_knightd_approval.py
+          tests/test_livelab.py
+          tests/test_m3_exit.py
+          tests/test_mode.py
+          tests/test_notes.py
+          tests/test_opa.py
+          tests/test_parity.py
+          tests/test_passkey.py
+          tests/test_passkey_browser.py
+          tests/test_profile.py
+          tests/test_ranges.py
+          tests/test_replay.py
+          tests/test_run.py
+          tests/test_sched_scenarios.py
+          tests/test_supply_fetch.py
+          tests/test_supply_lock.py
+          tests/test_supply_trust.py
+          tests/test_tool_attach_edges.py
+          tests/test_verifier.py
+          tests/test_verify.py
+          tests/test_zap.py
+
+  unit-2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
+        with:
+          version: 1.22.0
+      - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
+        run: |
+          want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
+          test "$(printf '%s\n' "$want" | grep -cE '^[0-9a-f]{64}$')" -eq 1
+          echo "$want  $(command -v opa)" | sha256sum --check --strict -
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Install Semgrep in an environment of its own (version and hashes pinned)
+        run: |
+          python -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
+      - name: Python unit tests, shard 2 of 3
+        env:
+          PYTHONPATH: src
+          KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
+        run: >-
+          python -m pytest -q -n auto
+          tests/injection/test_advisor_attacks.py
+          tests/injection/test_advisor_exit.py
+          tests/injection/test_m2_exit.py
+          tests/live/test_crash_points_live.py
+          tests/live/test_tools_install_live.py
+          tests/live/test_witness_live.py
+          tests/property/test_decide_properties.py
+          tests/test_advisor_plan.py
+          tests/test_approval.py
+          tests/test_authorize.py
+          tests/test_callback.py
+          tests/test_check_repo_lab_list.py
+          tests/test_check_repo_opa.py
+          tests/test_check_repo_tracked.py
+          tests/test_ci.py
+          tests/test_control.py
+          tests/test_daemons.py
+          tests/test_dockerargv.py
+          tests/test_docs_truth.py
+          tests/test_doctor.py
+          tests/test_doh.py
+          tests/test_es2_exit.py
+          tests/test_frames.py
+          tests/test_githooks.py
+          tests/test_graph_web.py
+          tests/test_guard.py
+          tests/test_keystore.py
+          tests/test_knightd_crash.py
+          tests/test_lab.py
+          tests/test_loot.py
+          tests/test_m1_exit.py
+          tests/test_mutation_edges.py
+          tests/test_osint.py
+          tests/test_output.py
+          tests/test_passkey_signing.py
+          tests/test_queuestore.py
+          tests/test_reconcile.py
+          tests/test_records.py
+          tests/test_report.py
+          tests/test_sandbox.py
+          tests/test_sarif.py
+          tests/test_schedjournal.py
+          tests/test_scope.py
+          tests/test_supply_consent.py
+          tests/test_supply_toolset.py
+          tests/test_tokens.py
+          tests/test_tools.py
+
+  unit-3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
+        with:
+          version: 1.22.0
+      - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
+        run: |
+          want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
+          test "$(printf '%s\n' "$want" | grep -cE '^[0-9a-f]{64}$')" -eq 1
+          echo "$want  $(command -v opa)" | sha256sum --check --strict -
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Install Semgrep in an environment of its own (version and hashes pinned)
+        run: |
+          python -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
+      - name: Python unit tests, shard 3 of 3
+        env:
+          PYTHONPATH: src
+          KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
+        run: >-
+          python -m pytest -q -n auto
+          tests/injection/test_injection.py
+          tests/live/test_halt_live.py
+          tests/live/test_isolation_live.py
+          tests/property/test_gate_properties.py
+          tests/test_addresses.py
+          tests/test_anchor.py
+          tests/test_anchor_real.py
+          tests/test_audit.py
+          tests/test_binding.py
+          tests/test_check_repo_anchor.py
+          tests/test_check_repo_evidence.py
+          tests/test_check_repo_knightd.py
+          tests/test_check_repo_models.py
+          tests/test_check_repo_shards.py
+          tests/test_cli_knightd.py
+          tests/test_cli_sched.py
+          tests/test_cli_tools.py
+          tests/test_close.py
+          tests/test_confine.py
+          tests/test_consult.py
+          tests/test_container.py
+          tests/test_decision.py
+          tests/test_dispatch.py
+          tests/test_doh_live.py
+          tests/test_facts.py
+          tests/test_home.py
+          tests/test_images.py
+          tests/test_intake.py
+          tests/test_knightd.py
+          tests/test_limitations.py
+          tests/test_livemods.py
+          tests/test_migrate.py
+          tests/test_packaging.py
+          tests/test_parse.py
+          tests/test_parser_registry.py
+          tests/test_pins.py
+          tests/test_plan.py
+          tests/test_plan_web.py
+          tests/test_preflight.py
+          tests/test_pump.py
+          tests/test_report_lint.py
+          tests/test_runsc.py
+          tests/test_sched.py
+          tests/test_semgrep.py
+          tests/test_supply_install.py
+          tests/test_tool_freshness.py
+          tests/test_trust.py
+          tests/test_witness.py
+
+  # The required check that stands for the unit test shards. It needs them and runs whatever they ended in, since a
+  # job skipped because a job it needs failed reports a skipped check, which GitHub counts as passed; its first step
+  # fails unless each shard's result is exactly success (scripts/facts.py gate_errors holds this step and the if).
   policy:
+    needs: [unit-1, unit-2, unit-3]
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Every unit test shard this job needs passed
+        env:
+          RESULT_UNIT_1: ${{ needs.unit-1.result }}
+          RESULT_UNIT_2: ${{ needs.unit-2.result }}
+          RESULT_UNIT_3: ${{ needs.unit-3.result }}
+        run: |
+          test "$RESULT_UNIT_1" = success || { echo "unit-1 ended $RESULT_UNIT_1, not success"; exit 1; }
+          test "$RESULT_UNIT_2" = success || { echo "unit-2 ended $RESULT_UNIT_2, not success"; exit 1; }
+          test "$RESULT_UNIT_3" = success || { echo "unit-3 ended $RESULT_UNIT_3, not success"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -53,8 +305,7 @@ jobs:
       # in the batch rules the property tests load beside it.
       - name: The gate and the property tests' batch rules pass OPA's strict checks
         run: opa check --strict policy catalog examples/scope tests/property/gate_batch.rego
-      # The knight command (scope signing and gate check) is tested against the
-      # same gate, so it runs in this job where OPA is installed.
+      # Python for ruff, mypy and the root-owned anchor step below; the unit tests run in the shards above.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -78,11 +329,6 @@ jobs:
         run: |
           "$RUNNER_TEMP/semgrep/bin/semgrep" --test --metrics=off scripts/semgrep/
           "$RUNNER_TEMP/semgrep/bin/semgrep" scan --metrics=off --error --disable-nosem --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
-      - name: Python unit tests
-        env:
-          PYTHONPATH: src
-          KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
-        run: python -m pytest -q -n auto
       # Step 3B/3 (decision B7): the one automated sudo, on a hosted runner, where sudo asks for no password. The runner
       # installs a real root-owned /etc/knight/anchor.toml by piping the command knight anchor init --print-only
       # prints into bash, with a throwaway key made for this run and admin mode on. Then tests/test_anchor_real.py,

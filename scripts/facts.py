@@ -18,7 +18,9 @@ python scripts/facts.py --tag     add a marker after every unmarked copy the
 python scripts/facts.py --list    print each fact, its value and its source
 python scripts/facts.py --ruleset compare the ci.yml jobs with the required
                                   checks of the protect-main ruleset on GitHub
-                                  (needs gh; the ruleset lives outside the repo)
+                                  (needs gh; the ruleset lives outside the repo);
+                                  the jobs the policy job needs are not required
+                                  checks, since policy fails unless each passed
 
 scripts/check_repo.py runs the check on every pull request and commit.
 """
@@ -154,8 +156,8 @@ def count(what: str):
     if what == "policy_tests":
         return sum(len(re.findall(r"^test_", p.read_text(encoding="utf-8"), re.MULTILINE))
                    for p in (ROOT / n for n in tracked.matching(ROOT, "policy/*_test.rego")))
-    if what == "ci_jobs":
-        return len(yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"])
+    if what == "required_ci_jobs":
+        return len(required_jobs(yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))))
     if what == "profiles":
         return len(tracked.matching(ROOT, "profiles/*/*.yaml"))
     if what == "trust_root_tools":
@@ -409,27 +411,95 @@ def run(fix: bool = False, tag: bool = False) -> list[str]:
     if tag:  # report what the new markers point at, with the spots tag refused
         return [e for e in errors if "all match here" in e] + run()
     check_copies(facts, errors)
+    ci = ROOT / ".github/workflows/ci.yml"
+    if ci.is_file():  # the required_checks count holds only while the policy job stands for the jobs it needs
+        errors += gate_errors(yaml.safe_load(ci.read_text(encoding="utf-8")))
     if not errors or len(facts) == len(yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))["facts"]):
         check_index(facts, errors, fix)  # an index without the facts that failed to load would be wrong
     return errors
 
 
+# The required job that stands for the unit test shards: it needs them, runs whatever they ended in, and its first
+# step fails unless each ended in success. The jobs it needs are not required checks of their own (owner,
+# 2026-11-04: "a final check still called policy, so your GitHub merge protection doesn't change").
+GATE = "policy"
+GATE_STEP_NAME = "Every unit test shard this job needs passed"
+
+
+def gate_needs(ci: dict) -> list[str]:
+    """The ids of the jobs the policy job needs, in order; none when it needs none."""
+    job = (ci.get("jobs") or {}).get(GATE)
+    needs = job.get("needs", []) if isinstance(job, dict) else []
+    return [needs] if isinstance(needs, str) else [str(n) for n in needs]
+
+
+def required_jobs(ci: dict) -> dict:
+    """The ci.yml jobs that are required checks on main: every job but those the policy job needs."""
+    needed = set(gate_needs(ci))
+    return {jid: job for jid, job in ci["jobs"].items() if jid not in needed}
+
+
+def result_variable(job_id: str) -> str:
+    """The environment variable the gate step reads one needed job's result from."""
+    return "RESULT_" + re.sub(r"[^A-Z0-9]", "_", job_id.upper())
+
+
+def gate_step(needs: list[str]) -> dict:
+    """The one first step the policy job may have when it needs other jobs. Each line fails the step unless that
+    job's result is exactly success, so failure, cancelled and skipped all fail it."""
+    run = "".join(f'test "${result_variable(j)}" = success || {{ echo "{j} ended ${result_variable(j)}, not success"; exit 1; }}\n'
+                  for j in needs)
+    return {"name": GATE_STEP_NAME, "env": {result_variable(j): f"${{{{ needs.{j}.result }}}}" for j in needs}, "run": run}
+
+
+def gate_errors(ci: dict) -> list[str]:
+    """When the policy job needs other jobs, it must run whatever they ended in and fail unless each passed.
+
+    A job skipped because a job it needs failed reports a skipped check, and GitHub counts a skipped required check
+    as passed, so without `if: always()` a failed shard would let a pull request through. The first step is held to
+    `gate_step` exactly, so no line can be dropped, softened or skipped.
+    """
+    needs = gate_needs(ci)
+    if not needs:
+        return []
+    jobs = ci.get("jobs") or {}
+    job = jobs[GATE]
+    errors = [f"ci.yml: the {GATE} job needs {j}, which is not a job in ci.yml" for j in needs if j not in jobs]
+    if str(job.get("if", "")).strip() not in ("always()", "${{ always() }}"):
+        errors.append(f"ci.yml: the {GATE} job needs {', '.join(needs)}, so it runs with `if: always()`: without it a"
+                      f" failed one skips {GATE}, and GitHub counts a skipped required check as passed")
+    if "continue-on-error" in job:
+        errors.append(f"ci.yml: the {GATE} job is a required check, so it has no continue-on-error")
+    steps = job.get("steps") or []
+    want = gate_step(needs)
+    if not steps or steps[0] != want:
+        errors.append(f"ci.yml: the first step of the {GATE} job must be exactly this, so it fails unless every job it"
+                      f" needs ended in success:\n{yaml.safe_dump([want], sort_keys=False, width=200)}")
+    return errors
+
+
 def ci_check_names(ci: dict) -> set[str]:
-    """The name GitHub gives each job's check: its `name:`, else its id."""
-    return {job.get("name", jid) if isinstance(job, dict) else jid for jid, job in ci["jobs"].items()}
+    """The name GitHub gives each required job's check: its `name:`, else its id."""
+    return {job.get("name", jid) if isinstance(job, dict) else jid for jid, job in required_jobs(ci).items()}
 
 
 def check_ruleset() -> list[str]:
-    """The required_checks fact assumes every ci.yml job is required on main."""
-    jobs = ci_check_names(yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")))
+    """The required_checks fact assumes every ci.yml job is either required on main or needed by the policy job,
+    which passes only when each job it needs passed."""
+    ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    jobs = ci_check_names(ci)
+    needed = {job.get("name", jid) if isinstance(job, dict) else jid for jid, job in ci["jobs"].items()} - jobs
     out = subprocess.run(["gh", "api", "repos/{owner}/{repo}/rules/branches/main"],
                          capture_output=True, text=True, timeout=60, cwd=ROOT, check=False)
     if out.returncode:
         return [f"gh api failed: {out.stderr.strip()}"]
     required = {c["context"] for r in json.loads(out.stdout) if r["type"] == "required_status_checks"
                 for c in r["parameters"]["required_status_checks"]}
-    errors = [f"ci.yml job {j} is not a required check on main" for j in sorted(jobs - required)]
-    errors += [f"required check {c} is not a ci.yml job" for c in sorted(required - jobs)]
+    errors = gate_errors(ci)
+    errors += [f"ci.yml job {j} is neither a required check on main nor in the {GATE} job's needs" for j in sorted(jobs - required)]
+    errors += [f"required check {c} is a job the {GATE} job needs, which the required_checks fact leaves out"
+               for c in sorted(required & needed)]
+    errors += [f"required check {c} is not a ci.yml job" for c in sorted(required - jobs - needed)]
     return errors
 
 

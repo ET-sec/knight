@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import shutil
 import sys
 import textwrap
@@ -28,7 +29,7 @@ facts:
     source: {python: src/a.py, name: LIFE}
   jobs:
     format: word
-    source: {count: ci_jobs}
+    source: {count: required_ci_jobs}
     untagged: ['\\b(\\w+) required checks']
   ver:
     format: version
@@ -231,7 +232,70 @@ def test_the_ruleset_compares_check_names(repo, monkeypatch):
     (repo / ".github/workflows/ci.yml").write_text("jobs:\n  a: {}\n  b: {name: Bee}\n")
     rules = '[{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "a"}, {"context": "c"}]}}]'
     monkeypatch.setattr(facts.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": rules, "stderr": ""})())
-    assert facts.check_ruleset() == ["ci.yml job Bee is not a required check on main", "required check c is not a ci.yml job"]
+    assert facts.check_ruleset() == [
+        "ci.yml job Bee is neither a required check on main nor in the policy job's needs",
+        "required check c is not a ci.yml job",
+    ]
+
+
+GATED = """\
+jobs:
+  s1: {}
+  s2: {}
+  policy:
+    needs: [s1, s2]
+    if: always()
+    steps:
+      - name: Every unit test shard this job needs passed
+        env:
+          RESULT_S1: ${{ needs.s1.result }}
+          RESULT_S2: ${{ needs.s2.result }}
+        run: |
+          test "$RESULT_S1" = success || { echo "s1 ended $RESULT_S1, not success"; exit 1; }
+          test "$RESULT_S2" = success || { echo "s2 ended $RESULT_S2, not success"; exit 1; }
+      - run: true
+  lab: {}
+"""
+
+
+def _ruleset(monkeypatch, *contexts):
+    rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": c} for c in contexts]}}]
+    monkeypatch.setattr(facts.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": json.dumps(rules), "stderr": ""})())
+
+
+def test_the_ruleset_leaves_out_the_jobs_policy_needs(repo, monkeypatch):
+    """A job the policy job needs, whose result its first step checks, need not be a required check; any other job must."""
+    ci = repo / ".github/workflows/ci.yml"
+    ci.write_text(GATED)
+    _ruleset(monkeypatch, "policy", "lab")
+    assert facts.check_ruleset() == []
+    assert facts.count("required_ci_jobs") == 2
+    _ruleset(monkeypatch, "policy")
+    assert facts.check_ruleset() == ["ci.yml job lab is neither a required check on main nor in the policy job's needs"]
+    # A shard the ruleset requires anyway would make the required_checks count wrong.
+    _ruleset(monkeypatch, "policy", "lab", "s1")
+    assert facts.check_ruleset() == ["required check s1 is a job the policy job needs, which the required_checks fact leaves out"]
+    # Dropped from needs, a shard is a job that is neither, and the gate step still reads its result.
+    ci.write_text(GATED.replace("needs: [s1, s2]", "needs: [s1]"))
+    _ruleset(monkeypatch, "policy", "lab")
+    errors = facts.check_ruleset()
+    assert "ci.yml job s2 is neither a required check on main nor in the policy job's needs" in errors
+    assert any("first step" in e for e in errors)
+    # Without if: always(), a failed shard would skip policy, and a skipped required check counts as passed.
+    ci.write_text(GATED.replace("    if: always()\n", ""))
+    errors = facts.check_ruleset()
+    assert len(errors) == 1 and "if: always()" in errors[0]
+
+
+def test_the_gate_check_runs_with_the_facts_check(repo):
+    """check_repo runs facts.run on every pull request, so the gate is held there, without gh."""
+    ci = repo / ".github/workflows/ci.yml"
+    ci.write_text(GATED)
+    facts.run(fix=True)  # the index now counts two required jobs
+    assert facts.run() == []
+    ci.write_text(GATED.replace("    if: always()\n", ""))
+    errors = facts.run()
+    assert len(errors) == 1 and "if: always()" in errors[0]
 
 
 def test_check_repo_runs_the_facts_check():

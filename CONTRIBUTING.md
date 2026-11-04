@@ -50,7 +50,7 @@ Semgrep checks the tree against Knight's own rules in `scripts/semgrep/knight.ym
 
 The repo checks read only the files git tracks, so a build copy or an editor's leftovers are never checked. `git add` a new doc or diagram source before you run `scripts/check_repo.py` or `scripts/check_repo.py --record-renders`; until then neither sees it.
 
-Pull requests need five<!--fact:required_checks--> green continuous integration (CI) checks (policy, repo-checks, secrets, workflow-audit, lab) and are merged by rebase so `main` stays linear.
+Pull requests need five<!--fact:required_checks--> green continuous integration (CI) checks (policy, repo-checks, secrets, workflow-audit, lab) and are merged by rebase so `main` stays linear. The unit tests run in three shard jobs that the policy job needs; the shards are not required checks of their own, because the policy job runs whatever they ended in and fails unless each one passed. Every job in `.github/workflows/ci.yml` is either a required check or a job the policy job needs. Add a new test module to the list of exactly one shard in that file; `scripts/check_repo.py` fails on a module in no shard or in two.
 
 ## Writing style
 
