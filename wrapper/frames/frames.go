@@ -1,0 +1,397 @@
+// Package frames reads and writes the frame format that src/knight/frames.py defines.
+//
+// The golden vectors under tests/fixtures/frames/ are the format's one source, and the Python module's
+// docstring fixes the layout and the order of checks. This package follows both: every integer is fixed
+// width and big endian, the exit status is signed, and when a stream breaks more than one rule the first
+// check in the Python reader's order gives the reason. Every length is checked against its cap before
+// anything of that length is allocated, a body is read a chunk of at most Chunk bytes at a time, and a byte
+// after the final frame is refused. SHA-256 is the Secure Hash Algorithm 256.
+//
+// This package is standard library only and reads no file.
+package frames
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+)
+
+// The format's constants, as src/knight/frames.py names them.
+const (
+	Magic      = "KNF1"
+	TypeMember = 0x01
+	TypeFinal  = 0x02
+	MaxMembers = 64
+	MaxName    = 64
+	Chunk      = 64 * 1024
+)
+
+// Reasons are the reason codes a refusal carries, the same list as frames.REASONS.
+var Reasons = []string{
+	"header",
+	"name",
+	"undeclared",
+	"duplicate",
+	"extra",
+	"oversize",
+	"empty",
+	"hash",
+	"truncated",
+	"count",
+	"trailing",
+}
+
+// Error is a frame stream that broke the format. Reason is one code from Reasons.
+type Error struct {
+	Reason  string
+	Message string
+}
+
+func (e *Error) Error() string { return e.Reason + ": " + e.Message }
+
+func fail(reason, format string, args ...any) error {
+	return &Error{Reason: reason, Message: fmt.Sprintf(format, args...)}
+}
+
+// Member is a verified member: its name, its body and the body's SHA-256 as lower case hex.
+type Member struct {
+	Name   string
+	Data   []byte
+	SHA256 string
+}
+
+// End is the final frame: the writer's exit status and its own member count.
+type End struct {
+	Status int32
+	Count  uint16
+}
+
+// Body is one member to write: its name and its bytes.
+type Body struct {
+	Name string
+	Data []byte
+}
+
+// exact fills buf from r. An end of stream before buf is full is an Error with reason; any other read
+// error is returned as it is, since it is a broken stream and not a broken format.
+func exact(r io.Reader, buf []byte, reason string) error {
+	n, err := io.ReadFull(r, buf)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fail(reason, "wanted %d bytes, got %d", len(buf), n)
+	}
+	return err
+}
+
+// repr quotes ASCII bytes the way Python's repr does, so a message reads as the Python reader's.
+func repr(prefix string, b []byte) string {
+	quote := byte('\'')
+	if bytes.IndexByte(b, '\'') >= 0 && bytes.IndexByte(b, '"') < 0 {
+		quote = '"'
+	}
+	var sb strings.Builder
+	sb.WriteString(prefix)
+	sb.WriteByte(quote)
+	for _, c := range b {
+		switch {
+		case c == quote || c == '\\':
+			sb.WriteByte('\\')
+			sb.WriteByte(c)
+		case c == '\t':
+			sb.WriteString(`\t`)
+		case c == '\n':
+			sb.WriteString(`\n`)
+		case c == '\r':
+			sb.WriteString(`\r`)
+		case c < 0x20 || c >= 0x7f:
+			fmt.Fprintf(&sb, `\x%02x`, c)
+		default:
+			sb.WriteByte(c)
+		}
+	}
+	sb.WriteByte(quote)
+	return sb.String()
+}
+
+func quoted(name string) string { return repr("", []byte(name)) }
+
+// nameByte reports whether c may follow the first byte of a name: [a-z0-9_.-].
+func nameByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+}
+
+// checkName holds raw to the name rule: ASCII, a first byte from [a-z0-9], then any of [a-z0-9_.-].
+func checkName(raw []byte) (string, error) {
+	for _, c := range raw {
+		if c >= 0x80 {
+			return "", fail("name", "a name must be ASCII")
+		}
+	}
+	ok := len(raw) > 0 && raw[0] != '_' && raw[0] != '.' && raw[0] != '-'
+	for _, c := range raw {
+		ok = ok && nameByte(c)
+	}
+	if !ok {
+		return "", fail("name", "a name must match [a-z0-9][a-z0-9_.-]*, got %s", quoted(string(raw)))
+	}
+	return string(raw), nil
+}
+
+// readHeader reads and checks the header frame and returns the declared name to cap mapping.
+func readHeader(r io.Reader, manifest map[string]uint64) (map[string]uint64, error) {
+	var magic [4]byte
+	if err := exact(r, magic[:], "header"); err != nil {
+		return nil, err
+	}
+	if string(magic[:]) != Magic {
+		return nil, fail("header", "bad magic %s", repr("b", magic[:]))
+	}
+	var two [2]byte
+	if err := exact(r, two[:], "header"); err != nil {
+		return nil, err
+	}
+	count := int(binary.BigEndian.Uint16(two[:]))
+	if count < 1 || count > MaxMembers {
+		return nil, fail("header", "member count %d is outside 1..%d", count, MaxMembers)
+	}
+	if count > len(manifest) {
+		return nil, fail("header", "header declares %d members, the manifest allows %d", count, len(manifest))
+	}
+	declared := make(map[string]uint64, count)
+	for range count {
+		var one [1]byte
+		if err := exact(r, one[:], "header"); err != nil {
+			return nil, err
+		}
+		length := int(one[0])
+		if length < 1 || length > MaxName {
+			return nil, fail("name", "name length %d is outside 1..%d", length, MaxName)
+		}
+		raw := make([]byte, length)
+		if err := exact(r, raw, "header"); err != nil {
+			return nil, err
+		}
+		name, err := checkName(raw)
+		if err != nil {
+			return nil, err
+		}
+		var eight [8]byte
+		if err := exact(r, eight[:], "header"); err != nil {
+			return nil, err
+		}
+		limit := binary.BigEndian.Uint64(eight[:])
+		if _, twice := declared[name]; twice {
+			return nil, fail("duplicate", "name %s declared twice in the header", quoted(name))
+		}
+		allowed, listed := manifest[name]
+		if !listed {
+			return nil, fail("undeclared", "name %s is not in the manifest", quoted(name))
+		}
+		if limit > allowed {
+			return nil, fail("oversize", "declared cap %d for %s exceeds the manifest cap %d", limit, quoted(name), allowed)
+		}
+		declared[name] = limit
+	}
+	return declared, nil
+}
+
+// Read reads one frame stream from r against manifest, the name to cap mapping the caller allows. It hands
+// each member to each only after that member's hash matches, then returns the final frame. Any error means
+// the whole stream failed, so a caller collects every member before it acts on any. A format error is an
+// *Error; an error from r or from each is returned as it is.
+func Read(r io.Reader, manifest map[string]uint64, each func(Member) error) (End, error) {
+	declared, err := readHeader(r, manifest)
+	if err != nil {
+		return End{}, err
+	}
+	seen := make(map[string]bool, len(declared))
+	for {
+		var head [1]byte
+		if _, err := io.ReadFull(r, head[:]); err != nil {
+			if errors.Is(err, io.EOF) {
+				return End{}, fail("truncated", "stream ended before the final frame")
+			}
+			return End{}, err
+		}
+		kind := head[0]
+		if kind == TypeFinal {
+			return readFinal(r, declared, seen)
+		}
+		if kind != TypeMember {
+			return End{}, fail("header", "unknown frame type byte 0x%02x", kind)
+		}
+		if len(seen) >= len(declared) {
+			return End{}, fail("extra", "a member frame beyond the %d the header declared", len(declared))
+		}
+		member, err := readMember(r, declared, seen)
+		if err != nil {
+			return End{}, err
+		}
+		seen[member.Name] = true
+		if err := each(member); err != nil {
+			return End{}, err
+		}
+	}
+}
+
+// readMember reads one member frame after its type byte, checking each field before the next is read.
+func readMember(r io.Reader, declared map[string]uint64, seen map[string]bool) (Member, error) {
+	var one [1]byte
+	if err := exact(r, one[:], "truncated"); err != nil {
+		return Member{}, err
+	}
+	length := int(one[0])
+	if length < 1 || length > MaxName {
+		return Member{}, fail("name", "member name length %d is outside 1..%d", length, MaxName)
+	}
+	raw := make([]byte, length)
+	if err := exact(r, raw, "truncated"); err != nil {
+		return Member{}, err
+	}
+	name, err := checkName(raw)
+	if err != nil {
+		return Member{}, err
+	}
+	limit, ok := declared[name]
+	if !ok {
+		return Member{}, fail("undeclared", "member %s was not declared in the header", quoted(name))
+	}
+	if seen[name] {
+		return Member{}, fail("duplicate", "member %s was sent twice", quoted(name))
+	}
+	var eight [8]byte
+	if err := exact(r, eight[:], "truncated"); err != nil {
+		return Member{}, err
+	}
+	size := binary.BigEndian.Uint64(eight[:])
+	// The cap is checked before any body byte is read or allocated.
+	if size > limit {
+		return Member{}, fail("oversize", "body of %s is %d bytes, over its cap %d", quoted(name), size, limit)
+	}
+	if size == 0 {
+		return Member{}, fail("empty", "member %s has a zero length body", quoted(name))
+	}
+	// The body grows as its bytes arrive, so a writer that declares a large body and stops sending holds
+	// one chunk of memory and no more.
+	digest := sha256.New()
+	buf := make([]byte, min(size, Chunk))
+	var body []byte
+	for remaining := size; remaining > 0; {
+		n := min(remaining, Chunk)
+		if err := exact(r, buf[:n], "truncated"); err != nil {
+			return Member{}, err
+		}
+		digest.Write(buf[:n])
+		body = append(body, buf[:n]...)
+		remaining -= n
+	}
+	var want [sha256.Size]byte
+	if err := exact(r, want[:], "truncated"); err != nil {
+		return Member{}, err
+	}
+	sum := digest.Sum(nil)
+	if !bytes.Equal(sum, want[:]) {
+		return Member{}, fail("hash", "body of %s does not match its SHA-256", quoted(name))
+	}
+	return Member{Name: name, Data: body, SHA256: hex.EncodeToString(sum)}, nil
+}
+
+// readFinal reads the final frame after its type byte, then checks the counts and that nothing follows.
+func readFinal(r io.Reader, declared map[string]uint64, seen map[string]bool) (End, error) {
+	var four [4]byte
+	if err := exact(r, four[:], "truncated"); err != nil {
+		return End{}, err
+	}
+	var two [2]byte
+	if err := exact(r, two[:], "truncated"); err != nil {
+		return End{}, err
+	}
+	end := End{Status: int32(binary.BigEndian.Uint32(four[:])), Count: binary.BigEndian.Uint16(two[:])}
+	if int(end.Count) != len(seen) {
+		return End{}, fail("count", "final count %d does not equal the %d members read", end.Count, len(seen))
+	}
+	var missing []string
+	for name := range declared {
+		if !seen[name] {
+			missing = append(missing, quoted(name))
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return End{}, fail("count", "the header declared [%s], which never arrived", strings.Join(missing, ", "))
+	}
+	var one [1]byte
+	n, err := io.ReadFull(r, one[:])
+	if n > 0 {
+		return End{}, fail("trailing", "a byte follows the final frame")
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return End{}, err
+	}
+	return end, nil
+}
+
+// Write writes the header, one member frame per body in order, and the final frame with status. Each
+// member's cap is its own body length unless caps names one. It produces the bytes frames.write produces
+// for the same members, status and caps, and refuses what the format cannot carry: more than 65535
+// members, a name that is not ASCII or one over 255 bytes.
+func Write(w io.Writer, members []Body, status int32, caps map[string]uint64) error {
+	if len(members) > 0xffff {
+		return fmt.Errorf("frames: %d members, the count field holds at most 65535", len(members))
+	}
+	for _, m := range members {
+		if len(m.Name) > 0xff {
+			return fmt.Errorf("frames: a name of %d bytes, the length field holds at most 255", len(m.Name))
+		}
+		for i := 0; i < len(m.Name); i++ {
+			if m.Name[i] >= 0x80 {
+				return errors.New("frames: a name must be ASCII")
+			}
+		}
+	}
+	var head bytes.Buffer
+	head.WriteString(Magic)
+	head.Write(binary.BigEndian.AppendUint16(nil, uint16(len(members))))
+	for _, m := range members {
+		limit, ok := caps[m.Name]
+		if !ok {
+			limit = uint64(len(m.Data))
+		}
+		head.WriteByte(byte(len(m.Name)))
+		head.WriteString(m.Name)
+		head.Write(binary.BigEndian.AppendUint64(nil, limit))
+	}
+	if _, err := w.Write(head.Bytes()); err != nil {
+		return err
+	}
+	for _, m := range members {
+		var frame bytes.Buffer
+		frame.WriteByte(TypeMember)
+		frame.WriteByte(byte(len(m.Name)))
+		frame.WriteString(m.Name)
+		frame.Write(binary.BigEndian.AppendUint64(nil, uint64(len(m.Data))))
+		if _, err := w.Write(frame.Bytes()); err != nil {
+			return err
+		}
+		if _, err := w.Write(m.Data); err != nil {
+			return err
+		}
+		sum := sha256.Sum256(m.Data)
+		if _, err := w.Write(sum[:]); err != nil {
+			return err
+		}
+	}
+	final := []byte{TypeFinal}
+	final = binary.BigEndian.AppendUint32(final, uint32(status))
+	final = binary.BigEndian.AppendUint16(final, uint16(len(members)))
+	_, err := w.Write(final)
+	return err
+}
