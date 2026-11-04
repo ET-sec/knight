@@ -38,6 +38,15 @@ Knight writes the findings report from the engagement's audit chain and the run 
 
    [Signing](#signing) below says what it checks and signs. Then `knight report lint <file> ... --signed` checks each tier against its signature.
 
+The golden lab reports, `tests/fixtures/report/golden-lab-full.md` and `golden-lab-sanitized.md`, are both tiers of the report of the bundled lab, rendered from the recorded nmap, naabu and ZAP output and the replays `knight verify` makes on the fake container backend. `test_the_golden_lab_reports_match` renders, signs and lints both tiers as signed before it compares their bytes with the committed pair, and it holds the clock, so each run gives the same bytes. A change to the verifier's criteria table, the tool catalog's risk classes, a chain entry on the lab path or any report line moves the pair. To regenerate it:
+
+1. Start from a green tree with `KNIGHT_PARITY_WRITE` and `CI` unset. The test refuses to write a golden while `CI` is set.
+2. Write the failing tests first and see them fail against the old pair.
+3. Run `KNIGHT_PARITY_WRITE=1 KNIGHT_TEST_OPA=<a release binary> PYTHONPATH=src python -m pytest tests/test_report.py::test_the_golden_lab_reports_match -q -x`.
+4. Run the same test without the variable and see it pass.
+5. Review `git diff tests/fixtures/report/` against the changes the commit says it makes, and nothing else.
+6. Commit the pair with the code change. Never edit a golden by hand: the chain behind it is hash linked, so a hand edit cannot match a render.
+
 ## Two tiers from one model
 
 `report.build` reads the chain once, up to the head, and makes one model: every line of the report with its values, each value keeping its kind (host, address, path, parameter, URL, free text). `report.sanitize` turns that model into the sanitized tier's model, line for line, so a claim has one id in both tiers.
@@ -57,7 +66,7 @@ Tests: `test_the_sanitized_tier_holds_no_host_address_path_or_session_value`, `t
 
 - **Header.** The engagement, the tier, the renderer, and the head: "As of audit chain entry N, hash H". A fixed sentence says the head has no outside anchor and the report is self attested ([LIMITATIONS.md](../LIMITATIONS.md)).
 - **Claims.** Every line that states a fact ends with a marker, `<!--claim:cN-->`, which a Markdown viewer does not show. The evidence index at the end lists each claim: its kind, the chain entries it rests on with their hashes, and the record, evidence or scope SHA-256 it names. A count rests on every entry it counted.
-- **Section 4, findings.** Only findings `findings.collect` gives as verified at the head and no `finding_rejected` entry names. A candidate never appears there. Each shows ZAP's risk and confidence as ZAP reported them, and the tester's severity with its reason from the notes beside them.
+- **Section 4, findings.** Only findings `findings.collect` gives as verified at the head and no `finding_rejected` entry names. A candidate never appears there. Each shows ZAP's risk and confidence as ZAP reported them, and the tester's severity with its reason from the notes beside them. A verified finding cites each replay entry its verdict rests on, from the finding's `reproduce.replays`: its "Reproduced by" claim and its "Verified" line name every one, and with more than one entry the full tier gives each its own "Replay k of n" line, whose claim names that entry's record and evidence, so lint rehashes each. A report rendered as `knight.report/1` names only the last replay entry of a verdict, and lint renders it again that way.
 - **Section 6, attempts that did not produce a finding.** Every other finding: a dropped one with the verifier's reason or the tester's, and a candidate with its latest inconclusive verdict, its replay with no verdict, or what the verifier would do with it. This is the "not verified and why" of [decision 0019](decisions/0019-finding-record.md).
 - **Section 7, not tested and why.** Every scope target no call finished on; refused, failed and stopped calls and OSINT queries grouped by target, lane, tool and reason with their failure class ("unclassified" when the entry records no failure class); what the latest plan skipped; the tester's own rows from the notes; and what Knight does not test by design. The by-design rows come from one constant table, rest on no entry and so carry no claim; the table's SHA-256 is printed and recorded.
 - **Section 8, stops and incidents.** Every halt, resume, lane stop, injection pause and its acknowledgement, credential revocation, revoked authorization, failed credential renewal, stopped OSINT source and chain repair, and the calls a stop ended.
