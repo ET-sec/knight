@@ -13,10 +13,11 @@ bits, as the queue file is checked (queuestore._owner_only), opened with no link
 long. It holds one table, `[deadman]`, with `url` (required) and `end_url` (optional), each an `https` address with a
 host; a key or a table beyond those, an `http` address, or any other fault turns the switch off with the reason. The
 state is `on`, `off: no receiver set`, or `off: <why the file cannot be used>`. knightd reads the file only at start,
-prints the state and writes it to `run/deadman.json` (`record_state`), which it removes as it stops
-(`clear_state`). While that knightd runs, `knight status` shows its record, and only when the record's pid and start
-time are the lock holder's; with knightd down it shows what the file gives now, saying so; otherwise it says the state
-is not known (cli._switch_state). Neither the state, a warning nor a `Receiver`'s repr ever holds the address.
+prints the state and writes it to `run/deadman.json` (`record_state`). Its close, once it has stopped the switch,
+writes `STOPPING` there, so a knightd waiting on its calls never reads as on, and removes the record last, under the
+lock (`clear_state`). While that knightd runs, `knight status` shows its record, and only when the record's pid and
+start time are the lock holder's; with knightd down it shows what the file gives now, saying so; otherwise it says the
+state is not known (cli._switch_state). Neither the state, a warning nor a `Receiver`'s repr ever holds the address.
 
 `DeadMan.tick(active, healthy, now)` is called by knightd's own loop (`knightd.Daemon.serve`) after each poll.
 `active` is whether any engagement has an unfinished row, held, halted or closed ones included; `healthy` is whether
@@ -80,6 +81,8 @@ ALIVE = b'{"event":"alive"}'
 END = b'{"event":"end"}'
 ON = "on"
 NO_RECEIVER = "off: no receiver set"
+# The state knightd records once its close has stopped the switch.
+STOPPING = "off: knightd is stopping"
 THREAD = "knightd-deadman"
 # knightd's own record of its switch's state, in its run folder; knight status shows it.
 STATE_FILE = "deadman.json"

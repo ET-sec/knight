@@ -388,12 +388,17 @@ class Daemon:
         socket, let each open one end and close the sockets, stop the commit service, take the token file and the
         switch's record (deadman.clear_state) away, then let the lock go. The stop event is set first, so no
         submission is taken from here on. The dead man's switch stops before all of it and sends nothing more, so a
-        stop with calls still queued sends no end ping. A send already in flight is waited for only after the lock is
-        let go, at most TIMEOUT_SECONDS, so a receiver that hangs never holds the shutdown."""
+        stop with calls still queued sends no end ping, and its record says `deadman.STOPPING` from then on, so
+        status never shows it on while the pump finishes. A send already in flight is waited for only after the lock
+        is let go, at most TIMEOUT_SECONDS, so a receiver that hangs never holds the shutdown."""
         self.stopping.set()
         self.watch.stop()
         try:
-            self._close()
+            try:
+                # Still under the lock: from here status shows the switch off while the pump lets its calls finish.
+                deadman.record_state(self.held.path.parent, deadman.STOPPING, observe.STARTED)
+            finally:
+                self._close()
         finally:
             self.watch.wait()
 

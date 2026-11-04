@@ -735,6 +735,39 @@ def test_a_receiver_that_hangs_never_delays_knightds_shutdown(fast, monkeypatch)
     assert not closer.is_alive() and send.inside == 0
 
 
+def test_status_says_the_switch_is_off_while_knightd_closes_after_stopping_it(monkeypatch, capsys):
+    """Close stops the switch first, and the pump can take minutes to let its calls
+    finish, so knightd's record says off from that moment, still under the lock: status shows "off: knightd is
+    stopping" while close waits on the pump, never "on"."""
+    send = Sent()
+    monkeypatch.setattr(deadman, "https_sender", send.factory())
+    alerts(RECEIVER)
+    daemon = knightd.start()
+    reached, gate = threading.Event(), threading.Event()
+    real_stop = daemon.pump.stop
+
+    def slow_stop(*args: Any, **kwargs: Any) -> Any:
+        reached.set()
+        assert gate.wait(10), "the test never let the pump stop"
+        return real_stop(*args, **kwargs)
+
+    monkeypatch.setattr(daemon.pump, "stop", slow_stop)
+    closer = threading.Thread(target=daemon.close, name="test-close")
+    try:
+        assert switch_line(capsys) == "dead man's switch: on"
+        closer.start()
+        assert reached.wait(10), "close never reached the pump"
+        line = switch_line(capsys)
+    finally:
+        gate.set()
+        if closer.ident is None:
+            daemon.close()
+        closer.join(10)
+    assert not closer.is_alive()
+    assert line == "dead man's switch: off: knightd is stopping"
+    assert switch_line(capsys) == DOWN.format("on")
+
+
 def test_an_alerts_toml_added_after_knightd_started_shows_knightds_state_off(monkeypatch, capsys):
     """knightd reads alerts.toml once, at start. A file the owner adds while it runs pings nothing, so status shows
     knightd's own state, off, and never the file's; once knightd is down it shows the file's, saying so."""
