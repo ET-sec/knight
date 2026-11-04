@@ -270,6 +270,7 @@ jobs:
           tests/test_runsc.py
           tests/test_sched.py
           tests/test_semgrep.py
+          tests/test_semgrep_timeout.py
           tests/test_supply_install.py
           tests/test_tool_freshness.py
           tests/test_trust.py
@@ -338,12 +339,15 @@ jobs:
           "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
       # The planted cases in scripts/semgrep/ would fail the scan, so the scan leaves that folder out.
       # --disable-nosem keeps an inline nosem comment from silencing a rule.
+      # A rule that times out on a file is skipped there and the scan still exits 0, so scripts/semgrep_clean.py
+      # fails the step on any error or result in the scan's JSON.
       - name: Knight's Semgrep rules catch their planted cases, then find nothing in the tree
         env:
           SEMGREP_ENABLE_VERSION_CHECK: "0"
         run: |
           "$RUNNER_TEMP/semgrep/bin/semgrep" --test --metrics=off scripts/semgrep/
-          "$RUNNER_TEMP/semgrep/bin/semgrep" scan --metrics=off --error --disable-nosem --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
+          "$RUNNER_TEMP/semgrep/bin/semgrep" scan --metrics=off --error --disable-nosem --json-output "$RUNNER_TEMP/semgrep.json" --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
+          python scripts/semgrep_clean.py "$RUNNER_TEMP/semgrep.json"
       # Step 3B/3 (decision B7): the one automated sudo, on a hosted runner, where sudo asks for no password. The runner
       # installs a real root-owned /etc/knight/anchor.toml by piping the command knight anchor init --print-only
       # prints into bash, with a throwaway key made for this run and admin mode on. Then tests/test_anchor_real.py,
