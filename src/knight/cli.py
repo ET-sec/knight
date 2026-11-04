@@ -1168,15 +1168,15 @@ def _in_flight(engagement: str, rows: list[queuestore.Row], found: list[dict[str
 def _switch_state() -> str:
     """The dead man's switch line's state. While a knightd runs it is that knightd's own record (deadman.read_state),
     since knightd reads alerts.toml only at start: taken only when the record's pid is the lock holder's and its start
-    time is that process's, and otherwise not known. With knightd down it is what alerts.toml gives now, and says
-    that knightd reads the file only when it starts. Never the address."""
+    time is that process's, and otherwise not known. With knightd down, or a lock file that cannot be read, it is
+    what alerts.toml gives now, and says that knightd reads the file only when it starts. Never the address."""
+    now = f"from {deadman.FILE} now: {{}} (knightd reads {deadman.FILE} only when it starts)"
     try:
         holder = _knightd_client().holder()
     except intake.ClientError:
-        holder = None
+        return "not known: knightd's lock file cannot be read; " + now.format(deadman.load()[1])
     if holder is None:
-        return (f"knightd is down; from {deadman.FILE} now: {deadman.load()[1]} (knightd reads {deadman.FILE} only "
-                "when it starts)")
+        return "knightd is down; " + now.format(deadman.load()[1])
     record = deadman.read_state()
     if (record is None or record["pid"] != holder or record["started"] is None
             or record["started"] != knightd.process_started(holder)):

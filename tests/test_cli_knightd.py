@@ -438,6 +438,29 @@ def test_a_stuck_call_past_the_listed_rows_still_gets_its_in_flight_line(signed,
     assert flights(shown) == [f"    {stuck[:8]} in flight: {INSPECT}, 1s"]
 
 
+def test_status_with_a_lock_file_it_cannot_read_marks_every_record_stale_and_exits_0(signed, tmp_path, monkeypatch,
+                                                                                    capsys):
+    """When the lock file cannot be read (intake.ClientError), status says knightd
+    is not checked, says it cannot tell the switch's state from knightd and gives alerts.toml's, marks every
+    in-flight record stale and still exits 0."""
+    monkeypatch.setattr(observe, "clock", lambda: 1130.5)
+    with kf.running() as daemon:
+        ids = queued(signed, tmp_path, daemon, 2, capsys)
+    for call_id in ids:
+        place(call_id)
+
+    def unreadable(self: intake.Client) -> int | None:
+        raise intake.ClientError(f"{self.folder / 'knightd.pid'} is not a file this user owns")
+
+    monkeypatch.setattr(intake.Client, "holder", unreadable)
+    shown = status(capsys)
+    assert shown.splitlines()[0].startswith("knightd: not checked: ")
+    assert shown.splitlines()[1] == ("dead man's switch: not known: knightd's lock file cannot be read; from "
+                                     "alerts.toml now: off: no receiver set (knightd reads alerts.toml only when it "
+                                     "starts)")
+    assert flights(shown) == [f"    {call_id[:8]} {STALE}" for call_id in ids]
+
+
 def test_status_marks_a_record_stale_when_knightd_is_down_or_is_another_process(signed, tmp_path, monkeypatch, capsys):
     """A record counts as the running knightd's only when its pid is the lock holder's and its start time is that
     process's. A record with another live process's pid, one with that pid and this process's start time, one
