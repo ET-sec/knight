@@ -714,3 +714,21 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     assert ("Knight never publishes a prebuilt image that contains nmap; the user always builds it from nmap.org source "
             "through the verified fetch, because the NPSL restricts redistribution.") in never
     assert "Nmap Public Source License (NPSL)" in text.split("\n\n", 2)[1]
+
+
+def test_limitations_says_how_late_a_batch_may_see_a_pause_and_that_no_start_waits_on_it() -> None:
+    """The pump pause fix: a batch sees a pause at its workers' next look, which waits on the commit thread and on a
+    running call, and Knight sets no bound on it. The row says no start depends on that look, names the test that
+    bounds it and its slowest measured value, and the pause section says a taken call asks the hold again."""
+    gap, effect, closed = _row_with(_gap_rows(), "A batch sees a pause at its workers' next look")
+    for part in ("as soon as the pause is asked", "wait on the commit thread", "as long as the call runs",
+                 "Knight sets no bound on that time", "every call asks the hold again once it is taken",
+                 "no call starts on a look from before the hold", "one a worker at most",
+                 "`test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission` allows 10 seconds",
+                 "the slowest measured"):
+        assert part in effect, part
+    assert "Accepted" in closed
+    text = (ROOT / "LIMITATIONS.md").read_text()
+    assert "a call already taken goes back to queued without running when it asks the hold again" in text
+    pump = (ROOT / "tests" / "test_pump.py").read_text()
+    assert "SEES_PAUSE_SECONDS = 10.0" in pump

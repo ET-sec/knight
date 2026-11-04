@@ -33,6 +33,9 @@ from knightd_fixtures import short_home  # noqa: F401 - a fixture
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
 
 ENG = kf.ENGAGEMENT
+# How long after a pause's hold is set a batch of the pump may first see it, with room for a loaded machine, where
+# each worker's next look waits behind the commit thread (LIMITATIONS.md, Known gaps). No start depends on it.
+SEES_PAUSE_SECONDS = 10.0
 
 
 class Starts:
@@ -146,12 +149,20 @@ def kinds(engagement: str = ENG) -> list[str]:
     return [e["kind"] for e in audit.entries(engagement)]
 
 
-def test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission(monkeypatch, signed):
-    """Exit clause 3. The bound is measured in this process's monotonic clock from the moment knightd sets the
-    engagement's hold, which the pause does before it answers, to the last call the stub sees start. A worker that took
-    its call before the hold may still start it; each worker takes at most one, so at most `workers` calls start after
-    the hold, and none more than the exit clause's one second after it. No margin is added to that second: what may
-    fall inside it is one lease through the commit thread per worker."""
+def test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission(monkeypatch, signed, record_property):
+    """Exit clause 3, read from the pump's own events (`Pump.on_event`) in this process's monotonic clock, from the
+    moment knightd has set the engagement's hold, which the pause does before it answers.
+
+    Every call that starts is let go ("go") by the hold, asked again once the call's row is leased and the scheduler
+    counts it taken ("taken"), so the lease and the scheduler's tick, which wait on the commit thread, all come before
+    the pump's last word on the call, and nothing of the pump's runs between that word and the start. So no call
+    starts on a look at the hold that the pump took before it leased the call, and no call starts after the pump
+    has seen the pause unless its last look came before the hold. A call let go before the hold may still start
+    after it: one a worker at most, and none more than the exit clause's one second after it, with no margin added.
+
+    Only the time from the hold to a batch of the pump first seeing it ("held") is bounded with room for a loaded
+    machine, `SEES_PAUSE_SECONDS`, since it waits for a worker's next look, behind the commit thread (LIMITATIONS.md,
+    Known gaps). Each measured interval goes in the test's report properties."""
     paths.private_dir(paths.home())
     (paths.home() / "knight.toml").write_text("[queue]\ncap = 10000\n", encoding="utf-8")
     starts = stub(monkeypatch, Starts(seconds=0.002))
@@ -159,15 +170,26 @@ def test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission(
     hold = control.Holds.hold
 
     def stamped(self, engagement: str, reason: str) -> None:
+        hold(self, engagement, reason)
+        # Read once the hold is in place, so every look at it that found the engagement free came before this.
         if engagement == ENG:
             held_at.append(time.monotonic())
-        hold(self, engagement, reason)
 
     monkeypatch.setattr(control.Holds, "hold", stamped)
+    events: list[tuple[str, str, float]] = []
+    noted = threading.Lock()
+
+    def note(kind: str, subject: str, at: float) -> None:
+        with noted:
+            events.append((kind, subject, at))
+
     workers = 4
     with kf.running() as daemon:
+        daemon.pump.on_event = note
         admitted = submitted(signed, kf.calls(5000), workers=workers)["admitted"]
-        wait_for(lambda: starts.count >= 20, what="the submission to be dispatching")
+        # Only a start for the pause to land among. Each call's lease, scheduler tick and outcome wait on the commit
+        # thread, so on a loaded machine the first 20 can take longer than 30 seconds, as they did on the base too.
+        wait_for(lambda: starts.count >= 20, seconds=120, what="the submission to be dispatching")
         found = kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": ENG}, kf.control_path(), 10)
         answered = time.monotonic()
         assert found["refused"] == [] and found["paused"] is True
@@ -175,11 +197,30 @@ def test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission(
         paused_at = held_at[0]
         assert paused_at <= answered
         wait_for(settled(daemon), what="the calls taken before the pause to finish")
+        wait_for(lambda: any(kind == "held" for kind, _, _ in list(events)), seconds=SEES_PAUSE_SECONDS + 5,
+                 what="a batch of the pump to see the pause")
         # Watch past the bound, so a start late by more than a second would be seen.
         time.sleep(max(0.0, paused_at + 1.5 - time.monotonic()))
         seen = starts.count
+        with noted:
+            log = list(events)
         with starts.lock:
-            after = [at - paused_at for at, _, _ in starts.seen if at > paused_at]
+            begun = [(at, call_id) for at, call_id, _ in starts.seen]
+        sees = next(at for kind, subject, at in log if kind == "held" and subject == ENG)
+        taken = {subject: i for i, (kind, subject, _) in enumerate(log) if kind == "taken"}
+        went = {subject: at for i, (kind, subject, at) in enumerate(log)
+                if kind == "go" and i > taken.get(subject, len(log))}
+        after = [at - paused_at for at, _ in begun if at > paused_at]
+        record_property("sees_pause_seconds", round(sees - paused_at, 6))
+        record_property("starts_after_the_hold", len(after))
+        record_property("last_start_after_the_hold_seconds", round(max(after, default=0.0), 6))
+        record_property("starts_after_the_pump_saw_it", sum(at > sees for at, _ in begun))
+        record_property("longest_go_to_start_seconds", round(max((at - went[i] for at, i in begun if i in went),
+                                                                 default=0.0), 6))
+        # The pump's last word on each call that started came after its lease and the scheduler's tick, and every
+        # call it let go started.
+        assert {call_id for _, call_id in begun} == set(went), "a call started with no go after its lease"
+        assert sees - paused_at <= SEES_PAUSE_SECONDS, f"the pump saw the pause {sees - paused_at} seconds after it"
         assert all(late <= 1.0 for late in after), f"calls started {sorted(after)} seconds after the pause"
         assert len(after) <= workers, f"{len(after)} calls started after the pause, with {workers} workers"
         assert seen < 5000
@@ -192,7 +233,8 @@ def test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission(
     assert {r.call_id for r in rows} == set(admitted)
     queued = [r for r in rows if r.state == "queued"]
     assert len(queued) == 5000 - seen and all(r.payload is not None for r in queued)
-    # A call a worker took and that waited for its target's slot past the pause went back with its one lease.
+    # A call a worker took on a look before the pause, and asked the hold about again after it, went back with its one
+    # lease, one a worker at most.
     assert all(r.lease_count <= 1 for r in queued) and sum(r.lease_count for r in queued) <= workers
     assert set(starts.ids()) == {r.call_id for r in rows if r.state == "done"}
 
