@@ -187,7 +187,9 @@ class Pump:
         with self._syncing:
             with self._lock:
                 pausing = self._pausing.copy()
-                parked = {s for s, e in self._live.items() if any(e == pe and s != ps for pe, ps in pausing)}
+                # A batch that is pausing itself is never parked beside another, so two never wait on each other.
+                parked = {s for s, e in self._live.items()
+                          if (e, s) not in pausing and any(e == pe and s != ps for pe, ps in pausing)}
             # The holds are read under the scheduler's lock, where a sched_unwritten hold is placed (`_unwritten`).
             self.sched.sync_held(self.holds.snapshot, parked)
 
@@ -370,6 +372,9 @@ class Pump:
                 # Asked again by a call holding its target's slot: never waits, so a held call goes back to queued.
                 return not (self._stop.is_set() or held())
             while held():
+                if failed:
+                    # A worker died: the batch ends, held dispatch_failed, whatever else holds the engagement.
+                    return False
                 # A halt or a close ends the batch, and its run credential with it, so no renewal under the halt
                 # revokes that credential for good; continue takes the submission up again under a new one.
                 if self.halted(sub.engagement) or self._stop.wait(HOLD_SECONDS):
@@ -517,9 +522,12 @@ class Pump:
         return None if found is None else found[0]
 
     def _paused_beside(self, engagement: str, sub_id: str | None) -> bool:
-        """Whether a batch of `engagement` other than `sub_id`'s found its run paused and has not yet ended."""
+        """Whether a batch of `engagement` other than `sub_id`'s found its run paused and has not yet ended. Never
+        for a batch that is pausing itself, so two batches pausing at once, or whose workers died, never wait on each
+        other and each ends."""
         with self._lock:
-            return any(e == engagement and s != sub_id for e, s in self._pausing)
+            return (engagement, sub_id) not in self._pausing and any(
+                e == engagement and s != sub_id for e, s in self._pausing)
 
     def _run_paused(self, sub: Submission, call: Any) -> str | None:
         """Why the run of `call` is paused, read from the chain, or None when no pause entry the operator has not

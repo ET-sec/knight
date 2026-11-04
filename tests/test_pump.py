@@ -1299,3 +1299,52 @@ def test_the_pump_takes_up_no_submission_while_another_batch_of_its_engagement_i
     assert runner.next() == other
     runner._pausing.discard((ENG, "p" * 32))
     assert runner.next() == waiting
+
+
+# --- more calls beside each other ---
+
+
+def test_two_batches_of_one_engagement_whose_workers_both_die_both_end_held_dispatch_failed(monkeypatch, signed):
+    # Each batch's dead worker puts it in _pausing. A batch that is itself pausing must not wait on the other one in
+    # hold(), and a batch whose worker died must end even while the engagement is held: both end, the engagement held
+    # dispatch_failed, and the pump runs nothing.
+    kf.scheduler_slots(4)
+    starts = stub(monkeypatch, Gated(gated=("a0.lab.test", "b0.lab.test")))
+    with kf.running() as daemon:
+        real = daemon.commit.lease
+        go = threading.Event()
+        bad: set[str] = set()
+        waiting: list[str] = []
+
+        def lease(call_id: str) -> bool:
+            if call_id in bad:
+                waiting.append(call_id)
+                go.wait(20)
+                raise commitsvc.CommitError("drill")
+            return real(call_id)
+
+        monkeypatch.setattr(daemon.commit, "lease", lease)
+        a = submitted(signed, [call("a0.lab.test", rank=1), call("a1.lab.test", rank=2)], workers=2, per_target=1)["admitted"]
+        bad.add(a[1])
+        b = submitted(signed, [call("b0.lab.test", rank=1, run_id="r2"), call("b1.lab.test", rank=2, run_id="r2")],
+                      workers=2, per_target=1)["admitted"]
+        bad.add(b[1])
+        wait_for(lambda: len(waiting) == 2, seconds=10, what="both bad leases")
+        go.set()
+        time.sleep(0.5)
+        starts.open()
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.DISPATCH_FAILED and daemon.pump.running is None,
+                 seconds=8, what="both batches to end held dispatch_failed")
+
+
+def test_two_batches_pausing_at_once_neither_parks_the_other():
+    # Two batches of one engagement pausing at once, by their runs or by a worker's death, each go on to their end:
+    # neither waits on the other in hold() or is parked by it in the scheduler. A third batch beside them waits.
+    runner = pump.Pump(Queued([]), control.Holds(), sched.Scheduler(1))  # type: ignore[arg-type]
+    a, b, c = "a" * 32, "b" * 32, "c" * 32
+    runner._live.update({a: ENG, b: ENG, c: ENG})
+    runner._pausing.update({(ENG, a), (ENG, b)})
+    assert not runner._paused_beside(ENG, a) and not runner._paused_beside(ENG, b)
+    assert runner._paused_beside(ENG, c)
+    runner.sync_held()
+    assert runner.sched._parked == frozenset({c})
