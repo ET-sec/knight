@@ -498,6 +498,23 @@ def test_replay_calls_of_one_and_two_sends_verify_nothing_and_section_6_cites_bo
         report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
 
 
+@pytest.mark.parametrize("entries", ["descending", "a string", "four"])
+def test_a_verdict_with_malformed_replay_entries_renders_no_report(home, signed, entries):
+    # The report reads replay_entries without checking their shape, since findings holds
+    # every verdict to one to three ascending entries before it before the report sees one. A verdict that breaks
+    # this renders nothing, under either renderer.
+    scan()
+    f = csp_at_root()
+    reps = three(f, "10038-positive.jsonl")
+    seqs = [r["seq"] for r in reps]
+    bad = {"descending": seqs[::-1], "a string": [seqs[0], str(seqs[1]), seqs[2]], "four": [seqs[0] - 1, *seqs]}[entries]
+    three_verdict("finding_replay_inconclusive", f, reps, result="inconclusive", replay_entries=bad)
+    report = importlib.import_module("knight.report")
+    for renderer in report.RENDERERS:
+        with pytest.raises(findings.FindingError, match="which are not one to three entries before it in ascending chain order"):
+            report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
+
+
 def test_hostile_alert_text_renders_inert(home, signed):
     # KN-AGT-20, the_report_renders_no_target_link: text a target wrote becomes no link, image or HTML.
     hostile = json.loads(HOSTILE.read_text())

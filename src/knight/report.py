@@ -452,15 +452,14 @@ def _summary(chain: _Chain, calls: list[Any], verified: list[dict[str, Any]], ca
 
 def _replay_entries(rep: dict[str, Any], renderer: str) -> list[tuple[int, Any, Any, Any]]:
     """The replay entries a finding's reproduce block rests on, in chain order, as (chain_seq, run_id, evidence_sha256,
-    sends): its `replays` when it holds them, and otherwise the one call the block names, which carried every send a
-    verdict needs (a knight.finding/1 document). `knight.report/1` takes that one call, the last, in every case. A block
-    with no replay, as a candidate's is, gives none."""
+    sends): its `replays`, which findings.blocks writes for every verdict that holds, one to three entries, the one
+    call carrying every send for a verdict written before `replay_entries`. `knight.report/1` takes the one call the
+    block names, the last, in every case. A block with no replay, as a candidate's is, gives none."""
     if rep.get("chain_seq") is None:
         return []
-    replays = rep.get("replays")
-    if renderer != CITES_ONE_REPLAY and isinstance(replays, list) and replays and all(isinstance(e, dict) and type(e.get("chain_seq")) is int for e in replays):
-        return [(e["chain_seq"], e.get("run_id"), e.get("evidence_sha256"), e.get("sends")) for e in replays]
-    return [(rep["chain_seq"], rep.get("run_id"), rep.get("evidence_sha256"), verify_web.SENDS)]
+    if renderer == CITES_ONE_REPLAY:
+        return [(rep["chain_seq"], rep.get("run_id"), rep.get("evidence_sha256"), verify_web.SENDS)]
+    return [(e["chain_seq"], e.get("run_id"), e.get("evidence_sha256"), e.get("sends")) for e in rep["replays"]]
 
 
 def _finding_seqs(rows: list[dict[str, Any]], renderer: str) -> list[int]:
@@ -604,7 +603,7 @@ def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, lis
             if e.get("kind") != "finding_replayed" or e["seq"] == ver["chain_seq"]:
                 continue
             again = d.get("replay_entries")
-            if renderer != CITES_ONE_REPLAY and isinstance(again, list) and again and all(type(n) is int for n in again):
+            if renderer != CITES_ONE_REPLAY and isinstance(again, list):
                 lines.append(_fact(chain.claim("finding", [e["seq"], *again], [d.get("evidence_sha256")]),
                                    f"Reproduced again: verdict at audit chain entry {e['seq']}, judged on {_entries_named(again)}, result ", _v(d.get("result"), "name"), "."))
                 continue
@@ -830,7 +829,7 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
         d = last.get("data") or {}
         cited = [last["seq"], *([d["replay_entry"]] if type(d.get("replay_entry")) is int else [])]
         entries = d.get("replay_entries")
-        if renderer != CITES_ONE_REPLAY and isinstance(entries, list) and all(type(n) is int for n in entries):
+        if renderer != CITES_ONE_REPLAY and isinstance(entries, list):
             # Every replay call the verdict names, in chain order: each call of its request that reached the chain.
             cited = [last["seq"], *entries, *cited[1:]]
         if last["kind"] == "finding_replay_inconclusive":
