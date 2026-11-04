@@ -359,16 +359,29 @@ def check_input_members(prof: profile.Profile, values: dict[str, Any]) -> str | 
 
 
 def check_output_manifest(prof: profile.Profile, keep: int) -> str | None:
-    """Why the output manifest's largest stream is over `keep`, the most Knight keeps of this call's output
+    """Why the output manifest cannot run under `keep`, the most Knight keeps of this call's output
     (binding.output_cap), or None.
 
     profile.validate checks the rest of the manifest; container.py imports profile.py, so the ceiling is checked here.
     The largest stream is the sum of every declared member's cap plus the framing frames.py writes around them
-    (frames.largest_stream). The container keeps no more than `keep`, so a tool that keeps to a manifest whose largest
-    stream is over it could still end as output_cap with nothing kept; the call is refused before its tool starts.
-    A single member cap over `keep` is named on its own.
+    (frames.largest_stream). One member whose largest stream is over `keep` runs under a cap cut to fit it
+    (container.member_caps), so the wrapper kills a tool past that cap before the container's cap is reached; only a
+    `keep` that leaves no room for container.MIN_MEMBER bytes once the framing is counted refuses, as does a member cap
+    over container.MAX_OUTPUT, which no call keeps and so is the profile's own fault. The container keeps
+    no more than `keep`, so a tool that keeps to a manifest of several members whose largest stream is over it could
+    still end as output_cap with nothing kept; that call is refused before its tool starts, and a single member cap
+    over `keep` is named on its own.
     """
     manifest = prof.output_manifest or {}
+    if len(manifest) == 1:
+        ((name, cap),) = manifest.items()
+        if cap > container.MAX_OUTPUT:
+            return f"output member {name}: its {cap} byte cap is over the {container.MAX_OUTPUT} bytes Knight keeps of any call's output"
+        cap = container.member_caps(manifest, keep)[name]
+        if cap < container.MIN_MEMBER:
+            framing = frames.largest_stream({name: 0})
+            return f"output member {name}: the {keep} bytes Knight keeps of this call's output leave no room for the member once its {framing} bytes of framing are counted"
+        return None
     for name, cap in manifest.items():
         if cap > keep:
             return f"output member {name}: its {cap} byte cap is over the {keep} bytes Knight keeps of this call's output"
@@ -377,8 +390,12 @@ def check_output_manifest(prof: profile.Profile, keep: int) -> str | None:
     return None
 
 
-def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]) -> list[frames.Member]:
+def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes], keep: int) -> list[frames.Member]:
     """The members a tool that declares `output` wrote to stdout, each checked against its cap and its hash (frames.read).
+
+    The caps are the ones the members ran under when Knight keeps `keep` bytes of the call's output
+    (container.member_caps): a stream that declares the profile's cap where the control header handed the wrapper a
+    cut one breaks its manifest (`oversize`).
 
     Every frame is read before any member is returned, so a violation anywhere in the stream leaves nothing to store.
     Raises frames.FrameError for any violation the reader finds, and with the harness's own reason `status` when the
@@ -387,7 +404,7 @@ def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]
     member never arrived (`count`). A member arrives with no bytes only when the profile marks it may_be_empty and the
     wrapper measured nothing read from stdout and exit 0 (frames.py, version 2).
     """
-    items = list(frames.read(io.BytesIO(proc.stdout), prof.output_manifest or {}, prof.may_be_empty))
+    items = list(frames.read(io.BytesIO(proc.stdout), container.member_caps(prof.output_manifest or {}, keep), prof.may_be_empty))
     end = items[-1]
     if not isinstance(end, frames.End) or end.status != proc.returncode:
         claimed = end.status if isinstance(end, frames.End) else None
@@ -1224,6 +1241,11 @@ def _execute(
     # The input members the call pins, checked against their pinned hashes before anything is looked up, claimed or
     # started. A mismatch is Knight's own refusal: the call's inputs are the harness's, never the target's.
     member_refusal = check_output_manifest(prof, output_cap) or check_input_members(prof, values)
+    # The member caps the call runs under, and what cut them when its cap leaves less than the profile declares: the
+    # catalog's max_output_mb, or the harness's own cap. Reasons that name a member cap say which.
+    declared = prof.output_manifest or {}
+    cut_caps = container.member_caps(declared, output_cap)
+    cut_by = None if cut_caps == declared else (f"the catalog's max_output_mb of {output_cap // binding.MIB} MiB" if output_cap != container.MAX_OUTPUT else f"the {output_cap} bytes Knight keeps of a call's output")
     if member_refusal is not None:
         refused = Result("failed", call, reasons=[member_refusal], argv=template, failure_class=failure.INFRA_FATAL)
         extra["failure"] = "harness"
@@ -1780,6 +1802,10 @@ def _execute(
             network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image, call_id=call_id, attempt=attempt,
             deadline=hard, until=commit.guard_until(hard, window_end), isolation=isolation_class, max_output=output_cap,
         )
+        if cut_by is not None:
+            # The cap the member ran under, which the control header handed the wrapper, when the call's cap cut it
+            # from the profile's: written only then, since the profile's own cap is bound by exec_sha256 already.
+            extra["member_caps"] = cut_caps
         tool_name = f"knight-{call_id}-{attempt}"
         may_run[:] = [tool_name, f"{tool_name}-guard"]
 
@@ -1875,9 +1901,13 @@ def _execute(
     members: list[frames.Member] | None = None
     if prof.output_manifest is not None and proc.returncode == 0:
         try:
-            members = read_members(prof, proc)
+            members = read_members(prof, proc, output_cap)
         except frames.FrameError as exc:
-            result = Result("failed", call, reasons=[f"the tool's output broke its declared manifest: {exc.reason}"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
+            why = exc.reason
+            if why == "oversize" and cut_by is not None:
+                ((name, cap),) = cut_caps.items()
+                why += f"; its member cap was {cap} bytes, which {cut_by} cut from the profile's {declared[name]}"
+            result = Result("failed", call, reasons=[f"the tool's output broke its declared manifest: {why}"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
             # The full message can quote what the tool wrote, so it stays in the sealed run record (decision 0022, item 10).
             result.detail, result.reason_code = [f"the tool's output broke its declared manifest: {exc}"], OUTPUT_MANIFEST
             extra["failure"] = "output_manifest"
@@ -1895,7 +1925,12 @@ def _execute(
         extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
     if proc.returncode != 0:
         # 137 is SIGKILL: a tool over its memory limit, or one Knight killed for too much output.
-        hint = " (killed: usually its memory limit, or output over the cap)" if proc.returncode == 137 else ""
+        # The wrapper kills a tool past a member cap the call's cap cut, so the hint names that cap and what cut it.
+        over = "output over the cap"
+        if cut_by is not None:
+            ((name, cap),) = cut_caps.items()
+            over = f"output over its {cap} byte member cap, which {cut_by} cut from the profile's {declared[name]}"
+        hint = f" (killed: usually its memory limit, or {over})" if proc.returncode == 137 else ""
         result.reasons = [f"tool exited with {proc.returncode}{hint}"]
         extra["failure"] = "docker" if proc.returncode in DOCKER_EXITS else "tool_exit"
         # docker run's own exits are the daemon failing, never the tool.

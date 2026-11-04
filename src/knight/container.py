@@ -98,7 +98,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import IO, Any, Protocol
 
-from knight import daemons, guard, images, lab, parse, profile, wire
+from knight import daemons, frames, guard, images, lab, parse, profile, wire
 
 MAX_OUTPUT = 64 * 1024 * 1024
 MAX_STDERR = 1024 * 1024
@@ -483,12 +483,35 @@ def wrapped(prof: profile.Profile, isolation: Isolation) -> bool:
     return prof.output_manifest is not None and isolation.mode != RESOLVE
 
 
-def control_header(prof: profile.Profile, argv: list[str], timeout: int, now: Callable[[], float] = time.time) -> bytes:
+# The smallest cap a member can run under; wire.header refuses a cap of 0. A call whose own cap leaves less than this
+# once the framing is counted is refused before its tool starts (run.check_output_manifest).
+MIN_MEMBER = 1
+
+
+def member_caps(manifest: dict[str, int], keep: int) -> dict[str, int]:
+    """The caps the members of `manifest` run under when Knight keeps at most `keep` bytes of the call's output.
+
+    A manifest whose largest stream (frames.largest_stream: every member at its cap, with the framing) fits `keep` runs
+    under its own caps. Otherwise one member's cap is cut so the member and its framing come to exactly `keep`: a
+    catalog max_output_mb under the profile's cap then holds the member to what the container keeps, and a tool that
+    writes more is killed by the wrapper at that cap, nothing trimmed. Several members are handed back as declared,
+    since no one of them is the member to cut; run.check_output_manifest refuses those. The cut cap can be under
+    MIN_MEMBER, which that check refuses too.
+    """
+    if len(manifest) != 1 or frames.largest_stream(manifest) <= keep:
+        return dict(manifest)
+    ((name, cap),) = manifest.items()
+    return {name: min(cap, keep - frames.largest_stream({name: 0}))}
+
+
+def control_header(prof: profile.Profile, argv: list[str], timeout: int, now: Callable[[], float] = time.time, *, keep: int | None = None) -> bytes:
     """The control header for a wrapped call (wire.py): the tool's path, its arguments, the deadline and its member.
 
     The deadline is WRAPPER_GRACE_SECONDS past the harness's own timeout, so the harness's kill always comes first.
+    The member's cap is the one it runs under when Knight keeps `keep` bytes of the call's output (member_caps), or
+    MAX_OUTPUT when no cap is given, so the wrapper kills a tool past it before the container's own cap is reached.
     """
-    manifest = prof.output_manifest or {}
+    manifest = member_caps(prof.output_manifest or {}, MAX_OUTPUT if keep is None else keep)
     return wire.header(prof.binary, argv[1:], int((now() + timeout + WRAPPER_GRACE_SECONDS) * 1000), list(manifest.items()))
 
 
@@ -840,10 +863,11 @@ class Docker:
                     runtime="runsc" if isolation.isolation == "gvisor" else None, wrapped=wrap,
                 )
                 # Built from the timeout as cut above, so the wrapper's deadline is past the kill this call waits for.
-                feed = control_feed(control_header(prof, argv, timeout)) if wrap else None
+                keep = isolation.max_output or MAX_OUTPUT
+                feed = control_feed(control_header(prof, argv, timeout, keep=keep)) if wrap else None
                 started = time.monotonic()
                 try:
-                    proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env(), cap=isolation.max_output or MAX_OUTPUT, feed=feed)
+                    proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env(), cap=keep, feed=feed)
                 finally:
                     if ran:
                         ran()

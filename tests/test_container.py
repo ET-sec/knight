@@ -30,7 +30,7 @@ import dockerargv
 import dockercli
 import dockerinfo
 import fakebackend
-from knight import authorize, binding, container, daemons, guard, images, profile, wire
+from knight import authorize, binding, container, daemons, frames, guard, images, profile, wire
 
 REAL_RUN = subprocess.run
 REAL_WHICH = shutil.which
@@ -1638,6 +1638,29 @@ def test_a_wrapped_call_runs_with_stdin_open_and_the_wrapper_as_entrypoint(monke
     sent = call["sent"]
     (deadline_ms,) = struct.unpack(">Q", sent[4:12])
     assert sent == wire.header(WRAPPED.binary, ARGV[1:], deadline_ms, [("scan.xml", 1024)])
+
+
+@pytest.mark.parametrize(
+    ("keep", "cap"),
+    [(None, 1024), (binding.MIB, 1024), (1024, 1024 - frames.largest_stream({"scan.xml": 0})), (frames.largest_stream({"scan.xml": 1024}), 1024)],
+    ids=["harness-cap", "room-to-spare", "cut", "exactly"],
+)
+def test_the_control_header_carries_the_member_cap_the_calls_own_cap_leaves(monkeypatch, keep, cap):
+    # A member whose cap and framing come to more than the call keeps runs under the cap that fits: the header hands
+    # the wrapper that cap, so the wrapper kills a tool past it before the container's own cap is reached.
+    assert container.member_caps({"scan.xml": 1024}, keep or container.MAX_OUTPUT) == {"scan.xml": cap}
+    box, _ = other_daemon(monkeypatch)
+    calls = fed(monkeypatch, fakebackend.framed([("scan.xml", b"<nmaprun/>")]))
+    box.run(WRAPPED, ARGV, "knight-nmap:test", replace(GUARDED, max_output=keep), name=NAME, timeout=7)
+    (deadline_ms,) = struct.unpack(">Q", calls[0]["sent"][4:12])
+    assert calls[0]["sent"] == wire.header(WRAPPED.binary, ARGV[1:], deadline_ms, [("scan.xml", cap)])
+
+
+def test_several_members_are_never_cut():
+    # A manifest of several members over the call's cap is refused before the tool starts (run.check_output_manifest),
+    # since no one member is the one to cut; member_caps hands it back as declared.
+    manifest = {"a": 600_000, "b-2.txt": 600_000}
+    assert container.member_caps(manifest, binding.MIB) == manifest
 
 
 def test_the_wrappers_deadline_comes_after_the_harness_kill(monkeypatch):

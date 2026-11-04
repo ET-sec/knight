@@ -192,6 +192,13 @@ def withheld(name: str, cap: int, status: int) -> bytes:
     return frames.MAGIC + struct.pack(">HB", 1, len(raw)) + raw + struct.pack(">QBiH", cap, frames.FINAL, status, 0)
 
 
+def header_caps(header: bytes, manifest: dict[str, int]) -> dict[str, int]:
+    """The member cap a control header hands the wrapper, under the one name `manifest` declares: the last eight bytes of
+    the header (wire.header), which the wrapper enforces in place of the profile's own when the call's cap cut it."""
+    ((name, _),) = manifest.items()
+    return {name: int.from_bytes(header[-8:], "big")}
+
+
 def wrapper_output(manifest: dict[str, int], code: int, out: bytes, err: bytes) -> tuple[int, bytes]:
     """The exit code and stdout of a wrapped call whose tool exited `code` having written `out` and `err` (wrapper/main.go).
 
@@ -563,7 +570,7 @@ class FakeBackend:
         stdin = None
         if container.wrapped(run.prof, run.isolation):
             # As Docker.run: the header is built from the timeout as cut, and the feed runs while the container does.
-            run.header = container.control_header(run.prof, run.argv, run.timeout)
+            run.header = container.control_header(run.prof, run.argv, run.timeout, keep=run.isolation.max_output or container.MAX_OUTPUT)
             lost = self.heartbeat_lost(run)
             stdin = Stdin(run.header, upto=len(run.header) if lost else None)
         try:
@@ -571,7 +578,7 @@ class FakeBackend:
                 stdin.heard()
                 with self._lock:
                     self.events.append(("heartbeat_lost", run.name))
-                ((member, cap),) = (run.prof.output_manifest or {}).items()
+                ((member, cap),) = header_caps(run.header, run.prof.output_manifest or {}).items()
                 return subprocess.CompletedProcess(run.argv, 137, withheld(member, cap, 137), b"knight-wrapper: the tool's output is not sent: heartbeat\n")
             if self.on_tool:
                 self.on_tool(run)
@@ -612,7 +619,7 @@ class FakeBackend:
         code, out, err = (0, reply, b"") if isinstance(reply, bytes) else reply
         if run.header is not None:
             # The wrapper is the container's first process: it frames what the tool wrote, and the cap below reads frames.
-            code, out = wrapper_output(run.prof.output_manifest or {}, code, out, err)
+            code, out = wrapper_output(header_caps(run.header, run.prof.output_manifest or {}), code, out, err)
         # As Docker.run's bounded reader: at most the spec's output cap and one byte are kept, and a tool that writes
         # more is killed by name.
         keep = (run.isolation.max_output or container.MAX_OUTPUT) + 1

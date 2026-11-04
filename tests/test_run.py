@@ -2746,7 +2746,8 @@ def test_output_past_the_catalogs_max_output_mb_fails_as_output_cap(verified, ho
 # The framing frames.write puts around one member named "scan.xml": the header, the member frame less its body, and
 # the final frame.
 SCAN_XML_FRAMING = HEADER + (1 + 1 + 8 + 8 + 32) + FINAL
-ONE_OVER = "output member scan.xml: its 1048577 byte cap is over the 1048576 bytes Knight keeps of this call's output"
+# scan.xml's cap once a 1 MiB catalog cap cuts it: the member and its framing come to exactly what the call keeps.
+CUT = binding.MIB - SCAN_XML_FRAMING
 
 
 def _largest_over(total):
@@ -2756,23 +2757,101 @@ def _largest_over(total):
 @pytest.mark.parametrize(
     ("cap", "output", "reason"),
     [
-        (binding.MIB + 1, None, ONE_OVER),
-        (binding.MIB, None, _largest_over(binding.MIB + SCAN_XML_FRAMING)),
-        (binding.MIB - SCAN_XML_FRAMING + 1, None, _largest_over(binding.MIB + 1)),
         # Each cap is under the call's cap; the two together are over it.
         (None, {"a": {"max_bytes": 600_000}, "b-2.txt": {"max_bytes": 600_000}}, _largest_over(13 + (51 + 2 + 600_000) + (51 + 14 + 600_000))),
     ],
-    ids=["one-byte-over", "at-the-calls-cap", "framing-one-byte-over", "two-members-summing-over"],
+    ids=["two-members-summing-over"],
 )
 def test_an_output_manifest_whose_largest_stream_is_over_the_calls_own_cap_never_starts_the_tool(verified, home, monkeypatch, cap, output, reason):
     # The container keeps no more than the call's cap, so a stream that may run past it, members and framing together,
-    # could end as output_cap with nothing kept. The call is Knight's own refusal before anything starts.
+    # could end as output_cap with nothing kept. A manifest of several members is Knight's own refusal before anything
+    # starts; one member has its cap cut to fit instead (the tests below).
     fake = _framed_nmap(monkeypatch, cap=cap, output=output)
     fake.answers["nmap.service_scan"] = lambda r: GOOD
     _catalog_max_output_mb(monkeypatch)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed"
     assert result.reasons == [reason]
+    assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
+    assert fake.runs == [] and fake.events == []
+
+
+@pytest.mark.parametrize("cap", [binding.MIB + 1, binding.MIB, CUT + 1, 16 * binding.MIB], ids=["one-byte-over", "at-the-calls-cap", "framing-one-byte-over", "nmaps-own"])
+def test_a_member_cap_over_the_catalogs_cap_is_cut_so_member_and_framing_fit_it(verified, home, monkeypatch, cap):
+    # A catalog max_output_mb under the member's cap and its framing no longer refuses the call: the member runs under
+    # the cap the call can keep, the profile's less what the catalog leaves no room for. The control header hands the
+    # wrapper that cap and the run record says it; a member within it is kept.
+    fake = _framed_nmap(monkeypatch, cap=cap)
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    _catalog_max_output_mb(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    (tool,) = fake.tools
+    assert tool.header is not None and tool.header.endswith(b"\x08scan.xml" + CUT.to_bytes(8, "big"))
+    body = sealed.body(result.record)
+    assert body["member_caps"] == {"scan.xml": CUT}
+    assert body["members"] == [{"name": "scan.xml", "sha256": hashlib.sha256(NMAP_XML).hexdigest(), "bytes": len(NMAP_XML)}]
+
+
+def test_a_member_cap_the_call_can_keep_is_not_cut_and_the_record_says_nothing_of_it(verified, home, monkeypatch):
+    # The member and its framing fit the call's cap, so the header carries the profile's own cap and the record names
+    # no member_caps: what it would say is the profile's, which exec_sha256 already binds.
+    fake = _framed_nmap(monkeypatch, cap=CUT)
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    _catalog_max_output_mb(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    (tool,) = fake.tools
+    assert tool.header is not None and tool.header.endswith(b"\x08scan.xml" + CUT.to_bytes(8, "big"))
+    assert "member_caps" not in sealed.body(result.record)
+
+
+@pytest.mark.parametrize("over", [1, binding.MIB], ids=["one-byte-over", "far-over"])
+def test_a_scan_between_the_catalogs_cap_and_its_member_cap_fails_and_names_the_catalog_cap(verified, home, monkeypatch, over):
+    # nmap's 16 MiB member under a 1 MiB catalog cap: a scan over the cut cap and under the profile's is killed by the
+    # wrapper, exit 137 with its member withheld, as any member past its cap is. Nothing is stored, nothing is trimmed,
+    # and the reason says the catalog's max_output_mb set the cap it passed.
+    fake = _framed_nmap(monkeypatch, cap=16 * binding.MIB)
+    written = NMAP_XML + b"\n" * (CUT - len(NMAP_XML) + over)
+    fake.answers["nmap.service_scan"] = lambda r: written
+    _catalog_max_output_mb(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == 137
+    assert result.reasons == [f"tool exited with 137 (killed: usually its memory limit, or output over its {CUT} byte member cap, which the catalog's max_output_mb of 1 MiB cut from the profile's {16 * binding.MIB})"]
+    assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+    assert result.evidence_sha256 is None and sealed.body(result.record)["member_caps"] == {"scan.xml": CUT}
+    evidence = records.engagement_dir("lab-001") / "evidence"
+    assert not evidence.exists() or _files(evidence) == set()
+
+
+def test_a_stream_that_declares_more_than_the_cut_cap_fails_its_manifest_and_names_the_catalog_cap(verified, home, monkeypatch):
+    # A stream whose header declares the profile's own cap, not the cut one the wrapper was handed, breaks its manifest
+    # (frames.read, "oversize"). The public reason names the catalog cap, in the harness's own words.
+    fake = _framed_nmap(monkeypatch, cap=16 * binding.MIB)
+    fake.answers["nmap.service_scan"] = lambda r: fakebackend.framed([("scan.xml", MEMBER)], caps={"scan.xml": 16 * binding.MIB})
+    _catalog_max_output_mb(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == [f"the tool's output broke its declared manifest: oversize; its member cap was {CUT} bytes, which the catalog's max_output_mb of 1 MiB cut from the profile's {16 * binding.MIB}"]
+    assert _failure(result) == "output_manifest" and result.failure_class == failure.TOOL
+    assert result.evidence_sha256 is None
+
+
+@pytest.mark.parametrize(("keep", "runs"), [(SCAN_XML_FRAMING, False), (SCAN_XML_FRAMING + 1, True)], ids=["framing-only", "framing-and-one-byte"])
+def test_a_call_cap_with_no_room_for_a_member_is_refused_before_the_tool_starts(verified, home, monkeypatch, keep, runs):
+    # Only a call cap too small for the framing and a one byte member refuses: binding.output_cap's answer here, lowered
+    # as no catalog key can lower it (max_output_mb is a whole MiB). Its refusal says why, before anything starts.
+    fake = _framed_nmap(monkeypatch, cap=1024)
+    fake.answers["nmap.service_scan"] = lambda r: b"x"
+    monkeypatch.setattr(binding, "output_cap", lambda bound: keep)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    if runs:
+        assert result.status == "done" or _failure(result) != "harness", result.reasons
+        (tool,) = fake.tools
+        assert tool.header is not None and tool.header.endswith(b"\x08scan.xml" + (1).to_bytes(8, "big"))
+        return
+    assert result.status == "failed"
+    assert result.reasons == [f"output member scan.xml: the {keep} bytes Knight keeps of this call's output leave no room for the member once its {SCAN_XML_FRAMING} bytes of framing are counted"]
     assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
     assert fake.runs == [] and fake.events == []
 
