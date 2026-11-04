@@ -381,3 +381,130 @@ class QueueContract:
         self.to_state(store, a[1].call_id, "done")
         self.to_state(store, c[0].call_id, "started")
         assert store.queued_submissions() == [second.sub_id]
+
+    # --- Schema version 3 ----------------------------------------------------------
+
+    def test_a_row_keeps_its_alias_dedup_key_and_expiry_through_every_move(self) -> None:
+        # Admission sets each row's target alias, dedup key and approval expiry, and nothing after it changes them.
+        store = self.make()
+        sub = replace(submission(), ranks_ignored=2)
+        expiries = ("2026-11-04T12:00:00Z", None, "2026-12-31T23:59:59Z")
+        new = [replace(r, target_alias=secrets.token_hex(32) if n % 3 else None,
+                       dedup_key=None if n == 4 else secrets.token_hex(32), approval_expires=expiries[n % 3])
+               for n, r in enumerate(rows(sub, 7))]
+        assert store.enqueue(sub, new, cap=100) == len(new)
+        assert store.submission(sub.sub_id) == sub
+        assert store.submission(sub.sub_id).ranks_ignored == 2  # type: ignore[union-attr]
+        expected = {r.call_id: (r.target_alias, r.dedup_key, r.approval_expires) for r in new}
+
+        def kept() -> dict[str, tuple[str | None, str | None, str | None]]:
+            return {r.call_id: (r.target_alias, r.dedup_key, r.approval_expires) for r in store.rows()}
+
+        assert kept() == expected
+        assert [(r.target_alias, r.dedup_key, r.approval_expires) for r in store.next_queued(sub.sub_id, 2)] == \
+            [expected[r.call_id] for r in new[:2]]
+        ids = [r.call_id for r in new]
+        assert store.wait(sub.sub_id, "behind_submission") == len(new)
+        assert store.set_wait(ids[6], "target_slot_busy")
+        assert store.lease(ids[0], 1) and store.lease(ids[1], 1) and store.lease(ids[2], 2)
+        assert store.transition(ids[0], "queued", wait_reason="target_slot_busy")
+        assert store.transition(ids[1], "started") and store.transition(ids[1], "done", outcome_seq=9)
+        assert store.lease(ids[3], 1) and store.transition(ids[3], "failed")
+        assert store.lease(ids[4], 1) and store.transition(ids[4], "started") and store.transition(ids[4], "halted")
+        assert store.lease(ids[5], 1) and store.transition(ids[5], "refused")
+        assert store.requeue_older(3) == [ids[2]]
+        assert store.lease(ids[0], 3) and store.transition(ids[0], "abandoned")
+        assert kept() == expected
+        # No move sets an alias, a dedup key or an expiry.
+        for field in ("target_alias", "dedup_key", "approval_expires"):
+            with pytest.raises(QueueError, match="field"):
+                store.transition(ids[6], "queued", **{field: None})
+        assert kept() == expected
+        assert store.submission(sub.sub_id).ranks_ignored == 2  # type: ignore[union-attr]
+
+    def test_a_malformed_alias_dedup_key_or_expiry_is_refused(self) -> None:
+        store = self.make()
+        hexes = ("A" * 64, "a" * 63, "a" * 65, "g" * 64, "", "a" * 64 + "\n", " " + "a" * 63, 7, b"a" * 64)
+        stamps = ("2026-11-04T12:00:00", "2026-11-04 12:00:00Z", "2026-11-04T12:00:00+00:00", "2026-13-04T12:00:00Z",
+                  "2026-02-30T12:00:00Z", "2026-11-04T12:00:00.5Z", "2026-11-04t12:00:00z", "2026-11-04T12:00:00Z\n",
+                  "٢026-11-04T12:00:00Z", "", 1_700_000_000)
+        cases = [*(("target_alias", v, "alias") for v in hexes), *(("dedup_key", v, "dedup") for v in hexes),
+                 *(("approval_expires", v, "expir") for v in stamps)]
+        for field, bad, words in cases:
+            sub = submission()
+            new = rows(sub, 2)
+            new[1] = replace(new[1], **{field: bad})
+            with pytest.raises(QueueError, match=words):
+                store.enqueue(sub, new, cap=100)
+            assert store.submission(sub.sub_id) is None, (field, bad)
+        assert store.rows() == []
+        # Unset, or set in form, each goes in.
+        sub = submission()
+        good = [replace(r, target_alias=a, dedup_key=d, approval_expires=e) for r, (a, d, e) in zip(rows(sub, 2), (
+            (None, None, None), ("0123456789abcdef" * 4, "f" * 64, "2026-02-28T00:00:00Z")), strict=True)]
+        assert store.enqueue(sub, good, cap=100) == 2
+
+    def test_purge_takes_the_engagements_queued_and_final_rows_and_names_the_leased_and_started_ones(self) -> None:
+        store = self.make()
+        first, a = self.admitted(store, 3 + len(FINAL))
+        second, b = self.admitted(store, 2)
+        self.to_state(store, a[1].call_id, "leased")
+        self.to_state(store, a[2].call_id, "started")
+        for row, final in zip(a[3:], sorted(FINAL), strict=True):
+            self.to_state(store, row.call_id, final)
+        self.to_state(store, b[1].call_id, "started")
+        before = {r.call_id: r for r in store.rows()}
+        held = [a[1].call_id, a[2].call_id, b[1].call_id]
+        # One queued row and every final one of the first submission, and the queued one of the second.
+        assert store.purge(ENGAGEMENT) == (1 + len(FINAL) + 1, held)
+        assert store.rows() == [before[c] for c in held]
+        assert store.submission(first.sub_id) is not None and store.submission(second.sub_id) is not None
+        assert store.counts(ENGAGEMENT) == {**dict.fromkeys(STATES, 0), "leased": 1, "started": 2}
+        assert store.queued_submissions() == []
+        # Run again, it takes nothing more and names the same rows; once one has finished, it takes that one.
+        assert store.purge(ENGAGEMENT) == (0, held)
+        assert store.transition(a[1].call_id, "done")
+        assert store.purge(ENGAGEMENT) == (1, held[1:])
+        assert [r.call_id for r in store.rows()] == held[1:]
+
+    def test_purge_takes_a_submission_left_with_no_row_and_leaves_other_engagements_alone(self) -> None:
+        store = self.make()
+        gone, _ = self.admitted(store, 3)
+        other, o = self.admitted(store, 3, engagement=OTHER)
+        self.to_state(store, o[1].call_id, "leased")
+        self.to_state(store, o[2].call_id, "done")
+        stays, s = self.admitted(store, 2)
+        self.to_state(store, s[0].call_id, "leased")
+        theirs = store.rows(engagement=OTHER)
+        assert store.purge(ENGAGEMENT) == (4, [s[0].call_id])
+        assert store.submission(gone.sub_id) is None
+        assert store.submission(stays.sub_id) is not None
+        assert store.submission(other.sub_id) == other
+        assert store.rows(engagement=OTHER) == theirs
+        assert store.queued_submissions() == [other.sub_id]
+        # The cap counts what is left: the one leased row.
+        again = submission()
+        assert store.enqueue(again, rows(again, 3), cap=3) is None
+        assert store.enqueue(again, rows(again, 2), cap=3) == 2
+        # An engagement with no row has nothing to purge.
+        assert store.purge("eng-none") == (0, [])
+        assert store.rows(engagement=OTHER) == theirs
+
+    def test_unfinished_costs_name_each_unfinished_row_once(self) -> None:
+        store = self.make()
+        assert store.unfinished_costs() == []
+        sub = submission()
+        new = [replace(r, target_alias=None if n == 2 else ("a" if n % 2 else "b") * 64, cost=30 * (n + 1))
+               for n, r in enumerate(rows(sub, 6))]
+        assert store.enqueue(sub, new, cap=100) == 6
+        theirs = submission(OTHER)
+        more = [replace(r, target_alias="c" * 64, cost=7) for r in rows(theirs, 2)]
+        assert store.enqueue(theirs, more, cap=100) == 2
+        self.to_state(store, new[1].call_id, "leased")
+        self.to_state(store, new[3].call_id, "started")
+        self.to_state(store, new[4].call_id, "done")
+        self.to_state(store, more[0].call_id, "refused")
+        unfinished = [new[0], new[1], new[2], new[3], new[5], more[1]]
+        assert store.unfinished_costs() == [(r.engagement, r.target_alias, r.cost) for r in unfinished]
+        store.purge(OTHER)
+        assert store.unfinished_costs() == [(r.engagement, r.target_alias, r.cost) for r in unfinished[:-1]]

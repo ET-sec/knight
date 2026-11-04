@@ -144,6 +144,22 @@ class MemQueue:
             waiting = {r.sub_id for r in self._calls.values() if r.state == "queued"}
             return [sub_id for sub_id in self._subs if sub_id in waiting]
 
+    def purge(self, engagement: str) -> tuple[int, list[str]]:
+        with self._lock:
+            mine = [r for r in self._ordered() if r.engagement == engagement]
+            kept = [r.call_id for r in mine if r.state in ("leased", "started")]
+            gone = [r for r in mine if r.state == "queued" or r.state in FINAL]
+            for row in gone:
+                del self._calls[row.call_id]
+            left = {r.sub_id for r in self._calls.values()}
+            for sub_id in [s for s, sub in self._subs.items() if sub.engagement == engagement and s not in left]:
+                del self._subs[sub_id]
+            return len(gone), kept
+
+    def unfinished_costs(self) -> list[tuple[str, str | None, int]]:
+        with self._lock:
+            return [(r.engagement, r.target_alias, r.cost) for r in self._ordered() if r.state not in FINAL]
+
     def _ordered(self) -> list[Row]:
         """Rows in the order their submissions were admitted, each submission's by index."""
         order = {sub_id: n for n, sub_id in enumerate(self._subs)}

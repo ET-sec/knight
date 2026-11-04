@@ -22,6 +22,13 @@ What every store keeps:
 - Each row carries its priority class (`PRIORITY_CLASSES`, P1 to P4) and its expected seconds (`cost`), which
   admission sets and nothing after it changes: no move and no method sets either, and `check_new` refuses a class
   outside the four.
+- Each row also carries its target alias and dedup key, keyed names of 64 lowercase hexadecimal characters, and the
+  expiry its approval states (`YYYY-MM-DDTHH:MM:SSZ`), each None where there is none; each submission carries how
+  many ranks admission ignored. Admission sets them, no move or method changes them, and `check_new` refuses one out
+  of form.
+- `purge(engagement)` takes away, in one transaction, every queued or final row of the engagement and then each of
+  its submissions left with no row. A leased or started row is a worker's and stays; their call ids come back in
+  queue order. `unfinished_costs()` names the engagement, target alias and cost of each unfinished row.
 - `checkpoint()`, on the file store only, copies the write-ahead log into the file and cuts the log to nothing. The
   commit service runs it after each write that drops call documents, so no copy of a finished one stays in the log.
 
@@ -31,8 +38,10 @@ delete, foreign keys and a log size limit of 0 (a log cut back is cut to nothing
 only (`mode=ro`), and its write methods raise before SQLite is asked. Schema version 2 adds each row's class and
 cost. The writer upgrades a version 1 file, as an older Knight wrote it, in place: both columns and the new version go in
 one transaction (`UPGRADE_1`), and every row keeps its state, lease count and payload and reads as class P3 with cost
-0. A reader opens version 1 as it is, changing nothing, and reads its rows the same way. A file of any other version
-refuses to open. Until the sealed payload store, the rows hold call documents in plaintext, so the writer asks
+0. Schema version 3 adds each row's target alias, dedup key and approval expiry and each submission's ignored ranks.
+The writer upgrades a version 1 or 2 file to version 3 in one transaction (`UPGRADE_1`, then `UPGRADE_2`), and every
+row reads the new fields as None and every submission 0. A reader opens versions 1 and 2 as they are, changing
+nothing, and reads their rows the same way. A file of any other version refuses to open. Until the sealed payload store, the rows hold call documents in plaintext, so the writer asks
 Time Machine to leave the folder and the file out of backups each time it opens (`tmutil addexclusion`, or the
 backup exclusion attribute when tmutil cannot); what it could not exclude is in `not_excluded` for the caller.
 
@@ -60,9 +69,9 @@ from typing import Protocol
 
 from knight import paths
 
-SCHEMA = "2"
-# The versions a reader opens; the writer upgrades the older one in place.
-READS = ("1", SCHEMA)
+SCHEMA = "3"
+# The versions a reader opens; the writer upgrades the older ones in place.
+READS = ("1", "2", SCHEMA)
 STATES = ("queued", "leased", "started", "done", "failed", "halted", "refused", "abandoned")
 FINAL = frozenset({"done", "failed", "halted", "refused", "abandoned"})
 UNFINISHED = tuple(s for s in STATES if s not in FINAL)
@@ -87,14 +96,34 @@ ADDED_2 = (
 )
 # What a reader of a version 1 file reads for each added column: the value the upgrade gives every row.
 V1_READS = {"priority_class": f"'{DEFAULT_CLASS}'", "cost": str(DEFAULT_COST)}
-# The upgrade of a version 1 file, run in one transaction.
+# The upgrade of a version 1 file to version 2. A writer runs it, then `UPGRADE_2`, in one transaction.
 UPGRADE_1 = (
     *(f"ALTER TABLE calls ADD COLUMN {name} {declared}" for name, declared in ADDED_2),
+    "UPDATE meta SET value = '2' WHERE key = 'schema'",
+)
+# The columns version 3 adds to calls and to submissions, declared the same in a new file and an upgraded one: each
+# row's target alias and dedup key (keyed names, records.queue_alias and records.queue_dedup) and the expiry its
+# approval states, and how many ranks admission ignored in each submission.
+ADDED_3 = (("target_alias", "TEXT"), ("dedup_key", "TEXT"), ("approval_expires", "TEXT"))
+SUB_ADDED_3 = (("ranks_ignored", "INTEGER NOT NULL DEFAULT 0"),)
+# What a reader of a version 1 or 2 file reads for each column version 3 adds.
+V2_READS = {"target_alias": "NULL", "dedup_key": "NULL", "approval_expires": "NULL", "ranks_ignored": "0"}
+# The upgrade of a version 2 file, run in one transaction.
+UPGRADE_2 = (
+    *(f"ALTER TABLE calls ADD COLUMN {name} {declared}" for name, declared in ADDED_3),
+    *(f"ALTER TABLE submissions ADD COLUMN {name} {declared}" for name, declared in SUB_ADDED_3),
     f"UPDATE meta SET value = '{SCHEMA}' WHERE key = 'schema'",
 )
 # The fields a move may set beside the state.
 MOVE_FIELDS = ("wait_reason", "outcome_seq")
 CALL_ID = re.compile(r"[0-9a-f]{32}")
+# A target alias or a dedup key: an HMAC-SHA256 in lowercase hexadecimal (hash-based message authentication code).
+KEYED_NAME = re.compile(r"[0-9a-f]{64}")
+# An approval's expiry as approval.STAMP writes it.
+EXPIRY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+EXPIRY_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+# The states purge takes away: a queued row and a final one. A leased or started row is a worker's and stays.
+PURGED = ("queued", *sorted(FINAL))
 # The first bytes of a call document sealed under its engagement's payload key (records.seal_payload). This module
 # never seals or opens a document; it only names the format's prefix, once.
 SEALED_PREFIX = b"KNQP\x01"
@@ -143,6 +172,8 @@ class Submission:
     payload_sha256: str
     admitted_at: str
     admit_seq: int | None = None
+    # How many ranks admission ignored, as a client other than the operator sent them.
+    ranks_ignored: int = 0
 
 
 @dataclass(frozen=True)
@@ -167,12 +198,18 @@ class Row:
     priority_class: str = DEFAULT_CLASS
     # The seconds the call is expected to hold a slot, set at admission.
     cost: int = DEFAULT_COST
+    # Set at admission and never changed: the keyed name of the call's target, the keyed name of its identity, and
+    # the expiry its approval states (`YYYY-MM-DDTHH:MM:SSZ`); None where there is none.
+    target_alias: str | None = None
+    dedup_key: str | None = None
+    approval_expires: str | None = None
 
 
 COLUMNS = ("call_id", "sub_id", "idx", "engagement", "run_id", "lane", "tool", "rank", "payload", "state", "wait_reason",
-           "epoch", "lease_count", "outcome_seq", "updated_at", "priority_class", "cost")
+           "epoch", "lease_count", "outcome_seq", "updated_at", "priority_class", "cost", "target_alias", "dedup_key",
+           "approval_expires")
 SUB_COLUMNS = ("sub_id", "engagement", "run_ids", "scope_path", "pub_path", "batch_path", "workers", "per_target",
-               "client_kind", "payload_sha256", "admitted_at", "admit_seq")
+               "client_kind", "payload_sha256", "admitted_at", "admit_seq", "ranks_ignored")
 
 
 class QueueStore(Protocol):
@@ -236,6 +273,15 @@ class QueueStore(Protocol):
         """The submissions that hold a queued row, oldest admitted first."""
         ...
 
+    def purge(self, engagement: str) -> tuple[int, list[str]]:
+        """In one step, remove every queued or final row of the engagement, then each of its submissions left with no
+        row; return how many rows went and the call ids of its leased and started rows, which stay, in queue order."""
+        ...
+
+    def unfinished_costs(self) -> list[tuple[str, str | None, int]]:
+        """The engagement, target alias and cost of each queued, leased or started row, in queue order."""
+        ...
+
 
 def queue_path() -> Path:
     """Where the Knight home keeps its queue."""
@@ -277,6 +323,23 @@ def check_new(submission: Submission, rows: Sequence[Row]) -> None:
             raise QueueError(f"row {n}: class {row.priority_class!r} is not one of {', '.join(PRIORITY_CLASSES)}")
         if type(row.cost) is not int or row.cost < 0:
             raise QueueError(f"row {n}: cost {row.cost!r} is not a whole number of seconds, 0 or more")
+        for what, value in (("target alias", row.target_alias), ("dedup key", row.dedup_key)):
+            if value is not None and not (isinstance(value, str) and KEYED_NAME.fullmatch(value)):
+                raise QueueError(f"row {n}: {what} {value!r} is not 64 lowercase hexadecimal characters")
+        if row.approval_expires is not None and not _expiry(row.approval_expires):
+            raise QueueError(f"row {n}: approval expiry {row.approval_expires!r} is not a time written "
+                             "YYYY-MM-DDTHH:MM:SSZ")
+
+
+def _expiry(value: object) -> bool:
+    """True when `value` is a real time written as approval.STAMP writes one."""
+    if not (isinstance(value, str) and EXPIRY.fullmatch(value)):
+        return False
+    try:
+        datetime.strptime(value, EXPIRY_FORMAT)
+    except ValueError:
+        return False
+    return True
 
 
 def check_move(to_state: str, fields: dict[str, object]) -> dict[str, object]:
@@ -359,12 +422,13 @@ def _schema_sql() -> list[str]:
         "CREATE TABLE submissions (sub_id TEXT PRIMARY KEY, engagement TEXT NOT NULL, run_ids TEXT NOT NULL, "
         "scope_path TEXT NOT NULL, pub_path TEXT NOT NULL, batch_path TEXT, workers INTEGER NOT NULL, "
         "per_target INTEGER NOT NULL, client_kind TEXT NOT NULL, payload_sha256 TEXT NOT NULL, admitted_at TEXT NOT NULL, "
-        "admit_seq INTEGER)",
+        f"admit_seq INTEGER, {', '.join(f'{name} {declared}' for name, declared in SUB_ADDED_3)})",
         "CREATE TABLE calls (call_id TEXT PRIMARY KEY CHECK (length(call_id) = 32), sub_id TEXT NOT NULL REFERENCES "
         "submissions, idx INTEGER NOT NULL, engagement TEXT NOT NULL, run_id TEXT NOT NULL, lane TEXT NOT NULL, "
         f"tool TEXT NOT NULL, rank INTEGER, state TEXT NOT NULL CHECK (state IN ({states})), wait_reason TEXT, "
         "epoch INTEGER, lease_count INTEGER NOT NULL DEFAULT 0, payload BLOB, outcome_seq INTEGER, "
-        f"updated_at TEXT NOT NULL, {', '.join(f'{name} {declared}' for name, declared in ADDED_2)}, UNIQUE (sub_id, idx))",
+        f"updated_at TEXT NOT NULL, {', '.join(f'{name} {declared}' for name, declared in (*ADDED_2, *ADDED_3))}, "
+        "UNIQUE (sub_id, idx))",
         "CREATE INDEX calls_engagement_state ON calls (engagement, state)",
         f"INSERT INTO meta (key, value) VALUES ('schema', '{SCHEMA}'), ('epoch', '0')",
     ]
@@ -383,8 +447,9 @@ class SqliteQueue:
         # What Time Machine could not be told to leave out, one reason each; the caller says so where it records.
         self.not_excluded: list[str] = []
         self._lock = threading.Lock()
-        # True for a version 1 file a reader opened, which has no class or cost to read (`V1_READS`).
-        self._v1 = False
+        # For an older file a reader opened, what it reads for each column the file does not have (`V1_READS`,
+        # `V2_READS`); empty for a file of this version.
+        self._reads: dict[str, str] = {}
         self._db = self._open_writer() if writer else self._open_reader()
         try:
             self._schema()
@@ -431,8 +496,8 @@ class SqliteQueue:
         return db
 
     def _schema(self) -> None:
-        """Create the tables in a new file and upgrade a version 1 file the writer opens; refuse a file of a version
-        this code does not read."""
+        """Create the tables in a new file and upgrade a version 1 or 2 file the writer opens; refuse a file of a
+        version this code does not read."""
         db = self._db
         with self._lock:
             if self.writer:
@@ -448,12 +513,13 @@ class SqliteQueue:
                     found = db.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
                     version = found[0] if found else None
                     if version not in READS:
+                        named = [repr(v) for v in READS]
                         raise QueueError(f"{self.path} has schema version {version!r}, and this Knight reads versions "
-                                         f"{' and '.join(map(repr, READS))}; it is not opened")
+                                         f"{', '.join(named[:-1])} and {named[-1]}; it is not opened")
                     if version != SCHEMA and self.writer:
                         self._upgrade(version)
                     elif version != SCHEMA:
-                        self._v1 = True
+                        self._reads = {**(V1_READS if version == "1" else {}), **V2_READS}
                 if self.writer:
                     db.execute("COMMIT")
             except BaseException:
@@ -462,17 +528,18 @@ class SqliteQueue:
                 raise
 
     def _upgrade(self, version: str) -> None:
-        """Bring a version 1 file to this version inside the transaction `_schema` holds."""
+        """Bring a version 1 or 2 file to this version inside the transaction `_schema` holds."""
+        steps = (*(UPGRADE_1 if version == "1" else ()), *UPGRADE_2)
         try:
-            for sql in UPGRADE_1:
+            for sql in steps:
                 self._db.execute(sql)
         except sqlite3.Error as exc:
             raise QueueError(f"cannot upgrade {self.path} from schema version {version!r} to {SCHEMA!r}: {exc}; it is "
                              "left as it was") from exc
 
-    def _select(self, prefix: str = "") -> str:
-        """The columns of `COLUMNS` to select, each under `prefix`; in a version 1 file, the class and cost it reads as."""
-        return ", ".join(V1_READS[c] if self._v1 and c in V1_READS else prefix + c for c in COLUMNS)
+    def _select(self, prefix: str = "", columns: Sequence[str] = COLUMNS) -> str:
+        """The `columns` to select, each under `prefix`; in an older file, what it reads for a column it lacks."""
+        return ", ".join(self._reads.get(c, prefix + c) for c in columns)
 
     def close(self) -> None:
         with self._lock:
@@ -653,9 +720,28 @@ class SqliteQueue:
                                      "c.sub_id = s.sub_id AND c.state = 'queued') ORDER BY s.rowid")
             return [r[0] for r in found]
 
+    def purge(self, engagement: str) -> tuple[int, list[str]]:
+        with self._write() as db:
+            kept = [r[0] for r in db.execute("SELECT c.call_id FROM calls c JOIN submissions s ON s.sub_id = c.sub_id "
+                                             "WHERE c.engagement = ? AND c.state IN ('leased', 'started') "
+                                             "ORDER BY s.rowid, c.idx", (engagement,))]
+            done = db.execute(f"DELETE FROM calls WHERE engagement = ? AND state IN ({_marks(len(PURGED))})",
+                              (engagement, *PURGED))
+            db.execute("DELETE FROM submissions WHERE engagement = ? AND NOT EXISTS (SELECT 1 FROM calls c "
+                       "WHERE c.sub_id = submissions.sub_id)", (engagement,))
+            return done.rowcount, kept
+
+    def unfinished_costs(self) -> list[tuple[str, str | None, int]]:
+        with self._lock:
+            found = self._db.execute(f"SELECT {self._select('c.', ('engagement', 'target_alias', 'cost'))} FROM calls c "
+                                     f"JOIN submissions s ON s.sub_id = c.sub_id WHERE c.state IN "
+                                     f"({_marks(len(UNFINISHED))}) ORDER BY s.rowid, c.idx", UNFINISHED)
+            return [(r[0], r[1], r[2]) for r in found]
+
     def submission(self, sub_id: str) -> Submission | None:
         with self._lock:
-            found = self._db.execute(f"SELECT {', '.join(SUB_COLUMNS)} FROM submissions WHERE sub_id = ?", (sub_id,)).fetchone()
+            found = self._db.execute(f"SELECT {self._select(columns=SUB_COLUMNS)} FROM submissions WHERE sub_id = ?",
+                                     (sub_id,)).fetchone()
         if found is None:
             return None
         values = dict(zip(SUB_COLUMNS, found, strict=True))
