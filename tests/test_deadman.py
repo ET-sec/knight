@@ -1,0 +1,668 @@
+"""knightd's dead man's switch: a fixed ping every 60 seconds while any call is unfinished.
+
+The receiver address lives in the owner-only file `$KNIGHT_HOME/alerts.toml` and nowhere else. knightd's own loop
+(`Daemon.serve`) ticks the switch after each poll, and it sends only on a pass whose queue read answered and whose
+pump thread is alive, so a killed or wedged knightd goes silent and the receiver alerts.
+
+No test here sends a request anywhere but to a server this test binds on the loopback address. The autouse fixture
+`no_real_sender` makes `deadman.https_sender` fail the test, so a knightd started with an `alerts.toml` sends through
+the sender its test injected or not at all; the one test of the real sender takes it back and points it at its own
+loopback server with a throwaway certificate. Every clock is the test's or the interval is shortened, and no test
+waits over a second for one ping. The address in every file here is a documentation name.
+"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import http.server
+import ipaddress
+import os
+import ssl
+import threading
+import time
+import urllib.error
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import knightd_fixtures as kf
+from knight import cli, commitsvc, deadman, knightd, paths, queuestore, trust
+from knightd_fixtures import short_home  # noqa: F401 - a fixture
+
+pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
+
+ROOT = Path(__file__).resolve().parents[1]
+URL = "https://receiver.example.com/ping/canary-token-7f3a"
+END_URL = "https://receiver.example.com/end/canary-token-7f3a"
+SECRETS = ("receiver.example.com", "canary-token-7f3a")
+REAL_SENDER = deadman.https_sender
+
+
+@pytest.fixture(autouse=True)
+def no_real_sender(monkeypatch):
+    def refused(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a test reached the real dead man's switch sender without injecting its own")
+
+    monkeypatch.setattr(deadman, "https_sender", refused)
+
+
+class Sent:
+    """A sender that records what it was asked to send and when, and may block or fail."""
+
+    def __init__(self, fail: BaseException | None = None) -> None:
+        self.sent: list[tuple[float, str, bytes]] = []
+        self.fail = fail
+        self.gate: threading.Event | None = None
+        self.inside = 0
+        self.most = 0
+        self._lock = threading.Lock()
+
+    def __call__(self, url: str, body: bytes) -> None:
+        with self._lock:
+            self.inside += 1
+            self.most = max(self.most, self.inside)
+            self.sent.append((time.monotonic(), url, body))
+        try:
+            if self.gate is not None:
+                assert self.gate.wait(10), "the test never let the slow send go"
+            if self.fail is not None:
+                raise self.fail
+        finally:
+            with self._lock:
+                self.inside -= 1
+
+    def factory(self) -> Callable[..., Callable[[str, bytes], None]]:
+        def make(cafile: Path | None = None) -> Callable[[str, bytes], None]:
+            return self
+
+        return make
+
+    def bodies(self) -> list[tuple[str, bytes]]:
+        return [(url, body) for _, url, body in self.sent]
+
+
+def watch(send: Sent, end_url: str | None = None) -> deadman.DeadMan:
+    return deadman.DeadMan(send, clock=lambda: 0.0, receiver=deadman.Receiver(URL, end_url))
+
+
+def ticked(dm: deadman.DeadMan, active: bool, healthy: bool, now: float) -> None:
+    dm.tick(active, healthy, now)
+    assert dm.wait(5), "the sender thread did not end"
+
+
+def alerts(text: str, mode: int = 0o600) -> Path:
+    home = paths.private_dir(paths.home())
+    path = home / deadman.FILE
+    path.write_text(text, encoding="utf-8")
+    os.chmod(path, mode)
+    return path
+
+
+RECEIVER = f'[deadman]\nurl = "{URL}"\n'
+
+
+def unfinished_row(engagement: str = "eng-a", call_id: str = "a" * 32) -> None:
+    """One queued row with no admit entry in its chain, so the pump never takes it and knightd is never idle."""
+    store = queuestore.SqliteQueue(queuestore.queue_path(), writer=True)
+    try:
+        sub = queuestore.Submission(sub_id="s1", engagement=engagement, run_ids=("r1",), scope_path="/s.yaml",
+                                    pub_path="/s.pub", batch_path=None, workers=1, per_target=1, client_kind="operator",
+                                    payload_sha256="0" * 64, admitted_at="2026-11-03T00:00:00+00:00")
+        row = queuestore.Row(call_id=call_id, sub_id="s1", idx=0, engagement=engagement, run_id="r1", lane="recon",
+                             tool="nmap", rank=1, payload=b"{}")
+        assert store.enqueue(sub, [row], cap=10) == 1
+    finally:
+        store.close()
+
+
+@contextlib.contextmanager
+def serving(daemon: knightd.Daemon) -> Iterator[list[int]]:
+    """Run `daemon.serve` on a thread of the test's until the block ends; the list gets serve's exit status."""
+    status: list[int] = []
+    failed: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            status.append(daemon.serve())
+        except BaseException as exc:  # noqa: BLE001 - handed to the test
+            failed.append(exc)
+
+    thread = threading.Thread(target=run, name="test-serve")
+    thread.start()
+    try:
+        yield status
+    finally:
+        daemon.stopping.set()
+        thread.join(30)
+    assert not failed, failed
+
+
+def wait_for(done: Callable[[], bool], seconds: float = 10) -> None:
+    deadline = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < deadline, "waited too long"
+        time.sleep(0.01)
+
+
+@pytest.fixture
+def fast(monkeypatch):
+    monkeypatch.setattr(knightd, "POLL_SECONDS", 0.02)
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 600)
+    monkeypatch.setattr(deadman, "PING_SECONDS", 0.2)
+
+
+# --- the switch, with its clock and its sender injected ----------------------------------------
+
+
+def sent_on(dm: deadman.DeadMan, send: Sent, passes: list[tuple[bool, bool, float]]) -> list[float]:
+    """Tick each pass in order and return the times of the passes that sent."""
+    found = []
+    for active, healthy, now in passes:
+        before = len(send.sent)
+        ticked(dm, active, healthy, now)
+        if len(send.sent) > before:
+            found.append(now)
+    return found
+
+
+def test_a_ping_goes_out_at_once_and_then_every_60_seconds_while_a_call_is_unfinished():
+    assert deadman.PING_SECONDS == 60
+    send = Sent()
+    dm = watch(send)
+    passes = [(True, True, now) for now in (1000.0, 1030.0, 1059.9, 1060.0, 1061.0, 1119.9, 1120.0)]
+    assert sent_on(dm, send, passes) == [1000.0, 1060.0, 1120.0]
+    assert send.bodies() == [(URL, deadman.ALIVE)] * 3
+
+
+def test_the_interval_is_measured_from_the_last_ping_sent():
+    send = Sent()
+    dm = watch(send)
+    assert sent_on(dm, send, [(True, True, i * 7.0) for i in range(40)]) == [0.0, 63.0, 126.0, 189.0, 252.0]
+
+
+def test_nothing_unfinished_sends_nothing():
+    send = Sent()
+    dm = watch(send)
+    before = set(threading.enumerate())
+    for now in range(0, 600, 30):
+        ticked(dm, False, True, float(now))
+    assert send.sent == []
+    assert not [t for t in set(threading.enumerate()) - before if t.name == deadman.THREAD]
+
+
+def test_an_unhealthy_pass_sends_nothing_and_the_next_healthy_pass_sends():
+    send = Sent()
+    dm = watch(send)
+    ticked(dm, True, False, 0.0)
+    ticked(dm, True, False, 100.0)
+    assert send.sent == []
+    ticked(dm, True, True, 101.0)
+    assert len(send.sent) == 1
+    ticked(dm, True, False, 200.0)
+    ticked(dm, True, False, 300.0)
+    assert len(send.sent) == 1
+    ticked(dm, True, True, 301.0)
+    assert send.bodies() == [(URL, deadman.ALIVE)] * 2
+
+
+def test_an_unhealthy_pass_never_sends_the_end_ping():
+    """A failed queue read reads as no engagement; the switch takes no word of an unhealthy pass, the end included."""
+    send = Sent()
+    dm = watch(send, END_URL)
+    ticked(dm, True, True, 0.0)
+    ticked(dm, False, False, 1.0)
+    ticked(dm, False, False, 2.0)
+    assert send.bodies() == [(URL, deadman.ALIVE)]
+
+
+def test_a_slow_receiver_never_stalls_the_loop_and_at_most_one_send_is_in_flight():
+    send = Sent()
+    send.gate = threading.Event()
+    dm = watch(send)
+    try:
+        for now in (0.0, 60.0, 120.0, 180.0):
+            began = time.monotonic()
+            dm.tick(True, True, now)
+            assert time.monotonic() - began < 0.5
+        wait_for(lambda: send.inside == 1)
+        assert len(send.sent) == 1 and send.most == 1
+    finally:
+        send.gate.set()
+    assert dm.wait(5)
+    # The passes that found one in flight sent nothing, so the next healthy pass sends at once.
+    ticked(dm, True, True, 181.0)
+    assert len(send.sent) == 2 and send.most == 1
+
+
+def test_the_end_ping_goes_to_end_url_once_when_the_last_call_ends():
+    send = Sent()
+    dm = watch(send, END_URL)
+    ticked(dm, True, True, 0.0)
+    for now in (1.0, 2.0, 90.0):
+        ticked(dm, False, True, now)
+    assert send.bodies() == [(URL, deadman.ALIVE), (END_URL, deadman.END)]
+    assert deadman.END == b'{"event":"end"}'
+    # The state resets: the next call's first ping goes at once, and its end gets one end ping of its own.
+    ticked(dm, True, True, 91.0)
+    ticked(dm, False, True, 92.0)
+    assert send.bodies()[2:] == [(URL, deadman.ALIVE), (END_URL, deadman.END)]
+
+
+def test_an_end_with_no_ping_before_it_sends_nothing():
+    send = Sent()
+    dm = watch(send, END_URL)
+    ticked(dm, True, False, 0.0)
+    ticked(dm, False, True, 1.0)
+    assert send.sent == []
+
+
+def test_no_end_url_means_no_end_ping():
+    send = Sent()
+    dm = watch(send)
+    ticked(dm, True, True, 0.0)
+    for now in (1.0, 2.0, 200.0):
+        ticked(dm, False, True, now)
+    assert send.bodies() == [(URL, deadman.ALIVE)]
+
+
+def test_a_failed_ping_warns_once_naming_the_exception_class_and_never_the_address(capsys):
+    send = Sent(fail=urllib.error.URLError(f"cannot reach {URL}"))
+    dm = watch(send)
+    for now in (0.0, 60.0, 120.0):
+        ticked(dm, True, True, now)
+    err = capsys.readouterr().err
+    warned = [line for line in err.splitlines() if line.startswith("knightd: warning: ")]
+    assert len(warned) == 1 and "URLError" in warned[0]
+    assert not any(s in err for s in SECRETS)
+    send.fail = None
+    ticked(dm, True, True, 180.0)
+    again = capsys.readouterr().err
+    assert "knightd: warning" not in again and again.count("\n") == 1
+    send.fail = TimeoutError(URL)
+    ticked(dm, True, True, 240.0)
+    err = capsys.readouterr().err
+    assert err.startswith("knightd: warning: ") and "TimeoutError" in err and not any(s in err for s in SECRETS)
+
+
+def test_a_stopped_switch_sends_nothing_and_its_sender_ends_within_the_timeout(monkeypatch):
+    monkeypatch.setattr(deadman, "TIMEOUT_SECONDS", 0.3)
+    send = Sent()
+    send.gate = threading.Event()
+    dm = watch(send, END_URL)
+    dm.tick(True, True, 0.0)
+    wait_for(lambda: send.inside == 1)
+    began = time.monotonic()
+    try:
+        dm.stop()
+        # The send still blocks, so stop gave up waiting on it after the timeout, which the test shortened.
+    finally:
+        send.gate.set()
+    assert time.monotonic() - began <= deadman.TIMEOUT_SECONDS + 1
+    assert dm.wait(5)
+    ticked(dm, False, True, 1.0)
+    ticked(dm, True, True, 100.0)
+    assert send.bodies() == [(URL, deadman.ALIVE)]
+
+
+# --- the receiver file -------------------------------------------------------------------------
+
+
+def test_no_file_means_the_switch_is_off_and_no_sender_thread_starts(fast, capsys):
+    assert deadman.load() == (None, deadman.NO_RECEIVER)
+    assert deadman.NO_RECEIVER == "off: no receiver set"
+    unfinished_row()
+    seen: set[str] = set()
+    with kf.running() as daemon:
+        assert not daemon.watch.on and daemon.watch.state == deadman.NO_RECEIVER
+        with serving(daemon):
+            for _ in range(20):
+                seen |= {t.name for t in threading.enumerate()}
+                time.sleep(0.02)
+    assert deadman.THREAD not in seen
+    assert "knightd: dead man's switch: off: no receiver set" in capsys.readouterr().err
+
+
+def test_a_receiver_file_turns_the_switch_on():
+    alerts(RECEIVER)
+    receiver, state = deadman.load()
+    assert state == deadman.ON == "on"
+    assert receiver == deadman.Receiver(URL, None)
+    alerts(f'{RECEIVER}end_url = "{END_URL}"\n')
+    assert deadman.load() == (deadman.Receiver(URL, END_URL), "on")
+    # Its repr never holds the address, so no log line built from it can.
+    assert not any(s in repr(deadman.load()) for s in SECRETS)
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o604, 0o660, 0o606, 0o610, 0o601])
+def test_alerts_toml_with_group_or_other_bits_turns_the_switch_off_and_says_why(mode):
+    alerts(RECEIVER, mode)
+    receiver, state = deadman.load()
+    assert receiver is None
+    assert state.startswith("off: ") and "group or other" in state and "chmod 600" in state
+    assert not any(s in state for s in SECRETS)
+
+
+def test_an_alerts_toml_that_is_a_link_another_users_or_not_a_file_turns_the_switch_off(tmp_path, monkeypatch):
+    real = tmp_path / "real.toml"
+    real.write_text(RECEIVER)
+    real.chmod(0o600)
+    link = paths.private_dir(paths.home()) / deadman.FILE
+    link.symlink_to(real)
+    receiver, state = deadman.load()
+    assert receiver is None and state.startswith("off: ") and "link" in state
+    link.unlink()
+    link.mkdir()
+    receiver, state = deadman.load()
+    assert receiver is None and state.startswith("off: ") and "regular file" in state
+    link.rmdir()
+    alerts(RECEIVER)
+    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+    receiver, state = deadman.load()
+    assert receiver is None and state.startswith("off: ") and "another user" in state
+
+
+@pytest.mark.parametrize("text", [
+    '[deadman]\nurl = "http://receiver.example.com/ping/canary-token-7f3a"\n',
+    f'{RECEIVER}end_url = "http://receiver.example.com/end/canary-token-7f3a"\n',
+    f'{RECEIVER}canary-token-7f3a = "x"\n',
+    f'{RECEIVER}\n[other]\nurl = "{URL}"\n',
+    f'url = "{URL}"\n',
+    '[deadman]\nend_url = "https://receiver.example.com/end/canary-token-7f3a"\n',
+    "[deadman]\nurl = 7\n",
+    '[deadman]\nurl = "https://"\n',
+    '[deadman]\nurl = "https://receiver.example.com/ping/canary-token-7f3a\\n"\n',
+    '[deadman]\nurl = "ftp://receiver.example.com/canary-token-7f3a"\n',
+    "[deadman\nurl = receiver.example.com canary-token-7f3a\n",
+    "deadman = 1\n",
+    f"# {'x' * 5000}\n{RECEIVER}",
+    "\xff\xfe",
+], ids=["http", "http-end", "unknown-key", "unknown-table", "no-table", "no-url", "not-text", "no-host", "control",
+        "ftp", "not-toml", "not-a-table", "over-4-kib", "not-utf8"])
+def test_an_http_address_or_an_unknown_key_turns_the_switch_off(text):
+    path = alerts("")
+    path.write_bytes(text.encode("latin-1") if text == "\xff\xfe" else text.encode("utf-8"))
+    receiver, state = deadman.load()
+    assert receiver is None
+    assert state.startswith("off: ") and state != deadman.NO_RECEIVER
+    assert not any(s in state for s in SECRETS)
+
+
+# --- knightd's loop -----------------------------------------------------------------------------
+
+
+def started_with(send: Sent, monkeypatch, text: str = RECEIVER) -> contextlib.AbstractContextManager[knightd.Daemon]:
+    alerts(text)
+    monkeypatch.setattr(deadman, "https_sender", send.factory())
+    return kf.running()
+
+
+def test_knightd_pings_from_its_loop_while_a_call_is_unfinished(fast, monkeypatch):
+    unfinished_row()
+    send = Sent()
+    with started_with(send, monkeypatch) as daemon:
+        assert daemon.watch.on and daemon.watch.state == "on"
+        with serving(daemon):
+            wait_for(lambda: len(send.sent) >= 3)
+        assert daemon.watch.wait(5)
+    times = [at for at, _, _ in send.sent]
+    gaps = [b - a for a, b in zip(times, times[1:], strict=False)]
+    assert all(g >= 0.2 - 0.02 for g in gaps), gaps
+    assert {body for _, body in send.bodies()} == {deadman.ALIVE}
+
+
+def test_an_idle_knightd_sends_nothing(fast, monkeypatch):
+    send = Sent()
+    with started_with(send, monkeypatch) as daemon:
+        with serving(daemon):
+            time.sleep(0.5)
+    assert send.sent == []
+
+
+def test_the_ping_body_is_fixed_and_holds_no_name_id_or_count(fast, monkeypatch):
+    canary_engagement, canary_call = "canary-eng-5c1d", "c0ffee" + "0" * 26
+    unfinished_row(canary_engagement, canary_call)
+    send = Sent()
+    with started_with(send, monkeypatch, f'{RECEIVER}end_url = "{END_URL}"\n') as daemon:
+        with serving(daemon):
+            wait_for(lambda: len(send.sent) >= 2)
+        assert daemon.watch.wait(5)
+    assert deadman.ALIVE == b'{"event":"alive"}'
+    for url, body in send.bodies():
+        assert (url, body) == (URL, deadman.ALIVE)
+        for canary in (canary_engagement, canary_call, canary_call[:8], "1", "s1", "r1", "nmap", "recon"):
+            assert canary.encode() not in body and canary not in url.replace(URL, "")
+
+
+def test_a_failed_queue_read_stops_the_pings(fast, monkeypatch, capsys):
+    unfinished_row()
+    send = Sent()
+    with started_with(send, monkeypatch) as daemon:
+        with serving(daemon):
+            wait_for(lambda: len(send.sent) >= 1)
+            assert daemon.watch.wait(5)
+
+            def unreadable() -> list[str]:
+                raise commitsvc.CommitError("the drill's queue cannot be read")
+
+            # Only the poll's read fails; the idle check's read still answers, so the loop runs on.
+            reads = {"n": 0}
+            real = daemon.commit.unfinished_engagements
+
+            def alternate() -> list[str]:
+                reads["n"] += 1
+                return unreadable() if reads["n"] % 2 else real()
+
+            monkeypatch.setattr(daemon.commit, "unfinished_engagements", alternate)
+            wait_for(lambda: reads["n"] >= 4)
+            assert daemon.watch.wait(5)
+            count = len(send.sent)
+            time.sleep(0.6)
+            assert len(send.sent) == count
+            monkeypatch.setattr(daemon.commit, "unfinished_engagements", real)
+            wait_for(lambda: len(send.sent) > count)
+        assert daemon.watch.wait(5)
+    assert "the drill's queue cannot be read" in capsys.readouterr().err
+
+
+def test_poll_returns_false_when_the_queue_cannot_be_read(monkeypatch, capsys):
+    unfinished_row()
+    with kf.running() as daemon:
+        assert daemon.poll() is True
+        assert daemon.unfinished == ["eng-a"]
+
+        def unreadable() -> list[str]:
+            raise queuestore.QueueError("the drill's queue cannot be read")
+
+        monkeypatch.setattr(daemon.commit, "unfinished_engagements", unreadable)
+        assert daemon.poll() is False
+        assert daemon.unfinished == []
+    assert "the drill's queue cannot be read" in capsys.readouterr().err
+
+
+def test_the_pump_thread_dying_stops_the_pings(fast, monkeypatch):
+    unfinished_row()
+    send = Sent()
+    with started_with(send, monkeypatch) as daemon:
+        with serving(daemon):
+            wait_for(lambda: len(send.sent) >= 2)
+            assert daemon.pump.alive
+            daemon.pump.stop()
+            assert not daemon.pump.alive
+            assert daemon.watch.wait(5)
+            count = len(send.sent)
+            time.sleep(0.8)
+            assert len(send.sent) <= count + 1
+            settled = len(send.sent)
+            time.sleep(0.8)
+            assert len(send.sent) == settled
+        assert daemon.watch.wait(5)
+
+
+def test_a_stop_with_calls_still_queued_sends_no_end_ping(fast, monkeypatch):
+    unfinished_row()
+    send = Sent()
+    with started_with(send, monkeypatch, f'{RECEIVER}end_url = "{END_URL}"\n') as daemon:
+        with serving(daemon):
+            wait_for(lambda: len(send.sent) >= 1)
+    assert send.bodies() and all(body == deadman.ALIVE for _, body in send.bodies())
+    assert deadman.THREAD not in {t.name for t in threading.enumerate()}
+    # knightd's close stopped the switch: a pass after it, the last call's end included, sends nothing.
+    count = len(send.sent)
+    daemon.watch.tick(False, True, 10_000.0)
+    daemon.watch.tick(True, True, 20_000.0)
+    assert daemon.watch.wait(5) and len(send.sent) == count
+
+
+def test_the_address_never_appears_in_knightd_output_or_status(fast, monkeypatch, capsys):
+    unfinished_row()
+    send = Sent(fail=urllib.error.URLError(f"no route to {URL}"))
+    with started_with(send, monkeypatch, f'{RECEIVER}end_url = "{END_URL}"\n') as daemon:
+        with serving(daemon):
+            wait_for(lambda: len(send.sent) >= 2)
+        assert daemon.watch.wait(5)
+        assert cli.main(["status"]) == 0
+    captured = capsys.readouterr()
+    assert "knightd: dead man's switch: on" in captured.err
+    assert "dead man's switch: on" in captured.out
+    assert "URLError" in captured.err
+    for secret in SECRETS:
+        assert secret not in captured.out and secret not in captured.err
+
+
+# --- the sender, against a loopback server with a throwaway certificate --------------------------
+
+
+def _certificate(folder: Path) -> tuple[Path, Path]:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    cert = (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+        .serial_number(1).not_valid_before(datetime.now(UTC) - timedelta(days=1))
+        .not_valid_after(datetime.now(UTC) + timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost"),
+                                                    x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path, key_path = folder / "cert.pem", folder / "key.pem"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    return cert_path, key_path
+
+
+@pytest.fixture
+def receiver(tmp_path):
+    """An HTTPS server on 127.0.0.1 that records each request: /ping answers 200, /redirect 302 to /landed, /fail 500."""
+    cert, key = _certificate(tmp_path)
+    got: list[dict[str, Any]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a: Any) -> None:
+            pass
+
+        def _answer(self) -> None:
+            length = int(self.headers.get("content-length") or 0)
+            got.append({"method": self.command, "path": self.path, "body": self.rfile.read(length),
+                        "type": self.headers.get("content-type")})
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", f"https://localhost:{httpd.server_address[1]}/landed")
+            elif self.path == "/fail":
+                self.send_response(500)
+            else:
+                self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = _answer
+        do_POST = _answer
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    thread = threading.Thread(target=httpd.serve_forever, name="test-receiver", daemon=True)
+    thread.start()
+    try:
+        yield f"https://localhost:{httpd.server_address[1]}", cert, got
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(10)
+
+
+def test_the_sender_posts_the_fixed_body_over_verified_tls_and_refuses_a_redirect(receiver, monkeypatch):
+    base, cert, got = receiver
+    built: list[Path | None] = []
+    real_context = trust.context
+
+    def context(cafile: Path | None = None) -> ssl.SSLContext:
+        built.append(cafile)
+        return real_context(cafile)
+
+    monkeypatch.setattr(trust, "context", context)
+    send = REAL_SENDER(cafile=cert)
+    assert built == [cert]
+    send(base + "/ping", deadman.ALIVE)
+    assert got == [{"method": "POST", "path": "/ping", "body": b'{"event":"alive"}', "type": "application/json"}]
+    with pytest.raises(urllib.error.HTTPError) as redirected:
+        send(base + "/redirect", deadman.ALIVE)
+    assert redirected.value.code == 302
+    assert [g["path"] for g in got] == ["/ping", "/redirect"]
+    with pytest.raises(urllib.error.HTTPError):
+        send(base + "/fail", deadman.ALIVE)
+    # The pinned bundle does not hold the throwaway authority, so the same server fails its certificate check.
+    pinned = REAL_SENDER()
+    with pytest.raises(urllib.error.URLError) as unverified:
+        pinned(base + "/ping", deadman.ALIVE)
+    assert isinstance(unverified.value.reason, ssl.SSLCertVerificationError)
+    assert len(got) == 3
+    with pytest.raises(deadman.DeadManError):
+        send(base.replace("https://", "http://") + "/ping", deadman.ALIVE)
+    assert len(got) == 3
+
+
+def test_deadman_builds_its_tls_context_only_through_trust_context():
+    source = (ROOT / "src" / "knight" / "deadman.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    banned = {"create_default_context", "load_default_certs", "set_default_verify_paths", "_create_unverified_context",
+              "SSLContext", "_create_default_https_context"}
+    names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    names |= {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    assert not names & banned
+    contexts = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "context" and isinstance(node.func.value, ast.Name) and node.func.value.id == "trust"]
+    assert len(contexts) == 1
+    # No socket, no listener and nothing that writes the chain or the queue.
+    imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    imported |= {node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    imported |= {f"knight.{alias.name}" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                 and node.module == "knight" for alias in node.names}
+    assert not imported & {"socket", "socketserver", "http.server", "sqlite3", "knight.audit", "subprocess"}
+
+
+def test_knightd_reads_no_environment_variable_for_the_receiver():
+    for name in ("deadman.py", "knightd.py"):
+        tree = ast.parse((ROOT / "src" / "knight" / name).read_text(encoding="utf-8"))
+        reads = [node.lineno for node in ast.walk(tree)
+                 if (isinstance(node, ast.Attribute) and node.attr in ("environ", "environb", "getenv", "getenvb"))
+                 or (isinstance(node, ast.Name) and node.id in ("environ", "getenv"))]
+        assert reads == [], f"{name} reads its environment at lines {reads}"
+    # The address is taken from alerts.toml alone: the code names no other file, and takes no flag.
+    tree = ast.parse((ROOT / "src" / "knight" / "deadman.py").read_text(encoding="utf-8"))
+    docstring = tree.body[0]
+    strings = {node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)
+               and node is not getattr(docstring, "value", None)}
+    assert deadman.FILE == "alerts.toml" and not [s for s in strings if s.endswith(".toml") and s != deadman.FILE]
+    imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    assert "argparse" not in imported and "os" in imported

@@ -186,6 +186,11 @@ class Pump:
         with self._lock:
             return next(iter(self._batches), None)
 
+    @property
+    def alive(self) -> bool:
+        """Whether the pump's thread runs: knightd's dead man's switch pings only while it does (deadman.py)."""
+        return self._thread is not None and self._thread.is_alive()
+
     def start(self) -> None:
         self._thread = threading.Thread(target=self._serve, name=THREAD)
         self._thread.start()

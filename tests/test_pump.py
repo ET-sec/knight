@@ -2496,3 +2496,15 @@ def test_a_batch_that_ends_holding_an_untaken_call_never_binds_it(monkeypatch, s
     assert sorted(observed.written()) == sorted(admitted)
     assert sorted(starts.ids()) == sorted(observed.written())
     observed.threads()
+
+
+def test_the_pump_is_alive_only_while_its_thread_runs():
+    # knightd's dead man's switch pings only on a pass where the pump thread is alive.
+    runner = pump.Pump(Queued([]), control.Holds(), sched.Scheduler(1))  # type: ignore[arg-type]
+    assert runner.alive is False
+    runner.start()
+    try:
+        assert runner.alive is True
+    finally:
+        runner.stop()
+    assert runner.alive is False

@@ -1,0 +1,261 @@
+"""knightd's dead man's switch: a fixed ping to a receiver the owner runs, every `PING_SECONDS` while a call is unfinished.
+
+The receiver is a service outside Knight that expects a ping every 60 seconds and alerts the owner when none has come
+for a grace over 60 and under 120 seconds. A killed, hung or wedged knightd sends nothing, so the receiver alerts.
+
+The receiver file, `$KNIGHT_HOME/alerts.toml` (`path`), is the one place its address lives. It is never taken from an
+environment variable, a flag or knight.toml: knightd's environment is built from nothing (knightd.clean_env), and the
+address is the owner's. `load` uses the file only when it is a regular file this user owns with no group or other
+bits, as the queue file is checked (queuestore._owner_only), opened with no link followed and at most `MAX_BYTES`
+long. It holds one table, `[deadman]`, with `url` (required) and `end_url` (optional), each an `https` address with a
+host; a key or a table beyond those, an `http` address, or any other fault turns the switch off with the reason. The
+state is `on`, `off: no receiver set`, or `off: <why the file cannot be used>`. knightd prints it at start and
+`knight status` prints it. Neither the state, a warning nor a `Receiver`'s repr ever holds the address.
+
+`DeadMan.tick(active, healthy, now)` is called by knightd's own loop (`knightd.Daemon.serve`) after each poll.
+`active` is whether any engagement has an unfinished row, held, halted or closed ones included; `healthy` is whether
+that pass's queue read answered and the pump thread is alive. On a pass with both, a ping goes out when none has gone
+out yet or `PING_SECONDS` have passed since the last, so the first goes at once. The body is the fixed bytes `ALIVE`;
+it names no engagement, call, target or count. When `active` turns false on a healthy pass after a ping went out and
+`end_url` is set, one ping with the fixed body `END` goes there, and the switch starts over; with no `end_url`
+nothing is sent and the receiver alerts after the run. An unhealthy pass sends nothing at all.
+
+The decision is the loop's alone. Each send runs on a one-shot daemon thread (`THREAD`), at most one at a time and
+never under a lock, so the loop never waits on a receiver; a pass that finds one in flight sends nothing and the next
+pass tries again. `https_sender` posts the body with `TIMEOUT_SECONDS` per network step, over TLS checked against the
+bundle Knight pins (trust.context), with no proxy and no redirect followed, and takes only a 2xx reply as sent. A
+failed send is one `knightd: warning:` line when the outcome changes, naming the exception's class and never its text
+or the address. `stop`, which knightd's close calls, ends the switch: it sends nothing more, the end ping included,
+and waits for a send in flight at most `TIMEOUT_SECONDS`.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import errno
+import http.client
+import os
+import stat
+import sys
+import threading
+import time
+import tomllib
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import IO
+
+from knight import paths, trust
+
+# The ping's period and each send's network timeout, in seconds.
+PING_SECONDS: float = 60
+TIMEOUT_SECONDS: float = 5
+FILE = "alerts.toml"
+MAX_BYTES = 4096
+TABLE = "deadman"
+KEYS = ("url", "end_url")
+ALIVE = b'{"event":"alive"}'
+END = b'{"event":"end"}'
+ON = "on"
+NO_RECEIVER = "off: no receiver set"
+THREAD = "knightd-deadman"
+
+Send = Callable[[str, bytes], None]
+
+
+class DeadManError(Exception):
+    pass
+
+
+@dataclasses.dataclass(frozen=True)
+class Receiver:
+    """Where the pings go. Its repr leaves both addresses out."""
+
+    url: str = dataclasses.field(repr=False)
+    end_url: str | None = dataclasses.field(default=None, repr=False)
+
+
+def path() -> Path:
+    return paths.home() / FILE
+
+
+def _off(why: str) -> tuple[None, str]:
+    return None, f"off: {FILE} {why}"
+
+
+def _https(value: object) -> bool:
+    if not isinstance(value, str) or not value.isprintable() or any(c.isspace() for c in value):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(value)
+        host = parts.hostname
+    except ValueError:
+        return False
+    return parts.scheme == "https" and bool(host)
+
+
+def load() -> tuple[Receiver | None, str]:
+    """The receiver `alerts.toml` names and the switch's state; (None, why it is off) when the file cannot be used."""
+    try:
+        where = path()
+        fd = os.open(where, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None, NO_RECEIVER
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return _off("is a link; it must be a regular file")
+        return _off(f"cannot be opened ({exc.strerror})")
+    except Exception as exc:  # noqa: BLE001 - a home that cannot be had turns the switch off
+        return None, f"off: the Knight home cannot be read ({type(exc).__name__})"
+    try:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode):
+            return _off("is not a regular file")
+        if found.st_uid != os.geteuid():
+            return _off(f"is owned by another user (user id {found.st_uid})")
+        if found.st_mode & 0o077:
+            return _off(f"can be read or written by group or other users (mode {stat.filemode(found.st_mode)}); "
+                        "make it owner-only with chmod 600")
+        if found.st_size > MAX_BYTES:
+            return _off(f"is over {MAX_BYTES} bytes")
+        data = os.read(fd, MAX_BYTES + 1)
+    except OSError as exc:
+        return _off(f"cannot be read ({exc.strerror})")
+    finally:
+        os.close(fd)
+    if len(data) > MAX_BYTES:
+        return _off(f"is over {MAX_BYTES} bytes")
+    try:
+        table = tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return _off("is not valid TOML in UTF-8")
+    if set(table) != {TABLE} or not isinstance(table[TABLE], dict):
+        return _off(f"must hold one table, [{TABLE}], and nothing else")
+    section = table[TABLE]
+    if not set(section) <= set(KEYS):
+        return _off(f"[{TABLE}] holds a key other than {' and '.join(KEYS)}")
+    if "url" not in section:
+        return _off(f"[{TABLE}] has no url")
+    for key in KEYS:
+        if key in section and not _https(section[key]):
+            return _off(f"[{TABLE}] {key} is not an https address with a host")
+    return Receiver(section["url"], section.get("end_url")), ON
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str,
+                         headers: http.client.HTTPMessage, newurl: str) -> urllib.request.Request | None:
+        return None
+
+
+def https_sender(cafile: Path | None = None) -> Send:
+    """A sender that posts a body to an https address over TLS checked against the pinned bundle (trust.context), or
+    `cafile` when a test names its own authority. It follows no redirect and uses no proxy, and raises unless the
+    reply is 2xx."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
+                                         urllib.request.HTTPSHandler(context=trust.context(cafile)))
+
+    def send(url: str, body: bytes) -> None:
+        if not _https(url):
+            raise DeadManError("the dead man's switch sends only to an https address")
+        request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        with opener.open(request, timeout=TIMEOUT_SECONDS) as reply:
+            if not 200 <= reply.status < 300:
+                raise DeadManError(f"the receiver answered {reply.status}")
+
+    return send
+
+
+class DeadMan:
+    """The switch knightd's loop ticks. Off, with no sender thread ever, when it has no sender or no receiver."""
+
+    def __init__(self, send: Send | None = None, clock: Callable[[], float] = time.monotonic,
+                 receiver: Receiver | None = None, state: str | None = None) -> None:
+        self.send = send
+        self.clock = clock
+        self.receiver = receiver if send is not None else None
+        self.state = state if state is not None else (ON if self.receiver is not None else NO_RECEIVER)
+        self._last: float | None = None
+        self._end_due = False
+        self._stopped = False
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        # The last send's outcome: None before any, "" once sent, else the failure's class name.
+        self._outcome: str | None = None
+
+    @property
+    def on(self) -> bool:
+        return self.receiver is not None
+
+    def tick(self, active: bool, healthy: bool, now: float | None = None) -> None:
+        """One pass of knightd's loop: ping while `active` and `healthy` (module docstring)."""
+        receiver = self.receiver
+        if receiver is None or self._stopped or not healthy:
+            return
+        at = self.clock() if now is None else now
+        if not active:
+            if self._last is not None:
+                self._last = None
+                self._end_due = receiver.end_url is not None
+            if self._end_due and receiver.end_url is not None and self._launch(receiver.end_url, END):
+                self._end_due = False
+            return
+        self._end_due = False
+        if self._last is not None and at - self._last < PING_SECONDS:
+            return
+        if self._launch(receiver.url, ALIVE):
+            self._last = at
+
+    def _launch(self, url: str, body: bytes) -> bool:
+        """Start one send on its own thread; False, sending nothing, when one is still in flight."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            self._thread = threading.Thread(target=self._send, args=(url, body), name=THREAD, daemon=True)
+            self._thread.start()
+            return True
+
+    def _send(self, url: str, body: bytes) -> None:
+        assert self.send is not None
+        try:
+            self.send(url, body)
+        except Exception as exc:  # noqa: BLE001 - a failed ping is a warning, never a stop
+            outcome = type(exc).__name__
+        else:
+            outcome = ""
+        with self._lock:
+            before, self._outcome = self._outcome, outcome
+        if outcome == before:
+            return
+        if outcome:
+            print(f"knightd: warning: the dead man's switch could not ping its receiver ({outcome}); the receiver "
+                  "alerts if this goes on", file=sys.stderr)
+        elif before:
+            print("knightd: the dead man's switch pings its receiver again", file=sys.stderr)
+
+    def wait(self, seconds: float | None = None) -> bool:
+        """Wait for a send in flight, at most `seconds` (default `TIMEOUT_SECONDS`); True once none is in flight."""
+        with self._lock:
+            thread = self._thread
+        if thread is None:
+            return True
+        thread.join(TIMEOUT_SECONDS if seconds is None else seconds)
+        return not thread.is_alive()
+
+    def stop(self) -> None:
+        """Send nothing more, the end ping included, and wait for a send in flight at most `TIMEOUT_SECONDS`."""
+        self._stopped = True
+        self.wait()
+
+
+def from_home() -> DeadMan:
+    """The switch `alerts.toml` sets up, with the default sender; off, with the reason, when it cannot be used."""
+    receiver, state = load()
+    if receiver is None:
+        return DeadMan(state=state)
+    try:
+        send = https_sender()
+    except (trust.TrustError, OSError) as exc:
+        return DeadMan(state=f"off: the pinned certificate bundle cannot be loaded ({type(exc).__name__})")
+    return DeadMan(send, receiver=receiver)

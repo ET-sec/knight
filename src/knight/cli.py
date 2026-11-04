@@ -54,7 +54,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, decide, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, intake, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, deadman, decide, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, intake, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -1178,6 +1178,8 @@ def _status(args: argparse.Namespace) -> int:
         # Read once, so each engagement's lines come from the same files; a file observe.read refuses is passed over.
         found = observe.read().records if store is not None else []
         print(f"knightd: {t(_knightd_state(store))}")
+        # From alerts.toml alone, read here as knightd reads it at start; the state never holds the address.
+        print(f"dead man's switch: {t(deadman.load()[1])}")
         if store is None:
             print("no queue yet: nothing has been submitted to knightd on this Knight home")
         if args.engagement is not None:

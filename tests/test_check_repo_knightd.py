@@ -139,3 +139,18 @@ def test_check_repo_knightd_covers_observe_py(tmp_path):
         f"src/knight/observe.py:6: {WRITE.format(what='reaches audit.halt')}",
     ]
     assert "src/knight/observe.py" in load().SECURITY_MODULES
+
+
+def test_check_repo_knightd_covers_deadman_py(tmp_path):
+    # deadman.py pings the receiver from knightd's loop, so it may neither write the chain nor
+    # open the queue's SQLite file, and mypy holds it to strict typing.
+    files = {
+        "src/knight/deadman.py": ('import sqlite3\nfrom knight import audit\n\naudit.append("e", "sched", {})\n'
+                                  'sqlite3.connect("queue.db")\naudit.halt("e", "drill", "me")\naudit.entries("e")\n'),
+    }
+    assert checked(tmp_path, files) == [
+        f"src/knight/deadman.py:4: {WRITE.format(what='reaches audit.append')}",
+        f"src/knight/deadman.py:5: {WRITE.format(what='reaches sqlite3.connect')}",
+        f"src/knight/deadman.py:6: {WRITE.format(what='reaches audit.halt')}",
+    ]
+    assert "src/knight/deadman.py" in load().SECURITY_MODULES

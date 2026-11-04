@@ -29,7 +29,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import cli, control, intake, knightd, observe, paths, queuestore
+from knight import cli, control, deadman, intake, knightd, observe, paths, queuestore
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -496,3 +496,47 @@ def test_an_age_reads_as_seconds_or_minutes_and_seconds(signed, tmp_path, monkey
             now[0] = 1000.0 + seconds
             seen[seconds] = flights(status(capsys))
     assert seen == {seconds: [f"    {call_id[:8]} in flight: {INSPECT}, {age}"] for seconds, age in ages.items()}
+
+
+def test_status_prints_the_switch_state_and_never_the_address(capsys, monkeypatch):
+    """Status names the dead man's switch's state from alerts.toml alone, with knightd down or
+    up, and never prints the receiver address. It sends nothing."""
+
+    built: list[Any] = []
+
+    def sender(*args: Any, **kwargs: Any) -> Any:
+        def send(url: str, body: bytes) -> None:
+            raise AssertionError("a ping was sent")
+
+        built.append(args)
+        return send
+
+    # knightd builds the one sender at start; status builds none.
+    monkeypatch.setattr(deadman, "https_sender", sender)
+    url = "https://receiver.example.com/ping/canary-token-7f3a"
+    assert cli.main(["status"]) == 0
+    assert "dead man's switch: off: no receiver set" in capsys.readouterr().out
+    path = paths.private_dir(paths.home()) / "alerts.toml"
+    path.write_text(f'[deadman]\nurl = "{url}"\n', encoding="utf-8")
+    path.chmod(0o600)
+    assert cli.main(["status"]) == 0
+    shown = capsys.readouterr().out
+    assert shown.splitlines()[:2] == ["knightd: down", "dead man's switch: on"]
+    assert built == []
+    with kf.running():
+        assert cli.main(["status"]) == 0
+        up = capsys.readouterr().out
+    assert "dead man's switch: on" in up and len(built) == 1
+    path.chmod(0o640)
+    assert cli.main(["status"]) == 0
+    off = capsys.readouterr().out
+    [line] = [x for x in off.splitlines() if x.startswith("dead man's switch: ")]
+    assert line.startswith("dead man's switch: off: ") and "group or other" in line
+    path.chmod(0o600)
+    plain_url = url.replace("https://", "http://")
+    path.write_text(f'[deadman]\nurl = "{plain_url}"\n', encoding="utf-8")
+    assert cli.main(["status"]) == 0
+    plain = capsys.readouterr().out
+    assert len(built) == 1
+    for text in (shown, up, off, plain):
+        assert "receiver.example.com" not in text and "canary-token" not in text

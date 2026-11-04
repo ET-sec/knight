@@ -88,8 +88,8 @@ from types import FrameType
 from typing import Any
 
 import knight
-from knight import (anchor, audit, commitsvc, control, intake, observe, passkey, paths, pump, queuestore, reconcile, sched,
-                    tokens)
+from knight import (anchor, audit, commitsvc, control, deadman, intake, observe, passkey, paths, pump, queuestore, reconcile,
+                    sched, tokens)
 from knight.output import terminal as t
 
 IDLE_SECONDS: float = 60
@@ -294,7 +294,8 @@ class Daemon:
     """A started knightd: its lock, its sockets, its commit service, its tokens and what stops it."""
 
     def __init__(self, held: Lock, commit: commitsvc.CommitService, stop: Stop, held_tokens: tokens.Tokens,
-                 server: intake.Intake, steer: control.Control, runner: pump.Pump) -> None:
+                 server: intake.Intake, steer: control.Control, runner: pump.Pump,
+                 watch: deadman.DeadMan | None = None) -> None:
         self.held = held
         self.commit = commit
         self.stop = stop
@@ -302,6 +303,10 @@ class Daemon:
         self.intake = server
         self.control = steer
         self.pump = runner
+        # The dead man's switch (deadman.py), off when none is given.
+        self.watch = watch if watch is not None else deadman.DeadMan()
+        # The engagements with unfinished rows the last poll read; empty when its read failed.
+        self.unfinished: list[str] = []
 
     @property
     def holds(self) -> control.Holds:
@@ -313,20 +318,25 @@ class Daemon:
         """Open client connections, on either socket; knightd is idle only at 0."""
         return self.intake.active + self.control.active
 
-    def poll(self) -> None:
+    def poll(self) -> bool:
         """Hold each engagement a pause flag names and record each flag's pause once (control.py), then hold as
         `halted` each engagement with unfinished rows whose halt or close is on disk and that has no hold yet, so a
         halt lifted before the pump looks at its engagement still needs knight continue. Then tell the scheduler
-        which engagements are held (`Scheduler.set_held`), a continue's release included."""
+        which engagements are held (`Scheduler.set_held`), a continue's release included. Return whether the queue
+        read answered, and keep what it read in `unfinished`; a failed read is taken as no engagement."""
         self.control.poll()
+        answered = True
         try:
             engagements = self.commit.unfinished_engagements()
         except (commitsvc.CommitError, queuestore.QueueError) as exc:
             _warn(f"the queue could not be read to look for halted engagements: {exc}")
             engagements = []
+            answered = False
+        self.unfinished = list(engagements)
         for engagement in engagements:
             self.pump.held(engagement)
         self.pump.sync_held()
+        return answered
 
     @property
     def epoch(self) -> int:
@@ -347,11 +357,16 @@ class Daemon:
     def serve(self) -> int:
         """Wait until a signal asks knightd to stop or it has been idle `IDLE_SECONDS`; return the exit status, 0. A
         connection accepted since the last poll counts as one open then, so a client served whole between two polls
-        starts the idle time again. Once idle, the stop event is set, so no submission is taken while it closes."""
+        starts the idle time again. Once idle, the stop event is set, so no submission is taken while it closes.
+
+        After each poll it ticks the dead man's switch (deadman.py): active while an engagement has an unfinished
+        row, and healthy only when that poll's queue read answered and the pump thread is alive, so a pass of a
+        loop that cannot read its queue or has lost its pump sends nothing."""
         idle_since = time.monotonic()
         seen = self.accepted
         while not self.stopping.wait(POLL_SECONDS):
-            self.poll()
+            answered = self.poll()
+            self.watch.tick(active=bool(self.unfinished), healthy=answered is True and self.pump.alive)
             accepted = self.accepted
             came, seen = accepted != seen, accepted
             if self.connections or came or self.commit.unfinished_engagements():
@@ -367,8 +382,15 @@ class Daemon:
     def close(self) -> None:
         """Stop the pump, which lets each running call finish and be recorded, stop taking connections on either
         socket, let each open one end and close the sockets, stop the commit service, take the token file away, then
-        let the lock go. The stop event is set first, so no submission is taken from here on."""
+        let the lock go. The stop event is set first, so no submission is taken from here on. The dead man's switch
+        stops before all of it and sends nothing more, so a stop with calls still queued sends no end ping."""
         self.stopping.set()
+        try:
+            self.watch.stop()
+        finally:
+            self._close()
+
+    def _close(self) -> None:
         try:
             try:
                 try:
@@ -579,6 +601,10 @@ def start(stop: Stop | None = None) -> Daemon:
         server.start()
         runner = pump.Pump(commit, steer.holds, scheduler, lanes=steer.lanes)
         runner.start()
+        # The receiver comes from alerts.toml alone; its state, never its address, goes to run/knightd.log, once a
+        # refusal can no longer come before it.
+        watch = deadman.from_home()
+        print(f"knightd: dead man's switch: {t(watch.state)}", file=sys.stderr)
     except BaseException:
         try:
             if runner is not None:
@@ -594,7 +620,7 @@ def start(stop: Stop | None = None) -> Daemon:
         finally:
             held.release()
         raise
-    return Daemon(held, commit, stop, held_tokens, server, steer, runner)
+    return Daemon(held, commit, stop, held_tokens, server, steer, runner, watch=watch)
 
 
 def _take_signals(stop: Stop) -> dict[int, Any]:
