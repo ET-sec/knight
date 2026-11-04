@@ -1136,7 +1136,8 @@ def _lane_state(engagement: str) -> str | None:
 
 
 def _in_flight(engagement: str, rows: list[queuestore.Row], found: list[dict[str, Any]]) -> list[str]:
-    """One line for each listed row of `engagement` that has an in-flight record (observe.py), in the rows' order.
+    """One line for each of `rows` of `engagement` that has an in-flight record (observe.py), in the rows' order.
+    knight status passes every unfinished row, the ones past STATUS_ROWS included.
 
     A record counts as the running knightd's only when its pid is the lock holder's and its start time is that
     process's (knightd.process_started); the line then names the command and how long it has run by observe.clock,
@@ -1186,8 +1187,8 @@ def _switch_state() -> str:
 @_knightd_errors
 def _status(args: argparse.Namespace) -> int:
     """knightd's state, then each engagement's pause, its counts by state and its waiting calls, from queue.db read
-    only, the lock file and the pause flags; under the calls listed, the command each running one has in flight and
-    for how long, from the in-flight files (observe.py). It opens no socket, so it works, and says the same, with
+    only, the lock file and the pause flags; under the calls listed, the command each running call has in flight and
+    for how long, from the in-flight files (observe.py), for every unfinished call, listed or not. It opens no socket, so it works, and says the same, with
     knightd down."""
     if args.engagement is not None:
         control.pause_path(args.engagement)
@@ -1225,7 +1226,8 @@ def _status(args: argparse.Namespace) -> int:
                       f"{t(row.wait_reason or '-')}")
             if len(rows) > STATUS_ROWS:
                 print(f"  and {len(rows) - STATUS_ROWS} more waiting calls")
-            for line in _in_flight(name, rows[:STATUS_ROWS], found):
+            # Every unfinished row's record, so a stuck call past the rows listed is still named.
+            for line in _in_flight(name, rows, found):
                 print(line)
     finally:
         if store is not None:

@@ -386,8 +386,8 @@ def test_status_names_the_command_a_running_call_has_in_flight_and_for_how_long(
                                                                                  capsys):
     """A record of the running knightd (the lock holder's pid and that process's start time) under a listed row adds
     one line under the engagement's table: the row's call id cut to 8 characters, the command and how long it has
-    run, by observe.clock. Every other line is as before, status opens no socket, and STATUS_ROWS still bounds the
-    rows listed, their lines included."""
+    run, by observe.clock. Every other line is as before and status opens no socket. STATUS_ROWS bounds the rows
+    listed; a call past them still gets its in-flight line."""
     monkeypatch.setattr(observe, "clock", lambda: 1130.5)
     tried: list[Any] = []
 
@@ -412,8 +412,30 @@ def test_status_names_the_command_a_running_call_has_in_flight_and_for_how_long(
     assert flights(before) == []
     assert shown.splitlines() == before.splitlines() + lines
     assert named == shown
-    assert bounded.splitlines()[-2:] == ["  and 1 more waiting calls", lines[0]]
-    assert ids[2][:8] not in bounded
+    assert bounded.splitlines()[-3:] == ["  and 1 more waiting calls", *lines]
+    assert ids[2][:8] not in listed(bounded)
+
+
+def test_a_stuck_call_past_the_listed_rows_still_gets_its_in_flight_line(signed, tmp_path, monkeypatch, capsys):
+    """Submission A queues 200 calls ahead of submission B's one, so B's call is past the STATUS_ROWS rows status
+    lists. Its record of the running knightd still gets its line, after the rows, in the rows' order."""
+    monkeypatch.setattr(observe, "clock", lambda: 1130.5)
+    with kf.running() as daemon:
+        assert cli.main(["pause", ENG]) == 0
+        wait_for(lambda: daemon.holds.held(ENG))
+        assert detach(signed, calls_file(tmp_path, 200)) == 0
+        later = tmp_path / "later.json"
+        later.write_text(json.dumps([{**kf.calls(1)[0], "run_id": "r2"}]))
+        assert detach(signed, later) == 0
+        capsys.readouterr()
+        rows = stored()
+        assert len(rows) == 201 and rows[-1].run_id == "r2"
+        stuck = rows[-1].call_id
+        place(stuck, since=1129.0)
+        shown = status(capsys)
+    assert stuck[:8] not in listed(shown)
+    assert f"  and {201 - cli.STATUS_ROWS} more waiting calls" in shown.splitlines()
+    assert flights(shown) == [f"    {stuck[:8]} in flight: {INSPECT}, 1s"]
 
 
 def test_status_marks_a_record_stale_when_knightd_is_down_or_is_another_process(signed, tmp_path, monkeypatch, capsys):
