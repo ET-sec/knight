@@ -202,7 +202,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, evidence, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox
+from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, evidence, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -367,7 +367,7 @@ def check_output_manifest(prof: profile.Profile, keep: int) -> str | None:
     (frames.largest_stream). One member whose largest stream is over `keep` runs under a cap cut to fit it
     (container.member_caps), so the wrapper kills a tool past that cap before the container's cap is reached; only a
     `keep` that leaves no room for container.MIN_MEMBER bytes once the framing is counted refuses, as does a member cap
-    over container.MAX_OUTPUT, which no call keeps and so is the profile's own fault. The container keeps
+    over wire.MAX_CAP, which no control header can carry and so is the profile's own fault. The container keeps
     no more than `keep`, so a tool that keeps to a manifest of several members whose largest stream is over it could
     still end as output_cap with nothing kept; that call is refused before its tool starts, and a single member cap
     over `keep` is named on its own.
@@ -375,8 +375,8 @@ def check_output_manifest(prof: profile.Profile, keep: int) -> str | None:
     manifest = prof.output_manifest or {}
     if len(manifest) == 1:
         ((name, cap),) = manifest.items()
-        if cap > container.MAX_OUTPUT:
-            return f"output member {name}: its {cap} byte cap is over the {container.MAX_OUTPUT} bytes Knight keeps of any call's output"
+        if cap > wire.MAX_CAP:
+            return f"output member {name}: its {cap} byte cap is over {wire.MAX_CAP} bytes, the most a member may hold"
         cap = container.member_caps(manifest, keep)[name]
         if cap < container.MIN_MEMBER:
             framing = frames.largest_stream({name: 0})

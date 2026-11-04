@@ -2837,6 +2837,28 @@ def test_a_stream_that_declares_more_than_the_cut_cap_fails_its_manifest_and_nam
     assert result.evidence_sha256 is None
 
 
+@pytest.mark.parametrize("over", [None, 1], ids=["within", "one-byte-over"])
+def test_a_member_cap_over_a_lowered_harness_cap_is_cut_and_a_scan_past_it_names_the_harness_cap(verified, home, monkeypatch, over):
+    # The harness's own cap lowered under the member's, as tests/test_daemons.py lowers it to 64 KiB: the member runs
+    # under the cap that fits, as under a catalog cap. Only a cap over what a control header can carry (wire.MAX_CAP) is
+    # the profile's own fault. A scan past the cut cap is killed by the wrapper, and the reason says the harness cap cut it.
+    keep = 64 * 1024
+    monkeypatch.setattr(container, "MAX_OUTPUT", keep)
+    fake = _framed_nmap(monkeypatch, cap=binding.MIB)
+    written = NMAP_XML if over is None else NMAP_XML + b"\n" * (keep - SCAN_XML_FRAMING - len(NMAP_XML) + over)
+    fake.answers["nmap.service_scan"] = lambda r: written
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    (tool,) = fake.tools
+    assert tool.header is not None and tool.header.endswith(b"\x08scan.xml" + (keep - SCAN_XML_FRAMING).to_bytes(8, "big"))
+    assert sealed.body(result.record)["member_caps"] == {"scan.xml": keep - SCAN_XML_FRAMING}
+    if over is None:
+        assert result.status == "done", result.reasons
+        return
+    assert result.status == "failed" and result.exit_code == 137
+    assert result.reasons == [f"tool exited with 137 (killed: usually its memory limit, or output over its {keep - SCAN_XML_FRAMING} byte member cap, which the {keep} bytes Knight keeps of a call's output cut from the profile's {binding.MIB})"]
+    assert _failure(result) == "tool_exit" and result.evidence_sha256 is None
+
+
 @pytest.mark.parametrize(("keep", "runs"), [(SCAN_XML_FRAMING, False), (SCAN_XML_FRAMING + 1, True)], ids=["framing-only", "framing-and-one-byte"])
 def test_a_call_cap_with_no_room_for_a_member_is_refused_before_the_tool_starts(verified, home, monkeypatch, keep, runs):
     # Only a call cap too small for the framing and a one byte member refuses: binding.output_cap's answer here, lowered
