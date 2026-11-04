@@ -20,6 +20,7 @@ import pytest
 
 import memqueue
 import queue_contract
+import queue_rows
 from knight import queuestore
 from knight.queuestore import QueueError, SqliteQueue
 from queue_contract import ENGAGEMENT, rows, submission
@@ -442,8 +443,9 @@ def test_a_purged_row_leaves_no_byte_of_its_document_in_the_file_or_its_log() ->
     store = writer()
     sub = submission()
     # A small document, and one large enough to spill onto overflow pages.
-    docs = [b'{"note": "' + marker + b'"}', b'{"note": "' + marker * 2_000 + b'"}', b'{"note": "' + marker + b'", "n": 3}']
-    new = [replace(r, payload=d) for r, d in zip(rows(sub, 3), docs, strict=True)]
+    docs = [{"note": marker.decode()}, {"note": (marker * 2_000).decode()}, {"note": marker.decode(), "n": 3}]
+    new = [replace(r, payload=queue_rows.document(sub.engagement, r.call_id, d))
+           for r, d in zip(rows(sub, 3), docs, strict=True)]
     assert store.enqueue(sub, new, cap=100) == 3
     assert store.lease(new[2].call_id, 1) and store.transition(new[2].call_id, "refused")
     theirs = submission(queue_contract.OTHER)

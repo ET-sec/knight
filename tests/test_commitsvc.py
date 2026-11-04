@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 import memqueue
+import queue_rows
 from knight import audit, cli, commitsvc, decision, failure, graph, queuestore, report
 from knight.commitsvc import CommitService
 from knight.queuestore import Row, SqliteQueue, Submission
@@ -59,8 +60,9 @@ def rows(sub: Submission, count: int) -> list[Row]:
     out = []
     for i in range(count):
         call = {"engagement": sub.engagement, "run_id": "r1", "lane": "recon", "tool": "nmap", "target": TARGETS[i % 2]}
-        out.append(Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1",
-                       lane="recon", tool="nmap", rank=i + 1, payload=json.dumps(call).encode()))
+        call_id = secrets.token_hex(16)
+        out.append(Row(call_id=call_id, sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1", lane="recon",
+                       tool="nmap", rank=i + 1, payload=queue_rows.document(sub.engagement, call_id, call)))
     return out
 
 
@@ -303,11 +305,12 @@ def test_the_chain_readers_take_knightd_entries(service, capsys):
 def marked(sub: Submission, count: int) -> tuple[list[Row], list[bytes]]:
     """`count` new rows, each call document holding a mark of its own that nothing else in the queue holds."""
     marks = [f"wal-mark-{secrets.token_hex(12)}".encode() for _ in range(count)]
-    out = [Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1",
-               lane="recon", tool="nmap", rank=i + 1,
-               payload=json.dumps({"engagement": sub.engagement, "tool": "nmap", "target": TARGETS[i % 2],
-                                   "args": [mark.decode()]}).encode())
-           for i, mark in enumerate(marks)]
+    ids = [secrets.token_hex(16) for _ in marks]
+    out = [Row(call_id=call_id, sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1", lane="recon",
+               tool="nmap", rank=i + 1,
+               payload=queue_rows.document(sub.engagement, call_id, {"engagement": sub.engagement, "tool": "nmap",
+                                                                     "target": TARGETS[i % 2], "args": [mark.decode()]}))
+           for i, (call_id, mark) in enumerate(zip(ids, marks, strict=True))]
     return out, marks
 
 

@@ -36,6 +36,7 @@ import pytest
 import fakebackend
 import knightd_child as child_script
 import knightd_fixtures as kf
+import queue_rows
 from childenv import child_env
 from knight import audit, commitsvc, control, knightd, paths, queuestore, reconcile, run
 from knight.queuestore import Row, SqliteQueue, Submission
@@ -280,8 +281,9 @@ def test_a_crash_between_the_rows_and_the_admit_entry_records_the_entry_at_resta
             sub = Submission(sub_id=secrets.token_hex(8), engagement=ENG, run_ids=("r1",), scope_path=str(signed[0]),
                              pub_path=str(signed[1]), batch_path=None, workers=1, per_target=1, client_kind="operator",
                              payload_sha256=secrets.token_hex(32), admitted_at="2026-11-03T00:00:00+00:00")
-            new = [Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=n, engagement=ENG, run_id="r1", lane="scout",
-                       tool="nmap", rank=n + 1, payload=json.dumps(c).encode()) for n, c in enumerate(kf.calls(2))]
+            new = [Row(call_id=(call_id := secrets.token_hex(16)), sub_id=sub.sub_id, idx=n, engagement=ENG, run_id="r1",
+                       lane="scout", tool="nmap", rank=n + 1, payload=queue_rows.document(ENG, call_id, c))
+                   for n, c in enumerate(kf.calls(2))]
             assert store.enqueue(sub, new, 1000) == 2
             subs.append(sub)
             ids += [r.call_id for r in new]
@@ -319,8 +321,8 @@ def test_a_recovered_admit_entry_counts_the_ranks_a_loop_submission_sent_and_adm
         mine = replace(loop, sub_id=secrets.token_hex(8), client_kind="operator")
         for sub in (loop, mine):
             # Admission stores no rank on a loop row, and the document keeps the one the loop sent.
-            new = [Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=n, engagement=ENG, run_id="r1",
-                       lane="scout", tool="nmap", rank=None, payload=json.dumps(c).encode())
+            new = [Row(call_id=(call_id := secrets.token_hex(16)), sub_id=sub.sub_id, idx=n, engagement=ENG, run_id="r1",
+                       lane="scout", tool="nmap", rank=None, payload=queue_rows.document(ENG, call_id, c))
                    for n, c in enumerate(calls)]
             assert store.enqueue(sub, new, 1000) == 3
     # Both died before their admit entries. Only the first of the loop's three ranks is one admission counts.
@@ -430,8 +432,9 @@ def test_continue_after_a_broken_chain_is_mended_records_the_missing_admit_and_r
         sub = Submission(sub_id=secrets.token_hex(8), engagement=ENG, run_ids=("r1",), scope_path=str(signed[0]),
                          pub_path=str(signed[1]), batch_path=None, workers=1, per_target=1, client_kind="operator",
                          payload_sha256=secrets.token_hex(32), admitted_at="2026-11-03T00:00:00+00:00")
-        new = [Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=n, engagement=ENG, run_id="r1", lane="scout",
-                   tool="nmap", rank=n + 1, payload=json.dumps(c).encode()) for n, c in enumerate(kf.calls(2))]
+        new = [Row(call_id=(call_id := secrets.token_hex(16)), sub_id=sub.sub_id, idx=n, engagement=ENG, run_id="r1",
+                   lane="scout", tool="nmap", rank=n + 1, payload=queue_rows.document(ENG, call_id, c))
+               for n, c in enumerate(kf.calls(2))]
         assert store.enqueue(sub, new, 1000) == 2
     # The chain reads as broken at start, and is mended (knight audit repair) before continue.
     real = knightd._chain

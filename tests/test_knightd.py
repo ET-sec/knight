@@ -30,6 +30,7 @@ import pytest
 
 import knight
 import knightd_fixtures as kf
+import queue_rows
 from knight import audit, commitsvc, knightd, paths, queuestore
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
@@ -215,7 +216,7 @@ def unfinished_row() -> None:
                                     batch_path=None, workers=1, per_target=1, client_kind="operator", payload_sha256="0" * 64,
                                     admitted_at="2026-11-03T00:00:00+00:00")
         row = queuestore.Row(call_id="a" * 32, sub_id="s1", idx=0, engagement="eng-a", run_id="r1", lane="recon",
-                             tool="nmap", rank=1, payload=b"{}")
+                             tool="nmap", rank=1, payload=queue_rows.document("eng-a", "a" * 32, {}))
         assert store.enqueue(sub, [row], cap=10) == 1
     finally:
         store.close()

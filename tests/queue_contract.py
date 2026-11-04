@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+import queue_rows
 from knight import queuestore
 from knight.queuestore import FINAL, MOVES, STATES, QueueError, Row, Submission
 
@@ -29,9 +30,11 @@ def submission(engagement: str = ENGAGEMENT, sub_id: str | None = None) -> Submi
 
 
 def rows(sub: Submission, count: int, **more: Any) -> list[Row]:
-    """`count` new rows for `sub`, one per call, each with its own id and its index as its payload."""
-    return [Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1",
-                lane="recon", tool="nmap", rank=i + 1, payload=f'{{"idx": {i}}}'.encode(), **more) for i in range(count)]
+    """`count` new rows for `sub`, one per call, each with its own id and its index as its call document."""
+    ids = [secrets.token_hex(16) for _ in range(count)]
+    return [Row(call_id=call_id, sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1", lane="recon",
+                tool="nmap", rank=i + 1, payload=queue_rows.document(sub.engagement, call_id, {"idx": i}), **more)
+            for i, call_id in enumerate(ids)]
 
 
 class QueueContract:

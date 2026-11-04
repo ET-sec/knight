@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+import queue_rows
 from knight import audit, cli, commitsvc, decide, queuestore, sched, schedjournal
 from knight.commitsvc import CommitService
 from knight.queuestore import Row, Submission
@@ -54,8 +55,9 @@ def admitted(svc: CommitService, count: int, priority_class: str) -> tuple[Submi
     new = []
     for i in range(count):
         call = {"engagement": ENG, "run_id": "r1", "lane": "recon", "tool": "nmap", "target": TARGETS[i % len(TARGETS)]}
-        new.append(Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=i, engagement=ENG, run_id="r1",
-                       lane="recon", tool="nmap", rank=None, payload=json.dumps(call).encode(),
+        call_id = secrets.token_hex(16)
+        new.append(Row(call_id=call_id, sub_id=sub.sub_id, idx=i, engagement=ENG, run_id="r1", lane="recon",
+                       tool="nmap", rank=None, payload=queue_rows.document(ENG, call_id, call),
                        priority_class=priority_class))
     assert svc.admit(sub, new, cap=10_000, client=CLIENT).admitted
     return sub, svc.queued(sub.sub_id, 10_000)
