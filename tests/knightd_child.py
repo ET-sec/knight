@@ -13,6 +13,9 @@ tests/conftest.py does in a test's own process, since none of conftest runs here
   call id a line, before anything else, so the test reads which calls started:
   - `hold`: the call never returns; the worker that took it waits until the process ends.
   - `done`: the call returns done at once.
+  - `hold-ping` and `done-ping`: the same stubs, with the dead man's switch pinging every `PING_SECONDS` through a
+    stub sender (deadman.py). The stub writes each ping to LOG.pings, the `time.time()` it was sent and its event, one
+    a line, and never opens a connection; the address is never written.
 
 Then it runs `knightd.main`, and leaves with its exit status. A thread watches the parent: when the process that
 started the child goes away (a pytest worker killed before its block could reap the child), the child's parent pid
@@ -21,6 +24,7 @@ changes and the child leaves at once with status ORPHANED, so no knightd outlive
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
@@ -30,9 +34,12 @@ from typing import Any
 import pytest
 
 import fakebackend
-from knight import anchor, audit, doh, guard, keystore, knightd, osint, providers, queuestore, run
+from knight import anchor, audit, deadman, doh, guard, keystore, knightd, osint, providers, queuestore, run
 
-MODES = ("hold", "done")
+MODES = ("hold", "done", "hold-ping", "done-ping")
+PING = "-ping"
+# The dead man's switch interval in a ping mode, scaled down from deadman.PING_SECONDS.
+PING_SECONDS = 1.0
 # The exit status of a child whose parent went away, and how often the watcher looks.
 ORPHANED = 75
 WATCH_SECONDS = 0.2
@@ -65,6 +72,26 @@ def stub(mode: str, log: str) -> Any:
     return execute
 
 
+def pinger(log: str) -> Any:
+    """deadman.https_sender's stand-in: its sender writes the ping to `log` and sends nothing anywhere."""
+    lock = threading.Lock()
+
+    def https_sender(cafile: Any = None) -> Any:
+        def send(url: str, body: bytes) -> None:
+            line = f"{time.time():.6f} {json.loads(body)['event']}\n".encode("ascii")
+            with lock:
+                fd = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                try:
+                    os.write(fd, line)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+
+        return send
+
+    return https_sender
+
+
 def watch_parent(parent: int) -> None:
     """Leave the process at once, with ORPHANED, when its parent pid stops being `parent`."""
 
@@ -93,7 +120,10 @@ def main(argv: list[str]) -> int:
     audit.stop_containers = refuse("container stop")
     guard.drop_all = refuse("guard")
     osint.execute = refuse("osint lookup")
-    run.execute = stub(mode, log)
+    run.execute = stub(mode.removesuffix(PING), log)
+    if mode.endswith(PING):
+        deadman.PING_SECONDS = PING_SECONDS
+        deadman.https_sender = pinger(f"{log}.pings")
     # Kept for the life of the process: the patches it holds are never undone.
     fakebackend.install(pytest.MonkeyPatch(), fakebackend.FakeBackend())
     return knightd.main([])

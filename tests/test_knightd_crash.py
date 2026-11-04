@@ -568,3 +568,135 @@ def test_a_knightd_child_whose_parent_is_killed_leaves_with_it(tmp_path):
         parent.stdout.close()
         if started is not None and knightd.process_started(pid) == started:
             os.kill(pid, signal.SIGKILL)
+
+
+# --- A real knightd's dead man's switch, and the receiver that waits on it -----------------------
+#
+# The child pings every knightd_child.PING_SECONDS through its stub sender, which writes each ping to a log and opens
+# no connection. The receiver here is the test's own function, the scaled form of a receiver that expects a ping every
+# 60 seconds and alerts after 90 seconds of silence: inside the two minutes of a knightd's death.
+
+INTERVAL = 1.0
+GRACE = 1.5 * INTERVAL
+PING_URL = "https://receiver.example.com/ping"
+END_URL = "https://receiver.example.com/end"
+
+
+def alerts_toml(end: bool = False) -> None:
+    """The owner's receiver file, owner-only, on this test's home."""
+    text = f'[deadman]\nurl = "{PING_URL}"\n' + (f'end_url = "{END_URL}"\n' if end else "")
+    fd = os.open(paths.home() / "alerts.toml", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, text.encode("ascii"))
+    finally:
+        os.close(fd)
+
+
+def pings(log: Path) -> list[tuple[float, str]]:
+    """What the child's stub sender saw: the time each ping was sent and its event, in order."""
+    sent = Path(f"{log}.pings")
+    if not sent.exists():
+        return []
+    return [(float(at), event) for at, event in (line.split() for line in sent.read_text(encoding="ascii").splitlines())]
+
+
+def receiver_alerts(seen: list[tuple[float, str]], now: float) -> bool:
+    """The receiver's rule at `now`: once a ping has come, it alerts when the last one before `now` is an alive ping
+    sent `GRACE` or more ago. An end ping tells it the run is over, so it stays quiet."""
+    before = [p for p in seen if p[0] <= now]
+    return bool(before) and before[-1][1] == "alive" and now - before[-1][0] >= GRACE
+
+
+def gaps(seen: list[tuple[float, str]]) -> list[float]:
+    alive = [at for at, event in seen if event == "alive"]
+    return [b - a for a, b in zip(alive, alive[1:], strict=False)]
+
+
+def held_one(signed: tuple[Path, Path], log: Path) -> None:
+    found = kf.ask(kf.submit(signed, kf.calls(3), kf.operator_token(), workers=1), timeout=120)
+    assert found["refused"] == [] and len(found["admitted"]) == 3
+    wait_for(lambda: len(lines(log)) == 1 and counted("leased") == 1, what="the stub to hold one call open")
+
+
+def test_kill_9_of_a_real_knightd_stops_its_pings_within_one_interval(signed, tmp_path):
+    """Exit clause 1, the automatic half."""
+    alerts_toml()
+    log, out = tmp_path / "held.log", tmp_path / "child.out"
+    with knightd_child("hold-ping", log, out) as child:
+        ready(child, out)
+        held_one(signed, log)
+        wait_for(lambda: len(pings(log)) >= 4, seconds=30, what="four pings while the call is held")
+        killed = time.time()
+        os.kill(child.pid, signal.SIGKILL)
+        assert child.wait(timeout=60) == -signal.SIGKILL
+        dead = time.time()
+        # Two intervals after the kill, no ping has come since it.
+        time.sleep(max(0.0, killed + 2 * INTERVAL - time.time()))
+        seen = pings(log)
+    assert seen and {event for _, event in seen} == {"alive"}
+    assert all(at < dead for at, _ in seen)
+    assert all(INTERVAL * 0.95 <= gap < GRACE for gap in gaps(seen))
+    # The receiver was quiet up to the kill and alerts no later than two intervals after it.
+    assert not receiver_alerts(seen, killed)
+    assert seen[-1][0] + GRACE <= killed + 2 * INTERVAL
+    assert receiver_alerts(seen, killed + 2 * INTERVAL)
+    assert "receiver.example.com" not in out.read_text(errors="replace")
+
+
+def test_pings_keep_their_interval_while_a_call_is_held_open(signed, tmp_path):
+    alerts_toml()
+    log, out = tmp_path / "held.log", tmp_path / "child.out"
+    with knightd_child("hold-ping", log, out) as child:
+        ready(child, out)
+        assert pings(log) == []
+        held_one(signed, log)
+        wait_for(lambda: len(pings(log)) >= 6, seconds=30, what="six pings while the call is held")
+        seen = pings(log)
+        # The call is still the one the stub took, and still unfinished.
+        assert len(lines(log)) == 1 and counted("leased") == 1
+    assert {event for _, event in seen} == {"alive"}
+    assert len(gaps(seen)) >= 5
+    assert all(INTERVAL * 0.95 <= gap < GRACE for gap in gaps(seen))
+    assert not any(receiver_alerts(seen, at + gap * 0.99) for (at, _), gap in zip(seen, gaps(seen), strict=False))
+    text = out.read_text(errors="replace")
+    assert "knightd: dead man's switch: on" in text and "receiver.example.com" not in text
+
+
+def test_a_knightd_whose_calls_finish_sends_the_end_ping_and_the_receiver_rule_stays_quiet(signed, tmp_path):
+    """The engagement is paused before its calls come, so the switch pings for the queued calls of a paused
+    engagement, and the calls finish only after a ping went out."""
+    alerts_toml(end=True)
+    log, out = tmp_path / "done.log", tmp_path / "child.out"
+    with knightd_child("done-ping", log, out) as child:
+        ready(child, out)
+        assert kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": ENG}, kf.control_path())["refused"] == []
+        found = kf.ask(kf.submit(signed, kf.calls(3), kf.operator_token(), workers=1), timeout=120)
+        assert found["refused"] == [] and len(found["admitted"]) == 3
+        wait_for(lambda: len(pings(log)) >= 2, seconds=30, what="two pings while the engagement is paused")
+        assert lines(log) == [] and counted("queued") == 3
+        assert proceed()["refused"] == []
+        wait_for(lambda: counted("done") == 3, what="the three calls to finish")
+        wait_for(lambda: pings(log)[-1][1] == "end", seconds=30, what="the end ping")
+        ended = time.time()
+        time.sleep(2 * INTERVAL)
+        seen = pings(log)
+        child.terminate()
+        assert child.wait(timeout=60) == 0
+    assert [event for _, event in seen].count("end") == 1 and seen[-1][1] == "end"
+    assert all(INTERVAL * 0.95 <= gap < GRACE for gap in gaps(seen))
+    assert not receiver_alerts(seen, ended + 2 * INTERVAL)
+    assert pings(log) == seen
+    text = out.read_text(errors="replace")
+    assert "Traceback" not in text and "receiver.example.com" not in text
+
+
+def test_a_knightd_with_no_alerts_toml_sends_no_ping(signed, tmp_path):
+    log, out = tmp_path / "held.log", tmp_path / "child.out"
+    with knightd_child("hold-ping", log, out) as child:
+        ready(child, out)
+        held_one(signed, log)
+        time.sleep(2.5 * INTERVAL)
+        assert counted("leased") == 1
+    assert pings(log) == []
+    assert not Path(f"{log}.pings").exists()
+    assert "knightd: dead man's switch: off: no receiver set" in out.read_text(errors="replace")
