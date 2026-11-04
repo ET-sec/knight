@@ -215,6 +215,14 @@ def test_a_row_listed_twice_or_a_key_written_twice_is_refused(table):
     assert problem.startswith("cannot read config/supply/trust.yaml: duplicate key 'kind'")
 
 
+def test_the_table_loader_is_the_safe_loader_and_refuses_a_python_tag(table):
+    assert issubclass(supply._Loader, yaml.SafeLoader)
+    (table.folder / "trust.yaml").write_text('format: !!python/object/apply:os.system ["true"]\nrows: []\n',
+                                             encoding="utf-8")
+    [problem] = table.problems()
+    assert problem.startswith("cannot read config/supply/trust.yaml: ")
+
+
 def test_a_table_of_another_format_is_refused(table):
     doc = yaml.safe_load((table.folder / "trust.yaml").read_text(encoding="utf-8"))
     doc["format"] = "knight-trust/0"
