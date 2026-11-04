@@ -64,11 +64,25 @@ RUN allowed='' \
  && risky="$(grep -F '"version"' script.db | grep -E '"(intrusive|vuln|dos|exploit|brute)"' | sed -E 's/^Entry \{ filename = "([^"]+)".*/\1/')" \
  && for f in $risky; do case " $allowed " in *" $f "*) ;; *) echo "nmap/Dockerfile: $f is a version script that is also intrusive, vuln, dos, exploit or brute; read it, then remove it or name it in allowed" >&2; exit 1 ;; esac; done
 
+# The in-image wrapper (wrapper/), which Knight starts as the first process
+# of a call whose profile declares output (src/knight/container.py). The
+# entrypoint stays the tool, so the lab name lookup and every other call run
+# it directly. Knight stages wrapper/ into this build context
+# (src/knight/images.py, stage_wrapper) and its folder hash covers it. One
+# static binary from the standard library alone, built with the Go builder
+# naabu/Dockerfile pins, the same digest, so Dependabot moves one pin.
+FROM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS wrapper
+WORKDIR /src
+COPY wrapper/ ./
+ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off
+RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/knight-wrapper", "."]
+
 FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libssh2=1.11.1-r4", \
      "libcrypto3=3.5.9-r0", "libssl3=3.5.9-r0", "zlib=1.3.2-r1", "libstdc++=15.2.0-r5", "libgcc=15.2.0-r5"]
 COPY --from=build /out/usr/bin/nmap /usr/bin/nmap
 COPY --from=build /out/usr/share/nmap /usr/share/nmap
+COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapper
 # No shell and no package manager at run time: Knight starts the binary
 # directly, so busybox (/bin/sh), apk and its helpers are removed last.
 # alpine-baselayout depends on busybox, so it goes too, and apk then purges

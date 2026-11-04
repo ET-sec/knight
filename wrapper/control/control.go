@@ -1,5 +1,4 @@
-// Package control reads the control stream the harness is to send on the wrapper's stdin: one header, then
-// heartbeats.
+// Package control reads the control stream the harness sends on the wrapper's stdin: one header, then heartbeats.
 //
 // The vectors under tests/fixtures/wrapper/ are the format's one source; src/knight/wire.py writes it. Every
 // integer is unsigned, fixed width and big endian. Layout, field by field, in the order the reader checks it:
@@ -14,8 +13,8 @@
 //     8 byte cap from 1 to MaxCap ("cap").
 //
 // A stream that ends inside the header is "truncated". After the header every byte is a heartbeat, Heartbeat;
-// any other byte is "heartbeat". The harness is to send one every HeartbeatIntervalMS (it sends no control stream
-// yet), and the wrapper kills the tool when none has come for LossWindowMS or the stream ends. Each length is checked against its cap before anything
+// any other byte is "heartbeat". The harness sends one every HeartbeatIntervalMS, and the wrapper kills the tool
+// when none has come for LossWindowMS or the stream ends. Each length is checked against its cap before anything
 // of that length is read or allocated, and the reader never reads past the header's last byte.
 //
 // This package is standard library only and reads no file.

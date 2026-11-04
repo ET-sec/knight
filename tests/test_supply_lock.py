@@ -28,11 +28,13 @@ LOCKED = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "crawler": "scrapling"
 
 
 def copy_repo(root: Path) -> Path:
-    """The parts of the checkout the locks are checked against: the trust table, the catalog and every build folder."""
+    """The parts of the checkout the locks are checked against: the trust table, the catalog and every build folder,
+    with the wrapper tree nmap and naabu build from."""
     shutil.copytree(REPO / "config" / "supply", root / "config" / "supply")
     shutil.copytree(REPO / "catalog", root / "catalog")
     for dockerfile in REPO.glob("*/Dockerfile"):
         shutil.copytree(dockerfile.parent, root / dockerfile.parent.name, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(REPO / "wrapper", root / "wrapper")
     return root
 
 

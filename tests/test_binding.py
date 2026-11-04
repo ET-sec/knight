@@ -20,8 +20,9 @@ HEX = re.compile(r"[0-9a-f]{64}")
 
 @pytest.fixture
 def root(tmp_path):
-    """A copy of the parts of the repository the hash reads: the catalog, the profiles and three build folders."""
-    for name in ("catalog", "profiles", "guard", "nmap", "zap", "osint"):
+    """A copy of the parts of the repository the hash reads: the catalog, the profiles, four build folders and the
+    wrapper tree the nmap folder hash covers (images.WRAPPED)."""
+    for name in ("catalog", "profiles", "guard", "nmap", "zap", "osint", "wrapper"):
         shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
     return tmp_path
 
@@ -176,7 +177,7 @@ def test_each_input_gives_one_hash_of_its_own(root, tmp_path):
     hashes = {"start": zap(root)}
     for name, edit in MATRIX.items():
         copy = tmp_path / "edits" / name
-        for folder in ("catalog", "profiles", "guard", "nmap", "zap"):
+        for folder in ("catalog", "profiles", "guard", "nmap", "zap", "wrapper"):
             shutil.copytree(root / folder, copy / folder)
         with pytest.MonkeyPatch.context() as mp:
             edit(copy, mp)
@@ -392,8 +393,8 @@ LOCKED_FOLDERS = ("nmap", "naabu", "zap", "crawler")
 
 @pytest.fixture
 def whole_root(tmp_path):
-    """A copy of the catalog, the profiles and every build folder."""
-    for name in ["catalog", "profiles"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+    """A copy of the catalog, the profiles, every build folder and the wrapper tree (images.WRAPPED)."""
+    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
         shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
     return tmp_path
 
@@ -431,6 +432,27 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
     # Every call built from the folder moves, and no other but the ones nmap looks a name up for.
     assert moved == want
     assert binding._build_ref(binding.GUARD_FOLDER, whole_root) == guard
+
+
+# The in-image wrapper (wrapper/) is hashed into the folder hash of every folder whose image carries it
+# (images.WRAPPED), so a wrapper edit moves the exec_sha256 of each call built from nmap or naabu, and of every call
+# nmap looks a name up for, since that call binds the nmap image as its resolver: all eight rows.
+# The other folders keep their hashes.
+WRAPPER_MOVES = {"osint/crtsh", "osint/mail_posture", "osint/rdap", "scout/naabu", "scout/nmap", "web/replay/request",
+                 "web/scrapling/fetch", "web/zap/baseline"}
+
+
+def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):
+    before = every_hash(whole_root)
+    kept = {folder: binding._build_ref(folder, whole_root) for folder in ("guard", "osint", "replay", "zap", "crawler")}
+    built = {folder: binding._build_ref(folder, whole_root) for folder in ("nmap", "naabu")}
+    append(whole_root / "wrapper" / "main.go", "// edited\n")
+    after = every_hash(whole_root)
+    moved = {key for key in before if before[key] != after[key]}
+    assert moved == builds_from("nmap") | builds_from("naabu") | resolves_with_nmap()
+    assert moved == WRAPPER_MOVES
+    assert all(binding._build_ref(folder, whole_root) != ref for folder, ref in built.items())
+    assert {folder: binding._build_ref(folder, whole_root) for folder in kept} == kept
 
 
 def test_an_nmap_lock_edit_moves_the_hash_of_every_profile_nmap_resolves_for(whole_root):

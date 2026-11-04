@@ -663,8 +663,9 @@ def routes(monkeypatch):
 
 def locked_repo(tmp_path, monkeypatch, keys, tool="nmap") -> tuple[Path, bytes]:
     """A checkout holding one locked folder, nmap, whose lock names STAGED_BODY and keys.fingerprint["a"], for `tool`,
-    whose trust row pins that key."""
+    whose trust row pins that key, and the wrapper tree the nmap image carries (images.WRAPPED)."""
     root = tmp_path / "repo"
+    shutil.copytree(REPO / "wrapper", root / "wrapper")
     (root / "nmap").mkdir(parents=True)
     (root / "nmap" / "Dockerfile").write_text("FROM scratch\nCOPY artifacts/nmap-7.993.tar.bz2 /src/nmap.tar.bz2\n")
     entry = {"artifacts": [{"name": "nmap-7.993.tar.bz2", "sha256": hashlib.sha256(STAGED_BODY).hexdigest(),
@@ -800,6 +801,32 @@ def test_each_listed_tool_passes_the_scan_with_no_identity(tmp_path, monkeypatch
     assert (seen / supply.LOCK).read_bytes() == (REPO / folder / supply.LOCK).read_bytes()
     assert not (seen / "artifacts").exists()
     assert [u for h in routes["seen"] for u in h.seen] == []
+
+
+def _files_under(path: Path) -> dict[str, bytes]:
+    return {str(f.relative_to(path)): f.read_bytes() for f in sorted(path.rglob("*")) if f.is_file()}
+
+
+@pytest.mark.parametrize("folder", ["nmap", "naabu"])
+def test_a_freshness_stage_holds_the_wrapper_tree_at_the_path_the_dockerfile_copies(tmp_path, monkeypatch, routes, fakes,
+                                                                                    request, folder):
+    # nmap and naabu carry the in-image wrapper (images.WRAPPED), and their Dockerfiles copy it from the context, so
+    # the context supply.stage makes for the daily scan holds the wrapper tree as images._build's private copy does.
+    text = (REPO / folder / "Dockerfile").read_text()
+    sources = [[w for w in line.split()[1:] if not w.startswith("--")][0] for line in text.splitlines() if line.startswith("COPY ")]
+    copied = [source for source in sources if source.startswith("wrapper")]
+    assert copied == ["wrapper/"], f"{folder}/Dockerfile copies the wrapper tree from {copied}"
+    if folder == "nmap":
+        keys = request.getfixturevalue("gpg_keys")
+        root, _ = locked_repo(tmp_path, monkeypatch, keys)
+        (root / "nmap" / "Dockerfile").write_text(text)
+        routes[STAGED_TARBALL] = (200, {}, STAGED_BODY)
+        routes[STAGED_SIGNATURE] = (200, {}, keys.sign("a", STAGED_BODY))
+    locked_build_rows(monkeypatch, folder)
+    docker, _, seen = capturing_docker(tmp_path)
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
+    assert r["errors"] == []
+    assert _files_under(seen / copied[0]) == _files_under(REPO / "wrapper")
     assert (r["rows"][0]["scanned"], r["rows"][0]["not_scanned"]) == (True, "")
     code, _ = issue_run(monkeypatch, tmp_path)
     assert code == 0

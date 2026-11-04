@@ -1,5 +1,6 @@
-// Command wrapper is the in-image wrapper. It is to run as the first process in the container of a tool whose
-// profile declares output; no image carries it yet, and the harness sends it no control stream yet. It makes
+// Command wrapper is the in-image wrapper. It runs as the first process in the container of a tool whose profile
+// declares output: the nmap and naabu images carry it at /usr/local/bin/knight-wrapper, and the harness starts it
+// as the entrypoint of a wrapped call and sends the control stream on its stdin (container.control_feed). It makes
 // itself undumpable, reads the control header from stdin within the loss window, runs the tool the header names
 // under supervision (package supervise), and writes the tool's stdout to its own stdout as frames (package
 // frames): a header that declares the member, the member when the tool's output was read whole and within its

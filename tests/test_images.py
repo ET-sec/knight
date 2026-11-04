@@ -18,7 +18,7 @@ import yaml
 
 import dockerargv
 import fakebackend
-from knight import audit, container, daemons, decision, doctor, guard, images, imagescan, observe, paths, profile, tools
+from knight import audit, container, daemons, decision, doctor, guard, images, imagescan, observe, paths, profile, supply, tools
 
 REPO = Path(__file__).resolve().parents[1]
 IMAGE_ID = "sha256:" + "a" * 64
@@ -223,6 +223,203 @@ def test_the_private_build_copy_holds_the_given_lock_and_hashes_to_the_bound_val
     monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail(f"docker {dockerargv.sub(cmd)} ran for a moved lock"))
     with pytest.raises(images.SourceMoved, match=r"^build folder box changed after the call's exec_sha256 was taken"):
         images.ready("box", tmp_path, daemon=daemons.lanes(), bound=images.build_ref("box", images.source_sha256("box", tmp_path)), lock=MACHINE)
+
+
+# --- the in-image wrapper tree, hashed into and staged in the folders that carry it (images.WRAPPED) ---------------
+
+WRAPPER_FILES = {
+    "go.mod": b"module knight/wrapper\n\ngo 1.27\n",
+    "main.go": b"package main\n\nfunc main() {}\n",
+    "control/control.go": b"package control\n",
+}
+
+
+def _wrapped_repo(root, folder="nmap", files=None):
+    """A checkout holding build folder `folder`, whose Dockerfile copies the wrapper tree, and that tree beside it."""
+    (root / folder).mkdir(parents=True)
+    (root / folder / "Dockerfile").write_bytes(b"FROM scratch\nCOPY wrapper/ /src/\n")
+    for rel, body in (files or {}).items():
+        (root / folder / rel).write_bytes(body)
+    for rel, body in WRAPPER_FILES.items():
+        (root / "wrapper" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / "wrapper" / rel).write_bytes(body)
+    return root / folder
+
+
+def _hash_before_the_wrapper(path):
+    """The folder hash as images.py took it before the wrapper joined it: the folder's own files, nothing beside it."""
+    digest = hashlib.sha256(b"knight-tree/2\n")
+    for f in sorted(path.rglob("*")):
+        if f.is_file():
+            rel, content = str(f.relative_to(path)).encode(), f.read_bytes()
+            digest.update(len(rel).to_bytes(8, "big") + rel + len(content).to_bytes(8, "big") + content)
+    return digest.hexdigest()
+
+
+@pytest.mark.parametrize("folder", ["nmap", "naabu"])
+def test_a_wrapper_change_changes_the_tag_of_an_opted_in_folder(tmp_path, folder):
+    assert set(images.WRAPPED) == {"nmap", "naabu"}
+    _wrapped_repo(tmp_path, folder)
+    before, tag = images.source_sha256(folder, tmp_path), images.tag(folder, tmp_path)
+    # The wrapper's files hash as paths under wrapper/ in the folder's own encoding: the bytes of a folder that held
+    # the tree itself, so the build copy that holds it hashes to the same value.
+    flat = tmp_path / "flat"
+    shutil.copytree(tmp_path / folder, flat / "box")
+    shutil.copytree(tmp_path / "wrapper", flat / "box" / "wrapper")
+    assert before == images.source_sha256("box", flat)
+    assert before != _hash_before_the_wrapper(tmp_path / folder)
+    for edit in ("main.go", "control/control.go", "control/new.go"):
+        (tmp_path / "wrapper" / edit).write_bytes(b"package control\n// edited\n")
+        moved = images.source_sha256(folder, tmp_path)
+        assert moved != before, edit
+        assert images.tag(folder, tmp_path) != tag, edit
+        before = moved
+    # The repository's own folders carry the repository's own wrapper tree.
+    for name in images.WRAPPED:
+        assert images.source_sha256(name) != _hash_before_the_wrapper(REPO / name), name
+
+
+def test_a_folder_that_does_not_opt_in_hashes_as_before(tmp_path):
+    _wrapped_repo(tmp_path)
+    _folder_with(tmp_path, {"run.sh": b"#!/bin/sh\necho ok\n"})
+    # A wrapper tree beside a folder that does not opt in leaves its hash as it was.
+    assert images.source_sha256("box", tmp_path) == "6434151301ae1181d6571cb6314ab4ddc295229b0895ddf8e10e15baaf6e37d2"
+    others = sorted(p.parent.name for p in REPO.glob("*/Dockerfile") if p.parent.name not in images.WRAPPED)
+    assert set(others) >= {"guard", "osint", "replay", "zap", "crawler"}
+    for name in others:
+        assert images.source_sha256(name) == _hash_before_the_wrapper(REPO / name), name
+    # Nor is the tree staged into such a folder's build copy.
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    images.stage_wrapper("box", tmp_path, copy)
+    assert list(copy.iterdir()) == []
+
+
+def _capturing_build(monkeypatch, builds):
+    def fake(cmd, **kw):
+        args = dockerargv.args(cmd)
+        if args[:2] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
+        if args[0] == "build":
+            builds.append((_tree(Path(args[-1])), args[args.index("--label") + 1]))
+            return subprocess.CompletedProcess(cmd, 0, "sha256:" + "c" * 64 + "\n", "")
+        raise AssertionError(f"unexpected docker {args}")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+
+
+def test_the_build_copy_holds_the_wrapper_and_hashes_to_the_bound_value(tmp_path, monkeypatch):
+    _wrapped_repo(tmp_path, files={"tool.lock": COMMITTED})
+    full = images.source_sha256("nmap", tmp_path, lock=MACHINE)
+    builds = []
+    _capturing_build(monkeypatch, builds)
+    got = images.ready("nmap", tmp_path, daemon=daemons.lanes(), bound=images.build_ref("nmap", full), lock=MACHINE, installing=True)
+    assert got == f"knight-nmap:{full[:16]}"
+    [(context, label)] = builds
+    # One copy holds the folder, the machine lock and the wrapper tree at the path the Dockerfile copies.
+    assert {rel: body for rel, body in context.items() if rel.startswith("wrapper/")} == {f"wrapper/{rel}": body for rel, body in WRAPPER_FILES.items()}
+    assert context["tool.lock"] == MACHINE
+    assert context["Dockerfile"] == b"FROM scratch\nCOPY wrapper/ /src/\n"
+    assert label == f"knight.src={full}"
+    # The checkout is read, never written.
+    assert not (tmp_path / "nmap" / "wrapper").exists()
+    assert (tmp_path / "nmap" / "tool.lock").read_bytes() == COMMITTED
+
+
+@pytest.mark.parametrize("edit_at", ["bound", "copy"])
+def test_a_wrapper_file_edited_after_the_hash_refuses_with_sourcemoved(tmp_path, monkeypatch, edit_at):
+    _wrapped_repo(tmp_path, files={"tool.lock": COMMITTED})
+    full = images.source_sha256("nmap", tmp_path)
+    bound = images.build_ref("nmap", full)
+    builds = []
+    _capturing_build(monkeypatch, builds)
+
+    def edit():
+        (tmp_path / "wrapper" / "main.go").write_bytes(b"package main\n\nfunc main() { planted() }\n")
+
+    if edit_at == "bound":
+        # Saved after the call's exec_sha256 was taken: refused before Docker is asked anything.
+        edit()
+        monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail(f"docker {dockerargv.sub(cmd)} ran for a moved wrapper"))
+        with pytest.raises(images.SourceMoved, match=r"^build folder nmap changed after the call's exec_sha256 was taken"):
+            images.ready("nmap", tmp_path, daemon=daemons.lanes(), bound=bound, installing=True)
+        return
+    copytree = shutil.copytree
+
+    def edited(src, dst, *args, **kw):
+        # Saved after the hash was checked, while the private copy is made: the copy's one re-hash covers the wrapper.
+        if Path(src) == tmp_path / "wrapper":
+            edit()
+        return copytree(src, dst, *args, **kw)
+
+    monkeypatch.setattr(images.shutil, "copytree", edited)
+    with pytest.raises(images.SourceMoved, match=rf"^build folder nmap changed after its hash was taken: the copy Knight builds from hashes to [0-9a-f]{{12}}, not {full[:12]}"):
+        images.ready("nmap", tmp_path, daemon=daemons.lanes(), bound=bound, installing=True)
+    assert builds == []
+
+
+def _naabu_checkout(root):
+    """A checkout holding the repository's naabu folder, its trust table and the wrapper tree, for supply.stage."""
+    for name in ("naabu", "wrapper", "config/supply"):
+        shutil.copytree(REPO / name, root / name)
+    return supply.canonical_lock_bytes(supply.read_lock("naabu", root))
+
+
+@pytest.mark.parametrize("where", ["file", "folder", "tree"])
+def test_a_symbolic_link_in_the_wrapper_tree_is_refused(tmp_path, monkeypatch, where):
+    repo = tmp_path / "repo"
+    lock = _naabu_checkout(repo)
+    if where == "file":
+        (repo / "wrapper" / "control" / "link.go").symlink_to(repo / "wrapper" / "main.go")
+        said = r"holds a symbolic link, wrapper/control/link\.go"
+    elif where == "folder":
+        (repo / "wrapper" / "linked").symlink_to(tmp_path)
+        said = r"holds a symbolic link, wrapper/linked"
+    else:
+        shutil.move(repo / "wrapper", tmp_path / "elsewhere")
+        (repo / "wrapper").symlink_to(tmp_path / "elsewhere")
+        said = r"the wrapper tree wrapper/ is a symbolic link"
+    # The hash refuses it, so no exec_sha256 or tag is taken over it.
+    with pytest.raises(images.ImageError, match=said):
+        images.source_sha256("naabu", repo)
+    # The shared helper refuses it whichever caller stages it, and leaves no wrapper copy behind.
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    with pytest.raises(images.ImageError, match=said):
+        images.stage_wrapper("naabu", repo, copy)
+    assert list(copy.iterdir()) == []
+    # _build, through ready: nothing reaches Docker.
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail(f"docker {dockerargv.sub(cmd)} ran over a linked wrapper"))
+    with pytest.raises(images.ImageError, match=said):
+        images.ready("naabu", repo, daemon=daemons.lanes(), lock=lock, installing=True)
+    # supply.stage, for the daily scan: refused as a FetchError, and no half-built context is left.
+    work = tmp_path / "work"
+    work.mkdir()
+    with pytest.raises(supply.FetchError, match=said):
+        supply.stage("naabu", lock, work, root=repo)
+    assert list(work.iterdir()) == []
+
+
+def test_a_folder_that_holds_its_own_wrapper_folder_is_refused(tmp_path):
+    _wrapped_repo(tmp_path)
+    (tmp_path / "nmap" / "wrapper").mkdir()
+    (tmp_path / "nmap" / "wrapper" / "main.go").write_bytes(b"package main\n")
+    with pytest.raises(images.ImageError, match=r"^build folder nmap holds its own wrapper/"):
+        images.source_sha256("nmap", tmp_path)
+    copy = tmp_path / "copy"
+    shutil.copytree(tmp_path / "nmap", copy)
+    with pytest.raises(images.ImageError, match=r"^build folder nmap holds its own wrapper/"):
+        images.stage_wrapper("nmap", tmp_path, copy)
+    # What was there is left as it was.
+    assert (copy / "wrapper" / "main.go").read_bytes() == b"package main\n"
+
+
+def test_an_opted_in_folder_with_no_wrapper_tree_is_refused(tmp_path):
+    _folder_with(tmp_path, {})
+    shutil.move(tmp_path / "box", tmp_path / "nmap")
+    with pytest.raises(images.ImageError, match=r"^build folder nmap carries the in-image wrapper, and the repository has no wrapper/ folder"):
+        images.source_sha256("nmap", tmp_path)
 
 
 # --- the local scan record and the waiver ---------------------------------------------------------------
@@ -1230,7 +1427,9 @@ def test_nmaps_build_fails_when_script_db_is_not_as_read(tmp_path, db, gone):
 
 def test_nmaps_scripts_check_runs_on_the_installed_tree_the_image_copies():
     text = (REPO / "nmap" / "Dockerfile").read_text()
-    _, build, final = text.split("\nFROM ")
+    # The stages: nmap's build, the in-image wrapper's build, the final image.
+    _, build, wrapper, final = text.split("\nFROM ")
+    assert wrapper.startswith("golang:") and "script.db" not in wrapper
     assert "make install DESTDIR=/out" in build
     assert build.index("make install DESTDIR=/out") < build.index("script.db")
     assert "COPY --from=build /out/usr/share/nmap /usr/share/nmap\n" in final

@@ -51,6 +51,13 @@ from knight import approval, audit, daemons, observe, parse, supply
 from knight.gate import repo_root
 
 FOLDER = re.compile(r"[a-z0-9_-]+")
+# The build folders whose image carries the in-image wrapper (wrapper/, at container.WRAPPER). The wrapper tree is
+# hashed into each one's folder hash as paths under wrapper/, and staged into each one's build context there
+# (`stage_wrapper`), so a wrapper edit moves the tag and `build:<folder>@<hash>`. Every other folder hashes and builds
+# from its own files alone.
+WRAPPED = ("naabu", "nmap")
+# The wrapper tree's folder in the repository, and its path in a build context.
+WRAPPER_TREE = "wrapper"
 BUILD_SECONDS = 1800
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 # The levels a fixable finding refuses an image at: scripts/tool_freshness.py SEVERITIES, which the daily scan reports.
@@ -113,26 +120,77 @@ def source_sha256(name: str, root: Path | None = None, *, lock: bytes | None = N
     """The hash of every file Docker reads from the folder, with its path. Symbolic links and cached bytecode are refused.
 
     `lock`, when given, stands in for the folder's own tool.lock, as the build context holds it (supply.effective_lock).
+    A folder in WRAPPED hashes with the wrapper tree under wrapper/, as its build context holds it (`stage_wrapper`).
     """
-    return _tree_sha256(name, _folder(name, root), lock=lock)
+    return _tree_sha256(name, _folder(name, root), lock=lock, wrapper=_wrapper_tree(name, root))
 
 
-def _tree_sha256(name: str, path: Path, *, lock: bytes | None = None) -> str:
+def _wrapper_tree(name: str, root: Path | None) -> Path | None:
+    """The repository's wrapper tree when folder `name` carries the wrapper (WRAPPED), or None for any other folder.
+
+    Raises ImageError when the tree is a symbolic link or is not a folder."""
+    if name not in WRAPPED:
+        return None
+    tree = (root or repo_root()) / WRAPPER_TREE
+    if tree.is_symlink():
+        raise ImageError(f"the wrapper tree {WRAPPER_TREE}/ is a symbolic link; make it a real folder in the repository so the hash of build folder {name} covers what Docker reads")
+    if not tree.is_dir():
+        raise ImageError(f"build folder {name} carries the in-image wrapper, and the repository has no {WRAPPER_TREE}/ folder to build it from")
+    return tree
+
+
+def stage_wrapper(name: str, root: Path | None, context: Path) -> None:
+    """Copy the wrapper tree to `context/wrapper` when folder `name` carries the wrapper (WRAPPED); nothing otherwise.
+
+    The one way a build context gets the wrapper: `_build`'s private copy and supply.stage's context for the daily scan
+    both call it. Links are copied as links, and a link anywhere in the copy refuses, so the copy is removed and
+    nothing is built from it; a context that already holds a wrapper/ is refused and left as it was. Raises ImageError.
+    The wrapper tree goes into no lock: only the folder hash covers it."""
+    tree = _wrapper_tree(name, root)
+    if tree is None:
+        return
+    staged = context / WRAPPER_TREE
+    if staged.is_symlink() or staged.exists():
+        raise ImageError(f"build folder {name} holds its own {WRAPPER_TREE}/, where the wrapper tree is staged; rename it")
+    try:
+        shutil.copytree(tree, staged, symlinks=True)
+        linked = sorted(f for f in staged.rglob("*") if f.is_symlink())
+    except OSError as exc:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise ImageError(f"cannot copy the wrapper tree into build folder {name}'s context: {exc}") from exc
+    if linked:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise ImageError(f"build folder {name} holds a symbolic link, {WRAPPER_TREE}/{linked[0].relative_to(staged)}; replace it with a real file so the hash covers what Docker reads")
+
+
+def _tree_sha256(name: str, path: Path, *, lock: bytes | None = None, wrapper: Path | None = None) -> str:
     """Each file's path and content go in with their lengths as 8-byte prefixes, after the TREE tag, so no bytes in a
     file can stand for another file's path or content, and two different folders never give the same bytes to hash.
 
     With `lock` given, the folder hashes as if its top-level tool.lock held those bytes; a folder with no tool.lock
-    refuses one. With none, every file hashes as it is on disk."""
+    refuses one. With none, every file hashes as it is on disk.
+
+    With `wrapper` given, that tree's files hash too, as paths under wrapper/ in the same encoding and the same order, so
+    the folder hashes as a copy of it holding the tree at wrapper/ does (`stage_wrapper`); a folder that holds its own
+    wrapper/ refuses."""
     digest = hashlib.sha256(TREE)
     replaced = False
-    for f in sorted(path.rglob("*")):
+    # Sorted by path parts, which is the order sorted(path.rglob("*")) gave before the wrapper tree joined.
+    files = [(f.relative_to(path).parts, f) for f in path.rglob("*")]
+    if wrapper is not None:
+        own = path / WRAPPER_TREE
+        if own.is_symlink() or own.exists():
+            raise ImageError(f"build folder {name} holds its own {WRAPPER_TREE}/, where the wrapper tree is staged; rename it")
+        files += [((WRAPPER_TREE, *f.relative_to(wrapper).parts), f) for f in wrapper.rglob("*")]
+    for parts, f in sorted(files):
+        shown = "/".join(parts)
         if "__pycache__" in f.parts or f.name == ".dockerignore":
-            raise ImageError(f"build folder {name} holds {f.relative_to(path)}; Docker would read files the hash leaves out, so delete it")
+            raise ImageError(f"build folder {name} holds {shown}; Docker would read files the hash leaves out, so delete it")
         if f.is_symlink():
-            raise ImageError(f"build folder {name} holds a symbolic link, {f.relative_to(path)}; replace it with a real file so the hash covers what Docker reads")
+            raise ImageError(f"build folder {name} holds a symbolic link, {shown}; replace it with a real file so the hash covers what Docker reads")
         if f.is_file():
-            rel = str(f.relative_to(path)).encode()
-            if lock is not None and f.parent == path and f.name == LOCK:
+            rel = shown.encode()
+            if lock is not None and len(parts) == 1 and f.name == LOCK:
                 content, replaced = lock, True
             else:
                 content = f.read_bytes()
@@ -225,8 +283,9 @@ def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons
            artifacts: Collection[str] = ()) -> None:
     """Build `wanted` from a private copy of the folder, once the copy hashes to `full`, the hash its tag and label name.
 
-    A given `lock` is written over the copy's tool.lock before the copy is hashed, so the copy Docker reads holds it,
-    and anything else that moved after the hash was taken still refuses with SourceMoved. Each of `artifacts` is
+    A given `lock` is written over the copy's tool.lock, and the wrapper tree is staged into it for a folder in WRAPPED
+    (`stage_wrapper`), before the copy is hashed, so the copy Docker reads holds both, and anything else that moved
+    after the hash was taken still refuses with SourceMoved. Each of `artifacts` is
     added after that check, re-hashed against the copy's tool.lock, which the folder hash covers (`_place_artifacts`)."""
     with tempfile.TemporaryDirectory(prefix="knight-build-") as tmp:
         copy = Path(tmp) / name
@@ -240,6 +299,8 @@ def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons
                     out.write(lock)
         except OSError as exc:
             raise ImageError(f"cannot copy build folder {name} to build it: {exc}") from exc
+        # The wrapper tree joins the copy before its one re-hash, so an edit to it after the hash refuses too.
+        stage_wrapper(name, root, copy)
         copied = _tree_sha256(name, copy)
         if copied != full:
             raise SourceMoved(f"build folder {name} changed after its hash was taken: the copy Knight builds from hashes to {copied[:12]}, not {full[:12]}; nothing was built or run, so run the call again, and sign it again if it needs a signature")

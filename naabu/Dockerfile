@@ -58,9 +58,23 @@ WORKDIR /src
 RUN go mod edit -replace=github.com/projectdiscovery/naabu/v2=./naabu \
  && go build -trimpath -ldflags='-s -w' -o /out/naabu github.com/projectdiscovery/naabu/v2/cmd/naabu
 
+# The in-image wrapper (wrapper/), which Knight starts as the first process
+# of a call whose profile declares output (src/knight/container.py). The
+# entrypoint stays the tool, so the lab name lookup and every other call run
+# it directly. Knight stages wrapper/ into this build context
+# (src/knight/images.py, stage_wrapper) and its folder hash covers it. One
+# static binary from the standard library alone, built on the same Go
+# builder digest as the naabu stage above.
+FROM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS wrapper
+WORKDIR /src
+COPY wrapper/ ./
+ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off
+RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/knight-wrapper", "."]
+
 FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libcrypto3=3.5.9-r0", "libssl3=3.5.9-r0", "zlib=1.3.2-r1"]
 COPY --from=build --chmod=0555 /out/naabu /usr/local/bin/naabu
+COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapper
 # No shell and no package manager at run time: Knight starts the binary
 # directly, so busybox (/bin/sh), apk and its helpers are removed last.
 # alpine-baselayout depends on busybox, so it goes too, and apk then purges

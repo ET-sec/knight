@@ -656,7 +656,7 @@ def test_the_profiles_isolation_class_reaches_the_gate(verified, home, docker, t
     # after the name lookup, carry it; the caller's value is still replaced, and the call, the record and the claim
     # keep no class of their own.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "nmap"):
+    for name in ("catalog", "profiles", "guard", "nmap", "wrapper"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     path = root / "profiles" / "scout" / "nmap.yaml"
@@ -808,7 +808,7 @@ def test_the_gate_judges_the_catalog_read_the_hash_covers(verified, home, docker
     # between the hash and the gate is not what the gate reads. Here nmap is `proposed` when the hash is taken and
     # `current` by the time a second read would reach the gate.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "nmap"):
+    for name in ("catalog", "profiles", "guard", "nmap", "wrapper"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     set_entry(root, "nmap", "status", "proposed")
@@ -3428,7 +3428,7 @@ def test_a_profile_below_its_tools_catalog_minimum_is_refused_by_the_real_gate(v
     # leaving the class out. The gate judges the catalog the call was hashed over and refuses for the whole run, a
     # policy failure, before any image, claim or container. A gvisor profile passes the gate and meets the class check.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "nmap", "naabu"):
+    for name in ("catalog", "profiles", "guard", "nmap", "naabu", "wrapper"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     set_entry(root, "naabu", "isolation_min", "gvisor")

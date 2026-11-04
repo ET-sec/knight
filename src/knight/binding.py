@@ -22,10 +22,14 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   files with no build and no Docker daemon. A third-party folder's tool.lock
   is hashed as the machine lock in the Knight home replaces it, when that
   holds a row for the folder's tool (supply.effective_lock), so the hash
-  names the version installed on this machine; a machine lock or install
-  record Knight cannot trust is a BindingError naming the file, its reason
-  starting with supply.UNTRUSTED, so every call whose members hold a
-  third-party folder, the resolver's included, refuses on it;
+  names the version installed on this machine. A folder whose image carries
+  the in-image wrapper (images.WRAPPED: nmap and naabu) hashes with the
+  wrapper/ tree under wrapper/, so a wrapper edit moves the hash of every
+  call built from it and of every call whose resolver is the nmap image. A
+  machine lock or install record Knight cannot trust is a BindingError
+  naming the file, its reason starting with supply.UNTRUSTED, so every call
+  whose members hold a third-party folder, the resolver's included, refuses
+  on it;
 - `resolver`: for a profile with no `resolve_argv` of its own, the scout
   lane's nmap profile bytes and its image, named as `image` is, since a lab
   name the call targets is looked up with that profile's list scan in that

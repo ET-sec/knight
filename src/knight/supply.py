@@ -1194,13 +1194,18 @@ def stage(folder: str, lock: bytes, workdir: Path, *, root: Path | None = None,
           today: datetime.date | None = None) -> Path:
     """A build context for build folder `folder` at `workdir/<folder>`: a copy of the checkout's folder whose tool.lock
     holds `lock`, with each artifact the lock names fetched and verified as `fetch` verifies it and kept in the copy as
-    `artifacts/<name>`, the path the folder's Dockerfile copies. Returns the context.
+    `artifacts/<name>`, the path the folder's Dockerfile copies, and, for a folder whose image carries the in-image wrapper
+    (images.WRAPPED), the wrapper tree at `wrapper/` (images.stage_wrapper). Returns the context.
 
     It writes in `workdir` alone, never in the Knight home or the checkout (`root`, by default the gate's root), so the
     daily freshness scan (scripts/tool_freshness.py) builds the verified version and leaves no state behind. Raises
     FetchError, having removed the copy, when `lock` cannot be read or names another folder, its tool has no trust
-    row, the folder cannot be copied, or `fetch` would refuse it, a row that pins no identity included.
+    row, the folder cannot be copied, the wrapper tree cannot be staged (a symbolic link in it included), or `fetch` would
+    refuse it, a row that pins no identity included.
     """
+    # Imported here: images imports this module.
+    from knight import images
+
     shown = f"{folder}/{LOCK}"
     if not FOLDER.fullmatch(folder):
         raise FetchError(f"{shown}: {folder!r} is not one build folder name")
@@ -1229,6 +1234,13 @@ def stage(folder: str, lock: bytes, workdir: Path, *, root: Path | None = None,
     except OSError as exc:
         shutil.rmtree(context, ignore_errors=True)
         raise FetchError(f"cannot copy build folder {folder} to stage it: {exc}") from exc
+    try:
+        # A folder whose image carries the in-image wrapper gets the wrapper tree at the path its Dockerfile copies,
+        # through the one helper images._build uses too; the tree goes into no lock.
+        images.stage_wrapper(folder, repo, context)
+    except images.ImageError as exc:
+        shutil.rmtree(context, ignore_errors=True)
+        raise FetchError(str(exc)) from exc
     if not files:
         return context
     artifacts = context / ARTIFACTS

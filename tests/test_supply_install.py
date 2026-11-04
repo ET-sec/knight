@@ -437,7 +437,10 @@ def test_the_build_context_holds_only_artifacts_that_rehash_to_the_lock(repo, st
     nmap = contexts[supply.manifest()["nmap"].tag]
     assert nmap[f"artifacts/{TARBALL}"] == BODY
     assert nmap["tool.lock"] == supply.canonical_lock_bytes(lock(repo, "nmap"))
-    assert set(nmap) == set(tree(repo / "nmap")) | {f"artifacts/{TARBALL}"}
+    # The wrapper tree nmap's Dockerfile copies is staged beside the folder and verified artifacts; nothing else is.
+    wrapper = {f"wrapper/{name}": body for name, body in tree(repo / "wrapper").items()}
+    assert {name: nmap[name] for name in wrapper} == wrapper
+    assert set(nmap) == set(tree(repo / "nmap")) | {f"artifacts/{TARBALL}"} | set(wrapper)
     naabu = contexts[supply.manifest()["naabu"].tag]
     assert not [name for name in naabu if name.startswith("artifacts/")]
     before = supply.manifest()["nmap"]
