@@ -53,7 +53,7 @@ import witness
 import yaml
 from knight import audit, authenticator, cli, daemons, findings, images, lab, records, report, run, scope
 from softauth import SoftAuthenticator
-from test_report import render_sign_lint, section, text_of
+from test_report import render_sign_lint, section, seqs_of, text_of
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -326,6 +326,14 @@ def test_a_lab_report_lints(tmp_path, monkeypatch):
         assert len(seqs) == 3 and [int(m[2]) for _i, m in replays] == seqs, (fid, seqs, shown)
         assert [m[1] for _i, m in replays] == ["1", "2", "3"] and all(i < judged for i, _m in replays), shown
         assert f", judged on replay entries {seqs[0]}, {seqs[1]} and {seqs[2]}: " in shown[judged], shown[judged]
+        # The Verified line's claim rests on the verdict and those three entries, and they are every done replay call
+        # of the finding's request in the chain.
+        (cid,) = [m[1] for line in blocks[fid].splitlines() if line.startswith("- ") and text_of(line.encode()).strip().startswith("Verified: ")
+                  and (m := re.search(r"<!--claim:(c[0-9]+)-->$", line))]
+        assert seqs_of(full.read_bytes(), cid) == {got[fid]["verification"]["chain_seq"], *seqs}, (fid, cid)
+        sha = got[fid]["reproduce"]["request"]["request_sha256"]
+        assert set(seqs) == {e["seq"] for e in audit.entries(eng) if e["kind"] == "call" and e["data"].get("tool") == "replay"
+                             and e["data"].get("status") == "done" and e["data"]["replay_of"]["request_sha256"] == sha}, (fid, seqs)
     assert not re.search(r"Replay [0-9]+ of ", text_of(section(clean.read_bytes(), 4).encode()))
     # The chain holds three done replay calls of each distinct request the verified findings rest on.
     done = Counter(e["data"]["replay_of"]["request_sha256"] for e in audit.entries(eng) if e["kind"] == "call"
