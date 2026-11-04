@@ -2,11 +2,15 @@
 //
 // The tool starts in a process group of its own, with stdin on /dev/null and stdout and stderr on pipes the
 // supervisor made for it, so it never holds the wrapper's stdin or stdout; Go opens every other descriptor
-// close-on-exec, so the tool inherits no other. The whole group is killed at the deadline, when the heartbeat
-// stops for the loss window or the control stream ends, and when stdout passes its member's cap. SIGTERM is
-// passed on to the group. Once the tool has exited, the group is killed again, and as process 1 the supervisor
-// also kills every other process it can signal and reaps them all, before it returns and the caller writes the
-// final frame. Run reads no file.
+// close-on-exec, so the tool inherits no other. The tool is killed at the deadline, when the heartbeat stops
+// for the loss window or the control stream ends, and when stdout passes its member's cap. A kill sends
+// SIGKILL to the group and to the tool's first process by its process id (pid), and sends both again every
+// Resend until that process has exited, so a tool that leaves its group still loses its first process. As
+// process 1 a kill also sends SIGKILL to every process it can signal, at once, so nothing that left the group
+// survives either. SIGTERM is passed on to the group. Once the tool has exited, the supervisor waits up to
+// DrainGrace for stdout to reach its end, then kills the group again, and as process 1 kills and reaps every
+// other process, before it returns and the caller writes the final frame. kill(-1) is sent only when
+// os.Getpid() is 1, never on a flag or a setting. Run reads no file.
 package supervise
 
 import (
@@ -25,17 +29,24 @@ import (
 // blocks on a full pipe. It is the harness's own stderr cap (container.MAX_STDERR).
 const MaxStderr = 1 << 20
 
-// DrainGrace is how long the supervisor waits, after the tool's group is killed, for its pipes to close. A
-// process that left the group and holds stdout open past it costs the call its member.
+// Resend is how often a kill is sent again to the tool's group and its first process until that process exits.
+const Resend = 50 * time.Millisecond
+
+// DrainGrace is how long the supervisor waits, after the tool's first process exits, for stdout to reach its
+// end, and then for stderr. A process that holds stdout open past it costs the call its member.
 var DrainGrace = 2 * time.Second
 
-// The process 1 duties, as variables so a test can stand in for them; a test never runs the real killEvery.
+// The process 1 duties and the kill call, as variables so a test can stand in for them; a test never runs
+// the real killAll or killEvery as process 1. Each real one checks os.Getpid() itself before it sends kill(-1).
 var (
 	isInit    = func() bool { return os.Getpid() == 1 }
+	killAll   = signalEvery
 	killEvery = killAndReapAll
+	sysKill   = syscall.Kill
 )
 
-// Exit statuses the supervisor gives when the tool did not run to its own end. They follow the shell's codes.
+// Exit statuses the supervisor gives when the tool did not run to its own end. 126 and 127 follow the shell's
+// codes, 137 is 128 plus SIGKILL, and 125 is the wrapper's own failure, the code Docker gives its own.
 const (
 	statusKilled     = 128 + int32(syscall.SIGKILL)
 	statusUnrunnable = 126
@@ -53,10 +64,11 @@ type Config struct {
 	Window  time.Duration
 }
 
-// Result is how the run ended. Status is the tool's exit status, or 128 plus the signal that ended it, or one
-// of the shell's codes when it never started. Output is the member body to send, or nil when none is sent.
-// Cause is empty when the tool ended on its own and every byte of its output was read within its cap;
-// otherwise it is deadline, heartbeat, oversize, missing, unrunnable, pipe or drain.
+// Result is how the run ended. Cause is empty when the tool ended on its own, unsignalled by the supervisor,
+// and every byte of its output was read within its cap; then Status is the tool's exit status, or 128 plus
+// the signal that ended it, and Output is its stdout, or nil when it wrote nothing. Otherwise Cause is
+// deadline, heartbeat, oversize, term or drain, Status is 137 and Output is nil; or Cause is missing,
+// unrunnable or pipe and Status is 127, 126 or 125, when the tool never started.
 type Result struct {
 	Status int32
 	Output []byte
@@ -116,7 +128,7 @@ func Run(cfg Config) Result {
 		}
 		return Result{Status: statusUnrunnable, Cause: "unrunnable"}
 	}
-	group := -cmd.Process.Pid
+	leader := cmd.Process.Pid
 	over := make(chan struct{})
 	outDone := make(chan stdout, 1)
 	errDone := make(chan struct{})
@@ -129,11 +141,27 @@ func Run(cfg Config) Result {
 	}()
 
 	cause := ""
+	hit := func() {
+		if isInit() {
+			killAll()
+		}
+		_ = sysKill(-leader, syscall.SIGKILL)
+		_ = sysKill(leader, syscall.SIGKILL)
+	}
+	// again is nil, so it never fires, until the first kill starts the resend ticker.
+	var again <-chan time.Time
+	resend := time.NewTicker(Resend)
+	resend.Stop()
+	defer resend.Stop()
 	kill := func(why string) {
 		if cause == "" {
 			cause = why
 		}
-		_ = syscall.Kill(group, syscall.SIGKILL)
+		hit()
+		if again == nil {
+			resend.Reset(Resend)
+			again = resend.C
+		}
 	}
 	loss := time.NewTimer(cfg.Window)
 	defer loss.Stop()
@@ -143,6 +171,8 @@ func Run(cfg Config) Result {
 		select {
 		case <-exited:
 			running = false
+		case <-again:
+			hit()
 		case <-limit.C:
 			kill("deadline")
 		case <-loss.C:
@@ -156,52 +186,60 @@ func Run(cfg Config) Result {
 			over = nil
 			kill("oversize")
 		case <-cfg.Term:
-			_ = syscall.Kill(group, syscall.SIGTERM)
+			if cause == "" {
+				cause = "term"
+			}
+			_ = sysKill(-leader, syscall.SIGTERM)
 		}
-	}
-	_ = syscall.Kill(group, syscall.SIGKILL)
-	if isInit() {
-		killEvery()
 	}
 	status := exitStatus(cmd.ProcessState)
 
-	out, cut := drain(outR, errR, outDone, errDone)
+	// Output a process still writes after the first one exited belongs to the member, so stdout gets its grace
+	// before the cleanup kill; a holder past the grace costs the member.
+	until := time.Now().Add(DrainGrace)
+	var out stdout
+	gotOut := false
+	grace := time.NewTimer(DrainGrace)
+	select {
+	case out = <-outDone:
+		gotOut = true
+	case <-grace.C:
+		if cause == "" {
+			cause = "drain"
+		}
+	}
+	grace.Stop()
+	_ = sysKill(-leader, syscall.SIGKILL)
+	if isInit() {
+		killEvery()
+	}
+	if !gotOut {
+		outR.Close()
+		out = <-outDone
+	}
+	select {
+	case <-errDone:
+	case <-time.After(time.Until(until)):
+		errR.Close()
+		<-errDone
+	}
+	outR.Close()
+	errR.Close()
+
 	switch {
 	case cause != "":
 	case out.oversize:
 		cause = "oversize"
-	case cut || !out.drained:
+	case !out.drained:
 		cause = "drain"
 	}
-	if cause != "" || len(out.data) == 0 {
-		return Result{Status: status, Cause: cause}
+	if cause != "" {
+		return Result{Status: statusKilled, Cause: cause}
+	}
+	if len(out.data) == 0 {
+		return Result{Status: status}
 	}
 	return Result{Status: status, Output: out.data}
-}
-
-// drain waits up to DrainGrace for both pipes to reach their end. Past it, it closes the read ends, which ends
-// both readers, and reports the cut.
-func drain(outR, errR *os.File, outDone <-chan stdout, errDone <-chan struct{}) (stdout, bool) {
-	grace := time.NewTimer(DrainGrace)
-	defer grace.Stop()
-	var out stdout
-	gotOut, gotErr, cut := false, false, false
-	for !gotOut || !gotErr {
-		select {
-		case out = <-outDone:
-			gotOut = true
-		case <-errDone:
-			gotErr = true
-			errDone = nil
-		case <-grace.C:
-			cut = true
-			outR.Close()
-			errR.Close()
-		}
-	}
-	outR.Close()
-	errR.Close()
-	return out, cut
 }
 
 // readStdout holds the tool's stdout up to limit bytes. At the first byte past it, it drops what it held,
@@ -244,6 +282,15 @@ func exitStatus(s *os.ProcessState) int32 {
 	return int32(s.ExitCode())
 }
 
+// signalEvery sends SIGKILL to every process the supervisor can signal, and only when it is process 1: in the
+// container's process namespace kill(-1) then reaches every process but the caller, the tool's escapes included.
+func signalEvery() {
+	if os.Getpid() != 1 {
+		return
+	}
+	_ = sysKill(-1, syscall.SIGKILL)
+}
+
 // killAndReapAll sends SIGKILL to every process the supervisor can signal and reaps every child until none is
 // left. Only process 1 does this: in the container's process namespace, kill(-1) reaches every process but
 // the caller, and the orphans the tool left were handed to process 1 to reap.
@@ -251,7 +298,7 @@ func killAndReapAll() {
 	if os.Getpid() != 1 {
 		return
 	}
-	_ = syscall.Kill(-1, syscall.SIGKILL)
+	_ = sysKill(-1, syscall.SIGKILL)
 	for {
 		var ws syscall.WaitStatus
 		_, err := syscall.Wait4(-1, &ws, 0, nil)
