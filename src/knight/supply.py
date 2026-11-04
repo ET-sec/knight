@@ -1031,6 +1031,29 @@ def effective_lock(folder: str, root: Path | None = None) -> bytes | None:
     return canonical_lock_bytes(row)
 
 
+def moved_locks(root: Path | None = None) -> dict[str, str]:
+    """Each build folder, with its tool, whose machine lock row is at the repository tier and is not the checkout's
+    tool.lock: a pull moved the committed lock, and the row knight tools install wrote stays in force
+    (`effective_lock`) until the next install writes the new one. knight doctor and knight tools scan name each one;
+    nothing refuses on it.
+
+    Raises TrustRootError and LockError as `locked_folders`, `machine_lock` and `read_lock` do."""
+    rows = machine_lock()
+    if not rows:
+        return {}
+    moved = {}
+    for name, tool in locked_folders(root).items():
+        row = rows.get(tool)
+        if row is not None and row["tier"] == "repo" and lock_sha256(row) != lock_sha256(read_lock(name, root)):
+            moved[name] = tool
+    return moved
+
+
+def moved_notice(tool: str) -> str:
+    """What knight doctor and knight tools scan say of a tool `moved_locks` names."""
+    return f"the checkout's lock for {tool} moved; run knight tools install"
+
+
 # --- the verified fetch --------------------------------------------------------------------------------------------
 #
 # `fetch` gets a lock's artifacts from the tool's official source and keeps each one only once it verifies. It reaches
@@ -1843,9 +1866,12 @@ def _live_credentials(entries: list[dict[str, Any]], now: datetime.datetime) -> 
 # it checks again under the lock after the consent.
 #
 # The manifest and the machine lock move together through an install record, `install_record_path`: the new contents
-# of both are written to it first, then each file is replaced, then the record is removed. A reader that finds the
-# record reads both from it (`manifest`, `machine_lock`), so an install cut off at any point leaves the two as they
-# were or as that install meant them, and the next install finishes the writes before it does anything else.
+# of both are written to it first, then each file is replaced, and the record is removed once the tools chain holds
+# the tool's tool_installed entry. A reader that finds the record reads both from it (`manifest`, `machine_lock`), so
+# an install cut off at any point leaves the two as they were or as that install meant them, and the next install
+# finishes the writes before it does anything else. While the record holds a row the chain does not (`unheld`), that
+# tool's calls refuse UNTRUSTED; the next install writes the missing entry before the row counts as installed, or rolls
+# the row back when the chain does not take it (`_settle`, D2).
 
 MANIFEST = "manifest.json"
 INSTALL_RECORD = "install.json"
@@ -1960,17 +1986,30 @@ def _pending() -> tuple[dict[str, ManifestRow], dict[str, dict[str, Any]]] | Non
 
 def _write_both(made: dict[str, ManifestRow], rows: dict[str, dict[str, Any]]) -> None:
     """Replace the manifest with `made` and the machine lock with `rows`, then remove the install record."""
+    _write_files(made, rows)
+    _finish()
+
+
+def _write_files(made: dict[str, ManifestRow], rows: dict[str, dict[str, Any]]) -> None:
+    """Replace the manifest with `made` and the machine lock with `rows`, keeping the install record."""
     from knight import paths
 
     paths.replace_private(manifest_path(), canonical_lock_bytes({t: r.as_dict() for t, r in made.items()}))
     paths.replace_private(machine_lock_path(), canonical_lock_bytes(rows))
+
+
+def _finish() -> None:
+    """Remove the install record, once each row it holds is written and held by the tools chain."""
+    from knight import paths
+
     install_record_path().unlink(missing_ok=True)
     paths.fsync_dir(machine_lock_path().parent)
 
 
 def _record(tool: str, row: ManifestRow, entry: dict[str, Any]) -> None:
     """Write `tool`'s manifest row and machine lock row together: first the install record, holding both files whole
-    as they will be, then each file, then the record is removed."""
+    as they will be, then each file. The record stays until the tools chain holds the row's tool_installed entry
+    (`_install_one`), so a row the chain does not hold is never live without a record that names it (`unheld`)."""
     from knight import paths
 
     made = dict(manifest())
@@ -1981,7 +2020,7 @@ def _record(tool: str, row: ManifestRow, entry: dict[str, Any]) -> None:
     _machine_rows(machine_lock_path(), rows)
     record = {"manifest": {t: r.as_dict() for t, r in made.items()}, "lock": rows}
     paths.replace_private(install_record_path(), canonical_lock_bytes(record))
-    _write_both(made, rows)
+    _write_files(made, rows)
 
 
 def _restore(made: dict[str, ManifestRow], rows: dict[str, dict[str, Any]]) -> None:
@@ -1994,11 +2033,63 @@ def _restore(made: dict[str, ManifestRow], rows: dict[str, dict[str, Any]]) -> N
     _write_both(made, rows)
 
 
-def _settle() -> None:
-    """Finish the writes of an install that was cut off, from its record; nothing when there is no record."""
+def _held(made: dict[str, ManifestRow], entries: list[dict[str, Any]]) -> list[str]:
+    """The tools in `made` whose row no tool_installed entry in `entries` carries, sorted."""
+    carried = [{k: v for k, v in e["data"].items() if k != "exempt"} for e in entries
+               if e.get("kind") == INSTALLED and isinstance(e.get("data"), dict)]
+    return sorted(tool for tool, row in made.items() if row.as_dict() not in carried)
+
+
+def unheld() -> list[str]:
+    """The tools whose row the install record holds and the tools chain does not: no tool_installed entry carries that
+    row, as an install cut off after its record and before its entry, or a "pending" one, leaves it. Their calls
+    refuse UNTRUSTED (`installed_refusal`) until the next install settles the record (`_settle`); empty when there is
+    no record.
+
+    Raises ManifestError when the record cannot be trusted (`manifest`), and audit.AuditError when the tools chain
+    cannot be read (`tools_entries`)."""
     pending = _pending()
-    if pending is not None:
-        _write_both(*pending)
+    if pending is None:
+        return []
+    return _held(pending[0], tools_entries())
+
+
+def _settle(root: Path | None = None) -> None:
+    """Finish the writes of an install that was cut off, from its record; nothing when there is no record.
+
+    Each row the record holds that the tools chain does not (`unheld`) gets its tool_installed entry first, so it
+    counts as installed only once the chain holds it; a row whose entry the chain does not take is rolled back, taken
+    out of the manifest and the machine lock, so that tool is not installed (D2). Raises ConsentError
+    when the tools chain cannot be read or a write fails, and the record then stays."""
+    from knight import audit
+
+    path = install_record_path()
+    pending = _pending()
+    if pending is None:
+        return
+    made, rows = pending
+    try:
+        loose = _held(made, tools_entries())
+        trusted = {row.tool: row for row in trust_rows(_repo(root))} if loose else {}
+        dropped = []
+        for tool in loose:
+            row = trusted.get(tool)
+            marker = {"exempt": EXEMPT_BY_NAME} if row is not None and exempt(row) else {}
+            try:
+                _tools_append(INSTALLED, made[tool].as_dict() | marker)
+            except (audit.AuditError, OSError):
+                dropped.append(tool)
+        if dropped:
+            _restore({t: r for t, r in made.items() if t not in dropped},
+                     {t: r for t, r in rows.items() if t not in dropped})
+        else:
+            _write_both(made, rows)
+    except (audit.AuditError, OSError) as exc:
+        raise ConsentError(f"the install record {path} cannot be settled, so nothing is installed: {exc}; run knight "
+                           "doctor, then knight tools install again") from exc
+    except TrustRootError as exc:
+        raise ConsentError(f"the install record {path} cannot be settled while the checkout's trust table cannot be "
+                           f"read, so nothing is installed: {exc}") from exc
 
 
 def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
@@ -2020,7 +2111,7 @@ def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
         except BlockingIOError as exc:
             raise ConsentError("another knight tools install or a call is running, so this one installs nothing; "
                                "wait for it to finish") from exc
-        _settle()
+        _settle(root)
         consented(entry, root)
         busy = in_use()
         if busy:
@@ -2190,6 +2281,15 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
     except (audit.AuditError, OSError) as exc:
         return undone("chain", f"{tool}'s image {tag} was built and recorded, and the tools chain did not take its "
                       f"{INSTALLED} entry, so its record is taken back: {exc}", before)
+    if before is not None:
+        # The record this tool wrote goes once the chain holds every row in it. A row a pending tool left (`undone`)
+        # keeps it, so that tool stays refused until the next install settles it; a record left behind for any other
+        # reason refuses nothing the chain holds, and the next install settles it too.
+        try:
+            if not unheld():
+                _finish()
+        except (LockError, audit.AuditError, OSError):
+            pass
     return {"status": "installed", **made.as_dict()}
 
 
@@ -2236,8 +2336,11 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
 
     None for a pinned image and for a folder with no tool.lock. For a folder that carries one, the reason starts with
     NOT_INSTALLED when there is no manifest or it holds no row for the folder at that context, with UNTRUSTED when the
-    manifest or an install record exists and Knight refuses it (ManifestError), and with ID_MOVED when the row's image
-    id is not `image_id`; each names knight tools install."""
+    manifest or an install record exists and Knight refuses it (ManifestError), or the install record holds a row for
+    the folder that the tools chain does not (`unheld`, D2), and with ID_MOVED when the row's image id
+    is not `image_id`; each names knight tools install."""
+    from knight import audit
+
     found = BUILD_REF.fullmatch(bound)
     if found is None or not locked_build(bound, root):
         return None
@@ -2247,6 +2350,15 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
         rows = manifest()
     except ManifestError as exc:
         return f"{UNTRUSTED}: {shown} cannot be checked against the manifest: {exc}; nothing was run"
+    try:
+        loose = unheld()
+    except (ManifestError, audit.AuditError, OSError) as exc:
+        return (f"{UNTRUSTED}: {shown} cannot be checked against the tools chain {tools_chain()} while the install "
+                f"record {install_record_path()} is there: {exc}; nothing was run, so run knight tools install")
+    if any(r.tool in loose and r.tag.startswith(f"knight-{folder}:") for r in rows.values()):
+        return (f"{UNTRUSTED}: the install record {install_record_path()} holds a row for {shown}'s tool that the "
+                f"tools chain {tools_chain()} has no {INSTALLED} entry for, so it is not installed until the chain holds "
+                "it; nothing was run, so run knight tools install to settle the record")
     tag = f"knight-{folder}:{context[:16]}"
     row = next((r for r in rows.values() if r.context_sha256 == context and r.tag == tag), None)
     if row is None:

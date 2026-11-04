@@ -959,3 +959,38 @@ def test_the_tools_row_counts_an_install_only_at_the_build_context_in_force(tmp_
     assert row.status == doctor.WARN, row
     assert "not installed: nmap; run knight tools install" in row.detail, row
     assert "naabu, zap, scrapling installed" in row.detail, row
+
+
+def test_the_tools_row_warns_when_the_checkouts_lock_moved_under_an_installed_machine_lock_row(tmp_path, monkeypatch):
+    # The machine lock's row wins over the committed tool.lock (the documented design), so a pull
+    # that moves nmap's lock left the old lock in force with nothing said. The row now warns, and refuses nothing.
+    from knight import daemons, images, paths, supply
+    from test_supply_lock import copy_repo, edit_lock, lock
+
+    repo = copy_repo(tmp_path / "repo")
+    daemon = daemons.lanes()
+    held: dict[str, str] = {}
+    monkeypatch.setattr(images, "image_id", lambda wanted, *, daemon: held.get(wanted))
+    gpgv = tmp_path / "bin" / "gpgv"
+    gpgv.parent.mkdir()
+    gpgv.write_text("#!/bin/sh\nexit 0\n")
+    gpgv.chmod(0o755)
+    monkeypatch.setattr(supply, "GPGV_PATHS", (str(gpgv),))
+    supply.write_machine_lock({"nmap": lock(repo, "nmap")})
+    rows = {}
+    for folder, tool in supply.locked_folders(repo).items():
+        entry = lock(repo, folder)
+        context = images.source_sha256(folder, repo, lock=supply.effective_lock(folder, repo))
+        tag = f"knight-{folder}:{context[:16]}"
+        held[tag] = "sha256:" + hashlib.sha256(tool.encode()).hexdigest()
+        rows[tool] = {"tool": tool, "version": entry["version"], "lock_entry_sha256": supply.lock_sha256(entry),
+                      "context_sha256": context, "tag": tag, "image_id": held[tag],
+                      "daemon": {"name": daemon.name, "host": daemon.host}, "built": "2026-11-03T09:00:00+00:00"}
+    paths.replace_private(supply.manifest_path(), json.dumps(rows).encode())
+    row = doctor.tools_installed(repo, daemon)
+    assert row.status == doctor.OK and "moved" not in row.detail, row
+    edit_lock(repo, "nmap", lambda entry: entry["artifacts"][0].update(sha256="e" * 64))
+    row = doctor.tools_installed(repo, daemon)
+    assert row.status == doctor.WARN, row
+    assert "the checkout's lock for nmap moved; run knight tools install" in row.detail, row
+    assert "nmap, naabu, zap, scrapling installed" in row.detail, row

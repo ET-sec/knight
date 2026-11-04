@@ -1532,6 +1532,16 @@ def _tools_scan(args: argparse.Namespace) -> int:
     def skipped(folder: str, why: str) -> None:
         print(f"{t(folder)}: not scanned: {t(why)}")
 
+    # The scan reads the machine lock's row where one is installed; say when the checkout's lock moved past
+    # it.
+    try:
+        moved = supply.moved_locks()
+    except (supply.TrustRootError, supply.LockError) as exc:
+        print(f"knight: cannot tell whether a checkout lock moved: {t(exc)}", file=sys.stderr)
+        moved = {}
+    for folder, tool in moved.items():
+        if folder in ([args.name] if args.name else names):
+            print(f"{t(folder)}: {t(supply.moved_notice(tool))}")
     for folder, record in imagescan.scan([args.name] if args.name else names, daemon=daemons.lanes(), skipped=skipped):
         found = images.flagged(record)
         applied, _ = images.waiver(record["image_id"]) if found else (None, "")

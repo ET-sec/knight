@@ -651,6 +651,11 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     # The lock sits in the build folder, so the folder hash a call binds covers it (launch plan D3, option A).
     gap, effect, closed = _row_with(rows, "before a build")
     assert "`tool.lock`" in effect and "machine lock" in effect and "`knight tools install`" in effect
+    # The machine lock's row wins until the new lock is installed, and doctor and the scan say so.
+    assert "a lock that moves ends every approval signed over the old one," not in effect
+    for named in ("once `knight tools install` installs the new lock", "`knight doctor`", "`knight tools scan`",
+                  "the checkout's lock moved"):
+        assert named in effect, named
     gap, effect, closed = _row_with(rows, "install with no signer identity")
     assert "ZAP" in gap and "crawler" in gap
     for named in ("pin no identity", "`NO_IDENTITY_EXEMPT`", "digest", "wheel hashes", "exempt by name",
@@ -662,6 +667,8 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     gap, effect, closed = _row_with(rows, "common forms")
     for named in ("`COPY --from`", "`RUN --mount`", "exec form", "`curl`", "`apt-get`", "drift", "review"):
         assert named in effect + " " + closed, named
+    # The window an edit taken back between the two hashes leaves, with the checkout trusted.
+    assert "taken back before the second" in effect and "the checkout is trusted" in effect
     gap, effect, closed = _row_with(rows, "signs nothing")
     assert "SHA-256 the lock records" in effect and "digest" in effect and "Docker" in effect
     # The Go build checks naabu's module against go.sum; the pinned database key waits for PR2.

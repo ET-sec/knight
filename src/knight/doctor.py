@@ -611,17 +611,27 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
     the machine lock in force (supply.effective_lock), as a call holds it (supply.installed_refusal): a row for an
     older folder or lock is not this install.
 
-    A missing gpgv, a manifest Knight cannot read and an id that moved fail: an install cannot check nmap's signature,
-    and an image under an installed tag is not the one built. A tool not installed is a warning, as are a daemon that
-    does not answer and an install record left behind (supply.install_record_path), which names a pending install; a
-    tool whose trust row pins no identity and that is not exempt by name (supply.exempt) is named as not installable
-    yet.
+    A missing gpgv, a manifest Knight cannot read, an id that moved and an install record holding a row the tools
+    chain does not (supply.unheld) fail: an install cannot check nmap's signature, an image under an installed tag is
+    not the one built, and that tool's calls refuse as tool_state_untrusted. A tool not installed is a warning, as are
+    a daemon that does not answer, an install record left behind (supply.install_record_path), which names a pending
+    install, and a machine lock row the checkout's lock moved past (supply.moved_locks); a tool whose trust row pins
+    no identity and that is not exempt by name (supply.exempt) is named as not installable yet.
     """
     failing, warning, notes = [], [], []
     record = supply.install_record_path()
     if os.path.lexists(record):
         warning.append(f"an install was cut off, and its record {record} holds rows not yet written to the manifest "
                        "and the machine lock; run knight tools install to settle it")
+        try:
+            loose = supply.unheld()
+        except (supply.LockError, audit.AuditError, OSError) as exc:
+            failing.append(f"the install record {record} cannot be checked against the tools chain: {exc}")
+        else:
+            if loose:
+                failing.append(f"the install record {record} holds rows the tools chain has no tool_installed entry "
+                               f"for, so these tools' calls refuse as tool_state_untrusted: {', '.join(loose)}; run "
+                               "knight tools install to settle them")
     if supply.gpgv_path() is None:
         failing.append(f"gpgv is not at any of {', '.join(supply.GPGV_PATHS)}, where knight tools install looks for it, "
                        "so it cannot check a release's signature; install GnuPG's gpgv")
@@ -641,6 +651,8 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
             row = next((r for r in held.values() if r.context_sha256 == context and r.tag == tag), None)
             if row is not None:
                 installed[tool] = row
+        # A warning, never a refusal: the machine lock's row stays in force until the next install.
+        warning.extend(supply.moved_notice(tool) for tool in supply.moved_locks(root).values())
     except (supply.ConsentError, supply.TrustRootError, supply.LockError, images.ImageError, OSError) as exc:
         return Check("tools", FAIL, "; ".join([*failing, f"cannot read the installed tools: {exc}"]))
     missing = [tool for tool in wanted if tool not in installed]

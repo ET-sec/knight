@@ -130,8 +130,9 @@ def scan(names: list[str], root: Path | None = None, *, daemon: daemons.Daemon,
 
     The image is made ready without the scan check (images.ready), so a flagged image can be scanned again. A
     third-party folder's image is never built here: it is scanned under the tag knight tools install recorded, read
-    with the machine lock in force (supply.effective_lock), and a folder not installed at that hash, or whose image id
-    moved since, is skipped and handed to `skipped` with the reason, so the folders after it are still scanned.
+    with the machine lock in force (supply.effective_lock), and a folder not installed at that hash, whose image id
+    moved since, or whose lock Knight cannot trust, is skipped and handed to `skipped` with the reason, so the folders
+    after it are still scanned.
     """
     tf = freshness()
     binary = grype()
@@ -139,13 +140,12 @@ def scan(names: list[str], root: Path | None = None, *, daemon: daemons.Daemon,
     for name in names:
         try:
             lock = supply.effective_lock(name, root)
-        except supply.LockError as exc:
-            raise images.ImageError(supply.untrusted(exc)) from exc
-        try:
             wanted = images.ready(name, root, daemon=daemon, lock=lock)
-        except images.NotInstalled as exc:
+        except (supply.LockError, images.NotInstalled) as exc:
+            # A lock Knight cannot trust skips this folder alone, so guard, osint and replay are still
+            # scanned.
             if skipped is not None:
-                skipped(name, str(exc))
+                skipped(name, supply.untrusted(exc) if isinstance(exc, supply.LockError) else str(exc))
             continue
         image_id = images.image_id(wanted, daemon=daemon)
         if image_id is None:

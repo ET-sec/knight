@@ -531,18 +531,97 @@ def test_manifest_and_machine_lock_move_together_or_not_at_all(repo, store, monk
     assert set(rows) == set(locked) == ({"nmap"} if installed else set())
     if installed:
         assert rows["nmap"].lock_entry_sha256 == supply.lock_sha256(locked["nmap"])
-    # Settling writes both files from the record and removes it, so the next install finds
-    # nothing new to record for nmap: its row, and the time it was built, stay as the dead install meant them.
-    supply._settle()
+        # The record holds nmap's row and the tools chain holds no tool_installed entry for it, so
+        # nmap's calls refuse as tool_state_untrusted until an install settles the record.
+        assert (_refusal(repo, rows["nmap"]) or "").startswith(f"{supply.UNTRUSTED}: "), _refusal(repo, rows["nmap"])
+        assert supply.unheld() == ["nmap"]
+    # Settling writes nmap's tool_installed entry first (D2), then both files
+    # from the record, and removes it, so the next install finds nothing new to record for nmap: its row, and the
+    # time it was built, stay as the dead install meant them.
+    supply._settle(repo)
     assert not (supply.machine_lock_path().parent / "install.json").exists()
     settled = supply.manifest()
     assert settled == rows and supply.machine_lock() == locked
+    assert [e["data"] for e in install_entries()] == ([rows["nmap"].as_dict()] if installed else [])
+    if installed:
+        assert _refusal(repo, settled["nmap"]) is None
     # The next install installs the rest.
     install(repo)
     assert set(supply.manifest()) == set(supply.machine_lock()) == set(FOLDERS)
     assert not (supply.machine_lock_path().parent / "install.json").exists()
     if installed:
         assert supply.manifest()["nmap"] == settled["nmap"]
+
+
+def _refusal(repo: Path, row: supply.ManifestRow) -> str | None:
+    """What the run-time check says of a call on `row`'s image, with the id the row records."""
+    folder = row.tag.removeprefix("knight-").split(":")[0]
+    return supply.installed_refusal(images.build_ref(folder, row.context_sha256), row.image_id, repo)
+
+
+def _killed_before_the_entry(repo: Path, monkeypatch) -> dict[str, supply.ManifestRow]:
+    """Kill an install of every tool after nmap's record is written and before its tool_installed entry; returns the
+    manifest as a reader finds it then."""
+    entry = consent(repo)
+    real = supply._tools_append
+
+    def dying(kind, data):
+        if kind == supply.INSTALLED and data["tool"] == "nmap":
+            os._exit(22)
+        return real(kind, data)
+
+    def child():
+        monkeypatch.setattr(supply, "_tools_append", dying)
+        supply.install(entry, repo, docker=daemons.lanes())
+
+    _dies(child, 22)
+    return supply.manifest()
+
+
+def test_an_install_killed_before_its_chain_entry_leaves_no_tool_live_and_the_next_install_settles_it(repo, store,
+                                                                                                     monkeypatch):
+    #  The record was once removed before the tool_installed entry was written, so an install killed
+    # between the two left nmap's row live with nothing in the tools chain. The record now stays until the chain holds
+    # the entry: nmap's calls refuse as tool_state_untrusted (policy, counted), knight doctor names nmap, and the next
+    # install writes the entry before the row counts as installed.
+    from knight import doctor
+
+    rows = _killed_before_the_entry(repo, monkeypatch)
+    assert set(rows) == {"nmap"} and install_entries() == []
+    assert (_refusal(repo, rows["nmap"]) or "").startswith(f"{supply.UNTRUSTED}: the install record "), _refusal(
+        repo, rows["nmap"])
+    assert os.path.lexists(supply.install_record_path()) and supply.unheld() == ["nmap"]
+    check = doctor.tools_installed(repo, daemons.lanes())
+    assert check.status == doctor.FAIL, check
+    assert "so these tools' calls refuse as tool_state_untrusted: nmap;" in check.detail, check
+    found = install(repo)
+    assert {t: r["status"] for t, r in found.items()} == dict.fromkeys(FOLDERS, "installed")
+    assert not os.path.lexists(supply.install_record_path())
+    # The entry settling wrote comes first, before this install's own.
+    assert install_entries()[0]["data"] == rows["nmap"].as_dict()
+    assert supply.manifest()["nmap"] == rows["nmap"] and _refusal(repo, rows["nmap"]) is None
+
+
+def test_a_record_settled_while_the_tools_chain_takes_no_entry_rolls_the_row_back(repo, store, monkeypatch):
+    #  When settling cannot write the missing tool_installed entry, the row is rolled back: taken
+    # out of the manifest and the machine lock, so nmap is not installed, and the install goes on with the rest.
+    from knight import audit
+
+    _killed_before_the_entry(repo, monkeypatch)
+    real = supply._tools_append
+
+    def refusing(kind, data):
+        if kind == supply.INSTALLED and data["tool"] == "nmap":
+            raise audit.AuditError("the tools chain is locked by another process")
+        return real(kind, data)
+
+    monkeypatch.setattr(supply, "_tools_append", refusing)
+    found = install(repo)
+    assert (found["nmap"]["status"], found["nmap"]["stage"]) == ("failed", "chain"), found["nmap"]
+    assert not os.path.lexists(supply.install_record_path())
+    assert "nmap" not in supply.manifest() and "nmap" not in supply.machine_lock()
+    assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - {"nmap"}
+    assert supply.unheld() == []
 
 
 # --- an install and the calls around it -------------------------------------------------------
@@ -687,6 +766,44 @@ def test_a_record_that_cannot_be_taken_back_is_pending_and_doctor_names_it(repo,
     monkeypatch.setattr(paths, "replace_private", real)
     check = doctor.tools_installed(repo, daemons.lanes())
     assert f"an install was cut off, and its record {supply.install_record_path()} holds rows" in check.detail, check
+    # The pending row is one the tools chain does not hold, so nmap's calls refuse as
+    # tool_state_untrusted and doctor names nmap, until the next install writes its entry and settles the record.
+    pending = supply.manifest()["nmap"]
+    assert (_refusal(repo, pending) or "").startswith(f"{supply.UNTRUSTED}: the install record "), _refusal(repo, pending)
+    assert supply.unheld() == ["nmap"]
+    assert check.status == doctor.FAIL and "so these tools' calls refuse as tool_state_untrusted: nmap;" in check.detail
+    entries = len(install_entries())
+    found = install(repo)
+    assert found["nmap"]["status"] == "installed", found["nmap"]
+    assert install_entries()[entries]["data"] == pending.as_dict()
+    assert not os.path.lexists(supply.install_record_path()) and supply.unheld() == []
+    assert _refusal(repo, supply.manifest()["nmap"]) is None
+
+
+def test_a_pending_row_stays_refused_while_the_tools_after_it_install(repo, store, monkeypatch):
+    #  Each later tool's record carries the whole manifest, the pending nmap row included, so its
+    # removal once the later tool's entry was written made nmap's row live with no entry. The record now stays while it
+    # holds a row the tools chain does not: the later tools install, and nmap still refuses until an install settles it.
+    _reinstall_nmap(repo)
+    real = paths.replace_private
+    writes = {"install.json": 0, "manifest.json": 0}
+
+    def full(path, data):
+        name = Path(path).name
+        if name in writes:
+            writes[name] += 1
+            if (name, writes[name]) in (("install.json", 2), ("manifest.json", 1)):
+                raise OSError(28, "No space left on device", str(path))
+        real(path, data)
+
+    monkeypatch.setattr(paths, "replace_private", full)
+    (repo / "naabu" / "NOTE").write_text("a file the next build context holds\n", encoding="utf-8")
+    found = install(repo)
+    assert (found["nmap"]["status"], found["naabu"]["status"]) == ("pending", "installed"), found
+    rows = supply.manifest()
+    assert os.path.lexists(supply.install_record_path()) and supply.unheld() == ["nmap"]
+    assert (_refusal(repo, rows["nmap"]) or "").startswith(f"{supply.UNTRUSTED}: the install record ")
+    assert _refusal(repo, rows["naabu"]) is None
 
 
 @pytest.mark.parametrize("kind", [supply.INSTALLED, supply.INSTALL_FAILED])

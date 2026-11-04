@@ -199,6 +199,25 @@ def test_tools_scan_names_each_folder_it_did_not_scan_and_goes_on(monkeypatch, c
     assert out[1].startswith("guard: knight-guard:" + "c" * 16)
 
 
+def test_tools_scan_names_a_tool_whose_checkout_lock_moved_under_its_machine_lock_row(monkeypatch, capsys):
+    # The machine lock's row wins over the committed tool.lock, so the scan reads the installed
+    # lock; it now says when the checkout's lock moved past it, and still scans.
+    import json
+
+    from knight import imagescan, tools
+
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["nmap", "guard"])
+    monkeypatch.setattr(cli.daemons, "lanes", lambda: None)
+    monkeypatch.setattr(imagescan, "scan", lambda names, root=None, *, daemon, skipped: [])
+    assert cli.main(["tools", "scan"]) == 0
+    assert "moved" not in capsys.readouterr().out
+    entry = json.loads((supply._repo(None) / "nmap" / supply.LOCK).read_bytes())
+    entry["artifacts"][0]["sha256"] = "e" * 64
+    supply.write_machine_lock({"nmap": entry})
+    assert cli.main(["tools", "scan"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["nmap: the checkout's lock for nmap moved; run knight tools install"]
+
+
 def test_a_pending_tool_fails_the_command(monkeypatch, capsys, terminal, no_install):
     # A tool whose record could not be taken back is pending, not failed: the command prints it as
     # pending with its stage and reason and exits 1, beside a tool that installed.
