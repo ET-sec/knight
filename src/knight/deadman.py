@@ -13,10 +13,10 @@ bits, as the queue file is checked (queuestore._owner_only), opened with no link
 long. It holds one table, `[deadman]`, with `url` (required) and `end_url` (optional), each an `https` address with a
 host; a key or a table beyond those, an `http` address, or any other fault turns the switch off with the reason. The
 state is `on`, `off: no receiver set`, or `off: <why the file cannot be used>`. knightd reads the file only at start,
-prints the state and writes it to `run/deadman.json` (`record_state`). While that knightd runs, `knight status` shows
-its record, and only when the record's pid and start time are the lock holder's; with knightd down it shows what the
-file gives now, saying so; otherwise it says the state is not known (cli._switch_state). Neither the state, a warning
-nor a `Receiver`'s repr ever holds the address.
+prints the state and writes it to `run/deadman.json` (`record_state`), which it removes as it stops
+(`clear_state`). While that knightd runs, `knight status` shows its record, and only when the record's pid and start
+time are the lock holder's; with knightd down it shows what the file gives now, saying so; otherwise it says the state
+is not known (cli._switch_state). Neither the state, a warning nor a `Receiver`'s repr ever holds the address.
 
 `DeadMan.tick(active, healthy, now)` is called by knightd's own loop (`knightd.Daemon.serve`) after each poll.
 `active` is whether any engagement has an unfinished row, held, halted or closed ones included; `healthy` is whether
@@ -337,6 +337,16 @@ def record_state(folder: Path, state: str, started: float | None) -> None:
     except OSError as exc:
         print(f"knightd: warning: the dead man's switch's state could not be written to {STATE_FILE} "
               f"({exc.strerror or type(exc).__name__}); knight status cannot show it", file=sys.stderr)
+
+
+def clear_state(folder: Path) -> None:
+    """Remove knightd's record (`record_state`) from `folder` as knightd stops, while it still holds the lock, so a
+    knightd that stops cleanly leaves none. A remove that fails is passed over: knight status takes a record only
+    when its pid and start time are the lock holder's, so one left behind, as a crash leaves it, is never shown."""
+    try:
+        (folder / STATE_FILE).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _number(value: object) -> bool:

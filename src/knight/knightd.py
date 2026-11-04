@@ -385,11 +385,11 @@ class Daemon:
 
     def close(self) -> None:
         """Stop the pump, which lets each running call finish and be recorded, stop taking connections on either
-        socket, let each open one end and close the sockets, stop the commit service, take the token file away, then
-        let the lock go. The stop event is set first, so no submission is taken from here on. The dead man's switch
-        stops before all of it and sends nothing more, so a stop with calls still queued sends no end ping. A send
-        already in flight is waited for only after the lock is let go, at most TIMEOUT_SECONDS, so a receiver that
-        hangs never holds the shutdown."""
+        socket, let each open one end and close the sockets, stop the commit service, take the token file and the
+        switch's record (deadman.clear_state) away, then let the lock go. The stop event is set first, so no
+        submission is taken from here on. The dead man's switch stops before all of it and sends nothing more, so a
+        stop with calls still queued sends no end ping. A send already in flight is waited for only after the lock is
+        let go, at most TIMEOUT_SECONDS, so a receiver that hangs never holds the shutdown."""
         self.stopping.set()
         self.watch.stop()
         try:
@@ -411,7 +411,11 @@ class Daemon:
                 try:
                     self.commit.stop()
                 finally:
-                    self.tokens.forget()
+                    try:
+                        self.tokens.forget()
+                    finally:
+                        # Under the lock still, so no later knightd's record is removed.
+                        deadman.clear_state(self.held.path.parent)
         finally:
             self.held.release()
 
