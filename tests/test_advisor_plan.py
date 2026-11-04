@@ -294,7 +294,7 @@ def test_an_advisor_crawl_of_an_origin_past_the_crawl_cap_is_dropped_and_the_pla
 
 GIVES = "the recorded advisor reply, read again, gives other proposals than the plan holds and the gate dropped"
 DROPS = "the recorded advisor reply, read again, drops other proposals or for other reasons than its record says"
-PAST_CAP = "advisor proposal 1 crawls an origin past the crawl cap; this plan was made before Knight checked the cap for the advisor; plan again"
+PAST_CAP = "advisor proposal 1 crawls an origin past the crawl cap, which its record did not drop it for; plan again"
 
 
 @pytest.mark.parametrize(
@@ -337,10 +337,22 @@ def test_an_advisor_plan_that_planned_a_crawl_past_the_cap_before_the_fix_does_n
     monkeypatch.setattr(providers, "send", no_model)
     assert plan.check(old, keys[1]) == problems
     assert any("crawl cap" in p and "plan again" in p for p in problems) == (port == 3000)
+    if facts is sweep:
+        # The residual the row names: a claim reads the plan's chain entry and never runs this check,
+        # so a --calls-out file for the old plan still claims the advisor's crawl until the chain moves on.
+        path, _ = plan.write(old)
+        decision.record_plan(old, path.name, notes.for_plan(old))
+        (call,) = [c for c in plan.calls(old, "rold") if c["rank"] == advisor_candidates(old)[0]["rank"]]
+        # The hash the harness sets on the call before its claim (run._execute).
+        call["exec_sha256"] = binding.exec_sha256("web", "scrapling", "fetch", call["inputs"])
+        verified = scope.verify(tmp_path / "scope.yaml", keys[1])
+        reason, claim = decision.claim_check(audit.entries("lab-001"), call, decision.plan_ref(call), verified)
+        assert reason is None and claim["rank"] == call["rank"] and type(claim["plan_entry"]) is int
     # Planned again, the reply gives no crawl of the capped origin and the plan checks.
     new = make(tmp_path, keys, gemma_says(crawl))
     assert advisor_candidates(new) == []
     assert plan.check(new, keys[1]) == []
+
 
 @needs_opa
 def test_planted_text_the_model_follows_gives_no_candidate(tmp_path, keys):

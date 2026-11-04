@@ -578,3 +578,15 @@ def test_the_plan_itself_refuses_an_advisor_crawl_of_an_origin_past_the_crawl_ca
     # Failed once, or another scheme on the port: the plan holds it.
     for again in ({**rec, "failed": failed[:1]}, {**rec, "advisor_proposals": [crawl | {"inputs": {"scheme": "https", "port": 8080}, COST: "web/scrapling/https"}]}):
         assert [c["origin"] for c in plan.compute(again)["candidates"]].count("advisor") == 1
+
+
+def test_only_a_crawl_meets_the_crawl_cap():
+    # Crawls of the default origin, http port 80, failed twice. A scan names no scheme or port, which reads as that origin's defaults.
+    failed = [{"lane": "web", "tool": "scrapling", "target": "a.lab.test", "inputs": {"max_pages": 50}, "failures": 2, "causes": ["tool_exit"]}]
+    rec = recorded(["a.lab.test"], nodes=HTTP_3000, failed=failed)
+    rec["advisor_proposals"] = [taken()]
+    assert [(c["lane"], c["tool"]) for c in plan.compute(rec)["candidates"] if c["origin"] == "advisor"] == [("scout", "nmap")]
+    # A crawl of that origin meets the cap.
+    rec["advisor_proposals"] = [taken(lane="web", tool="scrapling", profile="fetch", inputs={}, **{COST: "web/scrapling/http"})]
+    with pytest.raises(plan.PlanError, match=r"^advisor proposal 1 crawls http port 80, an origin whose crawl failed 2 times: "):
+        plan.compute(rec)

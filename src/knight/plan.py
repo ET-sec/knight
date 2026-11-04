@@ -1047,14 +1047,14 @@ def _advisor_replay(recorded: dict[str, Any]) -> list[str]:
         problems.append("the recorded advisor reply, read again, gives other proposals than the plan holds and the gate dropped")
     if again["dropped"] != rec.get("dropped") or again["reply_problems"] != rec.get("reply_problems") or [p["n"] for p in again["accepted"]] != rec.get("accepted"):
         problems.append("the recorded advisor reply, read again, drops other proposals or for other reasons than its record says")
-    # Before the advisor's view held the failed crawls, a crawl past the cap was taken or dropped for another reason: say why the plan must be made again.
+    # A crawl dropped for the cap now that its record took or dropped for another reason, as before the advisor's view held the failed crawls: say so.
     recorded_drops = rec.get("dropped") if isinstance(rec.get("dropped"), list) else []
     was = {d["n"]: d.get("reasons") for d in recorded_drops if isinstance(d, dict) and type(d.get("n")) is int}
     for d in again["dropped"]:
         capped = f"duplicate: proposal {d['n']} repeats a crawl that failed "
         before = was.get(d["n"]) if isinstance(was.get(d["n"]), list) else []
         if any(r.startswith(capped) for r in d["reasons"]) and not any(isinstance(r, str) and r.startswith(capped) for r in before):
-            problems.append(f"advisor proposal {d['n']} crawls an origin past the crawl cap; this plan was made before Knight checked the cap for the advisor; plan again")
+            problems.append(f"advisor proposal {d['n']} crawls an origin past the crawl cap, which its record did not drop it for; plan again")
     return problems
 
 
