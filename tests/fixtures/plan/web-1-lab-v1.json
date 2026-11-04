@@ -1,0 +1,216 @@
+{
+  "advisor": "off",
+  "candidates": [
+    {
+      "cost": 3,
+      "exec_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "factors": {
+        "confidence": "1.000000",
+        "hops": "2",
+        "hops_basis": "no path to a crown jewel in the graph",
+        "impact": "0.500000",
+        "likelihood": "1.000000",
+        "reach": "0.666667",
+        "tier": "standard"
+      },
+      "inputs": {
+        "port_profile": "top1000"
+      },
+      "key": "scout/naabu/top1000/juice-shop.lab.test",
+      "lane": "scout",
+      "origin": "rule",
+      "priority": "0.333334",
+      "rank": 1,
+      "rule": "scout.wider-ports",
+      "target": "juice-shop.lab.test",
+      "tool": "naabu",
+      "why": "only the top 100 ports have been scanned"
+    },
+    {
+      "cost": 4,
+      "exec_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "factors": {
+        "confidence": "1.000000",
+        "hops": "2",
+        "hops_basis": "no path to a crown jewel in the graph",
+        "impact": "0.500000",
+        "likelihood": "1.000000",
+        "reach": "0.666667",
+        "tier": "standard"
+      },
+      "inputs": {
+        "max_pages": 50,
+        "port": 3000,
+        "scheme": "http"
+      },
+      "key": "web/scrapling/http/juice-shop.lab.test/3000",
+      "lane": "web",
+      "origin": "rule",
+      "priority": "0.333334",
+      "profile": "fetch",
+      "rank": 2,
+      "rule": "web.first-crawl",
+      "target": "juice-shop.lab.test",
+      "tool": "scrapling",
+      "why": "port 3000 speaks HTTP and no crawl of that origin has finished"
+    }
+  ],
+  "engagement": "lab-001",
+  "format": "knight-plan/1",
+  "inputs": {
+    "advisor_proposals_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "done_sha256": "da32cb968cafc947d55b0ee4fd6271c624a23ece9b04b5626d151733ebb709e7",
+    "exec_sha256_sha256": "de2b7c1cdcb2732443f27de33115750aa6d50fd3aef88abb31a96901ff87dd51",
+    "failed_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "graph_sha256": "9cc2a37584737ced59733b99bb7c386aa01a9f8eb34054e4a368443987c1f033",
+    "knowledge_base": null,
+    "scope_sha256": "43f83c9ec037154eca9da34ccef9696b4d990b038ebd5b0db8b49f5c5d1c632a",
+    "weights_sha256": "c0c76f7de668e2d1a763bcfcecc21c2dd042fd9e8f0266030c428cf2307b6308"
+  },
+  "recorded": {
+    "advisor_proposals": [],
+    "chain_head": {
+      "hash": "e8406ff5a02be0509410c4e81ee3224bbab16561b0b009054445f7c174632078",
+      "seq": 1
+    },
+    "done": [
+      {
+        "inputs": {
+          "port_profile": "top100"
+        },
+        "lane": "scout",
+        "target": "juice-shop.lab.test",
+        "tool": "nmap"
+      }
+    ],
+    "exec_sha256": {
+      "scout/naabu/top1000/juice-shop.lab.test": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "web/scrapling/http/juice-shop.lab.test/3000": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    "failed": [],
+    "graph": {
+      "edges": [
+        {
+          "evidence": [
+            "11ea56b4c52ab66ce4e66a5ae401d36fda7ea8c1ae3424a7743390190c619da5"
+          ],
+          "from": "host:juice-shop.lab.test",
+          "kind": "exposes",
+          "to": "service:juice-shop.lab.test@172.18.0.2:3000/tcp"
+        },
+        {
+          "evidence": [
+            "11ea56b4c52ab66ce4e66a5ae401d36fda7ea8c1ae3424a7743390190c619da5"
+          ],
+          "from": "vantage",
+          "kind": "reaches",
+          "to": "service:juice-shop.lab.test@172.18.0.2:3000/tcp"
+        }
+      ],
+      "nodes": [
+        {
+          "id": "vantage",
+          "kind": "vantage"
+        },
+        {
+          "addresses": [
+            "172.18.0.2"
+          ],
+          "evidence": [
+            "11ea56b4c52ab66ce4e66a5ae401d36fda7ea8c1ae3424a7743390190c619da5"
+          ],
+          "id": "host:juice-shop.lab.test",
+          "kind": "host",
+          "target": "juice-shop.lab.test"
+        },
+        {
+          "address": "172.18.0.2",
+          "basis": {
+            "service": "derived",
+            "state": "observed",
+            "version": "inferred"
+          },
+          "conf": 3,
+          "evidence": [
+            "11ea56b4c52ab66ce4e66a5ae401d36fda7ea8c1ae3424a7743390190c619da5"
+          ],
+          "fingerprint_unmatched": true,
+          "host": "host:juice-shop.lab.test",
+          "id": "service:juice-shop.lab.test@172.18.0.2:3000/tcp",
+          "kind": "service",
+          "port": 3000,
+          "product": null,
+          "protocol": "tcp",
+          "reason": "syn-ack",
+          "service": "http",
+          "service_method": "fingerprint",
+          "state": "open",
+          "version": null
+        }
+      ]
+    },
+    "scope": {
+      "authorization": {
+        "mode": "self_owned",
+        "owner_statement": "I own and operate every target in this lab."
+      },
+      "capture": [],
+      "engagement": "lab-001",
+      "excluded": [],
+      "flagged_decoys": [],
+      "halted": false,
+      "knowledge": {
+        "level": "black_box"
+      },
+      "operator": "operator-1",
+      "osint": {
+        "keep_raw": false,
+        "personal_data": "redact",
+        "sources": [
+          "crtsh",
+          "rdap",
+          "mail_posture"
+        ],
+        "subjects": {
+          "domains": [
+            "example.com"
+          ]
+        },
+        "third_party_lookups": "allowed"
+      },
+      "standing_approvals": [],
+      "targets": [
+        "juice-shop.lab.test"
+      ],
+      "window": {
+        "end": "2027-12-31T23:59:59Z",
+        "start": "2026-10-13T00:00:00Z"
+      }
+    },
+    "scope_signature": "wePnD8rPKTEDef5/jckjuXjh59ULQ+jJM5aetCzmwhGrw2OmJIaAQLI+qM7evPferoJd2CslAJEuMk8sEXH5Dg==",
+    "weights": {
+      "cost": {
+        "scout/naabu/top100": 1,
+        "scout/naabu/top1000": 3,
+        "scout/nmap/listed": 2,
+        "scout/nmap/top100": 1,
+        "scout/nmap/top1000": 5,
+        "web/scrapling/http": 4,
+        "web/scrapling/https": 4
+      },
+      "exploration_weight": "0.5",
+      "recon_confidence": "1",
+      "recon_likelihood": "1",
+      "tiers": {
+        "crown_jewel": "3",
+        "low": "1",
+        "standard": "2"
+      },
+      "unreached_hops": 2
+    }
+  },
+  "rules": "web-1",
+  "selected": "scout/naabu/top1000/juice-shop.lab.test",
+  "sha256": "763d3eddc491223f6ba336fdb1686b9935298e2e01b222dfcddb13d7a48a44b7",
+  "skipped": []
+}

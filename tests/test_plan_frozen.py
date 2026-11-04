@@ -1,0 +1,111 @@
+"""The lab web-1 plan, frozen as a knight-plan/1 document beside the public key that checks its scope signature.
+
+The fixture is the plan `plan.make` returns for the lab scope after one nmap top100 scan of the lab target, signed
+the way tests/test_plan.py `signed` signs it, with each candidate's exec_sha256 held at sixty-four `e` characters as
+`test_the_lab_plan_hash_is_pinned` holds it. So its sha256 is PINNED_LAB_PLAN and it records exec_sha256, which
+`check` needs. `recorded.gate_preflight` is left out: it is outside the plan hash and `check` does not read it. The
+private key that signed the scope lived only in the writer test's temporary folder. The readers hand the document to
+`plan.check` with the public key and nothing else: no OPA, no audit chain and no plan file, since the command line
+refuses a plaintext plan.
+
+The re-freeze rule: the fixture is regenerated only in a commit whose message says why, and that commit leaves
+`candidates`, `selected` and `skipped` equal to FROZEN_KEYS, FROZEN_SELECTED and FROZEN_SKIPPED below, which the writer
+asserts before it writes. To regenerate, run `test_the_frozen_fixture_can_be_regenerated` alone with
+KNIGHT_PARITY_WRITE=1 and CI unset, review the diff, then run this file again without the variable. Nobody edits
+either file by hand.
+"""
+
+import copy
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+from opabin import needs_opa
+from parity import WRITE
+
+from knight import binding, plan
+from test_plan import PINNED_LAB_PLAN, home, keys, scan, signed  # noqa: F401 - fixtures
+
+FOLDER = Path(__file__).resolve().parent / "fixtures" / "plan"
+FIXTURE = FOLDER / "web-1-lab-v1.json"
+PUB = FOLDER / "web-1-lab-v1.pub"
+FROZEN_KEYS = ["scout/naabu/top1000/juice-shop.lab.test", "web/scrapling/http/juice-shop.lab.test/3000"]
+FROZEN_SELECTED = "scout/naabu/top1000/juice-shop.lab.test"
+FROZEN_SKIPPED: list[dict[str, str]] = []
+
+
+def frozen() -> dict[str, Any]:
+    return json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+
+def write_fixture(doc: dict[str, Any], pub: bytes) -> None:
+    """Write the frozen pair, only with KNIGHT_PARITY_WRITE=1 and CI unset, and only when the re-freeze rule holds."""
+    if os.environ.get(WRITE) != "1":
+        raise AssertionError(f"the frozen plan is written only with {WRITE}=1, so no test rewrites it by accident")
+    if "CI" in os.environ:
+        raise AssertionError(f"{WRITE}=1 is refused while CI is set: the frozen plan is rewritten on a developer's machine and its diff reviewed")
+    if ([c["key"] for c in doc["candidates"]], doc["selected"], doc["skipped"]) != (FROZEN_KEYS, FROZEN_SELECTED, FROZEN_SKIPPED):
+        raise AssertionError("a re-freeze must leave the candidates, selected and skipped as they were frozen")
+    text = json.dumps(doc, indent=2, sort_keys=True) + "\n"
+    if "PRIVATE" in text or "PRIVATE" in pub.decode("ascii"):
+        raise AssertionError("the frozen plan holds no private key")
+    FOLDER.mkdir(exist_ok=True)
+    FIXTURE.write_text(text, encoding="utf-8")
+    PUB.write_bytes(pub)
+
+
+@needs_opa
+def test_the_frozen_fixture_can_be_regenerated(home, tmp_path, keys, monkeypatch):
+    if os.environ.get(WRITE) != "1":
+        pytest.skip(f"writes the frozen plan only with {WRITE}=1 and CI unset")
+    if "CI" in os.environ:
+        raise AssertionError(f"{WRITE}=1 is refused while CI is set")
+    scan("top100")
+    monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: "e" * 64)
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    del doc["recorded"]["gate_preflight"]
+    assert doc["sha256"] == PINNED_LAB_PLAN
+    assert plan.check(doc, keys[1]) == []
+    text = json.dumps(doc)
+    assert str(tmp_path) not in text and str(Path.home()) not in text
+    write_fixture(doc, keys[1].read_bytes())
+
+
+def test_the_frozen_fixture_writer_refuses_while_ci_is_set(monkeypatch):
+    before = (FIXTURE.read_bytes(), PUB.read_bytes())
+    monkeypatch.setenv(WRITE, "1")
+    monkeypatch.setenv("CI", "true")
+    with pytest.raises(AssertionError, match="refused while CI is set"):
+        write_fixture(frozen(), PUB.read_bytes())
+    assert (FIXTURE.read_bytes(), PUB.read_bytes()) == before
+
+
+def test_the_frozen_web_1_plan_still_checks():
+    doc = frozen()
+    assert (doc["format"], doc["rules"]) == ("knight-plan/1", "web-1")
+    assert plan.check(doc, PUB) == []
+
+
+def test_the_frozen_plan_hash_is_the_pinned_lab_plan():
+    doc = frozen()
+    assert doc["sha256"] == PINNED_LAB_PLAN
+    assert plan._hash(plan._body(doc)) == PINNED_LAB_PLAN
+    assert "gate_preflight" not in doc["recorded"]
+    assert doc["recorded"]["exec_sha256"] == {key: "e" * 64 for key in FROZEN_KEYS}
+
+
+def test_the_frozen_plan_holds_the_candidates_it_was_frozen_with():
+    doc = frozen()
+    assert [c["key"] for c in doc["candidates"]] == FROZEN_KEYS
+    assert [c["rank"] for c in doc["candidates"]] == [1, 2]
+    assert doc["selected"] == FROZEN_SELECTED
+    assert doc["skipped"] == FROZEN_SKIPPED
+
+
+def test_a_changed_rank_in_a_copy_of_the_frozen_plan_fails_check():
+    doc = copy.deepcopy(frozen())
+    doc["candidates"][0]["rank"] = 2
+    problems = plan.check(doc, PUB)
+    assert any(p.startswith("rank 1 differs when recomputed in rank:") for p in problems), problems
