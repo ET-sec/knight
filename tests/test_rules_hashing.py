@@ -162,7 +162,7 @@ def undeclared_jobs(target, done, nodes, failed):
 
 
 def code_of(rule_set: rules.RuleSet) -> dict[str, object]:
-    return {field: getattr(rule_set, field) for field in ("jobs", "score", "weights", "cap_key") if getattr(rule_set, field) is not None}
+    return {field: getattr(rule_set, field) for field in ("jobs", "score", "advisor_filter", "weights", "cap_key") if getattr(rule_set, field) is not None}
 
 
 def test_every_registered_set_runs_only_code_it_hashes():
@@ -179,7 +179,7 @@ def test_every_registered_set_runs_only_code_it_hashes():
     assert {field: getattr(web, field) for field in entry} == entry and set(entry) == {f.name for f in dataclasses.fields(web)} - {"frozen"}
 
 
-@pytest.mark.parametrize("field", ["jobs", "score", "weights"])
+@pytest.mark.parametrize("field", ["jobs", "score", "advisor_filter", "weights"])
 def test_register_refuses_code_from_a_module_the_set_does_not_declare(monkeypatch, field):
     monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
     with pytest.raises(rules.RuleSetError, match=rf"^rule set 'stand-in-1' runs {__name__}\.undeclared_jobs as its {field}, from a module it does not declare, so no plan could hash it$"):

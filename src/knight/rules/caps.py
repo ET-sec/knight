@@ -1,22 +1,21 @@
 """A rule set's cap on how often a failed job is proposed again.
 
-A set that declares `failure_cap` and `cap_key` (rules/__init__.py) has its job rule wrapped by `capping`: a job whose
-failed jobs on the same target, grouped by the set's key, failed `failure_cap` times or more is dropped, with a
-skipped note naming the count, the causes and the cap. plan.compute holds the advisor's recorded proposals to the same
-cap with `capped_advisor`, after the ranking, with a note that names the proposal. Only the causes the target
+A set that declares `failure_cap` and `cap_key` (rules/__init__.py) applies the cap in its own module, which the plan's
+rules_sha256 covers: its job rule passes its jobs through `capped`, so a job whose failed jobs on the same target,
+grouped by the set's key, failed `failure_cap` times or more is dropped, with a skipped note naming the count, the
+causes and the cap; its advisor filter, which plan.compute calls after the ranking, holds the advisor's recorded
+proposals to the same cap with `capped_advisor`, with a note that names the proposal. Only the causes the target
 produced count: the tool's own exit and output the parser refused, the two the graph counts (graph.COUNTED_FAILURES).
 A failed job that names any other cause, or none, counts for nothing, so Docker's exits, Knight's output cap, a kill
 at Knight's timeout and a harness error never stop a job. web-1 declares no cap here: its crawl cap of two by origin is its own code (rules/web_1.py).
 
-Pure, like the rules it wraps: no clock, no files, no network.
+Pure, like the rules that call it: no clock, no files, no network.
 """
 
 from __future__ import annotations
 
 from collections.abc import Hashable
 from typing import Any, Callable
-
-from knight.rules.common import JobRule
 
 # The failure causes that count against a job; graph.COUNTED_FAILURES lists only these, and a test holds the two equal.
 COUNTED = ("tool_exit", "parser")
@@ -76,14 +75,3 @@ def capped_advisor(ranked: dict[str, Any], failed: list[dict[str, Any]], cap: in
     renumbered = [{**c, "rank": n} for n, c in enumerate(candidates, start=1)]
     skipped = sorted([*ranked["skipped"], *notes], key=lambda s: (s["entry"], s["why"]))
     return {**ranked, "candidates": renumbered, "skipped": skipped, "selected": renumbered[0]["key"] if renumbered else None}
-
-
-def capping(rule: JobRule, cap: int, cap_key: CapKey) -> JobRule:
-    """The job rule with the cap applied after it: its jobs past the cap dropped, their notes after its own."""
-
-    def capped_rule(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]], failed: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-        jobs, notes = rule(target, done, nodes, failed)
-        kept, more = capped(jobs, target, failed, cap, cap_key)
-        return kept, [*notes, *more]
-
-    return capped_rule

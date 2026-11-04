@@ -11,10 +11,13 @@ plan is always recomputed with web-1.
 
 Every piece of a set that can change a plan lives in a module the set declares, so its hash is in the plan's
 rules_sha256: each set's entry (every field but the frozen table) and its weights schema sit in its own module, the
-first it declares (web-1's is rules/web_1_set.py). `register` refuses an id already held, so no set can be replaced
-under a name a recorded plan names, and refuses a set that could run code no plan hashes. A set is never edited once
-it is frozen: a change to any module it declares fails tests/test_rules_hashing.py naming the module, and belongs in
-a new set with a new id.
+first it declares (web-1's is rules/web_1_set.py), and so does the code that applies a failure cap: a capped set's
+job rule applies its cap itself, and its advisor filter holds the advisor's proposals to it. plan.compute runs the job
+rule, the score and the advisor filter as the entry names them; this package runs none of a set's code and applies no
+cap. `register` refuses an id already held, so no set can be replaced under a name a recorded plan names, and refuses
+a set that could run code no plan hashes or that differs from its own module's entry. This package itself is in no
+plan's hash, so an edit to it is reviewed as code. A set is never edited once it is frozen: a change to any module it
+declares fails tests/test_rules_hashing.py naming the module, and belongs in a new set with a new id.
 """
 
 from __future__ import annotations
@@ -23,13 +26,16 @@ import sys
 from dataclasses import dataclass, fields
 from typing import Any, Callable
 
-from knight.rules import caps, web_1_set
+from knight.rules import web_1_set
 from knight.rules.caps import CapKey
 from knight.rules.common import JobRule, Score
 
 # A rule set's weights schema: the planner table the set reads, in canonical form, or PlanError. Unknown keys are
 # refused, never ignored.
 Weights = Callable[[Any], dict[str, Any]]
+# A rule set's advisor filter: called with the ranking and the failed jobs, after the ranking, it gives the ranking
+# with the advisor's proposals held to the set's own checks. web-1's passes the ranking through.
+AdvisorFilter = Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any]]
 
 
 class RuleSetError(Exception):
@@ -41,23 +47,20 @@ class RuleSet:
     id: str
     # The modules the set's rules read, its own first; none of them imports plan, graph, records or run.
     modules: tuple[str, ...]
+    # The job rule, its failure cap applied when the set declares one, and the score.
     jobs: JobRule
     score: Score
+    advisor_filter: AdvisorFilter
     weight_keys: frozenset[str]
     weights: Weights
     # Each declared module's SHA-256 when the set was frozen, by module name.
     frozen: dict[str, str]
     # How many times a job may fail, for a cause the target produced, before the set stops proposing it, and which
-    # failed jobs count together (rules/caps.py). Both or neither; a capped set declares knight.rules.caps and holds the
-    # number as FAILURE_CAP in its own module. web-1 sets neither, its crawl cap is its own code.
+    # failed jobs count together (rules/caps.py). Both or neither; a capped set declares knight.rules.caps, holds the
+    # number as FAILURE_CAP in its own module, and applies it there, in its job rule and its advisor filter. Here both
+    # are data register checks; nothing reads them to plan. web-1 sets neither, its crawl cap is its own code.
     failure_cap: int | None = None
     cap_key: CapKey | None = None
-
-    def job_rule(self) -> JobRule:
-        """The set's job rule, with its failure cap applied when it declares one."""
-        if self.failure_cap is None or self.cap_key is None:
-            return self.jobs
-        return caps.capping(self.jobs, self.failure_cap, self.cap_key)
 
 
 RULE_SETS: dict[str, RuleSet] = {}
@@ -71,8 +74,8 @@ def register(rule_set: RuleSet) -> None:
     """Hold a rule set under its id, or RuleSetError when it could run code no plan hashes.
 
     Refused: an id a set already holds; a failure cap without a key or below 1; a capped set that does not declare
-    knight.rules.caps, which applies the cap, and a set that declares it with no cap; a job rule, score, weights schema
-    or cap key from a module the set does not declare, or that is not the very object its module holds under its
+    knight.rules.caps, and a set that declares it with no cap; a job rule, score, advisor filter, weights schema or cap
+    key from a module the set does not declare, or that is not the very object its module holds under its
     name, such as a closure, a lambda or a function that claims another module or name; a cap number that FAILURE_CAP
     in the set's own module, the first it declares, does not hold; and a set that differs from the entry SET there.
     """
@@ -85,7 +88,7 @@ def register(rule_set: RuleSet) -> None:
         raise RuleSetError(f"rule set {rule_set.id!r} caps failures and does not declare knight.rules.caps, the code that applies the cap")
     if cap is None and "knight.rules.caps" in rule_set.modules:
         raise RuleSetError(f"rule set {rule_set.id!r} declares knight.rules.caps and sets no failure cap; a set that caps names its cap and key in its entry")
-    for field in ("jobs", "score", "weights", "cap_key"):
+    for field in ("jobs", "score", "advisor_filter", "weights", "cap_key"):
         code = getattr(rule_set, field)
         if code is None:
             continue
@@ -132,7 +135,7 @@ register(
             "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
             "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
             "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
-            "knight.rules.web_1_set": "baa0232dc167dd93e5c7733c03c43b46161a8e7680d00b970c4fd8f3d0735270",
+            "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
         },
     )
 )

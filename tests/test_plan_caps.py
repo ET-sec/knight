@@ -3,16 +3,18 @@
 The catalog holds no fuzz class, so the capped job here comes from a stand-in set registered inside each test and
 never shipped: web-1's rules plus one job in lane `re` with a made-up tool, a cap of two, failures grouped by lane,
 tool and target with the inputs ignored. The stand-in declares this file as its own module, where register reads its
-cap number, and declares knight.rules.caps, which applies the cap. Everything runs through `plan.compute` on the frozen
-lab plan's recorded inputs, which is pure, so no gate, chain or container is needed.
+entry and cap number and where its job rule and advisor filter apply the cap with knight.rules.caps, which it declares.
+Everything runs through `plan.compute` on the frozen lab plan's recorded inputs, which is pure, so no gate, chain or
+container is needed.
 """
 
+import ast
 import copy
 import dataclasses
 
 import pytest
 from test_plan_frozen import frozen
-from test_rules_hashing import own_entry
+from test_rules_hashing import SRC, own_entry
 
 from knight import graph, plan, rules
 from knight.rules import caps, web_1
@@ -41,6 +43,22 @@ def by_lane_tool(job):
     return (job["lane"], job["tool"])
 
 
+# The stand-in's cap key; register_stand_in sets it with the cap.
+CAP_KEY = by_lane_tool_target
+
+
+def capped_fuzz_jobs(target, done, nodes, failed):
+    """The stand-in's job rule: fuzz_jobs with the cap applied after it, as a capped set's own module applies it."""
+    jobs, notes = fuzz_jobs(target, done, nodes, failed)
+    kept, more = caps.capped(jobs, target, failed, FAILURE_CAP, CAP_KEY)
+    return kept, [*notes, *more]
+
+
+def capped_advisor_filter(ranked, failed):
+    """The stand-in's advisor filter: the advisor's proposals held to the same cap, after the ranking."""
+    return caps.capped_advisor(ranked, failed, FAILURE_CAP, CAP_KEY)
+
+
 def stand_in_modules() -> tuple[str, ...]:
     """This file first, as the set's own module, then the cap's code and web-1's modules."""
     return (__name__, "knight.rules.caps", *rules.get("web-1").modules)
@@ -50,7 +68,8 @@ def register_stand_in(monkeypatch, cap: int = 2, key=by_lane_tool_target) -> rul
     """Register the stand-in with this cap and key, its cap number and entry written in this file, its own module."""
     monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
     monkeypatch.setitem(globals(), "FAILURE_CAP", cap)
-    stand_in = own_entry(monkeypatch, dataclasses.replace(rules.get("web-1"), id=STAND_IN, modules=stand_in_modules(), jobs=fuzz_jobs, failure_cap=cap, cap_key=key))
+    monkeypatch.setitem(globals(), "CAP_KEY", key)
+    stand_in = own_entry(monkeypatch, dataclasses.replace(rules.get("web-1"), id=STAND_IN, modules=stand_in_modules(), jobs=capped_fuzz_jobs, advisor_filter=capped_advisor_filter, failure_cap=cap, cap_key=key))
     rules.register(stand_in)
     return stand_in
 
@@ -191,13 +210,36 @@ def test_an_advisor_proposal_is_not_planned_past_the_failure_cap(monkeypatch):
 
 
 def test_the_cap_notes_come_after_the_rules_own_notes(monkeypatch):
-    # plan.compute sorts the skipped list, so the capped rule is called directly to pin the order it gives.
+    # plan.compute sorts the skipped list, so the stand-in's capped job rule is called directly to pin the order it gives.
     stand_in = register_stand_in(monkeypatch)
     rec = recorded([])
     crawl = failure(lane="web", tool="scrapling", failures=2, inputs={"max_pages": 50, "port": 3000, "scheme": "http"})
-    jobs, notes = stand_in.job_rule()(TARGET, rec["done"], rec["graph"]["nodes"], [crawl, failure(failures=2)])
+    jobs, notes = stand_in.jobs(TARGET, rec["done"], rec["graph"]["nodes"], [crawl, failure(failures=2)])
     assert not [j for j in jobs if j["lane"] in ("re", "web")]
     assert notes == [
         {"entry": TARGET, "why": "the crawl of http port 3000 failed 2 times (the crawler exited with an error), so no rule plans it again; run it by hand to retry"},
         {"entry": TARGET, "why": "re/fuzzer-x/deep failed 2 times (tool_exit), at the cap of 2 this rule set sets, so no rule plans it again; run it by hand to retry"},
     ]
+
+
+def test_an_edit_to_the_registry_package_cannot_lift_a_cap(monkeypatch):
+    # A capped set applies its cap in its own module, which the plan's rules_sha256 covers: its job rule and its advisor
+    # filter read the cap number there. The registry holds the cap as data and runs none of it, so an edit there, to a
+    # registered set's cap or to RuleSet's code, plans the same.
+    stand_in = register_stand_in(monkeypatch)
+    two = [failure(inputs={"depth": 3}), failure(inputs={"depth": 5}, causes=("parser",))]
+    rec = recorded(two) | {"advisor_proposals": [proposal()]}
+    capped = plan.compute(rec, STAND_IN)
+    assert fuzz_keys(capped) == [] and len(capped["skipped"]) == 2
+    monkeypatch.setitem(rules.RULE_SETS, STAND_IN, dataclasses.replace(stand_in, failure_cap=99))
+    monkeypatch.setattr(rules.RuleSet, "job_rule", lambda self: self.jobs, raising=False)
+    assert plan.compute(rec, STAND_IN) == capped
+    # Neither the registry nor the planner, which no plan hashes, imports or names the code that applies a cap. A
+    # local called `capped` (plan._advisor_replay holds one) is not that code, so a bare `capped` counts only when
+    # imported.
+    for path in (SRC / "rules" / "__init__.py", SRC / "plan.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        names = {n.attr if isinstance(n, ast.Attribute) else n.id for n in ast.walk(tree) if isinstance(n, (ast.Attribute, ast.Name))}
+        imported = {x for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names for x in (a.name, a.asname)}
+        assert names & {"caps", "capped_advisor", "capping"} == set(), path
+        assert imported & {"caps", "capped", "capped_advisor", "capping"} == set(), path

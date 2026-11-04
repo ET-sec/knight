@@ -77,7 +77,7 @@ from cryptography.exceptions import InvalidSignature
 from knight import audit, authorize, binding, decision, gate, graph, opa, paths, profile, records, scope
 from knight import rules as rulesets
 from knight.gate import repo_root
-from knight.rules import caps, common, hashing, web_1
+from knight.rules import common, hashing, web_1
 from knight.rules.common import CONTEXT, PlanError, _hash
 
 # The format `make` writes. A knight-plan/2 plan records the SHA-256 of each module its rule set declares
@@ -213,11 +213,9 @@ def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str
             failed = recorded.get("failed") or []
             hashes = recorded.get("exec_sha256")
             failed = failed if isinstance(failed, list) else []
-            ranked = common._rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [], failed, hashes if isinstance(hashes, dict) else {}, jobs=rule_set.job_rule(), score=rule_set.score)
-            if rule_set.failure_cap is not None and rule_set.cap_key is not None:
-                # The advisor's proposals are held to the set's cap too, as its job rule is.
-                ranked = caps.capped_advisor(ranked, failed, rule_set.failure_cap, rule_set.cap_key)
-            return ranked
+            ranked = common._rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [], failed, hashes if isinstance(hashes, dict) else {}, jobs=rule_set.jobs, score=rule_set.score)
+            # The set's own module holds the advisor's proposals to its checks, such as a failure cap its job rule applies.
+            return rule_set.advisor_filter(ranked, failed)
     except graph.GraphError as exc:
         # A scope entry the graph cannot put in canonical form, such as a non-ASCII name.
         raise PlanError(str(exc)) from exc
