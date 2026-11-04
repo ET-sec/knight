@@ -51,6 +51,29 @@ rules:
           - pattern: yaml.unsafe_load_all(...)
           - pattern: yaml.full_load(...)
           - pattern: yaml.full_load_all(...)
+          # A loader built by hand and driven with get_single_data or get_data reads the same tags as yaml.load with
+          # it, so building one from an unsafe class, or from a class in the same file that subclasses one, is caught.
+          - pattern: yaml.Loader(...)
+          - pattern: yaml.UnsafeLoader(...)
+          - pattern: yaml.FullLoader(...)
+          - pattern: yaml.CLoader(...)
+          - pattern: yaml.CUnsafeLoader(...)
+          - pattern: yaml.CFullLoader(...)
+          - patterns:
+              - pattern-inside: |
+                  class $LOADER(..., $BASE, ...):
+                    ...
+                  ...
+              - pattern: $LOADER(...)
+              - metavariable-pattern:
+                  metavariable: $BASE
+                  pattern-either:
+                    - pattern: yaml.Loader
+                    - pattern: yaml.UnsafeLoader
+                    - pattern: yaml.FullLoader
+                    - pattern: yaml.CLoader
+                    - pattern: yaml.CUnsafeLoader
+                    - pattern: yaml.CFullLoader
       - pattern-not: pickle.dump(...)
       - pattern-not: pickle.dumps(...)
       - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)

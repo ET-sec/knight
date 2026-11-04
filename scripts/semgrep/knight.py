@@ -53,6 +53,38 @@ yaml.unsafe_load(text)
 yaml.safe_load(text)
 # ok: knight.unsafe-load
 yaml.load(text, Loader=yaml.SafeLoader)
+# ruleid: knight.unsafe-load
+yaml.Loader(text).get_single_data()
+# ruleid: knight.unsafe-load
+yaml.UnsafeLoader(text)
+# ruleid: knight.unsafe-load
+yaml.FullLoader(text)
+# ruleid: knight.unsafe-load
+yaml.CLoader(text)
+# ruleid: knight.unsafe-load
+yaml.CUnsafeLoader(text)
+# ruleid: knight.unsafe-load
+yaml.CFullLoader(text)
+
+
+class _PlainLoader(yaml.Loader):
+    pass
+
+
+class _FastLoader(yaml.CFullLoader):
+    pass
+
+
+class _Loader(yaml.SafeLoader):
+    pass
+
+
+# ruleid: knight.unsafe-load
+_PlainLoader(text).get_single_data()
+# ruleid: knight.unsafe-load
+_FastLoader(text)
+# ok: knight.unsafe-load
+_Loader(text).get_single_data()
 
 with tarfile.open("tool.tar") as tar:
     # ruleid: knight.archive-extract
