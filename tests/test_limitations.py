@@ -911,6 +911,43 @@ def test_the_callback_docs_say_what_the_command_prints_and_never_prints() -> Non
         assert phrase in note, phrase
 
 
+def test_the_dead_mans_switch_grace_floor_is_its_period_retry_and_timeout_together() -> None:
+    """After one lost ping the receiver hears nothing for up to the period, the wait
+    before the retry and the retry's send, so the least grace that lets one lost ping pass is PING_SECONDS +
+    RETRY_SECONDS + TIMEOUT_SECONDS. LIMITATIONS, the deadman docstring and the RETRY_SECONDS comment state that sum,
+    each value in LIMITATIONS carries its fact marker, and the markers match the constants the facts come from."""
+    from knight import deadman
+
+    text = (ROOT / "LIMITATIONS.md").read_text()
+    today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+    facts = {"deadman_ping_seconds": deadman.PING_SECONDS, "deadman_retry_seconds": deadman.RETRY_SECONDS,
+             "deadman_timeout_seconds": deadman.TIMEOUT_SECONDS}
+    for name, value in facts.items():
+        written = re.findall(rf"(\d+)<!--fact:{name}-->", today)
+        assert written and {float(w) for w in written} == {value}, (name, written)
+    floor = f"{sum(facts.values()):g}"
+    assert f"its grace must be at least {floor} seconds" in today
+    assert "90 seconds is recommended" in today
+    source = " ".join((ROOT / "src" / "knight" / "deadman.py").read_text().replace("#", " ").split())
+    assert f"`PING_SECONDS + RETRY_SECONDS + TIMEOUT_SECONDS`, {floor} seconds" in source
+    assert f"PING_SECONDS + RETRY_SECONDS + TIMEOUT_SECONDS, {floor} seconds, the least grace" in source
+    for wrong in ("shorter than two", "under 120 seconds", "one lost ping never reads as silence"):
+        assert wrong not in source, wrong
+
+
+def test_a_known_gaps_row_says_the_pinned_trust_files_must_be_regular_files() -> None:
+    """The hardened read (trust._read): a link in a
+    pinned file's place is refused with a named error and stops what reads the file, and only the last name in the
+    path is checked, so the SHA-256 pin stays the control."""
+    gap, effect, closed = _row_with(_gap_rows(), "must be regular files")
+    for phrase in ("`config/authorization/`", "no link followed", "named error", "owner's proof", "DNS over HTTPS",
+                   "dead man's switch", "linked folder above the file is still followed", "SHA-256 pin"):
+        assert phrase in effect, phrase
+    assert closed.startswith("Accepted")
+    doc = " ".join((ROOT / "src" / "knight" / "trust.py").read_text().split())
+    assert "O_NOFOLLOW guards the last name only: a linked parent folder is still followed" in doc
+
+
 def test_known_gaps_names_the_observability_limits() -> None:
     """The knightd section says what the in-flight record and the dead man's switch do, and a
     Known gaps row says each thing the pull request leaves open. Nothing names a receiver service or claims an alert

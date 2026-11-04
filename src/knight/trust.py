@@ -75,6 +75,10 @@ def verified(name: str, where: Path | None = None) -> bytes:
 
 
 def _read(path: Path) -> bytes:
+    """The bytes of the pinned file at `path`, or TrustError naming the path: a regular file of at most MAX_BYTES,
+    opened with OPEN_FLAGS, so a FIFO or a device is refused at once and a link in the file's place is refused.
+    O_NOFOLLOW guards the last name only: a linked parent folder is still followed, and the SHA-256 pin `verified`
+    checks on these bytes stays the control on what is read."""
     try:
         fd = os.open(path, OPEN_FLAGS)
     except OSError as exc:

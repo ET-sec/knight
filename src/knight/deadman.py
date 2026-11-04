@@ -1,9 +1,11 @@
 """knightd's dead man's switch: a fixed ping to a receiver the owner runs, every `PING_SECONDS` while a call is unfinished.
 
 The receiver is a service outside Knight that expects a ping every `PING_SECONDS` (the fact `deadman_ping_seconds`)
-and alerts the owner when none has come for a grace longer than one period and shorter than two. A killed knightd,
-and one whose loop is stuck, whose queue read fails or whose pump thread has died, sends nothing, so the receiver
-alerts. Those are the only faults the switch sees: a knightd whose loop, queue read and pump thread still work keeps
+and alerts the owner when none has come for its grace. After one lost ping the receiver can hear nothing for up to
+`PING_SECONDS + RETRY_SECONDS + TIMEOUT_SECONDS`, 75 seconds: the period, the wait before the retry, and the retry's
+own send. So the grace must be at least that for one lost ping to pass without an alert, and 90 seconds is
+recommended, which leaves room for knightd's poll. A killed knightd, and one whose loop is stuck, whose queue read
+fails or whose pump thread has died, sends nothing, so the receiver alerts. Those are the only faults the switch sees: a knightd whose loop, queue read and pump thread still work keeps
 pinging while anything else in it is stuck, a batch thread or a call that never ends included.
 
 The receiver file, `$KNIGHT_HOME/alerts.toml` (`path`), is the one place its address lives. It is never taken from an
@@ -24,7 +26,7 @@ state is not known (cli._switch_state). Neither the state, a warning nor a `Rece
 that pass's queue read answered and the pump thread is alive. On a pass with both, a ping goes out when none has gone
 out yet or `PING_SECONDS` have passed since the start of the last one the receiver took, so the first goes at once.
 A ping that failed is tried again `RETRY_SECONDS` after it began, and so on until one is taken, so one lost ping never
-leaves the receiver silent past its grace. The body is the fixed bytes `ALIVE`; it names no engagement, call, target
+leaves the receiver silent past a grace of at least the floor above. The body is the fixed bytes `ALIVE`; it names no engagement, call, target
 or count. When `active` turns false on a healthy pass after a ping went out and `end_url` is set, one ping with the
 fixed body `END` goes there, tried once more `RETRY_SECONDS` after it began when it fails, and the switch starts over;
 with no `end_url` nothing is sent and the receiver alerts after the run. An unhealthy pass sends nothing at all.
@@ -69,9 +71,9 @@ from knight import paths, trust
 # The ping's period and each send's network timeout, in seconds.
 PING_SECONDS: float = 60
 TIMEOUT_SECONDS: float = 5
-# How long after a failed send's start the next one is tried, in seconds: under the receiver's grace (over 60 and under
-# 120 seconds) less the period, so one lost ping never reads as silence, and over TIMEOUT_SECONDS, so the failed send
-# has ended.
+# How long after a failed send's start the next one is tried, in seconds: over TIMEOUT_SECONDS, so the failed send has
+# ended. One lost ping then leaves the receiver silent for at most PING_SECONDS + RETRY_SECONDS + TIMEOUT_SECONDS, 75
+# seconds, the least grace a receiver must allow for one lost ping to pass without an alert; 90 is recommended.
 RETRY_SECONDS: float = 10
 FILE = "alerts.toml"
 MAX_BYTES = 4096
