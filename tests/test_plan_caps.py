@@ -243,3 +243,19 @@ def test_an_edit_to_the_registry_package_cannot_lift_a_cap(monkeypatch):
         imported = {x for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names for x in (a.name, a.asname)}
         assert names & {"caps", "capped_advisor", "capping"} == set(), path
         assert imported & {"caps", "capped", "capped_advisor", "capping"} == set(), path
+
+
+def test_capped_advisor_numbers_the_ranks_again_and_selects_the_first_candidate_left():
+    # The lab plan ranks no advisor candidate first, so capped_advisor is called directly: the first candidate, an
+    # advisor proposal at the cap, is dropped, and the rule candidate behind it becomes rank 1 and the selected key.
+    adv = {"rank": 1, "origin": "advisor", "proposal": 1, "lane": "re", "tool": "fuzzer-x", "profile": None, "key": f"{FUZZ}/{TARGET}/a", "target": TARGET, "inputs": {"depth": 7}}
+    rule = {"rank": 2, "origin": "rule", "lane": "web", "tool": "scrapling", "profile": "fetch", "key": f"web/scrapling/http/{TARGET}/b", "target": TARGET, "inputs": {}}
+    ranked = {"candidates": [adv, rule], "skipped": [], "selected": adv["key"]}
+    out = caps.capped_advisor(ranked, [failure(failures=2)], 2, by_lane_tool_target)
+    assert out["candidates"] == [{**rule, "rank": 1}]
+    assert out["selected"] == rule["key"]
+    why = "re/fuzzer-x/deep failed 2 times (tool_exit), at the cap of 2 this rule set sets, so no rule plans it again; run it by hand to retry"
+    assert out["skipped"] == [{"entry": TARGET, "why": f"advisor proposal 1: {why}"}]
+    # With every candidate dropped, nothing is selected.
+    alone = caps.capped_advisor({"candidates": [adv], "skipped": [], "selected": adv["key"]}, [failure(failures=2)], 2, by_lane_tool_target)
+    assert (alone["candidates"], alone["selected"]) == ([], None)
