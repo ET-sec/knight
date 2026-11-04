@@ -909,10 +909,11 @@ def _execute(
         return refuse([str(exc)], cls=failure.INFRA_FATAL)
     # Before the start, the chain names the tools in force as run.execute records them (GA-305a). A lookup runs only
     # Knight's own images, and its entry names the same lock hash and tools, so a call after it at that lock writes none.
+    # Tools Knight cannot name (ToolSetError) leave the lookup to go on with no entry, since it runs none of them.
     try:
         supply.record_tool_set(call["engagement"])
-    except supply.ToolSetError as exc:
-        return refuse([str(exc)], cls=failure.of_error(exc, failure.INFRA_FATAL))
+    except supply.ToolSetError:
+        pass
     except (audit.AuditError, UnicodeDecodeError) as exc:
         return refuse([f"the audit chain cannot take the tool set, so no lookup runs: {exc}"], "failed", cls=failure.of_error(exc, failure.POLICY))
 

@@ -1405,12 +1405,17 @@ def _execute(
         if not_installed is not None:
             return refuse([not_installed], failure.OPERATOR if not_installed.startswith(f"{supply.NOT_INSTALLED}: ") else failure.POLICY)
         # Before any claim or spend, the chain names the tools in force when its last `tool_set` names another lock hash
-        # (GA-305a). Tools Knight cannot name are its own state, infra_fatal, which no run credential counts; a chain
-        # that cannot take the entry refuses as the chain's other checks do, and a lock that stayed held carries its class.
+        # or image id (GA-305a). Tools Knight cannot name are its own state, infra_fatal, which no run credential counts,
+        # and refuse only a call that runs a third-party image, its own or the resolver's: a call on Knight's own images
+        # goes on with no entry. A chain that cannot take the entry refuses as the chain's other
+        # checks do, and a lock that stayed held carries its class.
+        third_party = supply.locked_build(bound["image"]) or bool(
+            resolve_image and bound["resolver"] is not None and supply.locked_build(bound["resolver"]["image"]))
         try:
             supply.record_tool_set(call["engagement"])
         except supply.ToolSetError as exc:
-            return refuse([str(exc)], failure.of_error(exc, failure.INFRA_FATAL))
+            if third_party:
+                return refuse([str(exc)], failure.of_error(exc, failure.INFRA_FATAL))
         except (audit.AuditError, UnicodeDecodeError) as exc:
             return refuse([f"the audit chain cannot take the tool set, so no call runs: {exc}"], failure.of_error(exc, failure.POLICY))
         # The call's budget before its commit starts now, the builds done: every step from here to the commit waits

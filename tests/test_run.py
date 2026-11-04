@@ -6480,3 +6480,33 @@ def test_a_call_waits_while_knight_tools_install_runs(verified, home, docker):
     assert seen == [([], [])]
     assert result.status == "done", result.reasons
 
+
+@needs_opa
+def test_tools_knight_cannot_name_refuse_only_a_call_that_runs_a_third_party_image(verified, home, docker, monkeypatch):
+    # When the tools in force cannot be named (here a tools chain that does not verify), a call on
+    # Knight's own images goes on with no tool_set entry: a replay on the approved address runs the replay image alone,
+    # with no resolver. A call that runs a third-party image still refuses as Knight's own state, before any container:
+    # a scan with nmap, and a replay on the lab name, which nmap's image resolves.
+    body = zap_report(("GET", "/ftp")).replace(b"http://juice-shop.lab.test:3000", b"http://172.18.0.2:3000")
+    (ftp,) = zap_findings(verified, docker, monkeypatch, body)
+    docker.stdout = zap_report(("GET", "/rest"))
+    assert run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2]).status == "done"
+    (named,) = [f for f in findings.collect("lab-001") if f["location"]["host"] == "juice-shop.lab.test"]
+    head = run.supply.consent(at_terminal=True, confirm=lambda _: False, accept_lock=None, show=lambda _: None)
+    chain = run.supply.tools_chain()
+    chain.write_text(chain.read_text(encoding="utf-8").replace(head["hash"], "0" * 64), encoding="utf-8")
+    with pytest.raises(run.supply.ToolSetError):
+        run.supply.tool_set()
+    sets = [e for e in audit.entries("lab-001") if e["kind"] == run.supply.TOOL_SET]
+    # The example scope names the lab host; the gate's answer for its address is given, as for a lab address above.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    docker.stdout = replies(findings.request_bytes("GET", "/ftp", "172.18.0.2:3000")[1])
+    result = replay(verified, docker, ftp["id"], target="172.18.0.2")
+    assert result.status == "done", result.reasons
+    assert [e for e in audit.entries("lab-001") if e["kind"] == run.supply.TOOL_SET] == sets
+    before = len(docker.calls)
+    for go in (lambda: run.execute(dict(SCAN, run_id="r9", target="172.18.0.2"), verified[0], verified[2]),
+               lambda: replay(verified, docker, named["id"], run_id="v2")):
+        result = go()
+        assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL, (result.status, result.reasons)
+        assert "tools chain" in result.reasons[0] and len(docker.calls) == before

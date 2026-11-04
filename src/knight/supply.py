@@ -1992,6 +1992,16 @@ ID_MOVED = "image_id_moved"
 BUILD_REF = re.compile(r"build:(?P<folder>[a-z0-9_-]+)@(?P<context>[0-9a-f]{64})")
 
 
+def locked_build(bound: str, root: Path | None = None) -> bool:
+    """Whether the image `bound` names, as exec_sha256 names it (`build:<folder>@<context>`), is built from a folder
+    that carries a tool.lock: a third-party tool's image, which only knight tools install builds."""
+    found = BUILD_REF.fullmatch(bound)
+    if found is None:
+        return False
+    committed = _repo(root) / found.group("folder") / LOCK
+    return committed.is_symlink() or committed.exists()
+
+
 def installed_refusal(bound: str, image_id: str | None, root: Path | None = None) -> str | None:
     """Why a call must not run on the image `bound` names (as exec_sha256 names it, `build:<folder>@<context>`), given
     `image_id`, the id the daemon gives that image now; None when the call may run.
@@ -2000,12 +2010,9 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
     NOT_INSTALLED when the manifest holds no row for the folder at that context, or cannot be read, and with ID_MOVED
     when the row's image id is not `image_id`; both name knight tools install."""
     found = BUILD_REF.fullmatch(bound)
-    if found is None:
+    if found is None or not locked_build(bound, root):
         return None
     folder, context = found.group("folder"), found.group("context")
-    committed = _repo(root) / folder / LOCK
-    if not (committed.is_symlink() or committed.exists()):
-        return None
     shown = f"build folder {folder} at {context[:12]}"
     try:
         rows = manifest()
@@ -2029,7 +2036,9 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
 # Each engagement's audit chain names the tools in force when its calls ran: a `tool_set` entry, written by
 # `record_tool_set` through audit.append before a call's claim or spend (run._execute) and before a lookup's start
 # (osint._execute), whenever the chain's last `tool_set` names another lock hash or another image id for any tool, or
-# there is none. Its data is
+# there is none. When the tools in force cannot be named (ToolSetError: a machine lock, manifest or tools chain Knight
+# cannot read), only a call that runs a third-party image refuses (`locked_build`); a lookup and a call on Knight's own
+# images go on with no entry. Its data is
 # `tool_set`: the lock hash, each third-party tool's version, lock entry hash and installed image id, and the tools
 # chain's head. It names no target, address or path, and changes no fact a plan rests on (decision.NO_FACT).
 

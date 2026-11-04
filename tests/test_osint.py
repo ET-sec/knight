@@ -2794,3 +2794,16 @@ def test_a_lookup_records_the_tool_set_before_its_start(signed, box):
     assert "example.com" not in json.dumps(data) and PUBLIC not in json.dumps(data)
     assert go(box, call(run_id="r2"), verified(signed)).status == "done"
     assert [e["kind"] for e in audit.read("lab-001")].count(supply.TOOL_SET) == 1
+
+
+@needs_opa
+def test_a_lookup_goes_on_when_the_tools_in_force_cannot_be_named(signed, box):
+    # A lookup runs only Knight's own images, so a tools chain that does not verify leaves it to go
+    # on with no tool_set entry.
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    paths.replace_private(paths.private_dir(supply.tools_chain().parent) / supply.TOOLS_CHAIN, b"not a chain\n")
+    with pytest.raises(supply.ToolSetError):
+        supply.tool_set()
+    result = go(box, call(), verified(signed))
+    assert result.status == "done", result.reasons
+    assert entries(supply.TOOL_SET) == []
