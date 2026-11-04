@@ -197,6 +197,49 @@ def test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission(
     assert set(starts.ids()) == {r.call_id for r in rows if r.state == "done"}
 
 
+def test_a_call_whose_lease_waits_while_the_pump_sees_a_pause_goes_back_to_queued_and_never_starts(monkeypatch, signed):
+    """A worker asks the hold before it picks its next call. The lease that follows goes through the commit thread,
+    and the scheduler then records its tick through it too, so on a loaded machine a pause can land and be seen by
+    the pump while one worker still waits on them. Here the second call's lease waits until another worker has found
+    the engagement held. That call then goes back to queued with its one lease and never starts, so no call starts
+    after the pump has seen the pause."""
+    starts = stub(monkeypatch, Starts(blocked=("a.lab.test",)))
+    events: list[tuple[str, str, float]] = []
+    entered, opened = threading.Event(), threading.Event()
+    with kf.running() as daemon:
+        daemon.pump.on_event = lambda kind, subject, at: events.append((kind, subject, at))
+        real_lease = daemon.commit.lease
+
+        def lease(call_id: str) -> bool:
+            if by_id(stored())[call_id].idx == 1:
+                entered.set()
+                assert opened.wait(30), "the test never let the lease go on"
+            return real_lease(call_id)
+
+        monkeypatch.setattr(daemon.commit, "lease", lease)
+        batch = [call("a.lab.test", rank=1), call("b.lab.test", rank=2), call("c.lab.test", rank=3)]
+        admitted = submitted(signed, batch, workers=2)["admitted"]
+        wait_for(lambda: entered.is_set() and starts.in_flight() == [admitted[0]], what="a running and b's lease waiting")
+        assert not events or all(kind != "held" for kind, _, _ in events)
+        assert _operator("pause")["refused"] == []
+        # a ends, and its worker finds the engagement held before it asks for another call.
+        starts.release.set()
+        wait_for(lambda: any(kind == "held" for kind, _, _ in events), what="the pump to see the pause")
+        seen = next(at for kind, _, at in events if kind == "held")
+        opened.set()
+        wait_for(lambda: by_id(stored())[admitted[1]].lease_count == 1 and settled(daemon)(),
+                 what="b leased and then settled")
+        assert starts.ids() == [admitted[0]], "a call leased while the pause landed started after the pump saw it"
+        with starts.lock:
+            assert [at - seen for at, _, _ in starts.seen if at > seen] == []
+        rows = by_id(stored())
+        assert rows[admitted[0]].state == "done"
+        b, c = rows[admitted[1]], rows[admitted[2]]
+        assert (b.state, b.lease_count) == ("queued", 1) and b.payload is not None
+        assert (c.state, c.lease_count) == ("queued", 0) and c.payload is not None
+        assert daemon.holds.held(ENG)
+
+
 def test_knightd_runs_a_submission_in_rank_order_under_its_queue_ids(monkeypatch, signed):
     starts = stub(monkeypatch, Starts())
     batch = [call("a.lab.test"), call("b.lab.test", rank=3), call("c.lab.test", rank=1), call("d.lab.test"),

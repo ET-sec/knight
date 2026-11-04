@@ -32,13 +32,16 @@ target slots stay as the backstop behind the scheduler's. It hands the dispatche
   waits on the pump's stop event `HOLD_SECONDS` at a time, so a worker sees a pause before its next call and a
   continue within `HOLD_SECONDS`. It returns False once knightd is stopping, or once the engagement is halted or
   closed, and the worker takes no more calls.
-  Asked again by a call that waited for its target's slot (dispatch.py), it never waits: it says stop while the
-  engagement is held or knightd is stopping, and the dispatcher hands that call back not run.
+  Asked again by every taken call once it holds its target's slot, just before it starts (dispatch.py), it never
+  waits: it says stop while the engagement is held or knightd is stopping, and the dispatcher hands that call back
+  not run. So a pause that lands while a worker leases its call, which goes through the commit thread and then the
+  scheduler's tick, both slow on a loaded machine, still stops that call.
 - `on_take`: leases the row through the commit service before the call's stops are read.
 - `on_result`: finishes the row in the state its result names (done, failed, halted or refused), which drops its
   call document. A call handed back (`dispatch.HeldBack`) is put back to queued instead, with its document, so a
-  pause or a stop that lands while a call waits for its slot never starts it and never finishes it as refused. Either
-  way the scheduler frees the call's slot (`finished`); a call handed back runs in the submission's next batch.
+  pause or a stop that lands after a call is taken and before it starts never starts it and never finishes it as
+  refused. Either way the scheduler frees the call's slot (`finished`); a call handed back runs in the submission's
+  next batch.
 - `pick`: asks the scheduler for the submission's next call (`Scheduler.pick_for`), giving up while the engagement is
   held or knightd is stopping. An assignment that arrives as a hold lands goes back to the scheduler, and the worker
   waits as `hold` waits; a halt, a close or a stop ends it. When the batch returns, every call the scheduler handed
@@ -101,6 +104,8 @@ import dataclasses
 import json
 import sys
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -156,6 +161,11 @@ class Pump:
         self._pausing: set[tuple[str, str]] = set()
         # The engagement of each submission whose batch is under way in `run_submission`.
         self._live: dict[str, str] = {}
+        # Told, when set, of what the batches saw, each with time.monotonic() read once they saw it: ("held",
+        # engagement) each time a batch's check finds its engagement held, ("taken", call id) once a call's row is
+        # leased and the scheduler counts it taken, and ("go", call id) each time the hold, asked again by a taken
+        # call, lets it go on to its start. Tests set it; knightd sets none.
+        self.on_event: Callable[[str, str, float], None] | None = None
 
     @property
     def running(self) -> str | None:
@@ -175,6 +185,10 @@ class Pump:
 
     def _warn(self, why: str) -> None:
         print(f"knightd: warning: {t(why)}", file=sys.stderr)
+
+    def _event(self, kind: str, subject: str) -> None:
+        if self.on_event is not None:
+            self.on_event(kind, subject, time.monotonic())
 
     def _unwritten(self, engagement: str, why: str) -> None:
         """The scheduler could not record a decision of `engagement`'s: hold it and say so. Called under the
@@ -359,7 +373,10 @@ class Pump:
         paused_here: list[str] = []
 
         def held() -> bool:
-            return self.held(sub.engagement) or self._paused_beside(sub.engagement, sub.sub_id)
+            if self.held(sub.engagement) or self._paused_beside(sub.engagement, sub.sub_id):
+                self._event("held", sub.engagement)
+                return True
+            return False
 
         def stopped() -> bool:
             return self._stop.is_set() or held()
@@ -379,10 +396,13 @@ class Pump:
 
         def hold() -> bool:
             with lock:
-                waiting = threading.get_ident() in taking
-            if waiting:
+                n = taking.get(threading.get_ident())
+            if n is not None:
                 # Asked again by a call holding its target's slot: never waits, so a held call goes back to queued.
-                return not (self._stop.is_set() or held())
+                if self._stop.is_set() or held():
+                    return False
+                self._event("go", ids[n])
+                return True
             while held():
                 if failed:
                     # A worker died: the batch ends, held dispatch_failed, whatever else holds the engagement.
@@ -439,6 +459,7 @@ class Pump:
                 taken.add(n)
                 taking[threading.get_ident()] = n
             self.sched.took(ids[n])
+            self._event("taken", ids[n])
 
         def on_result(n: int, result: run.Result | osint.Result) -> None:
             with lock:

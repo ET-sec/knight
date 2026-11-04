@@ -1013,7 +1013,8 @@ def test_a_held_batch_starts_no_call_until_released(monkeypatch):
 def test_a_hold_that_says_stop_takes_no_more_calls_and_reports_none_of_them(monkeypatch):
     rec = Recorder()
     monkeypatch.setattr(run, "execute", rec)
-    answers = iter([True, False])
+    # Go on before the first take and again once its call holds its slot, then stop before the second take.
+    answers = iter([True, True, False])
     taken, reported = [], []
     calls = [ranked("a.lab.test", 0, rank=1), ranked("b.lab.test", 1, rank=2), ranked("c.lab.test", 2, rank=3)]
     results = dispatch.execute_many(calls, {}, Path("x"), workers=1, hold=lambda: next(answers), on_take=taken.append, on_result=lambda n, r: reported.append(n))
@@ -1149,7 +1150,12 @@ def test_a_call_that_waited_for_its_slot_asks_the_hold_again_and_is_handed_back_
     assert dict(told)[1] is results[1]
 
 
-def test_a_call_that_found_its_slot_free_is_not_asked_again(monkeypatch):
+# --- pump pause flake: a call that found its slot free asks the hold again too ----------------------------------------
+# Each failed before its change: a call whose slot was free started on the hold its worker asked before the take, so
+# a hold that landed while the caller's on_take ran (knightd's lease, through its commit thread) did not stop it.
+
+
+def test_a_call_that_found_its_slot_free_asks_the_hold_again_before_it_starts(monkeypatch):
     rec = Recorder()
     monkeypatch.setattr(run, "execute", rec)
     asked = []
@@ -1161,8 +1167,24 @@ def test_a_call_that_found_its_slot_free_is_not_asked_again(monkeypatch):
     results = dispatch.execute_many([ranked("a.lab.test", 0, rank=1), ranked("b.lab.test", 1, rank=2)], {}, Path("x"),
                                     workers=1, hold=hold)
     assert [r.status for r in results] == ["done", "done"]
-    # Once before each take and once after the last call; never between a free slot and the start.
-    assert asked == [0, 1, 2]
+    # Before each take, again once the call holds its free slot, and once after the last call.
+    assert asked == [0, 0, 1, 1, 2]
+
+
+def test_a_hold_that_lands_while_on_take_runs_hands_a_call_with_a_free_slot_back_not_run(monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+    stop = threading.Event()
+    told = []
+    results = dispatch.execute_many([ranked("a.lab.test", 0), ranked("b.lab.test", 1)], {}, Path("x"), workers=1,
+                                    hold=lambda: not stop.is_set(), on_take=lambda n: stop.set(),
+                                    on_result=lambda n, r: told.append((n, r)))
+    assert rec.started == []
+    assert isinstance(results[0], dispatch.HeldBack) and results[0].reasons == [dispatch.HELD_BACK]
+    assert results[0].status == "refused" and results[0].failure_class == "operator"
+    # The caller is told of the call it took and that never ran, so it can put it back; the other was never taken.
+    assert told == [(0, results[0])]
+    assert results[1].reasons == ["not run: the dispatcher stopped"]
 
 
 # --- The lane stop is read before the hold is asked again --------------------------------
@@ -1256,8 +1278,9 @@ def test_a_pick_hook_names_each_call_the_batch_takes_in_its_own_order(monkeypatc
     assert rec.started == ["r3", "r0", "r2", "r1"]
     assert [r.call["run_id"] for r in results] == ["r0", "r1", "r2", "r3"]
     assert [r.status for r in results] == ["done"] * 4
-    # Asked after the hold and before the take, and once more to end the worker.
-    assert events == [e for n in (3, 0, 2, 1) for e in ("hold", "pick", ("take", n))] + ["hold", "pick"]
+    # Asked after the hold and before the take, the hold asked again once the call holds its slot, and the pick once
+    # more to end the worker.
+    assert events == [e for n in (3, 0, 2, 1) for e in ("hold", "pick", ("take", n), "hold")] + ["hold", "pick"]
 
 
 @pytest.mark.parametrize("order", [[0, 0], [4], [-1], [True]], ids=["taken", "past_the_end", "negative", "bool"])

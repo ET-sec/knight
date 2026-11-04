@@ -93,12 +93,12 @@ above. `call_ids` gives each call the id it runs under, in place of the one
 its lane would mint. `hold` is asked by each worker before it takes its next
 call: it may block while the caller holds the batch, and returns True to go
 on or False to take no more calls, so the calls left are answered as not
-run. A taken call that had to wait for its target's slot reads its lane stop
-once it holds the slot, as every call does, and is refused when a decoy
-stopped its lane; only then does it ask `hold` again: False hands it back
-not run (`HeldBack`, recorded nowhere), so a hold that lands while a call
-waits for its slot still stops it. A call that found its slot free is not asked again,
-since its worker asked just before it took the call. `on_take` is told the place of each call a worker takes, before the
+run. A taken call reads its lane stop once it holds its target's slot, as
+every call does, and is refused when a decoy stopped its lane; only then
+does it ask `hold` again, whether or not it waited for the slot: False
+hands it back not run (`HeldBack`, recorded nowhere), so a hold that lands
+while `on_take` runs or while a call waits for its slot still stops it.
+`on_take` is told the place of each call a worker takes, before the
 call's lane or run stop is read, and `on_result` is told each taken call's
 result once its lane stop and the pause count are done. A hook that raises
 stops every worker, as a write that fails does.
@@ -110,7 +110,7 @@ outside the batch or one already taken stops every worker, as a hook that
 raises does. A picked call goes the way of any taken call: `on_take`, its
 lane and run stops, its target's slot, which stays the backstop for a
 scheduler that named a call whose slot is busy, its lane stop and `hold`
-again after a wait for that slot, the decoy stop, the pause count and
+again once it holds that slot, the decoy stop, the pause count and
 `on_result`. So a call picked in a lane a decoy stopped is refused for the
 lane and never run. `on_died` is told why, each time a worker dies, once
 the death stops every worker, so a caller whose `pick` blocks may stop
@@ -179,12 +179,12 @@ class Results(list):
 
 
 # Why a call the caller's hold stopped, once it held its target's slot, was not run.
-HELD_BACK = "not run: the caller held the batch while this call waited for its target's slot"
+HELD_BACK = "not run: the caller held the batch after this call was taken"
 
 
 class HeldBack(run.Result):
-    """A call handed back not run: it waited for its target's slot, and the caller's hold, asked again once the slot
-    was held, said stop. Nothing Knight checks refused it and nothing records it, so the caller may run it later."""
+    """A call handed back not run: the caller's hold, asked again once the call held its target's slot, said stop.
+    Nothing Knight checks refused it and nothing records it, so the caller may run it later."""
 
 
 def execute_many(
@@ -318,10 +318,11 @@ def execute_many(
             waited = check()
             if waited:
                 return refused(call, waited, lane_stopped=True)
-            # The caller may have held the batch while this call waited for its slot: asked again, it may say stop,
-            # and the call is handed back not run, recorded nowhere, for the caller to put back in its queue. Asked
-            # only once the lane check passed, so a call in a lane a decoy stopped is refused for it, never handed back.
-            if queued_for_slot and hold is not None and not hold():
+            # The caller may have held the batch since its worker asked, while on_take ran (knightd's lease, through
+            # its commit thread) or while this call waited for its slot: asked again, it may say stop, and the call is
+            # handed back not run, recorded nowhere, for the caller to put back in its queue. Asked only once the lane
+            # check passed, so a call in a lane a decoy stopped is refused for it, never handed back.
+            if hold is not None and not hold():
                 return HeldBack("refused", dict(call), reasons=[HELD_BACK], failure_class=failure.OPERATOR)
             if cred is not None:
                 try:
