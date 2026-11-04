@@ -1186,10 +1186,10 @@ def _switch_state() -> str:
 
 @_knightd_errors
 def _status(args: argparse.Namespace) -> int:
-    """knightd's state, then each engagement's pause, its counts by state and its waiting calls, from queue.db read
-    only, the lock file and the pause flags; under the calls listed, the command each running call has in flight and
-    for how long, from the in-flight files (observe.py), for every unfinished call, listed or not. It opens no socket, so it works, and says the same, with
-    knightd down."""
+    """knightd's state and its dead man's switch's (_switch_state), then each engagement's pause, its counts by state
+    and its waiting calls, from queue.db read only, the lock file and the pause flags; under the calls listed, the
+    command each running call has in flight and for how long, from the in-flight files (observe.py), for every
+    unfinished call, listed or not. It opens no socket, so it works, and says the same, with knightd down."""
     if args.engagement is not None:
         control.pause_path(args.engagement)
     path = queuestore.queue_path()
@@ -2485,7 +2485,7 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile_cmd.add_argument("--json", action="store_true", help="print what was done and what was left as JSON")
     reconcile_cmd.set_defaults(func=_reconcile)
 
-    status_cmd = sub.add_parser("status", help="show whether knightd holds its lock, each engagement's pause flag and its calls waiting in the queue, read from queue.db without writing it and without asking knightd")
+    status_cmd = sub.add_parser("status", help="show whether knightd holds its lock, the state of its dead man's switch, each engagement's pause flag and its calls waiting in the queue, and the command each unfinished call has in flight and for how long, read from files without writing queue.db and without asking knightd")
     status_cmd.add_argument("engagement", nargs="?")
     status_cmd.set_defaults(func=_status)
 
