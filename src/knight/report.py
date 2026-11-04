@@ -44,6 +44,11 @@ Section 6 lists every finding that is not in section 4: a dropped one with
 the verifier's or the tester's reason, and a candidate with its latest
 inconclusive verdict, its replay with no verdict, or what the verifier would
 do with it (`verify.web.replayable`) and the SHA-256 of the criteria table.
+A dropped finding cites every replay entry its verdict rests on
+(`_replay_entries`), an inconclusive verdict cites its `replay_entries`, and
+a replay with no verdict cites each replay call that names the finding;
+`knight.report/1` cites only the verdict's `replay_entry` when it names one,
+or the last replay call when no verdict was recorded.
 Section 7 lists every scope target no call finished on, the refused, failed
 and stopped calls and OSINT queries grouped by target, lane, tool and
 reason with their failure class (`failure.of`; "unclassified" when the
