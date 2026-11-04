@@ -622,7 +622,7 @@ def test_recording_never_asks_for_the_passphrase(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(keystore.PassphraseCustody, "unwrap", never)
     monkeypatch.setattr(keystore, "unwrapped", never)
     assert cli.main(_callback_argv(path, key, pub)) == 0
-    assert f"{FIELDS['confirmed_by']} confirmed the signer's authority" in capsys.readouterr().out
+    assert "the client confirmed the signer's authority" in capsys.readouterr().out
     (entry,) = [e for e in audit.entries("eng-1") if e["kind"] == callback.KIND]
     digest = entry["data"]["fields"]["personal_sha256"]
     assert records.evidence_path("eng-1", keystore.writer_card("eng-1").name_key, digest).exists()
@@ -709,7 +709,10 @@ def test_the_personal_fields_are_read_from_a_file_descriptor(tmp_path, capsys):
     for name in PERSONAL:
         assert not [arg for arg in argv if FIELDS[name] in arg], name
     assert cli.main(argv) == 0
-    assert f"{FIELDS['confirmed_by']} confirmed the signer's authority" in capsys.readouterr().out
+    # The command no longer prints who confirmed. Failed before: the name stood on standard output.
+    out, err = capsys.readouterr()
+    assert "the client confirmed the signer's authority" in out
+    assert FIELDS["confirmed_by"] not in out and FIELDS["confirmed_by"] not in err
     (entry,) = _recorded()
     body = records.open("eng-1").callback_detail(entry["data"])
     assert {name: body[name] for name in PERSONAL} == {name: FIELDS[name] for name in PERSONAL}
@@ -950,3 +953,116 @@ def test_the_callback_command_names_no_migrate_step_for_a_file_custody_key(tmp_p
     assert "made under file custody, which is refused for a letter mode scope" in err
     assert "then record the call again" not in err and "knight evidence migrate" not in err
     assert audit.chain_path("eng-1").read_bytes() == before
+
+
+# --- --- what never confirms a callback, and what its command never prints. Each test below failed before its fix, or failed on the mutant its comment names. --
+
+
+@pytest.mark.parametrize("purpose", [callback.OLD_STATEMENT, callback.STATEMENT], ids=["v1", "v2"])
+def test_a_signed_withdrawal_whose_data_says_confirmed_never_confirms(tmp_path, purpose):
+    # Tests review 2 (T1, high): the outcome was read from the entry's unsigned data, so only the equality guard of
+    # `_old_withdrawal` and `_signed` kept a signed withdrawal, copied into an entry whose data says confirmed, from
+    # confirming. Every decision now reads the signed statement. Failed before, with that guard removed: it confirmed.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    fields = (FIELDS if purpose == callback.OLD_STATEMENT else signed_fields()) | {"outcome": "not_confirmed"}
+    said = {"kind": purpose, "engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64,
+            "authority_check": fields, "operator": "op", "time": "2026-10-12T12:01:00+00:00"}
+    audit.append("eng-1", callback.KIND, _sign_statement(key, said, fields | {"outcome": "confirmed"}))
+    entries = audit.entries("eng-1")
+    assert callback.held(entries, verified, pub) is None
+    assert callback.standing(entries, verified, pub)["confirmed"] is False
+    assert World().prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
+
+
+@pytest.mark.parametrize("purpose", [callback.OLD_STATEMENT, callback.STATEMENT], ids=["v1", "v2"])
+def test_an_entry_whose_data_names_another_summary_or_none_never_changes_the_decision(tmp_path, purpose):
+    # Tests review 2 (T5): the reason read the summary hash from the entry's unsigned data, which raised KeyError on an
+    # entry without one once the guard that compares it was gone. Failed before, with that guard removed: KeyError.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    ok = record(key, pub, verified)
+    fields = (FIELDS if purpose == callback.OLD_STATEMENT else signed_fields()) | {"outcome": "not_confirmed", "when": "2026-10-12T12:00:00+00:00"}
+    said = {"kind": purpose, "engagement": "eng-1", "summary_sha256": authorize.summary_sha256(verified), "letter_sha256": "a" * 64,
+            "authority_check": fields, "operator": "op", "time": "2026-10-12T12:01:00+00:00"}
+    data = _sign_statement(key, said, fields)
+    audit.append("eng-1", callback.KIND, data | {"summary_sha256": "d" * 64})
+    audit.append("eng-1", callback.KIND, {name: value for name, value in data.items() if name != "summary_sha256"})
+    entries = audit.entries("eng-1")
+    assert callback.held(entries, verified, pub)["seq"] == ok["seq"]
+    assert callback.standing(entries, verified, pub) == {"confirmed": True, "entry": ok["seq"], "at": FIELDS["when"]}
+
+
+@pytest.mark.parametrize("number", ["+1 555 0100 extension 31", 15550100123], ids=["text", "a-json-number"])
+def test_a_refused_number_never_reaches_the_terminal(tmp_path, capsys, number):
+    # validate once said the refused number back, and cli.main printed it on standard error. Failed
+    # before: the number stood in the refusal.
+    path, key, pub = signed(tmp_path, letter())
+    argv = _callback_argv(path, key, pub)
+    at = argv.index("--fields-fd") + 1
+    os.close(int(argv[at]))
+    argv[at] = _descriptor(json.dumps({name: FIELDS[name] for name in PERSONAL} | {"number": number}).encode(), tmp_path)
+    assert cli.main(argv) == 2
+    out, err = capsys.readouterr()
+    assert "number must be 6 to 20 characters of digits" in err
+    assert str(number) not in err and str(number) not in out
+    assert _recorded() == []
+    with pytest.raises(callback.CallbackError) as refused:
+        callback.validate(FIELDS | {"number": number})
+    assert str(number) not in str(refused.value)
+
+
+def test_the_callback_command_never_prints_the_officer_details(tmp_path, capsys):
+    # The command once printed who confirmed, which came from the descriptor or the terminal and was
+    # then kept in clear wherever its output went. Failed before: the confirmer's name stood on standard output.
+    path, key, pub = signed(tmp_path, letter())
+    for outcome, said in (("confirmed", "confirmed"), ("not_confirmed", "did not confirm")):
+        argv = _callback_argv(path, key, pub)
+        argv[argv.index("--outcome") + 1] = outcome
+        assert cli.main(argv) == 0
+        out, err = capsys.readouterr()
+        seq = _recorded()[-1]["seq"]
+        assert f"recorded the phone callback for eng-1 at audit chain entry {seq}, signed with the key file: the client {said} the signer's authority" in out
+        for name in PERSONAL:
+            assert FIELDS[name] not in out and FIELDS[name] not in err, name
+
+
+@pytest.mark.parametrize("fd", ["-1", str(10 ** 20), "closed"])
+def test_a_fields_descriptor_that_cannot_be_read_is_refused(tmp_path, capsys, fd):
+    # Correctness review 2 (C2) and tests review 2 (T9): a negative or huge --fields-fd escaped as a traceback with
+    # exit 1, and the refusal of a closed one was unpinned. Failed before: ValueError and OverflowError escaped.
+    path, key, pub = signed(tmp_path, letter())
+    argv = _callback_argv(path, key, pub)
+    at = argv.index("--fields-fd") + 1
+    os.close(int(argv[at]))
+    if fd != "closed":
+        argv[at] = fd
+    if fd == "-1":
+        with pytest.raises(SystemExit) as exc:
+            cli.main(argv)
+        assert exc.value.code == 2
+        assert "argument --fields-fd: a file descriptor is a number of 0 or more" in capsys.readouterr().err
+    else:
+        assert cli.main(argv) == 2
+        assert f"cannot read the personal fields from file descriptor {argv[at]}" in capsys.readouterr().err
+    assert _recorded() == []
+    if fd != "closed":
+        with pytest.raises(callback.CallbackError, match=f"cannot read the personal fields from file descriptor {fd}"):
+            cli._personal_fields(int(fd))
+
+
+def test_a_later_confirmation_in_the_old_format_is_named_beside_the_withdrawal_that_decides(tmp_path):
+    # Correctness review 2 (C3): a v1 withdrawal at 12:00 then a v1 confirmation at 13:00, and the reason named only the
+    # withdrawal, so the operator saw no reason the later call did not count. Failed before: the reason stopped there.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    withdrawn = _v1(key, verified, "not_confirmed", "2026-10-12T12:00:00+00:00")
+    later = _v1(key, verified, "confirmed", "2026-10-12T13:00:00+00:00")
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": False, "reason": (
+        f"the phone callback recorded at audit chain entry {withdrawn['seq']} did not confirm the signer's authority; it is in the old format, "
+        "which kept the officer's details in the audit chain, and a withdrawal counts in either format; the phone callback recorded at audit "
+        f"chain entry {later['seq']} confirmed it for a later call time (2026-10-12T13:00:00+00:00), but it is in the old format and counts for "
+        "nothing, so record that call again with knight authorize callback")}
+    # Recorded again in the current format, the later call decides.
+    again = record(key, pub, verified, when="2026-10-12T13:00:00+00:00")
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": again["seq"], "at": "2026-10-12T13:00:00+00:00"}

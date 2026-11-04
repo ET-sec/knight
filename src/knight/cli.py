@@ -809,6 +809,7 @@ _CALLBACK_DETAILS = {
                 "the record still verifies and still decides"),
     "clear": ("  the personal details of that record sit in clear in the audit chain, which is append-only, so they stay there, "
               "after knight engagement close too"),
+    "unknown": "  the sealed personal details of that record could not be looked for: {why}; the record still verifies and still decides",
 }
 
 
@@ -826,8 +827,9 @@ def _callback_details(verified: dict, pub: Path) -> str | None:
     if entry is None:
         return None
     # The backups close names are read from the verified chain, and the engagement id was checked when the scope verified.
-    return _CALLBACK_DETAILS[callback.personal_state(entries, entry)].format(
-        backups=t(close._not_excluded(entries) or ""), engagement=t(str(verified.get("engagement", ""))))
+    state, why = callback.personal_state(entries, entry)
+    return _CALLBACK_DETAILS[state].format(
+        backups=t(close._not_excluded(entries) or ""), engagement=t(str(verified.get("engagement", ""))), why=t(why))
 
 
 # The questions knight authorize callback asks on the terminal, one for each personal field, in callback.PERSONAL's order.
@@ -840,6 +842,17 @@ _PERSONAL_QUESTIONS = (
 )
 # The most a --fields-fd descriptor may hold: the five fields at their longest, each character escaped, fit well inside it.
 _FIELDS_FD_BYTES = 65536
+
+
+def _descriptor_number(value: str) -> int:
+    """A --fields-fd value: a file descriptor, a whole number of 0 or more; argparse refuses anything else."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("a file descriptor is a number of 0 or more") from None
+    if number < 0:
+        raise argparse.ArgumentTypeError("a file descriptor is a number of 0 or more")
+    return number
 
 
 def _personal_fields(fd: int | None) -> dict[str, Any]:
@@ -861,8 +874,9 @@ def _personal_fields(fd: int | None) -> dict[str, Any]:
     try:
         with os.fdopen(fd, "rb", closefd=True) as fh:
             data = fh.read(_FIELDS_FD_BYTES + 1)
-    except OSError as exc:
-        raise callback.CallbackError(f"cannot read the personal fields from file descriptor {fd}: {exc.strerror or exc}") from None
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        # A closed descriptor, a negative one, or one past what the system can name: refused, never a traceback.
+        raise callback.CallbackError(f"cannot read the personal fields from file descriptor {fd}: {getattr(exc, 'strerror', None) or exc}") from None
     if len(data) > _FIELDS_FD_BYTES:
         raise callback.CallbackError(f"the personal fields on file descriptor {fd} are longer than {_FIELDS_FD_BYTES} bytes")
     try:
@@ -900,7 +914,8 @@ def _authorize_callback(args: argparse.Namespace) -> int:
     signer = entry["data"]["signer"]
     by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
     said = "confirmed" if args.outcome == callback.CONFIRMED else "did not confirm"
-    print(f"recorded the phone callback for {t(engagement)} at audit chain entry {entry['seq']}, signed with {by}: {t(fields['confirmed_by'])} {said} the signer's authority "
+    # Who confirmed is never printed: the personal fields are kept only sealed, and output is copied where close never reaches.
+    print(f"recorded the phone callback for {t(engagement)} at audit chain entry {entry['seq']}, signed with {by}: the client {said} the signer's authority "
           f"for scope summary {entry['data']['summary_sha256'][:16]}")
     if args.outcome != callback.CONFIRMED:
         # The record with the latest signed call time decides (callback.held), so an older call is recorded and decides nothing.
@@ -908,7 +923,7 @@ def _authorize_callback(args: argparse.Namespace) -> int:
         if deciding is None or deciding["seq"] == entry["seq"]:
             print("letter mode calls for this scope are refused from now on, and a run in progress stops at its next recheck")
         else:
-            later = deciding["data"]["fields"]
+            later = callback.statement_fields(deciding)
             yes = later.get("outcome") == callback.CONFIRMED
             print(f"this record does not decide: the phone callback recorded at audit chain entry {deciding['seq']} has a later call time ({t(later.get('when'))}) "
                   f"and {'confirmed' if yes else 'did not confirm'} the signer's authority, so letter mode calls for this scope {'still run' if yes else 'stay refused'}")
@@ -2495,7 +2510,7 @@ def build_parser() -> argparse.ArgumentParser:
     cb.add_argument("--key", required=True, help="the operator's private key")
     # Who confirmed, their title, who called, the number and where it is published never come from the command line,
     # which shell history and process listings keep: they come from --fields-fd, or the terminal asks for each.
-    cb.add_argument("--fields-fd", type=int, metavar="N", help="read who confirmed, their title, who called, the number called and where the client "
+    cb.add_argument("--fields-fd", type=_descriptor_number, metavar="N", help="read who confirmed, their title, who called, the number called and where the client "
                     "publishes it from this file descriptor, as one JSON object with exactly the keys confirmed_by, title, called_by, number and "
                     "published_at (0 reads standard input); without it the command asks for each on the terminal")
     cb.add_argument("--when", required=True, help="when the call was made, RFC 3339 with an offset, such as 2026-10-12T09:30:00+00:00")

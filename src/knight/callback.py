@@ -18,7 +18,7 @@ SHA-256 of that object, `personal_sha256`. Sealing needs only the engagement's w
 refused, never prompted, and the refusal names `knight evidence migrate`, which makes the key with the operator there.
 Nothing that decides opens the sealed object; `records.Reader.callback_detail` opens it with the key, and
 `personal_state` says for `knight authorize check`, without opening anything, whether it is sealed, missing or erased,
-erased on this disk only, or still waiting for a close cut short to finish.
+erased on this disk only, still waiting for a close cut short to finish, or could not be looked for, and why.
 
 The record is one `authority_check` entry in the engagement's audit chain, signed as `audit.acknowledge` signs a lifted
 pause: the operator's key signs a statement that names its purpose (STATEMENT) and binds the engagement, the hash of the
@@ -29,7 +29,8 @@ holds the statement, the signature, the signer (never the passkey assertion) and
 
 `held` reads it back from a verified read of the chain: of the `authority_check` entries that the operator's key signed
 for this engagement and this letter, the confirmations for this summary and the withdrawals for any summary, the one
-whose signed `when` is latest, compared as instants, wherever it sits in the chain. The callback confirms the authority
+whose signed `when` is latest, compared as instants, wherever it sits in the chain. Every decision reads the verified
+statement, never the entry's unsigned data, which must match it besides. The callback confirms the authority
 of the letter's signer, so a record of a later call that did not confirm withdraws an earlier confirmation of every
 summary of the letter, and a copy of an older confirmation appended after it never brings that back; when two records
 give the same time, the one that did not confirm decides, so a tie never confirms. A confirmation for another summary
@@ -133,8 +134,9 @@ def validate(fields: dict[str, Any], now: datetime | None = None) -> dict[str, s
         raise CallbackError(f"the callback record is missing {', '.join(missing)}")
     out = {name: _text(name, fields[name]) for name in ("confirmed_by", "title", "called_by")}
     number = fields["number"]
+    # The refusal never says the number back: it is a personal field, and the refusal reaches the terminal.
     if not isinstance(number, str) or NUMBER.fullmatch(number) is None or not any(ch.isdigit() for ch in number):
-        raise CallbackError(f"number must be 6 to 20 characters of digits, spaces and + - ( ) . with at least one digit, not {number!r}")
+        raise CallbackError("number must be 6 to 20 characters of digits, spaces and + - ( ) . with at least one digit")
     out["number"] = number
     published = _text("published_at", fields["published_at"], PUBLISHED_AT_MAX)
     if len(published.strip()) < PUBLISHED_AT_MIN:
@@ -312,6 +314,13 @@ def _key(public_key: Path | None) -> Any:
     return _public_key(public_key) if public_key is not None else None
 
 
+def statement_fields(entry: dict[str, Any]) -> dict[str, Any]:
+    """The `authority_check` fields of the signed statement of `entry`, a record `held` returned, which verified that
+    statement: what decides is read there, never from the entry's unsigned data."""
+    fields = json.loads(entry["data"]["statement"])["authority_check"]
+    return dict(fields) if isinstance(fields, dict) else {}
+
+
 def _old(entries: list[dict[str, Any]], engagement: str, key: Any) -> dict[str, Any] | None:
     """The last `authority_check` entry the operator's key signed for `engagement` in the format before sealing
     (OLD_STATEMENT), which counts for nothing; None when there is none."""
@@ -324,8 +333,8 @@ def _old(entries: list[dict[str, Any]], engagement: str, key: Any) -> dict[str, 
     return found
 
 
-def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """The record that decides for this summary, and the last in the chain signed for this engagement at all.
+def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """The record that decides for this summary, its verified statement, and the last record in the chain signed for this engagement at all.
 
     The one whose signed `when` is latest of the confirmations for this summary and the withdrawals (not_confirmed) for
     any summary of this engagement's letter: a withdrawal is about the letter's signer, so it holds for every summary.
@@ -333,6 +342,7 @@ def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any) -> t
     On the same time a record that did not confirm wins over one that did, and of two alike the later in the chain.
     A withdrawal in the format before sealing (`_old_withdrawal`) ranks as any withdrawal does; it is not counted as
     signed for the engagement at all, so a record only in that format is never named as one for another summary.
+    Everything is read from the verified statement, never from the entry's unsigned data.
     """
     from knight.authorize import summary_sha256
 
@@ -340,6 +350,7 @@ def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any) -> t
     summary = summary_sha256(scope)
     letter = _auth(scope).get("letter_sha256")
     found: dict[str, Any] | None = None
+    found_said: dict[str, Any] | None = None
     latest: tuple[datetime, bool] | None = None
     newest_any = None
     for entry in entries:
@@ -361,8 +372,34 @@ def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any) -> t
             continue
         rank = (at, withdrawal)
         if latest is None or rank >= latest:
-            found, latest = entry, rank
-    return found, newest_any
+            found, found_said, latest = entry, said, rank
+    return found, found_said, newest_any
+
+
+def _later_old_confirmation(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any, after: datetime) -> tuple[dict[str, Any], str] | None:
+    """The record in the format before sealing that the operator's key signed for this engagement, letter and summary,
+    confirming the signer's authority for a call later than `after`, with its call time; of several, the one with the
+    latest call time. It counts for nothing, and the reason names it so the operator records that call again. None
+    when there is none."""
+    from knight.authorize import summary_sha256
+
+    engagement = str(scope.get("engagement", ""))
+    summary = summary_sha256(scope)
+    letter = _auth(scope).get("letter_sha256")
+    best: tuple[datetime, dict[str, Any], str] | None = None
+    for entry in entries:
+        if entry.get("kind") != KIND:
+            continue
+        said = _said(entry, engagement, key)
+        if said is None or said.get("kind") != OLD_STATEMENT or said.get("letter_sha256") != letter or said.get("summary_sha256") != summary:
+            continue
+        fields = said.get("authority_check")
+        if not isinstance(fields, dict) or fields.get("outcome") != CONFIRMED:
+            continue
+        at = _instant(fields.get("when"))
+        if at is not None and at > after and (best is None or at >= best[0]):
+            best = (at, entry, str(fields["when"]))
+    return (best[1], best[2]) if best is not None else None
 
 
 def held(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path | None) -> dict[str, Any] | None:
@@ -389,8 +426,10 @@ def standing(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: P
     `{"confirmed": True, "entry": seq, "at": when}` while the record that decides for this summary (`held`) confirms the signer's
     authority, else `{"confirmed": False, "reason": ...}` saying why: no key, a key that cannot be used, no record, a
     record only for another summary, a confirmation in the format before sealing (named, with the call to be recorded
-    again), or a record that did not confirm, for this summary or another of the letter, in either format.
-    `entries` must come from a verified read.
+    again), or a record that did not confirm, for this summary or another of the letter, in either format. When that is
+    a withdrawal in the old format and a confirmation in that format has a later call time, the reason names that
+    confirmation too, which counts for nothing, so the operator records that call again. Everything is read from the
+    verified statement. `entries` must come from a verified read.
     """
     from knight.authorize import summary_sha256
 
@@ -402,20 +441,28 @@ def standing(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: P
         key = _key(public_key)
     except Exception as exc:  # noqa: BLE001 - the anchor or the file refuses it: nothing counts, and the reason says why
         return {"confirmed": False, "reason": f"the operator's public key cannot be used: {exc}"}
-    found, newest = _newest(entries, scope, key)
+    found, said, newest = _newest(entries, scope, key)
     summary = summary_sha256(scope)[:16]
     if found is None and newest is not None:
         return {"confirmed": False, "reason": f"the phone callback recorded at audit chain entry {newest['seq']} is for another summary of the scope, so it does not count for this scope's summary {summary}"}
-    if found is None:
+    if found is None or said is None:
         old = _old(entries, str(scope.get("engagement", "")), key)
         if old is not None:
             return {"confirmed": False, "reason": f"the phone callback recorded at audit chain entry {old['seq']} is in the old format, which kept the officer's details in the audit chain, so it counts for nothing; record the call again with knight authorize callback"}
         return {"confirmed": False, "reason": f"the audit chain holds no phone callback record for this scope's summary {summary} signed with the operator's key"}
-    fields = found["data"]["fields"]
+    # The outcome, the call time and the summary are read from the verified statement, never from the entry's data.
+    fields = said["authority_check"]
     if fields["outcome"] != CONFIRMED:
-        elsewhere = "" if found["data"]["summary_sha256"] == summary_sha256(scope) else ", recorded for another summary of the same letter, and a withdrawal holds for every summary of the letter"
+        elsewhere = "" if said["summary_sha256"] == summary_sha256(scope) else ", recorded for another summary of the same letter, and a withdrawal holds for every summary of the letter"
         # A withdrawal in the format before sealing still counts, so the reason never asks for it to be recorded again.
-        old_format = "; it is in the old format, which kept the officer's details in the audit chain, and a withdrawal counts in either format" if json.loads(found["data"]["statement"]).get("kind") == OLD_STATEMENT else ""
+        old_format = ""
+        if said["kind"] == OLD_STATEMENT:
+            old_format = "; it is in the old format, which kept the officer's details in the audit chain, and a withdrawal counts in either format"
+            at = _instant(fields["when"])
+            later = _later_old_confirmation(entries, scope, key, at) if at is not None else None
+            if later is not None:
+                old_format += (f"; the phone callback recorded at audit chain entry {later[0]['seq']} confirmed it for a later call time ({later[1]}), "
+                               "but it is in the old format and counts for nothing, so record that call again with knight authorize callback")
         return {"confirmed": False, "reason": f"the phone callback recorded at audit chain entry {found['seq']} did not confirm the signer's authority{elsewhere}{old_format}"}
     return {"confirmed": True, "entry": found["seq"], "at": fields["when"]}
 
@@ -428,36 +475,39 @@ def old(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path |
         key = _key(public_key)
     except Exception:  # noqa: BLE001 - without the operator's key no record is read as one
         return None
-    if key is None or _newest(entries, scope, key) != (None, None):
+    if key is None or _newest(entries, scope, key) != (None, None, None):
         return None
     return _old(entries, str(scope.get("engagement", "")), key)
 
 
-def personal_state(entries: list[dict[str, Any]], entry: dict[str, Any]) -> str:
-    """Where the personal fields of `entry`, an `authority_check` entry from `entries` (a verified read), stand.
+def personal_state(entries: list[dict[str, Any]], entry: dict[str, Any]) -> tuple[str, str]:
+    """Where the personal fields of `entry`, an `authority_check` entry from `entries` (a verified read), stand, and,
+    for "unknown" alone, why: (state, why), `why` empty otherwise.
 
     "clear" for a record in the format before sealing, which holds them in the chain. Once the wrapped root is gone:
     "erased" when the `evidence_key` entry names no path Time Machine was not kept out of, so nothing opens them;
     "erased_here" when it names one (close._not_excluded), since a backup of that path can still hold the root. "closing"
     when the chain holds `engagement_closed` and the wrapped root is still on disk, a close cut short that running it
-    again finishes. Otherwise "missing" when the key is kept and the sealed object is not, else "sealed". Never unwraps
-    the key or opens the object: it reads the writer card and looks for the files. The record decides the same in every
-    state but "clear", since the decision never reads the sealed object; a withdrawal in that format decides too.
+    again finishes. Otherwise "missing" when the key is kept and the sealed object is not, else "sealed". "unknown"
+    when they could not be looked for, such as a writer card deleted, planted or held behind a lock that timed out, with
+    the refusal's sentence: nothing says they are missing when nothing looked. Never unwraps the key or opens the
+    object: it reads the writer card and looks for the files. The record decides the same in every state but "clear",
+    since the decision never reads the sealed object; a withdrawal in that format decides too.
     """
     from knight import close, keystore, records
 
     data = entry.get("data")
     fields: dict[str, Any] = data["fields"] if isinstance(data, dict) and isinstance(data.get("fields"), dict) else {}
     if any(name in fields for name in PERSONAL):
-        return "clear"
+        return "clear", ""
     engagement = str(entry.get("engagement", ""))
     try:
         if not (records.keys_dir(engagement) / keystore.WRAPPED).exists():
-            return "erased" if close._not_excluded(entries) is None else "erased_here"
+            return ("erased" if close._not_excluded(entries) is None else "erased_here"), ""
         if audit.closed_entry(entries) is not None:
-            return "closing"
+            return "closing", ""
         card = keystore.writer_card(engagement)
         found = records.evidence_path(engagement, card.name_key, str(fields.get(SEALED, ""))).exists()
-    except (keystore.KeystoreError, records.RecordError, audit.AuditError, OSError):
-        return "missing"
-    return "sealed" if found else "missing"
+    except (keystore.KeystoreError, records.RecordError, audit.AuditError, OSError) as exc:
+        return "unknown", str(exc)
+    return ("sealed" if found else "missing"), ""

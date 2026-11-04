@@ -2224,7 +2224,7 @@ def test_cli_check_says_the_details_were_erased_only_here_when_time_machine_was_
             f"{ERASED_HERE_LINE}{refused}; a backup made since the key was made holds the wrapped root and what unwraps it, and close cannot reach it: "
             "delete those backups by hand\n") in out
     assert ERASED_LINE not in out and SEALED_LINE not in out and MISSING_LINE not in out
-    assert callback.personal_state(audit.entries("eng-1"), entry) == "erased_here"
+    assert callback.personal_state(audit.entries("eng-1"), entry) == ("erased_here", "")
 
 
 def test_cli_check_says_a_close_cut_short_has_not_erased_the_details(tmp_path, capsys, monkeypatch, world_cli):
@@ -2236,7 +2236,7 @@ def test_cli_check_says_a_close_cut_short_has_not_erased_the_details(tmp_path, c
     out = _check(path, pub, capsys, monkeypatch)
     assert f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n{CLOSING_LINE}\n" in out
     assert ERASED_LINE not in out and SEALED_LINE not in out and MISSING_LINE not in out
-    assert callback.personal_state(audit.entries("eng-1"), entry) == "closing"
+    assert callback.personal_state(audit.entries("eng-1"), entry) == ("closing", "")
 
 
 # Each test below pins what the code already does and killed the mutant its comment
@@ -2296,8 +2296,9 @@ def test_cli_check_names_no_old_record_the_operator_key_did_not_sign(tmp_path, c
     assert CLEAR_LINE not in out and "old format" not in out
 
 
-def test_cli_check_says_the_details_are_missing_when_the_writer_card_cannot_be_read(tmp_path, capsys, monkeypatch, world_cli):
+def test_cli_check_says_the_details_could_not_be_looked_for_when_the_writer_card_cannot_be_read(tmp_path, capsys, monkeypatch, world_cli):
     # Killed the mutant of `callback.personal_state` that says "sealed" when the writer card or the store cannot be read.
+    # Correctness review 2 (C1): it said "missing", though nothing was looked for. Failed before: the missing line.
     from knight import callback, keystore
 
     path, pub, _, entry = _checked(tmp_path, world_cli)
@@ -2307,9 +2308,43 @@ def test_cli_check_says_the_details_are_missing_when_the_writer_card_cannot_be_r
 
     monkeypatch.setattr(keystore, "writer_card", unreadable)
     out = _check(path, pub, capsys, monkeypatch)
-    assert f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n{MISSING_LINE}\n" in out
-    assert SEALED_LINE not in out
-    assert callback.personal_state(audit.entries("eng-1"), entry) == "missing"
+    assert (f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n"
+            f"{UNKNOWN_LINE}the writer card cannot be read; the record still verifies and still decides\n") in out
+    assert SEALED_LINE not in out and MISSING_LINE not in out
+    assert callback.personal_state(audit.entries("eng-1"), entry) == ("unknown", "the writer card cannot be read")
+
+
+# When the writer card cannot be read, the check says it could not look for the
+# sealed details and why, never that they are missing.
+UNKNOWN_LINE = "  the sealed personal details of that record could not be looked for: "
+
+
+def test_cli_check_says_the_details_could_not_be_looked_for_once_the_writer_card_is_gone(tmp_path, capsys, monkeypatch, world_cli):
+    # Failed before: a deleted card, with the sealed object still on disk, read as missing.
+    from knight import callback, keystore, records
+
+    path, pub, _, entry = _checked(tmp_path, world_cli)
+    sealed_object = records.evidence_path("eng-1", keystore.writer_card("eng-1").name_key, entry["data"]["fields"]["personal_sha256"])
+    card = records.keys_dir("eng-1") / keystore.CARD
+    card.unlink()
+    keystore.forget()
+    assert sealed_object.exists()
+    why = f"engagement eng-1 has no writer card at {card}"
+    assert callback.personal_state(audit.entries("eng-1"), entry) == ("unknown", why)
+    out = _check(path, pub, capsys, monkeypatch)
+    assert (f"\nphone callback: confirmed the signer's authority, recorded at audit chain entry {entry['seq']} for the call at {CALLBACK['when']}\n"
+            f"{UNKNOWN_LINE}{why}; the record still verifies and still decides\n") in out
+    assert MISSING_LINE not in out and SEALED_LINE not in out
+
+
+def test_cli_check_prints_no_details_line_without_a_callback_record(tmp_path, capsys, monkeypatch, world_cli):
+    # Tests review 2 (T8): killed the mutant of `cli._authorize_check` that prints the details line with no record to
+    # describe, which printed "None".
+    path, pub, verified = _letter_checked(tmp_path, world_cli)
+    out = _check(path, pub, capsys, monkeypatch)
+    assert ("\nphone callback: NOT confirmed, so every letter mode call is refused: the audit chain holds no phone callback record for this "
+            f"scope's summary {authorize.summary_sha256(verified)[:16]} signed with the operator's key\n\nSend this through") in out
+    assert "None" not in out
 
 
 def test_cli_check_says_where_the_details_of_a_withdrawal_stand(tmp_path, capsys, monkeypatch, world_cli):
