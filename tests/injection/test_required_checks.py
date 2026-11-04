@@ -124,7 +124,8 @@ def test_a_policy_job_without_if_always_fails_the_check() -> None:
         errors = facts.gate_errors(_policy(ci, **{"if": condition}))
         assert len(errors) == 1 and "if: always()" in errors[0], condition
     assert facts.gate_errors(_policy(ci, **{"if": "${{ always() }}"})) == []
-    assert any("continue-on-error" in e for e in facts.gate_errors(_policy(ci, **{"continue-on-error": True})))
+    for value in (True, "${{ true }}"):
+        assert any("continue-on-error" in e for e in facts.gate_errors(_policy(ci, **{"continue-on-error": value}))), value
 
 
 def test_a_gate_step_that_misses_a_shard_or_lets_one_through_fails_the_check() -> None:
@@ -142,11 +143,86 @@ def test_a_gate_step_that_misses_a_shard_or_lets_one_through_fails_the_check() -
         "skipped allowed": [{**first, "run": first["run"].replace("= success", "!= failure")}, *steps[1:]],
         "never fails": [{**first, "run": "exit 0\n" + first["run"]}, *steps[1:]],
         "allowed to fail": [{**first, "continue-on-error": True}, *steps[1:]],
+        "allowed to fail by an expression": [{**first, "continue-on-error": "${{ true }}"}, *steps[1:]],
         "switched off": [{**first, "if": "false"}, *steps[1:]],
     }
     for what, changed in mutants.items():
         errors = facts.gate_errors(_policy(ci, steps=changed))
         assert len(errors) == 1 and "first step" in errors[0], what
+
+
+def _gated(ci: dict, facts: ModuleType, needs: list[str], **jobs: object) -> dict:
+    """ci.yml with the policy job needing `needs` through the gate step built for them, and `jobs` added."""
+    policy = {**ci["jobs"]["policy"], "needs": needs, "steps": [facts.gate_step(needs), *ci["jobs"]["policy"]["steps"][1:]]}
+    return {**ci, "jobs": {**ci["jobs"], **jobs, "policy": policy}}
+
+
+def test_two_needs_that_share_a_result_variable_fail_the_check() -> None:
+    """result_variable maps unit-1, unit_1 and Unit-1 to one name, so a gate step built for both reads one result
+    once and the other shard could fail unseen."""
+    ci = workflows.load(CI)
+    facts = facts_module()
+    for twin in ("unit_1", "Unit-1"):
+        errors = facts.gate_errors(_gated(ci, facts, [SHARDS[0], twin, *SHARDS[1:]], **{twin: ci["jobs"][SHARDS[0]]}))
+        assert any("share the result variable RESULT_UNIT_1" in e for e in errors), (twin, errors)
+        assert any(f"needs {twin}; " in e for e in errors), (twin, errors)
+    errors = facts.gate_errors(_gated(ci, facts, [SHARDS[0], *SHARDS]))
+    assert errors == [f"ci.yml: the policy job needs {SHARDS[0]} more than once"]
+
+
+def test_a_need_outside_the_shard_names_fails_the_check() -> None:
+    ci = workflows.load(CI)
+    facts = facts_module()
+    for name in ("lab", "unit-0", "unit-01", "unit-4a", "shard-4", "tests"):
+        jobs = {} if name in ci["jobs"] else {name: ci["jobs"][SHARDS[0]]}
+        errors = facts.gate_errors(_gated(ci, facts, [*SHARDS, name], **jobs))
+        assert errors == [f"ci.yml: the policy job needs {name}; the jobs it needs are the unit test shards, named"
+                          " unit-1, unit-2 and so on, one result variable each"], name
+    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-4"], **{"unit-4": ci["jobs"][SHARDS[0]]})) == []
+
+
+def test_a_need_that_is_no_job_fails_the_check() -> None:
+    ci = workflows.load(CI)
+    facts = facts_module()
+    missing = "ci.yml: the policy job needs unit-4, which is not a job in ci.yml"
+    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-4"])) == [missing]
+    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-4"], **{"unit-4": None})) == [missing]
+
+
+def test_needs_written_as_one_string_are_read() -> None:
+    facts = facts_module()
+    assert facts.gate_needs({"jobs": {"policy": {"needs": "unit-1"}}}) == ["unit-1"]
+    assert facts.gate_needs({"jobs": {"policy": {"steps": []}}}) == []
+
+
+def test_a_policy_job_with_no_steps_fails_the_check() -> None:
+    ci = workflows.load(CI)
+    errors = facts_module().gate_errors(_policy(ci, steps=None))
+    assert len(errors) == 1 and "first step" in errors[0]
+
+
+ROUTES = (("env", {"PYTEST_ADDOPTS": "--collect-only"}), ("env", {"BASH_ENV": "/dev/null"}),
+          ("defaults", {"run": {"shell": "true {0}"}}))
+
+
+def test_env_or_defaults_on_the_policy_job_fail_the_check() -> None:
+    """Job env reaches the gate step, and a default shell of `true {0}` would pass it without running a line."""
+    ci = workflows.load(CI)
+    facts = facts_module()
+    for key, value in ROUTES:
+        errors = facts.gate_errors(_policy(ci, **{key: value}))
+        assert errors == [f"ci.yml: the policy job sets {key}, which reaches its gate step; it sets none"], (key, value)
+
+
+def test_env_or_defaults_on_the_workflow_fail_the_check() -> None:
+    """Workflow env and defaults reach the gate step and every shard: PYTEST_ADDOPTS=--collect-only would run no
+    test, BASH_ENV runs a file before each step, and a default shell can skip the commands."""
+    ci = workflows.load(CI)
+    facts = facts_module()
+    for key, value in ROUTES:
+        errors = facts.gate_errors({**ci, key: value})
+        assert errors == [f"ci.yml: the workflow sets {key}, which reaches the policy job and every shard it needs; it"
+                          " sets none"], (key, value)
 
 
 def test_an_unquoted_on_key_is_read_as_the_triggers() -> None:

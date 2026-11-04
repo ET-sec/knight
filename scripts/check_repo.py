@@ -1066,6 +1066,20 @@ def check_lab_list(errors: list[str]) -> None:
 
 
 SHARD_RUN = ("python", "-m", "pytest", "-q", "-n", "auto")
+# A shard's module list is read by the shell, so each name is a plain path: no quote, separator or expansion.
+SHARD_MODULE = re.compile(r"tests/[A-Za-z0-9_/]+\.py")
+SHARD_JOB = {"runs-on": "ubuntu-latest", "timeout-minutes": 30}
+SHARD_ENV = {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep"}
+# The setup steps a shard copies from the policy job, each found there by one key: the action it uses, its name or
+# its run line. Copying them keeps one pin per action for Dependabot to bump, and the OPA check the same in both.
+SHARD_SETUP = (
+    ("uses", "actions/checkout@"),
+    ("uses", "open-policy-agent/setup-opa@"),
+    ("name", "Check the OPA binary against the SHA-256 src/knight/opa.py pins"),
+    ("uses", "actions/setup-python@"),
+    ("run", "pip install --require-hashes -r requirements-dev.txt"),
+    ("name", "Install Semgrep in an environment of its own (version and hashes pinned)"),
+)
 
 
 def is_test_module(name: str) -> bool:
@@ -1074,12 +1088,39 @@ def is_test_module(name: str) -> bool:
     return name.startswith("tests/") and base.endswith(".py") and (base.startswith("test_") or base.endswith("_test.py"))
 
 
+def shard_job(policy: dict, number: int, count: int, modules: list[str]) -> dict | str:
+    """The one job unit test shard `number` of `count` may be: the policy job's setup steps, then one pytest step over
+    `modules`. Only the module list differs from shard to shard. A string names a setup step policy lacks."""
+    steps = []
+    for key, value in SHARD_SETUP:
+        found = [s for s in policy.get("steps") or [] if isinstance(s, dict)
+                 and (str(s.get(key, "")).startswith(value) if key == "uses" else s.get(key) == value)]
+        if len(found) != 1:
+            return f"{CI}: the {facts.GATE} job needs exactly one step with {key} {value}, which each shard copies; found {len(found)}"
+        steps.append(found[0])
+    run = " ".join([*SHARD_RUN, *modules])
+    steps.append({"name": f"Python unit tests, shard {number} of {count}", "env": dict(SHARD_ENV), "run": run})
+    return {**SHARD_JOB, "steps": steps}
+
+
+def _first_difference(job: dict, want: dict) -> str:
+    for key in SHARD_JOB:
+        if job.get(key) != want[key]:
+            return key
+    have, steps = job.get("steps") or [], want["steps"]
+    for i, step in enumerate(steps):
+        if i >= len(have) or have[i] != step:
+            return f"step {i + 1}"
+    return "its number of steps"
+
+
 def check_shards(errors: list[str]) -> None:
     """The unit tests run in the shard jobs the policy job needs, and each tracked test module is in exactly one.
 
     Each shard names its modules one by one, so a new module no shard names would never run in CI and its tests
-    would pass review unrun (the pytest shards, 2026-11-04). The policy job's gate over the shards is held by
-    scripts/facts.py `gate_errors`, reported here too.
+    would pass review unrun (the pytest shards, 2026-11-04). Each shard job must equal `shard_job` for its module
+    list, so no key, step or environment can let it pass with its tests unrun. The policy job's gate over the
+    shards is held by scripts/facts.py `gate_errors`, reported here too.
     """
     if CI not in tracked.files(ROOT):
         errors.append(f"{CI}: missing or not tracked; its shard jobs run the unit tests")
@@ -1093,23 +1134,34 @@ def check_shards(errors: list[str]) -> None:
     seen: dict[str, list[str]] = {}
     for shard in shards:
         job = (ci.get("jobs") or {}).get(shard)
-        if not isinstance(job, dict):
-            continue  # gate_errors names a need that is not a job
+        if not isinstance(job, dict) or not facts.SHARD_NAME.fullmatch(shard):
+            continue  # gate_errors names a need that is not a job or not a shard's name
         steps = [s for s in job.get("steps") or [] if isinstance(s, dict) and "-m pytest" in str(s.get("run", ""))]
         if len(steps) != 1:
             errors.append(f"{CI}: shard {shard} needs exactly one pytest step, found {len(steps)}")
             continue
-        # A job that may fail reports success to the job that needs it, and a step with an if may never run, so the
-        # shard would pass with its tests unrun or failed.
-        if "continue-on-error" in job or not set(steps[0]) <= {"name", "env", "run"}:
-            errors.append(f"{CI}: shard {shard} has no continue-on-error, and its pytest step has only a name, env and run")
-            continue
-        runs = [str(steps[0]["run"])]
-        words = shlex.split(runs[0])
+        words = str(steps[0]["run"]).split()
         files = words[len(SHARD_RUN):]
-        if tuple(words[:len(SHARD_RUN)]) != SHARD_RUN or not files or not all(is_test_module(w) for w in files):
+        if (tuple(words[:len(SHARD_RUN)]) != SHARD_RUN or not files
+                or not all(SHARD_MODULE.fullmatch(w) and is_test_module(w) for w in files)):
             errors.append(f"{CI}: shard {shard} runs pytest some other way; a shard runs `{' '.join(SHARD_RUN)}` followed only by test modules")
             continue
+        want = shard_job(ci["jobs"][facts.GATE], int(shard.split("-")[1]), len(shards), files)
+        if isinstance(want, str):
+            errors.append(want)
+            return
+        # Job keys reach every step: a job that may fail reports success to the job that needs it, an if or a matrix
+        # changes whether and how it runs, env and defaults change what the pytest step runs, a container or services
+        # change where, and a name of its own could be a second check called policy.
+        extra = sorted(set(job) - set(want))
+        if extra:
+            errors.append(f"{CI}: shard {shard} sets {', '.join(extra)}; a shard job has only runs-on, timeout-minutes and"
+                          " steps, so nothing around its steps changes what they run")
+        # Every step is held to the template too, so no step may set the environment of the next, soften the pytest
+        # step, or run an unpinned action or an unchecked OPA.
+        elif job != want:
+            errors.append(f"{CI}: shard {shard} differs from the shard template at {_first_difference(job, want)}; only its"
+                          " module list may change (scripts/check_repo.py shard_job)")
         for name in files:
             seen.setdefault(name, []).append(shard)
     modules = {n for n in tracked.files(ROOT) if is_test_module(n)}

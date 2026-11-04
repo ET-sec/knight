@@ -424,6 +424,9 @@ def run(fix: bool = False, tag: bool = False) -> list[str]:
 # 2026-11-04: "a final check still called policy, so your GitHub merge protection doesn't change").
 GATE = "policy"
 GATE_STEP_NAME = "Every unit test shard this job needs passed"
+# The names the jobs policy needs may take. result_variable maps unit-1, unit_1 and Unit-1 to one variable, so only
+# these names keep one variable per shard, and the gate step reads each shard's result.
+SHARD_NAME = re.compile(r"unit-[1-9][0-9]*")
 
 
 def gate_needs(ci: dict) -> list[str]:
@@ -464,7 +467,25 @@ def gate_errors(ci: dict) -> list[str]:
         return []
     jobs = ci.get("jobs") or {}
     job = jobs[GATE]
-    errors = [f"ci.yml: the {GATE} job needs {j}, which is not a job in ci.yml" for j in needs if j not in jobs]
+    errors = [f"ci.yml: the {GATE} job needs {j}; the jobs it needs are the unit test shards, named unit-1, unit-2"
+              " and so on, one result variable each" for j in needs if not SHARD_NAME.fullmatch(j)]
+    twice = sorted({j for j in needs if needs.count(j) > 1})
+    if twice:
+        errors.append(f"ci.yml: the {GATE} job needs {', '.join(twice)} more than once")
+    else:
+        by_variable: dict[str, list[str]] = {}
+        for j in needs:
+            by_variable.setdefault(result_variable(j), []).append(j)
+        errors += [f"ci.yml: the {GATE} job needs {', '.join(js)}, which share the result variable {v}"
+                   for v, js in by_variable.items() if len(js) > 1]
+    errors += [f"ci.yml: the {GATE} job needs {j}, which is not a job in ci.yml" for j in needs
+               if not isinstance(jobs.get(j), dict)]
+    # Workflow and job env reach the gate step and, at the workflow level, every shard: PYTEST_ADDOPTS=--collect-only
+    # runs no test, and BASH_ENV runs a file before each step. A default shell of `true {0}` runs no line at all.
+    errors += [f"ci.yml: the workflow sets {key}, which reaches the {GATE} job and every shard it needs; it sets none"
+               for key in ("env", "defaults") if key in ci]
+    errors += [f"ci.yml: the {GATE} job sets {key}, which reaches its gate step; it sets none"
+               for key in ("env", "defaults") if key in job]
     if str(job.get("if", "")).strip() not in ("always()", "${{ always() }}"):
         errors.append(f"ci.yml: the {GATE} job needs {', '.join(needs)}, so it runs with `if: always()`: without it a"
                       f" failed one skips {GATE}, and GitHub counts a skipped required check as passed")

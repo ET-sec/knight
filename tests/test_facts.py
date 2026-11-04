@@ -240,19 +240,19 @@ def test_the_ruleset_compares_check_names(repo, monkeypatch):
 
 GATED = """\
 jobs:
-  s1: {}
-  s2: {}
+  unit-1: {}
+  unit-2: {}
   policy:
-    needs: [s1, s2]
+    needs: [unit-1, unit-2]
     if: always()
     steps:
       - name: Every unit test shard this job needs passed
         env:
-          RESULT_S1: ${{ needs.s1.result }}
-          RESULT_S2: ${{ needs.s2.result }}
+          RESULT_UNIT_1: ${{ needs.unit-1.result }}
+          RESULT_UNIT_2: ${{ needs.unit-2.result }}
         run: |
-          test "$RESULT_S1" = success || { echo "s1 ended $RESULT_S1, not success"; exit 1; }
-          test "$RESULT_S2" = success || { echo "s2 ended $RESULT_S2, not success"; exit 1; }
+          test "$RESULT_UNIT_1" = success || { echo "unit-1 ended $RESULT_UNIT_1, not success"; exit 1; }
+          test "$RESULT_UNIT_2" = success || { echo "unit-2 ended $RESULT_UNIT_2, not success"; exit 1; }
       - run: true
   lab: {}
 """
@@ -273,13 +273,13 @@ def test_the_ruleset_leaves_out_the_jobs_policy_needs(repo, monkeypatch):
     _ruleset(monkeypatch, "policy")
     assert facts.check_ruleset() == ["ci.yml job lab is neither a required check on main nor in the policy job's needs"]
     # A shard the ruleset requires anyway would make the required_checks count wrong.
-    _ruleset(monkeypatch, "policy", "lab", "s1")
-    assert facts.check_ruleset() == ["required check s1 is a job the policy job needs, which the required_checks fact leaves out"]
+    _ruleset(monkeypatch, "policy", "lab", "unit-1")
+    assert facts.check_ruleset() == ["required check unit-1 is a job the policy job needs, which the required_checks fact leaves out"]
     # Dropped from needs, a shard is a job that is neither, and the gate step still reads its result.
-    ci.write_text(GATED.replace("needs: [s1, s2]", "needs: [s1]"))
+    ci.write_text(GATED.replace("needs: [unit-1, unit-2]", "needs: [unit-1]"))
     _ruleset(monkeypatch, "policy", "lab")
     errors = facts.check_ruleset()
-    assert "ci.yml job s2 is neither a required check on main nor in the policy job's needs" in errors
+    assert "ci.yml job unit-2 is neither a required check on main nor in the policy job's needs" in errors
     assert any("first step" in e for e in errors)
     # Without if: always(), a failed shard would skip policy, and a skipped required check counts as passed.
     ci.write_text(GATED.replace("    if: always()\n", ""))

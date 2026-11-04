@@ -32,7 +32,9 @@ def _module(root):
 
 
 def _tests():
-    return [n for n in tracked.files(REPO) if n.startswith("tests/") and n.rsplit("/", 1)[-1].startswith("test_") and n.endswith(".py")]
+    """The modules pytest collects under tests/ by its default patterns, test_*.py and *_test.py."""
+    return [n for n in tracked.files(REPO) if n.startswith("tests/") and n.endswith(".py")
+            and (n.rsplit("/", 1)[-1].startswith("test_") or n.endswith("_test.py"))]
 
 
 def _shard_step(job):
@@ -131,6 +133,48 @@ def test_a_shard_that_runs_pytest_any_other_way_is_reported(shards, prefix):
     assert f"{CI}: shard unit-1 runs pytest some other way; a shard runs `python -m pytest -q -n auto` followed only by test modules" in errors
 
 
+def test_a_shard_that_runs_pytest_with_no_modules_is_reported(shards):
+    # pytest with no paths collects from its rootdir, every module, so the shard would rerun the whole suite.
+    errors = shards(lambda doc: _set_files(doc, "unit-2", []))
+    assert f"{CI}: shard unit-2 runs pytest some other way; a shard runs `python -m pytest -q -n auto` followed only by test modules" in errors
+
+
+@pytest.mark.parametrize("name", ["'{}'", '"{}"', "{}''", "{};true", "{}$IFS"])
+def test_a_module_name_with_shell_syntax_is_reported(shards, name):
+    # The shell reads the module list, so quotes or a separator in a name would run what the list does not show.
+    def quoted(doc):
+        files = _files(doc, "unit-3")
+        _set_files(doc, "unit-3", [name.format(files[0]), *files[1:]])
+
+    assert shards(quoted)[:1] == [f"{CI}: shard unit-3 runs pytest some other way; a shard runs `python -m pytest -q -n auto`"
+                                  " followed only by test modules"]
+
+
+def test_a_test_module_outside_tests_is_no_shard_module(shards):
+    (shards.root / "scripts").mkdir()
+    (shards.root / "scripts/test_helper.py").write_text("def test_x():\n    pass\n")
+    gitrepo.stage(shards.root, "scripts/test_helper.py")
+    assert shards() == []
+    errors = shards(lambda doc: _set_files(doc, "unit-1", [*_files(doc, "unit-1"), "scripts/test_helper.py"]))
+    assert errors[:1] == [f"{CI}: shard unit-1 runs pytest some other way; a shard runs `python -m pytest -q -n auto` followed only by test modules"]
+
+
+def test_a_new_module_named_the_other_pytest_way_is_reported(shards):
+    (shards.root / "tests/brand_new_test.py").write_text("def test_x():\n    pass\n")
+    gitrepo.stage(shards.root, "tests/brand_new_test.py")
+    assert shards() == [f"tests/brand_new_test.py: no unit test shard in {CI} runs it; add it to the list of one shard the policy job needs"]
+    assert shards(lambda doc: _set_files(doc, "unit-3", [*_files(doc, "unit-3"), "tests/brand_new_test.py"])) == []
+
+
+def test_an_untracked_ci_yml_is_reported(tmp_path):
+    (tmp_path / CI).parent.mkdir(parents=True)
+    shutil.copy2(REPO / CI, tmp_path / CI)
+    gitrepo.init(tmp_path)
+    errors: list[str] = []
+    _module(tmp_path).check_shards(errors)
+    assert errors == [f"{CI}: missing or not tracked; its shard jobs run the unit tests"]
+
+
 def test_a_shard_with_no_pytest_step_is_reported(shards):
     def none(doc):
         doc["jobs"]["unit-2"]["steps"].remove(_shard_step(doc["jobs"]["unit-2"]))
@@ -147,20 +191,75 @@ def test_a_shard_with_two_pytest_steps_is_reported(shards):
     assert shards(two)[0] == f"{CI}: shard unit-2 needs exactly one pytest step, found 2"
 
 
-@pytest.mark.parametrize("where, key, value", [
-    ("job", "continue-on-error", True),
-    ("step", "continue-on-error", True),
-    ("step", "if", "false"),
-    ("step", "shell", "bash {0} || true"),
+@pytest.mark.parametrize("key, value", [
+    ("continue-on-error", True),
+    ("continue-on-error", "${{ true }}"),
+    ("env", {"PYTEST_ADDOPTS": "--collect-only"}),
+    ("env", {"BASH_ENV": "/dev/null"}),
+    ("defaults", {"run": {"shell": "true {0}"}}),
+    ("if", "false"),
+    ("container", "python:3.12"),
+    ("services", {"db": {"image": "postgres"}}),
+    ("strategy", {"matrix": {"python": ["3.12"]}}),
+    ("name", "policy"),
 ])
-def test_a_shard_that_can_pass_with_its_tests_unrun_or_failed_is_reported(shards, where, key, value):
-    # A job that may fail reports success to the policy job, and a pytest step that is skipped leaves the shard green.
+def test_a_shard_job_key_that_could_change_what_it_runs_is_reported(shards, key, value):
+    # A job that may fail reports success to the policy job; job env and defaults reach the pytest step; a second
+    # check named policy would answer for the required one.
     def soften(doc):
-        job = doc["jobs"]["unit-3"]
-        (job if where == "job" else _shard_step(job))[key] = value
+        doc["jobs"]["unit-3"][key] = value
 
-    errors = shards(soften)
-    assert errors[0] == f"{CI}: shard unit-3 has no continue-on-error, and its pytest step has only a name, env and run"
+    assert shards(soften) == [f"{CI}: shard unit-3 sets {key}; a shard job has only runs-on, timeout-minutes and steps,"
+                              " so nothing around its steps changes what they run"]
+
+
+@pytest.mark.parametrize("change", [
+    {"continue-on-error": True},
+    {"continue-on-error": "${{ true }}"},
+    {"if": "false"},
+    {"shell": "bash {0} || true"},
+    {"env": {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep", "PYTEST_ADDOPTS": "--collect-only"}},
+    {"env": {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep", "BASH_ENV": "/dev/null"}},
+    {"env": {"PYTHONPATH": "src"}},
+    {"name": "Python unit tests"},
+])
+def test_a_pytest_step_off_the_template_is_reported(shards, change):
+    def soften(doc):
+        _shard_step(doc["jobs"]["unit-3"]).update(change)
+
+    assert shards(soften) == [f"{CI}: shard unit-3 differs from the shard template at step 7; only its module list may"
+                              " change (scripts/check_repo.py shard_job)"]
+
+
+def test_an_earlier_step_that_sets_the_environment_is_reported(shards):
+    # A line written to $GITHUB_ENV becomes the environment of every later step, the pytest step's too.
+    def env(doc):
+        doc["jobs"]["unit-3"]["steps"].insert(6, {"run": 'echo "PYTEST_ADDOPTS=--collect-only" >> "$GITHUB_ENV"'})
+
+    assert shards(env) == [f"{CI}: shard unit-3 differs from the shard template at step 7; only its module list may"
+                           " change (scripts/check_repo.py shard_job)"]
+
+
+@pytest.mark.parametrize("index, change", [
+    (0, {"uses": "actions/checkout@v4"}),
+    (1, {"with": {"version": "latest"}}),
+    (2, {"run": "true"}),
+    (4, {"run": "pip install -r requirements-dev.txt"}),
+])
+def test_a_setup_step_off_the_template_is_reported(shards, index, change):
+    # The shards copy the policy job's setup, so an unpinned action or an unchecked OPA would not pass review here.
+    def other(doc):
+        doc["jobs"]["unit-1"]["steps"][index].update(change)
+
+    assert shards(other) == [f"{CI}: shard unit-1 differs from the shard template at step {index + 1}; only its module"
+                             " list may change (scripts/check_repo.py shard_job)"]
+
+
+def test_a_workflow_env_or_defaults_is_reported(shards):
+    def top(doc):
+        doc["env"] = {"PYTEST_ADDOPTS": "--collect-only"}
+
+    assert shards(top) == ["ci.yml: the workflow sets env, which reaches the policy job and every shard it needs; it sets none"]
 
 
 def test_a_policy_job_that_needs_no_shard_is_reported(shards):
@@ -176,3 +275,20 @@ def test_a_policy_job_that_needs_no_shard_is_reported(shards):
 def test_the_gate_errors_are_reported_here_too(shards):
     errors = shards(lambda doc: doc["jobs"]["policy"].pop("if"))
     assert len(errors) == 1 and "always()" in errors[0]
+
+
+def test_a_step_after_the_pytest_step_is_reported(shards):
+    # A later step could overwrite what the tests wrote or fail the job for another reason; the template ends with pytest.
+    def after(doc):
+        doc["jobs"]["unit-2"]["steps"].append({"run": "true"})
+
+    assert shards(after) == [f"{CI}: shard unit-2 differs from the shard template at its number of steps; only its"
+                             " module list may change (scripts/check_repo.py shard_job)"]
+
+
+def test_a_policy_job_without_the_setup_the_shards_copy_is_reported(shards):
+    def bare(doc):
+        doc["jobs"]["policy"]["steps"] = [s for s in doc["jobs"]["policy"]["steps"] if not str(s.get("uses", "")).startswith("actions/checkout@")]
+
+    assert shards(bare) == [f"{CI}: the policy job needs exactly one step with uses actions/checkout@, which each shard"
+                            " copies; found 0"]

@@ -27,7 +27,9 @@ jobs:
   # one of them. The lists were balanced by the number of tests in each module. Each shard has the setup the tests
   # need: the pinned OPA checked against its hash for the tests that run the gate, and Semgrep in an environment of
   # its own for tests/test_semgrep.py. The shards are not required checks: the policy job needs them and fails
-  # unless each one passed.
+  # unless each one passed. Each shard is held to one template (scripts/check_repo.py shard_job): the policy job's
+  # setup steps, then the pytest step, with only the module list free and no job key beyond runs-on, timeout-minutes
+  # and steps. Nothing here sets env or defaults at the workflow level, since those would reach every shard.
   unit-1:
     runs-on: ubuntu-latest
     timeout-minutes: 30
