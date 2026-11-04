@@ -2043,13 +2043,14 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
 # chain's head. It names no target, address or path, and changes no fact a plan rests on (decision.NO_FACT).
 
 TOOL_SET = "tool_set"
-# The largest `tool_set` data, as canonical JSON, Knight writes: the whole chain line stays under 16 kibibytes.
-MAX_TOOL_SET = 15 << 10
+# The longest `tool_set` chain line Knight writes, measured as audit.append writes it, newline included, so the line
+# stays under 16 kibibytes (`record_tool_set`).
+MAX_TOOL_SET = (16 << 10) - 1
 
 
 class ToolSetError(LockError):
     """The tools in force cannot be named: a lock, the machine lock, the manifest or the tools chain cannot be read,
-    or the entry would be over MAX_TOOL_SET."""
+    or the entry's chain line would be longer than MAX_TOOL_SET."""
 
 
 class _Current(Exception):
@@ -2088,9 +2089,6 @@ def tool_set(root: Path | None = None) -> dict[str, Any]:
                        "image_id": held.image_id if held is not None and held.lock_entry_sha256 == sha else None}
     data = {"lock_sha256": hashlib.sha256(canonical_lock_bytes(entries)).hexdigest(), "tools": tools,
             "tools_chain": {"seq": chain[-1]["seq"], "hash": chain[-1]["hash"]} if chain else None}
-    size = len(canonical_lock_bytes(data))
-    if size > MAX_TOOL_SET:
-        raise ToolSetError(f"the tool set is {size} bytes, over the {MAX_TOOL_SET} a chain entry takes, so no call runs")
     return data
 
 
@@ -2127,6 +2125,16 @@ def record_tool_set(engagement: str, root: Path | None = None) -> dict[str, Any]
     def due(entries: list[dict[str, Any]]) -> str | None:
         if not tool_set_due(entries, data):
             raise _Current
+        # The line as audit.append writes it, with the seq and prev it takes under this same lock. The time and the
+        # hash stand in at the fixed widths audit writes them (a microsecond UTC time, a SHA-256 in hex), so measuring
+        # reads no clock.
+        prev, seq = (entries[-1]["hash"], entries[-1]["seq"] + 1) if entries else (audit.GENESIS, 0)
+        line = {"seq": seq, "time": "0000-00-00T00:00:00.000000Z", "engagement": engagement, "kind": TOOL_SET,
+                "prev": prev, "data": data, "sync": "full", "hash": "0" * 64}
+        size = len((json.dumps(line, sort_keys=True) + "\n").encode("utf-8"))
+        if size > MAX_TOOL_SET:
+            raise ToolSetError(f"the tool set's chain line is {size} bytes, longer than the {MAX_TOOL_SET} a chain "
+                               "entry takes, so no call runs")
         return None
 
     try:

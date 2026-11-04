@@ -138,7 +138,7 @@ def test_a_call_whose_tool_set_cannot_be_recorded_refuses_before_any_claim(verif
     # own state, which no run credential counts, before any claim and any container.
     if why == "over the cap":
         monkeypatch.setattr(supply, "MAX_TOOL_SET", 64)
-        said = "over"
+        said = "longer than"
     else:
         head = supply.consent(at_terminal=True, confirm=lambda _: False, accept_lock=None, show=lambda _: None)
         chain = supply.tools_chain()
@@ -181,3 +181,19 @@ def test_a_tool_set_is_written_again_when_an_installed_image_id_changes_and_not_
     assert {t: v for t, v in third["data"]["tools"].items() if t != "nmap"} == \
         {t: v for t, v in second["data"]["tools"].items() if t != "nmap"}
     assert supply.record_tool_set(ENGAGEMENT) is None and len(tool_sets()) == 3
+
+
+def test_the_tool_set_cap_measures_the_chain_line_as_written(home, monkeypatch):
+    # The cap is on the line audit.append writes, newline included, at the edge: a cap one byte
+    # short of the line refuses it and writes nothing, and a cap of exactly its length writes it.
+    fakebackend.installed()
+    first = supply.record_tool_set("eng-cap-a")
+    assert first is not None
+    [line] = audit.chain_path("eng-cap-a").read_bytes().splitlines(keepends=True)
+    monkeypatch.setattr(supply, "MAX_TOOL_SET", len(line) - 1)
+    with pytest.raises(supply.ToolSetError, match=f"the tool set's chain line is {len(line)} bytes"):
+        supply.record_tool_set("eng-cap-b")
+    assert audit.read_text("eng-cap-b") in (None, "")
+    monkeypatch.setattr(supply, "MAX_TOOL_SET", len(line))
+    assert supply.record_tool_set("eng-cap-b") is not None
+    assert [len(x) for x in audit.chain_path("eng-cap-b").read_bytes().splitlines(keepends=True)] == [len(line)]
