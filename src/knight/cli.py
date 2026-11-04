@@ -54,7 +54,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, deadman, decide, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, intake, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, deadman, decide, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, intake, keystore, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -1051,9 +1051,30 @@ def _refusals(answer: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _detach_key(args: argparse.Namespace, calls: list[dict[str, Any]]) -> None:
+    """Make the evidence key of the calls' one engagement before anything is sent, as a first run in the foreground
+    makes it (keystore.ensure): knightd never makes a key, and admission refuses an engagement with none
+    (`no_evidence_key`). Under passphrase custody ensure makes none and raises KeystoreError naming
+    `knight evidence migrate`. What admission refuses by a code of its own is sent as it is: calls naming more than
+    one engagement or one that is no id, a scope that does not verify read only, still needs passkey state recorded,
+    or names another engagement, and an engagement that is halted or closed."""
+    named = {c.get("engagement") for c in calls}
+    engagement = next(iter(named)) if len(named) == 1 else None
+    if not isinstance(engagement, str) or not paths.safe_id(engagement):
+        return
+    try:
+        verified = scope.verify(Path(args.scope), Path(args.pub), read_only=True)
+    except (scope.ScopeError, OSError, ValueError):
+        return
+    if verified.get("engagement") != engagement or audit.halted(engagement):
+        return
+    keystore.ensure(engagement, scope=verified)
+
+
 @_knightd_errors
 def _detach(args: argparse.Namespace) -> int:
-    """Hand the calls file to knightd, starting it when none runs; exit 0 when it is admitted whole, 2 when refused."""
+    """Hand the calls file to knightd, starting it when none runs; exit 0 when it is admitted whole, 2 when refused.
+    The engagement's evidence key is made first (`_detach_key`); a refusal there sends nothing."""
     given = [flag for attr, flag in DETACH_REFUSES if getattr(args, attr)]
     if given:
         raise run.RunError(f"--detach hands a calls file to knightd, and {', '.join(given)} "
@@ -1063,6 +1084,11 @@ def _detach(args: argparse.Namespace) -> int:
     if args.interactive and args.background:
         raise run.RunError("--interactive and --background ask for different classes; give one of them")
     calls = _load_calls(Path(args.calls))
+    try:
+        _detach_key(args, calls)
+    except keystore.KeystoreError as exc:
+        print(f"refuse: {t(exc)}", file=sys.stderr)
+        return 2
     request: dict[str, Any] = {"verb": "submit", "scope": os.path.abspath(args.scope), "pub": os.path.abspath(args.pub),
                                "calls": calls, "workers": args.workers, "per_target": args.per_target}
     for attr, _ in DETACH_CLASSES:

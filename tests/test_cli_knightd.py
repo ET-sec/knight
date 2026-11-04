@@ -29,7 +29,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import cli, control, deadman, intake, knightd, observe, paths, queuestore
+from knight import audit, cli, control, deadman, intake, keystore, knightd, observe, paths, queuestore, records, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -248,6 +248,72 @@ def test_detach_needs_calls(signed, capsys):
     assert cli.main(["run", "--detach", "--scope", str(signed[0]), "--pub", str(signed[1])]) == 2
     assert "--calls" in capsys.readouterr().err
     assert not lock_held()
+
+
+def keyless_scope(folder: Path) -> tuple[Path, Path]:
+    """The lab scope signed with a throwaway key made in `folder`, for an engagement that has no evidence key yet."""
+    path = folder / "lab.yaml"
+    path.write_text(kf.EXAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
+    private, public = folder / "op.key", folder / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return path, public
+
+
+def submits(monkeypatch) -> list[dict[str, Any]]:
+    """Every submit request the knight command sends to knightd from now on, in order."""
+    sent: list[dict[str, Any]] = []
+    ask = intake.Client.ask
+
+    def recorded(self: intake.Client, name: str, request: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        if request.get("verb") == "submit":
+            sent.append(dict(request))
+        return ask(self, name, request, *args, **kwargs)
+
+    monkeypatch.setattr(intake.Client, "ask", recorded)
+    return sent
+
+
+def chain_kinds() -> list[tuple[str, Any]]:
+    """Each entry of the engagement's chain as its kind and, for a `sched` entry, its op."""
+    return [(e["kind"], e["data"].get("op") if e["kind"] == "sched" else None) for e in audit.entries(ENG)]
+
+
+def test_detach_makes_the_engagements_evidence_key_before_it_sends(tmp_path, monkeypatch, capsys):
+    """knightd never makes a key, so --detach makes it first under file custody, as a first foreground
+    run would, and the engagement's chain names the key before the submission's admit entry."""
+    unkeyed = keyless_scope(tmp_path)
+    sent = submits(monkeypatch)
+    with kf.running() as daemon:
+        assert cli.main(["pause", ENG]) == 0
+        wait_for(lambda: daemon.holds.held(ENG))
+        capsys.readouterr()
+        assert detach(unkeyed, calls_file(tmp_path, 3)) == 0
+        assert "admitted 3 calls" in capsys.readouterr().out
+        assert len(stored()) == 3
+    assert len(sent) == 1
+    kinds = chain_kinds()
+    assert kinds.count((keystore.KEY, None)) == 1 and kinds.count(("sched", "admit")) == 1
+    assert kinds.index((keystore.KEY, None)) < kinds.index(("sched", "admit"))
+
+
+def test_detach_under_passphrase_custody_with_no_key_refuses_before_sending(tmp_path, monkeypatch, capsys):
+    """Under passphrase custody a run never asks for the passphrase, so --detach makes no key, prints keystore's
+    refusal naming knight evidence migrate in one line, and sends knightd nothing."""
+    unkeyed = keyless_scope(tmp_path)
+    (paths.private_dir(paths.home()) / "knight.toml").write_text('[evidence]\ncustody = "passphrase"\n', encoding="utf-8")
+    sent = submits(monkeypatch)
+    with kf.running() as daemon:
+        assert cli.main(["pause", ENG]) == 0
+        wait_for(lambda: daemon.holds.held(ENG))
+        capsys.readouterr()
+        assert detach(unkeyed, calls_file(tmp_path, 3)) == 2
+        err = capsys.readouterr().err
+        assert sent == [] and stored() == [] and sum(daemon.commit.counts(ENG).values()) == 0
+    (line,) = [line for line in err.splitlines() if line.strip()]
+    assert line.startswith("refuse: ") and "passphrase custody" in line and records.migrate_command(ENG) in line
+    kinds = chain_kinds()
+    assert (keystore.KEY, None) not in kinds and ("sched", "admit") not in kinds and ("sched", "refuse") not in kinds
 
 
 def test_pause_with_knightd_down_writes_the_flag_and_status_shows_it(capsys):
