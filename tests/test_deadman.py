@@ -366,6 +366,42 @@ def test_a_ping_of_an_earlier_run_that_lands_late_leaves_the_next_runs_first_pin
     assert send.bodies() == [(URL, deadman.ALIVE)] * 2
 
 
+class NoThread(threading.Thread):
+    """A thread the system cannot start, as when the process has run out of threads."""
+
+    def start(self) -> None:
+        raise RuntimeError("can't start new thread")
+
+
+def test_a_send_whose_thread_cannot_start_warns_once_and_is_tried_again(capsys):
+    """A RuntimeError from Thread.start never reaches knightd's loop. It counts as a failed send:
+    one warning, the ping tried again RETRY_SECONDS later, and an end ping tried again on the next pass."""
+    send = Sent()
+    dm = watch(send, END_URL)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(deadman.threading, "Thread", NoThread)
+        dm.tick(True, True, 0.0)
+        dm.tick(True, True, 1.0)
+    assert send.sent == []
+    err = capsys.readouterr().err
+    assert err.count("knightd: warning: the dead man's switch could not ping its receiver (RuntimeError)") == 1
+    ticked(dm, True, True, deadman.RETRY_SECONDS - 0.1)
+    assert send.sent == []
+    ticked(dm, True, True, deadman.RETRY_SECONDS)
+    assert send.bodies() == [(URL, deadman.ALIVE)]
+    assert "the dead man's switch pings its receiver again" in capsys.readouterr().err
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(deadman.threading, "Thread", NoThread)
+        dm.tick(False, True, 20.0)
+    ticked(dm, False, True, 20.1)
+    assert send.bodies() == [(URL, deadman.ALIVE), (END_URL, deadman.END)], "the end ping waits for no backoff"
+    ticked(dm, False, True, 20.2)
+    # The end ping was taken, so the failed start leaves no second one behind it.
+    ticked(dm, False, True, 20.0 + deadman.RETRY_SECONDS)
+    ticked(dm, False, True, 40.0)
+    assert send.bodies() == [(URL, deadman.ALIVE), (END_URL, deadman.END)]
+
+
 def test_a_stopped_switch_sends_nothing_and_its_sender_ends_within_the_timeout(monkeypatch):
     monkeypatch.setattr(deadman, "TIMEOUT_SECONDS", 0.3)
     send = Sent()

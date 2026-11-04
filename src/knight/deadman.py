@@ -253,14 +253,22 @@ class DeadMan:
 
     def _launch(self, url: str, body: bytes, at: float, retry: bool = False) -> bool:
         """Start one send, begun at `at`, on its own thread; False, sending nothing, when one is still in flight.
-        `retry` is for the first end ping, which is tried once more when it fails."""
+        `retry` is for the first end ping, which is tried once more when it fails. A thread that cannot start
+        (RuntimeError, as when the process has run out of threads) counts as a failed send, and gives False too."""
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
-            self._thread = threading.Thread(target=self._send, args=(url, body, at, self._run, retry), name=THREAD,
-                                            daemon=True)
-            self._thread.start()
-            return True
+            run = self._run
+            thread = threading.Thread(target=self._send, args=(url, body, at, run, retry), name=THREAD, daemon=True)
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                failed = type(exc).__name__
+            else:
+                self._thread = thread
+                return True
+        self._settle(body, at, run, retry, failed)
+        return False
 
     def _send(self, url: str, body: bytes, at: float, run: int, retry: bool) -> None:
         assert self.send is not None
@@ -270,6 +278,11 @@ class DeadMan:
             outcome = type(exc).__name__
         else:
             outcome = ""
+        self._settle(body, at, run, retry, outcome)
+
+    def _settle(self, body: bytes, at: float, run: int, retry: bool, outcome: str) -> None:
+        """Record how the send begun at `at` ended, `outcome` the exception class's name or empty when it was taken,
+        and warn when the outcome changed."""
         with self._lock:
             if run == self._run and body == ALIVE:
                 if outcome:
@@ -278,6 +291,9 @@ class DeadMan:
                     self._last, self._failed_at = at, None
             elif body == END and outcome and retry:
                 self._end_failed_at = at
+            elif body == END and not outcome:
+                # Taken, so no try is left behind it, one a thread that could not start set included.
+                self._end_failed_at = None
             before, self._outcome = self._outcome, outcome
         if outcome == before:
             return
