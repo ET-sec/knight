@@ -1375,6 +1375,68 @@ def test_two_batches_pausing_at_once_neither_parks_the_other():
     assert runner.sched._parked == frozenset({c})
 
 
+def _wrapped_hooks(monkeypatch, pick: Callable[[Callable[[], int | None]], int | None],
+                   on_died: Callable[[Callable[[str], None], str], None]) -> None:
+    """Passes the pump's own pick and on_died to execute_many through the test's `pick` and `on_died`."""
+    real = dispatch.execute_many
+
+    def execute_many(*args: Any, **kwargs: Any) -> Any:
+        mine, dead = kwargs["pick"], kwargs["on_died"]
+        kwargs["pick"] = lambda: pick(mine)
+        kwargs["on_died"] = lambda why: on_died(dead, why)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "execute_many", execute_many)
+
+
+def test_a_call_handed_out_and_left_untaken_as_a_worker_dies_goes_back_to_the_scheduler(monkeypatch, signed):
+    # Worker B's pick hands it b1, then worker A's lease of a0 raises before B takes b1, so the
+    # dispatcher leaves b1 untaken. The batch ends held dispatch_failed and gives b1 back (`_release`): the scheduler
+    # holds no call of the submission as running.
+    kf.scheduler_slots(4)
+    starts = stub(monkeypatch, Starts())
+    b_picked, a_died = threading.Event(), threading.Event()
+    order: list[int | None] = []
+    lock = threading.Lock()
+
+    def pick(real: Callable[[], int | None]) -> int | None:
+        n = real()
+        with lock:
+            order.append(n)
+            second = len(order) == 2
+        if second:
+            # B holds its call until A's worker has died, so the dispatcher finds the death before B takes it.
+            b_picked.set()
+            assert a_died.wait(10), "A's worker never died"
+        return n
+
+    def on_died(real: Callable[[str], None], why: str) -> None:
+        a_died.set()
+        real(why)
+
+    _wrapped_hooks(monkeypatch, pick, on_died)
+    with kf.running() as daemon:
+        real_lease = daemon.commit.lease
+
+        def lease(call_id: str) -> bool:
+            if not b_picked.is_set():
+                assert b_picked.wait(10), "B never picked"
+                raise commitsvc.CommitError("the drill's lease fails once")
+            return real_lease(call_id)
+
+        monkeypatch.setattr(daemon.commit, "lease", lease)
+        admitted = submitted(signed, [call("a0.lab.test", rank=1), call("b1.lab.test", rank=2)], workers=2,
+                             per_target=1)["admitted"]
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.DISPATCH_FAILED and daemon.pump.running is None,
+                 seconds=10, what="the batch to end held dispatch_failed")
+        assert len([n for n in order if n is not None]) == 2
+        snapshot = daemon.pump.sched.snapshot()
+        assert (snapshot.running, snapshot.items) == ((), ())
+        rows = by_id(stored())
+        assert [(rows[i].state, rows[i].lease_count) for i in admitted] == [("queued", 0), ("queued", 0)]
+        assert starts.ids() == []
+
+
 # --- A decoy stop holds its lane until knight continue (owner decision) ---
 
 
