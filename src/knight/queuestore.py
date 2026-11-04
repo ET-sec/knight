@@ -95,6 +95,9 @@ UPGRADE_1 = (
 # The fields a move may set beside the state.
 MOVE_FIELDS = ("wait_reason", "outcome_seq")
 CALL_ID = re.compile(r"[0-9a-f]{32}")
+# The first bytes of a call document sealed under its engagement's payload key (records.seal_payload). This module
+# never seals or opens a document; it only names the format's prefix, once.
+SEALED_PREFIX = b"KNQP\x01"
 # Rows go in this many at a time, all inside the submission's one transaction.
 CHUNK = 500
 

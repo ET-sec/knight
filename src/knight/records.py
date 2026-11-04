@@ -18,6 +18,15 @@ has no key; a run and a lookup ask keystore.ensure for one before their first
 entry. Every writer returns the SHA-256 of the plaintext, so `evidence_sha256`,
 `record` and `record_sha256` in the chain keep their meaning.
 
+A call document waiting in queue.db is the one thing sealed another way, in its
+own section after the writers: `seal_payload` seals it with AES-GCM under a
+payload key HKDF derives from the writer card's name key (`_queue_key`, under a
+label in `KEY_LABELS`), with a random nonce and associated data that binds the
+engagement and the call id, and `open_payload` opens it, so whoever holds the
+card opens it and nothing is unwrapped. `queue_card` reads that card through
+keystore.writer_card and refuses a closed engagement. A row's target alias and
+dedup key are keyed names under the name key (`queue_alias`, `queue_dedup`).
+
 The writers (`store_evidence`, `store_stream`, `write_run_record`, `write_osint_record`,
 `keep_sealed`, `write_loot`, `write_plan` and `write_report`) are the only code
 that puts files there, and the reader `open` gives is the only code that reads
@@ -104,9 +113,12 @@ from pathlib import Path
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from knight import approval, audit, evidence, keystore, naming, paths
+from knight.queuestore import SEALED_PREFIX
 
 RECORD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\.json")
 # The name report.write gives a rendered report: the head it is pinned at, its tier and the start of its SHA-256.
@@ -404,6 +416,92 @@ def keep_sealed(engagement: str, digest: str, data: bytes) -> Path:
     except FileExistsError:
         pass
     return path
+
+
+# --- queued call documents --------------------------------------------------------
+
+# The labels a payload key is derived under (_queue_key), from the writer card's name key: one, the key a call document
+# waiting in queue.db is sealed under.
+QUEUE_PAYLOAD = "queue-payload"
+KEY_LABELS = (QUEUE_PAYLOAD,)
+# A queue row's call id, as queuestore.CALL_ID reads it: 32 lowercase hexadecimal characters.
+_CALL_ID = re.compile(r"[0-9a-f]{32}")
+_QUEUE_NONCE, _QUEUE_TAG = 12, 16
+# The kinds of the keyed names a queue row carries (evidence.name): its target alias and its dedup key.
+ALIAS, DEDUP = "alias", "dedup"
+
+
+def queue_card(engagement: str) -> keystore.WriterCard:
+    """The writer card a queued call document of the engagement is sealed and opened with, read through
+    keystore.writer_card, so it matches the `evidence_key` entry of the verified chain and nothing is unwrapped.
+    Refused once the engagement is closed, as a writer's card is refused (`_card`)."""
+    try:
+        if audit.closed_path(engagement).exists():
+            raise keystore.KeystoreError(_closed(engagement))
+        return keystore.writer_card(engagement)
+    except (keystore.KeystoreError, audit.AuditError) as exc:
+        raise RecordError(f"engagement {engagement!r} has no payload key here for its queued call documents: {exc}") from exc
+
+
+def _queue_key(card: keystore.WriterCard, label: str) -> bytes:
+    """The 32-byte key HKDF-SHA-256 derives from the card's name key for `label`, salted with the engagement. The name
+    key itself never seals anything, and each label gives a key of its own."""
+    if label not in KEY_LABELS:
+        raise RecordError(f"{label!r} is not a payload key label")
+    return HKDF(hashes.SHA256(), 32, salt=b"knight/" + card.engagement.encode("ascii"),
+                info=b"knight/" + label.encode("ascii")).derive(card.name_key)
+
+
+def _queue_aad(card: keystore.WriterCard, call_id: Any) -> bytes:
+    """The associated data of one queued document: `knight/queue-payload`, the engagement and the call id, each ended
+    by a zero byte, so a sealed document opens only as the call it was sealed for."""
+    if not isinstance(call_id, str) or not _CALL_ID.fullmatch(call_id):
+        raise RecordError(f"call id {call_id!r} of engagement {card.engagement!r} is not 32 lowercase hexadecimal "
+                          "characters")
+    parts = ("knight/" + QUEUE_PAYLOAD, card.engagement, call_id)
+    return b"".join(part.encode("ascii") + b"\x00" for part in parts)
+
+
+def seal_payload(card: keystore.WriterCard, call_id: str, data: bytes) -> bytes:
+    """The call document `data` sealed for queue.db: SEALED_PREFIX, a random 12-byte nonce, then AES-GCM under the
+    engagement's payload key with the call's associated data."""
+    aad = _queue_aad(card, call_id)
+    nonce = secrets.token_bytes(_QUEUE_NONCE)
+    return SEALED_PREFIX + nonce + AESGCM(_queue_key(card, QUEUE_PAYLOAD)).encrypt(nonce, data, aad)
+
+
+def open_payload(card: keystore.WriterCard, call_id: str, blob: bytes) -> bytes:
+    """The call document `seal_payload` sealed as `blob` for this call of the card's engagement. A blob without the
+    prefix (a plaintext document among them), one too short to hold a nonce and a tag, and one whose tag fails are
+    refused, naming the engagement and the call id and never a byte of the blob."""
+    aad = _queue_aad(card, call_id)
+    what = f"the queued call document of call {call_id} in engagement {card.engagement!r}"
+    if not isinstance(blob, bytes) or not blob.startswith(SEALED_PREFIX):
+        raise RecordError(f"{what} is not sealed; a document that is not sealed is never read")
+    start = len(SEALED_PREFIX)
+    if len(blob) < start + _QUEUE_NONCE + _QUEUE_TAG:
+        raise RecordError(f"{what} is too short to be sealed")
+    try:
+        return AESGCM(_queue_key(card, QUEUE_PAYLOAD)).decrypt(blob[start:start + _QUEUE_NONCE],
+                                                              blob[start + _QUEUE_NONCE:], aad)
+    except InvalidTag:
+        raise RecordError(f"{what} does not open under its payload key: it was changed, or sealed for another call "
+                          "or engagement") from None
+
+
+def queue_alias(card: keystore.WriterCard, key: str) -> str:
+    """A queue row's target alias: the keyed name over the SHA-256 of `key`, the dispatcher's slot key for the call,
+    so rows that share a slot share an alias and the target's text is not in queue.db."""
+    return evidence.name(card.name_key, ALIAS, hashlib.sha256(key.encode("utf-8")).hexdigest())
+
+
+def queue_dedup(card: keystore.WriterCard, identity: dict[str, Any]) -> str:
+    """A queue row's dedup key: the keyed name over the SHA-256 of `identity` in canonical JSON (sorted keys, no
+    spaces), as approval.canonical_bytes writes a signed document. The caller builds the identity."""
+    if not isinstance(identity, dict):
+        raise RecordError("a dedup identity is not a JSON object")
+    canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return evidence.name(card.name_key, DEDUP, hashlib.sha256(canonical).hexdigest())
 
 
 # --- plans --------------------------------------------------------------------------

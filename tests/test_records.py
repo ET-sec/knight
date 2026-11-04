@@ -21,7 +21,7 @@ import pytest
 import sealed
 from opabin import needs_opa
 
-from knight import audit, cli, doctor, evidence, findings, graph, keystore, migrate, osint, parse, records, run, scope
+from knight import audit, cli, doctor, evidence, findings, graph, keystore, migrate, osint, parse, queuestore, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGAGEMENT = "agent-0123456789ab"
@@ -619,3 +619,166 @@ def test_nesting_past_the_cap_after_a_string_with_an_escape_is_still_refused(as_
     text = "[" + opener + ", " + "[" * (cap + 1) + "]" * (cap + 1) + "]"
     with pytest.raises(ValueError, match=f"nests deeper than {cap} levels"):
         records._loads(text.encode() if as_bytes else text)
+
+
+# A queued call document is sealed under a payload key the writer card derives.
+# Each test below failed before it: records.py had no seal_payload, open_payload, queue_card, queue_alias or queue_dedup.
+
+OTHER = "agent-ba9876543210"
+CALL_ID = "0123456789abcdef0123456789abcdef"
+QUEUE_CANARY = "KNIGHTQUEUECANARY5d1e"
+
+
+def call_document(call_id: str = CALL_ID) -> bytes:
+    """A call document as admission writes it, sorted keys, its target, inputs and subject carrying the canary."""
+    doc = {"engagement": ENGAGEMENT, "run_id": "r1", "lane": "web", "tool": "httpx", "profile": "probe",
+           "target": f"{QUEUE_CANARY}.example.com", "inputs": {"path": f"/{QUEUE_CANARY}"}, "subject": QUEUE_CANARY,
+           "call_id": call_id}
+    return json.dumps(doc, sort_keys=True).encode()
+
+
+def hkdf(name_key: bytes, engagement: str, label: str) -> bytes:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return HKDF(hashes.SHA256(), 32, salt=f"knight/{engagement}".encode(), info=f"knight/{label}".encode()).derive(name_key)
+
+
+def test_a_sealed_call_document_opens_only_for_its_engagement_and_call_id():
+    sealed.key(ENGAGEMENT)
+    sealed.key(OTHER)
+    card, other = records.queue_card(ENGAGEMENT), records.queue_card(OTHER)
+    data = call_document()
+    blob = records.seal_payload(card, CALL_ID, data)
+    assert records.open_payload(card, CALL_ID, blob) == data
+    # Another call id, or the same call id under another engagement's card, does not open it.
+    for opener, call_id in ((card, "f" * 32), (other, CALL_ID)):
+        with pytest.raises(records.RecordError, match="does not open under its payload key"):
+            records.open_payload(opener, call_id, blob)
+    # The associated data is the label, the engagement and the call id, each ended by a zero byte.
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    aad = b"knight/queue-payload\x00" + ENGAGEMENT.encode() + b"\x00" + CALL_ID.encode() + b"\x00"
+    start = len(queuestore.SEALED_PREFIX)
+    key = hkdf(card.name_key, ENGAGEMENT, "queue-payload")
+    assert AESGCM(key).decrypt(blob[start:start + 12], blob[start + 12:], aad) == data
+    # A call id that is not 32 lowercase hexadecimal characters is refused, sealing and opening.
+    for bad in ("0123456789ABCDEF0123456789ABCDEF", CALL_ID[:31], CALL_ID + "0", "../" + CALL_ID[3:], 7):
+        with pytest.raises(records.RecordError, match="is not 32 lowercase hexadecimal characters"):
+            records.seal_payload(card, bad, data)
+        with pytest.raises(records.RecordError, match="is not 32 lowercase hexadecimal characters"):
+            records.open_payload(card, bad, blob)
+
+
+def test_a_sealed_call_document_holds_none_of_its_plaintext():
+    sealed.key(ENGAGEMENT)
+    card = records.queue_card(ENGAGEMENT)
+    data = call_document()
+    first, second = records.seal_payload(card, CALL_ID, data), records.seal_payload(card, CALL_ID, data)
+    assert queuestore.SEALED_PREFIX == b"KNQP\x01"
+    assert first.startswith(queuestore.SEALED_PREFIX) and second.startswith(queuestore.SEALED_PREFIX)
+    start = len(queuestore.SEALED_PREFIX)
+    # A random nonce each time, so one document sealed twice gives two blobs; each is the prefix, the nonce, the
+    # ciphertext and its 16-byte tag.
+    assert first[start:start + 12] != second[start:start + 12] and first != second
+    assert len(first) == start + 12 + len(data) + 16
+    for blob in (first, second):
+        assert QUEUE_CANARY.encode() not in blob and data not in blob
+        assert ENGAGEMENT.encode() not in blob and CALL_ID.encode() not in blob
+
+
+@pytest.mark.parametrize("change", ["plaintext", "prefix", "nonce", "ciphertext", "tag", "short", "empty", "prefix only"])
+def test_open_payload_refuses_a_plaintext_document_a_changed_byte_and_a_short_blob(change):
+    sealed.key(ENGAGEMENT)
+    card = records.queue_card(ENGAGEMENT)
+    data = call_document()
+    blob = bytearray(records.seal_payload(card, CALL_ID, data))
+    start = len(queuestore.SEALED_PREFIX)
+    at = {"prefix": 0, "nonce": start + 3, "ciphertext": start + 12 + 5, "tag": len(blob) - 1}
+    if change == "plaintext":
+        blob, why = bytearray(data), "is not sealed"
+    elif change in at:
+        blob[at[change]] ^= 0x01
+        why = "is not sealed" if change == "prefix" else "does not open under its payload key"
+    elif change == "short":
+        blob, why = blob[:start + 12 + 15], "is too short to be sealed"
+    elif change == "prefix only":
+        blob, why = bytearray(queuestore.SEALED_PREFIX), "is too short to be sealed"
+    else:
+        blob, why = bytearray(), "is not sealed"
+    with pytest.raises(records.RecordError, match=why) as refused:
+        records.open_payload(card, CALL_ID, bytes(blob))
+    message = str(refused.value)
+    assert ENGAGEMENT in message and CALL_ID in message and QUEUE_CANARY not in message
+
+
+@pytest.mark.parametrize("how", ["deleted", "swapped", "closed"])
+def test_payload_read_fails_closed_without_the_key(how):
+    sealed.key(ENGAGEMENT)
+    other = sealed.key(OTHER)
+    data = call_document()
+    blob = records.seal_payload(records.queue_card(ENGAGEMENT), CALL_ID, data)
+    path = records.keys_dir(ENGAGEMENT) / keystore.CARD
+    if how == "deleted":
+        path.unlink()
+    elif how == "swapped":
+        path.unlink()
+        path.write_bytes((records.keys_dir(OTHER) / keystore.CARD).read_bytes())
+        path.chmod(0o600)
+    else:
+        marker = audit.closed_path(ENGAGEMENT)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("closed\n")
+    with pytest.raises(records.RecordError, match=f"engagement {ENGAGEMENT!r} has no payload key here") as refused:
+        records.queue_card(ENGAGEMENT)
+    assert QUEUE_CANARY not in str(refused.value)
+    # The other engagement's card, held in memory, opens nothing of this one.
+    with pytest.raises(records.RecordError, match="does not open under its payload key") as refused:
+        records.open_payload(other, CALL_ID, blob)
+    assert QUEUE_CANARY not in str(refused.value) and data.decode() not in str(refused.value)
+
+
+def test_the_payload_key_is_derived_and_is_never_the_name_key():
+    card = sealed.key(ENGAGEMENT)
+    other = sealed.key(OTHER)
+    assert records.KEY_LABELS == ("queue-payload",)
+    key = records._queue_key(card, "queue-payload")
+    assert len(key) == 32 and key == hkdf(card.name_key, ENGAGEMENT, "queue-payload")
+    assert key not in (card.name_key, card.token_key, card.loot_key, card.x25519)
+    assert key not in card.encode() and key.hex().encode() not in card.encode()
+    assert records._queue_key(other, "queue-payload") != key
+    for label in ("payload", "alias", "names", "queue-payload/2", ""):
+        with pytest.raises(records.RecordError, match="is not a payload key label"):
+            records._queue_key(card, label)
+
+
+def test_target_alias_is_an_hmac():
+    import hmac
+    card, other = sealed.key(ENGAGEMENT), sealed.key(OTHER)
+    slot = f"{QUEUE_CANARY.lower()}.example.com"
+    alias = records.queue_alias(card, slot)
+    digest = hashlib.sha256(slot.encode()).hexdigest()
+    assert alias == evidence.name(card.name_key, "alias", digest)
+    assert alias == hmac.new(card.name_key, b"alias\x00" + digest.encode(), hashlib.sha256).hexdigest()
+    assert re.fullmatch(r"[0-9a-f]{64}", alias)
+    assert records.queue_alias(card, slot) == alias and records.queue_alias(card, "other.example.com") != alias
+    assert records.queue_alias(other, slot) != alias
+    assert QUEUE_CANARY.lower() not in alias and "example" not in alias
+
+
+def test_the_dedup_key_is_an_hmac_of_its_identity():
+    import hmac
+    card, other = sealed.key(ENGAGEMENT), sealed.key(OTHER)
+    identity = {"plan": "a" * 64, "rank": 2}
+    canonical = b'{"plan":"' + b"a" * 64 + b'","rank":2}'
+    key = records.queue_dedup(card, identity)
+    digest = hashlib.sha256(canonical).hexdigest()
+    assert key == evidence.name(card.name_key, "dedup", digest)
+    assert key == hmac.new(card.name_key, b"dedup\x00" + digest.encode(), hashlib.sha256).hexdigest()
+    # The key order does not matter, any change to the identity does, and so does the engagement.
+    assert records.queue_dedup(card, {"rank": 2, "plan": "a" * 64}) == key
+    assert records.queue_dedup(card, {"plan": "a" * 64, "rank": 3}) != key
+    assert records.queue_dedup(card, {"nonce": "a" * 64}) != key
+    assert records.queue_dedup(other, identity) != key
+    # A target alias over the same text is another name: the kinds keep the two apart.
+    assert records.queue_alias(card, canonical.decode()) != key
+    with pytest.raises(records.RecordError, match="is not a JSON object"):
+        records.queue_dedup(card, ["plan", "rank"])  # type: ignore[arg-type]
