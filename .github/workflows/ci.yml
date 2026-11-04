@@ -1,5 +1,11 @@
 name: ci
 
+# pull_request_target must never trigger this workflow. The lab job writes the
+# CI runner marker as root from the checked-out code's own lock hash, so the
+# marker approves the lock of the pull request under test. On pull_request a
+# fork's run gets a read-only token, no secret and a throwaway runner, so its
+# marker approves only its own lock there; pull_request_target would run that
+# code with the base repository's token and secrets.
 on:
   pull_request:
   push:
@@ -120,6 +126,26 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install --require-hashes -r requirements-dev.txt
+      # The CI runner marker (src/knight/ci.py marker_path), written as root before anything installs: the one lock
+      # hash knight tools install --accept-lock may consent to on this runner, read with knight tools lock-hash, the
+      # hash the consent screen shows. The live tests below install through a stand-in marker of their own
+      # (tests/livelab.py installed_tools), so no step in this job runs knight tools install.
+      - name: Write the CI runner marker as root, holding this checkout's lock hash
+        shell: bash
+        env:
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          hash="$(python -m knight.cli tools lock-hash)"
+          if ! [[ "$hash" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "knight tools lock-hash printed no lock hash, so no marker is written"
+            exit 1
+          fi
+          sudo install -d -m 0755 -o root -g root /etc/knight
+          printf '%s\n' "$hash" | sudo tee /etc/knight/ci-runner >/dev/null
+          sudo chmod 0644 /etc/knight/ci-runner
+          sudo chown root:root /etc/knight/ci-runner
+          echo "CI runner marker written for lock hash ${hash}"
       - name: Install gVisor runsc on systrap (release and checksum pinned)
         env:
           # gVisor's GitHub release carries the same archive as its storage bucket (same SHA-256 and SHA-512),

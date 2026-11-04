@@ -1551,6 +1551,20 @@ def _tools_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tools_lock_hash(args: argparse.Namespace) -> int:
+    """Print the lock hash the consent screen shows and `--accept-lock` takes, `supply.screen`'s own value, alone on
+    one line. It writes nothing and fetches nothing; when the screen cannot be read it prints no hash and exits 2.
+
+    CI's lab job writes the CI runner marker from it."""
+    try:
+        lock_hash = supply.screen().lock_sha256
+    except (supply.ConsentError, supply.TrustRootError, supply.LockError, OSError) as exc:
+        print(f"refuse: {t(exc)}", file=sys.stderr)
+        return 2
+    print(lock_hash)
+    return 0
+
+
 def _tools_install(args: argparse.Namespace) -> int:
     """Show the consent screen, record the answer in the tools chain, and on a yes install each tool (supply.install).
 
@@ -2177,6 +2191,9 @@ def build_parser() -> argparse.ArgumentParser:
     tools_install = tools_sub.add_parser("install", help="show the consent screen for every third-party tool Knight builds, record the answer in the tools chain, and install nothing without a yes")
     tools_install.add_argument("--accept-lock", metavar="SHA256", help="in CI mode only, consent without a terminal to exactly the lock hash the screen shows")
     tools_install.set_defaults(func=_tools_install)
+    tools_lock_hash = tools_sub.add_parser("lock-hash", help="print only the lock hash the consent screen shows and --accept-lock takes; write "
+                                           "nothing, fetch nothing, and exit 2 when it cannot be read")
+    tools_lock_hash.set_defaults(func=_tools_lock_hash)
 
     assets_cmd = sub.add_parser("assets", help="show the asset inventory a run has built")
     assets_cmd.add_argument("engagement", help="the engagement whose audit chain vouches for the run's records")

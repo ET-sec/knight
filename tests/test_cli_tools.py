@@ -5,10 +5,15 @@ consents, and only in CI mode (tests/test_supply_consent.py holds each limit of 
 yes; a yes hands the consent to the install (tests/test_supply_install.py). While any engagement under the home has
 open work or a run credential not yet expired, the command refuses before it asks, naming the engagement, and tries
 nothing again later.
+
+`knight tools lock-hash` prints the lock hash that screen shows and `--accept-lock` takes, alone on one line, and
+exits non-zero when the screen cannot be read; CI's lab job writes the CI runner marker from it.
 """
 
 import builtins
+import dataclasses
 import os
+import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -242,3 +247,77 @@ def test_no_run_credential_an_earlier_test_made_reaches_this_module():
     # tests/test_credential.py and the run tests leave their credentials in credential._ISSUED
     # for the rest of the worker, and the autouse fixture keeps them out of every test here.
     assert credential.issued_here() == []
+
+
+def _files_under(folder) -> list[str]:
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*")) if folder.exists() else []
+
+
+def test_lock_hash_prints_only_the_lock_hash_the_screen_shows_and_accept_lock_takes(monkeypatch, capsys, no_terminal,
+                                                                                     ci_mode, no_install):
+    # Owner answers after the classifier stop, item 1 (a): CI reads the hash from this verb, never by parsing the
+    # screen of a failed install. It prints the hash alone, writes nothing and fetches nothing.
+    from knight import paths
+
+    home = paths.home()
+    before = _files_under(home)
+    assert cli.main(["tools", "lock-hash"]) == 0
+    out, err = capsys.readouterr()
+    assert re.fullmatch(r"[0-9a-f]{64}\n", out), out
+    assert err == ""
+    shown = supply.screen()
+    assert out == f"{shown.lock_sha256}\n"
+    assert f"Lock hash: {shown.lock_sha256}\n" in shown.text
+    assert _files_under(home) == before
+    assert supply.tools_entries() == []
+    nothing_installed()
+    # The hash it printed is the one --accept-lock consents to.
+    given = stand_in_install(monkeypatch, INSTALLED)
+    assert cli.main(["tools", "install", "--accept-lock", out.strip()]) == 0
+    (entry,) = supply.tools_entries()
+    assert entry["kind"] == "tool_consent" and entry["data"]["lock_sha256"] == out.strip() and given == [entry]
+
+
+def test_lock_hash_is_the_screens_own_value_and_never_a_second_computation(monkeypatch, capsys):
+    shown = supply.screen()
+    monkeypatch.setattr(supply, "screen", lambda root=None: dataclasses.replace(shown, lock_sha256="c" * 64))
+    assert cli.main(["tools", "lock-hash"]) == 0
+    assert capsys.readouterr().out == "c" * 64 + "\n"
+
+
+@pytest.mark.parametrize("case", ["not_json", "no_read_permission", "missing", "symbolic_link"])
+def test_lock_hash_exits_non_zero_and_prints_no_hash_when_a_lock_cannot_be_read(monkeypatch, capsys, tmp_path, case):
+    from knight import gate
+    from test_supply_lock import copy_repo
+
+    repo = copy_repo(tmp_path / "repo")
+    monkeypatch.setattr(gate, "repo_root", lambda: repo)
+    lock = repo / "nmap" / supply.LOCK
+    if case == "not_json":
+        lock.write_bytes(b"not a lock\n")
+    elif case == "no_read_permission":
+        if os.geteuid() == 0:
+            pytest.skip("root reads a file whatever its mode")
+        lock.chmod(0)
+    elif case == "missing":
+        lock.unlink()
+    else:
+        (tmp_path / "elsewhere.lock").write_bytes(lock.read_bytes())
+        lock.unlink()
+        lock.symlink_to(tmp_path / "elsewhere.lock")
+    assert cli.main(["tools", "lock-hash"]) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.startswith("refuse: ") and "nmap/tool.lock" in err, err
+
+
+@pytest.mark.parametrize("error", [supply.ConsentError("no screen"), supply.TrustRootError("no trust table"),
+                                   supply.LockError("no lock"), OSError(5, "Input/output error")])
+def test_lock_hash_exits_non_zero_on_any_error_reading_the_screen(monkeypatch, capsys, error):
+    def broken(root=None):
+        raise error
+
+    monkeypatch.setattr(supply, "screen", broken)
+    assert cli.main(["tools", "lock-hash"]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and err.startswith("refuse: "), err
