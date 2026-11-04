@@ -2,8 +2,9 @@
 
 The catalog holds no fuzz class, so the capped job here comes from a stand-in set registered inside each test and
 never shipped: web-1's rules plus one job in lane `re` with a made-up tool, a cap of two, failures grouped by lane,
-tool and target with the inputs ignored. Everything runs through `plan.compute` on the frozen lab plan's recorded
-inputs, which is pure, so no gate, chain or container is needed.
+tool and target with the inputs ignored. The stand-in declares this file as its own module, where register reads its
+cap number, and declares knight.rules.caps, which applies the cap. Everything runs through `plan.compute` on the frozen
+lab plan's recorded inputs, which is pure, so no gate, chain or container is needed.
 """
 
 import copy
@@ -20,6 +21,8 @@ OTHER = "other.lab.test"
 STAND_IN = "stand-in-1"
 FUZZ = "re/fuzzer-x/deep"
 WHY = "a stand-in fuzz job, proposed once per target"
+# The stand-in set declares this file as its own module, so its cap number is read here.
+FAILURE_CAP = 2
 
 
 def fuzz_jobs(target, done, nodes, failed):
@@ -33,9 +36,15 @@ def by_lane_tool_target(job):
     return (job["lane"], job["tool"], job["target"])
 
 
+def stand_in_modules() -> tuple[str, ...]:
+    """This file first, as the set's own module, then the cap's code and web-1's modules."""
+    return (__name__, "knight.rules.caps", *rules.get("web-1").modules)
+
+
 def register_stand_in(monkeypatch, cap: int = 2) -> rules.RuleSet:
     monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
-    stand_in = dataclasses.replace(rules.get("web-1"), id=STAND_IN, jobs=fuzz_jobs, failure_cap=cap, cap_key=by_lane_tool_target)
+    monkeypatch.setitem(globals(), "FAILURE_CAP", cap)
+    stand_in = dataclasses.replace(rules.get("web-1"), id=STAND_IN, modules=stand_in_modules(), jobs=fuzz_jobs, failure_cap=cap, cap_key=by_lane_tool_target)
     rules.register(stand_in)
     return stand_in
 
@@ -92,7 +101,7 @@ def test_a_failure_on_another_target_does_not_count(monkeypatch):
         assert fuzz_keys(plan.compute(recorded([other]), STAND_IN)) == [f"{FUZZ}/{TARGET}"]
     # The cap counts one target's failures even for a key that leaves the target out.
     rules.RULE_SETS.pop(STAND_IN)
-    rules.register(dataclasses.replace(rules.get("web-1"), id=STAND_IN, jobs=fuzz_jobs, failure_cap=2, cap_key=lambda j: (j["lane"], j["tool"])))
+    rules.register(dataclasses.replace(rules.get("web-1"), id=STAND_IN, modules=stand_in_modules(), jobs=fuzz_jobs, failure_cap=2, cap_key=lambda j: (j["lane"], j["tool"])))
     doc = plan.compute(recorded([failure(target=OTHER, failures=2)], targets=(TARGET, OTHER)), STAND_IN)
     assert fuzz_keys(doc) == [f"{FUZZ}/{TARGET}"] and [s["entry"] for s in doc["skipped"]] == [OTHER]
 
@@ -131,3 +140,13 @@ def test_a_cap_needs_a_whole_number_and_a_key(monkeypatch, cap, key):
     with pytest.raises(rules.RuleSetError, match="^rule set 'stand-in-1' needs both a failure cap of at least 1 and a cap key, or neither$"):
         rules.register(bad)
     assert STAND_IN not in rules.RULE_SETS
+
+
+def test_a_capped_set_takes_its_cap_number_from_its_own_module(monkeypatch):
+    monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
+    own = dataclasses.replace(rules.get("web-1"), id=STAND_IN, modules=stand_in_modules(), jobs=fuzz_jobs, failure_cap=3, cap_key=by_lane_tool_target)
+    with pytest.raises(rules.RuleSetError, match=rf"^rule set 'stand-in-1' caps failures at 3 and FAILURE_CAP in its own module {__name__} is 2$"):
+        rules.register(own)
+    assert STAND_IN not in rules.RULE_SETS
+    rules.register(dataclasses.replace(own, failure_cap=FAILURE_CAP))
+    assert rules.get(STAND_IN).failure_cap == 2

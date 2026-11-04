@@ -4,21 +4,27 @@ A rule set is the job rule that proposes jobs for one target, the score that ran
 score reads and the schema that holds a weights table to them, the modules its rules read, and the SHA-256 each of
 those modules is frozen at (rules/hashing.py reads them). Each set reads its own weights table in config/knight.toml:
 web-1 the `[planner]` table, as before sets had tables of their own, and any other set `[rules."<id>".planner]`, so
-a key one set adds never reaches another set's schema. plan.compute picks a set with `get`; an id no set holds is a RuleSetError, never a fallback to another set.
-`register` refuses an id already held, so no set can be replaced under a name a recorded plan names. A set is never
-edited once it is frozen: a change to any module it declares fails tests/test_rules_hashing.py naming the module, and
-belongs in a new set with a new id.
+a key one set adds never reaches another set's schema. plan.compute picks a set with `get`, and an id no set holds is a
+PlanError there, never a fallback to another set; plan.check recomputes a plan that names such an id with the default
+set, so the plan fails as `rules differs when recomputed`, with a sentence naming both ids.
+
+Every piece of a set that can change a plan lives in a module the set declares, so its hash is in the plan's
+rules_sha256: each set's entry (every field but the frozen table) and its weights schema sit in its own module, the
+first it declares (web-1's is rules/web_1_set.py). `register` refuses an id already held, so no set can be replaced
+under a name a recorded plan names, and refuses a set that could run code no plan hashes. A set is never edited once
+it is frozen: a change to any module it declares fails tests/test_rules_hashing.py naming the module, and belongs in
+a new set with a new id.
 """
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
-from decimal import Decimal
 from typing import Any, Callable
 
-from knight.rules import caps, web_1
+from knight.rules import caps, web_1_set
 from knight.rules.caps import CapKey
-from knight.rules.common import COST_KEY, TIERS, JobRule, PlanError, Score, _decimal, _whole
+from knight.rules.common import JobRule, Score
 
 # A rule set's weights schema: the planner table the set reads, in canonical form, or PlanError. Unknown keys are
 # refused, never ignored.
@@ -41,7 +47,8 @@ class RuleSet:
     # Each declared module's SHA-256 when the set was frozen, by module name.
     frozen: dict[str, str]
     # How many times a job may fail, for a cause the target produced, before the set stops proposing it, and which
-    # failed jobs count together (rules/caps.py). Both or neither; web-1 sets neither, its crawl cap is its own code.
+    # failed jobs count together (rules/caps.py). Both or neither; a capped set declares knight.rules.caps and holds the
+    # number as FAILURE_CAP in its own module. web-1 sets neither, its crawl cap is its own code.
     failure_cap: int | None = None
     cap_key: CapKey | None = None
 
@@ -60,12 +67,29 @@ PLANNER_TABLE_SET = "web-1"
 
 
 def register(rule_set: RuleSet) -> None:
-    """Hold a rule set under its id, or RuleSetError when a set already holds that id or declares a failure cap without a key or below 1."""
+    """Hold a rule set under its id, or RuleSetError when it could run code no plan hashes.
+
+    Refused: an id a set already holds; a failure cap without a key or below 1; a capped set that does not declare
+    knight.rules.caps, which applies the cap; a job rule, score, weights schema or cap key from a module the set does
+    not declare; and a cap number that FAILURE_CAP in the set's own module, the first it declares, does not hold.
+    """
     if rule_set.id in RULE_SETS:
         raise RuleSetError(f"rule set {rule_set.id!r} is already registered")
     cap = rule_set.failure_cap
     if (cap is None) != (rule_set.cap_key is None) or (cap is not None and (type(cap) is not int or cap < 1)):
         raise RuleSetError(f"rule set {rule_set.id!r} needs both a failure cap of at least 1 and a cap key, or neither")
+    if cap is not None and "knight.rules.caps" not in rule_set.modules:
+        raise RuleSetError(f"rule set {rule_set.id!r} caps failures and does not declare knight.rules.caps, the code that applies the cap")
+    for field in ("jobs", "score", "weights", "cap_key"):
+        code = getattr(rule_set, field)
+        if code is not None and getattr(code, "__module__", None) not in rule_set.modules:
+            name = f"{getattr(code, '__module__', None)}.{getattr(code, '__qualname__', type(code).__name__)}"
+            raise RuleSetError(f"rule set {rule_set.id!r} runs {name} as its {field}, from a module it does not declare, so no plan could hash it")
+    if cap is not None:
+        own = rule_set.modules[0]
+        held = getattr(sys.modules.get(own), "FAILURE_CAP", None)
+        if held != cap or type(held) is not int:
+            raise RuleSetError(f"rule set {rule_set.id!r} caps failures at {cap} and FAILURE_CAP in its own module {own} is {held!r}")
     RULE_SETS[rule_set.id] = rule_set
 
 
@@ -87,42 +111,15 @@ def weights_table_name(id: str) -> str:
     return "[planner]" if id == PLANNER_TABLE_SET else f'[rules."{id}".planner]'
 
 
-def _web_1_weights(planner: Any) -> dict[str, Any]:
-    """web-1's schema: [planner] holds exactly web_1.WEIGHT_KEYS, its tiers exactly common.TIERS, and its cost keys
-    read lane/tool/profile, each value inside the bounds `_decimal` and `_whole` hold it to."""
-    if not isinstance(planner, dict):
-        raise PlanError("weights have no [planner] table")
-    if set(planner) != web_1.WEIGHT_KEYS:
-        raise PlanError(f"[planner] must hold exactly {sorted(web_1.WEIGHT_KEYS)}, found {sorted(planner)}")
-    tiers, cost = planner["tiers"], planner["cost"]
-    if not isinstance(tiers, dict) or set(tiers) != set(TIERS):
-        raise PlanError(f"[planner.tiers] must hold exactly {list(TIERS)}")
-    if not isinstance(cost, dict) or not all(isinstance(k, str) and COST_KEY.fullmatch(k) for k in cost):
-        raise PlanError("[planner.cost] keys must read lane/tool/profile")
-    one = Decimal(1)
-    return {
-        "exploration_weight": _decimal(planner["exploration_weight"], "exploration_weight", Decimal(0), one),
-        "unreached_hops": _whole(planner["unreached_hops"], "unreached_hops", 100),
-        "recon_likelihood": _decimal(planner["recon_likelihood"], "recon_likelihood", Decimal(0), one),
-        "recon_confidence": _decimal(planner["recon_confidence"], "recon_confidence", Decimal(0), one),
-        "tiers": {t: _decimal(tiers[t], f"tiers.{t}", Decimal(0), web_1.TIER_MAX) for t in TIERS},
-        "cost": {k: _whole(cost[k], f"cost.{k}", 1_000_000) for k in sorted(cost)},
-    }
-
-
 register(
     RuleSet(
-        id="web-1",
-        modules=("knight.rules.web_1", "knight.rules.common", "knight.naming", "knight.addresses"),
-        jobs=web_1._rule_jobs,
-        score=web_1._score,
-        weight_keys=frozenset(web_1.WEIGHT_KEYS),
-        weights=_web_1_weights,
+        **web_1_set.SET,
         frozen={
             "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
             "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
             "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
             "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
+            "knight.rules.web_1_set": "baa0232dc167dd93e5c7733c03c43b46161a8e7680d00b970c4fd8f3d0735270",
         },
     )
 )

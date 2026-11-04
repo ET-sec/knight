@@ -25,7 +25,7 @@ def test_web_1_is_the_only_registered_rule_set():
     assert rules.DEFAULT == "web-1"
     web_1 = rules.get("web-1")
     assert web_1.id == "web-1"
-    assert web_1.modules == ("knight.rules.web_1", "knight.rules.common", "knight.naming", "knight.addresses")
+    assert web_1.modules == ("knight.rules.web_1_set", "knight.rules.web_1", "knight.rules.common", "knight.naming", "knight.addresses")
 
 
 def test_an_unknown_rule_set_id_is_a_plain_error():

@@ -29,7 +29,7 @@ TARGET = "juice-shop.lab.test"
 PINNED_LAB_PLAN = "763d3eddc491223f6ba336fdb1686b9935298e2e01b222dfcddb13d7a48a44b7"
 # The lab plan `make` writes today, in knight-plan/2. A change to the rules, the formula, the weights, a web-1 module or
 # the plan's shape changes this value; update it on purpose, never by accident.
-PINNED_LAB_PLAN_2 = "fb790195459363673e19d7d383679c6aaa7664c6baa1e55607646c66f78e213a"
+PINNED_LAB_PLAN_2 = "99f660931e49042e3456b1b934ec38cd12e2a828427d7b560366069745363c29"
 # The lab scan finds HTTP on port 3000 (nmap's HTTP probe got an HTTP answer), so rule web.first-crawl plans this.
 CRAWL = f"web/scrapling/http/{TARGET}/3000"
 

@@ -10,6 +10,7 @@ never shipped: it runs web-1's rules and adds one key, `fuzz_depth`.
 import copy
 import dataclasses
 import tomllib
+from pathlib import Path
 
 import pytest
 from opabin import needs_opa
@@ -17,6 +18,7 @@ from test_plan import ROOT, home, keys, scan, signed  # noqa: F401 - fixtures
 from test_plan_frozen import PUB, frozen
 
 from knight import plan, rules
+from knight.rules import hashing
 
 # The weights_sha256 of config/knight.toml as shipped, read from the frozen knight-plan/1 plan, which recorded it
 # before per-set weights existed. A comment in the file changes nothing a plan records.
@@ -57,7 +59,11 @@ def stand_in_weights(planner):
 def register_stand_in(monkeypatch) -> rules.RuleSet:
     monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
     web = rules.get("web-1")
-    stand_in = dataclasses.replace(web, id=STAND_IN, weight_keys=web.weight_keys | {SEVENTH}, weights=stand_in_weights)
+    # The stand-in's schema lives in this file, its own module, which sits outside the knight package the module
+    # reader holds to; the reader is pointed at this file so a plan made with the stand-in hashes it.
+    real = hashing.origin
+    monkeypatch.setattr(hashing, "origin", lambda module: Path(__file__) if module == __name__ else real(module))
+    stand_in = dataclasses.replace(web, id=STAND_IN, modules=(__name__, *web.modules), weight_keys=web.weight_keys | {SEVENTH}, weights=stand_in_weights)
     rules.register(stand_in)
     return stand_in
 

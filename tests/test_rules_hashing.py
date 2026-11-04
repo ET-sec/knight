@@ -7,6 +7,7 @@ fails here. No test edits a source file: an edited module is a copy under tmp_pa
 """
 
 import dataclasses
+import importlib
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ from knight import rules
 from knight.rules import hashing
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "knight"
-WEB_1 = ("knight.rules.web_1", "knight.rules.common", "knight.naming", "knight.addresses")
+WEB_1 = ("knight.rules.web_1_set", "knight.rules.web_1", "knight.rules.common", "knight.naming", "knight.addresses")
 
 
 def point_at(monkeypatch, name: str, path: Path) -> None:
@@ -136,3 +137,77 @@ def test_a_module_that_is_not_python_fails_closed_and_names_it(tmp_path, monkeyp
     point_at(monkeypatch, "knight.naming", path)
     with pytest.raises(hashing.ModuleSourceError, match=r"^rule module knight\.naming cannot be parsed: "):
         hashing.closure(WEB_1)
+
+
+ENTRY = "knight.rules.web_1_set"
+
+
+def undeclared_jobs(target, done, nodes, failed):
+    """A job rule from this test file, which no rule set declares."""
+    return [], []
+
+
+def code_of(rule_set: rules.RuleSet) -> dict[str, object]:
+    return {field: getattr(rule_set, field) for field in ("jobs", "score", "weights", "cap_key") if getattr(rule_set, field) is not None}
+
+
+def test_every_registered_set_runs_only_code_it_hashes():
+    for rule_set in rules.RULE_SETS.values():
+        # The job rule, the score, the weights schema and any cap key come from modules the set declares, and the
+        # declared modules import no knight module beyond themselves.
+        assert {field: fn.__module__ for field, fn in code_of(rule_set).items() if fn.__module__ not in rule_set.modules} == {}, rule_set.id
+        assert hashing.closure(rule_set.modules) == set(rule_set.modules), rule_set.id
+        assert rule_set.failure_cap is None or "knight.rules.caps" in rule_set.modules, rule_set.id
+    # web-1's entry, every field but its frozen table, is the first module it declares, so the entry is hashed too.
+    web = rules.get("web-1")
+    assert web.modules[0] == ENTRY and web.weights.__module__ == ENTRY
+    entry = importlib.import_module(ENTRY).SET
+    assert {field: getattr(web, field) for field in entry} == entry and set(entry) == {f.name for f in dataclasses.fields(web)} - {"frozen"}
+
+
+@pytest.mark.parametrize("field", ["jobs", "score", "weights"])
+def test_register_refuses_code_from_a_module_the_set_does_not_declare(monkeypatch, field):
+    monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
+    with pytest.raises(rules.RuleSetError, match=rf"^rule set 'stand-in-1' runs {__name__}\.undeclared_jobs as its {field}, from a module it does not declare, so no plan could hash it$"):
+        rules.register(dataclasses.replace(rules.get("web-1"), id="stand-in-1", **{field: undeclared_jobs}))
+    assert "stand-in-1" not in rules.RULE_SETS
+
+
+def test_an_edit_to_web_1s_registry_entry_moves_rules_sha256(tmp_path, monkeypatch):
+    web = rules.get("web-1")
+    assert ENTRY in web.modules
+    before = hashing.rules_sha256(web)
+    text = (SRC / "rules" / "web_1_set.py").read_text(encoding="utf-8")
+    assert text.count('"failure_cap": None') == 1
+    point_at(monkeypatch, ENTRY, copy_of(tmp_path, "rules/web_1_set.py", text.replace('"failure_cap": None', '"failure_cap": 2')))
+    assert hashing.rules_sha256(web) != before
+
+
+def test_an_edit_to_web_1s_weights_schema_moves_rules_sha256(tmp_path, monkeypatch):
+    web = rules.get("web-1")
+    home = web.weights.__module__
+    assert home in web.modules
+    before = hashing.rules_sha256(web)
+    rel = home.removeprefix("knight.").replace(".", "/") + ".py"
+    text = (SRC / rel).read_text(encoding="utf-8")
+    bound = '_whole(planner["unreached_hops"], "unreached_hops", 100)'
+    assert text.count(bound) == 1
+    point_at(monkeypatch, home, copy_of(tmp_path, rel, text.replace(bound, bound.replace("100", "1000"))))
+    assert hashing.rules_sha256(web) != before
+
+
+def test_a_capped_set_declares_caps_and_an_edit_to_caps_moves_rules_sha256(tmp_path, monkeypatch):
+    web = rules.get("web-1")
+    monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
+    bare = dataclasses.replace(web, id="stand-in-1", failure_cap=2, cap_key=lambda job: (job["lane"], job["tool"]))
+    with pytest.raises(rules.RuleSetError, match=r"^rule set 'stand-in-1' caps failures and does not declare knight\.rules\.caps, the code that applies the cap$"):
+        rules.register(bare)
+    assert "stand-in-1" not in rules.RULE_SETS
+    # A capped set made of knight modules alone, so every module hashes; it is never registered.
+    capped = dataclasses.replace(bare, modules=(*web.modules, "knight.rules.caps"))
+    assert "knight.rules.caps" in hashing.module_hashes(capped) and "knight.rules.caps" in hashing.closure(capped.modules)
+    before = hashing.rules_sha256(capped)
+    text = (SRC / "rules" / "caps.py").read_text(encoding="utf-8")
+    assert text.count('COUNTED = ("tool_exit", "parser")') == 1
+    point_at(monkeypatch, "knight.rules.caps", copy_of(tmp_path, "rules/caps.py", text.replace('COUNTED = ("tool_exit", "parser")', 'COUNTED = ("tool_exit",)')))
+    assert hashing.rules_sha256(capped) != before
