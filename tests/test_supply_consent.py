@@ -18,12 +18,13 @@ import ast
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
 
 import anchorfix
-from knight import anchor, audit, ci, credential, decision, images, paths, supply
+from knight import anchor, audit, ci, credential, daemons, decision, images, paths, supply
 from test_supply_lock import copy_repo
 
 # The tools the screen lists, in catalog order, with each one's build folder, license and official source.
@@ -221,6 +222,11 @@ def test_the_tools_chain_id_is_refused_as_an_engagement_id():
 
 
 def test_a_consent_for_one_lock_does_not_install_another(repo, ci_mode, no_install):
+    # Each refusal is asked of supply.install itself, which must raise before anything is fetched or built (no_install).
+
+    def install(given):
+        return supply.install(given, repo, docker=daemons.lanes())
+
     before = supply.screen(repo)
     entry = supply.consent(at_terminal=False, confirm=never, accept_lock=before.lock_sha256, show=quiet, root=repo)
     assert entry["kind"] == "tool_consent" and entry["data"]["lock_sha256"] == before.lock_sha256
@@ -232,7 +238,7 @@ def test_a_consent_for_one_lock_does_not_install_another(repo, ci_mode, no_insta
     after = supply.screen(repo)
     assert after.lock_sha256 != before.lock_sha256
     with pytest.raises(supply.ConsentError) as refused:
-        supply.consented(entry, repo)
+        install(entry)
     assert before.lock_sha256 in str(refused.value) and after.lock_sha256 in str(refused.value)
     with pytest.raises(supply.ConsentError, match="--accept-lock"):
         supply.consent(at_terminal=False, confirm=never, accept_lock=before.lock_sha256, show=quiet, root=repo)
@@ -240,10 +246,13 @@ def test_a_consent_for_one_lock_does_not_install_another(repo, ci_mode, no_insta
     newer = supply.consent(at_terminal=True, confirm=lambda question: False, accept_lock=None, show=quiet, root=repo)
     assert newer["kind"] == "tool_declined"
     with pytest.raises(supply.ConsentError, match="newest answer"):
-        supply.consented(newer, repo)
+        install(newer)
+    # The stale consent, behind a newer decline, for a lock that has since moved, still installs nothing.
+    with pytest.raises(supply.ConsentError):
+        install(entry)
     forged = dict(entry, data=dict(entry["data"], lock_sha256=after.lock_sha256))
     with pytest.raises(supply.ConsentError, match="not an entry of the tools chain"):
-        supply.consented(forged, repo)
+        install(forged)
     assert not supply.machine_lock_path().exists()
 
 
@@ -437,6 +446,23 @@ def test_a_process_that_made_a_run_credential_never_consents_by_flag(monkeypatch
     assert entry["kind"] == "tool_consent" and entry["data"]["how"] == "terminal"
 
 
+def test_a_live_run_credential_another_process_made_refuses_the_flag(ci_mode, no_install):
+    # Limit (d) across processes: this process made no run credential (ci_mode empties
+    # credential._ISSUED), and a run loop in another process holds a live one under the same home, recorded in its
+    # engagement's chain. supply.in_use sees it, so --accept-lock in CI mode refuses and records nothing.
+    from datetime import UTC, datetime, timedelta
+
+    assert credential.issued_here() == []
+    shown = supply.screen()
+    later = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
+    audit.append("eng-loop", "credential_issue", {"run_id": "r7", "token_id": "abcd1234", "replaces": None,
+                                                  "expires": later})
+    with pytest.raises(supply.ConsentError, match="a tool may be in use") as refused:
+        supply.consent(at_terminal=False, confirm=never, accept_lock=shown.lock_sha256, show=quiet)
+    assert "engagement eng-loop has a run credential for run r7" in str(refused.value)
+    assert supply.tools_entries() == [] and not supply.tools_chain().exists()
+
+
 def test_only_the_operator_command_hands_the_flag_to_consent():
     # Limit (d): knight tools install (cli._tools_install) is the one caller of supply.consent and the one place that
     # passes accept_lock, so no run loop, plan, dispatch or knight ci path can hand it a lock hash.
@@ -453,3 +479,14 @@ def test_only_the_operator_command_hands_the_flag_to_consent():
                 if name == "consent" or any(k.arg == "accept_lock" for k in node.keywords):
                     callers.add((path.name, func.name))
     assert callers == {("cli.py", "_tools_install")}, callers
+    # Nor does any module but cli.py, or any script, write the flag as a command line word, so
+    # nothing outside the operator command starts knight tools install --accept-lock as a child process. Messages
+    # that name the flag in a sentence are not command line words.
+    words = set()
+    root = Path(supply.__file__).parents[2]
+    for path in sorted([*Path(supply.__file__).parent.rglob("*.py"), *(root / "scripts").rglob("*.py")]):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and \
+                    re.fullmatch(r"\s*--accept-lock(=.*)?", node.value, re.DOTALL):
+                words.add((str(path.relative_to(root)), node.lineno))
+    assert {name for name, _ in words} == {"src/knight/cli.py"}, words

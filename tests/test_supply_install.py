@@ -136,6 +136,8 @@ def test_a_consented_install_records_each_image_id_in_the_manifest(repo, store):
     found = install(repo)
     assert list(found) == list(FOLDERS)
     assert {tool: r["status"] for tool, r in found.items()} == dict.fromkeys(FOLDERS, "installed")
+    # An installed result is the manifest row and its status alone: not_installable belongs to a failure (T4).
+    assert {tool: set(r) - {"status"} for tool, r in found.items()} == dict.fromkeys(FOLDERS, ROW_KEYS)
     assert sorted(store.built()) == sorted(f"knight-{f}:{context_of(repo, f)[:16]}" for f in FOLDERS.values())
     rows = supply.manifest()
     assert set(rows) == set(FOLDERS)
@@ -264,6 +266,8 @@ def test_a_failed_build_keeps_the_previous_install_and_says_why(repo, store):
     assert "cannot build nmap: failed to fetch the base image: network unreachable" in found["nmap"]["reason"]
     # An install builds every tool again, so each fails at its own build, in turn, and each keeps its previous install.
     assert {tool: (r["status"], r["stage"]) for tool, r in found.items()} == dict.fromkeys(FOLDERS, ("failed", "build"))
+    # A build that failed is not the screen's refusal: the tool can be installed once the build works (T4).
+    assert {tool: r["not_installable"] for tool, r in found.items()} == dict.fromkeys(FOLDERS, False)
     assert supply.manifest() == rows and supply.machine_lock() == locked and store.images == held
     last = [e for e in install_entries() if e["data"]["tool"] == "nmap"][-1]
     assert last["kind"] == supply.INSTALL_FAILED
@@ -361,10 +365,18 @@ def test_manifest_and_machine_lock_move_together_or_not_at_all(repo, store, monk
     assert set(rows) == set(locked) == ({"nmap"} if installed else set())
     if installed:
         assert rows["nmap"].lock_entry_sha256 == supply.lock_sha256(locked["nmap"])
-    # The next install settles what the dead one left and installs the rest.
+    # Settling writes both files from the record and removes it, so the next install finds
+    # nothing new to record for nmap: its row, and the time it was built, stay as the dead install meant them.
+    supply._settle()
+    assert not (supply.machine_lock_path().parent / "install.json").exists()
+    settled = supply.manifest()
+    assert settled == rows and supply.machine_lock() == locked
+    # The next install installs the rest.
     install(repo)
     assert set(supply.manifest()) == set(supply.machine_lock()) == set(FOLDERS)
     assert not (supply.machine_lock_path().parent / "install.json").exists()
+    if installed:
+        assert supply.manifest()["nmap"] == settled["nmap"]
 
 
 # --- an install and the calls around it -------------------------------------------------------
