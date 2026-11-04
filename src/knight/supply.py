@@ -2049,12 +2049,22 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
 # image or names one by id: the containers still run by tag (GA-032).
 
 # The reason codes, each the start of a refusal's reason. run._execute writes NOT_INSTALLED as failure class operator,
-# which no run credential counts, and ID_MOVED as policy, which it counts (decision 0039, note of 2026-11-03).
+# which no run credential counts, and ID_MOVED and UNTRUSTED as policy, which it counts (decision 0039, note of
+# 2026-11-03). NOT_INSTALLED has two causes only: no manifest file, and no manifest row for the build context.
 NOT_INSTALLED = "tool_not_installed"
+# Supply state that exists and that Knight cannot trust: a manifest, machine lock or install record that is a link,
+# has a mode or owner other users could use, holds a row an install never writes or is torn, or a lock Knight refuses.
+# It can mean tampering, so it is counted, and a run never retries a tampered tool for free.
+UNTRUSTED = "tool_state_untrusted"
 # Reserved for slice 2.5: the alert code image_id_moved, raised to the operator when a call refuses on an image whose
 # id moved since install, since that can mean tampering. Knight has no alert code table yet, so the code is held here.
 ID_MOVED = "image_id_moved"
 BUILD_REF = re.compile(r"build:(?P<folder>[a-z0-9_-]+)@(?P<context>[0-9a-f]{64})")
+
+
+def untrusted(exc: LockError) -> str:
+    """The reason a call refuses on supply state that exists and cannot be trusted (`exc`): UNTRUSTED, then `exc`."""
+    return f"{UNTRUSTED}: {exc}"
 
 
 def locked_build(bound: str, root: Path | None = None) -> bool:
@@ -2072,8 +2082,9 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
     `image_id`, the id the daemon gives that image now; None when the call may run.
 
     None for a pinned image and for a folder with no tool.lock. For a folder that carries one, the reason starts with
-    NOT_INSTALLED when the manifest holds no row for the folder at that context, or cannot be read, and with ID_MOVED
-    when the row's image id is not `image_id`; both name knight tools install."""
+    NOT_INSTALLED when there is no manifest or it holds no row for the folder at that context, with UNTRUSTED when the
+    manifest or an install record exists and Knight refuses it (ManifestError), and with ID_MOVED when the row's image
+    id is not `image_id`; each names knight tools install."""
     found = BUILD_REF.fullmatch(bound)
     if found is None or not locked_build(bound, root):
         return None
@@ -2082,7 +2093,7 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
     try:
         rows = manifest()
     except ManifestError as exc:
-        return f"{NOT_INSTALLED}: {shown} cannot be checked against the manifest: {exc}; nothing was run"
+        return f"{UNTRUSTED}: {shown} cannot be checked against the manifest: {exc}; nothing was run"
     tag = f"knight-{folder}:{context[:16]}"
     row = next((r for r in rows.values() if r.context_sha256 == context and r.tag == tag), None)
     if row is None:
@@ -2102,8 +2113,11 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
 # `record_tool_set` through audit.append before a call's claim or spend (run._execute) and before a lookup's start
 # (osint._execute), whenever the chain's last `tool_set` names another lock hash or another image id for any tool, or
 # there is none. When the tools in force cannot be named (ToolSetError: a machine lock, manifest or tools chain Knight
-# cannot read), only a call that runs a third-party image refuses (`locked_build`); a lookup and a call on Knight's own
-# images go on with no entry. Its data is
+# cannot read), a call that runs a third-party image refuses (`locked_build`), and a lookup and a call on Knight's own
+# images go on with no entry. That covers only this entry: a call whose exec_sha256 holds a third-party member, the
+# nmap resolver that a profile with no resolve step of its own carries included (so the replay and OSINT profiles),
+# depends on that member's supply state, and binding.members refuses it UNTRUSTED when the machine lock or an install
+# record cannot be trusted. Its data is
 # `tool_set`: the lock hash, each third-party tool's version, lock entry hash and installed image id, and the tools
 # chain's head. It names no target, address or path, and changes no fact a plan rests on (decision.NO_FACT).
 

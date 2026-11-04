@@ -671,6 +671,13 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     assert "`knight tools install`" in effect and "GA-306c" in closed
     gap, effect, closed = _row_with(rows, "the manifest are the user's own files")
     assert "running as the user" in effect and "daemon's own word" in effect and "`image_id_moved`" in effect
+    # The counting of supply refusals rests on the agent loop having no write access to the home.
+    gap, effect, closed = _row_with(rows, "`tool_state_untrusted`")
+    for named in ("counted", "`tool_not_installed`", "no write access", "knightd", "`manifest.json`", "anchor",
+                  "the nmap resolver"):
+        assert named in " ".join((gap, effect, closed)), named
+    gap, effect, closed = _row_with(rows, "one class is never written")
+    assert "no manifest" in effect and "no manifest row" in effect
     gap, effect, closed = _row_with(rows, "`--accept-lock`")
     for named in ("`GITHUB_EVENT_NAME`", "`GITHUB_EVENT_PATH`", "anchor", "admin mode off", "run credential",
                   "`src/knight/ci.py` `mode_refusal`", "exact", "`/etc/knight/ci-runner`", "owned by root", "sudo",

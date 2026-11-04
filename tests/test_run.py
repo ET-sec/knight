@@ -6339,6 +6339,130 @@ def test_a_moved_image_id_stays_a_policy_refusal_a_run_credential_counts(verifie
     assert cred.revoked_reason == "1 refused calls since the last renewal"
 
 
+# --- Supply state that exists and cannot be trusted is counted policy -----------------------
+# Only two causes are the operator's install state, class operator and uncounted, with tool_not_installed: no manifest
+# file, and no manifest row for the context. Supply state that exists and that Knight cannot trust (a link, a mode or
+# owner others could use, a row an install never writes, a torn install record, an untrusted machine lock) refuses
+# with tool_state_untrusted as policy, which a run credential counts, since it can mean tampering.
+
+
+def _untrust(case, monkeypatch):
+    """Leave the docker fixture's install in the Knight home as `case` names: there, and not to be trusted."""
+    from knight import paths, supply
+
+    manifest = supply.manifest_path()
+    if case == "manifest_link":
+        held = manifest.parent / "elsewhere.json"
+        paths.replace_private(held, manifest.read_bytes())
+        manifest.unlink()
+        manifest.symlink_to(held)
+    elif case == "manifest_mode":
+        manifest.chmod(0o644)
+    elif case == "manifest_owner":
+        # No test can give the file to another user, so the one fstat that reads it answers as for another owner.
+        held = os.stat(manifest)
+        real_fstat = os.fstat
+
+        def fstat(fd):
+            info = real_fstat(fd)
+            if (info.st_dev, info.st_ino) != (held.st_dev, held.st_ino):
+                return info
+            return os.stat_result((info.st_mode, info.st_ino, info.st_dev, info.st_nlink, info.st_uid + 1, info.st_gid,
+                                   info.st_size, info.st_atime, info.st_mtime, info.st_ctime))
+
+        monkeypatch.setattr(supply.os, "fstat", fstat)
+    elif case == "manifest_row":
+        doc = json.loads(manifest.read_bytes())
+        doc["nmap"]["image_id"] = "latest"
+        paths.replace_private(manifest, json.dumps(doc).encode())
+    elif case == "install_record":
+        paths.replace_private(supply.install_record_path(), b'{"manifest": {}')
+    elif case == "machine_lock":
+        paths.replace_private(supply.machine_lock_path(), b"{}")
+        supply.machine_lock_path().chmod(0o644)
+    else:
+        raise AssertionError(case)
+
+
+UNTRUSTED_CASES = ["manifest_link", "manifest_mode", "manifest_owner", "manifest_row", "install_record", "machine_lock"]
+
+
+@needs_opa
+@pytest.mark.parametrize("case", UNTRUSTED_CASES)
+def test_supply_state_knight_cannot_trust_refuses_tool_state_untrusted_and_a_run_credential_counts_it(verified, home, docker, monkeypatch, case):
+    # Failed before: a manifest that exists and fails its checks refused tool_not_installed as operator, uncounted, so
+    # a loop that could chmod the manifest retried a tampered tool for free; a torn install record and an untrusted
+    # machine lock refused policy through binding with no reason code of their own.
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: verified[0], verified[0])
+    _untrust(case, monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+    (why,) = result.reasons
+    assert why.startswith("tool_state_untrusted: "), why
+    entry = _calls()[-1]
+    assert entry["failure_class"] == failure.POLICY and failure.counted(entry), entry
+    assert _claims() == [] and docker.calls == [] and docker.guard_events == []
+    assert cred._refused_since_renewal() == 1
+
+
+@needs_opa
+@pytest.mark.parametrize("case", ["no_manifest", "no_row"])
+def test_only_a_missing_manifest_or_row_is_the_operators_uncounted_install_state(verified, home, docker, case):
+    # The two causes that stay operator, which passed before this commit too and pin the line between the classes.
+    from knight import supply
+
+    if case == "no_manifest":
+        supply.manifest_path().unlink()
+    else:
+        fakebackend.uninstalled("nmap")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.OPERATOR, (result.status, result.reasons)
+    assert result.reasons[0].startswith("tool_not_installed: "), result.reasons
+    entry = _calls()[-1]
+    assert entry["failure_class"] == failure.OPERATOR and not failure.counted(entry), entry
+
+
+@needs_opa
+def test_an_in_house_call_with_the_resolver_member_depends_on_nmaps_supply_state(verified, home, docker, monkeypatch):
+    # A replay on an address runs the replay image alone, and its exec_sha256 still holds the nmap
+    # resolver member (binding.RESOLVER), which hashes nmap's folder with the machine lock in force. So a machine lock
+    # Knight cannot trust refuses it as tool_state_untrusted, policy, counted, before any container. Failed before on
+    # the reason, which carried no code.
+    body = zap_report(("GET", "/ftp")).replace(b"http://juice-shop.lab.test:3000", b"http://172.18.0.2:3000")
+    (ftp,) = zap_findings(verified, docker, monkeypatch, body)
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    _untrust("machine_lock", monkeypatch)
+    before = len(docker.calls)
+    result = replay(verified, docker, ftp["id"], target="172.18.0.2")
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+    assert result.reasons[0].startswith("tool_state_untrusted: ") and "not owner-only" in result.reasons[0], result.reasons
+    assert failure.counted(_calls()[-1]) and len(docker.calls) == before
+
+
+@needs_opa
+def test_a_machine_lock_that_turns_untrusted_after_the_hash_refuses_at_the_image_as_counted_policy(verified, home, docker, monkeypatch):
+    # The machine lock is read again where the image is readied (images.ensure). One that turns untrusted after the
+    # call's exec_sha256 was taken refused there as infra_fatal, uncounted, before this commit; it now refuses as the
+    # binding does.
+    from knight import paths, supply
+
+    paths.private_dir(supply.machine_lock_path().parent)
+    paths.replace_private(supply.machine_lock_path(), b"{}")
+    real = run.binding.members
+
+    def members(*args, **kwargs):
+        bound = real(*args, **kwargs)
+        supply.machine_lock_path().chmod(0o644)
+        return bound
+
+    monkeypatch.setattr(run.binding, "members", members)
+    seen = _image_store(docker, monkeypatch, _installed_store())
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+    assert result.reasons[0].startswith("tool_state_untrusted: ") and "not owner-only" in result.reasons[0], result.reasons
+    assert failure.counted(_calls()[-1]) and seen == [] and _claims() == [] and docker.calls == []
+
+
 def _installed_store():
     """The images the docker fixture's manifest records, each under its tag with its id and its knight.src label, as
     knight tools install leaves them on the daemon."""

@@ -86,8 +86,9 @@ class SourceMoved(ImageError):
 
 
 class NotInstalled(ImageError):
-    """A third-party folder's image is not the one knight tools install recorded: the message is
-    supply.installed_refusal's reason, which starts with supply.NOT_INSTALLED or supply.ID_MOVED. Nothing was built."""
+    """A third-party folder's image is not the one knight tools install recorded, or its supply state cannot be
+    trusted: the message is supply.installed_refusal's reason, which starts with supply.NOT_INSTALLED, supply.ID_MOVED
+    or supply.UNTRUSTED, or names a machine lock Knight refuses after supply.UNTRUSTED. Nothing was built."""
 
 
 def third_party(name: str, root: Path | None = None) -> bool:
@@ -161,12 +162,13 @@ def ensure(name: str, root: Path | None = None, *, daemon: daemons.Daemon, engag
 
     The folder's tool.lock is replaced by the machine lock's row for its tool when there is one (supply.effective_lock),
     read here as binding.py reads it for the hash, so a machine lock that moved after the hash was taken refuses with
-    SourceMoved, and one Knight cannot trust refuses with ImageError, naming the file.
+    SourceMoved, and one Knight cannot trust refuses with NotInstalled, naming the file after supply.UNTRUSTED, which a
+    call classes as binding's refusal of it is classed.
     """
     try:
         lock = supply.effective_lock(name, root)
     except supply.LockError as exc:
-        raise ImageError(str(exc)) from exc
+        raise NotInstalled(supply.untrusted(exc)) from exc
     wanted = ready(name, root, daemon=daemon, bound=bound, lock=lock)
     vet(wanted, daemon=daemon, engagement=engagement)
     return wanted

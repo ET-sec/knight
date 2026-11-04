@@ -624,6 +624,25 @@ def test_a_scan_skips_a_third_party_folder_that_was_not_installed_and_scans_the_
     assert (folder, record["image"], record["image_id"]) == ("nmap", tag, IMAGE_ID)
     assert not [t for what, t in seen if what == "build"], seen
 
+
+def test_ensure_and_the_scan_name_an_untrusted_machine_lock_tool_state_untrusted(monkeypatch):
+    # A machine lock Knight cannot trust gave images.ensure a bare ImageError, which a call
+    # classed infra_fatal; it is now NotInstalled with the tool_state_untrusted code, which the call classes policy, and
+    # the scan names the same code.
+    from knight import paths, supply
+
+    seen = _store(monkeypatch, {})
+    monkeypatch.setattr(imagescan, "freshness", lambda: None)
+    monkeypatch.setattr(imagescan, "grype", lambda: "/fake/grype")
+    paths.private_dir(supply.machine_lock_path().parent)
+    paths.replace_private(supply.machine_lock_path(), b"{}")
+    supply.machine_lock_path().chmod(0o644)
+    with pytest.raises(images.NotInstalled, match=r"^tool_state_untrusted: the machine lock .* is not owner-only"):
+        images.ensure("nmap", daemon=daemons.lanes())
+    with pytest.raises(images.ImageError, match=r"^tool_state_untrusted: the machine lock .* is not owner-only"):
+        imagescan.scan(["nmap"], daemon=daemons.lanes())
+    assert seen == []
+
 # --- the bake path: a COPY only Dockerfile on knight-re ------------------------------------------------
 
 BASE = "alpine@sha256:" + "c" * 64

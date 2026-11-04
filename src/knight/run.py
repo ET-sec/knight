@@ -1382,7 +1382,8 @@ def _execute(
             # claim or spend. No target caused it.
             return refuse([str(exc)], failure.POLICY)
         except images.NotInstalled as exc:
-            # Classed as the manifest check below classes the same reasons.
+            # Classed as the manifest check below classes the same reasons; a machine lock Knight cannot trust, read
+            # again here, is supply.UNTRUSTED and policy, as binding.members refuses it above.
             why = str(exc)
             return refuse([why], failure.OPERATOR if why.startswith(f"{supply.NOT_INSTALLED}: ") else failure.POLICY)
         except (images.ImageError, guard.GuardError, profile.ProfileError) as exc:
@@ -1396,9 +1397,10 @@ def _execute(
         # image, and the resolver's for a lab name lookup, is held against the manifest before any claim or spend, so
         # a tool never installed, or an image rebuilt or retagged since, refuses here. An image built from a folder
         # with no tool.lock passes, and nothing runs by id (GA-032). A tool never installed is the operator's install
-        # state, never the target's doing, so it is class operator, which no run credential counts. A moved image id
-        # can mean tampering, so it stays policy and counted, and a run never retries a tampered tool for free
-        # (decision 0039, note of 2026-11-03).
+        # state, never the target's doing, so it is class operator, which no run credential counts: no manifest, or no
+        # row for the context. A moved image id, and a manifest or install record that exists and cannot be trusted
+        # (supply.UNTRUSTED), can mean tampering, so they are policy and counted, and a run never retries a tampered
+        # tool for free (decision 0039, note of 2026-11-03).
         not_installed = supply.installed_refusal(bound["image"], image_ids["image_id"])
         if not_installed is None and resolve_image and bound["resolver"] is not None:
             not_installed = supply.installed_refusal(bound["resolver"]["image"], image_ids["resolve_image_id"])
@@ -1406,9 +1408,11 @@ def _execute(
             return refuse([not_installed], failure.OPERATOR if not_installed.startswith(f"{supply.NOT_INSTALLED}: ") else failure.POLICY)
         # Before any claim or spend, the chain names the tools in force when its last `tool_set` names another lock hash
         # or image id (GA-305a). Tools Knight cannot name are its own state, infra_fatal, which no run credential counts,
-        # and refuse only a call that runs a third-party image, its own or the resolver's: a call on Knight's own images
-        # goes on with no entry. A chain that cannot take the entry refuses as the chain's other
-        # checks do, and a lock that stayed held carries its class.
+        # and here refuse only a call that runs a third-party image, its own or the resolver's: a call on Knight's own
+        # images goes on with no entry. That is this entry alone: a call whose exec_sha256 holds a
+        # third-party member, the nmap resolver of a profile with no resolve step included, already depends on that
+        # member's machine lock and install record through binding.members above. A chain that cannot
+        # take the entry refuses as the chain's other checks do, and a lock that stayed held carries its class.
         third_party = supply.locked_build(bound["image"]) or bool(
             resolve_image and bound["resolver"] is not None and supply.locked_build(bound["resolver"]["image"]))
         try:

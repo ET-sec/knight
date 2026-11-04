@@ -22,8 +22,10 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   files with no build and no Docker daemon. A third-party folder's tool.lock
   is hashed as the machine lock in the Knight home replaces it, when that
   holds a row for the folder's tool (supply.effective_lock), so the hash
-  names the version installed on this machine; a machine lock Knight cannot
-  trust is a BindingError naming the file;
+  names the version installed on this machine; a machine lock or install
+  record Knight cannot trust is a BindingError naming the file, its reason
+  starting with supply.UNTRUSTED, so every call whose members hold a
+  third-party folder, the resolver's included, refuses on it;
 - `resolver`: for a profile with no `resolve_argv` of its own, the scout
   lane's nmap profile bytes and its image, named as `image` is, since a lab
   name the call targets is looked up with that profile's list scan in that
@@ -123,8 +125,8 @@ def members(
     the bytes of catalog/tools.yaml the caller read once (`read_catalog`) and hands the gate too; without it the
     catalog is read here. `resolver` is the resolver profile and its bytes as `resolver_read` returned them for this
     profile; without it they are read here. Raises
-    BindingError for a tool the catalog does not list, a profile file that cannot be read, or inputs the profile
-    refuses.
+    BindingError for a tool the catalog does not list, a profile file that cannot be read, inputs the profile
+    refuses, or a lock Knight cannot trust (supply.UNTRUSTED).
     """
     entry = _entry(tool, root, catalog_raw)
     if inputs is None:
@@ -145,7 +147,10 @@ def members(
         else:
             lookup_prof, lookup_raw = resolver if resolver is not None else _read_resolver(root)
             lookup = {"profile": lookup_raw.decode("utf-8"), "image": _image(lookup_prof, root)}
-    except (profile.ProfileError, images.ImageError, supply.LockError) as exc:
+    except supply.LockError as exc:
+        # A lock, machine lock or install record that exists and cannot be trusted: counted policy (supply.UNTRUSTED).
+        raise BindingError(supply.untrusted(exc)) from exc
+    except (profile.ProfileError, images.ImageError) as exc:
         raise BindingError(str(exc)) from exc
     return {
         "format": FORMAT,

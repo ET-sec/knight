@@ -140,7 +140,7 @@ def scan(names: list[str], root: Path | None = None, *, daemon: daemons.Daemon,
         try:
             lock = supply.effective_lock(name, root)
         except supply.LockError as exc:
-            raise images.ImageError(str(exc)) from exc
+            raise images.ImageError(supply.untrusted(exc)) from exc
         try:
             wanted = images.ready(name, root, daemon=daemon, lock=lock)
         except images.NotInstalled as exc:
