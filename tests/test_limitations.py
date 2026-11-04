@@ -658,6 +658,10 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
                   "no signer identity, pinned hash only", "`image_id_moved`", "extends the list"):
         assert named in effect, named
     assert "Spike P3" in closed and "removing the list is a required step of P3" in closed
+    # The pin check reads the common forms and is a guard against drift, not against a writer.
+    gap, effect, closed = _row_with(rows, "common forms")
+    for named in ("`COPY --from`", "`RUN --mount`", "exec form", "`curl`", "`apt-get`", "drift", "review"):
+        assert named in effect + " " + closed, named
     gap, effect, closed = _row_with(rows, "signs nothing")
     assert "SHA-256 the lock records" in effect and "digest" in effect and "Docker" in effect
     # The Go build checks naabu's module against go.sum; the pinned database key waits for PR2.

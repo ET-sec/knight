@@ -631,8 +631,10 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
     ADD fetching anything during the build; for gosumdb the module line of go.sum and go.mod; for registry_digest the
     Dockerfile's base; and for pypi_hash a hash requirements.txt pins for the same version. A folder whose kind pins
     no signer identity is held by its pins alone, so for registry_digest and pypi_hash every base the Dockerfile builds
-    from is pinned by digest (`_digest_bases`), and for pypi_hash the whole dependency tree installs through pip
-    --require-hashes from a requirements.txt that pins every requirement by version and hash (`_hashed_tree`).
+    from is pinned by digest (`_digest_bases`), the build fetches nothing of its own (`_fetches`), and for pypi_hash
+    the whole dependency tree installs through pip --require-hashes from a requirements.txt that pins every
+    requirement by version and hash (`_hashed_tree`). These checks read the common forms of each instruction; they
+    guard against drift, and review of the repository stays the control against a writer of the checkout.
     """
     shown = f"{path.name}/{LOCK}"
     found: list[str] = []
@@ -656,9 +658,9 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
         elif row.kind == "gosumdb":
             found.extend(_modules(path, shown, entry))
         elif row.kind == "registry_digest":
-            found.extend(_bases(path, shown, entry) + _digest_bases(path))
+            found.extend(_bases(path, shown, entry) + _digest_bases(path) + _fetches(path))
         elif row.kind == "pypi_hash":
-            found.extend(_wheels(path, shown, entry) + _hashed_tree(path) + _digest_bases(path))
+            found.extend(_wheels(path, shown, entry) + _hashed_tree(path) + _digest_bases(path) + _fetches(path))
     except (OSError, UnicodeDecodeError) as exc:
         found.append(f"{shown}: cannot read the pins in {path.name}: {exc}")
     return found
@@ -680,6 +682,13 @@ FROM_LINE = re.compile(r"FROM (?:--platform=\S+ )?(?P<ref>\S+)(?: AS (?P<stage>\
 DIGEST_REF = re.compile(r"\S+@sha256:[0-9a-f]{64}")
 # A pip install in a Dockerfile's RUN line, as pip, pip3 or python -m pip.
 PIP_INSTALL = re.compile(r"\bpip3? install\b")
+# The program of an exec-form RUN that is pip: pip, pip3 or pip3.12, by name or path. An exec-form RUN names pip
+# too when it runs python -m pip, or hands a shell a pip install.
+PIP_PROGRAM = re.compile(r"(?:\S*/)?pip[0-9.]*")
+# What a build of a tool with no signer identity must never name in a RUN or ADD: an address, or a program that fetches.
+FETCHES = re.compile(r"://|(?<![\w.-])(?:curl|wget|apt-get|apk)(?![\w.-])")
+# A git address ADD fetches from, user@host:path.
+GIT_ADDRESS = re.compile(r"[\w.-]+@[\w.-]+:\S*")
 
 
 def _copied(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
@@ -728,18 +737,75 @@ def _bases(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
 
 def _digest_bases(path: Path) -> list[str]:
     """Every base the Dockerfile at `path` builds from, other than an earlier stage of the same file, is pinned by digest
-    (@sha256): a tag alone lets the build pull another image under it."""
+    (@sha256): a tag alone lets the build pull another image under it. A base is what a FROM names, and what a
+    COPY --from= or a RUN --mount= with from= names, since each of those reads an image when it names no stage."""
     stages: set[str] = set()
+    count = 0
     found = []
     for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8")):
         match = FROM_LINE.fullmatch(line)
-        if match is None:
+        refs = [match["ref"]] if match is not None else _read_from(line)
+        for ref in refs:
+            earlier = ref.lower() in stages or (ref.isdigit() and int(ref) < count)
+            if not earlier and not DIGEST_REF.fullmatch(ref):
+                found.append(f"{path.name}/Dockerfile: base {ref} is not pinned by digest (@sha256), so the build can "
+                             "pull another image under its tag")
+        if match is not None:
+            count += 1
+            if match["stage"]:
+                stages.add(match["stage"].lower())
+    return found
+
+
+def _read_from(line: str) -> list[str]:
+    """What a COPY --from= or each RUN --mount= with from= on `line` reads, stage or image; empty for any other line."""
+    words = line.split(" ")
+    flags = []
+    for word in words[1:]:
+        if not word.startswith("--"):
+            break
+        flags.append(word)
+    if words[0].upper() == "COPY":
+        return [w.removeprefix("--from=") for w in flags if w.startswith("--from=")]
+    if words[0].upper() == "RUN":
+        return [part.removeprefix("from=") for w in flags if w.startswith("--mount=")
+                for part in w.removeprefix("--mount=").split(",") if part.startswith("from=")]
+    return []
+
+
+def _exec_form(line: str) -> list[str] | None:
+    """The program and arguments of an exec-form RUN line, its flags passed over, or None for any other line."""
+    words = line.split(" ")
+    if words[0].upper() != "RUN":
+        return None
+    rest = line.split(" ", 1)[1] if len(words) > 1 else ""
+    while rest.startswith("--"):
+        rest = rest.split(" ", 1)[1] if " " in rest else ""
+    if not rest.startswith("["):
+        return None
+    try:
+        argv = json.loads(rest)
+    except ValueError:
+        return None
+    return argv if isinstance(argv, list) and all(isinstance(a, str) for a in argv) else None
+
+
+def _fetches(path: Path) -> list[str]:
+    """A build of a tool with no signer identity fetches nothing of its own: no RUN or ADD line of the Dockerfile at
+    `path` names an address or curl, wget, apt-get or apk, and no ADD takes a git address. Its pinned base and its
+    hashed requirements are all it pulls."""
+    found = []
+    for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8")):
+        words = line.split(" ")
+        if words[0].upper() not in ("RUN", "ADD"):
             continue
-        if match["ref"].lower() not in stages and not DIGEST_REF.fullmatch(match["ref"]):
-            found.append(f"{path.name}/Dockerfile: base {match['ref']} is not pinned by digest (@sha256), so the build can "
-                         "pull another image under its tag")
-        if match["stage"]:
-            stages.add(match["stage"].lower())
+        named = FETCHES.search(line)
+        what = named.group(0) if named is not None else None
+        if what is None and words[0].upper() == "ADD" and any(GIT_ADDRESS.fullmatch(w) for w in words[1:]):
+            what = "a URL"
+        if what is not None:
+            found.append(f"{path.name}/Dockerfile: {words[0]} fetches during the build ({what}); a tool with no signer "
+                         f"identity is held by its pins alone, so its build fetches nothing: {line}")
     return found
 
 
@@ -757,8 +823,15 @@ def _hashed_tree(path: Path) -> list[str]:
             found.append(f"{path.name}/requirements.txt: {words[0]} is not pinned by version and hash (name==version and "
                          "a --hash=sha256 for each file, nothing else on the line), so pip --require-hashes does not "
                          "hold the whole dependency tree")
-    commands = [part.strip() for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8"))
-                for part in re.split(r"&&|\|\||;|\|", line) if PIP_INSTALL.search(part)]
+    commands = []
+    for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8")):
+        argv = _exec_form(line)
+        if argv and (PIP_PROGRAM.fullmatch(argv[0]) or argv[1:3] == ["-m", "pip"]
+                     or any(PIP_INSTALL.search(a) for a in argv)):
+            # An exec-form RUN that names pip runs it with no shell, and pip installs what its arguments name.
+            commands.append(" ".join(["RUN", *argv]))
+            continue
+        commands.extend(part.strip() for part in re.split(r"&&|\|\||;|\|", line) if PIP_INSTALL.search(part))
     if not commands:
         found.append(f"{path.name}/Dockerfile: no pip install from requirements.txt, so nothing holds the dependency tree "
                      "to its hashes")
@@ -1997,10 +2070,22 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
         return failed("fetch", f"{name}/{LOCK} moved after the consent, so nothing is fetched; run knight tools "
                       "install again to read the new screen")
     fetched: dict[str, Path] = {}
+    lock = canonical_lock_bytes(lock_entry)
+    context: str | None = None
     if exempt(row):
         # No signer to check: the consented lock must name what the folder builds from, which the build then pulls
-        # by digest or installs by hash. Nothing is fetched on the host.
-        found = pin_problems(repo / name, lock_entry, row)
+        # by digest or installs by hash. Nothing is fetched on the host. The context is hashed before the pins are
+        # read and again after, and the build's private copy must hash to it too (images._build), so the build reads
+        # only what was checked.
+        try:
+            context = images.source_sha256(name, repo, lock=lock)
+            found = pin_problems(repo / name, lock_entry, row)
+            after = images.source_sha256(name, repo, lock=lock)
+        except images.ImageError as exc:
+            return failed("build", str(exc))
+        if not found and after != context:
+            found = [f"build folder {name} changed while its pins were checked: it hashed to {context[:12]} before and "
+                     f"{after[:12]} after, so nothing was built; run knight tools install again"]
         if found:
             return failed("verify", "; ".join(found))
     else:
@@ -2010,9 +2095,9 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
             return failed("verify", str(exc))
         except FetchError as exc:
             return failed("fetch", str(exc))
-    lock = canonical_lock_bytes(lock_entry)
     try:
-        context = images.source_sha256(name, repo, lock=lock)
+        if context is None:
+            context = images.source_sha256(name, repo, lock=lock)
         tag = images.ready(name, repo, daemon=docker, bound=images.build_ref(name, context), lock=lock,
                            artifacts=tuple(fetched), installing=True)
     except (images.ImageError, daemons.DaemonError) as exc:
