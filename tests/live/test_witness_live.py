@@ -31,6 +31,7 @@ import pytest
 import yaml
 
 import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import witness
 from knight import audit, cli, daemons, guard, images, lab, profile, run, scope
 

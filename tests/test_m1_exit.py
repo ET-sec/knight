@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from knight import audit, cli, lab, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]

@@ -15,6 +15,7 @@ import yaml
 from opabin import needs_opa
 
 import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import planfile
 import sealed
 from knight import audit, binding, cli, decision, evidence, gate, graph, keystore, parse, paths, plan, profile, records, run, scope

@@ -20,6 +20,7 @@ import dockercli
 import fakebackend
 from flushes import Flushes
 from knight import audit, cli, container, daemons, decision, guard, run, scope
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from softauth import SoftAuthenticator
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")

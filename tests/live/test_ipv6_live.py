@@ -28,6 +28,7 @@ from typing import Any
 import pytest
 
 import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
 from knight import audit, container, daemons, guard, images, lab, profile, run
 

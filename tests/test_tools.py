@@ -14,6 +14,7 @@ from opabin import needs_opa
 
 import dockerargv
 import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
 from knight import binding, cli, daemons, images, parse, profile, run, tools
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures

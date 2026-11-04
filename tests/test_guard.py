@@ -13,6 +13,7 @@ import pytest
 import dockerargv
 import dockercli
 import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from knight import daemons, guard, images, profile
 
 live = pytest.mark.skipif(

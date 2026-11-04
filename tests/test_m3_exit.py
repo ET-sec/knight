@@ -49,6 +49,7 @@ from typing import Any
 import pytest
 
 import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import witness
 import yaml
 from knight import audit, authenticator, cli, daemons, findings, images, lab, records, report, run, scope

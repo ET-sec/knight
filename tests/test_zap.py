@@ -20,6 +20,7 @@ from knight import audit, cli, daemons, findings, gate, parse, parsers, profile,
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
 import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"

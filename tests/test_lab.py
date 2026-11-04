@@ -13,6 +13,7 @@ import yaml
 
 import dockerargv
 import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from knight import cli, lab
 
 ROOT = Path(__file__).resolve().parents[1]

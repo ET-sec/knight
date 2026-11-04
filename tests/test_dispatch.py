@@ -10,6 +10,7 @@ import pytest
 
 import dockercli
 import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
 from knight import audit, cli, container, dispatch, failure, osint, run, scope
 

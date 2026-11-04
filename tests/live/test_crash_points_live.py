@@ -50,6 +50,7 @@ import pytest
 from opabin import needs_opa
 
 import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from knight import audit, cli, container, daemons, decision, guard, lab, run
 
 ROOT = Path(__file__).resolve().parents[2]

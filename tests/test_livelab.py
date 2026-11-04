@@ -189,3 +189,80 @@ def test_the_lab_down_test_skips_while_another_runs_tools_are_attached():
     source = (TESTS / "test_lab.py").read_text()
     body = source[source.index(f"def {livelab.LAB_DOWN_TEST}") :]
     assert "livelab.attached()" in body.split("lab.down()")[0] and "pytest.skip" in body.split("lab.down()")[0]
+
+
+# --- Every live lab test finds the debut tools installed ------------------------------
+# A third-party image is built only by knight tools install, and a call refuses a tool the manifest does not name, so
+# a live test in a home with no manifest refuses its own tool. Each test below failed before its fix.
+# The one live test that installs the tools itself, from a home with none.
+INSTALLS_ITSELF = "live/test_tools_install_live.py"
+
+
+def test_every_module_with_live_lab_tests_imports_lab_tools():
+    found = {}
+    for path, _, tree in _live_functions():
+        found[path.relative_to(TESTS).as_posix()] = any(
+            isinstance(n, ast.ImportFrom) and n.module == "livelab" and "lab_tools" in {a.name for a in n.names}
+            for n in tree.body)
+    assert INSTALLS_ITSELF in found and not found.pop(INSTALLS_ITSELF)
+    assert len(found) >= 15 and [rel for rel, imports in found.items() if not imports] == []
+
+
+def test_lab_tools_acts_only_on_a_live_lab_test(monkeypatch):
+    def node(*marks):
+        return types.SimpleNamespace(iter_markers=lambda name: [m.mark for m in marks] if name == "skipif" else [])
+
+    live = pytest.mark.skipif(False, reason="set KNIGHT_LAB_TESTS=1 with Docker running")
+    monkeypatch.setattr(livelab, "ENABLED", True)
+    assert livelab.lab_test(node(live)) is True
+    assert livelab.lab_test(node()) is False
+    assert livelab.lab_test(node(pytest.mark.skipif(False, reason="set KNIGHT_RE_TESTS=1 on a Mac"))) is False
+    monkeypatch.setattr(livelab, "ENABLED", False)
+    assert livelab.lab_test(node(live)) is False
+
+
+def test_seed_writes_each_tools_folder_once_with_what_the_install_wrote(tmp_path, monkeypatch):
+    from knight import supply
+
+    files = {supply.MANIFEST: b'{"m": 1}', supply.MACHINE_LOCK: b'{"l": 1}', supply.TOOLS_CHAIN: b"chain\n"}
+    livelab.seed(monkeypatch, files)
+    # A home the test body sets after the fixture ran is reached when Knight first names its tools folder.
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "later"))
+    folder = supply.machine_lock_path().parent
+    assert folder == tmp_path / "later" / supply.TOOLS
+    assert {f.name: f.read_bytes() for f in folder.iterdir()} == files
+    assert (folder.stat().st_mode & 0o777, {f.stat().st_mode & 0o777 for f in folder.iterdir()}) == (0o700, {0o600})
+    # Written once: a test that removes the manifest and the chain keeps them removed.
+    supply.manifest_path().unlink()
+    supply.tools_chain().unlink()
+    assert not supply.manifest_path().exists() and not supply.tools_chain().exists()
+    assert [f.name for f in folder.iterdir()] == [supply.MACHINE_LOCK]
+    # A tools folder that already holds a manifest or a chain is the test's own, and is left as it is.
+    own = tmp_path / "own"
+    (own / supply.TOOLS).mkdir(parents=True, mode=0o700)
+    (own / supply.TOOLS / supply.TOOLS_CHAIN).write_bytes(b"own\n")
+    monkeypatch.setenv("KNIGHT_HOME", str(own))
+    assert [f.name for f in supply.machine_lock_path().parent.iterdir()] == [supply.TOOLS_CHAIN]
+
+
+@pytest.mark.parametrize("code", [1, 0])
+def test_an_install_that_fails_or_leaves_a_tool_out_fails_every_live_test_that_asks(tmp_path_factory, monkeypatch, code):
+    # The install runs once in a process; a failed one is not tried again for each test, and no test runs on half.
+    from knight import cli, supply
+
+    monkeypatch.setattr(livelab, "_INSTALLED", {})
+    monkeypatch.setattr(livelab, "_INSTALL_FAILED", [])
+    calls = []
+
+    def main(argv):
+        calls.append(argv)
+        print("the install said this")
+        return code
+
+    monkeypatch.setattr(cli, "main", main)
+    for _ in range(2):
+        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['naabu', 'nmap', 'scrapling', 'zap'\]"
+                                                        r" out of the manifest:\nthe install said this"):
+            livelab.installed_tools(tmp_path_factory)
+    assert len(calls) == 1 and calls[0][:3] == ["tools", "install", "--accept-lock"]
+    assert calls[0][3] == supply.screen().lock_sha256

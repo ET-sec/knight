@@ -31,6 +31,7 @@ import dockercli
 import dockerinfo
 import fakebackend
 import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
 from fakedns import R1, R2, World
 from test_binding import read_from, set_entry

@@ -11,6 +11,11 @@ to its end (tests/conftest.py). Another session that uses the lab waits for
 it, so no teardown overlaps someone else's tests. The test that takes the lab down
 runs last, and skips when another run's tools are still attached.
 
+Every live lab test of a file that imports `lab_tools` from here finds the debut tools installed in its home. Since
+a third-party image is built only by `knight tools install` and a call refuses a tool the manifest does not name, the
+first such test in a process runs one real install on the lanes daemon (`installed_tools`), and each test's home then
+receives the manifest, the machine lock and the tools chain that install wrote.
+
 Every docker command a live test's helper or probe sends goes through `docker`
 here, built by daemons.Daemon.argv from the lanes daemon Knight itself
 resolves, with that daemon's environment. A bare `docker` would reach the
@@ -21,16 +26,18 @@ halt reached, and a poll there would see no containers and pass.
 from __future__ import annotations
 
 import fcntl
+import io
 import os
 import secrets
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from knight import daemons, scope
@@ -125,3 +132,98 @@ def wait_stopped(engagement_id: str, started: float, seconds: float) -> float:
         if elapsed >= seconds:
             raise AssertionError(f"containers {left} still running {elapsed:.1f} seconds after the halt")
         time.sleep(0.1)
+
+
+# What installed_tools read from the one real install of this process: file name to bytes, or why it failed.
+_INSTALLED: dict[str, bytes] = {}
+_INSTALL_FAILED: list[str] = []
+
+
+def lab_test(node: Any) -> bool:
+    """Whether this test is a live lab test: the lab is on, and a skipif marker of its own or its module's opts in with
+    KNIGHT_LAB_TESTS=1, as tests/conftest.py `live_test` reads it. A unit test in a file that also holds live tests is
+    not one."""
+    return ENABLED and any("KNIGHT_LAB_TESTS=1" in str(m.kwargs.get("reason", "")) for m in node.iter_markers("skipif"))
+
+
+def installed_tools(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes]:
+    """The manifest, machine lock and tools chain one real `knight tools install --accept-lock` wrote on the lanes
+    daemon, run the first time a live test asks in this process and read back from memory after that.
+
+    The install consents as tests/live/test_tools_install_live.py does, in a home of its own: a push event with an
+    empty payload, the stand-in anchor of tests/anchorfix.py pinning that home with admin mode off, the stand-in CI
+    runner marker beside it holding the lock hash the screen shows, and no run credential made here. All of it is
+    undone when the install returns. An install that fails, or leaves any debut tool out of the manifest, fails this
+    test and every later one that asks, with what the command printed, so no live test runs on a half install.
+    """
+    if _INSTALL_FAILED:
+        pytest.fail(_INSTALL_FAILED[0], pytrace=False)
+    if _INSTALLED:
+        return _INSTALLED
+    # Imported here: conftest imports this module before any test, and these are the tests' own helpers.
+    import anchorfix
+    from knight import cli, credential, paths, supply
+
+    tmp = tmp_path_factory.mktemp("lab-tools")
+    home = tmp / "home"
+    home.mkdir(mode=0o700)
+    event = tmp / "event.json"
+    event.write_text("{}", encoding="utf-8")
+    out, err = io.StringIO(), io.StringIO()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("KNIGHT_HOME", str(home))
+        mp.setenv("GITHUB_EVENT_NAME", "push")
+        mp.setenv("GITHUB_EVENT_PATH", str(event))
+        anchorfix.install(tmp, mp, anchorfix.text(paths.home(), admin="false"))
+        shown = supply.screen()
+        anchorfix.ci_runner(tmp, shown.lock_sha256)
+        mp.setattr(credential, "_ISSUED", [])
+        mp.setattr(cli, "_at_a_terminal", lambda: False)
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["tools", "install", "--accept-lock", shown.lock_sha256])
+        wanted = {row["tool"] for row in shown.tools}
+        missing = wanted - set(supply.manifest()) if code == 0 else wanted
+        folder = supply.machine_lock_path().parent
+        if not missing:
+            _INSTALLED.update({name: (folder / name).read_bytes()
+                               for name in (supply.MANIFEST, supply.MACHINE_LOCK, supply.TOOLS_CHAIN)})
+    if missing:
+        _INSTALL_FAILED.append(f"knight tools install for the live tests exited {code} and left {sorted(missing)} out "
+                               f"of the manifest:\n{out.getvalue()}{err.getvalue()}")
+        pytest.fail(_INSTALL_FAILED[0], pytrace=False)
+    return _INSTALLED
+
+
+@pytest.fixture(autouse=True)
+def lab_tools(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give each live lab test's homes the debut tools `installed_tools` installed (`seed`); a module that holds live
+    lab tests imports this fixture, and any other test is left alone."""
+    if lab_test(request.node):
+        seed(monkeypatch, installed_tools(request.getfixturevalue("tmp_path_factory")))
+
+
+def seed(monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> None:
+    """Write `files` into each tools folder Knight names for the rest of this test, the first time it names it.
+
+    Every tools file Knight reads or writes sits beside the machine lock (supply.machine_lock_path), so that function
+    is wrapped: the first time it names a tools folder holding no manifest and no tools chain, each file is written
+    there, owner-only, as the install wrote it. A home a fixture or the test body sets later is reached the same way,
+    and so is a forked child. A folder is written once, so a test that removes a file afterwards keeps it removed.
+    """
+    from knight import paths, supply
+
+    real = supply.machine_lock_path
+    seeded: set[Path] = set()
+
+    def machine_lock_path() -> Path:
+        path = real()
+        folder = path.parent
+        if folder not in seeded:
+            seeded.add(folder)
+            if not (folder / supply.MANIFEST).exists() and not (folder / supply.TOOLS_CHAIN).exists():
+                paths.private_dir(folder)
+                for name, data in files.items():
+                    paths.replace_private(folder / name, data)
+        return path
+
+    monkeypatch.setattr(supply, "machine_lock_path", machine_lock_path)
