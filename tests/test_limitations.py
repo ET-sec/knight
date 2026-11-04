@@ -765,3 +765,17 @@ def test_limitations_says_how_late_a_batch_may_see_a_pause_and_that_no_start_wai
     pump = (ROOT / "tests" / "test_pump.py").read_text()
     assert "SEES_PAUSE_SECONDS = 10.0" in pump
     assert "def test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured(" in pump
+
+
+def test_limitations_says_a_paused_call_whose_guard_may_still_stand_is_refused_and_recorded() -> None:
+    """A hold that stops a call once its tool's guard is up hands the call back only when
+    the guard's removal is confirmed. When it is not, run.py refuses and records the call, class infra_transient, so
+    the row ends there and the call is not queued again under a guard name that may still be taken."""
+    gap, effect, closed = _row_with(_gap_rows(), "A paused call whose guard may still stand")
+    for part in ("once its tool's guard is up", "only when Docker confirms the guard was removed",
+                 "under the name the call's next attempt would use", "refused and recorded, class `infra_transient`",
+                 "marked `unstopped`", "may not have been removed", "It is not queued again",
+                 "`knight reconcile`'s orphan sweep", "finds the guard by its labels"):
+        assert part in effect, part
+    assert closed.startswith("Accepted"), closed
+    assert not re.findall(r"\d+\.\d+ seconds", effect)
