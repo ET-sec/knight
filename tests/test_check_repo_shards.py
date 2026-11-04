@@ -6,6 +6,7 @@ its tests would pass review unrun. A module named by two shards runs twice and s
 own gate over the shards is checked by scripts/facts.py `gate_errors`, which this check also runs.
 """
 
+import copy
 import importlib.util
 import shutil
 import sys
@@ -29,6 +30,11 @@ def _module(root):
     spec.loader.exec_module(mod)
     mod.ROOT = root
     return mod
+
+
+def check_repo_facts():
+    """scripts/facts.py as check_repo imports it."""
+    return _module(REPO).facts
 
 
 def _tests():
@@ -139,7 +145,7 @@ def test_a_shard_that_runs_pytest_with_no_modules_is_reported(shards):
     assert f"{CI}: shard unit-2 runs pytest some other way; a shard runs `python -m pytest -q -n auto` followed only by test modules" in errors
 
 
-@pytest.mark.parametrize("name", ["'{}'", '"{}"', "{}''", "{};true", "{}$IFS"])
+@pytest.mark.parametrize("name", ["'{}'", '"{}"', "{}''", "{};true", "{}$IFS", "tests/x;{}", "tests/gitrepo.py"])
 def test_a_module_name_with_shell_syntax_is_reported(shards, name):
     # The shell reads the module list, so quotes or a separator in a name would run what the list does not show.
     def quoted(doc):
@@ -286,9 +292,38 @@ def test_a_step_after_the_pytest_step_is_reported(shards):
                              " module list may change (scripts/check_repo.py shard_job)"]
 
 
-def test_a_policy_job_without_the_setup_the_shards_copy_is_reported(shards):
-    def bare(doc):
-        doc["jobs"]["policy"]["steps"] = [s for s in doc["jobs"]["policy"]["steps"] if not str(s.get("uses", "")).startswith("actions/checkout@")]
+@pytest.mark.parametrize("found", [0, 2])
+def test_a_policy_job_without_one_setup_step_for_the_shards_to_copy_is_reported(shards, found):
+    # With two, the shards would copy one while policy also ran the other; with none, there is nothing to copy.
+    def setup(doc):
+        steps = doc["jobs"]["policy"]["steps"]
+        checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@"))
+        steps.remove(checkout)
+        steps[1:1] = [dict(checkout, **{"with": {"persist-credentials": False, "fetch-depth": 0}})] * found
 
-    assert shards(bare) == [f"{CI}: the policy job needs exactly one step with uses actions/checkout@, which each shard"
-                            " copies; found 0"]
+    assert shards(setup) == [f"{CI}: the policy job needs exactly one step with uses actions/checkout@, which each shard"
+                             f" copies; found {found}"]
+
+
+@pytest.mark.parametrize("rename", [True, False])
+def test_a_fourth_shard_is_named_one_of_four(shards, rename):
+    # Each pytest step names its shard and the count, so a shard added later renames the others with it.
+    def four(doc):
+        unit3 = doc["jobs"]["unit-3"]
+        unit4 = copy.deepcopy(unit3)
+        files = _files(doc, "unit-3")
+        _set_files(doc, "unit-3", files[:20])
+        _shard_step(unit4)["run"] = " ".join(["python -m pytest -q -n auto", *files[20:]])
+        _shard_step(unit4)["name"] = "Python unit tests, shard 4 of 4"
+        jobs = doc["jobs"]
+        doc["jobs"] = {**{k: v for k, v in jobs.items() if k != "policy"}, "unit-4": unit4, "policy": jobs["policy"]}
+        needs = [*SHARDS, "unit-4"]
+        jobs["policy"]["needs"] = needs
+        jobs["policy"]["steps"][0] = check_repo_facts().gate_step(needs)
+        if rename:
+            for n, shard in enumerate(SHARDS, 1):
+                _shard_step(doc["jobs"][shard])["name"] = f"Python unit tests, shard {n} of 4"
+
+    assert shards(four) == [] if rename else [
+        f"{CI}: shard {s} differs from the shard template at step 7; only its module list may change"
+        " (scripts/check_repo.py shard_job)" for s in SHARDS]
