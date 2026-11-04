@@ -51,8 +51,8 @@ What this module holds:
   stops the start, naming the file.
 - The pump (pump.py), started last: one thread that takes up every admitted submission and runs each beside the others
   through `dispatch.execute_many`, under the one scheduler, leasing and finishing its rows through the commit service.
-- The dead man's switch (deadman.py), set up from `$KNIGHT_HOME/alerts.toml` once the pump runs: knightd prints its
-  state, never the address. `Daemon.serve` ticks it after each poll, so it pings only from a loop whose queue read
+- The dead man's switch (deadman.py), set up from `$KNIGHT_HOME/alerts.toml` and the pinned certificate bundle
+  before any socket or thread; once the pump runs knightd prints its state, never the address. `Daemon.serve` ticks it after each poll, so it pings only from a loop whose queue read
   answered and whose pump is alive, and `Daemon.close` stops it before anything else.
 - The environment a knightd is started with (`clean_env`): built from nothing in the caller's environment, so a
   variable an agent planted there never reaches it (decision B10). Its PATH is the fixed `SAFE_PATH` and the folder
@@ -562,10 +562,10 @@ def rebuild_lanes(commit: commitsvc.CommitService, lanes: control.LaneHolds) -> 
 
 
 def start(stop: Stop | None = None) -> Daemon:
-    """Check the run folder, take the lock, read the scheduler's slots, bind the sockets, start the commit service,
-    which takes a new epoch, settle and pause what a dead knightd left (`recover`), write the epoch's operator token,
-    hold every engagement a pause flag names, serve the control socket, start taking submissions, then start the
-    pump under one scheduler."""
+    """Check the run folder, take the lock, read the dead man's switch's receiver and the scheduler's slots, bind the
+    sockets, start the commit service, which takes a new epoch, settle and pause what a dead knightd left (`recover`),
+    write the epoch's operator token, hold every engagement a pause flag names, serve the control socket, start
+    taking submissions, then start the pump under one scheduler."""
     stop = stop or Stop()
     folder = run_dir()
     held = lock(folder)
@@ -580,6 +580,9 @@ def start(stop: Stop | None = None) -> Daemon:
         # knightd left are its own no longer, and each record this one writes names its start time.
         observe.sweep()
         observe.STARTED = process_started(os.getpid())
+        # The receiver comes from alerts.toml alone, read with the pinned bundle before any socket or thread, so a
+        # file that cannot be read turns the switch off and never holds a started service.
+        watch = deadman.from_home()
         scheduler = sched.Scheduler(sched.configured_slots())
         # The sockets come before any thread: bind_sockets sets the umask, which every thread shares.
         places = [folder / intake.INTAKE_SOCKET, folder / intake.CONTROL_SOCKET]
@@ -604,9 +607,7 @@ def start(stop: Stop | None = None) -> Daemon:
         server.start()
         runner = pump.Pump(commit, steer.holds, scheduler, lanes=steer.lanes)
         runner.start()
-        # The receiver comes from alerts.toml alone; its state, never its address, goes to run/knightd.log, once a
-        # refusal can no longer come before it.
-        watch = deadman.from_home()
+        # The switch's state, never its address, goes to run/knightd.log, once a refusal can no longer come before it.
         print(f"knightd: dead man's switch: {t(watch.state)}", file=sys.stderr)
         # knight status shows this record, never alerts.toml, while this knightd runs: the file is read only here.
         deadman.record_state(folder, watch.state, observe.STARTED)

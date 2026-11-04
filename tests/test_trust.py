@@ -6,7 +6,9 @@ Acronyms: Transport Layer Security (TLS), Secure Hash Algorithm 256 (SHA-256), P
 from __future__ import annotations
 
 import hashlib
+import os
 import ssl
+import threading
 from pathlib import Path
 
 import pytest
@@ -45,3 +47,49 @@ def test_a_bundle_whose_certificate_does_not_parse_is_refused(tmp_path, monkeypa
     path = _bundle(tmp_path, monkeypatch, b"-----BEGIN CERTIFICATE-----\nAAAAAAAAAAAAAAAA\n-----END CERTIFICATE-----\n")
     with pytest.raises(trust.TrustError, match=f"{path} does not load"):
         trust.context()
+
+
+def test_a_pinned_file_is_read_only_as_a_regular_file_with_no_link_followed(tmp_path):
+    """A link to the right bytes, a folder and a file too large are refused, each with the file's
+    path, as the admission checks refuse a batch file."""
+    data = (trust.folder() / trust.CA_BUNDLE).read_bytes()
+    (tmp_path / "real.pem").write_bytes(data)
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / trust.CA_BUNDLE).symlink_to(tmp_path / "real.pem")
+    with pytest.raises(trust.TrustError, match=f"cannot read {str(linked / trust.CA_BUNDLE)!r}: "):
+        trust.verified(trust.CA_BUNDLE, linked)
+    folder = tmp_path / "folder"
+    (folder / trust.CA_BUNDLE).mkdir(parents=True)
+    with pytest.raises(trust.TrustError, match="it is not a regular file"):
+        trust.verified(trust.CA_BUNDLE, folder)
+
+
+def test_a_pinned_file_larger_than_the_cap_is_refused_even_when_its_hash_matches(tmp_path, monkeypatch):
+    big = b"#" * (8 * 1024 * 1024)
+    path = _bundle(tmp_path, monkeypatch, big)
+    with pytest.raises(trust.TrustError, match="it is larger than") as refused:
+        trust.verified(trust.CA_BUNDLE, tmp_path)
+    assert str(refused.value) == f"cannot read {str(path)!r}: it is larger than {trust.MAX_BYTES} bytes"
+    assert path.read_bytes() == big
+
+
+def test_a_fifo_in_place_of_a_pinned_file_is_refused_at_once_with_no_wait_for_a_writer(tmp_path):
+    os.mkfifo(tmp_path / trust.CA_BUNDLE, 0o600)
+    got: list[BaseException] = []
+
+    def read() -> None:
+        try:
+            trust.verified(trust.CA_BUNDLE, tmp_path)
+        except BaseException as exc:  # noqa: BLE001 - the test reads what it raised
+            got.append(exc)
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(5)
+    waited = reader.is_alive()
+    if waited:
+        os.close(os.open(tmp_path / trust.CA_BUNDLE, os.O_WRONLY | os.O_NONBLOCK))
+        reader.join(5)
+    assert not waited, "trust.verified waited on a FIFO for a writer"
+    assert len(got) == 1 and isinstance(got[0], trust.TrustError) and "it is not a regular file" in str(got[0])

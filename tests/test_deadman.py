@@ -31,7 +31,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import cli, commitsvc, deadman, knightd, paths, queuestore, trust
+from knight import cli, commitsvc, deadman, intake, knightd, paths, queuestore, trust
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -632,6 +632,62 @@ def test_a_pinned_bundle_that_fails_at_start_shows_off_with_the_reason_in_status
         line = switch_line(capsys)
     assert line == "dead man's switch: off: the pinned certificate bundle cannot be loaded (TrustError)"
     assert switch_line(capsys) == DOWN.format("on")
+
+
+def test_a_fifo_at_the_pinned_bundle_turns_the_switch_off_before_any_socket_or_thread_and_knightd_serves(
+        tmp_path, monkeypatch, capsys):
+    """knightd reads the receiver and the pinned bundle before it binds a socket or starts a
+    thread, and the bundle with the admission checks (trust.verified), so a FIFO in its place turns the switch off
+    with the reason at once, with no wait for a writer, and knightd starts and serves."""
+    pinned = tmp_path / "pinned"
+    pinned.mkdir()
+    fifo = pinned / trust.CA_BUNDLE
+    os.mkfifo(fifo, 0o600)
+    monkeypatch.setattr(trust, "folder", lambda: pinned)
+    monkeypatch.setattr(deadman, "https_sender", REAL_SENDER)
+    alerts(RECEIVER)
+    before = set(threading.enumerate())
+    run = paths.home() / "run"
+    seen: list[tuple[list[str], list[str]]] = []
+    real_from_home = deadman.from_home
+
+    def from_home() -> deadman.DeadMan:
+        seen.append(([name for name in (intake.INTAKE_SOCKET, intake.CONTROL_SOCKET) if (run / name).exists()],
+                     [t.name for t in threading.enumerate() if t not in before and t is not threading.current_thread()]))
+        return real_from_home()
+
+    monkeypatch.setattr(deadman, "from_home", from_home)
+    started: list[knightd.Daemon] = []
+    failed: list[BaseException] = []
+
+    def start() -> None:
+        try:
+            started.append(knightd.start())
+        except BaseException as exc:  # noqa: BLE001 - the test reads what it raised
+            failed.append(exc)
+
+    starter = threading.Thread(target=start, daemon=True)
+    starter.start()
+    starter.join(10)
+    waited = starter.is_alive()
+    if waited:
+        with contextlib.suppress(OSError):
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        starter.join(10)
+    try:
+        assert not waited, "knightd waited on a FIFO at the pinned bundle"
+        assert failed == [] and len(started) == 1
+        assert seen == [([], [])]
+        daemon = started[0]
+        assert not daemon.watch.on
+        assert daemon.watch.state == "off: the pinned certificate bundle cannot be loaded (TrustError)"
+        capsys.readouterr()
+        assert switch_line(capsys) == f"dead man's switch: {daemon.watch.state}"
+        asked = {"verb": "pause", "token": kf.operator_token(), "engagement": kf.ENGAGEMENT}
+        assert kf.ask(asked, kf.control_path())["refused"] == []
+    finally:
+        for daemon in started:
+            daemon.close()
 
 
 def test_knightds_switch_state_file_is_owner_only_names_its_process_and_never_the_address(monkeypatch, capsys):

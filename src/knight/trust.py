@@ -5,7 +5,9 @@ up: Mozilla's root certificates, the resolvers it ships, the DNS root trust anch
 the Public Suffix List. They sit in a tree the operator can write, so a same-user process could swap a root anchor and
 choose which zone keys read as validated, or add a certificate authority and answer for any resolver. `verified`
 returns a file's bytes only when their SHA-256 is the one in `PINNED`, read once, so what is parsed is what was
-checked. `scripts/check_repo.py` fails when `PINNED` and `sources.toml` disagree.
+checked. It reads as the admission checks read a batch file: no link followed, no wait on a FIFO, a regular file
+only, and at most `MAX_BYTES`, so a FIFO or a device in a pinned file's place is refused at once. `scripts/check_repo.py`
+fails when `PINNED` and `sources.toml` disagree.
 
 `context` builds the TLS context for every request the owner's proof sends (`doh.https`): TLS 1.2 or later, a
 certificate checked against the pinned bundle alone, and the host name checked. It never loads the default trust
@@ -21,8 +23,10 @@ Data Access Protocol (RDAP), Privacy-Enhanced Mail (PEM).
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import ssl
+import stat
 from pathlib import Path
 
 from knight.gate import repo_root
@@ -38,6 +42,10 @@ PINNED: dict[str, str] = {
     "public_suffix_list.dat": "ba7d836c0ea57a8bcf9f1fcb868066a7554bed029b441ecc6204ad8494a32612",
 }
 CA_BUNDLE = "cacert.pem"
+# The largest pinned file, the Public Suffix List, is about 330 KB; a file over the cap is refused unread past it.
+MAX_BYTES = 4 * 1024 * 1024
+# As admission.OPEN_FLAGS: never through a symlink, never waiting on a FIFO, never taking a terminal.
+OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 # One certificate in the bundle; the lines between certificates are comments, some of them not ASCII.
 PEM = re.compile(rb"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+?-----END CERTIFICATE-----")
 
@@ -52,20 +60,40 @@ def folder() -> Path:
 
 
 def verified(name: str, where: Path | None = None) -> bytes:
-    """The bytes of pinned file `name` in `where` (default `folder()`), read once and checked against `PINNED`."""
+    """The bytes of pinned file `name` in `where` (default `folder()`), read once and checked against `PINNED`: a
+    regular file opened with no link followed and no wait on a FIFO, of at most MAX_BYTES."""
     expected = PINNED.get(name)
     path = (where if where is not None else folder()) / name
     if expected is None:
         raise TrustError(f"{path} is not a file Knight pins")
-    try:
-        data = path.read_bytes()
-    except OSError as exc:
-        raise TrustError(f"cannot read {str(path)!r}: {exc}") from exc
+    data = _read(path)
     got = hashlib.sha256(data).hexdigest()
     if got != expected:
         raise TrustError(f"{path} differs from the release Knight pins (SHA-256 {got[:12]}, pinned {expected[:12]} in "
                          "src/knight/trust.py); restore the file Knight shipped")
     return data
+
+
+def _read(path: Path) -> bytes:
+    try:
+        fd = os.open(path, OPEN_FLAGS)
+    except OSError as exc:
+        raise TrustError(f"cannot read {str(path)!r}: {exc}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise TrustError(f"cannot read {str(path)!r}: it is not a regular file")
+        chunks: list[bytes] = []
+        size = 0
+        while chunk := os.read(fd, MAX_BYTES + 1 - size):
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > MAX_BYTES:
+                raise TrustError(f"cannot read {str(path)!r}: it is larger than {MAX_BYTES} bytes")
+    except OSError as exc:
+        raise TrustError(f"cannot read {str(path)!r}: {exc}") from exc
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
 
 
 def context(cafile: Path | None = None) -> ssl.SSLContext:
