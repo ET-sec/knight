@@ -84,6 +84,8 @@ class FakeDaemon:
         self.probed: set[str] = set()
         # The id of each image knight tools install built, by tag, as its manifest row holds it.
         self.ids: dict[str, str] = {}
+        # The control headers built for wrapped runs (fakebackend.control_headers), which drive keeps here.
+        self.built: list = []
 
     def run(self, cmd, **kwargs):
         if Path(str(cmd[0])).name != "docker":
@@ -138,7 +140,12 @@ class FakeDaemon:
             return Container(cmd, (json.dumps(doc) + "\n").encode(), False)
         if "knight.run=flood" in cmd:
             return Container(cmd, b"x" * (128 * 1024), False)
-        return Container(cmd, NMAP_XML, "knight.run=hang" in cmd, stdin=kwargs.get("stdin"))
+        out = NMAP_XML
+        if container.WRAPPER in cmd and "knight.run=hang" not in cmd:
+            # nmap runs under the in-image wrapper, which frames what it wrote under the cap its header carries.
+            prof, _, header = self.built[-1]
+            _, out = fakebackend.wrapper_output(fakebackend.header_caps(header, prof.output_manifest), 0, NMAP_XML, b"")
+        return Container(cmd, out, "knight.run=hang" in cmd, stdin=kwargs.get("stdin"))
 
 
 @pytest.fixture
@@ -167,6 +174,7 @@ def drive(monkeypatch, verified) -> FakeDaemon:
     monkeypatch.setattr(subprocess, "run", fake.run)
     monkeypatch.setattr(subprocess, "Popen", fake.popen)
     monkeypatch.setattr(container, "MAX_OUTPUT", 64 * 1024)
+    fake.built = fakebackend.control_headers(monkeypatch)
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
     # The lookup screens its destination against this machine's own networks; no unit test reads the interfaces.
     monkeypatch.setattr(osint.authorize, "host_networks", lambda: [])

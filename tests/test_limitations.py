@@ -191,13 +191,14 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
     # The wrapper that kills a tool whose harness died is pull request 3 too.
     gap, effect, closed = _row_with(rows, "keeps running and keeps its one approved address")
     assert "pull request 3" in closed and "wrapper" in closed
-    # No image emits frames until the wrapper lands, which holds while no profile declares an output manifest.
+    # Only nmap's and naabu's images emit frames until the wrapper lands in the others, which holds while only their
+    # profiles declare an output manifest.
     gap, effect, closed = _row_with(rows, "until the wrapper lands")
     assert "`output`" in effect and "`unwrapped`" in effect and "pull request 3" in closed and "pull request 2" not in closed
     declaring = sorted(
         str(path.relative_to(ROOT)) for path in (ROOT / "profiles").rglob("*.yaml") if "output" in (yaml.safe_load(path.read_text()) or {})
     )
-    assert not declaring, f"{declaring} declare output, so the row that says no built image emits frames is stale"
+    assert declaring == ["profiles/scout/naabu.yaml", "profiles/scout/nmap.yaml"], f"{declaring} declare output, so the row that says only nmap and naabu emit frames is stale"
 
 
 def test_decision_0039_notes_output_manifest_as_a_tool_failure() -> None:

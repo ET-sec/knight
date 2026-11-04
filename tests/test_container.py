@@ -379,12 +379,13 @@ def test_an_isolation_whose_output_cap_is_out_of_range_runs_nothing(backend, val
 @pytest.mark.parametrize(("cap", "kept"), [(1, 2), (binding.MIB, binding.MIB + 1), (container.MAX_OUTPUT, container.MAX_OUTPUT + 1), (None, container.MAX_OUTPUT + 1)], ids=["one-byte", "one-mib", "harness-cap", "none"])
 def test_docker_captures_at_most_the_calls_own_output_cap(monkeypatch, cap, kept):
     # The bounded reader keeps the spec's cap plus one byte of stdout, so the harness sees a tool that went over, and
-    # the harness cap when the spec names none, as the resolve lookup and the osint lane do.
+    # the harness cap when the spec names none, as the resolve lookup and the osint lane do. The profile is unwrapped,
+    # since a one byte cap leaves no room for a member and its framing (run.check_output_manifest refuses that call).
     box, _ = other_daemon(monkeypatch)
     handed = []
     real = daemons.bounded
     monkeypatch.setattr(daemons, "bounded", lambda cmd, timeout, limits, over, env, **kw: handed.append(limits) or real(cmd, timeout, limits, over, env, **kw))
-    box.run(PROF, ARGV, "knight-nmap:test", replace(GUARDED, max_output=cap), name=NAME, timeout=7)
+    box.run(UNWRAPPED, ARGV, "knight-nmap:test", replace(GUARDED, max_output=cap), name=NAME, timeout=7)
     assert handed == [(kept, container.MAX_STDERR)]
 
 
@@ -1037,13 +1038,14 @@ def test_every_command_of_a_run_goes_to_the_daemon_its_backend_was_built_on(monk
     # Every Docker in the run loop's tests was built on the lanes daemon, so a kill rebuilt from daemons.lanes(), or a
     # guard started there, sent the same argv and passed. On a daemon of its own, the guard's start and removal, the
     # tool and the kill at its timeout or for output over the cap all name that daemon, and the kill has a time limit.
+    # The profile is unwrapped, since a 10 byte cap leaves no room for a member and its framing.
     monkeypatch.setattr(container, "MAX_OUTPUT", 10)
     box, log = other_daemon(monkeypatch, out=b"x" * 64 if why == "cap" else b"", hang=why == "timeout")
     if why == "timeout":
         with pytest.raises(container.RunError, match="did not finish in 7 seconds and was killed"):
-            box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+            box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
     else:
-        assert len(box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7).proc.stdout) == 11
+        assert len(box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7).proc.stdout) == 11
     host = ["/usr/bin/docker", "--host", OTHER.host]
     assert log == [("start", f"{NAME}-guard", OTHER.host), ("run", host), ("kill", host, ["kill", NAME]), ("remove", f"{NAME}-guard", OTHER.host)]
 

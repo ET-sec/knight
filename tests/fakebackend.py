@@ -216,6 +216,39 @@ def wrapper_output(manifest: dict[str, int], code: int, out: bytes, err: bytes) 
     return code, framed([(name, body)], code, {name: cap})
 
 
+def control_headers(monkeypatch: pytest.MonkeyPatch) -> list[tuple[profile.Profile, list[str], bytes]]:
+    """Keep the profile, the tool argv and the bytes of every control header the harness builds (container.control_header).
+
+    A wrapped run's docker command names no tool arguments after its image: they travel in the control header on the
+    container's stdin. A docker stand-in that answers commands by their words reads the tool's argv here instead,
+    the last header built being the run it answers (`docker_reply`).
+    """
+    built: list[tuple[profile.Profile, list[str], bytes]] = []
+    real = container.control_header
+
+    def spy(prof: profile.Profile, argv: list[str], timeout: int, *args: Any, **kwargs: Any) -> bytes:
+        header = real(prof, argv, timeout, *args, **kwargs)
+        built.append((prof, list(argv), header))
+        return header
+
+    monkeypatch.setattr(container, "control_header", spy)
+    return built
+
+
+def docker_reply(cmd: list[str], built: list[tuple[profile.Profile, list[str], bytes]], answer: Callable[[list[str]], tuple[int, bytes]]) -> tuple[list[str], subprocess.CompletedProcess[bytes]]:
+    """A docker stand-in's reply to the docker run `cmd`, and the tool argv it answered.
+
+    `answer` gives the exit code and stdout of the tool run with an argv. An unwrapped run is answered for its own
+    command; a wrapped run (the in-image wrapper as its entrypoint) for the argv of the last control header built
+    (`control_headers`), its reply framed as the wrapper frames it under the cap that header carries (`wrapper_output`).
+    """
+    if container.WRAPPER not in cmd:
+        return cmd, subprocess.CompletedProcess(cmd, *answer(cmd), b"")
+    prof, argv, header = built[-1]
+    code, out = wrapper_output(header_caps(header, prof.output_manifest or {}), *answer(argv), b"")
+    return argv, subprocess.CompletedProcess(cmd, code, out, b"")
+
+
 class Stdin:
     """A wrapped container's stdin: the harness's feed writes it from its thread, and the fake wrapper reads it.
 

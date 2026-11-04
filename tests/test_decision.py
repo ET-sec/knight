@@ -56,8 +56,12 @@ def signed(tmp_path, keys, **changes) -> Path:
 
 @pytest.fixture
 def docker(monkeypatch):
-    """Answers the resolve list scan, the tool run and the kill at a timeout without Docker, and fails on anything else."""
+    """Answers the resolve list scan, the tool run and the kill at a timeout without Docker, and fails on anything else.
+
+    A wrapped tool run is answered for the argv of its control header and framed as the wrapper frames it
+    (fakebackend.docker_reply)."""
     seen = []
+    built = fakebackend.control_headers(monkeypatch)
 
     def fake(cmd, **kwargs):
         if cmd[0] != "/usr/bin/docker":
@@ -72,7 +76,7 @@ def docker(monkeypatch):
         if "-sL" in cmd:
             return subprocess.CompletedProcess(cmd, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b"")
         # A planned first look is a naabu sweep; nmap spells the same option --top-ports.
-        return subprocess.CompletedProcess(cmd, 0, NAABU_JSON if "-top-ports" in cmd else NMAP_XML, b"")
+        return fakebackend.docker_reply(cmd, built, lambda argv: (0, NAABU_JSON if "-top-ports" in argv else NMAP_XML))[1]
 
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name))
     monkeypatch.setattr(run.subprocess, "run", fake)

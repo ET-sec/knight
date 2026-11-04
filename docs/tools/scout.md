@@ -157,6 +157,8 @@ parser: nmap_xml_v1
 evidence: [stdout_xml]
 ```
 
+The real nmap and naabu profiles end with an `output` key the sketch leaves out: the one member the in-image wrapper fills from the tool's stdout, its name and its `max_bytes` cap. nmap declares `scan.xml` under 16 MiB and naabu `ports.jsonl` under 1 MiB, which naabu alone marks `may_be_empty: true`, since a sweep that finds no open port writes nothing. A call to either runs under the wrapper and its run record says `framed`, with the member's name, SHA-256 and size; the parser reads the member as it read the whole output before. The lab name lookup runs nmap's list scan in resolve mode with the same profile, without the wrapper, and reads its plain XML. A profile with a parser declares exactly one member, and only a tool whose image carries the wrapper (nmap and naabu) declares `output` at all.
+
 To add or replace a tool:
 
 1. Write the profile with fixed arguments and typed slots only. List flags that must never appear under `forbidden_flags`.

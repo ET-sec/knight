@@ -315,6 +315,32 @@ def test_a_parsed_profile_declares_one_output_member():
         profile.validate(data, "scout", "nmap")
 
 
+# What the shipped scout profiles declare: the member's name and whether it may arrive empty.
+SCOUT_MEMBERS = {"nmap": ("scan.xml", False), "naabu": ("ports.jsonl", True)}
+
+
+def test_the_shipped_scout_profiles_declare_a_member_the_call_cap_allows():
+    # nmap and naabu build images that carry the in-image wrapper, and each declares the one member it fills from the
+    # tool's stdout, so their calls run under the wrapper. The member's cap and its framing fit what Knight keeps of the
+    # call (binding.output_cap over the catalog's max_output_mb), so no call is refused before its tool starts. Only
+    # naabu's member may arrive empty: a sweep that finds nothing writes nothing.
+    from knight import binding, images, run, tools
+
+    catalog = tools.catalog()
+    for tool, (name, empty) in SCOUT_MEMBERS.items():
+        prof = profile.load("scout", tool)
+        assert prof.data["build"] in images.WRAPPED
+        manifest = prof.output_manifest
+        assert manifest is not None and list(manifest) == [name], tool
+        assert prof.may_be_empty == (frozenset({name}) if empty else frozenset()), tool
+        keep = binding.output_cap({"limits": {"max_output_mb": binding.max_output_mb(tool, catalog[tool])}})
+        assert run.check_output_manifest(prof, keep) is None, tool
+    # No other shipped profile declares a member: no other image carries the wrapper.
+    declared = {path.relative_to(ROOT / "profiles").as_posix() for path in sorted((ROOT / "profiles").rglob("*.yaml"))
+                if "output" in (yaml.safe_load(path.read_text(encoding="utf-8")) or {})}
+    assert declared == {"scout/nmap.yaml", "scout/naabu.yaml"}
+
+
 # --- The isolation class ---------------------------------------------
 # The tests below failed before the profile read the class.
 

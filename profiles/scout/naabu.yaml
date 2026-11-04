@@ -53,3 +53,10 @@ evidence: [stdout_jsonl]
 estimate:
   requests_at_least: {top100: 100, top1000: 1000}
   more_when: naabu retries each port that does not answer, up to 3 times
+# The one member the in-image wrapper fills from naabu's stdout (wrapper/,
+# built into naabu/'s image), so a sweep runs under the wrapper and records
+# framed. A sweep that finds no open port writes nothing, so the member may
+# arrive empty. The cap is 1 MiB: the largest honest sweep is top1000 with
+# every port open, one JSON line of about 100 bytes each, about 100 KiB.
+output:
+  ports.jsonl: {max_bytes: 1048576, may_be_empty: true}

@@ -110,10 +110,17 @@ class FakeDocker:
 
     A docker command it does not know fails the test rather than getting nmap XML back, so a call that starts
     asking Docker something new (a ps, an info, a network inspect) is seen, not answered as if it were a scan.
+
+    A wrapped run (the in-image wrapper as its entrypoint, container.wrapped) names no tool arguments after its image:
+    they travel in the control header, whose profile and argv the `docker` fixture keeps in `built`
+    (fakebackend.control_headers). The fake answers that argv and frames the answer as the wrapper does
+    (fakebackend.docker_reply). `argvs` keeps the tool argv each docker run answered, in order.
     """
 
     def __init__(self, address=b'<address addr="172.18.0.2" addrtype="ipv4"/>', returncode=0, stdout=NMAP_XML):
         self.calls = []
+        self.argvs = []
+        self.built = []
         self.address = address
         self.returncode = returncode
         self.stdout = stdout
@@ -127,12 +134,18 @@ class FakeDocker:
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
         if sub != "run":
             pytest.fail(f"the fake docker answers run and kill, not {cmd!r}")
-        if "-sL" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, self.address, b"")
-        if "-top-ports" in cmd:
+        argv, reply = fakebackend.docker_reply(cmd, self.built, self.answer)
+        self.argvs.append(argv)
+        return reply
+
+    def answer(self, argv):
+        """The exit code and stdout of the tool run with `argv`."""
+        if "-sL" in argv:
+            return 0, self.address
+        if "-top-ports" in argv:
             # naabu spells the option -top-ports, nmap --top-ports.
-            return subprocess.CompletedProcess(cmd, self.returncode, NAABU_JSON, b"")
-        return subprocess.CompletedProcess(cmd, self.returncode, self.stdout, b"")
+            return self.returncode, NAABU_JSON
+        return self.returncode, self.stdout
 
 
 @pytest.fixture
@@ -168,6 +181,8 @@ def docker(monkeypatch):
     monkeypatch.setattr(run.guard, "ensure_egress_network", lambda **_: None)
     # Tool runs go through the bounded reader; in these tests they reach the fake through subprocess.run.
     monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout, **_: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
+    # A wrapped run's tool arguments go in its control header; the fake reads them from what the header was built from.
+    fake.built = fakebackend.control_headers(monkeypatch)
     monkeypatch.setattr(run.guard, "ensure_image", lambda **_: "knight-guard:test")
     # nmap and naabu are built from folders in the repository; here no image is built at all.
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
@@ -904,9 +919,11 @@ def test_an_in_scope_scan_runs_hardened_and_keeps_its_output(verified, home, doc
     assert docker.guards[0][:2] == ("172.18.0.2", "knight-lab")
     assert tool_cmd[tool_cmd.index("--network") + 1] == f"container:{docker.guards[0][2]}"
     assert docker.guards[-1][0] == "stopped"
-    assert tool_cmd[tool_cmd.index("--entrypoint") + 1] == "/usr/bin/nmap"
-    assert tool_cmd[-1] == "172.18.0.2"
-    assert "juice-shop.lab.test" not in tool_cmd
+    # nmap runs under the in-image wrapper: the docker command ends at the image, and the tool's argv, address and
+    # all, travels in the control header (docker.argvs).
+    assert tool_cmd[-4:] == ["-i", "--entrypoint", container.WRAPPER, "knight-nmap:test"]
+    assert docker.argvs[-1][0] == "nmap" and docker.argvs[-1][-1] == "172.18.0.2"
+    assert "juice-shop.lab.test" not in tool_cmd + docker.argvs[-1]
     evidence = sealed.evidence_file("lab-001", result.evidence_sha256)
     assert sealed.evidence_bytes("lab-001", result.evidence_sha256) == NMAP_XML
     assert evidence.stat().st_mode & 0o077 == 0
@@ -2449,6 +2466,45 @@ def test_a_lost_heartbeat_in_the_fake_kills_the_tool_and_records_a_kill(verified
     assert body["output"] == "framed" and "members" not in body
 
 
+# The shipped nmap and naabu profiles each declare one output member, so a call to either runs under
+# the wrapper, which the fake plays, and records framed. The tool's raw output is what the fake wrapper frames.
+SCOUT_MEMBERS = [("nmap", "scan.xml", NMAP_XML), ("naabu", "ports.jsonl", NAABU_JSON)]
+
+
+@needs_opa
+@pytest.mark.parametrize(("tool", "member", "written"), SCOUT_MEMBERS, ids=[t for t, _, _ in SCOUT_MEMBERS])
+def test_a_scout_call_records_framed_and_stores_its_member(verified, home, monkeypatch, tool, member, written):
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers[profile.load("scout", tool).data["id"]] = lambda r: written
+    result = run.execute(dict(SCAN, tool=tool), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    (call,) = fake.tools
+    assert call.header is not None and call.header.startswith(wire.MAGIC)
+    body = sealed.body(result.record)
+    digest = hashlib.sha256(written).hexdigest()
+    assert body["output"] == "framed"
+    assert body["members"] == [{"name": member, "sha256": digest, "bytes": len(written)}]
+    assert result.evidence_sha256 == digest and sealed.evidence_bytes("lab-001", digest) == written
+    # The parser reads the member as it read the whole output before.
+    assert result.assets
+
+
+@needs_opa
+def test_the_scout_lab_lookup_still_reads_plain_output(verified, home, monkeypatch):
+    # The lab name lookup runs nmap's own list scan in resolve mode with the same profile, which now declares a member:
+    # the lookup runs the tool itself and reads its plain XML, and only the scan after it runs under the wrapper.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    lookup, scan = fake.runs[0], fake.tools[-1]
+    assert lookup.resolving and lookup.prof.output_manifest is not None
+    assert lookup.header is None and lookup.stdin is None
+    assert not scan.resolving and scan.header is not None
+    assert scan.argv[-1] == "172.18.0.2"
+    assert sealed.body(result.record)["output"] == "framed"
+
+
 def _files(*roots):
     return {p for root in roots for p in root.rglob("*") if p.is_file()}
 
@@ -3047,7 +3103,9 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
                 assert commit is None
                 return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b""), guarded=True, seconds=0.0)
             assert commit is not None and commit() is None
-            return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, NMAP_XML, b""), guarded=True, seconds=0.0)
+            # A wrapped tool's output reaches the harness framed by the in-image wrapper.
+            code, out = fakebackend.wrapper_output(container.member_caps(prof.output_manifest, isolation.max_output or container.MAX_OUTPUT), 0, NMAP_XML, b"") if container.wrapped(prof, isolation) else (0, NMAP_XML)
+            return container.Outcome(proc=subprocess.CompletedProcess(argv, code, out, b""), guarded=True, seconds=0.0)
 
         def kill(self, engagement, lane=None):
             return []
@@ -4982,7 +5040,7 @@ def test_a_name_off_the_lab_resolves_over_dns_over_https_and_starts_no_container
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world.prover())
     assert result.status == "done", result.reasons
     (tool,) = docker.calls
-    assert "-sL" not in tool and tool[-1] == "203.0.113.7"
+    assert "-sL" not in tool and docker.argvs == [docker.argvs[-1]] and docker.argvs[-1][-1] == "203.0.113.7"
     assert docker.guards[0][:2] == ("203.0.113.7", "knight-egress") and docker.resolve_guards == []
     record = json.loads(sealed.text(result.record))
     resolved = record["resolve"]
@@ -5021,7 +5079,7 @@ def test_the_second_gate_check_and_the_guard_see_the_chosen_address(home, docker
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world.prover())
     assert result.status == "done", result.reasons
     assert [c.get("resolved_address") for c in asked] == [None, "203.0.113.7"]
-    assert docker.guards[0][:2] == ("203.0.113.7", "knight-egress") and docker.calls[-1][-1] == "203.0.113.7"
+    assert docker.guards[0][:2] == ("203.0.113.7", "knight-egress") and docker.argvs[-1][-1] == "203.0.113.7"
 
 
 @needs_opa
@@ -5176,7 +5234,9 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
             self.runs.append((argv[0], image, isolation, timeout))
             assert stopped(False) is None and stopped(True) is None
             assert commit is not None and commit() is None
-            return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, NMAP_XML.replace(b"172.18.0.2", b"203.0.113.7"), b""), guarded=True, seconds=0.0)
+            # nmap runs under the in-image wrapper, which frames what it wrote.
+            code, out = fakebackend.wrapper_output(prof.output_manifest, 0, NMAP_XML.replace(b"172.18.0.2", b"203.0.113.7"), b"")
+            return container.Outcome(proc=subprocess.CompletedProcess(argv, code, out, b""), guarded=True, seconds=0.0)
 
         def kill(self, engagement, lane=None):
             return []
@@ -5223,7 +5283,7 @@ def test_an_ipv4_mapped_literal_is_its_ipv4_address_everywhere(home, docker, qui
     result = run.execute(dict(SCAN, target="::ffff:203.0.113.9"), off_lab_scope(), Path("unused.pub"), prover=World().prover())
     assert result.status == "done", result.reasons
     assert result.call["resolved_address"] == "203.0.113.9"
-    assert docker.guards[0][:2] == ("203.0.113.9", "knight-egress") and docker.calls[-1][-1] == "203.0.113.9"
+    assert docker.guards[0][:2] == ("203.0.113.9", "knight-egress") and docker.argvs[-1][-1] == "203.0.113.9"
 
 
 @needs_opa
@@ -5368,7 +5428,7 @@ def test_a_family_6_call_on_a_dual_stack_name_connects_to_its_lowest_agreed_ipv6
     assert result.status == "done", result.reasons
     assert asked == [(6, None, True), (6, "2001:db8::7", True)]
     assert result.argv[:2] == ["nmap", "-6"] and result.argv[-1] == "2001:db8::7"
-    (tool,) = docker.calls
+    (tool,) = docker.argvs
     assert tool[-1] == "2001:db8::7" and "-6" in tool
     assert docker.guards[0][:2] == ("2001:db8::7", "knight-egress") and docker.resolve_guards == []
     started = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call_started"]
@@ -5629,7 +5689,7 @@ def test_a_family_6_lab_name_is_listed_with_dash_6_and_connects(home, docker, tm
     assert result.status == "done", result.reasons
     lookup, tool = docker.calls
     assert "-sL" in lookup and lookup[lookup.index("-sL") - 1] == "-6" and lookup[-1] == "juice-shop.lab.test"
-    assert result.argv[:2] == ["nmap", "-6"] and result.argv[-1] == JUICE_V6 and tool[-1] == JUICE_V6
+    assert result.argv[:2] == ["nmap", "-6"] and result.argv[-1] == JUICE_V6 and docker.argvs[-1][-1] == JUICE_V6
     assert docker.resolve_guards[0][1] == "knight-lab" and docker.guards[0][:2] == (JUICE_V6, "knight-lab")
     assert result.call["resolved_address"] == JUICE_V6 and json.loads(sealed.text(result.record))["call"]["address_family"] == 6
 
@@ -5667,7 +5727,7 @@ def test_a_family_6_planned_call_meets_the_early_plan_check(home, docker, quiet_
     result = run.execute(dict(call, address_family=6), sc, public, prover=world.prover())
     assert result.status == "done", result.reasons
     assert checked[:2] == [6, 6] and len(checked) == 2
-    assert len(_claims()) == 1 and docker.guards[0][:2] == ("fd00::7", "knight-egress") and "fd00::7" in docker.calls[-1]
+    assert len(_claims()) == 1 and docker.guards[0][:2] == ("fd00::7", "knight-egress") and "fd00::7" in docker.argvs[-1]
 
 
 @needs_opa
@@ -5703,7 +5763,7 @@ def test_an_ipv6_literal_carrying_an_excluded_address_in_an_unfolded_form_is_sti
     scanned_at_v6(docker, "fd00::5")
     done = run.execute(dict(SCAN, target="fd00::5"), sc, Path("unused.pub"), prover=World().prover())
     assert done.status == "done", done.reasons
-    assert done.argv[:2] == ["nmap", "-6"] and docker.guards[0][:2] == ("fd00::5", "knight-egress") and docker.calls[-1][-1] == "fd00::5"
+    assert done.argv[:2] == ["nmap", "-6"] and docker.guards[0][:2] == ("fd00::5", "knight-egress") and docker.argvs[-1][-1] == "fd00::5"
 
 
 @needs_opa
@@ -5716,7 +5776,7 @@ def test_a_family_6_lab_address_connects_on_the_lab_network(home, docker, tmp_pa
     sc, public = signed_lab(tmp_path)
     result = run.execute(dict(SCAN, target=JUICE_V6), sc, public)
     assert result.status == "done", result.reasons
-    (tool,) = docker.calls
+    (tool,) = docker.argvs
     assert "-sL" not in tool and result.argv[:2] == ["nmap", "-6"] and tool[-1] == JUICE_V6
     assert docker.guards[0][:2] == (JUICE_V6, "knight-lab") and docker.resolve_guards == []
 

@@ -2907,6 +2907,8 @@ def lab(tmp_path, monkeypatch):
     # Every third-party tool installed on this daemon: the manifest holds the id it gives each tool's image (GA-305a).
     fakebackend.installed(tag="knight-{folder}:test")
     monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout, **_: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
+    # A wrapped run's tool arguments go in its control header; the fake reads them from what the header was built from.
+    fake.built = fakebackend.control_headers(monkeypatch)
     monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: [run.ipaddress.ip_network("172.18.0.0/16")])
     # The real gate and a batch's credential check the window, so they run at the time every World starts at.
     on_the_clock(monkeypatch, lambda: f.NOW)

@@ -53,3 +53,12 @@ memory: 512m
 pids: 128
 parser: nmap_xml_v1
 evidence: [stdout_xml]
+# The one member the in-image wrapper fills from nmap's stdout (wrapper/,
+# built into nmap/'s image), so a scan runs under the wrapper and records
+# framed; the list scan above runs nmap itself and reads plain XML. The cap
+# is 16 MiB: the largest honest scan is `listed` with all 1000 ports open,
+# each with a service element and version script output of a few KiB, about
+# 4 MiB, and nmap's -oX holds nothing else that grows with the target. The
+# wrapper holds the member in memory until nmap exits, well inside 512m.
+output:
+  scan.xml: {max_bytes: 16777216}
