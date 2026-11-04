@@ -20,7 +20,7 @@ a new set with a new id.
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Callable
 
 from knight.rules import caps, web_1_set
@@ -71,8 +71,10 @@ def register(rule_set: RuleSet) -> None:
     """Hold a rule set under its id, or RuleSetError when it could run code no plan hashes.
 
     Refused: an id a set already holds; a failure cap without a key or below 1; a capped set that does not declare
-    knight.rules.caps, which applies the cap; a job rule, score, weights schema or cap key from a module the set does
-    not declare; and a cap number that FAILURE_CAP in the set's own module, the first it declares, does not hold.
+    knight.rules.caps, which applies the cap, and a set that declares it with no cap; a job rule, score, weights schema
+    or cap key from a module the set does not declare, or that is not the very object its module holds under its
+    name, such as a closure, a lambda or a function that claims another module or name; a cap number that FAILURE_CAP
+    in the set's own module, the first it declares, does not hold; and a set that differs from the entry SET there.
     """
     if rule_set.id in RULE_SETS:
         raise RuleSetError(f"rule set {rule_set.id!r} is already registered")
@@ -81,16 +83,26 @@ def register(rule_set: RuleSet) -> None:
         raise RuleSetError(f"rule set {rule_set.id!r} needs both a failure cap of at least 1 and a cap key, or neither")
     if cap is not None and "knight.rules.caps" not in rule_set.modules:
         raise RuleSetError(f"rule set {rule_set.id!r} caps failures and does not declare knight.rules.caps, the code that applies the cap")
+    if cap is None and "knight.rules.caps" in rule_set.modules:
+        raise RuleSetError(f"rule set {rule_set.id!r} declares knight.rules.caps and sets no failure cap; a set that caps names its cap and key in its entry")
     for field in ("jobs", "score", "weights", "cap_key"):
         code = getattr(rule_set, field)
-        if code is not None and getattr(code, "__module__", None) not in rule_set.modules:
-            name = f"{getattr(code, '__module__', None)}.{getattr(code, '__qualname__', type(code).__name__)}"
+        if code is None:
+            continue
+        module, qualname = getattr(code, "__module__", None), getattr(code, "__qualname__", None)
+        name = f"{module}.{qualname if isinstance(qualname, str) else type(code).__name__}"
+        if module not in rule_set.modules:
             raise RuleSetError(f"rule set {rule_set.id!r} runs {name} as its {field}, from a module it does not declare, so no plan could hash it")
+        if not isinstance(qualname, str) or getattr(sys.modules.get(module), qualname, None) is not code:
+            raise RuleSetError(f"rule set {rule_set.id!r} runs {name} as its {field}, which is not the object its module holds under that name, so no plan could hash it")
+    own = rule_set.modules[0]
     if cap is not None:
-        own = rule_set.modules[0]
         held = getattr(sys.modules.get(own), "FAILURE_CAP", None)
         if held != cap or type(held) is not int:
             raise RuleSetError(f"rule set {rule_set.id!r} caps failures at {cap} and FAILURE_CAP in its own module {own} is {held!r}")
+    entry = {f.name: getattr(rule_set, f.name) for f in fields(rule_set) if f.name != "frozen"}
+    if getattr(sys.modules.get(own), "SET", None) != entry:
+        raise RuleSetError(f"rule set {rule_set.id!r} differs from the entry SET in its own module {own}, so the plan's rules_sha256 would not cover it")
     RULE_SETS[rule_set.id] = rule_set
 
 

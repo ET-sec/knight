@@ -17,7 +17,7 @@ import pytest
 from opabin import needs_opa
 from test_plan import PINNED_LAB_PLAN, PINNED_LAB_PLAN_2, home, keys, scan, signed  # noqa: F401 - fixtures
 from test_plan_frozen import FROZEN_KEYS, FROZEN_SELECTED, FROZEN_SKIPPED, PUB, frozen
-from test_rules_hashing import SRC, copy_of, point_at
+from test_rules_hashing import SRC, copy_of, own_entry, point_at
 
 from knight import audit, plan, rules
 from knight.rules import hashing, web_1
@@ -121,7 +121,8 @@ def test_an_unknown_rule_set_keeps_the_old_sentence_in_both_formats(which):
 def test_a_rule_set_is_picked_by_its_exact_id_only(rules_id, monkeypatch):
     # A second set is registered, so an id that only nearly names it would pick it and the sentence would name it.
     monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
-    rules.register(dataclasses.replace(rules.get("web-1"), id="stand-in-1"))
+    web = rules.get("web-1")
+    rules.register(own_entry(monkeypatch, dataclasses.replace(web, id="stand-in-1", modules=(__name__, *web.modules))))
     problems = plan.check(dict(plan_2(), rules=rules_id), PUB)
     assert "rules differs when recomputed" in problems
     assert f"the plan was made with rule set {rules_id!r} and this version runs 'web-1'; make a new plan" in problems

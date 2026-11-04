@@ -7,13 +7,16 @@ fails here. No test edits a source file: an edited module is a copy under tmp_pa
 """
 
 import dataclasses
+import functools
 import importlib
+import re
+import sys
 from pathlib import Path
 
 import pytest
 
 from knight import rules
-from knight.rules import hashing
+from knight.rules import hashing, web_1
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "knight"
 WEB_1 = ("knight.rules.web_1_set", "knight.rules.web_1", "knight.rules.common", "knight.naming", "knight.addresses")
@@ -23,6 +26,14 @@ def point_at(monkeypatch, name: str, path: Path) -> None:
     """Make the module reader read `path` for module `name`, and the real file for every other module."""
     real = hashing.origin
     monkeypatch.setattr(hashing, "origin", lambda module: path if module == name else real(module))
+
+
+def own_entry(monkeypatch, rule_set: rules.RuleSet) -> rules.RuleSet:
+    """Write the set's entry, every field but its frozen table, as SET in its own module, the first it declares, where
+    register reads it; the entry goes when the test ends."""
+    entry = {f.name: getattr(rule_set, f.name) for f in dataclasses.fields(rule_set) if f.name != "frozen"}
+    monkeypatch.setattr(sys.modules[rule_set.modules[0]], "SET", entry, raising=False)
+    return rule_set
 
 
 def copy_of(tmp_path: Path, rel: str, text: str | None = None, newline: str = "\n") -> Path:
@@ -173,6 +184,97 @@ def test_register_refuses_code_from_a_module_the_set_does_not_declare(monkeypatc
     monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
     with pytest.raises(rules.RuleSetError, match=rf"^rule set 'stand-in-1' runs {__name__}\.undeclared_jobs as its {field}, from a module it does not declare, so no plan could hash it$"):
         rules.register(dataclasses.replace(rules.get("web-1"), id="stand-in-1", **{field: undeclared_jobs}))
+    assert "stand-in-1" not in rules.RULE_SETS
+
+
+def undeclared_key(job):
+    """A cap key from this test file, which no rule set declares."""
+    return (job["lane"], job["tool"])
+
+
+def test_register_refuses_a_cap_key_from_a_module_the_set_does_not_declare(monkeypatch):
+    monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
+    web = rules.get("web-1")
+    capped = dataclasses.replace(web, id="stand-in-1", modules=(*web.modules, "knight.rules.caps"), failure_cap=2, cap_key=undeclared_key)
+    with pytest.raises(rules.RuleSetError, match=rf"^rule set 'stand-in-1' runs {__name__}\.undeclared_key as its cap_key, from a module it does not declare, so no plan could hash it$"):
+        rules.register(capped)
+    assert "stand-in-1" not in rules.RULE_SETS
+
+
+def closing_over(rule):
+    """A job rule made at run time: its code is in this file, the rule it calls is not."""
+
+    def jobs(target, done, nodes, failed):
+        return rule(target, done, nodes, failed)
+
+    return jobs
+
+
+def spoofed_jobs(target, done, nodes, failed):
+    """A job rule from this test file that names a module web-1 declares as its own."""
+    return [], []
+
+
+def renamed_jobs(target, done, nodes, failed):
+    """A job rule from this test file that names web-1's own job rule as itself."""
+    return [], []
+
+
+spoofed_jobs.__module__ = "knight.rules.web_1"
+renamed_jobs.__module__, renamed_jobs.__qualname__ = "knight.rules.web_1", "_rule_jobs"
+spoofed_partial = functools.partial(web_1._rule_jobs)
+spoofed_partial.__module__ = "knight.rules.web_1"  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("code", "name"),
+    [
+        (closing_over(web_1._web_jobs), f"{__name__}.closing_over.<locals>.jobs"),
+        (lambda target, done, nodes, failed: ([], []), f"{__name__}.<lambda>"),
+        (spoofed_jobs, "knight.rules.web_1.spoofed_jobs"),
+        (renamed_jobs, "knight.rules.web_1._rule_jobs"),
+        (spoofed_partial, "knight.rules.web_1.partial"),
+    ],
+)
+def test_register_refuses_a_closure_or_a_renamed_function_as_code(monkeypatch, code, name):
+    # Only a name its module holds, bound to this very object, is code the module's hash covers: a closure or a lambda
+    # carries state no hash reads, and a function can claim any module and name.
+    monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
+    web = rules.get("web-1")
+    stand_in = dataclasses.replace(web, id="stand-in-1", modules=(*web.modules, __name__), jobs=code)
+    with pytest.raises(rules.RuleSetError, match=rf"^rule set 'stand-in-1' runs {re.escape(name)} as its jobs, which is not the object its module holds under that name, so no plan could hash it$"):
+        rules.register(stand_in)
+    assert "stand-in-1" not in rules.RULE_SETS
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": "stand-in-1"},
+        {"id": "stand-in-1", "jobs": web_1._web_jobs},
+        {"id": "stand-in-1", "modules": (*WEB_1[1:], WEB_1[0])},
+    ],
+    ids=["another-id", "another-job-rule", "no-entry"],
+)
+def test_register_refuses_a_set_that_differs_from_its_own_modules_entry(monkeypatch, change):
+    # web-1's fields under another id, or with another of web-1's job rules, would plan with web-1's rules_sha256.
+    monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
+    stand_in = dataclasses.replace(rules.get("web-1"), **change)
+    own = stand_in.modules[0]
+    with pytest.raises(rules.RuleSetError, match=rf"^rule set 'stand-in-1' differs from the entry SET in its own module {re.escape(own)}, so the plan's rules_sha256 would not cover it$"):
+        rules.register(stand_in)
+    assert "stand-in-1" not in rules.RULE_SETS
+    # The same set with its entry in its own module registers.
+    web = rules.get("web-1")
+    rules.register(own_entry(monkeypatch, dataclasses.replace(web, id="stand-in-1", modules=(__name__, *web.modules))))
+    assert "stand-in-1" in rules.RULE_SETS
+
+
+def test_register_refuses_a_set_that_declares_caps_and_sets_no_cap(monkeypatch):
+    monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
+    web = rules.get("web-1")
+    with pytest.raises(rules.RuleSetError, match=r"^rule set 'stand-in-1' declares knight\.rules\.caps and sets no failure cap; a set that caps names its cap and key in its entry$"):
+        rules.register(dataclasses.replace(web, id="stand-in-1", modules=(*web.modules, "knight.rules.caps")))
     assert "stand-in-1" not in rules.RULE_SETS
 
 

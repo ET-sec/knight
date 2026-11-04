@@ -11,6 +11,7 @@ import dataclasses
 from pathlib import Path
 
 import pytest
+from test_rules_hashing import own_entry
 
 from knight import graph, records
 
@@ -40,7 +41,9 @@ def test_registering_a_second_rule_set_under_one_id_is_refused(monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
-        stand_in = dataclasses.replace(rules.get("web-1"), id="stand-in-1")
+        web = rules.get("web-1")
+        # web-1's rules under another id, with this file as the set's own module, where its entry is written.
+        stand_in = own_entry(m, dataclasses.replace(web, id="stand-in-1", modules=(__name__, *web.modules)))
         rules.register(stand_in)
         assert rules.get("stand-in-1") is stand_in
         with pytest.raises(rules.RuleSetError, match="rule set 'stand-in-1' is already registered"):
@@ -116,17 +119,18 @@ def test_a_plan_names_the_rule_set_it_was_assembled_with(monkeypatch):
     again = plan._assemble(frozen["engagement"], frozen["recorded"], "web-1", plan.FORMAT_1)
     assert again["rules"] == "web-1" and again["sha256"] == frozen["sha256"]
     monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
-    rules.register(dataclasses.replace(rules.get("web-1"), id="stand-in-1"))
+    web = rules.get("web-1")
+    rules.register(own_entry(monkeypatch, dataclasses.replace(web, id="stand-in-1", modules=(__name__, *web.modules))))
     other = plan._assemble(frozen["engagement"], frozen["recorded"], "stand-in-1", plan.FORMAT_1)
     assert other["rules"] == "stand-in-1"
     assert other["candidates"] == frozen["candidates"] and other["sha256"] != frozen["sha256"]
 
 
 def capped_rule_sets() -> list[str]:
-    """The ids of the registered rule sets that declare a failure cap."""
+    """The ids of the registered rule sets that declare a failure cap or the code that applies one."""
     from knight import rules
 
-    return sorted(id for id, rule_set in rules.RULE_SETS.items() if rule_set.failure_cap is not None)
+    return sorted(id for id, rule_set in rules.RULE_SETS.items() if rule_set.failure_cap is not None or "knight.rules.caps" in rule_set.modules)
 
 
 def test_no_registered_rule_set_declares_a_failure_cap_until_the_advisor_honours_it():
@@ -141,3 +145,13 @@ def test_the_failure_cap_guard_names_a_capped_set(monkeypatch):
 
     register_stand_in(monkeypatch)
     assert capped_rule_sets() == [STAND_IN]
+
+
+def test_the_failure_cap_guard_names_a_set_that_declares_caps(monkeypatch):
+    # register refuses such a set, so it is put in the registry directly: the guard reads the modules too, so a cap
+    # applied inside a set's own code, with no failure cap in its entry, is caught here as well.
+    from knight import rules
+
+    web = rules.get("web-1")
+    monkeypatch.setitem(rules.RULE_SETS, "stand-in-2", dataclasses.replace(web, id="stand-in-2", modules=(*web.modules, "knight.rules.caps")))
+    assert capped_rule_sets() == ["stand-in-2"]

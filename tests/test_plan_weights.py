@@ -16,6 +16,7 @@ import pytest
 from opabin import needs_opa
 from test_plan import ROOT, home, keys, scan, signed  # noqa: F401 - fixtures
 from test_plan_frozen import PUB, frozen
+from test_rules_hashing import own_entry
 
 from knight import plan, rules
 from knight.rules import hashing
@@ -63,7 +64,7 @@ def register_stand_in(monkeypatch) -> rules.RuleSet:
     # reader holds to; the reader is pointed at this file so a plan made with the stand-in hashes it.
     real = hashing.origin
     monkeypatch.setattr(hashing, "origin", lambda module: Path(__file__) if module == __name__ else real(module))
-    stand_in = dataclasses.replace(web, id=STAND_IN, modules=(__name__, *web.modules), weight_keys=web.weight_keys | {SEVENTH}, weights=stand_in_weights)
+    stand_in = own_entry(monkeypatch, dataclasses.replace(web, id=STAND_IN, modules=(__name__, *web.modules), weight_keys=web.weight_keys | {SEVENTH}, weights=stand_in_weights))
     rules.register(stand_in)
     return stand_in
 
