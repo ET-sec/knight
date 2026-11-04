@@ -92,7 +92,6 @@ The attack graph, `knight findings`, `knight pages`, `knight assets`,
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -107,7 +106,7 @@ from typing import Any
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from knight import approval, audit, evidence, keystore, paths
+from knight import approval, audit, evidence, keystore, naming, paths
 
 RECORD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\.json")
 # The name report.write gives a rendered report: the head it is pinned at, its tier and the start of its SHA-256.
@@ -739,20 +738,14 @@ def canonical_target(target: str) -> str:
 
     Names must be ASCII, since Python and the gate lower-case some non-ASCII
     letters differently. An IPv4-mapped IPv6 address reads as its IPv4
-    address, and an IPv6 zone is refused, as free text. graph.canonical_target
-    wraps this one.
+    address, and an IPv6 zone is refused, as free text. The rule lives in
+    naming.canonical_target, which the planner's rules read without this
+    module; a refusal is a RecordError here, with the same sentence.
     """
-    if not target.isascii():
-        raise RecordError(f"target {target!r} is not ASCII; refused")
-    name = target.lower()
-    name = name[:-1] if name.endswith(".") else name
     try:
-        ip = ipaddress.ip_address(name)
-    except ValueError:
-        return name
-    if getattr(ip, "scope_id", None):
-        raise RecordError(f"address {target!r} carries an IPv6 zone, which is free text; refused")
-    return (getattr(ip, "ipv4_mapped", None) or ip).compressed
+        return naming.canonical_target(target)
+    except naming.GraphError as exc:
+        raise RecordError(str(exc)) from exc
 
 
 def chain(engagement: str) -> list[dict[str, Any]]:

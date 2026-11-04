@@ -69,7 +69,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `rate_max` | 10000 | `src/knight/run.py` |
 | `workers_max` | 32 | `src/knight/dispatch.py` `MAX_WORKERS` |
 | `rank_max` | 1000000 | `src/knight/decision.py` `MAX_RANK` |
-| `tier_max` | 1000 | `src/knight/plan.py` `TIER_MAX` |
+| `tier_max` | 1000 | `src/knight/rules/web_1.py` `TIER_MAX` |
 | `halt_seconds` | 5 | `tests/test_m1_exit.py` |
 | `second_sweep_seconds` | 1 | `src/knight/audit.py` `SECOND_SWEEP_SECONDS` |
 | `halt_sweep_seconds` | 60 | `src/knight/audit.py` `SWEEP_SECONDS` |

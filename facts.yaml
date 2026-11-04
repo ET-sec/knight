@@ -191,7 +191,7 @@ facts:
     copies:
       - {python: src/knight/dispatch.py, name: MAX_RANK}
   tier_max:
-    source: {python: src/knight/plan.py, name: TIER_MAX}
+    source: {python: src/knight/rules/web_1.py, name: TIER_MAX}
     untagged:
       - 'tiers are capped at (\d+)'
   halt_seconds:

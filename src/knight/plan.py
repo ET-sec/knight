@@ -1,5 +1,9 @@
 """The selector: candidate rules, the priority formula and a fixed tie-break.
 
+The rules and the formula live in the rule set a plan names (rules/__init__.py): web-1's own rules and score in
+rules/web_1.py, and what every set shares, the planner's copy of the gate's scope rules and the ranking, in
+rules/common.py. This module picks the set by id, ranks with it, and makes, writes and checks the plan.
+
 Given the same inputs, `make` returns the same plan, byte for byte, on any
 machine (docs/decisions/0010-deterministic-selector.md). The inputs are the
 signed scope, the attack graph, the jobs already done, the planner weights in
@@ -55,102 +59,72 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import ipaddress
-import json
-import re
 import stat
+import sys
 import tomllib
 from datetime import UTC, datetime
-from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Callable
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import addresses, audit, authorize, binding, decision, gate, graph, opa, paths, profile, records, scope
+from knight import audit, authorize, binding, decision, gate, graph, opa, paths, profile, records, scope
+from knight import rules as rulesets
 from knight.gate import repo_root
+from knight.rules import common, web_1
+from knight.rules.common import CONTEXT, COST_KEY, TIERS, PlanError, _decimal, _hash, _whole
+from knight.rules.web_1 import TIER_MAX, WEIGHT_KEYS
 
 FORMAT = "knight-plan/1"
-RULES = "web-1"
+# The rule set a plan is made with when its caller names none (rules/__init__.py).
+RULES = rulesets.DEFAULT
 ADVISOR = "off"
-ORIGINS = {"rule": 0, "advisor": 1}
-# The advisor's limits (docs/how-knight-decides.md, "The advisor's limits"); advisor.py reads them from here.
-ADVISOR_MAX_PROPOSALS = 5
-ADVISOR_WHY_MAX = 200
-ADVISOR_KEYS = {"n", "lane", "tool", "profile", "ref", "target", "inputs", "cost_key", "why"}
 # Audit chain entries for an advisor call change no fact a plan is made from.
 ADVISOR_ENTRIES = ("advisor_call", "advisor_reply")
-NAME = re.compile(r"[a-z0-9_-]{1,64}")
-SIX = Decimal("0.000001")
-# One explicit arithmetic context, so no caller's decimal settings can change a score.
-CONTEXT = Context(prec=28, rounding=ROUND_HALF_EVEN)
-TIER_MAX = Decimal(1000)
-MAPPED = ipaddress.ip_network("::ffff:0:0/96")
-TIERS = ("crown_jewel", "standard", "low")
-DEFAULT_TIER = "standard"
-# What the naabu and nmap profiles run when a call names no port profile.
-DEFAULT_PORT_PROFILE = "top100"
-# The port sweeps either scanner can run, and the most ports one nmap `listed` scan names (its profile's max_items).
-SWEEPS = ("top100", "top1000")
-MAX_LISTED = 1000
-# The crawl rule's page budget: the fetch profile's default, written into every planned crawl so a plan says what it runs.
-CRAWL_MAX_PAGES = 50
-# Crawls of one target in one plan; the rest wait for the next plan, as nmap's listed ports do (MAX_LISTED).
-MAX_CRAWLS = 16
-# A crawl of one origin that failed this many times is not proposed again; the operator runs it by hand to retry.
-CRAWL_MAX_FAILURES = 2
-# nmap's names for a service that speaks HTTP. A name nmap found inside TLS reads ssl/<name> (parse.py), and two
-# names mean TLS on their own. Only a name nmap derived by probing counts; a guess from its port table does not.
-HTTP_NAMES = ("http", "http-alt", "http-proxy", "https", "https-alt")
-TLS_NAMES = ("https", "https-alt")
-# The gate's own patterns (policy/gate.rego), so the planner proposes only what the gate could allow.
-GATE_IPV4 = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
-GATE_IPV6 = re.compile(r"[0-9a-f:.]+")
-GATE_HOSTNAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
-COST_KEY = re.compile(r"[a-z0-9_-]+/[a-z0-9_-]+/[a-z0-9_-]+")
-WEIGHT_KEYS = {"exploration_weight", "unreached_hops", "recon_likelihood", "recon_confidence", "tiers", "cost"}
+
+# Every name that moved to rules/common.py or rules/web_1.py, by the module that now holds it. Each stays readable
+# here, as advisor.py, authorize.py, estimate.py and the tests read it, and `_Forwarding` below makes a replacement
+# set through this module in the module that holds the name too, so a stand-in for plan._matches is the one the
+# rules call.
+_MOVED: dict[str, ModuleType] = {
+    **dict.fromkeys(
+        (
+            "ORIGINS", "ADVISOR_MAX_PROPOSALS", "ADVISOR_WHY_MAX", "ADVISOR_KEYS", "NAME", "SIX", "CONTEXT", "MAPPED",
+            "TIERS", "DEFAULT_TIER", "GATE_IPV4", "GATE_IPV6", "GATE_HOSTNAME", "COST_KEY", "PlanError", "_hash",
+            "_six", "_text", "_decimal", "_whole", "_network", "_gate_canonical", "_gate_is_ip", "_gate_valid_entry",
+            "_single_host_problem", "_gate_translated", "_gate_refuses_scope", "_matches_one", "_matches", "_tier",
+            "_targets", "_advisor_target", "_advisor_rows", "_rank",
+        ),
+        common,
+    ),
+    **dict.fromkeys(
+        (
+            "DEFAULT_PORT_PROFILE", "SWEEPS", "MAX_LISTED", "CRAWL_MAX_PAGES", "MAX_CRAWLS", "CRAWL_MAX_FAILURES",
+            "HTTP_NAMES", "TLS_NAMES", "WEIGHT_KEYS", "TIER_MAX", "CAUSES", "_unidentified", "_http_scheme",
+            "_crawl_causes", "_crawl_failures", "_web_jobs", "_rule_jobs", "_score",
+        ),
+        web_1,
+    ),
+}
+globals().update({name: getattr(owner, name) for name, owner in _MOVED.items()})
 
 
-class PlanError(Exception):
-    """A plan cannot be made, or a recorded plan does not reproduce."""
+class _Forwarding(ModuleType):
+    """This module, where setting a moved name sets it in the module that holds it as well, and undoing it undoes both."""
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        owner = _MOVED.get(name)
+        if owner is not None:
+            setattr(owner, name, value)
+        super().__setattr__(name, value)
 
 
-def _hash(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-def _six(value: Decimal) -> Decimal:
-    return value.quantize(SIX, rounding=ROUND_HALF_EVEN)
-
-
-def _text(value: Decimal) -> str:
-    return format(_six(value), "f")
+sys.modules[__name__].__class__ = _Forwarding
 
 
 # --- weights ---------------------------------------------------------------------
-
-
-def _decimal(value: Any, name: str, low: Decimal, high: Decimal | None) -> str:
-    if isinstance(value, bool) or not isinstance(value, (str, int)):
-        raise PlanError(f"weight {name} must be a quoted decimal or a whole number, not {type(value).__name__}")
-    try:
-        d = Decimal(value)
-    except InvalidOperation as exc:
-        raise PlanError(f"weight {name} is not a number: {value!r}") from exc
-    if not d.is_finite() or d <= low or (high is not None and d > high):
-        bound = f"above {low}" + (f" and at most {high}" if high is not None else "")
-        raise PlanError(f"weight {name} must be {bound}, not {value!r}")
-    d = d.normalize()
-    if d.as_tuple().exponent < -6:
-        # A finer value would round to a different number in every score.
-        raise PlanError(f"weight {name} has more than six decimal places: {value!r}")
-    return format(d, "f")
-
-
-def _whole(value: Any, name: str, high: int) -> int:
-    if type(value) is not int or not 0 <= value <= high:
-        raise PlanError(f"weight {name} must be a whole number from 0 to {high}, not {value!r}")
-    return value
 
 
 def validate_weights(doc: Any) -> dict[str, Any]:
@@ -185,479 +159,30 @@ def load_weights(path: Path | None = None) -> dict[str, Any]:
     return validate_weights(doc)
 
 
-# --- candidate rules -------------------------------------------------------------
+# --- candidates ------------------------------------------------------------------
 
 
-def _network(entry: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
-    if "/" not in entry:
-        return None
-    address, _, prefix = entry.partition("/")
-    # The gate reads a range the way Go's net.ParseCIDR does: an address its own patterns take, then a prefix
-    # length in decimal digits. Python's ipaddress also takes a netmask after the slash, which the gate refuses.
-    if not (prefix.isascii() and prefix.isdigit()) or not _gate_is_ip(address.lower()):
-        return None
+def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str, Any]:
+    """The ranked candidates for recorded inputs, the advisor's accepted proposals among them. A pure function: no clock, no files, no network.
+
+    `rules` names the rule set whose job rule and score rank them (rules/__init__.py); an id this version does not
+    hold is a PlanError.
+    """
     try:
-        net = ipaddress.ip_network(entry, strict=False)
-    except ValueError:
-        return None
-    if net.version == 6 and net.prefixlen >= 96 and net.subnet_of(MAPPED):
-        # An IPv4-mapped range holds IPv4 addresses, as the gate's range check reads it.
-        return ipaddress.IPv4Network((int(net.network_address) & 0xFFFFFFFF, net.prefixlen - 96))
-    return net
-
-
-def _gate_canonical(value: str) -> str:
-    """The gate's `canonical`: lower case with one trailing dot removed, nothing more."""
-    low = value.lower()
-    return low[:-1] if low.endswith(".") else low
-
-
-def _gate_is_ip(value: str) -> bool:
-    return bool(GATE_IPV4.fullmatch(value)) or (":" in value and bool(GATE_IPV6.fullmatch(value)))
-
-
-def _gate_valid_entry(entry: Any) -> bool:
-    """The gate's `valid_entry`: an exclusion, decoy or resolved entry it can read."""
-    if not isinstance(entry, str) or not entry.isascii():
-        return False
-    c = _gate_canonical(entry)
-    if GATE_HOSTNAME.fullmatch(c) and not re.fullmatch(r"[0-9.]+", c):
-        return True
-    if not _gate_is_ip(c.split("/")[0]):
-        return False
-    if "/" in c:
-        return _network(c) is not None
-    try:
-        ipaddress.ip_network(c, strict=False)
-    except ValueError:
-        return False
-    return True
-
-
-def _single_host_problem(entry: str) -> str | None:
-    """Why the gate would not read this ASCII text with no slash as one host name or IP address, or None when it would."""
-    spelled = _gate_canonical(entry)
-    if _gate_is_ip(spelled) and graph._ip(spelled) is None:
-        return "not a host name, an IP address or a range"
-    if not _gate_is_ip(spelled) and not GATE_HOSTNAME.fullmatch(spelled):
-        return "not a single host the gate accepts"
-    if _gate_is_ip(spelled) and _gate_translated(ipaddress.ip_address(graph._ip(spelled))):
-        return "an IPv6 address that carries an IPv4 address (NAT64, 6to4, Teredo or IPv4-compatible), which the gate refuses"
-    return None
-
-
-def _gate_translated(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """The gate's `translated`: an IPv6 address in one of its translated ranges, outside the ::/127 carve-out."""
-    return ip.version == 6 and ip not in addresses.CARVE_OUT and any(ip in r for r in addresses.CARRYING)
-
-
-def _gate_refuses_scope(sc: dict[str, Any]) -> str | None:
-    """Why the gate's `scope_lists_sound` would refuse every call against this scope, or None."""
-    excluded, decoys = sc.get("excluded"), sc.get("flagged_decoys")
-    if not isinstance(excluded, list) or not isinstance(decoys, list):
-        return "excluded and flagged_decoys must both be lists"
-    for e in excluded + decoys:
-        if not _gate_valid_entry(e):
-            return f"the exclusion or decoy entry {e!r} is not a hostname, IP address or range the gate can read"
-    resolved = sc.get("resolved", {})
-    if not isinstance(resolved, dict):
-        return "resolved must be a map of names to address lists"
-    for name, addrs in resolved.items():
-        if not isinstance(addrs, list):
-            return f"resolved addresses for {name!r} are not a list"
-        for a in addrs:
-            if not _gate_valid_entry(a) or not _gate_is_ip(_gate_canonical(a).split("/")[0]):
-                return f"the resolved address {a!r} for {name!r} is not an IP address or range the gate can read"
-    return None
-
-
-def _matches_one(target: str, entry: str) -> bool:
-    # The gate's matches: an ASCII entry, read in the gate's canonical form, so "10.0.0.0/8." is a range to both.
-    if not entry.isascii():
-        return False
-    entry = _gate_canonical(entry)
-    net = _network(entry)
-    if net is not None:
-        ip = graph._ip(target)
-        return ip is not None and ipaddress.ip_address(ip) in net
-    if "/" in entry:
-        return False
-    # An address matches by value, whatever its spelling; a name matches by its canonical spelling alone.
-    return ((graph._ip(entry) if _gate_is_ip(entry) else None) or entry) == target
-
-
-def _matches(target: str, entries: list[Any], resolved: Any = None) -> bool:
-    """True if a scope entry names this canonical target, as the gate's matches_entry_or_address reads it.
-
-    An entry matches by spelling or by a range holding the target's IP address.
-    A hostname entry also matches the addresses recorded for it under the
-    scope's `resolved` map, so an excluded host is not proposed by its address.
-    """
-    resolved = resolved if isinstance(resolved, dict) else {}
-    # Every entry is text: _gate_refuses_scope refused the scope otherwise.
-    for entry in entries:
-        if _matches_one(target, entry):
-            return True
-        for name, addrs in resolved.items():
-            # The gate pairs a resolved name with an entry by its own canonical form, so this does too.
-            if isinstance(name, str) and isinstance(addrs, list) and _gate_canonical(name) == _gate_canonical(entry):
-                if any(isinstance(a, str) and _matches_one(target, a) for a in addrs):
-                    return True
-    return False
-
-
-def _tier(target: str, assets: list[Any]) -> str:
-    named = [a.get("tier") for a in assets if isinstance(a, dict) and isinstance(a.get("target"), str) and _matches(target, [a["target"]])]
-    known = [t for t in named if t in TIERS]
-    # The highest tier wins when two entries name the same asset.
-    return min(known, key=TIERS.index) if known else DEFAULT_TIER
-
-
-def _targets(sc: dict[str, Any]) -> tuple[list[str], list[dict[str, str]]]:
-    """Single in-scope targets in canonical form, and the scope entries the rules skip, with why."""
-    targets: list[str] = []
-    skipped: list[dict[str, str]] = []
-    for entry in sc.get("targets") or []:
-        if not isinstance(entry, str):
-            continue
-        if _network(entry) is not None:
-            skipped.append({"entry": entry, "why": "a range needs host discovery, which no rule in this version does"})
-            continue
-        if "/" in entry:
-            skipped.append({"entry": entry, "why": "not a host name, an IP address or a range"})
-            continue
-        if entry.isascii():
-            why = _single_host_problem(entry)
-            if why:
-                skipped.append({"entry": entry, "why": why})
-                continue
-        target = graph.canonical_target(entry)
-        if target in targets:
-            continue
-        if _matches(target, sc.get("excluded") or [], sc.get("resolved")):
-            skipped.append({"entry": entry, "why": "excluded by the scope"})
-        elif _matches(target, sc.get("flagged_decoys") or [], sc.get("resolved")):
-            skipped.append({"entry": entry, "why": "flagged as a decoy by the scope"})
-        else:
-            targets.append(target)
-    return targets, sorted(skipped, key=lambda s: (s["entry"], s["why"]))
-
-
-def _unidentified(target: str, nodes: list[dict[str, Any]], done: list[dict[str, Any]]) -> list[int]:
-    """Open TCP ports on the target that only a port sweep has seen.
-
-    nmap gives every port it reports a basis for its service and naabu gives
-    none, and the graph merges each record's basis into what earlier records
-    said, so a port whose basis names no service is one nmap has not reported
-    on. A port a finished `listed` scan named is left out too, so a port nmap
-    did not report back is never asked about again.
-    """
-    listed: set[Any] = set()
-    for j in done:
-        inputs = j.get("inputs") or {}
-        if j.get("lane") == "scout" and j.get("tool") == "nmap" and j.get("target") == target and inputs.get("port_profile") == "listed":
-            listed.update(inputs.get("ports") or [])
-    return sorted(
-        {
-            n["port"]
-            for n in nodes
-            if isinstance(n, dict)
-            and n.get("kind") == "service"
-            and n.get("host") == f"host:{target}"
-            and n.get("protocol") == "tcp"
-            and n.get("state") == "open"
-            and "service" not in (n.get("basis") if isinstance(n.get("basis"), dict) else {})
-            and type(n.get("port")) is int
-            and n["port"] not in listed
-        }
-    )
-
-
-def _http_scheme(node: dict[str, Any]) -> str | None:
-    """The scheme a service node speaks when nmap found HTTP there by probing it, or None."""
-    name = node.get("service")
-    basis = node.get("basis") if isinstance(node.get("basis"), dict) else {}
-    if not isinstance(name, str) or basis.get("service") != "derived":
-        return None
-    tls = name.startswith("ssl/")
-    name = name[len("ssl/") :] if tls else name
-    if name not in HTTP_NAMES:
-        return None
-    return "https" if tls or name in TLS_NAMES else "http"
-
-
-CAUSES = {"tool_exit": "the crawler exited with an error", "parser": "the parser refused its output"}
-
-
-def _crawl_causes(target: str, failed: list[dict[str, Any]]) -> dict[tuple[str, int], tuple[int, list[str]]]:
-    """How many times a crawl of each origin on this target failed for a reason the target caused, and which reasons."""
-    out: dict[tuple[str, int], tuple[int, list[str]]] = {}
-    for j in failed:
-        if isinstance(j, dict) and j.get("lane") == "web" and j.get("tool") == "scrapling" and j.get("target") == target and type(j.get("failures")) is int:
-            where = graph.origin(j.get("inputs"))
-            if where is not None:
-                n, causes = out.get(where, (0, []))
-                more = [c for c in j.get("causes") or [] if isinstance(c, str)]
-                out[where] = (n + j["failures"], sorted({*causes, *more}))
-    return out
-
-
-def _crawl_failures(target: str, failed: list[dict[str, Any]]) -> dict[tuple[str, int], int]:
-    """How many times a crawl of each origin on this target failed, whatever its page budget."""
-    return {where: n for where, (n, _) in _crawl_causes(target, failed).items()}
-
-
-def _web_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]], failed: list[dict[str, Any]] = ()) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Rule web.first-crawl: one same-origin crawl of each open TCP port where nmap found HTTP or HTTPS.
-
-    A finished crawl of the same scheme and port on the target counts, whatever
-    its page budget and whoever ran it, so an origin is crawled once. Refused
-    crawls are not in the jobs done, so they do not count; a crawl that failed
-    CRAWL_MAX_FAILURES times is not proposed again, with the reason in the
-    plan's skipped list. The same port on two addresses of one target is one
-    origin: the crawler connects to the address the gate approves when it runs.
-    At most MAX_CRAWLS crawls of one target go in one plan, lowest port first;
-    the rest wait for the next plan. Returns the jobs and the skipped notes.
-    """
-    crawled = {
-        graph.origin(j.get("inputs"))
-        for j in done
-        if j.get("lane") == "web" and j.get("tool") == "scrapling" and j.get("target") == target
-    }
-    failures = _crawl_causes(target, failed)
-    found = sorted(
-        {
-            (scheme, n["port"])
-            for n in nodes
-            if isinstance(n, dict)
-            and n.get("kind") == "service"
-            and n.get("host") == f"host:{target}"
-            and n.get("protocol") == "tcp"
-            and n.get("state") == "open"
-            and type(n.get("port")) is int
-            and 1 <= n["port"] <= 65535
-            and (scheme := _http_scheme(n)) is not None
-        },
-        key=lambda o: (o[1], o[0]),
-    )
-    notes: list[dict[str, str]] = []
-    todo = []
-    for scheme, port in found:
-        if (scheme, port) in crawled:
-            continue
-        n, causes = failures.get((scheme, port), (0, []))
-        if n >= CRAWL_MAX_FAILURES:
-            said = ", or ".join(CAUSES.get(c, c) for c in causes)
-            notes.append({"entry": target, "why": f"the crawl of {scheme} port {port} failed {n} times ({said}), so no rule plans it again; run it by hand to retry"})
-            continue
-        todo.append((scheme, port))
-    if len(todo) > MAX_CRAWLS:
-        notes.append({"entry": target, "why": f"{len(todo) - MAX_CRAWLS} more HTTP origins wait for the next plan"})
-    return [
-        {
-            "rule": "web.first-crawl",
-            "lane": "web",
-            "tool": "scrapling",
-            "profile": "fetch",
-            "mode": scheme,
-            "inputs": {"scheme": scheme, "port": port, "max_pages": CRAWL_MAX_PAGES},
-            "suffix": f"/{port}",
-            "why": f"port {port} speaks {scheme.upper()} and no crawl of that origin has finished",
-        }
-        for scheme, port in todo[:MAX_CRAWLS]
-    ], notes
-
-
-def _rule_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]], failed: list[dict[str, Any]] = ()) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Rule set web-1 for one target: the scout-2 rules, then web.first-crawl.
-
-    naabu sweeps for open ports, and nmap identifies the services on the ports
-    a sweep found and nothing else. A sweep by either tool counts, so a target
-    nmap already swept is not swept again at the same width. Each port nmap
-    found HTTP or HTTPS on gets one crawl of its origin (`_web_jobs`).
-
-    Each job names its rule, lane, tool, catalog profile (None for the scout
-    tools, which have none), mode (the profile input that picks the argument
-    template, and so the cost key), inputs, a key suffix that keeps two jobs of
-    one tool on one target apart, and why. The skipped notes come back beside
-    the jobs.
-    """
-    swept = {
-        (j.get("inputs") or {}).get("port_profile", DEFAULT_PORT_PROFILE)
-        for j in done
-        if j.get("lane") == "scout" and j.get("tool") in ("naabu", "nmap") and j.get("target") == target
-    } & set(SWEEPS)
-    scout: list[tuple[str, str, dict[str, Any], str]] = []
-    found = _unidentified(target, nodes, done)
-    if found:
-        more = f"; the other {len(found) - MAX_LISTED} wait for the next plan" if len(found) > MAX_LISTED else ""
-        ports = "1 open port" if len(found) == 1 else f"{len(found)} open ports"
-        scout.append(("scout.identify-services", "nmap", {"port_profile": "listed", "ports": found[:MAX_LISTED]}, f"{ports} found that no service scan has looked at{more}"))
-    if not swept:
-        scout.append(("scout.first-look", "naabu", {"port_profile": "top100"}, "no port scan of this target yet"))
-    elif swept == {"top100"}:
-        scout.append(("scout.wider-ports", "naabu", {"port_profile": "top1000"}, "only the top 100 ports have been scanned"))
-    jobs = [
-        {"rule": rule, "lane": "scout", "tool": tool, "profile": None, "mode": inputs["port_profile"], "inputs": inputs, "suffix": "", "why": why}
-        for rule, tool, inputs, why in scout
-    ]
-    web, notes = _web_jobs(target, done, nodes, failed)
-    return jobs + web, notes
-
-
-# --- scoring and ranking ---------------------------------------------------------
-
-
-def _score(target: str, sc: dict[str, Any], w: dict[str, Any]) -> tuple[Decimal, dict[str, str]]:
-    tier = _tier(target, sc.get("assets") or [])
-    hops = 0 if tier == "crown_jewel" else w["unreached_hops"]
-    reach = _six(Decimal(w["tiers"][tier]) / (1 + hops))
-    impact = _six(Decimal(w["exploration_weight"]))
-    likelihood = _six(Decimal(w["recon_likelihood"]))
-    confidence = _six(Decimal(w["recon_confidence"]))
-    priority = _six(reach * impact * likelihood * confidence)
-    factors = {
-        "tier": tier,
-        "hops": str(hops),
-        "hops_basis": "the asset is a crown jewel" if hops == 0 else "no path to a crown jewel in the graph",
-        "reach": _text(reach),
-        "impact": _text(impact),
-        "likelihood": _text(likelihood),
-        "confidence": _text(confidence),
-    }
-    return priority, factors
-
-
-def compute(recorded: dict[str, Any]) -> dict[str, Any]:
-    """The ranked candidates for recorded inputs, the advisor's accepted proposals among them. A pure function: no clock, no files, no network."""
+        rule_set = rulesets.get(rules)
+    except rulesets.RuleSetError as exc:
+        raise PlanError(str(exc)) from exc
     try:
         with localcontext(CONTEXT):
             nodes = (recorded.get("graph") or {}).get("nodes") or []
             failed = recorded.get("failed") or []
             hashes = recorded.get("exec_sha256")
-            return _rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [], failed if isinstance(failed, list) else [], hashes if isinstance(hashes, dict) else {})
+            return common._rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [], failed if isinstance(failed, list) else [], hashes if isinstance(hashes, dict) else {}, jobs=rule_set.jobs, score=rule_set.score)
     except graph.GraphError as exc:
         # A scope entry the graph cannot put in canonical form, such as a non-ASCII name.
         raise PlanError(str(exc)) from exc
     except InvalidOperation as exc:
         raise PlanError(f"a score cannot be held at six decimal places: {exc}") from exc
-
-
-def _advisor_target(target: Any, sc: dict[str, Any]) -> str | None:
-    """Why a recorded advisor proposal's target is not one the scope allows as a single host, or None."""
-    if not isinstance(target, str) or not target.isascii() or "/" in target or _single_host_problem(target) is not None:
-        return "is not a single host name or IP address"
-    if graph.canonical_target(target) != target:
-        return "is not in canonical form"
-    resolved = sc.get("resolved")
-    if _matches(target, sc.get("excluded") or [], resolved):
-        return "is excluded by the scope"
-    if _matches(target, sc.get("flagged_decoys") or [], resolved):
-        return "is flagged as a decoy by the scope"
-    if not _matches(target, [t for t in sc.get("targets") or [] if isinstance(t, str)]):
-        return "is outside the scope"
-    return None
-
-
-def _advisor_rows(proposals: Any, sc: dict[str, Any], w: dict[str, Any], failed: list[dict[str, Any]] = ()) -> list[dict[str, Any]]:
-    """Candidates from the advisor's recorded proposals, scored by the same formula and factors as rule candidates.
-
-    The proposals were checked against the view, the menu and the profiles
-    when they were taken in (advisor.intake). Here, with no files, each is
-    checked again for everything the plan itself can see: its shape, a target
-    the scope allows, a cost the weights hold, and for a crawl an origin
-    under the crawl cap the failed crawls set, as rule web.first-crawl counts
-    it. A recording that fails is refused, never planned around.
-    """
-    if not isinstance(proposals, list) or len(proposals) > ADVISOR_MAX_PROPOSALS:
-        raise PlanError(f"the advisor's proposals must be a list of at most {ADVISOR_MAX_PROPOSALS}")
-    rows, numbers = [], set()
-    for p in proposals:
-        if not isinstance(p, dict) or set(p) != ADVISOR_KEYS:
-            raise PlanError(f"a recorded advisor proposal must hold exactly {sorted(ADVISOR_KEYS)}")
-        n, lane, tool, prof, target, inputs, cost_key, why = (p[k] for k in ("n", "lane", "tool", "profile", "target", "inputs", "cost_key", "why"))
-        if type(n) is not int or not 1 <= n <= ADVISOR_MAX_PROPOSALS or n in numbers:
-            raise PlanError(f"advisor proposal number {n!r} must be a whole number from 1 to {ADVISOR_MAX_PROPOSALS}, used once")
-        numbers.add(n)
-        if not all(isinstance(x, str) and NAME.fullmatch(x) for x in (lane, tool)) or not (prof is None or (isinstance(prof, str) and NAME.fullmatch(prof))):
-            raise PlanError(f"advisor proposal {n} names a lane, tool or profile that is not a plain name")
-        why_not = _advisor_target(target, sc)
-        if why_not:
-            raise PlanError(f"advisor proposal {n} names a target that {why_not}")
-        if not isinstance(inputs, dict) or not isinstance(why, str) or len(why) > ADVISOR_WHY_MAX:
-            raise PlanError(f"advisor proposal {n} needs inputs as a mapping and a reason of at most {ADVISOR_WHY_MAX} characters")
-        where = graph.origin(inputs) if (lane, tool) == ("web", "scrapling") else None
-        failures = _crawl_failures(target, failed).get(where, 0) if where else 0
-        if where and failures >= CRAWL_MAX_FAILURES:
-            raise PlanError(f"advisor proposal {n} crawls {where[0]} port {where[1]}, an origin whose crawl failed {failures} times: past the crawl cap, so no plan holds it; plan again")
-        if not isinstance(cost_key, str) or not COST_KEY.fullmatch(cost_key) or not cost_key.startswith(f"{lane}/{tool}/"):
-            raise PlanError(f"advisor proposal {n} names cost {cost_key!r}, which is not lane/tool/profile for its own lane and tool")
-        if cost_key not in w["cost"]:
-            raise PlanError(f"no cost for {cost_key} in the weights; a job is never given a guessed cost")
-        priority, factors = _score(target, sc, w)
-        rows.append(
-            {
-                # The rule key with a hash of the profile and inputs, so two jobs of one tool on one target never share a key.
-                "key": f"{cost_key}/{target}/advisor-{_hash({'profile': prof, 'inputs': inputs})[:12]}",
-                "lane": lane,
-                "tool": tool,
-                "inputs": inputs,
-                "target": target,
-                "origin": "advisor",
-                "rule": "advisor",
-                "proposal": n,
-                "why": why,
-                "factors": factors,
-                "priority": _text(priority),
-                "cost": w["cost"][cost_key],
-            }
-            | ({"profile": prof} if prof else {})
-        )
-    return rows
-
-
-def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nodes: list[dict[str, Any]], proposals: Any = (), failed: list[dict[str, Any]] = (), hashes: dict[str, Any] | None = None) -> dict[str, Any]:
-    refused = _gate_refuses_scope(sc)
-    if refused:
-        raise PlanError(f"the gate refuses every call against this scope: {refused}")
-    targets, skipped = _targets(sc)
-    rows = []
-    for target in targets:
-        jobs, notes = _rule_jobs(target, done, nodes, failed)
-        skipped = skipped + notes
-        for job in jobs:
-            cost_key = f"{job['lane']}/{job['tool']}/{job['mode']}"
-            if cost_key not in w["cost"]:
-                raise PlanError(f"no cost for {cost_key} in the weights; a job is never given a guessed cost")
-            priority, factors = _score(target, sc, w)
-            rows.append(
-                {
-                    "key": f"{cost_key}/{target}{job['suffix']}",
-                    "lane": job["lane"],
-                    "tool": job["tool"],
-                    "inputs": job["inputs"],
-                    "target": target,
-                    "origin": "rule",
-                    "rule": job["rule"],
-                    "why": job["why"],
-                    "factors": factors,
-                    "priority": _text(priority),
-                    "cost": w["cost"][cost_key],
-                }
-                # A rule names a profile only for a tool the catalog splits into profiles; the claim and the gate compare it.
-                | ({"profile": job["profile"]} if job["profile"] else {})
-            )
-    if proposals:
-        rows += _advisor_rows(proposals, sc, w, failed)
-    keys = [r["key"] for r in rows]
-    if len(set(keys)) != len(keys):
-        raise PlanError("two candidates share a job key, so the order would not be total")
-    for r in rows:
-        # What the job's call runs, from the recorded hashes by job key; None until make has read them (_bind).
-        r["exec_sha256"] = (hashes or {}).get(r["key"])
-    rows.sort(key=lambda r: (-Decimal(r["priority"]), r["cost"], ORIGINS[r["origin"]], r["key"]))
-    candidates = [{"rank": n, **r} for n, r in enumerate(rows, start=1)]
-    return {"candidates": candidates, "skipped": sorted(skipped, key=lambda s: (s["entry"], s["why"])), "selected": candidates[0]["key"] if candidates else None}
 
 
 # --- plans -----------------------------------------------------------------------
@@ -700,8 +225,8 @@ def advisor_view(recorded: dict[str, Any], root: Path | None = None) -> dict[str
     return advisor.view({k: recorded[k] for k in ("scope", "graph", "done", "failed", "weights")} | {"advisor_proposals": []}, root)
 
 
-def _assemble(engagement: str, recorded: dict[str, Any]) -> dict[str, Any]:
-    doc = {"format": FORMAT, "engagement": engagement, "rules": RULES, "advisor": _advisor_name(recorded), "inputs": _inputs(recorded), **compute(recorded)}
+def _assemble(engagement: str, recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str, Any]:
+    doc = {"format": FORMAT, "engagement": engagement, "rules": rules, "advisor": _advisor_name(recorded), "inputs": _inputs(recorded), **compute(recorded, rules)}
     return {**doc, "sha256": _hash(doc), "recorded": recorded}
 
 

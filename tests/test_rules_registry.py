@@ -1,0 +1,122 @@
+"""The rule-set registry: web-1 is the one set it holds, an id names one set, and the rules import no fast moving module.
+
+The planner's rules live under src/knight/rules/ and the pure helpers they share with the graph live in
+src/knight/naming.py. Neither may import plan.py, graph.py, records.py or run.py, so a later slice can hash exactly the
+modules a rule set reads. records.canonical_target delegates to naming.canonical_target, so the evidence store and the
+planner spell a target one way and refuse it with one sentence.
+"""
+
+import ast
+import dataclasses
+from pathlib import Path
+
+import pytest
+
+from knight import graph, records
+
+SRC = Path(__file__).resolve().parents[1] / "src" / "knight"
+FORBIDDEN = {"knight.plan", "knight.graph", "knight.records", "knight.run"}
+
+
+def test_web_1_is_the_only_registered_rule_set():
+    from knight import rules
+
+    assert set(rules.RULE_SETS) == {"web-1"}
+    assert rules.DEFAULT == "web-1"
+    web_1 = rules.get("web-1")
+    assert web_1.id == "web-1"
+    assert web_1.modules == ("knight.rules.web_1", "knight.rules.common", "knight.naming", "knight.addresses")
+
+
+def test_an_unknown_rule_set_id_is_a_plain_error():
+    from knight import rules
+
+    with pytest.raises(rules.RuleSetError, match=r"^no rule set 'scout-1' is registered; this version holds web-1$"):
+        rules.get("scout-1")
+
+
+def test_registering_a_second_rule_set_under_one_id_is_refused(monkeypatch):
+    from knight import rules
+
+    with monkeypatch.context() as m:
+        m.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
+        stand_in = dataclasses.replace(rules.get("web-1"), id="stand-in-1")
+        rules.register(stand_in)
+        assert rules.get("stand-in-1") is stand_in
+        with pytest.raises(rules.RuleSetError, match="rule set 'stand-in-1' is already registered"):
+            rules.register(dataclasses.replace(stand_in))
+        with pytest.raises(rules.RuleSetError, match="rule set 'web-1' is already registered"):
+            rules.register(dataclasses.replace(stand_in, id="web-1"))
+        assert rules.get("stand-in-1") is stand_in
+    assert set(rules.RULE_SETS) == {"web-1"}
+
+
+def _imports(path: Path) -> set[str]:
+    """Every module an import in this file names, at any depth, with `from knight import x` read as knight.x."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    package = "knight.rules" if path.parent.name == "rules" else "knight"
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = ".".join(package.split(".")[: len(package.split(".")) - node.level + 1])
+                module = f"{base}.{node.module}" if node.module else base
+            else:
+                module = node.module or ""
+            found.add(module)
+            found.update(f"{module}.{alias.name}" for alias in node.names)
+    return found
+
+
+def test_rules_modules_import_nothing_from_plan_graph_records_or_run():
+    files = sorted((SRC / "rules").glob("*.py")) + [SRC / "naming.py"]
+    assert {f.name for f in files} >= {"__init__.py", "common.py", "web_1.py", "naming.py"}
+    seen = {f.relative_to(SRC).as_posix(): _imports(f) for f in files}
+    assert "knight.naming" in seen["rules/common.py"], "the walk reads no knight import, so it would pass on anything"
+    bad = {name: sorted(i & FORBIDDEN) for name, i in seen.items() if i & FORBIDDEN}
+    assert bad == {}
+
+
+@pytest.mark.parametrize("target", ["Juice-Shop.Lab.Test.", "example.com", "192.0.2.1", "::ffff:192.0.2.1", "2001:DB8:0:0::1", "x."])
+def test_records_graph_and_naming_spell_a_target_the_same_way(target):
+    from knight import naming
+
+    assert records.canonical_target(target) == graph.canonical_target(target) == naming.canonical_target(target)
+
+
+@pytest.mark.parametrize(("target", "text"), [("café.test", "target 'café.test' is not ASCII; refused"), ("fe80::1%eth0", "address 'fe80::1%eth0' carries an IPv6 zone, which is free text; refused")])
+def test_records_graph_and_naming_refuse_a_target_with_one_sentence(target, text):
+    from knight import naming
+
+    assert graph.GraphError is naming.GraphError
+    with pytest.raises(records.RecordError) as by_records:
+        records.canonical_target(target)
+    with pytest.raises(naming.GraphError) as by_naming:
+        naming.canonical_target(target)
+    with pytest.raises(graph.GraphError) as by_graph:
+        graph.canonical_target(target)
+    assert str(by_records.value) == str(by_naming.value) == str(by_graph.value) == text
+
+
+def test_a_plan_from_a_rule_set_this_version_does_not_hold_is_a_plan_error():
+    from knight import plan
+
+    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-1' is registered; this version holds web-1$"):
+        plan.compute({}, rules="scout-1")
+
+
+def test_a_plan_names_the_rule_set_it_was_assembled_with(monkeypatch):
+    import json
+
+    from knight import plan, rules
+
+    frozen = json.loads((Path(__file__).resolve().parent / "fixtures" / "plan" / "web-1-lab-v1.json").read_text(encoding="utf-8"))
+    again = plan._assemble(frozen["engagement"], frozen["recorded"])
+    assert again["rules"] == "web-1" and again["sha256"] == frozen["sha256"]
+    monkeypatch.setattr(rules, "RULE_SETS", dict(rules.RULE_SETS))
+    rules.register(dataclasses.replace(rules.get("web-1"), id="stand-in-1"))
+    other = plan._assemble(frozen["engagement"], frozen["recorded"], "stand-in-1")
+    assert other["rules"] == "stand-in-1"
+    assert other["candidates"] == frozen["candidates"] and other["sha256"] != frozen["sha256"]

@@ -59,21 +59,21 @@ on any machine (docs/how-knight-decides.md, "The selector").
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import re
 from typing import Any
 from urllib.parse import parse_qsl
 
 from knight import parse, records
+# The spelling of a target, an address and an origin, and the error a refusal raises, live in naming.py so the planner's
+# rules can read them without this module; every name stays importable from here.
+from knight.naming import SCHEMES, GraphError, _ip, canonical_target, origin
+from knight.naming import WEB_DEFAULTS as WEB_DEFAULTS  # read as graph.WEB_DEFAULTS; nothing here uses it
 
 VANTAGE = "vantage"
 NAME = re.compile(r"[a-z0-9_-]{1,64}")
 PROTOCOLS = ("tcp", "udp", "sctp")
 SERVICE_FIELDS = ("state", "reason", "service", "service_method", "product", "version", "conf", "fingerprint_unmatched", "basis")
-# The crawl profile's schemes and the defaults it fills when a call names none (profiles/web/scrapling.fetch.yaml).
-SCHEMES = ("http", "https")
-WEB_DEFAULTS = {"scheme": "http", "port": 80}
 PAGE_TEXT = ("content_type", "title", "location", "server", "powered_by")
 FORM_METHODS = ("get", "post", "put", "patch", "delete", "other")
 # Technologies one web app lists: header values are the target's word, so they are bounded like every list here.
@@ -85,35 +85,6 @@ COUNTED_FAILURES = ("tool_exit", "parser")
 ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 TECH_HEADERS = {"server": "server", "powered_by": "x-powered-by"}
-
-
-class GraphError(Exception):
-    """The graph cannot be built from records the audit chain vouches for."""
-
-
-def _ip(value: str) -> str | None:
-    """A canonical IP address, IPv4-mapped IPv6 unmapped the way the gate's range check does; None if not an IP."""
-    try:
-        ip = ipaddress.ip_address(value)
-    except ValueError:
-        return None
-    if getattr(ip, "scope_id", None):
-        raise GraphError(f"address {value!r} carries an IPv6 zone, which is free text; refused")
-    mapped = getattr(ip, "ipv4_mapped", None)
-    return (mapped or ip).compressed
-
-
-def canonical_target(target: str) -> str:
-    """The gate's spelling of a target: lower case, one trailing dot removed, IP addresses canonical.
-
-    Names must be ASCII. Python and the gate lower-case some non-ASCII letters
-    differently, so a non-ASCII name could make two nodes for one host. The
-    rule is records.canonical_target's; a refusal is a GraphError here.
-    """
-    try:
-        return records.canonical_target(target)
-    except records.RecordError as exc:
-        raise GraphError(str(exc)) from exc
 
 
 def _address(value: Any, name: str) -> str:
@@ -146,15 +117,6 @@ def _done_job(call: dict[str, Any], name: str) -> dict[str, Any]:
 
 def _hash(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-def origin(inputs: Any) -> tuple[str, int] | None:
-    """The scheme and port a crawl's inputs name, with the profile's defaults, or None when they name no origin."""
-    inputs = inputs if isinstance(inputs, dict) else {}
-    scheme, port = inputs.get("scheme", WEB_DEFAULTS["scheme"]), inputs.get("port", WEB_DEFAULTS["port"])
-    if scheme not in SCHEMES or type(port) is not int or not 1 <= port <= 65535:
-        return None
-    return scheme, port
 
 
 def _field(value: Any, name: str, what: str) -> str | None:
