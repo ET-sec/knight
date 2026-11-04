@@ -77,7 +77,7 @@ from cryptography.exceptions import InvalidSignature
 from knight import audit, authorize, binding, decision, gate, graph, opa, paths, profile, records, scope
 from knight import rules as rulesets
 from knight.gate import repo_root
-from knight.rules import common, hashing, web_1
+from knight.rules import caps, common, hashing, web_1
 from knight.rules.common import CONTEXT, PlanError, _hash
 
 # The format `make` writes. A knight-plan/2 plan records the SHA-256 of each module its rule set declares
@@ -212,7 +212,12 @@ def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str
             nodes = (recorded.get("graph") or {}).get("nodes") or []
             failed = recorded.get("failed") or []
             hashes = recorded.get("exec_sha256")
-            return common._rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [], failed if isinstance(failed, list) else [], hashes if isinstance(hashes, dict) else {}, jobs=rule_set.job_rule(), score=rule_set.score)
+            failed = failed if isinstance(failed, list) else []
+            ranked = common._rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [], failed, hashes if isinstance(hashes, dict) else {}, jobs=rule_set.job_rule(), score=rule_set.score)
+            if rule_set.failure_cap is not None and rule_set.cap_key is not None:
+                # The advisor's proposals are held to the set's cap too, as its job rule is.
+                ranked = caps.capped_advisor(ranked, failed, rule_set.failure_cap, rule_set.cap_key)
+            return ranked
     except graph.GraphError as exc:
         # A scope entry the graph cannot put in canonical form, such as a non-ASCII name.
         raise PlanError(str(exc)) from exc
@@ -312,6 +317,14 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     advisor is on): given the recorded inputs, it returns the advisor record
     and the proposals it accepted. None plans with the rules alone.
     """
+    # A frozen set whose module differs from its frozen table would record hashes no shipped version holds, so the plan
+    # is refused before the chain is read or written.
+    try:
+        frozen = hashing.frozen_problems(rulesets.get(rulesets.DEFAULT))
+    except rulesets.RuleSetError as exc:
+        raise PlanError(str(exc)) from exc
+    if frozen:
+        raise PlanError(f"rule set {rulesets.DEFAULT} is frozen and this checkout differs from it: {'; '.join(frozen)}")
     try:
         verified = scope.verify(scope_path, pub)
         signature = scope.signature_path(scope_path).read_text(encoding="ascii").strip()
@@ -558,6 +571,9 @@ def check(doc: Any, pub: Path) -> list[str]:
         rules = FORMAT_1_RULES
     else:
         rules = named if isinstance(named, str) and named in rulesets.RULE_SETS else rulesets.DEFAULT
+        if rules != named:
+            # No set this version holds can recompute the plan, and its weights were never another set's to judge.
+            return [*problems, "rules differs when recomputed", f"the plan was made with rule set {named!r} and this version runs {rules!r}; make a new plan"]
     try:
         # The recorded weights are held to the schema of the set the plan is recomputed with, put back in its table.
         table: Any = recorded["weights"]

@@ -5,8 +5,9 @@ score reads and the schema that holds a weights table to them, the modules its r
 those modules is frozen at (rules/hashing.py reads them). Each set reads its own weights table in config/knight.toml:
 web-1 the `[planner]` table, as before sets had tables of their own, and any other set `[rules."<id>".planner]`, so
 a key one set adds never reaches another set's schema. plan.compute picks a set with `get`, and an id no set holds is a
-PlanError there, never a fallback to another set; plan.check recomputes a plan that names such an id with the default
-set, so the plan fails as `rules differs when recomputed`, with a sentence naming both ids.
+PlanError there, never a fallback to another set. plan.check answers a knight-plan/2 plan that names such an id with
+`rules differs when recomputed` and a sentence naming both ids, before it reads the plan's weights; a knight-plan/1
+plan is always recomputed with web-1.
 
 Every piece of a set that can change a plan lives in a module the set declares, so its hash is in the plan's
 rules_sha256: each set's entry (every field but the frozen table) and its weights schema sit in its own module, the

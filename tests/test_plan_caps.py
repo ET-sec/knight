@@ -150,3 +150,25 @@ def test_a_capped_set_takes_its_cap_number_from_its_own_module(monkeypatch):
     assert STAND_IN not in rules.RULE_SETS
     rules.register(dataclasses.replace(own, failure_cap=FAILURE_CAP))
     assert rules.get(STAND_IN).failure_cap == 2
+
+
+def proposal(target=TARGET, inputs=None, n=1):
+    return {"n": n, "lane": "re", "tool": "fuzzer-x", "profile": None, "ref": "target#1", "target": target, "inputs": inputs if inputs is not None else {"depth": 7}, "cost_key": FUZZ, "why": "the advisor asks for a deeper fuzz"}
+
+
+def test_an_advisor_proposal_is_not_planned_past_the_failure_cap(monkeypatch):
+    register_stand_in(monkeypatch)
+    two = [failure(inputs={"depth": 3}), failure(inputs={"depth": 5}, causes=("parser",))]
+    rec = recorded(two) | {"advisor_proposals": [proposal()]}
+    doc = plan.compute(rec, STAND_IN)
+    assert fuzz_keys(doc) == []
+    why = "re/fuzzer-x/deep failed 2 times (parser, tool_exit), at the cap of 2 this rule set sets, so no rule plans it again; run it by hand to retry"
+    assert doc["skipped"] == [{"entry": TARGET, "why": f"advisor proposal 1: {why}"}, {"entry": TARGET, "why": why}]
+    # The ranks run from 1 with no gap, and the selected key is the first candidate's.
+    assert [c["rank"] for c in doc["candidates"]] == list(range(1, len(doc["candidates"]) + 1))
+    assert doc["selected"] == doc["candidates"][0]["key"]
+    assert doc["candidates"] == plan.compute(recorded(two), STAND_IN)["candidates"]
+    # Below the cap the proposal is planned, and web-1, which sets no cap, plans it whatever has failed.
+    below = plan.compute(recorded([failure()]) | {"advisor_proposals": [proposal()]}, STAND_IN)
+    assert sorted(c["origin"] for c in below["candidates"] if c["lane"] == "re") == ["advisor", "rule"]
+    assert [c["origin"] for c in plan.compute(rec, "web-1")["candidates"] if c["lane"] == "re"] == ["advisor"]

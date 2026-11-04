@@ -19,7 +19,7 @@ from test_plan import PINNED_LAB_PLAN, PINNED_LAB_PLAN_2, home, keys, scan, sign
 from test_plan_frozen import FROZEN_KEYS, FROZEN_SELECTED, FROZEN_SKIPPED, PUB, frozen
 from test_rules_hashing import SRC, copy_of, point_at
 
-from knight import plan, rules
+from knight import audit, plan, rules
 from knight.rules import hashing, web_1
 
 NULL_KNOWLEDGE_BASE = {"kb_tree_sha256": None, "kb_rows_read": None, "intel_snapshot_sha256": None, "intel_rows_read": None}
@@ -170,3 +170,29 @@ def test_a_knight_plan_2_document_relabeled_as_knight_plan_1_fails_the_check():
 
 def test_check_refuses_a_knight_plan_2_document_with_no_recorded_inputs(keys):
     assert plan.check({"format": "knight-plan/2"}, keys[1]) == ["the plan's sha256 does not match its contents", "the plan holds no recorded inputs"]
+
+
+@needs_opa
+def test_make_refuses_when_a_frozen_module_differs(home, tmp_path, keys, monkeypatch):
+    scan("top100")
+    scope_path = signed(tmp_path, keys)
+    chain = audit.chain_path("lab-001")
+    before = chain.read_bytes()
+    with monkeypatch.context() as m:
+        edited_web_1(tmp_path, m, "MAX_CRAWLS = 16", "MAX_CRAWLS = 17")
+        with pytest.raises(plan.PlanError, match=r"^rule set web-1 is frozen and this checkout differs from it: knight\.rules\.web_1 is frozen at [0-9a-f]{12} and this checkout holds [0-9a-f]{12}; web-1 is frozen, so a change belongs in a new rule set$"):
+            plan.make("lab-001", scope_path, keys[1])
+    # Refused before the chain is read or written.
+    assert chain.read_bytes() == before
+    assert plan.make("lab-001", scope_path, keys[1])["rules"] == "web-1"
+
+
+def test_a_plan_from_an_unknown_set_with_its_own_weights_says_make_a_new_plan():
+    # A set this version does not hold may read a weight web-1 does not know; the plan is told to plan again, never
+    # refused by web-1's weights schema.
+    doc = plan_2()
+    doc["recorded"] = copy.deepcopy(doc["recorded"])
+    doc["recorded"]["weights"]["novelty"] = "0.5"
+    doc["rules"] = "web-2"
+    problems = plan.check(doc, PUB)
+    assert problems == ["the plan's sha256 does not match its contents", "rules differs when recomputed", "the plan was made with rule set 'web-2' and this version runs 'web-1'; make a new plan"]

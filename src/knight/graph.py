@@ -67,7 +67,7 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl
 
-from knight import parse, records
+from knight import parse, profile, records
 # The spelling of a target, an address and an origin, and the error a refusal raises, live in naming.py so the planner's
 # rules can read them without this module; every name stays importable from here.
 from knight.naming import SCHEMES, GraphError, _ip, canonical_target, origin
@@ -112,6 +112,13 @@ def _done_job(call: dict[str, Any], name: str) -> dict[str, Any]:
     lane, tool, inputs = call.get("lane"), call.get("tool"), call.get("inputs") or {}
     if not isinstance(lane, str) or not NAME.fullmatch(lane) or not isinstance(tool, str) or not NAME.fullmatch(tool):
         raise GraphError(f"record {name} names a lane or tool that is not a plain name")
+    if isinstance(inputs, dict) and any(v is None for v in inputs.values()):
+        # A null the profile reads as a value, such as a null port list read as an empty one, is listed as the run read it.
+        try:
+            values = profile.load(lane, tool, catalog_profile=call.get("profile") or None).values(inputs)
+        except profile.ProfileError as exc:
+            raise GraphError(f"record {name} holds a null input its profile does not read: {exc}") from exc
+        inputs = {k: values[k] if v is None else v for k, v in inputs.items()}
     # Profiles type their inputs: a crawl's port and page budget are whole numbers, a port profile is text.
     # A port list is a list of whole numbers.
     if not isinstance(inputs, dict) or not all(isinstance(k, str) and (isinstance(v, str) or type(v) is int or (isinstance(v, list) and all(type(p) is int for p in v))) for k, v in inputs.items()):

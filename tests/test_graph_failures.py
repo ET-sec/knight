@@ -96,3 +96,11 @@ def test_knight_plan_refuses_a_failed_call_entry_with_no_record_and_names_it(hom
     err = capsys.readouterr().err
     assert f"refuse: audit chain entry {entry['seq']} records a failed call with no run record" in err
     assert [p for p in records.plans_dir("lab-001").glob("*.plan")] == []
+
+
+def test_a_failed_call_with_a_null_input_is_listed_as_the_run_read_it(home):
+    # profile.values reads a null port list as an empty one, so knight run ran this call; the chain keeps its null.
+    scan("top100")
+    failed_call("scout", "nmap", "rn1", inputs={"port_profile": "top1000", "ports": None})
+    g = graph.build("lab-001", lanes=None)
+    assert g["failed"] == [{"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top1000", "ports": []}, "failures": 1, "causes": ["tool_exit"]}]
