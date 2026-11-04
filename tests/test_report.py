@@ -356,37 +356,76 @@ def test_each_way_a_replay_ends_cites_its_entries_and_lints_under_both_renderers
         assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
 
 
-def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, signed, monkeypatch):
-    # The renderer rises to knight.report/2 and knight.report/1 stays readable, so a
-    # report rendered before the rise renders again as it was and still lints.
-    held_clock(monkeypatch)
+STUCK = "replay call 3 of 3 failed, so it gave no replies to judge: tool"
+
+
+def three_and_after():
+    """verified_three, then a later verdict on three more replay calls of the same finding, which moves nothing, and an
+    inconclusive verdict on the CSP finding at /ftp whose third replay call failed, as knight verify writes them."""
     f, reps, v = verified_three()
-    seqs = [r["seq"] for r in reps]
+    again = three(f, "10038-positive.jsonl", run="w")
+    later = three_verdict("finding_replayed", f, again)
+    (ftp,) = [g for g in findings.collect(ENGAGEMENT) if g["standards"]["zap_plugin_id"] == 10038 and g["location"]["path"] == "/ftp"]
+    tried = [replay_one(ftp, "10038-positive.jsonl", 0, "x1", 1), replay_one(ftp, "10038-positive.jsonl", 1, "x2", 2),
+             replay_one(ftp, "error.jsonl", 2, "x3", 3, status="failed")]
+    stuck = three_verdict("finding_replay_inconclusive", ftp, tried, result="inconclusive",
+                          reason=STUCK, failure="tool")
+    return {"finding": f, "replays": reps, "verdict": v, "again": again, "later": later, "ftp": ftp, "tried": tried, "stuck": stuck}
+
+
+def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, keys, signed, monkeypatch):
+    # The renderer rises to knight.report/2 and knight.report/1 stays readable, so a
+    # report rendered before the rise renders again as it was, still lints and still lints as signed. The chain holds a
+    # verdict on three replay calls, a later verdict on three more and an inconclusive verdict whose third call failed;
+    # knight.report/1 cites the last replay call of each, as main did.
+    held_clock(monkeypatch)
+    c = three_and_after()
+    seqs = [r["seq"] for r in c["replays"]]
     report = importlib.import_module("knight.report")
     path, pub = signed
     notes = report.load_notes(NOTES)
     assert report.RENDERERS == ("knight.report/1", "knight.report/2") and report.RENDERER == "knight.report/2"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
-    raw = report.render(old, "full")
-    assert b"Renderer\\: `knight.report/1`" in raw
-    # The same bytes main rendered for this chain before the rise (main 3cab1c7b, under the held clock).
-    assert hashlib.sha256(raw).hexdigest() == THREE_ENTRIES_AT_MAIN
-    (ver,) = rows_with(raw, 4, "Verified: ")
-    assert f", judged on replay entry {seqs[-1]}: all 3 replies" in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], seqs[-1]}
-    assert "Replay 1 of" not in raw.decode()
+    raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
+    assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
+    # Both tiers are the bytes main 3cab1c7b rendered for this chain under the held clock, kept as fixtures.
+    golden("report-1-three-entries-full.md", raws["full"])
+    golden("report-1-three-entries-sanitized.md", raws["sanitized"])
+    v, later, stuck = c["verdict"], c["later"], c["stuck"]
+    last_again, last_tried = c["again"][-1]["seq"], c["tried"][-1]["seq"]
+    for raw in raws.values():
+        (ver,) = rows_with(raw, 4, "Verified: ")
+        assert f", judged on replay entry {seqs[-1]}: all 3 replies" in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], seqs[-1]}
+        (again,) = rows_with(raw, 4, "Reproduced again: ")
+        assert again[0] == f"Reproduced again: verdict at audit chain entry {later['seq']}, judged on replay entry {last_again}, result reproduced."
+        assert seqs_of(raw, again[1]) == {later["seq"], last_again}
+        (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
+        assert row[0].endswith(f": the verifier could not decide at audit chain entry {stuck['seq']}: {STUCK}.")
+        got = seqs_of(raw, row[1])
+        assert {c["ftp"]["sources"][0]["chain_seq"], stuck["seq"], last_tried} <= got and not {r["seq"] for r in c["tried"][:-1]} & got
+    kept = {}
     for model, tier in ((old, "full"), (report.sanitize(old, ENGAGEMENT), "sanitized")):
-        kept, entry = report.write(model, tier, report.render(model, tier))
+        kept[tier], entry = report.write(model, tier, raws[tier])
         assert entry["data"]["renderer"] == "knight.report/1"
-        assert report.lint(kept, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
-    # The same chain under knight.report/2 names the three entries, and lints too.
+        assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
+    # The tester signs the knight.report/1 pair, and each tier lints as signed.
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=path, key=keys[0], pub=pub)
+    assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
+    for tier in report.TIERS:
+        assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
+    # The same chain under knight.report/2 names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
     assert b"Renderer\\: `knight.report/2`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
-    kept, entry = report.write(new, "full", raw)
+    (again,) = rows_with(raw, 4, "Reproduced again: ")
+    assert seqs_of(raw, again[1]) == {later["seq"], *(r["seq"] for r in c["again"])}
+    (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
+    assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
+    kept_new, entry = report.write(new, "full", raw)
     assert entry["data"]["renderer"] == "knight.report/2"
-    assert report.lint(kept, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
+    assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
     with pytest.raises(report.ReportError, match="knight.report/3"):
         report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/3")
@@ -397,22 +436,23 @@ def steady(raw: bytes) -> str:
     return hashlib.sha256(re.sub(rb"`knight\.report/[0-9]+`", b"`knight.report/N`", raw, count=1)).hexdigest()
 
 
-# Both tiers of verified_csp under the held clock, as main 3cab1c7b rendered them before slice 6.3, through `steady`;
-# and the full tier of verified_three as main rendered it, which knight.report/1 must still give.
-ONE_ENTRY_AT_MAIN = ("e1dd86af5ea7bfc4c77f74575dbf9ee2e433fe83ca8f0e08ceccf79289b1bb0f", "1517b3ca4ed850febe0c5eb09e506375f3de41071851a43fe3924f0a5b00873a")
-THREE_ENTRIES_AT_MAIN = "232b82227baeb0707d2927fc49d953ed9b55dd8c05798cfd32591e647a0e578f"
-
-
 def test_a_verdict_with_one_replay_entry_renders_as_it_did(home, signed, monkeypatch):
     # Compatibility pin: a chain written the old way, one replay call carrying the three sends and a verdict
-    # with no replay_entries, renders the bytes main rendered, apart from the renderer its header names.
+    # with no replay_entries, renders the bytes main rendered, apart from the renderer its header names. The two
+    # fixtures are both tiers knight.report/1 renders for this chain under the held clock, the bytes an older Knight
+    # rendered.
     held_clock(monkeypatch)
     f, rep, v = verified_csp()
+    report = importlib.import_module("knight.report")
+    old = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/1")
+    golden("report-1-one-entry-full.md", report.render(old, "full"))
+    golden("report-1-one-entry-sanitized.md", report.render(report.sanitize(old, ENGAGEMENT), "sanitized"))
     full, clean = both_tiers(signed)
     (ver,) = rows_with(full, 4, "Verified: ")
     assert f", judged on replay entry {rep['seq']}: " in ver[0] and seqs_of(full, ver[1]) == {v["seq"], rep["seq"]}
     assert b"Replay 1 of" not in full and b"Replay 1 of" not in clean
-    assert (steady(full), steady(clean)) == ONE_ENTRY_AT_MAIN
+    at_main = [(GOLDEN / f"report-1-one-entry-{tier}.md").read_bytes() for tier in report.TIERS]
+    assert [steady(full), steady(clean)] == [steady(raw) for raw in at_main]
 
 
 def test_hostile_alert_text_renders_inert(home, signed):
