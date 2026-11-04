@@ -54,8 +54,8 @@ target slots stay as the backstop behind the scheduler's. It hands the dispatche
 
 An engagement whose halt file or closed marker is on disk (`audit.halted`) is held too, with reason `halted`: by the
 pump when it looks at a submission or a worker asks `hold`, and by knightd's poll for every engagement with unfinished
-rows, so an engagement whose submission waits behind another's is held within one poll, and a halt lifted before the
-pump reaches it still needs knight continue. No submission of a halted engagement is taken up. A halt or a close
+rows, so an engagement with a submission the pump has not taken up yet is held within one poll, and a halt lifted
+before the pump reaches it still needs knight continue. No submission of a halted engagement is taken up. A halt or a close
 ends every batch of that engagement under way: `hold` and `pick` say stop, so no worker takes another call, a call
 waiting for its slot goes back to queued, and each dispatcher returns before a renewal of its run credential can
 revoke it under the halt. The batches of other engagements run on. The calls

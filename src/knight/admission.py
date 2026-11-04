@@ -488,7 +488,7 @@ def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int) -
     rows = [Row(call_id=secrets.token_hex(16), sub_id=sub_id, idx=n, engagement=engagement, run_id=call["run_id"],
                 lane=call["lane"], tool=call["tool"], rank=_rank(call) if operator else None,
                 payload=json.dumps(call, sort_keys=True).encode("utf-8"),
-                # Every new submission waits behind the one the pump runs until the pump takes it up.
+                # Every new row waits until the pump takes its submission up and hands it to the scheduler.
                 wait_reason=queuestore.BEHIND_SUBMISSION,
                 priority_class=priority_class(call, req, check.client), cost=call_cost(call, profiles))
             for n, call in enumerate(kept)]

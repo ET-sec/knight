@@ -14,8 +14,8 @@ What every store keeps:
   failed, halted, refused, abandoned) never changes, and the move to it drops the call document in the same step.
 - `requeue_older(epoch)` returns the leased rows of an older epoch to queued, keeping their lease count; a started
   row is left as it is, since its call may have reached its commit.
-- `wait(sub_id, reason)` names why the submission's queued rows wait, such as `behind_submission` while the pump runs
-  another one, and `queued_submissions()` lists the submissions with a queued row, oldest admitted first.
+- `wait(sub_id, reason)` names why the submission's queued rows wait, such as `behind_submission` until the pump takes
+  the submission up, and `queued_submissions()` lists the submissions with a queued row, oldest admitted first.
   `set_wait(call_id, reason)` names why one queued row waits: the reason the scheduler last recorded for it.
 - `withdraw(sub_id)` takes a submission back whole, rows and all, only while its admit entry is unrecorded and every
   row is still queued: the commit service's undo when that entry cannot be written.
@@ -71,7 +71,8 @@ MOVES: dict[str, frozenset[str]] = {
     "leased": frozenset({"queued", "started"}) | FINAL,
     "started": FINAL,
 }
-# Why a queued row waits while the pump runs another submission (pump.py); admission stores each new row with it.
+# Why a queued row waits until the pump takes its submission up and hands its rows to the scheduler (pump.py);
+# admission stores each new row with it.
 BEHIND_SUBMISSION = "behind_submission"
 # The priority classes of a row, highest first. Admission sets P2, P3 or P4; nothing in this release sets P1.
 PRIORITY_CLASSES = ("P1", "P2", "P3", "P4")
