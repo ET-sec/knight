@@ -644,15 +644,17 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
             assert part in effect, (phrase, part)
         assert owed in closed, (phrase, closed)
     # No capacity or latency figure stands before it is measured, and nothing that is not built is claimed. One row is
-    # the named exception: the pump pause row gives the times a test measured on this machine with stub calls, says
-    # so, and says they are not bounds Knight keeps. The appends row says the exception is there.
+    # the named exception, chosen by its whole gap column: the pump pause row gives the times two tests measured on
+    # this machine with stub calls or a fake daemon, says so, and says they are not bounds Knight keeps. Its figures
+    # are pinned, so no other figure joins them, and the banned claims hold for it too. The appends row says the
+    # exception is there.
     rows_text = " ".join(" ".join(row) for row in rows if ("scheduler" in " ".join(row) or "P4" in " ".join(row))
-                         and MEASURED_ROW not in row[0])
+                         and row[0] != MEASURED_ROW)
+    [(gap, effect, closed)] = [row for row in rows if row[0] == MEASURED_ROW]
     for claim in ("calls a second", "calls per second", "289 seconds", "0.58"):
-        assert claim not in rows_text and claim not in today, claim
+        assert claim not in rows_text and claim not in today and claim not in effect, claim
     assert not re.findall(r"\d+\.\d+ seconds", rows_text), re.findall(r"\d+\.\d+ seconds", rows_text)
-    # By its gap column: the appends row quotes the measured row's name.
-    [(gap, effect, closed)] = [row for row in rows if row[0].strip() == MEASURED_ROW]
+    assert sorted(re.findall(r"\d+\.\d+ seconds", effect)) == ["0.09 seconds", "0.1 seconds", "0.40 seconds", "3.13 seconds"]
     for part in ("measured on this machine with stub calls", "not bounds Knight keeps"):
         assert part in effect, part
     gap, effect, closed = _row_with(rows, "Each scheduler record is its own append")
@@ -736,7 +738,7 @@ def test_limitations_says_how_late_a_batch_may_see_a_pause_and_that_no_start_wai
     then its lane ask the hold again up to the call's first chain write, names what lies between those asks and what
     remains after the last one, and names the two tests that measure the look and that remaining window, with their
     slowest measured values. The pause section says a taken call asks the hold again up to its first chain write."""
-    [(gap, effect, closed)] = [row for row in _gap_rows() if row[0].strip() == MEASURED_ROW]
+    [(gap, effect, closed)] = [row for row in _gap_rows() if row[0] == MEASURED_ROW]
     for part in ("as soon as the pause is asked", "wait on the commit thread", "as long as the call runs",
                  "Knight sets no bound on that time", "every call asks the hold again once it is taken",
                  "no call starts on a look from before the hold", "one a worker at most",
@@ -745,7 +747,12 @@ def test_limitations_says_how_late_a_batch_may_see_a_pause_and_that_no_start_wai
                  "its lane asks again at each of its checks up to the call's first chain write",
                  "the credential check", "a lookup's rate wait", "The last ask comes as the commit begins",
                  "Docker starting the container", "`test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured`",
-                 "seconds for a call and", "seconds for a lookup"):
+                 "seconds for a call and", "seconds for a lookup",
+                 "Docker starting its guard, the stop asked again once the guard is up, and Docker starting the fetcher",
+                 "the engagement's `tool_set` entry", "may already be written when a later ask hands the call back",
+                 "An RDAP lookup that the registry redirects asks the hold again for its second fetch",
+                 "the second fetch is refused and recorded, class `operator`, and the lookup ends refused",
+                 "and for a lookup its guard as well", "in 54 runs at one-minute load averages of 3.8 to 10.8"):
         assert part in effect, part
     assert "Accepted" in closed
     text = (ROOT / "LIMITATIONS.md").read_text()
