@@ -35,6 +35,7 @@ import knightd_fixtures as kf
 from knight import (audit, authenticator, cli, control, deadman, intake, keystore, knightd, observe, passkey, paths,
                     queuestore, records, run, scope)
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
+from realknight import real_knight_untouched  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
 
@@ -216,7 +217,7 @@ def test_status_reads_the_queue_with_knightd_down(signed, tmp_path, monkeypatch,
     assert not lock_held()
 
 
-def test_status_opens_no_socket(signed, tmp_path, monkeypatch, capsys):
+def test_status_opens_no_socket(real_knight_untouched, signed, tmp_path, monkeypatch, capsys):
     with kf.running() as daemon:
         assert cli.main(["pause", ENG]) == 0
         wait_for(lambda: daemon.holds.held(ENG))
@@ -228,11 +229,12 @@ def test_status_opens_no_socket(signed, tmp_path, monkeypatch, capsys):
             tried.append(args)
             raise AssertionError(f"knight status connected to a socket: {args!r}")
 
-        monkeypatch.setattr(socket.socket, "connect", refused)
-        monkeypatch.setattr(socket.socket, "connect_ex", refused)
-        assert cli.main(["status"]) == 0
-        shown = capsys.readouterr().out
-        monkeypatch.undo()
+        # Scoped to the status call: the private home and the anchor seams stand while the daemon closes.
+        with monkeypatch.context() as m:
+            m.setattr(socket.socket, "connect", refused)
+            m.setattr(socket.socket, "connect_ex", refused)
+            assert cli.main(["status"]) == 0
+            shown = capsys.readouterr().out
         assert not tried
         assert f"knightd: running, pid {os.getpid()}, epoch {daemon.epoch}" in shown
         assert f"{ENG}: paused (operator)" in shown and "4 queued" in shown

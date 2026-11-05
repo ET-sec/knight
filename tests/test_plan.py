@@ -2517,10 +2517,10 @@ def test_a_refused_plan_path_leaves_no_descriptor_open(home, tmp_path, capsys, m
             opened.append(fd)
         return fd
 
-    monkeypatch.setattr(os, "open", spy)
-    with no_hang():
-        refused_line(capsys, path)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", spy)
+        with no_hang():
+            refused_line(capsys, path)
     assert opened
     for fd in opened:
         with pytest.raises(OSError):

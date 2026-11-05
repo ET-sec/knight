@@ -407,10 +407,10 @@ def test_naabu_output_it_cannot_trust_is_refused(data, message):
 
 
 def test_naabu_output_over_the_caps_is_refused(monkeypatch):
-    monkeypatch.setattr(parse, "MAX_INPUT", 10)
-    with pytest.raises(parse.ParseError, match="larger than the input cap"):
-        parse.parse("naabu_json_v1", b"x" * 11)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(parse, "MAX_INPUT", 10)
+        with pytest.raises(parse.ParseError, match="larger than the input cap"):
+            parse.parse("naabu_json_v1", b"x" * 11)
     monkeypatch.setattr(parse, "MAX_PORTS", 2)
     with pytest.raises(parse.ParseError, match="more ports than one host has"):
         parse.parse("naabu_json_v1", naabu(*('{"ip":"a","port":%d}' % n for n in (1, 2, 3))))

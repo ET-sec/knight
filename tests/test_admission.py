@@ -539,11 +539,11 @@ def test_a_sticky_folder_whose_next_part_another_user_owns_is_refused(signed, tm
             return os.stat_result(fields)
         return found
 
-    monkeypatch.setattr(admission.os, "lstat", lstat)
     try:
-        why = admission.file_problem(moved[0], admission.SCOPE_FILE_MAX)
+        with monkeypatch.context() as m:
+            m.setattr(admission.os, "lstat", lstat)
+            why = admission.file_problem(moved[0], admission.SCOPE_FILE_MAX)
     finally:
-        monkeypatch.undo()
         sticky.chmod(0o700)
     assert why is not None and str(sticky) in why
 

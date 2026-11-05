@@ -140,11 +140,11 @@ def test_editing_a_copy_of_one_module_changes_only_that_modules_entry(tmp_path, 
     web_1 = rules.get("web-1")
     before = hashing.module_hashes(web_1)
     text = (SRC / "naming.py").read_text(encoding="utf-8").replace('WEB_DEFAULTS = {"scheme": "http", "port": 80}', 'WEB_DEFAULTS = {"scheme": "http", "port": 8080}')
-    point_at(monkeypatch, "knight.naming", copy_of(tmp_path, "naming.py", text))
-    after = hashing.module_hashes(web_1)
-    assert list(after) == sorted(WEB_1)
-    assert {name for name in WEB_1 if after[name] != before[name]} == {"knight.naming"}
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        point_at(m, "knight.naming", copy_of(tmp_path, "naming.py", text))
+        after = hashing.module_hashes(web_1)
+        assert list(after) == sorted(WEB_1)
+        assert {name for name in WEB_1 if after[name] != before[name]} == {"knight.naming"}
     assert hashing.module_hashes(web_1) == before
 
 

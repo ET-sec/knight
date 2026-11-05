@@ -89,14 +89,14 @@ def test_the_frozen_fixture_writer_refuses_a_knight_plan_2_document(tmp_path, mo
     before, old = (FIXTURE.read_bytes(), PUB.read_bytes()), frozen()
     doc = plan._assemble(old["engagement"], old["recorded"])
     assert doc["format"] == "knight-plan/2" and doc["candidates"] == old["candidates"]
-    for name, path in (("FOLDER", tmp_path), ("FIXTURE", tmp_path / FIXTURE.name), ("PUB", tmp_path / PUB.name)):
-        monkeypatch.setitem(globals(), name, path)
-    monkeypatch.setenv(WRITE, "1")
-    monkeypatch.delenv("CI", raising=False)
-    with pytest.raises(AssertionError, match=r"^the frozen plan is a knight-plan/1 document and is never rewritten as 'knight-plan/2'"):
-        write_fixture(doc, before[1])
-    assert list(tmp_path.iterdir()) == []
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        for name, path in (("FOLDER", tmp_path), ("FIXTURE", tmp_path / FIXTURE.name), ("PUB", tmp_path / PUB.name)):
+            m.setitem(globals(), name, path)
+        m.setenv(WRITE, "1")
+        m.delenv("CI", raising=False)
+        with pytest.raises(AssertionError, match=r"^the frozen plan is a knight-plan/1 document and is never rewritten as 'knight-plan/2'"):
+            write_fixture(doc, before[1])
+        assert list(tmp_path.iterdir()) == []
     assert (FIXTURE.read_bytes(), PUB.read_bytes()) == before
 
 

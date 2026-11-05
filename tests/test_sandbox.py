@@ -826,6 +826,7 @@ def test_a_selftest_answered_under_the_stand_in_does_not_skip_the_enforcement_te
 @darwin
 def test_the_selftest_fails_closed_when_the_profile_cannot_be_applied(sandbox, monkeypatch, tmp_path):
     naabu = (FIXTURES / "naabu" / "connect-scan.jsonl").read_bytes()
+    real_exec = sandbox.SANDBOX_EXEC
     sandbox._selftest.cache_clear()
     try:
         # The real profile holds on this Mac: a problem here fails this test, it never skips it.
@@ -857,5 +858,6 @@ def test_the_selftest_fails_closed_when_the_profile_cannot_be_applied(sandbox, m
                                    "write", "/bin/echo", "application open"):
                     assert probe_name in text, (probe_name, problems)
     finally:
-        monkeypatch.undo()
+        # Only this test's own patch is put back: the real_sandbox fixture's backend stands until its teardown.
+        monkeypatch.setattr(sandbox, "SANDBOX_EXEC", real_exec)
         sandbox._selftest.cache_clear()
