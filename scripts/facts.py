@@ -461,10 +461,14 @@ def run(fix: bool = False, tag: bool = False) -> list[str]:
 
 
 # The required job that stands for the unit test shards: it needs them, runs whatever they ended in, and its first
-# step fails unless each ended in success. The jobs it needs are not required checks of their own (owner,
-# 2026-11-04: "a final check still called policy, so your GitHub merge protection doesn't change").
+# step fails unless each ended in success and between them they ran at least the floor of tests in FLOOR_FILE. The
+# jobs it needs are not required checks of their own (owner, 2026-11-04: "a final check still called policy, so your
+# GitHub merge protection doesn't change").
 GATE = "policy"
-GATE_STEP_NAME = "Every unit test shard this job needs passed"
+GATE_STEP_NAME = "Every unit test shard this job needs passed, and between them they ran at least the floor of tests"
+# The floor lives in its own file so raising it after adding tests is one edit; the check then prints the gate step
+# that carries the new value, to copy into ci.yml.
+FLOOR_FILE = "scripts/ci-floor.toml"
 # The names the jobs policy needs may take. result_variable maps unit-1, unit_1 and Unit-1 to one variable, so only
 # these names keep one variable per shard, and the gate step reads each shard's result.
 SHARD_NAME = re.compile(r"unit-[1-9][0-9]*")
@@ -496,12 +500,51 @@ def result_variable(job_id: str) -> str:
     return "RESULT_" + re.sub(r"[^A-Z0-9]", "_", job_id.upper())
 
 
-def gate_step(needs: list[str]) -> dict:
-    """The one first step the policy job may have when it needs other jobs. Each line fails the step unless that
-    job's result is exactly success, so failure, cancelled and skipped all fail it."""
+def collected_variable(job_id: str) -> str:
+    """The environment variable the gate step reads one needed job's count of the tests it ran from."""
+    return "COLLECTED_" + result_variable(job_id).removeprefix("RESULT_")
+
+
+def collected_floor() -> int:
+    """The fewest unit tests the shards the policy job needs may run between them, from FLOOR_FILE.
+
+    The file holds one key, `collected`, a whole number above 0, so a typo cannot turn the floor off."""
+    try:
+        text = (ROOT / FLOOR_FILE).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise FactError(f"{FLOOR_FILE}: missing or unreadable: {exc}") from None
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise FactError(f"{FLOOR_FILE}: not TOML these checks can read: {exc}") from None
+    value = data.get("collected")
+    if list(data) != ["collected"] or not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise FactError(f"{FLOOR_FILE}: holds one key, collected, a whole number above 0: the fewest unit tests the"
+                        f" shards the {GATE} job needs may run between them")
+    return value
+
+
+def gate_step(needs: list[str], floor: int | None = None) -> dict:
+    """The one first step the policy job may have when it needs other jobs, with the floor from FLOOR_FILE unless
+    one is given.
+
+    Each result line fails the step unless that job's result is exactly success, so failure, cancelled and skipped all
+    fail it. Each count line fails it unless the job published a whole number of at most nine digits with no leading
+    zero, so an empty, signed or padded output, or one bash arithmetic would read as an expression, fails before the
+    sum. The last line fails it when the shards ran fewer tests than the floor between them, so a module dropped from
+    every shard, a filter in pytest's options or a conftest.py that deselects tests cannot pass unseen."""
+    if floor is None:
+        floor = collected_floor()
     run = "".join(f'test "${result_variable(j)}" = success || {{ echo "{j} ended ${result_variable(j)}, not success"; exit 1; }}\n'
                   for j in needs)
-    return {"name": GATE_STEP_NAME, "env": {result_variable(j): f"${{{{ needs.{j}.result }}}}" for j in needs}, "run": run}
+    run += "".join(f'[[ "${collected_variable(j)}" =~ ^(0|[1-9][0-9]{{0,8}})$ ]] || {{ echo "{j} published no count of'
+                   ' the tests it ran"; exit 1; }\n' for j in needs)
+    run += f"total=$(({' + '.join(collected_variable(j) for j in needs)}))\n"
+    run += (f'test "$total" -ge {floor} || {{ echo "the shards ran $total tests between them, fewer than the floor of'
+            f' {floor} in {FLOOR_FILE}"; exit 1; }}\n')
+    env = {result_variable(j): f"${{{{ needs.{j}.result }}}}" for j in needs}
+    env.update({collected_variable(j): f"${{{{ needs.{j}.outputs.collected }}}}" for j in needs})
+    return {"name": GATE_STEP_NAME, "env": env, "run": run}
 
 
 def gate_errors(ci: dict) -> list[str]:
@@ -509,7 +552,8 @@ def gate_errors(ci: dict) -> list[str]:
 
     A job skipped because a job it needs failed reports a skipped check, and GitHub counts a skipped required check
     as passed, so without `if: always()` a failed shard would let a pull request through. The first step is held to
-    `gate_step` exactly, so no line can be dropped, softened or skipped. The policy job sets only GATE_KEYS and runs on
+    `gate_step` exactly, with the floor FLOOR_FILE holds, so no line can be dropped, softened or skipped and the floor
+    in ci.yml cannot drift from the file. The policy job sets only GATE_KEYS and runs on
     ubuntu-latest, so no container, service or matrix runs the gate step another way, and the workflow's token stays
     contents: read, with no job setting permissions of its own.
     """
@@ -553,10 +597,14 @@ def gate_errors(ci: dict) -> list[str]:
     if job.get("runs-on") != GATE_RUNNER:
         errors.append(f"ci.yml: the {GATE} job runs on {job.get('runs-on')}; it runs on {GATE_RUNNER}, as the shards do")
     steps = job.get("steps") or []
-    want = gate_step(needs)
+    try:
+        want = gate_step(needs)
+    except FactError as exc:
+        return [*errors, str(exc)]
     if not steps or steps[0] != want:
         errors.append(f"ci.yml: the first step of the {GATE} job must be exactly this, so it fails unless every job it"
-                      f" needs ended in success:\n{yaml.safe_dump([want], sort_keys=False, width=200)}")
+                      f" needs ended in success and between them they ran at least the floor of tests in {FLOOR_FILE}:"
+                      f"\n{yaml.safe_dump([want], sort_keys=False, width=200)}")
     return errors
 
 

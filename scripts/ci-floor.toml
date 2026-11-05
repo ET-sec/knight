@@ -1,0 +1,6 @@
+# The fewest unit tests the shards CI's policy job needs may run between them (GA-314). Each shard publishes the
+# count pytest reports, passed, skipped, failed, xfailed and xpassed, and the policy job's first step fails when their
+# sum is lower, so a module left out of every shard or a filter that deselects tests cannot pass unseen.
+# After adding tests, raise this to the new total less about 1 percent, then copy the step
+# `python scripts/facts.py --check` prints into .github/workflows/ci.yml.
+collected = 7970

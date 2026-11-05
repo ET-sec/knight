@@ -33,7 +33,10 @@ for live attacks is held to the same triggers the day it lands.
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
+import subprocess
+import tomllib
 from pathlib import Path
 from types import ModuleType
 
@@ -101,7 +104,8 @@ def test_policy_passes_only_when_every_shard_passed() -> None:
         variable = facts.result_variable(shard)
         assert first["env"][variable] == "${{ needs.%s.result }}" % shard
         assert f'test "${variable}" = success ||' in first["run"]
-    assert first["run"].count("exit 1") == len(SHARDS)
+    # One exit for each shard's result, one for each shard's count, and one for the floor.
+    assert first["run"].count("exit 1") == 2 * len(SHARDS) + 1
 
 
 def _policy(ci: dict, **change: object) -> dict:
@@ -152,6 +156,99 @@ def test_a_gate_step_that_misses_a_shard_or_lets_one_through_fails_the_check() -
     for what, changed in mutants.items():
         errors = facts.gate_errors(_policy(ci, steps=changed))
         assert len(errors) == 1 and "first step" in errors[0], what
+
+
+# The fewest tests the shards may run between them (GA-314): tests/shardcount.py counts what each one ran, each shard
+# publishes it as its collected output, and the policy job's first step sums them.
+FLOOR_FILE = REPO / "scripts" / "ci-floor.toml"
+
+
+def floor() -> int:
+    return tomllib.loads(FLOOR_FILE.read_text(encoding="utf-8"))["collected"]
+
+
+def test_policy_fails_unless_the_shards_ran_the_floor_of_tests_between_them() -> None:
+    ci = workflows.load(CI)
+    facts = facts_module()
+    assert facts.collected_floor() == floor()
+    first = ci["jobs"]["policy"]["steps"][0]
+    for shard in SHARDS:
+        variable = facts.collected_variable(shard)
+        assert first["env"][variable] == "${{ needs.%s.outputs.collected }}" % shard
+        assert f'[[ "${variable}" =~ ' in first["run"]
+    assert "total=$((" + " + ".join(facts.collected_variable(s) for s in SHARDS) + "))" in first["run"]
+    assert f'test "$total" -ge {floor()} ||' in first["run"]
+
+
+def test_a_gate_step_that_loses_the_count_or_the_floor_fails_the_check() -> None:
+    ci = workflows.load(CI)
+    facts = facts_module()
+    steps = ci["jobs"]["policy"]["steps"]
+    first = steps[0]
+    last = facts.collected_variable(SHARDS[2])
+    lines = first["run"].splitlines(keepends=True)
+    counts = [line for line in lines if line.startswith("[[ ")]
+    results_only = {**first, "env": {k: v for k, v in first["env"].items() if k.startswith("RESULT_")},
+                    "run": "".join(line for line in lines if line.startswith("test \"$RESULT_"))}
+    mutants = {
+        "the count missing": results_only,
+        "a shard's count left out of the sum": {**first, "run": first["run"].replace(f" + {last}))", "))")},
+        "a shard's count read from another shard": {**first, "env": {**first["env"], last: "${{ needs.unit-1.outputs.collected }}"}},
+        "a shard's count read from its result": {**first, "env": {**first["env"], last: "${{ needs.unit-3.result }}"}},
+        "a shard's count not checked": {**first, "run": first["run"].replace(counts[1], "")},
+        "an empty count allowed": {**first, "run": first["run"].replace("{0,8})$ ]]", "{0,8})?$ ]]")},
+        "a count of any digits allowed": {**first, "run": first["run"].replace("^(0|[1-9][0-9]{0,8})$", "^[0-9]*$")},
+        "the floor lowered in the step": {**first, "run": first["run"].replace(f"-ge {floor()} ", "-ge 0 ")},
+        "the floor read from elsewhere": {**first, "env": {**first["env"], "FLOOR": "${{ vars.FLOOR }}"},
+                                          "run": first["run"].replace(f"-ge {floor()} ", '-ge "$FLOOR" ')},
+        "the sum compared the other way": {**first, "run": first["run"].replace(" -ge ", " -le ")},
+    }
+    for what, changed in mutants.items():
+        assert changed != first, what
+        errors = facts.gate_errors(_policy(ci, steps=[changed, *steps[1:]]))
+        assert len(errors) == 1 and "first step" in errors[0], what
+
+
+def test_the_floor_is_read_from_its_own_file(tmp_path: Path) -> None:
+    """The gate step's floor is the one in scripts/ci-floor.toml, so a step whose floor differs fails the check."""
+    ci = workflows.load(CI)
+    facts = facts_module()
+    (tmp_path / "scripts").mkdir()
+    facts.ROOT = tmp_path
+    (tmp_path / "scripts" / "ci-floor.toml").write_text(f"collected = {floor()}\n")
+    assert facts.gate_errors(ci) == []
+    (tmp_path / "scripts" / "ci-floor.toml").write_text(f"collected = {floor() + 1}\n")
+    errors = facts.gate_errors(ci)
+    assert len(errors) == 1 and "first step" in errors[0] and f"-ge {floor() + 1} ||" in errors[0]
+    (tmp_path / "scripts" / "ci-floor.toml").unlink()
+    errors = facts.gate_errors(ci)
+    assert len(errors) == 1 and errors[0].startswith("scripts/ci-floor.toml: "), errors
+
+
+def _gate_script(facts: ModuleType, counts: list[str], results: list[str] | None = None) -> int:
+    """The exit status of the gate step's script, run by bash -e as GitHub runs a step, for these shard outputs."""
+    step = facts.gate_step(list(SHARDS), floor=30)
+    env = {"PATH": os.environ.get("PATH", "")}
+    for shard, count, result in zip(SHARDS, counts, results or ["success"] * len(SHARDS), strict=True):
+        env[facts.result_variable(shard)] = result
+        env[facts.collected_variable(shard)] = count
+    assert set(env) - {"PATH"} == set(step["env"])
+    return subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True, timeout=30,
+                          check=False).returncode
+
+
+def test_the_gate_script_passes_only_a_whole_count_at_or_over_the_floor(tmp_path: Path) -> None:
+    facts = facts_module()
+    assert _gate_script(facts, ["10", "10", "10"]) == 0
+    assert _gate_script(facts, ["0", "0", "30"]) == 0
+    assert _gate_script(facts, ["10", "10", "9"]) == 1
+    assert _gate_script(facts, ["10", "10", "10"], ["success", "success", "failure"]) == 1
+    marker = tmp_path / "ran"
+    for bad in ["", " ", "x", "12a", "-5", "+5", "1e3", " 30", "30 ", "30\n", "5\n25", "030", "0x1f", "1" * 10,
+                f"a[$(touch {marker})]", f"$(touch {marker})", "COLLECTED_UNIT_1"]:
+        assert _gate_script(facts, ["10", "10", bad]) == 1, repr(bad)
+        assert _gate_script(facts, [bad, "15", "15"]) == 1, repr(bad)
+    assert not marker.exists()
 
 
 def _gated(ci: dict, facts: ModuleType, needs: list[str], **jobs: object) -> dict:

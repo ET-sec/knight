@@ -55,6 +55,8 @@ def repo(tmp_path, monkeypatch):
     (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.0.1"\n')
     (tmp_path / "p.yaml").write_text("inputs:\n  max_pages: {max: 500}\n")
     (tmp_path / "facts.yaml").write_text(REGISTRY)
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/ci-floor.toml").write_text("collected = 10\n")
     (tmp_path / "docs").mkdir()
     (tmp_path / "docs/maintenance.md").write_text(
         f"# M\n\n{facts.INDEX_START}\n{facts.INDEX_END}\n"
@@ -260,13 +262,19 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Every unit test shard this job needs passed
+      - name: Every unit test shard this job needs passed, and between them they ran at least the floor of tests
         env:
           RESULT_UNIT_1: ${{ needs.unit-1.result }}
           RESULT_UNIT_2: ${{ needs.unit-2.result }}
+          COLLECTED_UNIT_1: ${{ needs.unit-1.outputs.collected }}
+          COLLECTED_UNIT_2: ${{ needs.unit-2.outputs.collected }}
         run: |
           test "$RESULT_UNIT_1" = success || { echo "unit-1 ended $RESULT_UNIT_1, not success"; exit 1; }
           test "$RESULT_UNIT_2" = success || { echo "unit-2 ended $RESULT_UNIT_2, not success"; exit 1; }
+          [[ "$COLLECTED_UNIT_1" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-1 published no count of the tests it ran"; exit 1; }
+          [[ "$COLLECTED_UNIT_2" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-2 published no count of the tests it ran"; exit 1; }
+          total=$((COLLECTED_UNIT_1 + COLLECTED_UNIT_2))
+          test "$total" -ge 10 || { echo "the shards ran $total tests between them, fewer than the floor of 10 in scripts/ci-floor.toml"; exit 1; }
       - run: true
   lab: {}
 """
@@ -310,6 +318,46 @@ def test_the_gate_check_runs_with_the_facts_check(repo):
     ci.write_text(GATED.replace("    if: always()\n", ""))
     errors = facts.run()
     assert len(errors) == 1 and "if: always()" in errors[0]
+
+
+def test_the_gate_steps_floor_comes_from_scripts_ci_floor_toml(repo):
+    """The floor lives in its own file, so raising it is one edit there, and the check then asks for the step that
+    reads the new value; facts.yaml names sources only, and the floor is no fact the docs repeat."""
+    ci = repo / ".github/workflows/ci.yml"
+    ci.write_text(GATED)
+    facts.run(fix=True)
+    assert facts.collected_floor() == 10
+    (repo / "scripts/ci-floor.toml").write_text("# a comment\ncollected = 11\n")
+    assert facts.collected_floor() == 11
+    errors = facts.run()
+    assert len(errors) == 1 and "first step" in errors[0] and "-ge 11 ||" in errors[0]
+    ci.write_text(GATED.replace("-ge 10 ||", "-ge 11 ||").replace("floor of 10 in", "floor of 11 in"))
+    assert facts.run() == []
+
+
+FLOOR_REFUSED = ("scripts/ci-floor.toml: holds one key, collected, a whole number above 0: the fewest unit tests the"
+                 " shards the policy job needs may run between them")
+
+
+@pytest.mark.parametrize("text", ['collected = "7970"\n', "collected = 0\n", "collected = -1\n", "collected = true\n",
+                                  "collected = 79.7\n", "floor = 7970\n", "collected = 7970\nmargin = 80\n", ""],
+                         ids=["string", "zero", "negative", "bool", "float", "other-key", "extra-key", "empty"])
+def test_a_floor_file_that_holds_no_floor_is_refused(repo, text):
+    (repo / ".github/workflows/ci.yml").write_text(GATED)
+    facts.run(fix=True)
+    (repo / "scripts/ci-floor.toml").write_text(text)
+    assert facts.run() == [FLOOR_REFUSED]
+
+
+def test_a_missing_or_unreadable_floor_file_is_refused(repo):
+    (repo / ".github/workflows/ci.yml").write_text(GATED)
+    facts.run(fix=True)
+    (repo / "scripts/ci-floor.toml").write_text("collected = = 1\n")
+    (error,) = facts.run()
+    assert error.startswith("scripts/ci-floor.toml: not TOML these checks can read: ")
+    (repo / "scripts/ci-floor.toml").unlink()
+    (error,) = facts.run()
+    assert error.startswith("scripts/ci-floor.toml: missing or unreadable: ")
 
 
 def test_check_repo_runs_the_facts_check():
@@ -452,8 +500,8 @@ def test_a_new_copy_of_the_resolver_floor_is_found_unmarked():
 def test_a_key_given_twice_in_ci_yml_is_refused(repo, monkeypatch):
     """yaml.safe_load keeps the last of two equal keys, so the count and the gate check could read another job."""
     (repo / ".github/workflows/ci.yml").write_text(GATED + "  lab: {}\n")
-    message = (".github/workflows/ci.yml: line 19: the key lab is given twice in one mapping; GitHub and these checks"
-               " could read different values, so each key appears once")
+    message = (f".github/workflows/ci.yml: line {len(GATED.splitlines()) + 1}: the key lab is given twice in one"
+               " mapping; GitHub and these checks could read different values, so each key appears once")
     with pytest.raises(facts.FactError) as raised:
         facts.count("required_ci_jobs")
     assert str(raised.value) == message
