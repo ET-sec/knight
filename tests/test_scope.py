@@ -529,7 +529,8 @@ def test_signing_with_the_key_file_prints_the_summary(lab, keys, capsys, monkeyp
     monkeypatch.setattr(scope, "sign", lambda *a, **k: scope.signature_path(lab))
     monkeypatch.setattr(cli, "_signer", lambda args: None)
     doc = yaml.safe_load(lab.read_text())
-    doc["scope"]["approvers"] = [{"name": "Example Approver"}]
+    doc["scope"]["approvers"] = [{"name": "Example Approver", "credential_id": "AAAA", "public_key": "AAAA", "alg": -8,
+                                  "rp_id": "localhost", "synced": False}]
     listed = lab.with_name("listed.yaml")
     listed.write_text(yaml.safe_dump(doc))
     assert not any(line.startswith("scope for engagement") for line in _sign_out(listed, keys, capsys))
@@ -701,12 +702,18 @@ def test_an_ipv4_mapped_range_reads_as_its_ipv4_network():
     assert "read as" not in scope.target_lines({"targets": ["::/80"]})[0]
 
 
-# 3A/10 repair: a scope with a malformed field shows no summary and goes to scope.sign as it is. Failed before: the
-# summary iterated `targets: 5` and knight scope sign ended in a TypeError traceback.
+# 3A/10 repair: a scope with a malformed field shows no summary. Failed before: the summary iterated `targets: 5` and
+# knight scope sign ended in a TypeError traceback. Since the review of 2026-11-05 the command refuses it, with the
+# schema's words, before it shows or signs anything.
 def test_a_scope_whose_targets_is_not_a_list_shows_no_summary(lab, keys, capsys):
     _with_targets(lab, 5)
-    assert _sign_out(lab, keys, capsys) == [f"signed {lab}; signature in {scope.signature_path(lab)}"]
-    # scope.sign signs any canonical bytes; the schema check in verify is what refuses the scope.
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and out.err.startswith(f"refuse: {lab} does not match the scope schema: ") and "targets: expected array" in out.err
+    assert not scope.signature_path(lab).exists()
+    # scope.sign, the library path, signs any canonical bytes; the schema check in verify still refuses the scope.
+    scope.sign(lab, keys[0])
     with pytest.raises(scope.ScopeError, match="targets: expected array"):
         scope.verify(lab, keys[1])
     assert scope.target_lines({"targets": 5}) == [] and scope.target_lines({"targets": "10.0.0.1"}) == []
@@ -724,3 +731,33 @@ def test_an_unreadable_pin_prints_no_summary_and_sign_refuses(lab, keys, capsys,
     assert out.out == ""
     assert out.err == f"refuse: the pin for {scope.load(lab)['engagement']} cannot be read\n"
     assert not scope.signature_path(lab).exists()
+
+
+# The operator's key signs scopes and phone callback statements with no domain
+# prefix, so a scope file made of exactly the statement's seven keys would read as a callback record. Failed before:
+# knight scope sign signed such a file and wrote its .sig, and only verify's schema check refused it afterwards.
+def test_scope_sign_refuses_a_file_made_of_the_callback_statements_seven_keys(lab, keys, tmp_path, capsys):
+    from knight import callback
+
+    statement = {
+        "kind": callback.STATEMENT,
+        "engagement": "probe-forge",
+        "summary_sha256": "a" * 64,
+        "letter_sha256": "b" * 64,
+        "authority_check": {"when": "2026-11-05T12:00:00Z", "channel": "voice", "outcome": "confirmed", "personal_sha256": "c" * 64},
+        "operator": "operator",
+        "time": "2026-11-05T12:00:00Z",
+    }
+    assert set(statement) == callback.STATEMENT_KEYS and set(statement["authority_check"]) == callback.SIGNED_FIELDS
+    forged = tmp_path / "forged.yaml"
+    forged.write_text(yaml.safe_dump({"scope": statement}))
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(forged), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err.startswith(f"refuse: {forged} does not match the scope schema: ")
+    assert "missing required field 'targets'" in out.err and "more" in out.err
+    assert not scope.signature_path(forged).exists() and not scope.passkey_path(forged).exists()
+    # A real scope still signs, and its signature verifies.
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 0
+    assert scope.verify(lab, keys[1])["authorization"]["signature_verified"] is True

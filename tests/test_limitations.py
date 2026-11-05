@@ -574,6 +574,22 @@ def test_the_callback_row_says_the_terminal_never_echoes_the_personal_answers() 
     assert "def test_the_terminal_never_echoes_the_personal_answers(" in test
 
 
+def test_the_domain_prefix_row_says_scope_sign_refuses_the_seven_key_file() -> None:
+    """knight scope sign signed a scope file made of the callback statement's seven
+    keys, which the schema refuses only at verify. The row now says the command checks the schema first and refuses
+    such a file, it is closed for the command, and the behavior is tests/test_scope.py
+    test_scope_sign_refuses_a_file_made_of_the_callback_statements_seven_keys. Failed before: the row said it took the
+    operator signing such a file and was not yet scheduled."""
+    gap, effect, closed = _row_with(_gap_rows(), "no domain prefix")
+    for phrase in ("`knight scope sign` refuses such a file", "checks the file against the scope schema before it shows or signs anything",
+                   "with the schema's words", "signs whatever it is given"):
+        assert phrase in effect, f"the domain prefix row does not say {phrase!r}"
+    assert "That takes the operator signing such a file" not in effect
+    assert "not yet scheduled" not in closed and closed.startswith("Closed for `knight scope sign`")
+    test = (ROOT / "tests" / "test_scope.py").read_text()
+    assert "def test_scope_sign_refuses_a_file_made_of_the_callback_statements_seven_keys(" in test
+
+
 def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
     """What exists today names knightd and its four commands, a section says how they behave,
     and a Known gaps row says each thing the pull request leaves open. The closed rows are gone,

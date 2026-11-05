@@ -246,6 +246,15 @@ def _sign(args: argparse.Namespace) -> int:
     # for each address target. It asks nothing and leaves what is signed to scope.sign.
     path = Path(args.scope)
     doc = scope.load(path)
+    # A file the scope schema refuses is not signed, so the command never signs what verify would refuse, such as a
+    # file made of exactly a callback statement's seven keys, which the same key signs with no domain prefix
+    # (LIMITATIONS.md). scope.sign itself still signs what it is given.
+    from knight.schema import check_scope
+
+    problems = check_scope({"scope": scope.unverified(doc)})
+    if problems:
+        listed = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
+        raise scope.ScopeError(f"{path} does not match the scope schema: {listed}")
     try:
         alone = not passkey.approvers(doc) and passkey.pinned(str(doc.get("engagement"))) is None
     except passkey.PasskeyError:
@@ -256,8 +265,8 @@ def _sign(args: argparse.Namespace) -> int:
             lines = [scope.summary(doc), *scope.target_lines(doc)]
             shown = scope.canonical_bytes(doc)
         except (TypeError, AttributeError, ValueError, scope.ScopeError):
-            # A malformed field, such as targets that are not a list, shows nothing. scope.sign gets the file as it
-            # is, and refuses it with its own message or signs it for verify's schema check to refuse.
+            # A field the summary cannot read shows nothing, and scope.sign gets the file as it is. The schema check
+            # above refuses the malformed fields known, such as targets that are not a list.
             shown = None
         else:
             print("\n".join(t(line) for line in lines))
