@@ -178,6 +178,7 @@ jobs:
           tests/test_osint.py
           tests/test_output.py
           tests/test_passkey_signing.py
+          tests/test_queue_rows.py
           tests/test_queuestore.py
           tests/test_reconcile.py
           tests/test_records.py
