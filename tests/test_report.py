@@ -998,6 +998,25 @@ def test_the_tripwire_refuses_a_path_under_a_folder_it_watches(tmp_path):
     assert realknight.under("/etc/knight/anchor.toml", realknight.REAL_ROOTS) and not realknight.under("/etc/knightly", realknight.REAL_ROOTS)
 
 
+def test_the_tripwire_fails_its_block_even_when_the_refusal_was_caught(tmp_path):
+    # Code under test that passes over the error still leaves the hit listed, and the block fails when it ends.
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    with pytest.raises(AssertionError, match=r"reached this machine's real Knight state: \['open "):
+        with realknight.armed((str(watched),)):
+            try:
+                (watched / "f").open("w")
+            except realknight.RealKnightTouched:
+                pass
+    assert list(watched.iterdir()) == []
+    with realknight.armed((str(watched),)):
+        (tmp_path / "elsewhere").write_text("kept\n")
+
+
+def test_the_tripwire_fixture_watches_the_real_roots(real_knight_untouched):
+    assert realknight._armed[-1][0] == realknight.REAL_ROOTS
+
+
 def test_sign_refuses_when_the_pinned_entry_reads_with_another_hash_under_the_lock(real_knight_untouched, home, tmp_path, keys, signed, monkeypatch):
     # The race the write lock closes: after lint passed and the statement was signed, the chain under the lock no
     # longer holds the entry the report is pinned at with the hash the report names. Nothing is written.

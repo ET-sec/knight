@@ -94,10 +94,18 @@ def watching(roots: tuple[str, ...]) -> Iterator[list[str]]:
             _armed[:] = [armed for armed in _armed if armed is not entry]
 
 
+@contextmanager
+def armed(roots: tuple[str, ...]) -> Iterator[None]:
+    """`watching`, failing with AssertionError when the block ends after any refused operation, even one the code
+    under test caught."""
+    with watching(roots) as hits:
+        yield
+    assert hits == [], f"the test reached this machine's real Knight state: {hits}"
+
+
 @pytest.fixture
 def real_knight_untouched() -> Iterator[None]:
     """The test fails when it touches /etc/knight or the real home's .knight. Ask for it first, so it is armed before
     the test's other fixtures are set up."""
-    with watching(REAL_ROOTS) as hits:
+    with armed(REAL_ROOTS):
         yield
-    assert hits == [], f"the test reached this machine's real Knight state: {hits}"
