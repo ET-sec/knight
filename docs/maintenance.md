@@ -139,7 +139,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 
 ## What runs automatically
 
-Every job below is in `.github/workflows/ci.yml`, except the daily tool freshness check, which is in `.github/workflows/tool-freshness.yml` ([tool-freshness.md](tool-freshness.md)), and the workflow guard, which is in `.github/workflows/workflow-guard.yml` ([below](#the-workflow-guard)). `ci.yml` runs on every pull request, once a day on `main` and when a person starts it by hand (`workflow_dispatch`); a merge to `main` starts no run. Every row marked "Every pull request" runs in the daily run and a run by hand too.
+Every job below is in `.github/workflows/ci.yml`, except the daily tool freshness check, which is in `.github/workflows/tool-freshness.yml` ([tool-freshness.md](tool-freshness.md)), and the workflow guard, which is in `.github/workflows/workflow-guard.yml` ([below](#the-workflow-guard)). `ci.yml` runs on every pull request, once a day on `main` and when a person starts it by hand (`workflow_dispatch`); a merge to `main` starts no run. Every row marked "Every pull request" runs in the daily run and a run by hand too. A run by hand is for `main` only: started on a pull request's branch, it runs that branch's own `ci.yml` on the head commit and posts the required checks there, and the workflow guard does not yet tell that run from the pull request's own ([LIMITATIONS.md](../LIMITATIONS.md#known-gaps)).
 
 | When | Check | Job |
 |------|-------|-----|

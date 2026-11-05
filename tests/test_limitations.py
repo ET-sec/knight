@@ -1,5 +1,6 @@
 """LIMITATIONS.md states every residual the design accepts and every critical bypass still open (07 DOC-03, the truth slice)."""
 
+import importlib.util
 import re
 from pathlib import Path
 
@@ -1704,3 +1705,34 @@ def test_the_pages_that_give_the_shard_rule_name_its_pull_request_exception() ->
     docstring = (ROOT / "scripts" / "facts.py").read_text().split('"""', 2)[1]
     ruleset = " ".join(docstring.split("--ruleset", 1)[1].split("scripts/check_repo.py", 1)[0].split())
     assert "on a pull request" in ruleset and "every one was skipped" in ruleset, ruleset
+
+
+def test_known_gaps_names_a_run_of_ci_by_hand_on_a_pull_requests_branch(monkeypatch) -> None:
+    """ci.yml gained `workflow_dispatch`. A run by hand on a pull request's
+    branch runs that branch's own ci.yml on the head commit and posts the required checks' names there, and the
+    workflow guard takes any ci.yml run for a pull request into main, whatever its event. Until the owner rules on the
+    guard change, the docs say a run by hand is for main only and a Known gaps row says what is left open; the row
+    stands while the guard still takes such a run."""
+    gap, effect, closed = _row_with(_gap_rows(), "by hand on a pull request's branch")
+    for phrase in ("`workflow_dispatch`", "that branch's own `ci.yml`", "head commit", "main's rules never judged",
+                   "`policy`, `repo-checks`, `secrets`, `workflow-audit` and `lab`",
+                   "`scripts/guard_checks.py` `_legitimate`", "whatever its event", "write access",
+                   "for `main` only", "docs/maintenance.md"):
+        assert phrase in effect, phrase
+    assert "`pull_request` event" in closed, closed
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    assert "workflow_dispatch" in ci[True]
+    maintenance = (ROOT / "docs" / "maintenance.md").read_text()
+    assert "A run by hand is for `main` only" in maintenance
+    freshness = (ROOT / "docs" / "tool-freshness.md").read_text()
+    assert "by hand on its branch" not in freshness
+    step = next(line for line in freshness.splitlines() if line.startswith("2. **The lab CI.**"))
+    assert "never starts `ci.yml` by hand on the pull request's branch" in step, step
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("guard_checks_for_limitations", ROOT / "scripts/guard_checks.py")
+    assert spec is not None and spec.loader is not None
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    dispatched = {"id": 9001, "path": ".github/workflows/ci.yml", "event": "workflow_dispatch",
+                  "pull_requests": [{"number": 7, "base": {"ref": "main"}}]}
+    assert guard._legitimate("policy", dispatched, 5002, True), "the guard refuses this run now: close the row"
