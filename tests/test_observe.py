@@ -430,3 +430,25 @@ def test_a_pump_record_that_fails_a_check_reads_as_none(tmp_path, monkeypatch):
     other = os.geteuid() + 1
     monkeypatch.setattr(observe.os, "geteuid", lambda: other)
     assert observe.read_pump() is None
+
+
+def test_a_record_whose_time_is_an_integer_too_large_for_a_float_reads_as_none_and_raises_nothing():
+    """json.loads reads an integer of hundreds of digits, and math.isfinite raised
+    OverflowError on one past the largest float, so read_pump, which says it never raises, raised, and so did
+    read() on an in-flight record of that shape. Each now reads it as a record that fails its checks. An integer
+    time is taken only up to 2**53, past which a float no longer holds every integer."""
+    huge = 10**400
+    good = {"v": 1, "reason": observe.PUMP_REASONS[0], "pid": 42, "started": 5}
+    run = paths.private_dir(paths.home() / "run")
+    for started in (huge, -huge, 2**53 + 1):
+        body = json.dumps(dict(good, started=started)).encode()
+        assert len(body) <= observe.MAX_BYTES
+        (run / "pump.json").write_bytes(body)
+        assert observe.read_pump() is None, started
+    (run / "pump.json").write_bytes(json.dumps(dict(good, started=2**53)).encode())
+    assert observe.read_pump() == dict(good, started=2**53)
+    record = {"v": 1, "call_id": CALL, "engagement": "eng-1", "label": LABEL, "since": 5.0, "pid": 42, "started": None}
+    _write(f"{CALL}.json", record, observe.folder())
+    _write(f"{OTHER}.json", dict(record, call_id=OTHER, started=huge), observe.folder())
+    _write(f"{'a' * 32}.json", dict(record, call_id="a" * 32, since=huge), observe.folder())
+    assert observe.read() == observe.Found([record], 2)

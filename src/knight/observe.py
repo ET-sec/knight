@@ -273,7 +273,12 @@ def _read_one(name: str, folder_fd: int) -> dict[str, Any] | None:
 
 
 def _number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """A finite float, or an integer no larger in size than 2**53. json.loads reads an integer of any length up to
+    Python's digit limit, and math.isfinite raises OverflowError on one past the largest float, so an integer is
+    never handed to it."""
+    if type(value) is float:
+        return math.isfinite(value)
+    return type(value) is int and abs(value) <= 2**53
 
 
 def _valid(record: object, call_id: str) -> bool:

@@ -912,3 +912,23 @@ def test_status_names_a_stopped_pump_record_of_another_process_stale_and_a_start
         # A record status cannot read prints nothing, as the switch's record does.
         place_pump(reason="stopped near canary.lab.test")
         assert pump_lines(status(capsys)) == []
+
+
+def test_status_reads_a_pump_or_in_flight_record_with_a_time_too_large_for_a_float_as_none_and_prints_the_rest(
+        capsys):
+    """A pump record or an in-flight record whose start time is an integer of 401 digits
+    passed every check before the time's, and math.isfinite raised OverflowError on it, so knight status died after
+    its knightd line and printed nothing of the dead man's switch or the engagements. Now both read as records that
+    fail their checks, and status prints every line it prints with neither there."""
+    with kf.running() as daemon:
+        assert daemon.pump.alive
+        before = status(capsys)
+        place_pump(started=10**400)
+        call_id = "0123456789abcdef0123456789abcdef"
+        record = {"v": 1, "call_id": call_id, "engagement": ENG, "label": "docker image inspect", "since": 5.0,
+                  "pid": os.getpid(), "started": 10**400}
+        (observe.folder() / f"{call_id}.json").write_bytes(json.dumps(record).encode("ascii"))
+        shown = status(capsys)
+    assert pump_lines(shown) == [] and any(line.startswith("dead man's switch: ") for line in shown.splitlines())
+    assert [line for line in shown.splitlines() if "skipped" not in line] == [
+        line for line in before.splitlines() if "skipped" not in line]
