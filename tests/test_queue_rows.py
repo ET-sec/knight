@@ -7,7 +7,8 @@ The check reads every Python file under tests/ and finds each `Row(...)`, and ea
 by position or from a mapping is flagged too, since the check cannot see its payload, and so is a `replace` given any
 `**` mapping. Rows handed straight to the scheduler keep their plaintext, since the pump hands the scheduler plaintext
 in memory: every row the files in SCHEDULER_FILES build, and the rows of the tests in SCHEDULER_TESTS. A test in
-DELIBERATE builds such a row on purpose, for the reason it names, and is passed over by name.
+DELIBERATE builds such a row on purpose, for the reason it names, and is passed over by name. A test in NOT_ROWS
+copies another dataclass with `replace` and a `**` mapping, and is passed over by name for what it copies.
 """
 
 from __future__ import annotations
@@ -46,6 +47,16 @@ DELIBERATE = {
     },
 }
 
+
+# Tests whose `replace(...)` with a `**` mapping copies a dataclass that is not a queue row, by file and name, each with
+# what it copies. Each must still make such a call.
+NOT_ROWS = {
+    "test_rules_hashing.py": {
+        "test_register_refuses_code_from_a_module_the_set_does_not_declare": "it copies the web-1 rule set from rules.get",
+        "test_register_refuses_a_set_that_differs_from_its_own_modules_entry":
+            "it copies the web-1 rule set from rules.get",
+    },
+}
 
 def _name(func: ast.expr) -> str | None:
     if isinstance(func, ast.Name):
@@ -93,8 +104,10 @@ def hand_built(source: str, exempt: frozenset[str] = frozenset()) -> list[int]:
 
 
 def exempt(name: str) -> frozenset[str]:
-    """The tests of file `name` the check passes over: those whose rows go to the scheduler, and the deliberate ones."""
-    return SCHEDULER_TESTS.get(name, frozenset()) | frozenset(DELIBERATE.get(name, {}))
+    """The tests of file `name` the check passes over: those whose rows go to the scheduler, the deliberate ones, and
+    those that copy another dataclass."""
+    return (SCHEDULER_TESTS.get(name, frozenset()) | frozenset(DELIBERATE.get(name, {}))
+            | frozenset(NOT_ROWS.get(name, {})))
 
 
 def test_queued_documents_are_built_through_the_one_helper() -> None:
@@ -108,7 +121,7 @@ def test_queued_documents_are_built_through_the_one_helper() -> None:
     assert found == [], "build each queued call document with queue_rows.document: " + ", ".join(found)
     # Each exemption still names a file there, and each exempt test still builds a row, so none outlives its reason.
     assert all((TESTS / name).is_file() for name in SCHEDULER_FILES)
-    for name in sorted({*SCHEDULER_TESTS, *DELIBERATE}):
+    for name in sorted({*SCHEDULER_TESTS, *DELIBERATE, *NOT_ROWS}):
         source = (TESTS / name).read_text(encoding="utf-8")
         every = hand_built(source)
         defined = {n.name: n for n in _units(source) if isinstance(n, ast.FunctionDef)}
@@ -116,7 +129,7 @@ def test_queued_documents_are_built_through_the_one_helper() -> None:
             assert test in defined, f"tests/{name} has no {test}"
             body = range(defined[test].lineno, (defined[test].end_lineno or 0) + 1)
             assert any(n in body for n in every), f"tests/{name} {test} builds no row by hand"
-    assert all(why for reasons in DELIBERATE.values() for why in reasons.values())
+    assert all(why for table in (DELIBERATE, NOT_ROWS) for reasons in table.values() for why in reasons.values())
 
 
 def test_the_check_flags_a_document_built_by_hand() -> None:
