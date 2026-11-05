@@ -1095,9 +1095,15 @@ def test_limitations_says_what_close_purges_from_the_queue() -> None:
     rows = _gap_rows()
     assert not [row for row in rows if "does not purge `queue.db`" in row[0]]
     gap, effect, closed = _row_with(rows, "Close purges the queue rows and leaves knightd's other files")
-    for phrase in ("pause flag", "lane flag", "scheduler journal", "`run/knightd.log`", "hung", "leased or started",
+    for phrase in ("pause flag", "lane flag", "scheduler journal", "`run/knightd.log`", "leased or started",
                    "`knight engagement close` again"):
         assert phrase in effect, phrase
+    # Only the rows the running knightd holds are a step by hand; one that does not answer fails the
+    # row, and close run again after stopping it finishes.
+    for phrase in ("close names those rows as a step by hand", "fails the queue rows row, so close exits 1",
+                   "running `knight engagement close` again after stopping that `knightd` purges what is left"):
+        assert phrase in effect, phrase
+    assert "close names either as a step by hand" not in effect
     assert closed
 
 
