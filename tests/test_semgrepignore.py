@@ -3,12 +3,15 @@ exits 0: one listing Semgrep's defaults took src/ from 88 files scanned to 0.
 scripts/check_repo.py `check_semgrepignore` refuses a tracked one, matched by name without case, and the policy job's
 Semgrep step fails before its scan when find sees one at scan time, tracked or not, as the zizmor config file is
 refused in the workflow-audit job.
+Another test runs the step on the real tree and pins what it scans: every tracked Python file but the planted
+cases and tests/, which Semgrep's built-in ignore list leaves out.
 
 The step tests run Semgrep, found as tests/test_semgrep.py finds it: they skip without it and fail under CI.
 """
 
 import argparse
 import importlib.util
+import json
 import shlex
 import shutil
 import subprocess
@@ -24,6 +27,8 @@ REFUSED = ("{}: a .semgrepignore file, which takes files out of the policy job's
            " exits 0; none is kept in the tree")
 GUARD_SAYS = "no scan runs while a .semgrepignore file is in the tree"
 SHELL_CALL = 'import subprocess\n\nsubprocess.run("id", shell=True, timeout=5, check=False)\n'
+# The top folders and files the policy scan reads, as the Semgrep bullet in docs/maintenance.md names them.
+SCANNED_TOP = {"crawler", "evals", "lab", "osint", "replay", "scripts", "setup.py", "src", "zap"}
 
 
 def _module(root: Path):
@@ -139,6 +144,27 @@ def test_a_planted_semgrepignore_fails_the_step(tmp_path, name, text, track):
     run = step(root, tmp_path)
     assert run.returncode != 0, run.stdout + run.stderr
     assert GUARD_SAYS in run.stderr and f"./{name}" in run.stderr, run.stderr
+
+
+@needs_semgrep
+def test_the_step_scans_every_python_file_but_the_tests_and_the_planted_cases(tmp_path):
+    # docs/maintenance.md names what the scan reads: every tracked Python file but tests/, which Semgrep's built-in
+    # ignore list leaves out, and the planted cases the step excludes, so today the folders in SCANNED_TOP. The step
+    # itself runs on the real tree, so a flag added to its scan line that drops a folder fails here, as does a
+    # Semgrep that stops leaving tests/ out or a new folder of Python the docs do not name.
+    (tmp_path / "runner").mkdir()
+    run = step(REPO, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    scanned = set(json.loads((tmp_path / "runner" / "semgrep.json").read_text(encoding="utf-8"))["paths"]["scanned"])
+    sys.path.insert(0, str(REPO / "scripts"))
+    import tracked
+
+    python = [n for n in tracked.files(REPO) if n.endswith(".py")]
+    wanted = {n for n in python if not n.startswith(("tests/", "scripts/semgrep/"))}
+    assert len(wanted) > 100 and not wanted - scanned, sorted(wanted - scanned)
+    assert any(n.startswith("tests/") for n in python)
+    assert not {n for n in scanned if n.startswith(("tests/", "scripts/semgrep/"))}
+    assert {n.split("/")[0] for n in scanned} == SCANNED_TOP, "update the Semgrep bullet in docs/maintenance.md too"
 
 
 @needs_semgrep
