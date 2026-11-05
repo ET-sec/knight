@@ -796,13 +796,13 @@ def plaintext_under_the_home(canary: bytes) -> tuple[set[str], list[str]]:
 
 
 @pytest.mark.usefixtures("short_home")
-def test_a_call_the_pump_runs_leaves_no_plaintext_under_the_home(tmp_path, monkeypatch):
+def test_a_call_the_pump_runs_leaves_no_plaintext_under_the_home(tmp_path, monkeypatch, capfd):
     """The canary above sees the call only while it waits. Here the engagement is
     continued, the pump opens the call document and hands it to the dispatcher, whose runner (`run.execute`, stubbed
     so no Docker is reached) notes what it was handed and answers done. No file under the home holds a byte of the
     call's target, inputs or subject, neither while knightd still runs with the queue's write-ahead log open nor once
     it is stopped: queue.db and its log, the scheduler's journal, run/knightd.log, every chain and every run folder
-    file. It passed on the code it was written against: it guards the pump's path, which already wrote no plaintext."""
+    file. Nor does anything knightd writes to its standard output or error. It passed on the code it was written against: it guards the pump's path, which already wrote no plaintext."""
     signed = kf.signed_scope(tmp_path)
     doc = {**kf.calls(1)[0], "target": f"{CANARY}-target.lab.test", "inputs": {"note": f"{CANARY}-input"},
            "subject": f"{CANARY}-subject"}
@@ -836,6 +836,8 @@ def test_a_call_the_pump_runs_leaves_no_plaintext_under_the_home(tmp_path, monke
     assert "queue/queue.db" in names and "audit/lab-001.jsonl" in names, sorted(names)
     assert any(n.startswith("queue/sched/") for n in names), sorted(names)
     assert held == [], f"plaintext of the call under the home after knightd stopped: {held}"
+    out, err = capfd.readouterr()
+    assert CANARY not in out and CANARY not in err, "knightd wrote plaintext of the call to its output"
     (row,) = stored()
     assert (row.call_id, row.state, row.payload) == (found["admitted"][0], "done", None)
 
