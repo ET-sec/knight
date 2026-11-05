@@ -36,7 +36,7 @@ PYTHONPATH=src python -m pytest -q
 python3 scripts/check_repo.py
 ruff check .
 mypy
-semgrep --test --metrics=off scripts/semgrep/ && test -z "$(find . -iname .semgrepignore)" && semgrep scan --metrics=off --error --disable-nosem --max-target-bytes=0 --json-output /tmp/semgrep.json --config scripts/semgrep/knight.yml --exclude scripts/semgrep . && python3 scripts/semgrep_clean.py /tmp/semgrep.json
+semgrep --test --metrics=off scripts/semgrep/ && test -z "$(find . -path ./.git -prune -o -iname .semgrepignore -print)" && semgrep scan --metrics=off --error --disable-nosem --max-target-bytes=0 --json-output /tmp/semgrep.json --config scripts/semgrep/knight.yml --exclude scripts/semgrep . && python3 scripts/semgrep_clean.py /tmp/semgrep.json
 gitleaks git . --redact --no-banner --config .gitleaks.toml
 ```
 

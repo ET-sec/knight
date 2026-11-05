@@ -176,3 +176,27 @@ def test_a_semgrepignore_named_in_another_case_fails_the_step(tmp_path):
     run = step(root, tmp_path)
     assert run.returncode != 0, run.stdout + run.stderr
     assert GUARD_SAYS in run.stderr and "./.SemgrepIgnore" in run.stderr, run.stderr
+
+
+@needs_semgrep
+@pytest.mark.parametrize("name", [".git/.semgrepignore", ".git/info/.semgrepignore"])
+def test_a_semgrepignore_inside_git_leaves_the_step_to_its_scan(tmp_path, name):
+    # Failed before its fix: find read .git/ too, so a stray file there failed the step for nothing. Semgrep does not
+    # read it, as the scan here still reports the planted call, so the guard skips .git/ and the scan runs.
+    root = tree(tmp_path, SHELL_CALL)
+    plant(root, name, track=False)
+    run = step(root, tmp_path)
+    assert GUARD_SAYS not in run.stderr, run.stderr
+    assert run.returncode != 0 and "knight.subprocess-shell" in run.stdout + run.stderr, run.stdout + run.stderr
+
+
+@needs_semgrep
+@pytest.mark.parametrize("name", [".github/.semgrepignore", ".gitx/.semgrepignore", "src/.git/.semgrepignore"])
+def test_a_semgrepignore_beside_git_still_fails_the_step(tmp_path, name):
+    # The guard leaves out the top .git folder only, so a folder whose name starts .git, or a .git folder further down,
+    # is still searched.
+    root = tree(tmp_path, 'import subprocess\n\nsubprocess.run(["id"], timeout=5, check=False)\n')
+    plant(root, name, track=False)
+    run = step(root, tmp_path)
+    assert run.returncode != 0, run.stdout + run.stderr
+    assert GUARD_SAYS in run.stderr and f"./{name}" in run.stderr, run.stderr

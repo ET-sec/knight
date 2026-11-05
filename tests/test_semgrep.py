@@ -21,9 +21,10 @@ SEMGREP = os.environ.get("KNIGHT_SEMGREP") or shutil.which("semgrep")
 SCAN_SECONDS = 300
 # The line before each policy scan, word for word: a .semgrepignore file in any folder, tracked or not, takes files out
 # of the scan and it still exits 0, so the step fails before the scan when find sees one.
-SEMGREPIGNORE_GUARD = ('found="$(find . -iname .semgrepignore)" && test -z "$found" || { echo "semgrep: no scan runs'
-                       ' while a .semgrepignore file is in the tree, since it takes files out of the scan: $found" >&2;'
-                       ' exit 1; }')
+# find skips the top .git folder, which Semgrep does not read, so a stray file there does not fail the step.
+SEMGREPIGNORE_GUARD = ('found="$(find . -path ./.git -prune -o -iname .semgrepignore -print)" && test -z "$found" ||'
+                       ' { echo "semgrep: no scan runs while a .semgrepignore file is in the tree, since it takes files'
+                       ' out of the scan: $found" >&2; exit 1; }')
 
 needs_semgrep = pytest.mark.skipif(SEMGREP is None and "CI" not in os.environ,
                                    reason="semgrep not installed; set KNIGHT_SEMGREP or put it on the path")
