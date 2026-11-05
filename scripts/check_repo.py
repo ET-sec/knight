@@ -1827,8 +1827,10 @@ def _starts_with_a_log(node: ast.AST) -> bool:
 
 
 # The folders under $KNIGHT_HOME that hold records, evidence, loot, reports and plans; only src/knight/records.py names
-# them (loot in 1.1b, reports in M3, the per-engagement folder and its keys in 2.1, plans in 2.2).
-EVIDENCE_FOLDERS = frozenset({"evidence", "runs", "osint", "records", "raw", "loot", "reports", "engagements", "keys", "plans"})
+# them (loot in 1.1b, reports in M3, the per-engagement folder and its keys in 2.1, plans in 2.2, each
+# source's sealed application programming interface (API) key in GA-297).
+EVIDENCE_FOLDERS = frozenset({"evidence", "runs", "osint", "records", "raw", "loot", "reports", "engagements", "keys", "plans",
+                              "toolkeys"})
 RECORDS_MODULE = "src/knight/records.py"
 
 

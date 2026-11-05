@@ -767,7 +767,7 @@ def test_payload_read_fails_closed_without_the_key(how):
 def test_the_payload_key_is_derived_and_is_never_the_name_key():
     card = sealed.key(ENGAGEMENT)
     other = sealed.key(OTHER)
-    assert records.KEY_LABELS == ("queue-payload",)
+    assert records.KEY_LABELS == ("queue-payload", "tool-key")
     key = records._queue_key(card, "queue-payload")
     assert len(key) == 32 and key == hkdf(card.name_key, ENGAGEMENT, "queue-payload")
     assert key not in (card.name_key, card.token_key, card.loot_key, card.x25519)
@@ -810,3 +810,227 @@ def test_the_dedup_key_is_an_hmac_of_its_identity():
     assert records.queue_alias(card, canonical.decode()) != key
     with pytest.raises(records.RecordError, match="is not a JSON object"):
         records.queue_dedup(card, ["plan", "rank"])  # type: ignore[arg-type]
+
+
+# A source's application programming interface (API) key is sealed under a tool key
+# the writer card derives, bound to its engagement, source and key id, and kept in the engagement's toolkeys folder.
+# Each test below failed before it: records.py had no seal_tool_key, open_tool_key, write_tool_key, tool_key_id,
+# remove_tool_key, check_key or toolkeys_dir.
+
+TOOL_CANARY = b"KNIGHTTOOLKEYCANARY7c3e9a41"
+SOURCE = "censys"
+KEY_ID = "0123456789abcdef"
+
+
+def tool_aad(engagement: str, source: str, key_id: str) -> bytes:
+    return b"".join(part.encode() + b"\x00" for part in ("knight/tool-key", engagement, source, key_id))
+
+
+def tool_key_file(engagement: str = ENGAGEMENT, source: str = SOURCE) -> Path:
+    return records.toolkeys_dir(engagement) / f"{source}.key"
+
+
+def test_a_tool_key_opens_only_for_its_engagement_source_and_key_id():
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    card, other = sealed.key(ENGAGEMENT), sealed.key(OTHER)
+    blob = records.seal_tool_key(card, SOURCE, KEY_ID, TOOL_CANARY)
+    start = len(records.TOOL_KEY_PREFIX)
+    key = hkdf(card.name_key, ENGAGEMENT, "tool-key")
+    # The associated data is the label, the engagement, the source and the key id, each ended by a zero byte.
+    assert AESGCM(key).decrypt(blob[start:start + 12], blob[start + 12:], tool_aad(ENGAGEMENT, SOURCE, KEY_ID)) == TOOL_CANARY
+    for aad in (tool_aad(ENGAGEMENT, "shodan", KEY_ID), tool_aad(ENGAGEMENT, SOURCE, "f" * 16),
+                tool_aad(OTHER, SOURCE, KEY_ID)):
+        with pytest.raises(InvalidTag):
+            AESGCM(key).decrypt(blob[start:start + 12], blob[start + 12:], aad)
+    with pytest.raises(InvalidTag):
+        AESGCM(hkdf(other.name_key, OTHER, "tool-key")).decrypt(blob[start:start + 12], blob[start + 12:],
+                                                                 tool_aad(OTHER, SOURCE, KEY_ID))
+    # Through the folder: the key written for the source opens as the same bytes under the id it was given.
+    key_id = records.write_tool_key(ENGAGEMENT, SOURCE, TOOL_CANARY)
+    opened_id, opened = records.open_tool_key(ENGAGEMENT, SOURCE)
+    assert opened_id == key_id and isinstance(opened, bytearray) and bytes(opened) == TOOL_CANARY
+    assert tool_key_file().parent == records.engagement_dir(ENGAGEMENT) / "toolkeys"
+    # A source or a key id that cannot name a file or a header part is refused, sealing and writing.
+    for source, key_id in (("Censys", KEY_ID), ("../censys", KEY_ID), ("", KEY_ID), ("c" * 65, KEY_ID),
+                           (SOURCE, KEY_ID.upper()), (SOURCE, KEY_ID[:15]), (SOURCE, KEY_ID + "0")):
+        with pytest.raises(records.RecordError, match=ENGAGEMENT):
+            records.seal_tool_key(card, source, key_id, TOOL_CANARY)
+    with pytest.raises(records.RecordError, match="cannot name a tool key"):
+        records.write_tool_key(ENGAGEMENT, "../censys", TOOL_CANARY)
+
+
+def test_a_sealed_tool_key_holds_none_of_its_plaintext():
+    card = sealed.key(ENGAGEMENT)
+    first, second = (records.seal_tool_key(card, SOURCE, KEY_ID, TOOL_CANARY) for _ in range(2))
+    assert records.TOOL_KEY_PREFIX == b"KNTK\x01" and records.TOOL_KEY_PREFIX != queuestore.SEALED_PREFIX
+    start = len(records.TOOL_KEY_PREFIX)
+    # A random nonce each time; each blob is the prefix, the nonce, the ciphertext and its 16-byte tag.
+    assert first[start:start + 12] != second[start:start + 12] and first != second
+    for blob in (first, second):
+        assert blob.startswith(records.TOOL_KEY_PREFIX) and len(blob) == start + 12 + len(TOOL_CANARY) + 16
+        assert TOOL_CANARY not in blob and ENGAGEMENT.encode() not in blob and SOURCE.encode() not in blob
+    # On disk: owner-only, the key id in clear before the sealed blob, and nothing of the key.
+    key_id = records.write_tool_key(ENGAGEMENT, SOURCE, TOOL_CANARY)
+    path = tool_key_file()
+    raw = path.read_bytes()
+    assert raw.startswith(key_id.encode() + b"\n" + records.TOOL_KEY_PREFIX)
+    assert TOOL_CANARY not in raw and TOOL_CANARY.hex().encode() not in raw
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert [p.name for p in path.parent.iterdir()] == [f"{SOURCE}.key"]
+    # Nowhere else under the home holds it either.
+    for item in records.home().rglob("*"):
+        if item.is_file():
+            assert TOOL_CANARY not in item.read_bytes(), item
+
+
+@pytest.mark.parametrize("change", ["moved source", "moved engagement", "changed id", "prefix", "nonce", "ciphertext",
+                                    "tag", "short", "unsealed", "empty", "no id", "missing", "symbolic link"])
+def test_open_tool_key_refuses_a_moved_changed_short_or_unsealed_file(change, tmp_path):
+    sealed.key(ENGAGEMENT)
+    sealed.key(OTHER)
+    key_id = records.write_tool_key(ENGAGEMENT, SOURCE, TOOL_CANARY)
+    path = tool_key_file()
+    raw = bytearray(path.read_bytes())
+    engagement, source = ENGAGEMENT, SOURCE
+    start = len(KEY_ID) + 1 + len(records.TOOL_KEY_PREFIX)
+    at = {"prefix": len(KEY_ID) + 1, "nonce": start + 3, "ciphertext": start + 12 + 4, "tag": len(raw) - 1}
+    target = path
+    if change == "moved source":
+        source, target, why = "shodan", tool_key_file(source="shodan"), "does not open under its tool key"
+    elif change == "moved engagement":
+        records.write_tool_key(OTHER, SOURCE, b"KNIGHTOTHERKEY0000000000")
+        engagement, target, why = OTHER, tool_key_file(OTHER), "does not open under its tool key"
+    elif change == "changed id":
+        raw[:16] = ("f" * 16 if key_id != "f" * 16 else "e" * 16).encode()
+        why = "does not open under its tool key"
+    elif change in at:
+        raw[at[change]] ^= 0x01
+        why = "is not sealed" if change == "prefix" else "does not open under its tool key"
+    elif change == "short":
+        raw, why = raw[:start + 12 + 15], "is too short to be sealed"
+    elif change == "unsealed":
+        raw, why = bytearray(key_id.encode() + b"\n" + TOOL_CANARY), "is not sealed"
+    elif change == "empty":
+        raw, why = bytearray(), "is not a sealed tool key file"
+    elif change == "no id":
+        raw, why = raw[len(KEY_ID) + 1:], "is not a sealed tool key file"
+    elif change == "missing":
+        path.unlink()
+        why = "has no API key stored"
+    else:
+        elsewhere = tmp_path / "planted.key"
+        elsewhere.write_bytes(bytes(raw))
+        path.unlink()
+        path.symlink_to(elsewhere)
+        why = "is a symbolic link or cannot be read"
+    if change not in ("missing", "symbolic link"):
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target.write_bytes(bytes(raw))
+    with pytest.raises(records.RecordError, match=why) as refused:
+        records.open_tool_key(engagement, source)
+    message = str(refused.value)
+    assert repr(engagement) in message and repr(source) in message
+    assert TOOL_CANARY.decode() not in message and "KNIGHTOTHERKEY" not in message
+
+
+@pytest.mark.parametrize("key, why", [
+    (b"", "is empty"),
+    (b"k" * 15, "shorter than 16 bytes"),
+    (b"k" * 4097, "longer than 4096 bytes"),
+    (TOOL_CANARY + b" more", "outside printable ASCII"),
+    (TOOL_CANARY + b"\r\nX-Injected: 1", "outside printable ASCII"),
+    (TOOL_CANARY + b"\n", "outside printable ASCII"),
+    (TOOL_CANARY + b"\x00", "outside printable ASCII"),
+    (TOOL_CANARY + b"\t", "outside printable ASCII"),
+    (TOOL_CANARY + b"\x7f", "outside printable ASCII"),
+    (TOOL_CANARY + "é".encode(), "outside printable ASCII"),
+], ids=["empty", "short", "over-the-cap", "space", "crlf", "line-feed", "zero-byte", "tab", "delete", "non-ascii"])
+def test_a_key_with_a_space_control_character_or_over_the_cap_is_refused(key, why):
+    card = sealed.key(ENGAGEMENT)
+    assert (records.TOOL_KEY_MIN, records.TOOL_KEY_MAX) == (16, 4096)
+    with pytest.raises(records.RecordError, match=why) as refused:
+        records.check_key(key)
+    assert TOOL_CANARY.decode() not in str(refused.value)
+    with pytest.raises(records.RecordError, match=why):
+        records.seal_tool_key(card, SOURCE, KEY_ID, key)
+    with pytest.raises(records.RecordError, match=why) as refused:
+        records.write_tool_key(ENGAGEMENT, SOURCE, key)
+    message = str(refused.value)
+    assert repr(ENGAGEMENT) in message and repr(SOURCE) in message and TOOL_CANARY.decode() not in message
+    assert not records.toolkeys_dir(ENGAGEMENT).exists() or not any(records.toolkeys_dir(ENGAGEMENT).iterdir())
+    # The bounds themselves and every printable byte are kept.
+    for fine in (b"k" * 16, b"k" * 4096, bytes(range(0x21, 0x7F))):
+        records.check_key(fine)
+        records.check_key(bytearray(fine))
+
+
+def test_the_tool_key_is_derived_apart_from_the_payload_key_and_the_name_key():
+    card = sealed.key(ENGAGEMENT)
+    assert records.TOOL_KEY == "tool-key" and records.KEY_LABELS == ("queue-payload", "tool-key")
+    key = records._queue_key(card, records.TOOL_KEY)
+    assert len(key) == 32 and key == hkdf(card.name_key, ENGAGEMENT, "tool-key")
+    assert key != records._queue_key(card, records.QUEUE_PAYLOAD)
+    assert key not in (card.name_key, card.token_key, card.loot_key, card.x25519)
+    # A sealed tool key never opens as a queued call document, nor a queued document as a tool key, and a tool key is
+    # never sealed to the evidence public key.
+    blob = records.seal_tool_key(card, SOURCE, KEY_ID, TOOL_CANARY)
+    with pytest.raises(records.RecordError, match="is not sealed"):
+        records.open_payload(card, CALL_ID, blob)
+    payload = records.seal_payload(card, CALL_ID, call_document())
+    path = tool_key_file()
+    path.parent.mkdir(mode=0o700, parents=True)
+    path.write_bytes(KEY_ID.encode() + b"\n" + records.TOOL_KEY_PREFIX + payload[len(queuestore.SEALED_PREFIX):])
+    with pytest.raises(records.RecordError, match="does not open under its tool key"):
+        records.open_tool_key(ENGAGEMENT, SOURCE)
+    with pytest.raises(evidence.EvidenceError):
+        evidence._read_header(blob)
+
+
+def test_a_closed_engagements_tool_key_is_refused():
+    sealed.key(ENGAGEMENT)
+    records.write_tool_key(ENGAGEMENT, SOURCE, TOOL_CANARY)
+    marker = audit.closed_path(ENGAGEMENT)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("closed\n")
+    before = tool_key_file().read_bytes()
+    for refused_by in (lambda: records.open_tool_key(ENGAGEMENT, SOURCE),
+                       lambda: records.write_tool_key(ENGAGEMENT, SOURCE, b"KNIGHTREPLACEMENTKEY0000")):
+        with pytest.raises(records.RecordError, match="is closed") as refused:
+            refused_by()
+        message = str(refused.value)
+        assert repr(ENGAGEMENT) in message and repr(SOURCE) in message and TOOL_CANARY.decode() not in message
+    assert tool_key_file().read_bytes() == before
+
+
+def test_a_key_id_is_random_and_reads_without_opening_the_key(monkeypatch):
+    sealed.key(ENGAGEMENT)
+    assert records.tool_key_id(ENGAGEMENT, SOURCE) is None
+    first = records.write_tool_key(ENGAGEMENT, SOURCE, TOOL_CANARY)
+    second = records.write_tool_key(ENGAGEMENT, SOURCE, b"KNIGHTSECONDKEY000000000")
+    assert records.KEY_ID.fullmatch(first) and records.KEY_ID.fullmatch(second) and first != second
+    # The second key replaced the first in place: one file, no temporary name left, and it opens as the second key.
+    assert [p.name for p in records.toolkeys_dir(ENGAGEMENT).iterdir()] == [f"{SOURCE}.key"]
+    assert records.open_tool_key(ENGAGEMENT, SOURCE) == (second, bytearray(b"KNIGHTSECONDKEY000000000"))
+    # The id reads with no card, no key derived and nothing decrypted.
+    (records.keys_dir(ENGAGEMENT) / keystore.CARD).unlink()
+    keystore.forget()
+
+    def never(*_args, **_kwargs):
+        raise AssertionError("reading a key id opened the key")
+
+    monkeypatch.setattr(records, "_queue_key", never)
+    monkeypatch.setattr(records, "queue_card", never)
+    assert records.tool_key_id(ENGAGEMENT, SOURCE) == second
+    assert records.tool_key_id(ENGAGEMENT, "shodan") is None
+    # A file whose clear id is not a key id is refused when the id is read, naming the engagement and the source.
+    tool_key_file().write_bytes(b"not-a-key-id\n" + records.TOOL_KEY_PREFIX)
+    with pytest.raises(records.RecordError, match="is not a sealed tool key file") as refused:
+        records.tool_key_id(ENGAGEMENT, SOURCE)
+    assert repr(ENGAGEMENT) in str(refused.value) and repr(SOURCE) in str(refused.value)
+    # remove_tool_key takes the file away; a second removal finds nothing to remove.
+    records.remove_tool_key(ENGAGEMENT, SOURCE)
+    assert records.tool_key_id(ENGAGEMENT, SOURCE) is None and not tool_key_file().exists()
+    with pytest.raises(records.RecordError, match="has no API key stored"):
+        records.remove_tool_key(ENGAGEMENT, SOURCE)

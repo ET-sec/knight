@@ -177,3 +177,21 @@ def test_a_module_that_names_the_plans_folder_fails(tmp_path):
     )
     errors = checked(tmp_path, {"src/knight/stray.py": body, "src/knight/records.py": body})
     assert errors == [f"src/knight/stray.py:{line}: {WHY}" for line in (5, 6, 7)]
+
+
+# --- A source's sealed API key lives in the engagement's toolkeys folder, which only records.py names -----
+# Failed before its fix: EVIDENCE_FOLDERS did not name toolkeys, so a module could build a path to a sealed tool key.
+
+
+def test_a_path_into_toolkeys_outside_records_is_flagged(tmp_path):
+    body = (
+        "import os\n"
+        "from pathlib import Path\n"
+        "\n"
+        "home = Path('h')\n"
+        "a = home / 'toolkeys' / 'censys.key'\n"
+        "b = home.joinpath('toolkeys', 'censys.key')\n"
+        "c = os.path.join(home, 'toolkeys')\n"
+    )
+    errors = checked(tmp_path, {"src/knight/stray.py": body, "src/knight/records.py": body})
+    assert errors == [f"src/knight/stray.py:{line}: {WHY}" for line in (5, 6, 7)]

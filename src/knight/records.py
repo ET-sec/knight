@@ -8,7 +8,9 @@ object per output under a name keyed by the engagement's name key),
 `runs/<run_id>/` (sealed run records), `osint/`, with `records/` (sealed
 facts records) and `raw/` (sealed raw replies, under keyed names), and
 `loot/` (the secrets loot.py moved out of run records, one sealed object per
-handle under a keyed name), and `plans/` (sealed plan files). One folder stays outside it:
+handle under a keyed name), `plans/` (sealed plan files), and `toolkeys/`
+(each source's sealed application programming interface (API) key, one file
+per source). One folder stays outside it:
 `reports/<engagement>/` (the reports `knight report render` wrote).
 
 Writers hold only the engagement's writer card (keystore.writer_card), so a
@@ -18,21 +20,30 @@ has no key; a run and a lookup ask keystore.ensure for one before their first
 entry. Every writer returns the SHA-256 of the plaintext, so `evidence_sha256`,
 `record` and `record_sha256` in the chain keep their meaning.
 
-A call document waiting in queue.db is the one thing sealed another way, in its
-own section after the writers: `seal_payload` seals it with AES-GCM under a
+A call document waiting in queue.db and a source's API key are the two things
+sealed another way, each in its own section after the writers: `seal_payload` seals it with AES-GCM under a
 payload key HKDF derives from the writer card's name key (`_queue_key`, under a
 label in `KEY_LABELS`), with a random nonce and associated data that binds the
 engagement and the call id, and `open_payload` opens it, so whoever holds the
 card opens it and nothing is unwrapped. `queue_card` reads that card through
 keystore.writer_card and refuses a closed engagement. A row's target alias and
 dedup key are keyed names under the name key (`queue_alias`, `queue_dedup`).
+A source's API key, which a call's broker adds to the requests it forwards, is
+sealed the same way under a tool key derived under its own label (`TOOL_KEY`),
+with associated data that binds the engagement, the source and a random key id
+(`seal_tool_key`). `write_tool_key` keeps it as `toolkeys/<source>.key`, the
+key id in clear before the sealed blob, replacing an earlier key of the source;
+`tool_key_id` reads the id alone, `open_tool_key` opens the key with the card
+`queue_card` reads, so a closed engagement is refused, and `remove_tool_key`
+takes the file away.
 
 The writers (`store_evidence`, `store_stream`, `write_run_record`, `write_osint_record`,
-`keep_sealed`, `write_loot`, `write_plan` and `write_report`) are the only code
+`keep_sealed`, `write_loot`, `write_plan`, `write_tool_key` and `write_report`) are the only code
 that puts files there, and the reader `open` gives is the only code that reads
-them, with two exceptions: `report.lint` and `report.sign` read a report file by
-the path the operator gives, which may be under `reports/`, and `read_plan`
-reads the sealed plan file at the path the operator gives. A change to how
+them, with three exceptions: `report.lint` and `report.sign` read a report file by
+the path the operator gives, which may be under `reports/`, `read_plan`
+reads the sealed plan file at the path the operator gives, and `tool_key_id`
+and `open_tool_key` read `toolkeys/`, which the chain does not index. A change to how
 these folders are read has to cover those readers too. Nothing reads the loot
 store yet.
 
@@ -441,10 +452,11 @@ def keep_sealed(engagement: str, digest: str, data: bytes) -> Path:
 
 # --- queued call documents --------------------------------------------------------
 
-# The labels a payload key is derived under (_queue_key), from the writer card's name key: one, the key a call document
-# waiting in queue.db is sealed under.
+# The labels a payload key is derived under (_queue_key), from the writer card's name key: two, the key a call document
+# waiting in queue.db is sealed under and the tool key a source's sealed API key is sealed under (`seal_tool_key`).
 QUEUE_PAYLOAD = "queue-payload"
-KEY_LABELS = (QUEUE_PAYLOAD,)
+TOOL_KEY = "tool-key"
+KEY_LABELS = (QUEUE_PAYLOAD, TOOL_KEY)
 _QUEUE_NONCE, _QUEUE_TAG = 12, 16
 # The kinds of the keyed names a queue row carries (evidence.name): its target alias and its dedup key.
 ALIAS, DEDUP = "alias", "dedup"
@@ -529,6 +541,284 @@ def queue_dedup(card: keystore.WriterCard, identity: dict[str, Any]) -> str:
     return evidence.name(card.name_key, DEDUP, hashlib.sha256(canonical).hexdigest())
 
 
+# --- sealed tool keys -------------------------------------------------------------
+
+# A source's application programming interface (API) key, which a call's broker adds to the requests it forwards, is
+# kept sealed in the engagement's `toolkeys/` folder, one file per source, `<source>.key`. The file holds the key id in
+# clear, a line feed, then the sealed blob: TOOL_KEY_PREFIX, a random 12-byte nonce, and AES-GCM (Advanced Encryption
+# Standard in Galois/Counter Mode) under the tool key HKDF derives from the writer card's name key under the label
+# TOOL_KEY (`_queue_key`), with associated data that binds the engagement, the source and the key id. Whoever holds
+# the writer card opens it, as a queued call document; nothing is unwrapped and nothing is sealed to the evidence
+# public key. The key id is random (`secrets.token_hex(8)`), derived from nothing of the key, so the chain and every
+# record can name it and the id reads without opening the key (`tool_key_id`). A refusal names the engagement, the
+# source and the key id, and never a byte of a key or a blob.
+TOOL_KEY_PREFIX = b"KNTK\x01"
+# The bounds of a key, in bytes. A key shorter than TOOL_KEY_MIN is no real token, and TOOL_KEY_MAX bounds what a
+# reader takes in.
+TOOL_KEY_MIN, TOOL_KEY_MAX = 16, 4096
+# A key id as write_tool_key makes it, and a source as the scope schema names one.
+KEY_ID = re.compile(r"[0-9a-f]{16}")
+SOURCE = re.compile(r"[a-z0-9_-]{1,64}")
+TOOLKEYS = "toolkeys"
+_KEY_ID_LEN = 16
+# The longest file a sealed key can make: the clear id and its line feed, the prefix, the nonce, the largest key, the tag.
+_TOOL_KEY_FILE_MAX = _KEY_ID_LEN + 1 + len(TOOL_KEY_PREFIX) + _QUEUE_NONCE + TOOL_KEY_MAX + _QUEUE_TAG
+
+
+def check_key(key: bytes | bytearray) -> None:
+    """Refuse a key that is empty, shorter than TOOL_KEY_MIN or longer than TOOL_KEY_MAX bytes, or that holds any byte
+    outside printable ASCII 0x21 to 0x7E, so no space, carriage return, line feed or zero byte can reach a header. The
+    refusal names the rule and never a byte of the key."""
+    if not isinstance(key, (bytes, bytearray)):
+        raise RecordError("an API key is not bytes")
+    if not key:
+        raise RecordError("the API key is empty")
+    if len(key) < TOOL_KEY_MIN:
+        raise RecordError(f"the API key is shorter than {TOOL_KEY_MIN} bytes, too short for a real token")
+    if len(key) > TOOL_KEY_MAX:
+        raise RecordError(f"the API key is longer than {TOOL_KEY_MAX} bytes")
+    if any(byte < 0x21 or byte > 0x7E for byte in key):
+        raise RecordError("the API key holds a byte outside printable ASCII 0x21 to 0x7E: a space, a control character "
+                          "or a byte past ASCII, which could break the header it is sent in")
+
+
+def toolkeys_dir(engagement: str) -> Path:
+    """The folder that holds one engagement's sealed tool keys, which only the tool key functions here write and read."""
+    return engagement_dir(engagement) / TOOLKEYS
+
+
+def _tool_key_what(engagement: str, source: str) -> str:
+    return f"the API key of source {source!r} in engagement {engagement!r}"
+
+
+def _check_source(engagement: str, source: Any) -> str:
+    if not isinstance(source, str) or not SOURCE.fullmatch(source):
+        raise RecordError(f"source {source!r} of engagement {engagement!r} cannot name a tool key: it is not 1 to 64 "
+                          "lower-case letters, digits, hyphens or underscores")
+    return source
+
+
+def _tool_aad(card: keystore.WriterCard, source: str, key_id: str) -> bytes:
+    """The associated data of one sealed tool key: `knight/tool-key`, the engagement, the source and the key id, each
+    ended by a zero byte, so a sealed key opens only as the source, engagement and key id it was sealed for."""
+    _check_source(card.engagement, source)
+    if not isinstance(key_id, str) or not KEY_ID.fullmatch(key_id):
+        raise RecordError(f"key id {key_id!r} of source {source!r} in engagement {card.engagement!r} is not 16 "
+                          "lower-case hexadecimal characters")
+    parts = ("knight/" + TOOL_KEY, card.engagement, source, key_id)
+    return b"".join(part.encode("ascii") + b"\x00" for part in parts)
+
+
+def seal_tool_key(card: keystore.WriterCard, source: str, key_id: str, key: bytes | bytearray) -> bytes:
+    """The API key `key` sealed for the source and key id: TOOL_KEY_PREFIX, a random 12-byte nonce, then AES-GCM under
+    the engagement's tool key with the key's associated data. A key check_key refuses is refused here too."""
+    aad = _tool_aad(card, source, key_id)
+    try:
+        check_key(key)
+    except RecordError as exc:
+        raise RecordError(f"{_tool_key_what(card.engagement, source)} is refused: {exc}") from None
+    nonce = secrets.token_bytes(_QUEUE_NONCE)
+    return TOOL_KEY_PREFIX + nonce + AESGCM(_queue_key(card, TOOL_KEY)).encrypt(nonce, key, aad)
+
+
+def _tool_card(engagement: str, source: str) -> keystore.WriterCard:
+    """The writer card a tool key is sealed and opened with, through queue_card, so a closed engagement is refused as a
+    queued call document's is. A chain that could not be read stays ChainUnread, with its cause."""
+    what = _tool_key_what(engagement, source)
+    try:
+        if audit.closed_path(engagement).exists():
+            raise RecordError(_closed(engagement))
+        return queue_card(engagement)
+    except ChainUnread as exc:
+        raise ChainUnread(f"{what} cannot be sealed or opened: {exc}", exc.cause) from exc
+    except RecordError as exc:
+        raise RecordError(f"{what} cannot be sealed or opened: {exc}") from exc
+
+
+def _tool_key_folder(engagement: str, make: bool) -> tuple[list[int], int | None]:
+    """The open descriptors from $KNIGHT_HOME down to the engagement's toolkeys folder, each opened relative to the last
+    with O_NOFOLLOW, and the last of them, or None when `make` is false and a folder is missing. With `make` each
+    missing folder is made owner-only. The caller closes every descriptor."""
+    folder = toolkeys_dir(engagement)
+    fds: list[int] = []
+    try:
+        if make:
+            fds.append(os.open(paths.private_dir(home()), os.O_RDONLY | os.O_DIRECTORY))
+            for level in (folder.parent.parent, folder.parent, folder):
+                fds.append(_open_folder(fds[-1], level.name, level, what="tool keys"))
+            return fds, fds[-1]
+        fds.append(os.open(home(), os.O_RDONLY | os.O_DIRECTORY))
+        for level in (folder.parent.parent, folder.parent, folder):
+            fds.append(os.open(level.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+        return fds, fds[-1]
+    except FileNotFoundError:
+        return fds, None
+    except BaseException:
+        for held in fds:
+            os.close(held)
+        raise
+
+
+def _read_tool_key_file(engagement: str, source: str, limit: int) -> bytes | None:
+    """At most `limit` bytes of the source's key file, or None when there is none. A symbolic link, anything but a
+    regular file, or a folder on the way that is a link is refused."""
+    name = f"{source}.key"
+    what = _tool_key_what(engagement, source)
+    try:
+        fds, at = _tool_key_folder(engagement, make=False)
+    except OSError as exc:
+        raise RecordError(f"{what} cannot be read: a folder on the way to {toolkeys_dir(engagement)} is a symbolic "
+                          f"link or cannot be opened ({exc.strerror})") from exc
+    try:
+        if at is None:
+            return None
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=at)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise RecordError(f"{what} at {toolkeys_dir(engagement) / name} is a symbolic link or cannot be read; "
+                              "refused") from exc
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise RecordError(f"{what} at {toolkeys_dir(engagement) / name} is not a regular file; refused")
+            return fh.read(limit)
+    except OSError as exc:
+        raise RecordError(f"{what} is a symbolic link or cannot be read: {exc.strerror}") from exc
+    finally:
+        for held in fds:
+            os.close(held)
+
+
+def _split_tool_key_file(engagement: str, source: str, raw: bytes) -> tuple[str, bytes]:
+    """The clear key id and the sealed blob of a key file's bytes."""
+    head = raw[:_KEY_ID_LEN]
+    if raw[_KEY_ID_LEN:_KEY_ID_LEN + 1] != b"\n" or not KEY_ID.fullmatch(head.decode("ascii", "replace")):
+        raise RecordError(f"{_tool_key_what(engagement, source)} is not a sealed tool key file: it does not start with "
+                          "a key id and a line feed")
+    return head.decode("ascii"), raw[_KEY_ID_LEN + 1:]
+
+
+def tool_key_id(engagement: str, source: str) -> str | None:
+    """The key id of the source's stored key, read from the clear head of its file without opening the key, or None
+    when the engagement keeps no key for the source."""
+    _check_source(engagement, source)
+    raw = _read_tool_key_file(engagement, source, _KEY_ID_LEN + 1)
+    if raw is None:
+        return None
+    return _split_tool_key_file(engagement, source, raw)[0]
+
+
+def write_tool_key(engagement: str, source: str, key: bytes | bytearray) -> str:
+    """Keep the source's API key sealed in the engagement's toolkeys folder, owner-only, under a new random key id,
+    replacing an earlier key of the source; returns the key id.
+
+    The key is checked (check_key) before anything is made, and the card is read through queue_card, so a closed
+    engagement is refused. The file is written to a temporary name in the toolkeys folder, flushed, then moved onto
+    `<source>.key` with os.replace, which takes the place of an earlier key in one step; the folder is flushed after.
+    The temporary name is removed when any step fails. Every folder is opened relative to an open folder with
+    O_NOFOLLOW, as write_plan opens them, so a symbolic link swapped in cannot redirect the write.
+    """
+    _check_source(engagement, source)
+    what = _tool_key_what(engagement, source)
+    try:
+        check_key(key)
+    except RecordError as exc:
+        raise RecordError(f"{what} is refused: {exc}") from None
+    card = _tool_card(engagement, source)
+    key_id = secrets.token_hex(8)
+    data = key_id.encode("ascii") + b"\n" + seal_tool_key(card, source, key_id, key)
+    name = f"{source}.key"
+    path = toolkeys_dir(engagement) / name
+    try:
+        fds, at = _tool_key_folder(engagement, make=True)
+    except OSError as exc:
+        raise RecordError(f"cannot write {what} to {path}: {exc.strerror}") from exc
+    except RecordError as exc:
+        raise RecordError(f"cannot write {what}: {exc}") from exc
+    try:
+        if at is None:
+            raise RecordError(f"cannot write {what} to {path}: its folder could not be made")
+        temp = f".{name}.{secrets.token_hex(8)}.part"
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=at)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                paths.flush(fh.fileno())
+            os.replace(temp, name, src_dir_fd=at, dst_dir_fd=at)
+        except BaseException:
+            try:
+                os.unlink(temp, dir_fd=at)
+            except OSError:
+                pass
+            raise
+        paths.flush(at)
+    except OSError as exc:
+        raise RecordError(f"cannot write {what} to {path}: {exc.strerror}") from exc
+    finally:
+        for held in fds:
+            os.close(held)
+    return key_id
+
+
+def open_tool_key(engagement: str, source: str) -> tuple[str, bytearray]:
+    """The key id and the API key of the source, opened from its file under the engagement's tool key.
+
+    Refused, each as one RecordError naming the engagement and the source: a closed engagement or a card not here; no
+    key stored; a file that is a link or cannot be read; a file that does not start with a key id; a blob without the
+    prefix (a plaintext key among them); one too short to hold a nonce and a tag; one whose tag fails, which is a key
+    moved from another source or engagement, a changed key id, or a changed byte.
+    """
+    _check_source(engagement, source)
+    what = _tool_key_what(engagement, source)
+    card = _tool_card(engagement, source)
+    raw = _read_tool_key_file(engagement, source, _TOOL_KEY_FILE_MAX + 1)
+    if raw is None:
+        raise RecordError(f"engagement {engagement!r} has no API key stored for source {source!r}")
+    key_id, blob = _split_tool_key_file(engagement, source, raw)
+    what = f"{what} under key id {key_id}"
+    if not blob.startswith(TOOL_KEY_PREFIX):
+        raise RecordError(f"{what} is not sealed; a key that is not sealed is never read")
+    start = len(TOOL_KEY_PREFIX)
+    if len(blob) < start + _QUEUE_NONCE + _QUEUE_TAG:
+        raise RecordError(f"{what} is too short to be sealed")
+    if len(raw) > _TOOL_KEY_FILE_MAX:
+        raise RecordError(f"{what} is longer than any sealed key")
+    try:
+        key = bytearray(AESGCM(_queue_key(card, TOOL_KEY)).decrypt(blob[start:start + _QUEUE_NONCE],
+                                                                   blob[start + _QUEUE_NONCE:],
+                                                                   _tool_aad(card, source, key_id)))
+    except InvalidTag:
+        raise RecordError(f"{what} does not open under its tool key: it was changed, or sealed for another source, "
+                          "engagement or key id") from None
+    return key_id, key
+
+
+def remove_tool_key(engagement: str, source: str) -> None:
+    """Remove the source's key file and flush the folder. Refused when the engagement keeps no key for the source."""
+    _check_source(engagement, source)
+    what = _tool_key_what(engagement, source)
+    try:
+        fds, at = _tool_key_folder(engagement, make=False)
+    except OSError as exc:
+        raise RecordError(f"cannot remove {what}: a folder on the way to {toolkeys_dir(engagement)} is a symbolic link "
+                          f"or cannot be opened ({exc.strerror})") from exc
+    try:
+        if at is None:
+            raise RecordError(f"engagement {engagement!r} has no API key stored for source {source!r}")
+        try:
+            os.unlink(f"{source}.key", dir_fd=at)
+        except FileNotFoundError:
+            raise RecordError(f"engagement {engagement!r} has no API key stored for source {source!r}") from None
+        paths.flush(at)
+    except OSError as exc:
+        raise RecordError(f"cannot remove {what}: {exc.strerror}") from exc
+    finally:
+        for held in fds:
+            os.close(held)
+
+
 # --- plans --------------------------------------------------------------------------
 
 
@@ -553,7 +843,7 @@ def _plan_name(doc: dict[str, Any]) -> str:
     return f"{sha}-{inputs[:16]}.plan"
 
 
-def _open_folder(parent_fd: int, name: str, where: Path) -> int:
+def _open_folder(parent_fd: int, name: str, where: Path, what: str = "plans") -> int:
     """Open (creating if missing) an owner-only folder under parent_fd, never through a symbolic link."""
     try:
         os.mkdir(name, 0o700, dir_fd=parent_fd)
@@ -563,7 +853,7 @@ def _open_folder(parent_fd: int, name: str, where: Path) -> int:
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
     except OSError as exc:
         if os.path.islink(where):
-            raise RecordError(f"{where} is a symbolic link; plans are written only to a real folder") from exc
+            raise RecordError(f"{where} is a symbolic link; {what} are written only to a real folder") from exc
         raise RecordError(f"cannot open {where}: {exc}") from exc
     if os.fstat(fd).st_mode & 0o077:
         os.close(fd)
