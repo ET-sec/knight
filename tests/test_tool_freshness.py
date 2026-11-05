@@ -636,6 +636,13 @@ STAGED_SIGNATURE = "https://nmap.org/dist/sigs/nmap-7.993.tar.bz2.asc"
 STAGED_BODY = b"a stand-in for nmap's source tarball\n" * 32
 
 
+def staged_names(tool: str) -> tuple[str, str, str]:
+    """The artifact name, tarball URL and signature URL of `tool`'s staged release: an openpgp lock's file names start
+    with its tool and version (supply._names_version), so a lock for another tool than nmap names files of its own."""
+    name = f"{tool}-7.993.tar.bz2"
+    return name, f"https://nmap.org/dist/{name}", f"https://nmap.org/dist/sigs/{name}.asc"
+
+
 @pytest.fixture(scope="module")
 def gpg_keys():
     if shutil.which("gpg") is None or shutil.which("gpgv") is None or shutil.which("gpgconf") is None:
@@ -667,10 +674,11 @@ def locked_repo(tmp_path, monkeypatch, keys, tool="nmap") -> tuple[Path, bytes]:
     root = tmp_path / "repo"
     shutil.copytree(REPO / "wrapper", root / "wrapper")
     (root / "nmap").mkdir(parents=True)
-    (root / "nmap" / "Dockerfile").write_text("FROM scratch\nCOPY artifacts/nmap-7.993.tar.bz2 /src/nmap.tar.bz2\n")
-    entry = {"artifacts": [{"name": "nmap-7.993.tar.bz2", "sha256": hashlib.sha256(STAGED_BODY).hexdigest(),
-                            "size": None, "url": STAGED_TARBALL}],
-             "folder": "nmap", "format": supply.LOCK_FORMAT, "released": "2026-10-01", "signature": STAGED_SIGNATURE,
+    name, tarball, signature = staged_names(tool)
+    (root / "nmap" / "Dockerfile").write_text(f"FROM scratch\nCOPY artifacts/{name} /src/nmap.tar.bz2\n")
+    entry = {"artifacts": [{"name": name, "sha256": hashlib.sha256(STAGED_BODY).hexdigest(),
+                            "size": None, "url": tarball}],
+             "folder": "nmap", "format": supply.LOCK_FORMAT, "released": "2026-10-01", "signature": signature,
              "signer": {"identity": keys.fingerprint["a"], "kind": "openpgp"}, "tier": "repo", "tool": tool,
              "version": "7.993"}
     lock = supply.canonical_lock_bytes(entry)
@@ -855,8 +863,9 @@ def test_a_tool_off_the_list_with_no_identity_fails_the_job(tmp_path, monkeypatc
 def test_a_listed_tool_with_an_identity_that_fails_verification_fails_the_job(tmp_path, monkeypatch, gpg_keys, routes,
                                                                               fakes, tool):
     locked_repo(tmp_path, monkeypatch, gpg_keys, tool=tool)
-    routes[STAGED_TARBALL] = (200, {}, STAGED_BODY)
-    routes[STAGED_SIGNATURE] = (200, {}, gpg_keys.sign("b", STAGED_BODY))  # a good signature from another key
+    _, tarball, signature = staged_names(tool)
+    routes[tarball] = (200, {}, STAGED_BODY)
+    routes[signature] = (200, {}, gpg_keys.sign("b", STAGED_BODY))  # a good signature from another key
     docker, log, seen = capturing_docker(tmp_path)
     locked_build_rows(monkeypatch)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
