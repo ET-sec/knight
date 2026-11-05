@@ -3,8 +3,10 @@
 The policy job fails when the shards between them ran fewer tests than the floor (GA-314), so the count has to be
 the tests whose body ran, each once: passed, failed, xfailed and xpassed, whether pytest-xdist spreads the tests over
 workers or not. A skipped test runs no body, so a conftest.py or a marker that skips tests cannot keep the count up.
-Under xdist only the controller sees every worker's reports, so only it writes, and no test or worker can see the
-file GITHUB_OUTPUT names to add a count of its own. Each test here runs pytest in a child process over a small tree whose conftest.py is a copy of the real
+Under xdist only the controller sees every worker's reports, so only it writes. No test or worker finds GITHUB_OUTPUT
+or the runner's other file commands in its environment, so none writes a count of its own by accident; a test that
+sets out to find the file is left to review, and scripts/check_repo.py refuses the hooks that could rewrite a test's
+result. Most tests here run pytest in a child process over a small tree whose conftest.py is a copy of the real
 tests/conftest.py, so the wiring is the one CI runs.
 """
 
@@ -18,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+import gitrepo
 import shardcount
 
 REPO = Path(__file__).resolve().parents[1]
@@ -84,13 +87,21 @@ def test_many(n):
 SLOW = """\
 import time
 
+import pytest
+
+
+@pytest.fixture
+def slow_teardown():
+    yield
+    time.sleep(0.2)
+
 
 def test_slow_once():
     time.sleep(0.2)
 
 
-def test_slow_twice():
-    time.sleep(0.2)
+def test_slow_twice(slow_teardown):
+    pass
 """
 
 SKIPPED_MODULE = """\
@@ -163,7 +174,8 @@ def tree(tmp_path):
     return root
 
 
-def _pytest(root: Path, *args: str, switch: bool | str, github_output: bool = True, modules: tuple[str, ...] = MODULES) -> tuple[subprocess.CompletedProcess, str]:
+def _pytest(root: Path, *args: str, switch: bool | str, github_output: bool = True, modules: tuple[str, ...] = MODULES,
+            extra: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess, str]:
     """pytest over `root` in a child with Knight and the test helpers importable, and what it wrote to GITHUB_OUTPUT."""
     output = root.parent / "github-output"
     output.write_text("")
@@ -172,6 +184,7 @@ def _pytest(root: Path, *args: str, switch: bool | str, github_output: bool = Tr
         "PYTHONPATH": os.pathsep.join(str(REPO / p) for p in ("src", "tests/noanchor", "tests")),
         "KNIGHT_HOME": str(root.parent / "home"),
         "KNIGHT_TEST_OPA": "",
+        **(extra or {}),
     }
     if github_output:
         env["GITHUB_OUTPUT"] = str(output)
@@ -213,7 +226,8 @@ def test_each_module_is_timed_in_one_block_ci_logs_keep(tree):
         seconds[module] = float(value)
     assert sorted(seconds) == ["test_mixed.py", "test_skipped_by_autouse.py", "test_skipped_by_pytestmark.py",
                                "test_slow.py"]
-    # Every phase of every test in the module adds up, both sleeps included.
+    # Every phase of every test in the module adds up: the sleep in one test's body and the one in the other's fixture
+    # teardown.
     assert seconds["test_slow.py"] >= 0.4
 
 
@@ -233,11 +247,15 @@ def test_without_github_output_the_count_is_still_printed(tree):
     assert f"{shardcount.PREFIX} collected {COUNT}" in proc.stdout.splitlines()
 
 
-def test_the_shards_turn_the_count_on():
+def _check_repo():
     spec = importlib.util.spec_from_file_location("check_repo_for_shardcount", REPO / "scripts" / "check_repo.py")
     check_repo = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(check_repo)
-    assert check_repo.SHARD_ENV[shardcount.SWITCH] == "1"
+    return check_repo
+
+
+def test_the_shards_turn_the_count_on():
+    assert _check_repo().SHARD_ENV[shardcount.SWITCH] == "1"
 
 
 SKIP_EVERY_TEST = """
@@ -270,6 +288,89 @@ def test_without_the_switch_github_output_is_left_alone(tree):
     (tree / "test_tamper.py").write_text(TAMPER)
     _, written = _pytest(tree, "-n", "2", switch=False, modules=("test_tamper.py",))
     assert written == "collected=99999\n"
+
+
+# The runner's other file commands share GITHUB_OUTPUT's directory and name suffix, so a test that read one of them
+# could work out the output file's path.
+FILE_COMMANDS = ("GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
+LOOKS_FOR_FILE_COMMANDS = f"""\
+import os
+
+
+def test_sees_no_file_command():
+    assert [name for name in {FILE_COMMANDS!r} if name in os.environ] == []
+"""
+
+
+def _file_commands(tree: Path) -> dict[str, str]:
+    (tree / "test_looks.py").write_text(LOOKS_FOR_FILE_COMMANDS)
+    return {name: str(tree.parent / name.lower()) for name in FILE_COMMANDS}
+
+
+@pytest.mark.parametrize("workers", [["-n", "2"], []], ids=["xdist-2", "no-xdist"])
+def test_no_test_can_see_the_runners_other_file_commands(tree, workers):
+    proc, _ = _pytest(tree, *workers, switch=True, modules=("test_looks.py",), extra=_file_commands(tree))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _summary(proc.stdout) == {"passed": 1}, proc.stdout
+
+
+def test_without_the_switch_the_runners_other_file_commands_are_left_alone(tree):
+    proc, _ = _pytest(tree, "-n", "2", switch=False, modules=("test_looks.py",), extra=_file_commands(tree))
+    assert _summary(proc.stdout) == {"failed": 1}, proc.stdout
+
+
+# A hook that wraps a test's call or rewrites its report could turn a failure into a pass or a skip into a run, which
+# no count of reports can see through; scripts/check_repo.py refuses one anywhere under tests/ or src/.
+WRAPPER = """\
+import pytest
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_pyfunc_call(pyfuncitem):
+    return (yield)
+"""
+HOLLOWING = {
+    "tests/conftest.py": "def pytest_runtest_makereport(item, call):\n    pass\n",
+    "tests/deep/conftest.py": WRAPPER,
+    "src/knight/plugin.py": "class Plugin:\n    def pytest_runtest_call(self, item):\n        pass\n\n\n"
+                            "async def pytest_runtest_protocol(item, nextitem):\n    pass\n",
+    "tests/status.py": "def pytest_report_teststatus(report, config):\n    pass\n",
+}
+LEFT_ALONE = {
+    "tests/fine.py": "def pytest_runtest_logreport(report):\n    pass\n\n\npytest_runtest_call_seen = 0\n",
+    "scripts/plugin.py": "def pytest_runtest_call(item):\n    pass\n",
+    "tests/notes.md": "def pytest_runtest_call(item):\n",
+}
+
+
+def test_a_hook_that_can_rewrite_a_tests_result_is_refused(tmp_path, monkeypatch):
+    check_repo = _check_repo()
+    monkeypatch.setattr(check_repo, "ROOT", tmp_path)
+    gitrepo.init(tmp_path)
+    for name, text in {**HOLLOWING, **LEFT_ALONE, "tests/untracked.py": "def pytest_runtest_call(item):\n"}.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    gitrepo.stage(tmp_path, *HOLLOWING, *LEFT_ALONE)
+    errors: list[str] = []
+    check_repo.check_test_hooks(errors)
+    found = sorted(error.split(": ", 1)[0] for error in errors)
+    assert found == ["src/knight/plugin.py:2", "src/knight/plugin.py:6", "tests/conftest.py:1",
+                     "tests/deep/conftest.py:5", "tests/status.py:1"], errors
+    assert all("tests/shardcount.py" in error for error in errors), errors
+
+
+def test_the_refused_hooks_are_listed_where_the_rule_is():
+    # The rule's docstring names each hook it refuses, so the next one added has a place, and the two cannot drift.
+    check_repo = _check_repo()
+    assert set(check_repo.REPORT_HOOKS) == {"pytest_pyfunc_call", "pytest_runtest_call", "pytest_runtest_protocol",
+                                            "pytest_runtest_makereport", "pytest_report_teststatus"}
+    assert set(re.findall(r"\bpytest_\w+", check_repo.check_test_hooks.__doc__)) == set(check_repo.REPORT_HOOKS)
+
+
+def test_the_repository_defines_no_hook_that_can_rewrite_a_tests_result():
+    errors: list[str] = []
+    _check_repo().check_test_hooks(errors)
+    assert errors == []
 
 
 def test_a_test_reported_twice_is_counted_once():

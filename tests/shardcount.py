@@ -3,11 +3,19 @@
 CI's policy job fails when the shards between them ran fewer tests than the floor in scripts/ci-floor.toml, so a
 module dropped from every shard, a filter added to pytest's options or a conftest.py that deselects or skips tests
 cannot pass unseen. Each shard's pytest step sets KNIGHT_SHARD_COUNT=1 (scripts/check_repo.py SHARD_ENV). With it set,
-the process that sees every report takes the path GITHUB_OUTPUT names out of the environment, so no test and no
-pytest-xdist worker it starts can write to that file, and at the end writes `collected=<n>` there, which the shard job
-publishes as its `collected` output. It also prints the count and the seconds of each module in one block of lines,
-each starting with `knight-shard`, for balancing the shards by time. Without the switch nothing is registered and the
-environment is left alone, so a local run is unchanged.
+the process that sees every report takes the path GITHUB_OUTPUT names out of the environment, and at the end writes
+`collected=<n>` there, which the shard job publishes as its `collected` output. It also prints the count and the
+seconds of each module in one block of lines, each starting with `knight-shard`, for balancing the shards by time.
+Without the switch nothing is registered and the environment is left alone, so a local run is unchanged.
+
+What taking GITHUB_OUTPUT away guards against is a test that reads it and writes to the file by accident. The runner's
+other file commands, GITHUB_ENV, GITHUB_PATH, GITHUB_STATE and GITHUB_STEP_SUMMARY, sit in the same directory with the
+same name suffix, so they are taken away too, before pytest-xdist starts a worker. A test written to raise the count
+can still find the file: it can list the runner's directory, or read the controller's starting environment from
+/proc, which taking a variable out of os.environ does not change. A process with the runner's user id that sets out
+to write that file is beyond what a counter inside pytest can stop, and is left to review, like a test that edits the
+checker. scripts/check_repo.py refuses the pytest hooks that can rewrite a test's result (check_test_hooks), the
+cheap way to turn failing tests into passes while the count stays up.
 
 The count is the tests whose body ran, each once: passed, failed, xfailed and xpassed, read from each test's call
 report. A test skipped in any way, by a marker, a module's pytestmark, a fixture, an autouse fixture, its own body or
@@ -26,6 +34,8 @@ import pytest
 
 SWITCH = "KNIGHT_SHARD_COUNT"
 PREFIX = "knight-shard"
+# The runner's file commands other than GITHUB_OUTPUT; each names a file beside the output file.
+FILE_COMMANDS = ("GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
 
 
 class Counter:
@@ -56,7 +66,9 @@ class Counter:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Register the counter in the controller, only when the shard's switch is on, and take GITHUB_OUTPUT from the
-    environment before any test or worker starts; tests/conftest.py calls this."""
+    """Register the counter in the controller, only when the shard's switch is on, and take GITHUB_OUTPUT and the
+    other file commands from the environment before any test or worker starts; tests/conftest.py calls this."""
     if os.environ.get(SWITCH) == "1" and not hasattr(config, "workerinput"):
+        for name in FILE_COMMANDS:
+            os.environ.pop(name, None)
         config.pluginmanager.register(Counter(os.environ.pop("GITHUB_OUTPUT", None)), "knight-shard-count")

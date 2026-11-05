@@ -1313,6 +1313,30 @@ def check_workflow_audit(errors: list[str]) -> None:
                       " (scripts/check_repo.py AUDIT_JOB)")
 
 
+REPORT_HOOKS = ("pytest_pyfunc_call", "pytest_runtest_call", "pytest_runtest_protocol", "pytest_runtest_makereport",
+                "pytest_report_teststatus")
+
+
+def check_test_hooks(errors: list[str]) -> None:
+    """No tracked Python file under tests/ or src/ defines a pytest hook that can rewrite a test's result (GA-314).
+
+    Each shard's count (tests/shardcount.py) is read from the reports pytest makes, so a hook that wraps a test's call
+    or rewrites its report could pass a failing test, or report a skipped one as run, and the count would still look
+    whole. The refused hooks, kept in REPORT_HOOKS, are pytest_pyfunc_call, pytest_runtest_call,
+    pytest_runtest_protocol, pytest_runtest_makereport and pytest_report_teststatus; a hook found to do the same joins
+    them here and in that constant. A function or method of that name is refused wherever it sits in the file. A hook
+    registered under another name, through hookimpl's specname or an assignment, is left to review.
+    """
+    names = set(REPORT_HOOKS)
+    for path in [ROOT / n for n in tracked.files(ROOT) if n.startswith(("tests/", "src/")) and n.endswith(".py")]:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+                errors.append(f"{rel(path)}:{node.lineno}: defines {node.name}, a pytest hook that can rewrite a test's"
+                              " result, so a shard's count (tests/shardcount.py) could take a failing or skipped test"
+                              " as one that passed (scripts/check_repo.py REPORT_HOOKS, GA-314)")
+
+
 def check_docker_calls(errors: list[str]) -> None:
     """Every docker command under src/knight is built by daemons.py, so each names its daemon with --host (06-build-review).
 
@@ -1847,6 +1871,7 @@ def run(args: argparse.Namespace) -> int:
     check_workflows(errors)
     check_lab_list(errors)
     check_shards(errors)
+    check_test_hooks(errors)
     check_workflow_audit(errors)
     check_docker_calls(errors)
     check_opa_calls(errors)
