@@ -808,20 +808,30 @@ def test_limitations_says_the_pump_bounds_its_batches_and_status_names_a_stopped
     and the intake taking connections, and that knight status names a stopped pump with a reason from the one list in
     observe.py, read from there. The scheduler row and knightd's docstring no longer say every submission runs at
     once, and the row on the operator's own view names the pump's record as one same-user code can forge. Failed
-    before: the pages said knightd runs every admitted submission at once and named no pump record."""
+    before: the pages said knightd runs every admitted submission at once and named no pump record. A
+    batch counts only while it holds or may take a slot, in the best class of its calls not yet answered, under a
+    cap of four times the slots, and the `--detach` paragraph gives the bound by class."""
     from knight import observe
 
     text = (ROOT / "LIMITATIONS.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
     scheduler = today.split("### knightd's scheduler", 1)[1]
-    for phrase in ("runs at most `[scheduler] slots` batches of each class at once",
+    for phrase in ("runs at most `[scheduler] slots` batches of each class at once that hold a slot or may take one",
                    "the best class among its queued calls when it is taken up",
+                   "in the best class among those not yet answered",
+                   "on their submission's `--workers` or on a hold, or that waits beside a batch of its engagement whose "
+                   "run is pausing, counts in no class",
+                   "at most four times `[scheduler] slots` batches of engagements not held are under way at once",
                    "A batch of a held engagement counts toward no bound",
-                   "taken up at the pump's first look after a batch of its class ends",
+                   "taken up at the pump's first look after a batch of its class ends or stops counting in it",
                    "`run/knightd.log` names the submission, which stays queued and is taken up again at a later look",
                    "it closes that connection unanswered"):
         assert phrase in scheduler, phrase
     assert "runs every admitted submission" not in text
+    # The intro gives the same bound, by class, as the scheduler's section.
+    intro = next(p for p in today.split("\n\n") if p.startswith("`knight run --detach` hands a calls file"))
+    assert "at most `[scheduler] slots` batches of each class at once (below)" in intro
+    assert "as many batches at once as its slots allow" not in text
     status = next(p for p in today.split("\n\n") if p.startswith("`knight status [ENGAGEMENT]`"))
     for phrase in ("`run/pump.json`", "When the pump of the running `knightd` has stopped on an error",
                    "never its text", "takes up no more submissions until it is restarted",
@@ -836,11 +846,12 @@ def test_limitations_says_the_pump_bounds_its_batches_and_status_names_a_stopped
     assert "takes up no more submissions until it is restarted" in cli and "(stale)" in cli
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, "Submissions run side by side within the scheduler's slots")
-    assert "at most `[scheduler] slots` batches of each class at once" in effect
+    assert "at most `[scheduler] slots` batches of each class at once that hold a slot or may take one" in effect
+    assert "at most four times that many whatever they wait on" in effect
     gap, effect, closed = _row_with(rows, "The in-flight record and status are the operator's own view")
     assert "the pump's record of a stop, `run/pump.json`" in effect and "only mislead `knight status`" in effect
     knightd = " ".join((ROOT / "src" / "knight" / "knightd.py").read_text().split())
-    assert "at most `slots` batches of each class at once" in knightd
+    assert "at most `slots` batches of each class at once that hold a slot or may take one" in knightd
     assert "takes up every admitted submission" not in knightd
 
 
