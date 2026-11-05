@@ -433,3 +433,16 @@ def test_a_new_copy_of_the_resolver_floor_is_found_unmarked():
     import yaml
     patterns = yaml.safe_load((REPO / "facts.yaml").read_text())["facts"]["proof_min_resolvers"]["untagged"]
     assert any((m := re.search(p, "through at least 2 DNS over HTTPS resolvers", re.IGNORECASE)) and m.group(1) == "2" for p in patterns)
+
+
+def test_a_key_given_twice_in_ci_yml_is_refused(repo, monkeypatch):
+    """yaml.safe_load keeps the last of two equal keys, so the count and the gate check could read another job."""
+    (repo / ".github/workflows/ci.yml").write_text(GATED + "  lab: {}\n")
+    message = (".github/workflows/ci.yml: line 17: the key lab is given twice in one mapping; GitHub and these checks"
+               " could read different values, so each key appears once")
+    with pytest.raises(facts.FactError) as raised:
+        facts.count("required_ci_jobs")
+    assert str(raised.value) == message
+    assert set(facts.run()) == {message}
+    _ruleset(monkeypatch, "policy", "lab")
+    assert facts.check_ruleset() == [message]
