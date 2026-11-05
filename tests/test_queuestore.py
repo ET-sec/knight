@@ -455,8 +455,9 @@ def test_a_queue_file_that_is_not_a_database_refuses_with_a_queue_error() -> Non
 
 
 def test_a_purge_sqlite_fails_raises_a_queue_error_and_takes_nothing() -> None:
-    """Failed before its change: an SQLite error inside purge escaped as sqlite3.DatabaseError. It is
-    a QueueError now, and the transaction is rolled back, so every row stays."""
+    """Failed before its change: an SQLite error inside purge escaped as sqlite3.DatabaseError.
+    It is a QueueError now. The error is raised on the submissions delete, after the calls delete has run, so only the
+    rollback of the one transaction keeps every row and the submission."""
     store = writer()
     try:
         sub = submission()
@@ -465,7 +466,7 @@ def test_a_purge_sqlite_fails_raises_a_queue_error_and_takes_nothing() -> None:
 
         class Failing:
             def execute(self, sql, *args):
-                if sql.startswith("DELETE"):
+                if sql.startswith("DELETE FROM submissions"):
                     raise sqlite3.DatabaseError("database disk image is malformed")
                 return real.execute(sql, *args)
 
@@ -477,6 +478,7 @@ def test_a_purge_sqlite_fails_raises_a_queue_error_and_takes_nothing() -> None:
             store.purge(ENGAGEMENT)
         store._db = real
         assert [r.state for r in store.rows()] == ["queued", "queued"]
+        assert store.submission(sub.sub_id) is not None
     finally:
         store.close()
 
