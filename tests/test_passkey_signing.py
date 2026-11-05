@@ -462,6 +462,26 @@ def test_scope_sign_from_the_command_line(tmp_path, keys, soft, capsys):
     assert "passkey signature in" in capsys.readouterr().out
 
 
+# A sign with the key alone through the command removes the passkey signature an earlier
+# sign left beside the file. Passes on the branch and fails on the mutant that leaves it: scope.sign runs
+# on a private copy, so only the command removes the stale one, and it then named that file as the passkey signature.
+def test_scope_sign_with_the_key_alone_removes_a_stale_passkey_signature(tmp_path, keys, soft, capsys):
+    path = tmp_path / "scope.yaml"
+    shutil.copy(EXAMPLE, path)
+    scope.add_approver(path, soft.approver())
+    assert cli.main(["scope", "sign", str(path), "--key", str(keys[0])]) == 0
+    # The last approver removed: the pinned passkey signs the change, its signature stays beside the file and the pin goes.
+    edit(path, lambda s: s.pop("approvers"))
+    assert cli.main(["scope", "sign", str(path), "--key", str(keys[0]), "--change-approvers"]) == 0
+    assert scope.passkey_path(path).exists() and passkey.pinned("lab-001") is None
+    edit(path, lambda s: s["window"].update(end="2027-06-30T23:59:59Z"))
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(path), "--key", str(keys[0])]) == 0
+    assert "passkey signature in" not in capsys.readouterr().out
+    assert not scope.passkey_path(path).exists()
+    scope.verify(path, keys[1])
+
+
 def _callback_statement_text() -> str:
     """A scope file made of exactly a phone callback statement's seven keys, for an engagement with no passkey."""
     from knight import callback
