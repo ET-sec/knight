@@ -5,7 +5,8 @@ refused; with no knightd holding the home's lock it starts one first, as `python
 environment `knightd.clean_env` builds. Before it sends anything it checks that the socket's server is the process
 that holds the lock, and it says knightd hung when the lock is held and the socket stays silent. `knight status` reads
 queue.db read only, with the lock file and the pause flags, and opens no socket, so it works with knightd down. `knight pause` writes the pause flag itself and then tells knightd
-when one answers; `knight continue` needs a person at a terminal.
+when one answers; `knight continue` needs a person at a terminal, and after a crash it signs its statement there with
+the operator's key, and a passkey when the scope lists approvers.
 
 The exit clause "`--detach` then `knight status` shows the queue" runs against a knightd in this process. No test here
 starts a knightd as a process of its own: `subprocess.Popen` fails every test but the one that captures what the
@@ -28,8 +29,10 @@ from typing import Any
 
 import pytest
 
+import fakebackend
 import knightd_fixtures as kf
-from knight import audit, cli, control, deadman, intake, keystore, knightd, observe, paths, queuestore, records, scope
+from knight import (audit, authenticator, cli, control, deadman, intake, keystore, knightd, observe, passkey, paths,
+                    queuestore, records, run, scope)
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -367,6 +370,132 @@ def test_continue_that_is_not_confirmed_changes_nothing(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_confirm", lambda question: False)
     assert cli.main(["continue", ENG]) == 1
     assert control.paused(ENG) and not lock_held()
+
+
+# --- knight continue signs its statement after a crash ---------------------------
+# Each failed before its change: the continue command took no --scope, --pub, --key or --no-passkey, and on
+# passkey_required it printed knightd's refusal alone.
+
+
+def crash_restart(monkeypatch, signed: tuple[Path, Path]) -> list[str]:
+    """The queue a knightd that died holding a call leaves (`kf.died_holding`), with the fake container backend for
+    the reconcile the next knightd runs and a run.execute that answers done. Return the call ids."""
+    fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: run.Result("done", dict(c)))
+    return kf.died_holding(signed)
+
+
+def at_the_terminal(monkeypatch) -> list[str]:
+    """A person at the terminal who confirms; return each question asked."""
+    questions: list[str] = []
+    monkeypatch.setattr(cli, "_at_a_terminal", lambda: True)
+    monkeypatch.setattr(cli, "_confirm", lambda question: questions.append(question) or True)
+    return questions
+
+
+def sched_ops(op: str) -> list[dict[str, Any]]:
+    return [e for e in audit.entries(ENG) if e["kind"] == "sched" and e["data"].get("op") == op]
+
+
+def no_authenticator(monkeypatch) -> None:
+    def asked(method: str) -> Any:
+        raise AssertionError("knight continue asked the authenticator")
+
+    monkeypatch.setattr(authenticator, "signer", asked)
+
+
+def signing_flags(signed: tuple[Path, Path]) -> list[str]:
+    return ["--scope", str(signed[0]), "--pub", str(signed[1]), "--key", str(signed[1].with_name("op.key"))]
+
+
+def test_continue_after_a_crash_without_a_key_says_how_to_sign_and_changes_nothing(signed, monkeypatch, capsys):
+    crash_restart(monkeypatch, signed)
+    questions = at_the_terminal(monkeypatch)
+    no_authenticator(monkeypatch)
+    with kf.running() as daemon:
+        (crash,) = sched_ops("crash")
+        chain = audit.read_text(ENG)
+        capsys.readouterr()
+        assert cli.main(["continue", ENG]) == 2
+        err = capsys.readouterr().err
+        assert len(questions) == 1 and ENG in questions[0]
+        assert "passkey_required" in err
+        assert f"crash entry {crash['seq']}" in err and crash["hash"] in err and f"epoch {daemon.epoch}" in err
+        assert f"knight continue {ENG} --scope SCOPE --pub PUB --key KEY" in err
+        # Nothing changed: the engagement stays paused and held, and its chain took no entry.
+        assert control.paused(ENG) and daemon.holds.held(ENG)
+        assert audit.read_text(ENG) == chain and sched_ops("continue") == []
+        # Given only part of what signs, it still says how, naming what it was given, and changes nothing.
+        assert cli.main(["continue", ENG, "--scope", str(signed[0])]) == 2
+        err = capsys.readouterr().err
+        assert f"knight continue {ENG} --scope {signed[0]} --pub PUB --key KEY" in err
+        assert control.paused(ENG) and audit.read_text(ENG) == chain
+
+
+def test_continue_after_a_crash_signs_the_crash_entry_and_epoch_knightd_named(tmp_path, monkeypatch, capsys):
+    """The authenticator stands in as tests/test_passkey_signing.py has it for knight resume."""
+    from softauth import SoftAuthenticator
+
+    auth = SoftAuthenticator()
+    folder = tmp_path / "scope"
+    folder.mkdir()
+    signed = kf.passkey_scope(folder, auth)
+    ids = crash_restart(monkeypatch, signed)
+    questions = at_the_terminal(monkeypatch)
+    shown: list[tuple[bytes, str]] = []
+
+    def signer(method: str) -> Any:
+        def sign(document: bytes, approvers: list[dict[str, Any]], summary: str) -> Any:
+            shown.append((document, summary))
+            return auth.signer()(document, approvers, summary)
+
+        return sign
+
+    monkeypatch.setattr(authenticator, "signer", signer)
+    with kf.running() as daemon:
+        (crash,) = sched_ops("crash")
+        capsys.readouterr()
+        assert cli.main(["continue", ENG, *signing_flags(signed)]) == 0
+        out = capsys.readouterr().out
+        assert len(questions) == 1
+        # The statement the passkey signed names the crash entry and the epoch knightd named, and the operator.
+        ((document, summary),) = shown
+        statement = json.loads(document)
+        assert statement["crash_entry"] == {"seq": crash["seq"], "hash": crash["hash"]}
+        assert statement["epoch"] == daemon.epoch == 2
+        assert (statement["engagement"], statement["continue"]) == (ENG, control.AFTER_CRASH)
+        assert statement["operator"] == scope.verify(signed[0], signed[1], read_only=True)["operator"]
+        assert ENG in summary and str(crash["seq"]) in summary
+        assert f"continued {ENG}" in out and "signed with passkey laptop" in out
+        (entry,) = sched_ops("continue")
+        assert {k: entry["data"][k] for k in ("presence", "signer", "signer_name", "crash_seq")} == {
+            "presence": "signed", "signer": "webauthn", "signer_name": "laptop", "crash_seq": crash["seq"]}
+        assert not control.paused(ENG) and not daemon.holds.held(ENG)
+        # The CLI wrote the passkey's counter in the foreground, as knight resume does; knightd writes none.
+        counters = json.loads((passkey.home() / "passkey-counters.json").read_text(encoding="utf-8"))
+        assert counters[scope.load(signed[0])["approvers"][0]["credential_id"]] == auth.counter
+        wait_for(lambda: all(r.state == "done" for r in daemon.commit.rows(ENG)), seconds=60)
+        assert sorted(r.call_id for r in daemon.commit.rows(ENG)) == sorted(ids)
+
+
+def test_continue_no_passkey_is_refused_when_the_scope_takes_no_key_file_alone(tmp_path, monkeypatch, capsys):
+    from softauth import SoftAuthenticator
+
+    auth = SoftAuthenticator()
+    folder = tmp_path / "scope"
+    folder.mkdir()
+    signed = kf.passkey_scope(folder, auth)
+    crash_restart(monkeypatch, signed)
+    at_the_terminal(monkeypatch)
+    no_authenticator(monkeypatch)
+    with kf.running() as daemon:
+        chain = audit.read_text(ENG)
+        capsys.readouterr()
+        assert cli.main(["continue", ENG, *signing_flags(signed), "--no-passkey"]) == 2
+        err = capsys.readouterr().err
+        assert "does not accept the key file alone" in err and "--no-passkey" in err
+        assert control.paused(ENG) and daemon.holds.held(ENG)
+        assert audit.read_text(ENG) == chain and sched_ops("continue") == []
 
 
 def test_detach_interactive_and_background_set_the_request_keys_and_refuse_each_other_and_a_foreground_run(

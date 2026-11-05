@@ -1440,9 +1440,71 @@ def _pause(args: argparse.Namespace) -> int:
     return 0
 
 
+# What a continue after a crash is signed with, as each flag and the word the command to run shows when it is missing.
+CONTINUE_SIGNS = (("scope", "SCOPE"), ("pub", "PUB"), ("key", "KEY"))
+
+
+def _crash_named(answer: dict[str, Any]) -> dict[str, Any] | None:
+    """The crash entry (`{"seq", "hash"}`) and epoch a continue refused `passkey_required` names, or None when the
+    answer is not that refusal or names neither in a form a statement can hold."""
+    found = answer.get("refused")
+    codes = [r.get("reason_code") for r in found if isinstance(r, dict)] if isinstance(found, list) else []
+    crash, epoch = answer.get("crash_entry"), answer.get("epoch")
+    if codes != ["passkey_required"] or not isinstance(crash, dict) or type(epoch) is not int:
+        return None
+    seq, digest = crash.get("seq"), crash.get("hash")
+    if type(seq) is not int or not isinstance(digest, str):
+        return None
+    return {"crash_entry": {"seq": seq, "hash": digest}, "epoch": epoch}
+
+
+def _signed_continue(args: argparse.Namespace, named: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Sign the continue of a crash knightd named, in front of the person, as `_resume` and `audit.resume` sign a
+    resume, and send it; return knightd's answer and who signed.
+
+    The scope is verified as a foreground command verifies it, and must name the engagement. The statement is
+    `control.continue_statement` over the crash entry and epoch knightd named and the scope's operator, signed with
+    the operator's key and checked against the public key; when the scope lists approvers, the authenticator signs the
+    same bytes. `passkey.check_document` holds the pair to the scope's signer policy here, before anything is sent,
+    and the settings in force and the passkey's counter are recorded here, since knightd writes neither."""
+    engagement = args.engagement
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != engagement:
+        raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {engagement!r}")
+    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+        raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
+    operator, crash = verified.get("operator"), named["crash_entry"]
+    statement = control.continue_statement(engagement, operator, crash, named["epoch"], audit._now())
+    signature = scope._private_key(Path(args.key)).sign(statement)
+    try:
+        scope._public_key(Path(args.pub)).verify(signature, statement)
+    except InvalidSignature as exc:
+        raise audit.AuditError("the private key does not match the operator's public key") from exc
+    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    listed = [] if args.no_passkey else passkey.approvers(verified)
+    if listed:
+        doc["passkey"] = _signer(args)(statement, listed, f"continue engagement {engagement} after the crash at audit "
+                                       f"chain entry {crash['seq']}, as {operator}")
+    signer = passkey.check_document(doc, statement, verified, what="to continue after a crash")
+    passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
+    warning = passkey.note_counter(signer)
+    if warning:
+        signer["counter_warning"] = warning
+    request: dict[str, Any] = {"verb": "continue", "engagement": engagement, "presence": tokens.SIGNED,
+                               "statement": statement.decode("utf-8"), "signature": doc["signature"],
+                               "scope": os.path.abspath(args.scope), "pub": os.path.abspath(args.pub)}
+    if "passkey" in doc:
+        request["passkey"] = doc["passkey"]
+    return _knightd_client().ask(intake.CONTROL_SOCKET, request, operator=True), signer
+
+
 @_knightd_errors
 def _continue(args: argparse.Namespace) -> int:
-    """Let knightd start a paused engagement's calls again, once a person at the terminal confirms it."""
+    """Let knightd start a paused engagement's calls again, once a person at the terminal confirms it.
+
+    After a crash knightd refuses the terminal alone (`passkey_required`), naming the crash entry and its epoch. With
+    `--scope`, `--pub` and `--key` the statement naming both is then signed here (`_signed_continue`), with no second
+    question; without them the refusal is printed with the command to run, and nothing changes."""
     engagement = args.engagement
     control.pause_path(engagement)
     if not _at_a_terminal():
@@ -1455,13 +1517,29 @@ def _continue(args: argparse.Namespace) -> int:
     _start_knightd()
     answer = _knightd_client().ask(intake.CONTROL_SOCKET, {"verb": "continue", "engagement": engagement,
                                                            "presence": tokens.TERMINAL}, operator=True)
+    named = _crash_named(answer)
+    signer: dict[str, Any] | None = None
+    if named is not None and all(getattr(args, attr) for attr, _ in CONTINUE_SIGNS):
+        answer, signer = _signed_continue(args, named)
     refused = _refusals(answer)
     if refused:
         print(f"refuse: {t(engagement)} stays paused", file=sys.stderr)
         for line in refused:
             print(f"  - {line}", file=sys.stderr)
+        if named is not None and signer is None:
+            crash = named["crash_entry"]
+            words = " ".join(f"--{attr} {shlex.quote(getattr(args, attr)) if getattr(args, attr) else word}"
+                             for attr, word in CONTINUE_SIGNS)
+            print(f"knightd (epoch {named['epoch']}) asks for a continue signed over crash entry {crash['seq']}, hash "
+                  f"{t(crash['hash'])}, with the operator's key, and with a passkey when the scope lists approvers. "
+                  f"Run:\n  {t(f'knight continue {shlex.quote(engagement)} {words}')}", file=sys.stderr)
         return 2
     print(f"continued {t(engagement)}: knightd starts its queued calls again")
+    if named is not None and signer is not None:
+        by = f"passkey {t(str(signer.get('name')))}" if signer.get("kind") == passkey.WEBAUTHN else "the key file"
+        print(f"the continue after the crash at audit chain entry {named['crash_entry']['seq']} is signed with {by}")
+        if signer.get("counter_warning"):
+            print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
     if answer.get("lanes"):
         print(f"reopened the lanes a decoy stopped: {t(', '.join(str(lane) for lane in answer['lanes']))}")
     return 0
@@ -2525,8 +2603,13 @@ def build_parser() -> argparse.ArgumentParser:
     pause_cmd.add_argument("engagement")
     pause_cmd.set_defaults(func=_pause)
 
-    continue_cmd = sub.add_parser("continue", help="let knightd start a paused engagement's queued calls again, starting knightd when none runs; needs you at a terminal, and never lifts a halt")
+    continue_cmd = sub.add_parser("continue", help="let knightd start a paused engagement's queued calls again, starting knightd when none runs; needs you at a terminal, and never lifts a halt; after a crash it also needs the operator's key, and a passkey when the scope lists approvers")
     continue_cmd.add_argument("engagement")
+    continue_cmd.add_argument("--scope", help="the engagement's scope, to sign a continue after a crash")
+    continue_cmd.add_argument("--key", help="the operator's private key")
+    continue_cmd.add_argument("--pub", help="the operator's public key")
+    continue_cmd.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    continue_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
     continue_cmd.set_defaults(func=_continue)
 
     resume_cmd = sub.add_parser("resume", help="lift a halt; needs the operator's key, and a passkey when the scope lists approvers")
