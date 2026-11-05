@@ -15,9 +15,9 @@ Every refusal and every failed or halted call this version writes carries one cl
 - `infra_disruption`: reserved for a later slice (a container disrupted after the commit point).
 - `tool`: the tool's own exit, its timeout or its output cap, a stream that broke its declared output manifest
   (`output_manifest`), or a source that stopped answering.
-- `operator`: a pause or cancel by the operator, or a call to a third-party tool not installed, with no manifest or
-  no manifest row for it (`tool_not_installed`, run.py), which is the operator's install state and never the target's
-  doing.
+- `operator`: a pause or cancel by the operator, or a call to a third-party tool not installed, with no manifest, no
+  manifest row for it, or a row whose tag the Docker daemon holds no image for, as after a prune or a Docker reset
+  (`tool_not_installed`, run.py), which is the operator's install state and never the target's doing.
 - `unknown_outcome`: a lost runner after the commit point; knight reconcile writes it on the `abandoned` outcome of a call
   whose process died after its commit (reconcile.py).
 

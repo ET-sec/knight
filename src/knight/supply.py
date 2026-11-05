@@ -2396,8 +2396,9 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
 # image or names one by id: the containers still run by tag (GA-032).
 
 # The reason codes, each the start of a refusal's reason. run._execute writes NOT_INSTALLED as failure class operator,
-# which no run credential counts, and ID_MOVED and UNTRUSTED as policy, which it counts (decision 0039, note of
-# 2026-11-03). NOT_INSTALLED has two causes only: no manifest file, and no manifest row for the build context.
+# which no run credential counts, and ID_MOVED and UNTRUSTED as policy, which it counts (decision 0039, notes of
+# 2026-11-03 and 2026-11-05). NOT_INSTALLED has three causes only: no manifest file, no manifest row for the build
+# context, and a row whose tag the Docker daemon holds no image for (a prune or a Docker reset, findings-C row 15).
 NOT_INSTALLED = "tool_not_installed"
 # Supply state that exists and that Knight cannot trust: a manifest, machine lock or install record that is a link,
 # has a mode or owner other users could use, holds a row an install never writes or is torn, or a lock Knight refuses.
@@ -2429,10 +2430,11 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
     `image_id`, the id the daemon gives that image now; None when the call may run.
 
     None for a pinned image and for a folder with no tool.lock. For a folder that carries one, the reason starts with
-    NOT_INSTALLED when there is no manifest or it holds no row for the folder at that context, with UNTRUSTED when the
-    manifest or an install record exists and Knight refuses it (ManifestError), or the install record holds a row for
-    the folder that the tools chain does not (`unheld`, D2), and with ID_MOVED when the row's image id
-    is not `image_id`; each names knight tools install."""
+    NOT_INSTALLED when there is no manifest, it holds no row for the folder at that context, or the row is there and
+    the daemon holds no image under its tag (`image_id` None), with UNTRUSTED when the manifest or an install record
+    exists and Knight refuses it (ManifestError), or the install record holds a row for the folder that the tools chain
+    does not (`unheld`, D2), and with ID_MOVED when the daemon holds an image under the tag whose id is
+    not the row's; each names knight tools install."""
     from knight import audit
 
     found = BUILD_REF.fullmatch(bound)
@@ -2459,9 +2461,14 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
     if row is None:
         return (f"{NOT_INSTALLED}: {shown} has no row in the manifest {manifest_path()}, so this third-party tool was "
                 "not installed at this version; nothing was run, so run knight tools install")
+    if image_id is None:
+        # A missing image runs nothing, and a tamperer plants an image rather than removing one: an image put back under
+        # the tag is present with a new id, which ID_MOVED below still refuses (findings-C row 15).
+        return (f"{NOT_INSTALLED}: {shown} has a row in the manifest {manifest_path()} for {row.tool} {row.version}, "
+                f"and the Docker daemon holds no image under its tag {tag}, as after a prune or a Docker reset; nothing "
+                "was run, so run knight tools install")
     if row.image_id != image_id:
-        given = "no image" if image_id is None else f"the id {image_id}"
-        return (f"{ID_MOVED}: the Docker daemon gives {shown} {given}, and the manifest {manifest_path()} recorded "
+        return (f"{ID_MOVED}: the Docker daemon gives {shown} the id {image_id}, and the manifest {manifest_path()} recorded "
                 f"{row.image_id} when {row.tool} {row.version} was installed; nothing was run, so run knight tools "
                 "install to build it again")
     return None

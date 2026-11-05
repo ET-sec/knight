@@ -646,6 +646,27 @@ def _refusal(repo: Path, row: supply.ManifestRow) -> str | None:
     return supply.installed_refusal(images.build_ref(folder, row.context_sha256), row.image_id, repo)
 
 
+def test_a_missing_image_refuses_tool_not_installed_and_a_present_image_with_another_id_image_id_moved(repo, store):
+    #  The daemon has no image under an installed tool's tag, as
+    # after `docker image prune -a` or a Docker reset: the reason is tool_not_installed, naming the cause and knight
+    # tools install, never image_id_moved, the code kept for the tamper alert. An image that is there
+    # with another id than the manifest's stays image_id_moved. Failed before on the missing image: it was image_id_moved.
+    install(repo)
+    row = supply.manifest()["nmap"]
+    bound = images.build_ref("nmap", row.context_sha256)
+    missing = supply.installed_refusal(bound, None, repo)
+    assert missing is not None and missing.startswith(f"{supply.NOT_INSTALLED}: build folder nmap "), missing
+    assert not missing.startswith(supply.ID_MOVED) and supply.ID_MOVED not in missing, missing
+    for named in ("has a row in the manifest", "no image", "knight-nmap:", "prune", "Docker reset",
+                  "run knight tools install"):
+        assert named in missing, (named, missing)
+    other = "sha256:" + "e" * 64
+    moved = supply.installed_refusal(bound, other, repo)
+    assert moved is not None and moved.startswith(f"{supply.ID_MOVED}: ") and "build folder nmap" in moved, moved
+    assert other in moved and row.image_id in moved, moved
+    assert supply.installed_refusal(bound, row.image_id, repo) is None
+
+
 def _killed_before_the_entry(repo: Path, monkeypatch) -> dict[str, supply.ManifestRow]:
     """Kill an install of every tool after nmap's record is written and before its tool_installed entry; returns the
     manifest as a reader finds it then."""

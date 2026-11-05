@@ -1039,8 +1039,13 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     for named in ("counted", "`tool_not_installed`", "no write access", "knightd", "`manifest.json`", "anchor",
                   "the nmap resolver"):
         assert named in " ".join((gap, effect, closed)), named
+    # Findings-C row 15: a missing image is the operator's uncounted install state, and a present image with another
+    # id stays counted.
+    assert "holds no image for" in effect and "remove a tool's image" in effect, effect
+    assert "with another id stays `image_id_moved`, counted" in effect, effect
     gap, effect, closed = _row_with(rows, "one class is never written")
     assert "no manifest" in effect and "no manifest row" in effect
+    assert "no image under its tag on the Docker daemon" in effect, effect
     gap, effect, closed = _row_with(rows, "`--accept-lock`")
     for named in ("`GITHUB_EVENT_NAME`", "`GITHUB_EVENT_PATH`", "anchor", "admin mode off", "run credential",
                   "`src/knight/ci.py` `mode_refusal`", "exact", "`/etc/knight/ci-runner`", "owned by root", "sudo",

@@ -1491,10 +1491,11 @@ def _execute(
         # image, and the resolver's for a lab name lookup, is held against the manifest before any claim or spend, so
         # a tool never installed, or an image rebuilt or retagged since, refuses here. An image built from a folder
         # with no tool.lock passes, and nothing runs by id (GA-032). A tool never installed is the operator's install
-        # state, never the target's doing, so it is class operator, which no run credential counts: no manifest, or no
-        # row for the context. A moved image id, and a manifest or install record that exists and cannot be trusted
-        # (supply.UNTRUSTED), can mean tampering, so they are policy and counted, and a run never retries a tampered
-        # tool for free (decision 0039, note of 2026-11-03).
+        # state, never the target's doing, so it is class operator, which no run credential counts: no manifest, no
+        # row for the context, or a row whose tag the daemon holds no image for (a prune or a Docker reset, findings-C
+        # row 15). An image that is there with another id, and a manifest or install record that exists and cannot be
+        # trusted (supply.UNTRUSTED), can mean tampering, so they are policy and counted, and a run never retries a
+        # tampered tool for free (decision 0039, notes of 2026-11-03 and 2026-11-05).
         not_installed = supply.installed_refusal(bound["image"], image_ids["image_id"])
         if not_installed is None and resolve_image and bound["resolver"] is not None:
             not_installed = supply.installed_refusal(bound["resolver"]["image"], image_ids["resolve_image_id"])

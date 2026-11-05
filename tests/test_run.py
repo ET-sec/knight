@@ -3707,14 +3707,16 @@ def test_an_image_the_daemon_lacks_is_recorded_as_null(verified, home, monkeypat
     # Map section 8 item 14: an image the daemon gives no id before the run, as for a digest pinned image it has not
     # pulled, is recorded as null, never as a string, and only under its own key. The guard's image needs no install,
     # so that call still runs; a third-party tool's image with no id is not the one knight tools install recorded, so
-    # that call refuses (GA-305a), and its record holds the null all the same.
+    # that call refuses (GA-305a) as tool_not_installed, the operator's install state, since a missing image is what a
+    # prune or a Docker reset leaves (findings-C row 15), and its record holds the null all the same.
     fake = _naabu_on_fake(monkeypatch)
     fake.image_ids = {lacked: None}
     result = run.execute(dict(SCAN, tool="naabu"), verified[0], verified[2])
     if lacked == GUARD_IMAGE:
         assert result.status == "done", result.reasons
     else:
-        assert result.status == "refused" and result.reasons[0].startswith("image_id_moved: "), result.reasons
+        assert result.status == "refused" and result.reasons[0].startswith("tool_not_installed: "), result.reasons
+        assert result.failure_class == failure.OPERATOR, result.failure_class
     record = json.loads(sealed.text(result.record))
     for name, key in ID_KEYS.items():
         assert record[key] == (None if name == lacked else fakebackend.fake_image_id(name)), key
@@ -6615,9 +6617,43 @@ def test_a_moved_image_id_stays_a_policy_refusal_a_run_credential_counts(verifie
     assert cred.revoked_reason == "1 refused calls since the last renewal"
 
 
+@needs_opa
+@pytest.mark.parametrize("given", ["missing", "moved"])
+def test_a_missing_image_is_uncounted_operator_and_a_present_image_with_another_id_stays_counted_policy(verified, home, docker, monkeypatch, given):
+    #  The daemon has no image under nmap's installed tag, as
+    # after `docker image prune -a` or a Docker reset: nothing can run and nothing was planted, so the call refuses
+    # tool_not_installed, class operator, which failure.counted leaves out, and the run keeps its credential. It is not
+    # image_id_moved, the code kept for the tamper alert. An image that is there with another id stays
+    # image_id_moved, policy, counted. Failed before on "missing": it refused image_id_moved, policy, counted.
+    other = "sha256:" + "d" * 64
+    given_id = None if given == "missing" else other
+    monkeypatch.setattr(run.images, "image_id",
+                        lambda wanted, *, daemon: given_id if wanted == "knight-nmap:test" else fakebackend.fake_image_id(wanted))
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: verified[0], verified[0])
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused", (result.status, result.reasons)
+    (why,) = result.reasons
+    entry = _calls()[-1]
+    assert _claims() == [] and docker.calls == [] and docker.guard_events == []
+    if given == "missing":
+        assert (result.failure_class, entry["failure_class"]) == (failure.OPERATOR, failure.OPERATOR)
+        assert failure.counted(entry) is False
+        assert why.startswith("tool_not_installed: build folder nmap ") and "image_id_moved" not in why, why
+        assert "no image" in why and "prune" in why and "run knight tools install" in why, why
+        assert cred._refused_since_renewal() == 0
+        assert cred.renew(), cred.revoked_reason
+    else:
+        assert (result.failure_class, entry["failure_class"]) == (failure.POLICY, failure.POLICY)
+        assert failure.counted(entry) is True
+        assert why.startswith("image_id_moved: ") and "build folder nmap" in why and other in why, why
+        assert cred._refused_since_renewal() == 1
+        assert not cred.renew()
+
+
 # --- Supply state that exists and cannot be trusted is counted policy -----------------------
-# Only two causes are the operator's install state, class operator and uncounted, with tool_not_installed: no manifest
-# file, and no manifest row for the context. Supply state that exists and that Knight cannot trust (a link, a mode or
+# Only three causes are the operator's install state, class operator and uncounted, with tool_not_installed: no
+# manifest file, no manifest row for the context, and a row whose tag the daemon holds no image for (findings-C row 15,
+# test_a_missing_image_is_uncounted_operator_... above). Supply state that exists and that Knight cannot trust (a link, a mode or
 # owner others could use, a row an install never writes, a torn install record, an untrusted machine lock) refuses
 # with tool_state_untrusted as policy, which a run credential counts, since it can mean tampering.
 
@@ -6684,7 +6720,8 @@ def test_supply_state_knight_cannot_trust_refuses_tool_state_untrusted_and_a_run
 @needs_opa
 @pytest.mark.parametrize("case", ["no_manifest", "no_row"])
 def test_only_a_missing_manifest_or_row_is_the_operators_uncounted_install_state(verified, home, docker, case):
-    # The two causes that stay operator, which passed before this commit too and pin the line between the classes.
+    # The two manifest causes that stay operator, which passed before this commit too and pin the line between the
+    # classes; the third, a missing image, is test_a_missing_image_is_uncounted_operator_... above.
     from knight import supply
 
     if case == "no_manifest":
