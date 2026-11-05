@@ -373,6 +373,23 @@ def test_a_verdict_between_a_drop_and_the_scan_that_reopens_it_moves_nothing(hom
     assert findings.problems(got) == []
 
 
+def test_a_reopened_drop_a_later_replay_verified_stays_verified_at_the_next_scan(home):
+    # A scan reopens a drop once: after the reopen a fresh verdict verified the finding, and a third scan that reports it
+    # again leaves it verified, since only a verifier drop reopens and this drop was already reopened.
+    scan()
+    f = csp_at_root()
+    verdict("finding_dropped", f, replay(f, "10038-negative.jsonl"))
+    scan("z2")
+    assert by_id(f["id"])["status"] == "candidate"
+    v = verdict("finding_replayed", f, replay(f, "10038-positive.jsonl", run_id="v2"))
+    assert by_id(f["id"])["status"] == "verified"
+    third = scan("z3")
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and got["verification"]["chain_seq"] == v["seq"]
+    assert [s["chain_seq"] for s in got["sources"]][-1] == third["seq"] > v["seq"]
+    assert findings.problems(got) == []
+
+
 def test_a_dropped_finding_with_no_source_after_its_verdict_stays_dropped(home):
     # Only a source strictly newer than the verdict reopens the drop; with none after it, the finding stays dropped.
     scan()
