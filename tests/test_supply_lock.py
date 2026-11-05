@@ -214,11 +214,12 @@ def test_an_openpgp_file_name_carries_the_version_right_after_the_tool_name(vers
 @pytest.mark.parametrize(("version", "name"), [
     ("1", "nmap-7.80-1.src.rpm"), ("7.993", "nmap-7.80-7.993.tar.bz2"), ("win32", "nmap-7.80-win32.zip"),
     ("7", "nmap-7.993.tar.bz2"), ("7.99", "nmap-7.99.1.tar.bz2"), ("7.8", "nmap-7.80.tar.bz2"),
-    ("7.993", "7.993.tar.bz2"), ("7.993", "foo7.993.tar.bz2")])
+    ("7.993", "7.993.tar.bz2"), ("7.993", "foo7.993.tar.bz2"), ("7.993", "zenmap-7.993.tar.bz2")])
 def test_an_openpgp_file_name_with_the_version_anywhere_but_after_the_tool_name_fails(version, name):
     # The check before this matched the version as any token after a hyphen and before a dot,
     # so version 1 passed for the 7.80 source rpm, 7.993 for a name that ends in it, and 7 or 7.99 for a longer
-    # dotted version: the screen and the manifest would name a version the build is not.
+    # dotted version: the screen and the manifest would name a version the build is not. The name must also start
+    # with the tool's, so another tool's file, zenmap's for nmap, does not pass.
     assert _versions(version, name) == [
         f"nmap/tool.lock: artifact {name} does not carry the lock's version {version} in its file name",
         f"nmap/tool.lock: the detached signature {name}.asc does not carry the lock's version {version} in its file "
