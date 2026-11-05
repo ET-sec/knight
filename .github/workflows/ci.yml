@@ -78,6 +78,7 @@ jobs:
           tests/test_commitsvc.py
           tests/test_crawler.py
           tests/test_credential.py
+          tests/test_deadman.py
           tests/test_decide.py
           tests/test_estimate.py
           tests/test_evidence.py
@@ -90,10 +91,14 @@ jobs:
           tests/test_m3_exit.py
           tests/test_mode.py
           tests/test_notes.py
+          tests/test_observe.py
           tests/test_opa.py
           tests/test_parity.py
           tests/test_passkey.py
           tests/test_passkey_browser.py
+          tests/test_paths_volatile.py
+          tests/test_plan_frozen.py
+          tests/test_plan_v2.py
           tests/test_profile.py
           tests/test_ranges.py
           tests/test_replay.py
@@ -175,10 +180,13 @@ jobs:
           tests/test_reconcile.py
           tests/test_records.py
           tests/test_report.py
+          tests/test_rules_hashing.py
+          tests/test_rules_registry.py
           tests/test_sandbox.py
           tests/test_sarif.py
           tests/test_schedjournal.py
           tests/test_scope.py
+          tests/test_status_stuck.py
           tests/test_supply_consent.py
           tests/test_supply_toolset.py
           tests/test_tokens.py
@@ -238,6 +246,7 @@ jobs:
           tests/test_dispatch.py
           tests/test_doh_live.py
           tests/test_facts.py
+          tests/test_graph_failures.py
           tests/test_home.py
           tests/test_images.py
           tests/test_intake.py
@@ -250,7 +259,9 @@ jobs:
           tests/test_parser_registry.py
           tests/test_pins.py
           tests/test_plan.py
+          tests/test_plan_caps.py
           tests/test_plan_web.py
+          tests/test_plan_weights.py
           tests/test_preflight.py
           tests/test_pump.py
           tests/test_report_lint.py
