@@ -121,7 +121,8 @@ WRAPPER = "/usr/local/bin/knight-wrapper"
 # How long past the harness's own timeout the wrapper's deadline lands. The harness kills the tool at its timeout and
 # the call ends as Knight's timeout; the wrapper's deadline is a second enforcement for a harness that is gone, and
 # were it first the tool would exit 137 and the call would read as the tool's own failure. So it comes after the kill
-# and the kill's own bound (KILL_SECONDS), with room for a daemon VM's clock running ahead of the host's.
+# and the kill's own bound (KILL_SECONDS), with room for a daemon VM's clock running ahead of the host's. That room is
+# all there is: no check compares the two clocks (LIMITATIONS.md, the row on the daemon's clock).
 WRAPPER_GRACE_SECONDS = 30
 
 
@@ -507,7 +508,8 @@ def member_caps(manifest: dict[str, int], keep: int) -> dict[str, int]:
 def control_header(prof: profile.Profile, argv: list[str], timeout: int, now: Callable[[], float] = time.time, *, keep: int | None = None) -> bytes:
     """The control header for a wrapped call (wire.py): the tool's path, its arguments, the deadline and its member.
 
-    The deadline is WRAPPER_GRACE_SECONDS past the harness's own timeout, so the harness's kill always comes first.
+    The deadline is WRAPPER_GRACE_SECONDS past the harness's own timeout on this host's clock, so the harness's kill
+    comes first while the daemon's clock runs ahead of this one by less than that grace less KILL_SECONDS.
     The member's cap is the one it runs under when Knight keeps `keep` bytes of the call's output (member_caps), or
     MAX_OUTPUT when no cap is given, so the wrapper kills a tool past it before the container's own cap is reached.
     """

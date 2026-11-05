@@ -230,6 +230,13 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
     gap, effect, closed = _row_with(rows, "The heartbeat and its loss window are fixed")
     for phrase in ("`wire.INTERVAL_SECONDS`", "`wire.LOSS_WINDOW_SECONDS`", "`HeartbeatIntervalMS`", "`LossWindowMS`", "exit 137"):
         assert phrase in effect, f"the heartbeat row does not say {phrase!r}"
+    # The wrapper's deadline is the harness host's wall clock, read on the daemon's, so a daemon clock
+    # running ahead by more than the grace less the kill's bound puts the wrapper's kill first.
+    gap, effect, closed = _row_with(rows, "The wrapper's deadline is read on the daemon's clock")
+    for phrase in ("`container.control_header`", "wall clock time from the harness host's clock", "`container.WRAPPER_GRACE_SECONDS` less `container.KILL_SECONDS`",
+                   "the wrapper's kill lands before the harness's", "exit 137", "`tool_exit`", "No check compares the two clocks"):
+        assert phrase in effect, f"the wrapper clock row does not say {phrase!r}"
+    assert closed.startswith("Not yet scheduled")
     gap, effect, closed = _row_with(rows, "A call's cap cuts a member's cap")
     for phrase in ("`member_caps`", "`container.MIN_MEMBER`", "`wire.MAX_CAP`", "`max_output_mb`", "`tool_exit`", "memory limit"):
         assert phrase in effect, f"the cut cap row does not say {phrase!r}"
