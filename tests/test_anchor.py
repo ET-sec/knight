@@ -2100,9 +2100,11 @@ def test_an_anchor_or_folder_with_an_access_control_list_is_refused(tmp_path, mo
 
 def test_a_python_the_tests_spawn_reads_no_anchor_either():
     """A child started with childenv.child_env sets the anchor seams the way conftest does, so it takes the test's
-    KNIGHT_HOME on a machine with a root-owned anchor installed; without the shim it would refuse that home."""
+    KNIGHT_HOME on a machine with a root-owned anchor installed; without the shim it would refuse that home. It points
+    the administrator's file into that home too, so it never reads this machine's /etc/knight/knight.toml."""
     home = os.environ["KNIGHT_HOME"]
-    code = "from knight import anchor, paths; print(anchor.anchor_path().exists(), anchor.STOP_AT, anchor.ENFORCE, paths.home())"
+    code = ("from knight import anchor, passkey, paths; "
+            "print(anchor.anchor_path().exists(), anchor.STOP_AT, anchor.ENFORCE, paths.home(), passkey.admin_path())")
     child = subprocess.run([sys.executable, "-c", code], env=childenv.child_env(home), capture_output=True, text=True, timeout=60, check=False)
     assert child.returncode == 0, child.stderr
-    assert child.stdout.split() == ["False", str(Path(home).parent), "True", home]
+    assert child.stdout.split() == ["False", str(Path(home).parent), "True", home, str(Path(home) / "admin" / "knight.toml")]

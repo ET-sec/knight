@@ -108,7 +108,9 @@ and fails a test that ends with KNIGHT_HOME unset or under a watched folder,
 or with the anchor back at its real path. `_no_admin_file` points
 `passkey.admin_path` at a file in the test's private home that does not
 exist, so no test checks for or reads /etc/knight/knight.toml;
-REAL_ADMIN_PATH is the real function, for its own test. tests/test_anchor_real.py
+REAL_ADMIN_PATH is the real function, for its own test. A Python a test
+spawns with tests/childenv.py `child_env` gets the same admin_path from
+tests/noanchor/sitecustomize.py; the tripwire does not watch it. tests/test_anchor_real.py
 under KNIGHT_REAL_ANCHOR_TESTS=1 reads the real anchor on purpose, so the
 tripwire and the seam check stand aside for it.
 
