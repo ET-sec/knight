@@ -111,6 +111,8 @@ class Run:
     # A wrapped call's control header, as container.control_header builds it, and what its stdin carried meanwhile.
     header: bytes | None = None
     stdin: bytes | None = None
+    # A wrapped call's stdin while the tool runs, so an answer can wait for what the feed has sent (Stdin.arrived).
+    feed: Stdin | None = None
 
     @property
     def profile_id(self) -> str:
@@ -253,7 +255,8 @@ class Stdin:
     """A wrapped container's stdin: the harness's feed writes it from its thread, and the fake wrapper reads it.
 
     `upto`, when set, is how many bytes the wrapper reads before it stops listening and closes its end, so the
-    feed's next write meets a closed pipe.
+    feed's next write meets a closed pipe. `arrived` waits on a condition until a count of bytes has come, so a test
+    never times the feed with a sleep.
     """
 
     def __init__(self, header: bytes, upto: int | None = None) -> None:
@@ -262,6 +265,8 @@ class Stdin:
         self.ended = threading.Event()
         self.got = bytearray()
         self.upto = upto
+        self._grew = threading.Condition()
+        self._done = False
         self.feeder = threading.Thread(target=daemons._fed, args=(container.control_feed(header), os.fdopen(w, "wb"), self.ended), daemon=True)
         self._reader = threading.Thread(target=self._drain, daemon=True)
         self.feeder.start()
@@ -273,9 +278,20 @@ class Stdin:
                 chunk = self._read.read(65536 if self.upto is None else self.upto - len(self.got))
                 if not chunk:
                     break
-                self.got.extend(chunk)
+                with self._grew:
+                    self.got.extend(chunk)
+                    self._grew.notify_all()
         finally:
             self._read.close()
+            with self._grew:
+                self._done = True
+                self._grew.notify_all()
+
+    def arrived(self, count: int, timeout: float) -> bool:
+        """Wait up to `timeout` seconds until `count` bytes have arrived; False when they have not by then, or the wrapper stopped listening first."""
+        with self._grew:
+            self._grew.wait_for(lambda: len(self.got) >= count or self._done, timeout)
+            return len(self.got) >= count
 
     def heard(self) -> None:
         """Wait until the wrapper has stopped listening."""
@@ -606,6 +622,7 @@ class FakeBackend:
             run.header = container.control_header(run.prof, run.argv, run.timeout, keep=run.isolation.max_output or container.MAX_OUTPUT)
             lost = self.heartbeat_lost(run)
             stdin = Stdin(run.header, upto=len(run.header) if lost else None)
+            run.feed = stdin
         try:
             if stdin is not None and stdin.upto is not None:
                 stdin.heard()

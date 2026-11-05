@@ -2428,7 +2428,10 @@ def test_a_wrapped_call_sends_its_control_header_before_any_heartbeat(verified, 
     fake = _framed_nmap(monkeypatch)
 
     def slow(r):
-        time.sleep(0.2)
+        # The tool runs until the header and two heartbeats have arrived, a condition wait and no
+        # sleep, so a loaded worker cannot fail the test with the product right (pipeline row 13).
+        assert r.feed is not None, "the fake wrapper gave the answer no stdin to wait on"
+        assert r.feed.arrived(len(r.header) + 2, timeout=30), "the header and two heartbeats did not arrive in 30 seconds"
         return NMAP_XML
 
     fake.answers["nmap.service_scan"] = slow
