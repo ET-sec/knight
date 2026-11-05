@@ -18,6 +18,7 @@ import dataclasses
 import json
 import os
 import shutil
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -2550,6 +2551,44 @@ def test_a_document_that_does_not_open_holds_the_engagement_and_runs_nothing(mon
         assert _operator("continue", presence="terminal")["refused"] == []
         wait_for(finished(daemon, 3), what="the three calls to run once the card is back")
     assert sorted(starts.ids()) == sorted(admitted)
+
+
+@pytest.mark.parametrize("damage", ["swapped", "not_an_object"])
+def test_a_document_that_does_not_open_with_the_card_in_place_holds_the_engagement_and_runs_nothing(
+        monkeypatch, signed, capsys, damage):
+    """The card stays in place and a stored document is damaged under a pause: two rows' sealed
+    blobs swapped with a raw UPDATE, so each opens only as the other call, or one row's blob a sealed document that
+    opens to JSON that is not an object. The pump holds the engagement payload_unreadable, names the call in knightd's
+    log, never calls run.execute, and keeps every row queued with its blob as the UPDATE left it."""
+    starts = stub(monkeypatch, Starts())
+    card = keystore.writer_card(ENG)
+    with kf.running() as daemon:
+        assert _operator("pause")["refused"] == []
+        admitted = submitted(signed, kf.calls(3), workers=1)["admitted"]
+        blobs = {r.call_id: r.payload for r in stored()}
+        if damage == "swapped":
+            bad = admitted[0]
+            changed = {admitted[0]: blobs[admitted[1]], admitted[1]: blobs[admitted[0]]}
+        else:
+            bad = admitted[1]
+            changed = {bad: knight_records.seal_payload(card, bad, b"[1]")}
+        raw = sqlite3.connect(queuestore.queue_path())
+        with raw:
+            for call_id, blob in changed.items():
+                assert raw.execute("UPDATE calls SET payload = ? WHERE call_id = ?", (blob, call_id)).rowcount == 1
+        raw.close()
+        blobs.update(changed)
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(lambda: daemon.holds.reason(ENG) == "payload_unreadable" or starts.count > 0,
+                 what="the pump to hold the engagement")
+        time.sleep(0.3)
+        assert starts.count == 0, starts.ids()
+        assert daemon.holds.reason(ENG) == pump.PAYLOAD_UNREADABLE
+        rows = by_id(stored())
+        assert [(rows[i].state, rows[i].payload) for i in admitted] == [("queued", blobs[i]) for i in admitted]
+        err = capsys.readouterr().err
+        assert f"({pump.PAYLOAD_UNREADABLE})" in err and f"call {bad} " in err and "lab.test" not in err, err
+        assert audit.CALL_STARTED not in kinds()
 
 
 # --- A call whose approval lapsed in the queue is withdrawn untaken ------------
