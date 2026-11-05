@@ -280,8 +280,8 @@ class Pump:
         # The engagement of each submission whose batch is under way in `run_submission`.
         self._live: dict[str, str] = {}
         # The engagements held sched_unwritten whose engagement_held event is not yet logged: noted under the
-        # scheduler's lock (`_unwritten`) and logged once its call returns (`_log_unwritten`). `_logging` is taken
-        # around the list alone.
+        # scheduler's lock (`_unwritten`) and logged later by a batch's thread or the pump's loop (`_log_unwritten`).
+        # `_logging` is taken around the list alone.
         self._unlogged: list[str] = []
         self._logging = threading.Lock()
         # Told, when set, of what the batches saw, each with time.monotonic() read once they saw it: ("held",
@@ -341,7 +341,8 @@ class Pump:
 
     def _log_unwritten(self) -> None:
         """Log the engagement_held event of each sched_unwritten hold `_unwritten` noted, outside the scheduler's
-        lock: the batch threads call it after their scheduler calls, and the pump's loop on each pass."""
+        lock and never on a dispatch worker: a batch's thread calls it after it hands the scheduler its calls and
+        before its run_ended, and the pump's loop on each pass and as it ends."""
         with self._logging:
             noted, self._unlogged = self._unlogged, []
         for engagement in noted:
@@ -807,7 +808,6 @@ class Pump:
             while True:
                 self.sync_held()
                 n = self.sched.pick_for(sub.sub_id, give_up)
-                self._log_unwritten()
                 if n is None and not stopped():
                     # The submission has no call left for the scheduler to start, or a worker of the batch died.
                     return None
@@ -852,7 +852,6 @@ class Pump:
             # The call is this thread's until its result lands, so a command it waits on names itself in flight.
             observe.bind(ids[n], sub.engagement)
             self.sched.took(ids[n])
-            self._log_unwritten()
             self._event("taken", ids[n])
 
         def on_result(n: int, result: run.Result | osint.Result) -> None:
@@ -879,7 +878,6 @@ class Pump:
                     freed.add(n)
                 observe.unbind()
                 self.sched.finished(ids[n])
-                self._log_unwritten()
             with lock:
                 answered.add(n)
 

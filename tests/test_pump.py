@@ -3534,3 +3534,41 @@ def test_a_failed_log_write_does_not_change_a_batch_result(monkeypatch, signed, 
     assert pumped == [("run_started", False), ("run_ended", False), ("engagement_held", False)], tried
     warned = [line for line in capsys.readouterr().err.splitlines() if "event log" in line]
     assert len(warned) == 1 and warned[0].startswith("knightd: warning: an event could not be written"), warned
+
+
+def test_a_hold_a_workers_scheduler_call_places_is_logged_by_the_batch_thread_before_run_ended(monkeypatch, signed):
+    """Failed before its change: the worker whose `finished` or `pick_for` placed a
+    sched_unwritten hold logged its engagement_held event itself, a file write on a dispatch worker. The batch's own
+    thread, or the pump's loop, logs it now, and the batch's drain before run_ended puts the hold first in the
+    engagement's log."""
+    stub(monkeypatch, Starts())
+    real = audit.append
+    dispatched: list[str] = []
+
+    def append(engagement: str, kind: str, data: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        if engagement == ENG and kind == commitsvc.SCHED and data.get("op") == "dispatch":
+            dispatched.append(data["call_id"])
+            if len(dispatched) == 2:
+                raise audit.AuditError("the drill's second dispatch record fails")
+        return real(engagement, kind, data, *args, **kwargs)
+
+    logged: list[tuple[str, str]] = []
+    emit = pump.eventlog.emit
+
+    def named(kind: str, *args: Any, **kwargs: Any) -> bool:
+        logged.append((kind, threading.current_thread().name))
+        return emit(kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", append)
+    monkeypatch.setattr(pump.eventlog, "emit", named)
+    with kf.running() as daemon:
+        submitted(signed, kf.calls(2), workers=1)
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.SCHED_UNWRITTEN, what="the hold")
+        wait_for(lambda: any(kind == "engagement_held" for kind, _ in logged), what="the hold's event")
+        held = [name for kind, name in logged if kind == "engagement_held"]
+        assert len(held) == 1 and held[0].startswith(pump.THREAD), logged
+        # The batch waits on the hold, and the operator's continue lets its second call run.
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(ended(), what="the run_ended event")
+    kinds_logged = [e["kind"] for e in engagement_events() if e["kind"] in ("engagement_held", "run_ended")]
+    assert kinds_logged == ["engagement_held", "run_ended"]
