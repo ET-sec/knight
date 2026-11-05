@@ -346,6 +346,24 @@ def test_the_command_refuses_a_missing_variable(gc, capsys, drop):
     assert drop in capsys.readouterr().err
 
 
+def test_a_guard_check_from_another_file_on_pull_request_target_is_a_collision(gc):
+    # The guard's own check is legitimate by its path and its event together: a pull_request_target run of another
+    # file, which may come from another base branch, posts no workflow-guard check the guard takes as its own.
+    checks, runs = _with("clean", _check(7050, "workflow-guard", 9006),
+                         _run(5006, ".github/workflows/other.yml", "pull_request_target", 9006))
+    state, lines = gc.decide(checks, runs, REQUIRED, False)
+    assert state == "fail", lines
+    assert any(line.startswith("check run 7050 workflow-guard comes from .github/workflows/other.yml on"
+                               " pull_request_target") for line in lines), lines
+
+
+def test_the_poll_keeps_a_six_hour_wait_within_the_shared_request_budget(gc):
+    # The guard's token shares the repository's 1000 requests an hour with every other job, workflow-audit's online
+    # zizmor included. A look takes two requests (one page of each list), so the guard may spend at most 300 an
+    # hour while it waits for a collider, which holds POLL_SECONDS at 24 or more.
+    assert 2 * 3600 / gc.POLL_SECONDS <= 300
+
+
 def _headers(**fields):
     from email.message import Message
 
@@ -429,7 +447,7 @@ def test_a_look_answered_with_retry_after_waits_that_long(gc):
 
 
 @pytest.mark.parametrize("headers", [
-    _headers(retry_after="0"), _headers(retry_after="Wed, 05 Nov 2026 09:10:00 GMT"),
+    _headers(retry_after="0"), _headers(retry_after="5"), _headers(retry_after="Wed, 05 Nov 2026 09:10:00 GMT"),
     _headers(x_ratelimit_remaining="12", x_ratelimit_reset=str(int(T0) + 3000)),
     _headers(x_ratelimit_remaining="0", x_ratelimit_reset=str(int(T0))),
 ])
@@ -445,3 +463,41 @@ def test_a_failed_own_run_lookup_still_ends_the_step(gc):
     with pytest.raises(gc.GuardError, match="HTTP 502"):
         _watch_api(gc, [(502, _headers())])
 
+
+def test_its_own_run_with_no_readable_creation_time_fails(gc):
+    class Api(_Api):
+        def workflow_runs(self):
+            return [dict(run, created_at=None) for run in super().workflow_runs()]
+
+    said: list[str] = []
+    code = gc.watch(Api(["clean"]), REQUIRED, GUARD_RUN, False, now=lambda: T0, sleep=lambda s: None, say=said.append)
+    assert code == 1
+    assert any(line.startswith(f"run {GUARD_RUN} has no creation time") for line in said), said
+
+
+@pytest.mark.parametrize("where", ["watch", "required_names"])
+def test_an_error_in_the_command_fails_the_step_and_names_no_token(gc, monkeypatch, capsys, where):
+    def guard_error(*args, **kwargs):
+        raise gc.GuardError("GET https://api.github.com/repos/ET-sec/knight/x: HTTP 403 Forbidden")
+
+    def fact_error(*args, **kwargs):
+        raise gc.facts.FactError("ci.yml: cannot be read")
+
+    monkeypatch.setattr(gc, where, guard_error if where == "watch" else fact_error)
+    env = {"GH_TOKEN": "s3cr3t-token", "GITHUB_REPOSITORY": "ET-sec/knight", "GITHUB_RUN_ID": "5002",
+           "PR_HEAD": HEAD, "GUARD_STATUS": "success"}
+    assert gc.main(env) == 1
+    out = capsys.readouterr()
+    assert out.err.startswith("error: ")
+    assert "s3cr3t-token" not in out.out + out.err
+
+
+def test_the_limitations_row_names_the_jobs_time_limit(gc):
+    # LIMITATIONS.md, the workflow guard row: a collider that runs longer than the guard's job wins, so the row names
+    # the job's timeout-minutes.
+    import yaml
+
+    job = yaml.safe_load((REPO / ".github/workflows/workflow-guard.yml").read_text(encoding="utf-8"))["jobs"]["workflow-guard"]
+    row = next(line for line in (REPO / "LIMITATIONS.md").read_text(encoding="utf-8").splitlines()
+               if line.startswith("| The workflow guard sees only the checks posted before it decides |"))
+    assert f"outlasts the guard's job, which GitHub stops after {job['timeout-minutes']} minutes" in row
