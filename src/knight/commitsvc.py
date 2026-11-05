@@ -18,7 +18,9 @@ records that entry's sequence on the submission (`admit_seq`). When the entry ca
 taken back in a new transaction (`withdraw`) and the answer is a refusal of class infra_transient, so no row waits
 in the queue without the entry that admitted it. A batch past the engagement's cap is refused inside the insert,
 and a refusal appends one `sched` refuse entry and writes no row. Admission reads what is ahead of a submission through
-the service too (`unfinished_costs`), on the same thread.
+the service too (`unfinished_costs`), on the same thread, and hands its approval bound to `admit`, which asks it again
+with the unfinished rows of that moment before the insert: a submission admitted in between is counted, and one that no
+longer fits is refused `approval_infeasible` the same way.
 
 No `sched` entry names a target or holds a list of calls: it carries a submission's id, its call count, the digest
 of what was sent and who sent it, so it stays under 16 KiB (kibibytes) however large the submission. Every entry is
@@ -116,6 +118,13 @@ class Answer:
     failure_class: str | None = None
     # The sequence of the sched entry written for it; None when none could be written.
     seq: int | None = None
+    # The index of the call a refusal names, when it names one (an approval bound's first call that misses).
+    index: int | None = None
+
+
+# What admission's approval bound answers on the commit thread, given the unfinished rows ahead: None when every
+# approved call fits, else the reason code, the reason and the index of the first call that misses.
+Bound = Callable[[list[tuple[str, str | None, int]]], tuple[str, str, int | None] | None]
 
 
 def open_queue() -> QueueStore:
@@ -338,11 +347,14 @@ class CommitService:
     # What other threads ask.
 
     def admit(self, submission: Submission, rows: Sequence[Row], cap: int, client: dict[str, Any], *,
-              ranks_ignored: int = 0) -> Answer:
+              ranks_ignored: int = 0, bound: Bound | None = None) -> Answer:
         """Insert the submission and its rows, append its admit entry, then record that entry's sequence. A
         `ranks_ignored` above 0, the ranks admission ignored as a client other than the operator sent them, goes in
         the admit entry, and the submission keeps it, so a restart that records the entry (`recover_admit`) reads it
-        there and not from the sealed documents."""
+        there and not from the sealed documents. A `bound`, admission's approval bound, is asked first, in the same
+        request, with the unfinished rows the queue holds then; when it names a call that misses, the submission is
+        refused with its reason in one refuse entry and no row is written, so two submissions admitted at once each
+        count the other."""
         who = check_client(client)
         if type(ranks_ignored) is not int or ranks_ignored < 0:
             raise CommitError(f"the count of ranks ignored {ranks_ignored!r} is not a whole number")
@@ -353,6 +365,15 @@ class CommitService:
             sub = replace(submission, admitted_at=self._clock().isoformat(), ranks_ignored=ranks_ignored)
             count = len(rows)
             base = {"count": count, "payload_sha256": sub.payload_sha256, "client": who}
+            if bound is not None:
+                queued = store.unfinished_costs()
+                # Past the cap the insert refuses it as queue_cap; the bound is asked only of a batch that fits.
+                if sum(1 for named, _, _ in queued if named == sub.engagement) + count <= cap:
+                    missed = bound(queued)
+                    if missed is not None:
+                        code, why, index = missed
+                        entry = self._append(sub.engagement, {"op": "refuse", "reason": check_reason(code), **base})
+                        return Answer(False, sub.sub_id, count, code, why, None, entry["seq"], index)
             if store.enqueue(sub, rows, cap) is None:
                 entry = self._append(sub.engagement, {"op": "refuse", "reason": QUEUE_CAP, **base})
                 return Answer(False, sub.sub_id, count, QUEUE_CAP,

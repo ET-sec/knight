@@ -50,7 +50,9 @@
     a call fits when its latest start plus `APPROVAL_MARGIN_SECONDS` is no later than its expiry. A submission with a
     call that does not fit is refused whole, naming that expiry, the first call in the scheduler's order that misses
     and the wave that fits: the longest run of fitting calls from the first approved one, by rank for a batch and by
-    index for calls with their own approvals. Each row keeps its call's expiry (`approval_expires`).
+    index for calls with their own approvals. Each row keeps its call's expiry (`approval_expires`). The commit
+    service asks the same bound again inside the request that inserts the rows (`CommitService.admit`), with the
+    unfinished rows of that moment, so a submission admitted between the two reads is counted, as the cap is.
 
 The cap is `QUEUE_CAP`, which `knight.toml` `[queue] cap` sets to a whole number from 1 to `QUEUE_CAP_MAX`; an unknown
 key or a value out of range refuses every submission (`config_invalid`), naming the file, as `daemons.context_name`
@@ -91,7 +93,7 @@ from typing import Any
 
 from knight import (approval, audit, batch, decision, dispatch, gate, keystore, osint, paths, profile, queuestore, records,
                     run, sched, scope)
-from knight.commitsvc import CommitService
+from knight.commitsvc import Bound, CommitService
 from knight.queuestore import Row, Submission
 
 QUEUE_CAP = 1000
@@ -505,10 +507,11 @@ def submit(request: Any, client: dict[str, Any], commit: CommitService, now: dat
         card = records.queue_card(engagement)
     except records.RecordError as exc:
         return check.answer([Refusal(NO_EVIDENCE_KEY, no_key_reason(engagement, exc))])
-    expiries = feasibility(check, kept, engagement, card)
-    if isinstance(expiries, Refusal):
-        return check.answer([expiries])
-    return admit(check, kept, engagement, cap, card, expiries)
+    feasible = feasibility(check, kept, engagement, card)
+    if isinstance(feasible, Refusal):
+        return check.answer([feasible])
+    expiries, bound = feasible
+    return admit(check, kept, engagement, cap, card, expiries, bound)
 
 
 @dataclass(frozen=True)
@@ -598,15 +601,16 @@ def latest_starts(now: datetime, calls: Sequence[tuple[str | None, int]], queued
 
 
 def feasibility(check: Check, kept: list[dict[str, Any]], engagement: str,
-                card: keystore.WriterCard) -> list[str | None] | Refusal:
-    """Each call's expiry as its row keeps it, or the refusal of a submission whose approved calls cannot all start
-    before their approvals expire (module docstring, step 10)."""
+                card: keystore.WriterCard) -> tuple[list[str | None], Bound | None] | Refusal:
+    """Each call's expiry as its row keeps it and the approval bound the commit service asks again inside the insert
+    (None when no call has an expiry), or the refusal of a submission whose approved calls cannot all start before
+    their approvals expire (module docstring, step 10)."""
     req: dict[str, Any] = check.request
     found = call_expiries(kept, req.get("batch"))
     if isinstance(found, Refusal):
         return found
     if all(e is None for e in found):
-        return [None] * len(kept)
+        return [None] * len(kept), None
     try:
         slots = sched.configured_slots()
     except sched.SchedError as exc:
@@ -615,18 +619,30 @@ def feasibility(check: Check, kept: list[dict[str, Any]], engagement: str,
     # The scheduler's order: by rank for the operator, then by index.
     order = sorted(range(len(kept)), key=lambda n: (dispatch._rank(kept[n]) if operator else dispatch.UNRANKED, n))
     costs: dict[tuple[Any, Any, Any], int] = {}
-    starts = latest_starts(check.now, [(records.queue_alias(card, dispatch._key(kept[n])), call_cost(kept[n], costs))
-                                       for n in order], check.commit.unfinished_costs(), engagement,
-                           req.get("workers", dispatch.DEFAULT_WORKERS),
-                           slots, req.get("per_target", dispatch.DEFAULT_PER_TARGET))
-    latest = dict(zip(order, starts, strict=True))
+    calls = [(records.queue_alias(card, dispatch._key(kept[n])), call_cost(kept[n], costs)) for n in order]
+    workers = req.get("workers", dispatch.DEFAULT_WORKERS)
+    per_target = req.get("per_target", dispatch.DEFAULT_PER_TARGET)
     margin = timedelta(seconds=APPROVAL_MARGIN_SECONDS)
-    fits = [e is None or latest[n] + margin <= e.at for n, e in enumerate(found)]
-    for n in order:
-        missed = found[n]
-        if missed is not None and not fits[n]:
-            return Refusal(APPROVAL_INFEASIBLE, infeasible_reason(n, missed, found, latest[n], fits), n)
-    return [e.stamp if e is not None else None for e in found]
+    expiries = found
+
+    def missing(queued: list[tuple[str, str | None, int]]) -> Refusal | None:
+        starts = latest_starts(check.now, calls, queued, engagement, workers, slots, per_target)
+        latest = dict(zip(order, starts, strict=True))
+        fits = [e is None or latest[n] + margin <= e.at for n, e in enumerate(expiries)]
+        for n in order:
+            missed = expiries[n]
+            if missed is not None and not fits[n]:
+                return Refusal(APPROVAL_INFEASIBLE, infeasible_reason(n, missed, expiries, latest[n], fits), n)
+        return None
+
+    def bound(queued: list[tuple[str, str | None, int]]) -> tuple[str, str, int | None] | None:
+        refusal = missing(queued)
+        return None if refusal is None else (refusal.reason_code, refusal.reason, refusal.index)
+
+    first = missing(check.commit.unfinished_costs())
+    if first is not None:
+        return first
+    return [e.stamp if e is not None else None for e in found], bound
 
 
 def infeasible_reason(n: int, missed: Expiry, found: list[Expiry | None], latest: datetime, fits: list[bool]) -> str:
@@ -703,9 +719,9 @@ def dedup_identity(call: dict[str, Any]) -> dict[str, Any]:
 
 
 def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int,
-          card: keystore.WriterCard, expiries: list[str | None]) -> dict[str, Any]:
-    """Seal each call document under `card` and hand the rows to the commit service, which checks the cap again inside
-    the insert. Each row keeps its call's approval expiry from `expiries`."""
+          card: keystore.WriterCard, expiries: list[str | None], bound: Bound | None = None) -> dict[str, Any]:
+    """Seal each call document under `card` and hand the rows to the commit service, which checks the cap and asks
+    `bound`, the approval bound, again inside the insert. Each row keeps its call's approval expiry from `expiries`."""
     req: dict[str, Any] = check.request
     sub_id = secrets.token_hex(16)
     profiles: dict[tuple[Any, Any, Any], int] = {}
@@ -732,10 +748,11 @@ def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int,
                      workers=req.get("workers", dispatch.DEFAULT_WORKERS),
                      per_target=req.get("per_target", dispatch.DEFAULT_PER_TARGET), client_kind=check.client["kind"],
                      payload_sha256=check.sha, admitted_at="", ranks_ignored=ignored)
-    answer = check.commit.admit(sub, rows, cap, check.client, ranks_ignored=ignored)
+    answer = check.commit.admit(sub, rows, cap, check.client, ranks_ignored=ignored, bound=bound)
     if not answer.admitted:
         # The commit service wrote the refusal's entry, when it could; nothing more is written here.
-        refusal = Refusal(answer.reason_code or "refused", answer.reason or "the commit service refused the submission")
+        refusal = Refusal(answer.reason_code or "refused", answer.reason or "the commit service refused the submission",
+                          answer.index)
         return {"admitted": [], "sub_id": None, "refused": [refusal.answer()]}
     return {"admitted": [r.call_id for r in rows], "sub_id": sub_id, "refused": []}
 

@@ -424,7 +424,7 @@ def test_admissions_cap_check_refuses_on_its_own_before_the_commit_service_is_as
     assert len(admission.submit(request(signed, kf.calls(6)), CLIENT, service)["admitted"]) == 6
     asked: list[int] = []
 
-    def admits_anything(sub, rows, cap, client, *, ranks_ignored=0):
+    def admits_anything(sub, rows, cap, client, *, ranks_ignored=0, bound=None):
         asked.append(len(rows))
         return commitsvc.Answer(True, sub.sub_id, len(rows))
 
@@ -1036,3 +1036,50 @@ def test_latest_starts_is_a_pure_bound(calls, queued, workers, slots, per_target
     assert found == [T0 + timedelta(seconds=s) for s in seconds]
     # The same question gets the same answer: nothing but its arguments is read.
     assert admission.latest_starts(T0, calls, queued, "eng", workers, slots, per_target) == found
+
+
+# --- Two submissions admitted at the same time each count the other in the approval bound ----------
+
+
+@pytest.mark.usefixtures("slow")
+def test_two_submissions_at_once_cannot_both_pass_the_approval_bound(service, signed, monkeypatch):
+    """Failed before its change: admission read the work ahead, then handed the rows to the commit
+    service in a later request, so a second submission admitted between the two was never counted and both were
+    admitted. The bound now runs again on the commit thread in the request that inserts the rows. Each submission of
+    two 300-second calls, approved for 700 seconds, fits alone on one worker; behind the other's 600 seconds, its second
+    call does not."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    real = service.admit
+    checked = threading.Event()
+    go = threading.Event()
+
+    def held(*args, **kwargs):
+        if threading.current_thread().name == "first":
+            checked.set()
+            assert go.wait(30)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(service, "admit", held)
+
+    def pair(name: str) -> dict[str, Any]:
+        return request(signed, [approved(f"{name}{n}.lab.test", stamp(now, 700), f"n-{name}-{n}") for n in range(2)],
+                       workers=1, per_target=1)
+
+    answers: list[dict[str, Any]] = []
+    first = threading.Thread(target=lambda: answers.append(admission.submit(pair("a"), CLIENT, service, now=now)),
+                             name="first")
+    first.start()
+    try:
+        # The first has read an empty queue and passed its bound; the second is admitted before its rows go in.
+        assert checked.wait(30)
+        second = admission.submit(pair("b"), CLIENT, service, now=now)
+        assert second["refused"] == [] and len(second["admitted"]) == 2
+    finally:
+        go.set()
+        first.join(30)
+    assert len(answers) == 1
+    # Behind the second's 600 seconds, call 0 may start at 600 and fits; call 1, at 900, does not.
+    assert codes(answers[0]) == ["approval_infeasible"] and answers[0]["refused"][0]["index"] == 1
+    assert f"may start as late as {stamp(now, 900)}" in answers[0]["refused"][0]["reason"]
+    assert [r.call_id for r in stored()] == second["admitted"]
+    assert [(d["op"], d.get("reason")) for d in sched()] == [("admit", None), ("refuse", "approval_infeasible")]
