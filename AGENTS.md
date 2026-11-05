@@ -89,7 +89,7 @@ CI's `lab` job runs `KNIGHT_LAB_TESTS=1 PYTHONPATH=src python -m pytest -q -rs` 
 
 For code comments, docs and commit messages:
 
-- Plain sentences. Spell out each acronym on its first use in each page.
+- Plain sentences. Spell out each acronym on its first use in each page. Before a pull request opens, `python scripts/acronyms.py --since origin/main` lists each acronym the branch adds in a doc, comment or docstring that nothing spells out; write the words first with the acronym after them in parentheses, add it to [the glossary](docs/glossary.md), or, for one every reader knows, add it to the script's `ALLOWED`. It warns on a "not X, Y" contrast too.
 - No em or en dashes and no marketing words. `scripts/check_repo.py` fails on both in Markdown (the word list is `BANNED`), and on compliance claims (`CLAIMS`).
 - Examples use documentation address ranges, such as 192.0.2.0/24, 198.51.100.0/24 and 203.0.113.0/24 for Internet Protocol version 4 (IPv4) and 2001:db8::/32 for version 6 (IPv6), as listed in [docs/concepts/networking.md](docs/concepts/networking.md), and `example.com` or `.test` names. Never a real company, person or address.
 - No personal data anywhere you write, commit messages included: no person's name, handle or email address, and no home directory path or host name. gitleaks reads only the changes, never a commit message, so no hook or CI job checks what you write there.

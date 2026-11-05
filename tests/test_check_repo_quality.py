@@ -14,9 +14,13 @@ is an error too.
 
 The check of stale slice references reads facts.yaml merged_slices and refuses a
 comment in src/ or a current doc that speaks of a listed slice as still to come.
+scripts/acronyms.py, which only a person runs before a pull request, refuses an
+acronym a branch adds that nothing spells out.
 """
 
 import importlib.util
+import os
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -292,3 +296,106 @@ def test_dated_history_and_untracked_files_are_not_read(monkeypatch, tmp_path):
 def test_a_merged_slice_list_that_cannot_be_read_is_an_error(monkeypatch, tmp_path, registry):
     errors = stale(monkeypatch, planted(tmp_path, {"docs/x.md": "Until slice 1.7.\n"}, registry))
     assert len(errors) == 1 and errors[0].startswith("facts.yaml: merged_slices"), errors
+
+
+# scripts/acronyms.py: an acronym a branch adds is spelled out on first use. Each test below failed before its fix:
+# scripts/acronyms.py did not exist, and nothing read the acronyms a change added (AGENTS.md, writing rules).
+
+
+def acronyms():
+    spec = importlib.util.spec_from_file_location("acronyms_under_test", REPO / "scripts" / "acronyms.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def scan(name: str, text: str, added: set[int], known: set[str] | None = None) -> tuple[list[str], list[str]]:
+    mod = acronyms()
+    return mod.scan(name, text, added, set(mod.ALLOWED) if known is None else known)
+
+
+def test_an_added_acronym_nobody_spells_out_fails():
+    errors, warnings = scan("docs/x.md", "# X\n\nThe gate asks each RDAP server.\n", {3})
+    assert len(errors) == 1 and errors[0].startswith("docs/x.md:3: RDAP is not spelled out"), errors
+    assert warnings == []
+    # Spelled out only after its line, it still fails there.
+    errors, _ = scan("docs/x.md", "The RDAP server.\n\nRegistration Data Access Protocol (RDAP).\n", {1})
+    assert [e.split(" is ")[0] for e in errors] == ["docs/x.md:1: RDAP"]
+
+
+@pytest.mark.parametrize("text", [
+    "Registration Data Access Protocol (RDAP) servers.\n\nThe gate asks each RDAP server.\n",
+    "RDAP (Registration Data Access Protocol) servers.\n\nThe gate asks each RDAP server.\n",
+    "Acronyms used here: open source intelligence (OSINT), Registration Data Access Protocol (RDAP).\n\nRDAP servers.\n",
+    "Each Registration Data Access Protocol server (RDAP).\n\nThe gate asks two RDAPs.\n",
+], ids=["words-first", "acronym-first", "acronyms-line", "plural"])
+def test_an_acronym_spelled_out_on_or_before_its_line_passes(text):
+    assert scan("docs/x.md", text, {1, 2, 3}) == ([], [])
+
+
+def test_an_allowed_or_glossary_acronym_passes():
+    assert scan("docs/x.md", "The CI job asks OPA over HTTP for JSON, and two PRs pass.\n", {1}) == ([], [])
+    mod = acronyms()
+    glossary = ("Acronyms in this table: virtual machine (VM), security operations center (SOC).\n\n"
+                "| Term | Meaning |\n|---|---|\n| MCP | Model Context Protocol |\n| SPIFFE / SPIRE | Identities |\n")
+    assert mod.glossary_terms(glossary) == {"VM", "SOC", "MCP", "SPIFFE", "SPIRE"}
+    text = "The SOC reads MCP and SPIRE.\n"
+    assert len(scan("docs/x.md", text, {1})[0]) == 3
+    assert scan("docs/x.md", text, {1}, set(mod.ALLOWED) | mod.glossary_terms(glossary)) == ([], [])
+
+
+def test_code_and_lines_the_branch_did_not_add_are_not_read():
+    markdown = ("The RDAP server.\n"
+                "```\nOSINT here\n```\n"
+                "`OSINT` and [a link](docs/OSINT.md), README.md, GA-305, SHA256 and <!-- OSINT --> and `x.py` OSINT\n"
+                "<!--\nOSINT\n-->\n")
+    assert scan("docs/x.md", markdown, set(range(2, 10))) == ([], [])
+    python = ('"""Lanes."""\nimport os\nRDAP = 1\n\n\n# The RDAP constant, os.SEP and `OSINT` stay.\nx = "OSINT"\n')
+    assert scan("src/x.py", python, set(range(1, 8))) == ([], [])
+    assert [e.split(" is ")[0] for e in scan("src/x.py", '"""The OSINT lane."""\n# An RDAP reply.\n', {1, 2})[0]] == [
+        "src/x.py:1: OSINT", "src/x.py:2: RDAP"]
+
+
+@pytest.mark.parametrize("text, warned", [
+    ("This is not a bug, it is a feature.\n", True),
+    ("Not a lock. A lease that ends.\n", True),
+    ("Whether or not a passkey is listed, the command reads the file.\n", False),
+    ("The gate is not open.\n", False),
+], ids=["not-x-comma-y", "not-x-period-y", "or-not", "plain-not"])
+def test_a_not_x_y_shape_in_a_doc_warns_and_never_fails(text, warned):
+    errors, warnings = scan("docs/x.md", text, {1})
+    assert errors == [] and len(warnings) == int(warned), warnings
+    assert scan("src/x.py", f"# {text}", {1}) == ([], [])
+
+
+def _commit(root: Path, message: str) -> None:
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.test", "-c",
+                    "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", message],
+                   env=env, check=True, capture_output=True, timeout=60)
+
+
+def _since(root: Path, ref: str) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    return subprocess.run([sys.executable, str(REPO / "scripts" / "acronyms.py"), "--since", ref], cwd=root, env=env,
+                          capture_output=True, text=True, timeout=60, check=False)
+
+
+def test_the_since_mode_reads_only_what_the_branch_adds(tmp_path):
+    root = planted(tmp_path, {"docs/old.md": "The RDAP server.\n", "docs/glossary.md": "| MCP | Model Context |\n"})
+    _commit(root, "base")
+    subprocess.run(["git", "-C", str(root), "branch", "base"], check=True, timeout=60)
+    (root / "docs" / "new.md").write_text("The OSINT lane asks MCP.\n")
+    (root / "docs" / "old.md").write_text("The RDAP server.\nIt answers JSON.\n")
+    gitrepo.stage(root, "docs/new.md", "docs/old.md")
+    _commit(root, "branch")
+    res = _since(root, "base")
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert [line.split(" is ")[0] for line in res.stdout.splitlines() if line.startswith("error:")] == [
+        "error: docs/new.md:1: OSINT"]
+    (root / "docs" / "new.md").write_text("Open source intelligence (OSINT) lanes ask MCP.\n")
+    gitrepo.stage(root, "docs/new.md")
+    _commit(root, "spelled out")
+    res = _since(root, "base")
+    assert (res.returncode, res.stdout.splitlines()[-1]) == (0, "acronyms: 0 errors, 0 warnings"), res.stdout
+    assert _since(root, "no-such-ref").returncode == 2
