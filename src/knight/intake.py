@@ -6,7 +6,10 @@ knightd listens on two Unix sockets in its run folder: `run/knightd.sock`, the i
 binds them on its main thread before any other thread of its starts, since the umask belongs to the whole process. A
 socket path takes at most `SOCKET_PATH_MAX` bytes on macOS, and a longer one refuses to start, naming the limit.
 
-The intake takes at most `MAX_CONNECTIONS` connections at once and one request on each. For each it reads the peer
+The intake takes at most `MAX_CONNECTIONS` connections at once and one request on each, each served on a thread of
+its own. When the process can start no thread for one (thread.start() raises RuntimeError at its thread limit), that
+connection is closed unanswered, its slot is given back, run/knightd.log names the failure in one line, and the next
+connection is taken as before. For each connection it reads the peer
 from the kernel first (`tokens.peer`); a peer that is not this user is refused `peer` before a byte of its request is
 read. A request is a frame: a 4-byte big-endian length, then that many bytes of JSON. A length past `MAX_FRAME` is
 refused `request_too_large` before a byte of the body is read, and a frame that is not a JSON object `bad_request`.
@@ -295,7 +298,17 @@ class Intake:
             with self._lock:
                 self._open.add(thread)
                 self.accepted += 1
-            thread.start()
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                # thread.start() raises RuntimeError once the process holds as many threads as it may. Nothing has
+                # read the request, so the connection is closed unanswered, its slot given back, and the next one taken.
+                with self._lock:
+                    self._open.discard(thread)
+                conn.close()
+                self._slots.release()
+                print(f"knightd: warning: {self.thread_name} could not start a thread for a connection ({t(str(exc))}), "
+                      "so it was closed unanswered", file=sys.stderr)
 
     def _serve(self, conn: socket.socket) -> None:
         then: Callable[[], None] | None = None

@@ -18,13 +18,14 @@ import shutil
 import socket
 import stat
 import struct
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, intake, knightd, paths, queuestore, run, scope, tokens
+from knight import admission, control, intake, knightd, paths, queuestore, run, scope, tokens
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
@@ -492,3 +493,37 @@ def test_the_client_reads_no_operator_token_other_users_can_read():
             client.operator_token()
     finally:
         token.forget()
+
+
+@pytest.mark.usefixtures("short_home")
+@pytest.mark.parametrize("which", ["intake", "control"])
+def test_a_connection_thread_that_cannot_start_releases_its_slot_and_the_next_connection_is_answered(
+        which, monkeypatch, capsys):
+    # One slot, so a slot the failed connection kept would leave the next connection waiting for good.
+    monkeypatch.setattr(intake, "MAX_CONNECTIONS", 1)
+    name = f"{intake.THREAD if which == 'intake' else control.THREAD}-connection"
+    path = kf.intake_path() if which == "intake" else kf.control_path()
+    real = threading.Thread.start
+    failed: list[str] = []
+
+    def start(self):
+        # thread.start() raises RuntimeError once the process holds as many threads as it may.
+        if self.name == name and not failed:
+            failed.append(self.name)
+            raise RuntimeError("can't start new thread")
+        return real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with kf.running() as daemon:
+        server = daemon.intake if which == "intake" else daemon.control
+        with kf.connected(path, timeout=5) as sock:
+            # The connection is closed unanswered.
+            assert sock.recv(1) == b""
+        assert failed == [name]
+        assert server.active == 0
+        with kf.connected(path, timeout=5) as sock:
+            sock.sendall(struct.pack(">I", 3) + b"{x}")
+            assert refused(kf.answer(sock)) == ["bad_request"]
+        assert server.active == 0
+    lines = [line for line in capsys.readouterr().err.splitlines() if "could not start a thread" in line]
+    assert len(lines) == 1 and f"{server.thread_name} could not start" in lines[0]
