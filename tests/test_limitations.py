@@ -569,16 +569,19 @@ def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
     for phrase in ("Time Machine", "secure delete", "owner-only", "write-ahead log"):
         assert phrase in effect, phrase
     for phrase, owed in (("can use the operator token", "`_knight`"),
-                         ("not yet the only writer of call entries", "pull request 2"),
+                         ("not yet the only writer of call entries", "item 2.3/4: the commit service as the writer"),
                          ("Submissions run side by side within the scheduler's slots", "pull request 2"),
-                         ("`knight status` reads only files", "pull request 2"),
-                         ("Nothing starts `knightd` again by itself", "launchd"),
-                         ("Admission checks only part of what a call needs", "pull request 2"),
-                         ("A refused knightd request is not recorded", "pull request 2"),
-                         ("No live test has run a call through `knightd`", "`lab` job"),
+                         ("`knight status` reads only files", "item 2.3/11: status over the control socket"),
+                         ("Nothing starts `knightd` again by itself", "item 2.3/14: `knight daemon install`"),
+                         ("Admission checks only part of what a call needs", "item 2.3/6: the rest of admission's checks"),
+                         ("A refused knightd request is not recorded", "item 2.3/6"),
+                         ("No live test has run a call through `knightd`", "item 2.3/12: a live lab test"),
                          ("A file can be swapped after `knightd` checks it", "Accepted")):
         gap, effect, closed = _row_with(rows, phrase)
         assert owed in closed, (phrase, closed)
+    # No row still open names that work as the closer;
+    # each names the item of the slice map, or the slice 2.4 follow-up, that does the work.
+    assert not [row[0] for row in rows if re.search(r"(?i)slice 2\.3,? pull request 2", row[2])]
     for claim in ("group commit", "projection", "sleep and wake"):
         assert claim not in today.lower(), claim
 
@@ -617,13 +620,13 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
             ("The head of P4 can wait one full turn of the busy slots",
              ("dated note of 2026-11-03", "section 9.5", "freed once", "does not meet that one"), "owner decision"),
             ("At most 16 deferrals of a tick are written",
-             ("appends grow costly", "takes no place among the 16", "written on a later tick"), "grouped appends"),
+             ("appends grow costly", "takes no place among the 16", "written on a later tick"), "item 2.3/1: grouped appends"),
             ("A dispatch entry records an assignment", ("given a slot", "another dispatch entry", "`call_started`"), "Accepted"),
             ("The scheduler journal is plaintext and never purged",
-             ("no target, engagement id or call document", "owner-only", "Time Machine", "Nothing removes"), "purged at close"),
+             ("no target, engagement id or call document", "owner-only", "Time Machine", "Nothing removes"), "the journal sealed under the engagement key and purged at close"),
             ("Replay shows agreement with the record only", ("cannot show", "ran as decided"), "Accepted"),
             ("stay outside the scheduler", ("holds its worker", "does not see these calls"), "the owner decides"),
-            ("Each scheduler record is its own append", ("has not been measured",), "slice 3.11"),
+            ("Each scheduler record is its own append", ("has not been measured",), "Grouped appends; The load test that measures them"),
             ("leaves files beside `queue.db`", ("`queue.db-shm`", "`queue.db-wal`"), "Accepted"),
             ("A lane a decoy stopped reopens with the whole engagement",
              ("until the operator's `knight continue`", "across restarts", "every held lane of the engagement at once",
@@ -635,9 +638,9 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
             ("A call past its last stop check when a decoy stops its lane may still start its tool",
              ("passed its last stop check before the stop", "add no window a single batch lacks",
               "is not in that list and is not killed", "sweeps once", "No live test"), "Accepted"),
-            ("An injection pause is held in memory", ("every other batch of that engagement",), "pull request 2"),
-            ("`knight status` reads only files", ("`sched_unwritten`",), "pull request 2"),
-            ("Admission checks only part of what a call needs", ("`window_too_short`",), "pull request 2")):
+            ("An injection pause is held in memory", ("every other batch of that engagement",), "item 2.3/11"),
+            ("`knight status` reads only files", ("`sched_unwritten`",), "item 2.3/11"),
+            ("Admission checks only part of what a call needs", ("`window_too_short`",), "item 2.3/6")):
         gap, effect, closed = _row_with(rows, phrase)
         for part in says:
             assert part in effect, (phrase, part)
