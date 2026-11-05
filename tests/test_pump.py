@@ -2692,3 +2692,62 @@ def test_a_call_with_more_than_the_margin_left_runs(monkeypatch, signed):
     assert [(rows[i].state, rows[i].wait_reason) for i in admitted] == [
         ("done", None), ("done", None), ("refused", pump.APPROVAL_EXPIRED)]
     assert [(d["reason"], d["count"]) for d in sched_ops("withdraw")] == [("approval_expired", 1)]
+
+
+@pytest.mark.parametrize("at_stage", ["take_up", "pick"])
+def test_a_withdraw_that_raises_once_runs_no_lapsed_call_and_continue_withdraws_them_in_one_entry(
+        monkeypatch, signed, at_stage):
+    """The commit service's withdraw raises once: before take-up the engagement is held
+    setup_failed and nothing of the batch starts; from pick, once the first call ran and the approvals behind it
+    lapsed, it is held dispatch_failed. Either way no lapsed call is leased or run, the lapsed rows stay queued with
+    their documents, and no withdraw entry is written. The operator's continue then withdraws both in one entry, and
+    the last call runs."""
+    starts = stub(monkeypatch, Starts(blocked=("first.lab.test",) if at_stage == "pick" else ()))
+    at = approval_clock(monkeypatch)
+    now = at[0]
+    expires = now + (timedelta(hours=1) if at_stage == "pick" else -timedelta(seconds=1))
+    batch = [call("first.lab.test"), approved("a.lab.test", expires, "n-a"), approved("b.lab.test", expires, "n-b"),
+             call("last.lab.test")]
+    with kf.running() as daemon:
+        real = daemon.commit.withdraw
+        raised: list[list[str]] = []
+
+        def withdraw(engagement: str, call_ids: Any, reason: str) -> list[str]:
+            if not raised:
+                raised.append(list(call_ids))
+                raise commitsvc.CommitError("the drill's withdraw fails once")
+            return real(engagement, call_ids, reason)
+
+        monkeypatch.setattr(daemon.commit, "withdraw", withdraw)
+        if at_stage == "take_up":
+            assert _operator("pause")["refused"] == []
+        admitted = submitted(signed, batch, workers=1)["admitted"]
+        lapsed = admitted[1:3]
+        blobs = {r.call_id: r.payload for r in stored()}
+        if at_stage == "take_up":
+            assert _operator("continue", presence="terminal")["refused"] == []
+            want = pump.SETUP_FAILED
+        else:
+            wait_for(lambda: starts.in_flight() == [admitted[0]], what="the first call to start")
+            at[0] = now + timedelta(hours=2)
+            starts.release.set()
+            want = pump.DISPATCH_FAILED
+        wait_for(lambda: daemon.holds.reason(ENG) == want, what=f"the pump to hold the engagement {want}")
+        wait_for(lambda: daemon.pump.running is None, what="the batch to end")
+        time.sleep(0.3)
+        assert daemon.holds.reason(ENG) == want
+        assert raised == [lapsed]
+        assert starts.ids() == ([admitted[0]] if at_stage == "pick" else [])
+        rows = by_id(stored())
+        assert [(rows[i].state, rows[i].lease_count, rows[i].payload) for i in lapsed] == [
+            ("queued", 0, blobs[i]) for i in lapsed]
+        assert all(blobs[i] is not None and blobs[i].startswith(queuestore.SEALED_PREFIX) for i in lapsed)
+        assert sched_ops("withdraw") == []
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(finished(daemon, 4), what="the submission to finish")
+        wait_for(lambda: daemon.pump.running is None, what="the batch to end")
+    assert sorted(starts.ids()) == sorted([admitted[0], admitted[3]])
+    rows = by_id(stored())
+    assert [(rows[i].state, rows[i].wait_reason, rows[i].payload) for i in lapsed] == [
+        ("refused", pump.APPROVAL_EXPIRED, None)] * 2
+    assert [(d["reason"], d["count"]) for d in sched_ops("withdraw")] == [("approval_expired", 2)]
