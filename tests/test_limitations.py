@@ -238,6 +238,12 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
     assert len(release) == 1, "docs/architecture.md holds no one paragraph on the slot release"
     for phrase in ("in-image wrapper", "nmap's and naabu's", "nothing in any other tool's container", "the release stays off"):
         assert phrase in release[0], f"docs/architecture.md's slot release paragraph does not say {phrase!r}"
+    # In that paragraph a bare "deadline" is the hard deadline, so the wrapper's own deadline is named
+    # with its grace and with how far past the hard deadline and the window end it can fall.
+    for phrase in ("at its own deadline, `container.WRAPPER_GRACE_SECONDS` past the tool's timeout",
+                   "up to that long after the hard deadline and the window end"):
+        assert phrase in release[0], f"docs/architecture.md's slot release paragraph does not say {phrase!r}"
+    assert "tools itself at their deadline," not in release[0], "docs/architecture.md says the wrapper stops the tools at the hard deadline"
     # Only nmap and naabu run under the wrapper, which holds while only their profiles declare an output manifest.
     gap, effect, closed = _row_with(rows, "Only nmap and naabu run under the in-image wrapper")
     for phrase in ("`output`", "`unwrapped`", "`image:`", "ZAP", "lab name lookup"):
