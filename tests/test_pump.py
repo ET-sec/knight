@@ -528,7 +528,8 @@ def test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured(monkeypa
     thread takes the engagement's chain lock again and again while the calls run, so commits wait for it, and
     that wait now comes before the last ask. Each call's window runs from its last "go", stamped before its check, to
     its tool's start, and the longest of each lane goes in the test's report properties, with the load average it ran
-    under and the longest wait a commit or a start had for the chain lock."""
+    under and the longest wait any writer of the chain had for its lock: a commit, a start or any other append of the
+    engagement's chain, and no other lock audit.wait_lock takes, such as a source's rate lock."""
     fake = _real_lanes(monkeypatch)
     events: list[tuple[str, str, float]] = []
     noted = threading.Lock()
@@ -541,7 +542,8 @@ def test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured(monkeypa
     def timed(fd: int, operation: int, seconds: float, what: str) -> None:
         began = time.monotonic()
         wait_lock(fd, operation, seconds, what)
-        if operation == fcntl.LOCK_EX:
+        # The engagement's chain alone (audit.append names it so), never a source's rate lock or the tools chain.
+        if operation == fcntl.LOCK_EX and what == f"the audit chain of {ENG!r}":
             with noted:
                 waits.append(time.monotonic() - began)
 
@@ -586,6 +588,7 @@ def test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured(monkeypa
             contending.set()
             contender.join()
         assert holds, "the contender never held the chain lock"
+        assert waits, "no writer of the chain was timed taking its lock"
         rows = by_id(stored())
         assert all(rows[i].state == "done" for i in ran + looked), [(n, rows[i].state) for n, i in enumerate(ran + looked)
                                                                      if rows[i].state != "done"]

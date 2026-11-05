@@ -662,7 +662,9 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
         assert claim not in rows_text and claim not in today and claim not in effect, claim
     assert not re.findall(r"\d+\.\d+ seconds", rows_text), re.findall(r"\d+\.\d+ seconds", rows_text)
     # The window was measured again with the chain lock contended, with the longest lock wait.
-    assert sorted(re.findall(r"\d+\.\d+ seconds", effect)) == ["0.02 seconds", "0.03 seconds", "0.1 seconds", "0.56 seconds",
+    # That wait is timed for the engagement's chain alone, in 10 later runs that also give windows.
+    assert sorted(re.findall(r"\d+\.\d+ seconds", effect)) == ["0.02 seconds", "0.03 seconds", "0.03 seconds",
+                                                               "0.1 seconds", "0.13 seconds", "0.41 seconds",
                                                                "3.13 seconds"]
     for part in ("measured on this machine with stub calls", "not bounds Knight keeps"):
         assert part in effect, part
@@ -771,9 +773,15 @@ def test_limitations_says_how_late_a_batch_may_see_a_pause_and_that_no_start_wai
                  "and for a lookup its guard as well",
                  "another thread holds the engagement's chain lock 20 milliseconds of every 50",
                  "in 21 runs at one-minute load averages of 2.6 to 4.4, was 0.03 seconds for a call and 0.02 seconds for "
-                 "a lookup", "the longest wait for the lock, which now comes before the last ask, was 0.56 seconds"):
+                 "a lookup",
+                 # The lock wait is any writer's of the chain, timed for that lock alone.
+                 "In 10 later runs at one-minute load averages of 5.6 to 7.6 the slowest were 0.13 seconds for a call "
+                 "and 0.03 seconds for a lookup",
+                 "the longest wait any writer of the chain had for its lock, timed for the engagement's chain alone, "
+                 "was 0.41 seconds", "a commit's wait for that lock now comes before the last ask"):
         assert part in effect, part
-    for stale in ("The last ask comes as the commit begins", "in 54 runs", "0.40 seconds", "Both times below"):
+    for stale in ("The last ask comes as the commit begins", "in 54 runs", "0.40 seconds", "Both times below",
+                  "0.56 seconds", "the longest wait for the lock, which now comes before the last ask"):
         assert stale not in effect, stale
     assert "Accepted" in closed
     text = (ROOT / "LIMITATIONS.md").read_text()
