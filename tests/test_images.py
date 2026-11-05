@@ -1706,3 +1706,33 @@ def test_the_build_file_holds_no_argument_target_or_path(tmp_path, monkeypatch):
     words |= {part for part in argv if part not in ("build", "docker")}
     for word in words:
         assert word.encode() not in written, word
+
+
+def test_the_build_and_the_image_id_inspect_keep_their_options_inside_the_wrapper(tmp_path, monkeypatch):
+    """On a bound thread the build and the image id inspect run with the options they had before they were named in
+    flight: output captured as text, no check of the exit code, their own time limits, and errors replaced in the
+    inspect's output."""
+    _canary_box(tmp_path)
+    seen = {}
+
+    def build(cmd, kw):
+        seen["build"] = kw
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def inspect(cmd, **kw):
+        seen["inspect"] = kw
+        return subprocess.CompletedProcess(cmd, 0, stdout=IMAGE_ID + "\n", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", _unlabelled_then(build))
+    with _bound():
+        images.ready("canarybox", tmp_path, daemon=daemons.lanes())
+    monkeypatch.setattr(images.subprocess, "run", inspect)
+    with _bound():
+        assert images.image_id("knight-x:1", daemon=daemons.lanes()) == IMAGE_ID
+    assert {k: v for k, v in seen["build"].items() if k != "env"} == {
+        "capture_output": True, "text": True, "timeout": images.BUILD_SECONDS, "check": False}
+    assert {k: v for k, v in seen["inspect"].items() if k != "env"} == {
+        "capture_output": True, "text": True, "errors": "replace", "timeout": daemons.INSPECT_SECONDS, "check": False}
+    assert set(seen["build"]) == set(seen["inspect"]) - {"errors"} == {"capture_output", "text", "timeout", "check",
+                                                                        "env"}
