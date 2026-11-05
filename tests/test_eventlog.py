@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import re
+import resource
 import stat
 import sys
 import threading
@@ -652,3 +653,150 @@ def test_a_chain_the_export_cannot_read_warns_once_and_never_raises(capsys, monk
     err = capsys.readouterr().err
     assert err.count("knightd: warning:") == 1 and "audit chain" in err
     assert _exported() == []
+
+
+# --- the audit export's refusals, its cursor's temp file and its descriptors ------------------
+
+
+def _fd_path(fd: int) -> str:
+    """The path open descriptor `fd` names, by the kernel's own word."""
+    if hasattr(fcntl, "F_GETPATH"):
+        return fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0").decode()
+    return os.readlink(f"/proc/self/fd/{fd}")
+
+
+def _open_fds() -> set[int]:
+    """The descriptors open in this process, found by asking the kernel about each number it allows in turn."""
+    found = set()
+    for fd in range(min(resource.getrlimit(resource.RLIMIT_NOFILE)[0], 1 << 16)):
+        try:
+            os.fstat(fd)
+        except OSError:
+            continue
+        found.add(fd)
+    return found
+
+
+def _of_another_user(monkeypatch, ending: str) -> None:
+    """Make fstat say that a descriptor whose path ends in `ending` is another user's, as a planted file would be."""
+    real = os.fstat
+
+    def fstat(fd):
+        found = real(fd)
+        if _fd_path(fd).endswith(ending):
+            fields = list(found)
+            fields[4] = found.st_uid + 1
+            return os.stat_result(fields)
+        return found
+
+    monkeypatch.setattr(eventlog.os, "fstat", fstat)
+
+
+@pytest.mark.parametrize(("planted", "what"), [(f"/{ENG}.jsonl", "the audit chain"),
+                                               ("/audit.cursor", "the audit export's cursor"),
+                                               (".tmp", "the audit export's cursor")])
+def test_a_chain_cursor_or_cursor_temp_of_another_user_is_refused_and_warned_by_name(planted, what, monkeypatch,
+                                                                                      capsys):
+    """The chain, the cursor and the temp file the cursor is written through are each held to be a regular file of
+    this user. Another user's chain exports nothing and makes no folder of the log; another user's cursor moves
+    nothing; another user's temp file is never renamed over the cursor and is removed. Each warns once, by name."""
+    monkeypatch.setattr(eventlog, "_warned", set())
+    audit.append(ENG, "scope_approved", {"scope": "lab"})
+    if planted == "/audit.cursor":
+        assert eventlog.export_chain(ENG) == (1, 0)
+        audit.append(ENG, "call_committed", {"n": 1})
+    cursor = _cursor_file().read_bytes() if _cursor_file().exists() else None
+    before = _exported()
+    with monkeypatch.context() as patched:
+        _of_another_user(patched, planted)
+        found = eventlog.export_chain(ENG)
+    err = capsys.readouterr().err
+    assert err.count("knightd: warning:") == 1 and f"({what} is not this user's own)" in err
+    assert (_cursor_file().read_bytes() if _cursor_file().exists() else None) == cursor
+    if planted == f"/{ENG}.jsonl":
+        assert found == (0, 0) and not _events_dir().exists()
+    elif planted == "/audit.cursor":
+        assert found == (0, 0) and _exported() == before
+    else:
+        assert found == (1, 0)
+        assert sorted(p.name for p in _cursor_file().parent.iterdir()) == ["events.jsonl"]
+
+
+def test_a_cursor_written_in_part_is_never_renamed_and_its_temp_is_removed(monkeypatch, capsys):
+    """A write of the cursor's temp file that takes only part of the offset is an error: the temp file is removed,
+    the cursor is left as it was, and the export warns once, by the error's class, and returns what it logged."""
+    monkeypatch.setattr(eventlog, "_warned", set())
+    audit.append(ENG, "scope_approved", {"scope": "lab"})
+    real = os.write
+
+    def write(fd, data):
+        if _fd_path(fd).endswith(".tmp"):
+            return real(fd, data[:1])
+        return real(fd, data)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(eventlog.os, "write", write)
+        assert eventlog.export_chain(ENG) == (1, 0)
+    err = capsys.readouterr().err
+    assert err.count("knightd: warning:") == 1
+    assert "an audit chain could not be exported to the event log (OSError)" in err
+    assert sorted(p.name for p in _cursor_file().parent.iterdir()) == ["events.jsonl"]
+
+
+def test_an_export_that_fails_on_no_os_error_warns_by_class_and_never_raises(monkeypatch, capsys):
+    """A failure that is no OSError is named by its class alone, never its words, and never reaches the caller; the
+    cursor does not move past the line that failed."""
+    monkeypatch.setattr(eventlog, "_warned", set())
+    audit.append(ENG, "scope_approved", {"scope": "lab"})
+
+    def broken(*args):
+        raise RuntimeError("canary.lab.test")
+
+    monkeypatch.setattr(eventlog, "_append", broken)
+    assert eventlog.export_chain(ENG) == (0, 0)
+    err = capsys.readouterr().err
+    assert err.count("knightd: warning:") == 1 and "(RuntimeError)" in err and "canary" not in err
+    assert not _cursor_file().exists()
+
+
+def test_the_export_and_the_writer_close_every_descriptor_they_open(probe, capsys):
+    """Each event written and each pass closes every descriptor it opened: a daemon event, an engagement event, an
+    export, a pass with nothing new, one with no chain, one whose chain is a first-in, first-out pipe and one whose
+    folder of the log is a file."""
+    before = _open_fds()
+    assert _emit() is True
+    assert _emit(engagement=ENG) is True
+    assert _open_fds() == before
+    audit.append(ENG, "scope_approved", {"scope": "lab"})
+    assert eventlog.export_chain(ENG) == (1, 0)
+    assert eventlog.export_chain(ENG) == (0, 0)
+    assert eventlog.export_chain("eng-none") == (0, 0)
+    fifo = _chain_file("eng-fifo")
+    os.mkfifo(fifo, 0o600)
+    assert eventlog.export_chain("eng-fifo") == (0, 0)
+    audit.append("eng-file", "scope_approved", {"scope": "lab"})
+    (_events_dir() / "engagements" / "eng-file").write_bytes(b"")
+    assert eventlog.export_chain("eng-file") == (0, 0)
+    assert _open_fds() == before
+    capsys.readouterr()
+
+
+def test_an_unsafe_id_or_an_engagement_with_no_chain_exports_and_warns_nothing(monkeypatch, capsys):
+    """An id that is no safe engagement id is passed over before anything is opened, and an engagement with no chain
+    yet has nothing to export: neither warns, and neither makes a folder of the log."""
+    monkeypatch.setattr(eventlog, "_warned", set())
+    for engagement in ("../escape", "", "a/b", None, 7, "eng-none"):
+        assert eventlog.export_chain(engagement) == (0, 0)  # type: ignore[arg-type]
+    assert capsys.readouterr().err == ""
+    assert not _events_dir().exists()
+
+
+def test_a_line_whose_time_is_no_string_is_skipped_and_counted(capsys):
+    """A line whose time is a number, null or missing is skipped and counted beside the lines around it, and nothing
+    warns."""
+    forged = [_line(1, when=5), _line(2, when=None), _line(3, when=1.5),
+              (json.dumps({"seq": 4, "hash": "a" * 64, "kind": "scope_approved"}) + "\n").encode()]
+    _raw_chain(_line(0), *forged, _line(5))
+    assert eventlog.export_chain(ENG) == (2, len(forged))
+    assert [e["data"]["seq"] for e in _exported()] == [0, 5]
+    assert capsys.readouterr().err == ""
