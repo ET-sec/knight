@@ -2159,6 +2159,7 @@ SECURITY_MODULES = (
     "src/knight/wire.py",
     "src/knight/events.py",
     "src/knight/eventlog.py",
+    "src/knight/broker.py",
 )
 
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.

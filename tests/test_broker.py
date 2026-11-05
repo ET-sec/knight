@@ -31,6 +31,7 @@ from pathlib import Path
 
 import pytest
 
+import dockerargv
 from knight import records, tools
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
@@ -1224,3 +1225,547 @@ def test_knight_tools_build_builds_the_broker(monkeypatch):
         "guard",
     ]
     assert "broker" in tools.HARNESS_IMAGES and "broker" in tools.folders()
+
+
+# --- the harness half, src/knight/broker.py ---------------------------------
+#
+# Each test below failed before the fix: `knight.broker` did not exist. A fake docker command line on PATH stands in
+# for Docker: it records every argument word, its environment and every byte of its standard input, and its `run`
+# answers on standard output in the broker's own lines, as its mode file says.
+
+KEY_ID = "0123456789abcdef"
+NAME = "knight-0a1b2c3d4e5f"
+BROKER_NAME = NAME + "-broker"
+IMAGE = "knight/broker:test"
+TEST_HOST = "unix:///knight-test/docker.sock"
+
+FAKE_DOCKER = """#!{python}
+import json, os, sys, time
+HERE = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+while args and args[0] == "--host":
+    args = args[2:]
+with open(os.path.join(HERE, "calls.jsonl"), "a") as f:
+    f.write(json.dumps({{"argv": sys.argv, "env": dict(os.environ)}}) + "\\n")
+def setting(name, default=""):
+    try:
+        with open(os.path.join(HERE, name)) as f:
+            return f.read()
+    except FileNotFoundError:
+        return default
+def take(n):
+    got = b""
+    while len(got) < n:
+        chunk = os.read(0, n - len(got))
+        if not chunk:
+            break
+        got += chunk
+    with open(os.path.join(HERE, "stdin.bin"), "ab") as f:
+        f.write(got)
+    return got
+def to_end():
+    while True:
+        chunk = os.read(0, 65536)
+        if not chunk:
+            return
+        with open(os.path.join(HERE, "stdin.bin"), "ab") as f:
+            f.write(chunk)
+def say(text):
+    os.write(1, text.encode() + b"\\n")
+if args[0] == "kill":
+    sys.exit(int(setting("kill_exit", "0") or 0))
+if args[0] == "ps":
+    sys.stdout.write(setting("ps"))
+    sys.exit(0)
+if args[0] != "run":
+    sys.exit(125)
+os.write(2, b"docker: what the fake writes on standard error\\n")
+mode = setting("mode", "ok").strip()
+head = take(4)
+take(int.from_bytes(head, "big") if len(head) == 4 else 0)
+if mode == "error":
+    say('{{"error": "key_rule"}}')
+    sys.exit(1)
+if mode == "silent":
+    to_end()
+    sys.exit(0)
+say('{{"ready": true}}')
+if mode == "hang":
+    time.sleep(60)
+    sys.exit(0)
+if mode == "garbage":
+    os.write(1, setting("lines").encode("latin-1"))
+to_end()
+if mode == "ok":
+    say('{{"request": 1}}')
+    say('{{"refused": "path"}}')
+    say('{{"refused": "path"}}')
+    say('{{"refused": "call_ended"}}')
+    say('{{"done": true}}')
+sys.exit(0)
+"""
+
+
+class FakeDocker:
+    """The fake docker command line's folder: its mode, what each command was given, and what its run was sent."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        folder.mkdir()
+        script = folder / "docker"
+        script.write_text(FAKE_DOCKER.format(python=sys.executable))
+        script.chmod(0o755)
+
+    def set(self, name: str, value: str) -> None:
+        (self.folder / name).write_text(value)
+
+    @property
+    def calls(self) -> list[dict]:
+        log = self.folder / "calls.jsonl"
+        if not log.exists():
+            return []
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+    def subs(self) -> list[list[str]]:
+        return [dockerargv.args(c["argv"]) for c in self.calls]
+
+    @property
+    def stdin(self) -> bytes:
+        path = self.folder / "stdin.bin"
+        return path.read_bytes() if path.exists() else b""
+
+
+@pytest.fixture
+def kb():
+    import importlib
+
+    return importlib.import_module("knight.broker")
+
+
+@pytest.fixture
+def fake_docker(tmp_path, monkeypatch):
+    fake = FakeDocker(tmp_path / "fakebin")
+    monkeypatch.setenv("PATH", f"{fake.folder}{os.pathsep}{os.environ['PATH']}")
+    return fake
+
+
+def daemon():
+    from knight import daemons
+
+    return daemons.Daemon("test", TEST_HOST)
+
+
+def a_spec(kb, **changes):
+    fields = dict(
+        source="censys",
+        key_id=KEY_ID,
+        host=HOST,
+        address=ADDRESS,
+        method="GET",
+        paths=(PATH,),
+        header="Authorization",
+        scheme="Bearer",
+        accept=ACCEPT,
+        max_requests=4,
+        max_reply=1 << 20,
+        until=UNTIL,
+    )
+    fields.update(changes)
+    return kb.Spec(**fields)
+
+
+def launch(kb, spec=None, cred=None, **kw):
+    cred = cred or kb.Credential(KEY_ID, bytearray(CANARY))
+    args = dict(
+        daemon=daemon(),
+        name=NAME,
+        image=IMAGE,
+        guard_name=NAME + "-guard",
+        run_id="run-1",
+        engagement="agent-0123456789ab",
+        lane="osint",
+        call_id="c" * 32,
+        attempt=1,
+        deadline=datetime(2033, 5, 18, 3, 33, 20, tzinfo=UTC),
+    )
+    args.update(kw)
+    return cred, kb.start(spec or a_spec(kb), cred, **args)
+
+
+def test_the_brokers_argv_and_environment_hold_no_key(kb, fake_docker, capsys):
+    cred, handle = launch(kb)
+    report = handle.close()
+    runs = [c for c in fake_docker.calls if dockerargv.sub(c["argv"]) == "run"]
+    assert len(runs) == 1
+    # The canary is where it must be, so its absence elsewhere means something.
+    assert fake_docker.stdin == frame(CANARY)
+    for c in fake_docker.calls:
+        for word in c["argv"]:
+            for form in forms(CANARY):
+                assert form.decode() not in word
+        for name, value in c["env"].items():
+            for form in forms(CANARY):
+                assert form.decode() not in name and form.decode() not in value
+    printed = capsys.readouterr()
+    assert CANARY.decode() not in printed.out + printed.err
+    assert CANARY.decode() not in repr(report) + repr(handle) + repr(cred)
+    # The harness's own copy is zeroed once the frame is written.
+    assert cred.key == bytearray(len(CANARY))
+    assert report == kb.Report(
+        requests=1, refused={"path": 2, "call_ended": 1}, complete=True, unstopped=False
+    )
+    # A broker that ends on its own is never killed, and standard error is dropped.
+    assert [s[0] for s in fake_docker.subs()] == ["run"]
+    assert "standard error" not in repr(report)
+
+
+def test_the_frame_is_written_unbuffered_through_a_memoryview_and_zeroed(
+    kb, fake_docker, monkeypatch
+):
+    popened, written = [], []
+    real_popen, real_write = kb.subprocess.Popen, kb.os.write
+
+    def popen(*a, **kw):
+        popened.append(kw)
+        return real_popen(*a, **kw)
+
+    def write(fd, data):
+        written.append(data)
+        assert isinstance(data, memoryview) and isinstance(data.obj, bytearray)
+        return real_write(fd, data)
+
+    monkeypatch.setattr(kb.subprocess, "Popen", popen)
+    monkeypatch.setattr(kb.os, "write", write)
+    _, handle = launch(kb)
+    handle.close()
+    assert popened and popened[0]["bufsize"] == 0
+    assert (
+        popened[0]["stdin"]
+        == popened[0]["stdout"]
+        == popened[0]["stderr"]
+        == kb.subprocess.PIPE
+    )
+    assert written
+    for view in written:
+        assert view.obj == bytearray(len(view.obj))
+    assert fake_docker.stdin == frame(CANARY)
+
+
+def test_a_credential_never_shows_its_key_in_repr_str_or_an_error(kb):
+    cred = kb.Credential(KEY_ID, bytearray(CANARY))
+    shown = [
+        repr(cred),
+        str(cred),
+        f"{cred}",
+        f"{cred!r}",
+        repr([cred]),
+        repr({"c": cred}),
+    ]
+    assert repr(cred) == str(cred) == f"Credential({KEY_ID}, withheld)"
+    for text in shown:
+        for form in forms(CANARY):
+            assert form.decode() not in text
+    err = kb.BrokerError(f"could not start {cred}")
+    assert CANARY.decode() not in str(err) + repr(err)
+    import copy
+    import pickle
+
+    for leak in (lambda: pickle.dumps(cred), lambda: copy.copy(cred)):
+        with pytest.raises(TypeError):
+            leak()
+    assert not hasattr(cred, "__dict__")
+    # A key id the store would never make is refused, and so is a key that is not a bytearray it can zero.
+    with pytest.raises(kb.BrokerError):
+        kb.Credential("not-a-key-id", bytearray(CANARY))
+    with pytest.raises(kb.BrokerError):
+        kb.Credential(KEY_ID, CANARY)
+
+
+NAMED_KEY = b"KNIGHTBROKERCANARY_7f3a_9c2e_d41b"
+
+
+@pytest.mark.parametrize("where", ["argument", "label", "environment", "variable-name"])
+def test_start_refuses_when_the_key_shows_in_an_argument(
+    kb, fake_docker, monkeypatch, where
+):
+    key = NAMED_KEY if where == "variable-name" else CANARY
+    cred = kb.Credential(KEY_ID, bytearray(key))
+    spec, kw = a_spec(kb), {}
+    if where == "argument":
+        spec = a_spec(kb, paths=(PATH, "/v3/" + CANARY.decode()))
+    elif where == "label":
+        kw = {"run_id": "run-" + CANARY.decode()}
+    elif where == "environment":
+        monkeypatch.setenv("KNIGHT_TEST_LEAK", "x" + CANARY.decode() + "x")
+    else:
+        monkeypatch.setenv("LEAK_" + NAMED_KEY.decode(), "1")
+    with pytest.raises(kb.BrokerError) as info:
+        launch(kb, spec=spec, cred=cred, **kw)
+    assert KEY_ID in str(info.value) and key.decode() not in str(info.value)
+    # Nothing ran, so nothing was written anywhere, and the harness's copy is zeroed all the same.
+    assert fake_docker.calls == [] and fake_docker.stdin == b""
+    assert cred.key == bytearray(len(cred.key))
+
+
+def test_a_broker_that_never_says_ready_is_killed_and_no_tool_starts(
+    kb, fake_docker, monkeypatch
+):
+    fake_docker.set("mode", "silent")
+    monkeypatch.setattr(kb, "READY_SECONDS", 0.5)
+    cred = kb.Credential(KEY_ID, bytearray(CANARY))
+    with pytest.raises(kb.BrokerError) as info:
+        launch(kb, cred=cred)
+    assert KEY_ID in str(info.value) and "ready" in str(info.value)
+    assert CANARY.decode() not in str(info.value)
+    subs = fake_docker.subs()
+    # The broker's run, then its kill by name; no other container is started.
+    assert [s[0] for s in subs][:2] == ["run", "kill"] and subs[1][1:] == [BROKER_NAME]
+    assert [s[0] for s in subs].count("run") == 1
+    assert fake_docker.stdin == frame(CANARY) and cred.key == bytearray(len(CANARY))
+
+
+def test_a_broker_that_ends_before_it_is_ready_is_refused_with_its_code(
+    kb, fake_docker
+):
+    fake_docker.set("mode", "error")
+    with pytest.raises(kb.BrokerError) as info:
+        launch(kb)
+    assert "key_rule" in str(info.value) and KEY_ID in str(info.value)
+
+
+@pytest.mark.parametrize("ps, unstopped", [("", False), ("0123456789ab\n", True)])
+def test_close_counts_requests_and_refusals_and_kills_a_broker_that_does_not_end(
+    kb, fake_docker, ps, unstopped
+):
+    # One that ends: its counts, read from its lines.
+    _, handle = launch(kb)
+    assert handle.close() == kb.Report(
+        requests=1, refused={"path": 2, "call_ended": 1}, complete=True, unstopped=False
+    )
+    # One that never says done once its standard input closes: killed by name, and unstopped only when the daemon
+    # still lists it after a kill that failed.
+    fake_docker.set("mode", "hang")
+    fake_docker.set("ps", ps)
+    fake_docker.set("kill_exit", "1" if unstopped else "0")
+    _, handle = launch(kb)
+    report = handle.close(seconds=0.5)
+    assert report.complete is False and report.unstopped is unstopped
+    assert (report.requests, report.refused) == (0, {})
+    kills = [s for s in fake_docker.subs() if s[0] == "kill"]
+    assert kills == [["kill", BROKER_NAME]]
+    # Closing again gives the same report and runs nothing more.
+    assert (
+        handle.close() == report
+        and [s for s in fake_docker.subs() if s[0] == "kill"] == kills
+    )
+
+
+GARBAGE = {
+    "not-json": "this is not json\n",
+    "too-long": '{"refused": "path"}' + " " * 300 + "\n",
+    "unknown-code": '{"refused": "something-else"}\n',
+    "unknown-field": '{"requests": 1}\n',
+    "two-fields": '{"request": 1, "refused": "path"}\n',
+    "out-of-order": '{"request": 2}\n',
+    "bool-count": '{"request": true}\n',
+    "ready-again": '{"ready": true}\n',
+    "after-done": '{"done": true}\n{"request": 1}\n',
+    "too-many-lines": '{"refused": "path"}\n' * 60,
+    "not-ascii": '{"refused": "péth"}\n',
+}
+
+
+@pytest.mark.parametrize("lines", GARBAGE.values(), ids=GARBAGE.keys())
+def test_a_broker_that_writes_garbage_is_killed_and_its_report_marked(
+    kb, fake_docker, lines
+):
+    fake_docker.set("mode", "garbage")
+    fake_docker.set("lines", lines)
+    _, handle = launch(kb, spec=a_spec(kb, max_requests=1))
+    report = handle.close(seconds=5)
+    assert report.garbled is True and report.complete is False
+    assert [s for s in fake_docker.subs() if s[0] == "kill"] == [["kill", BROKER_NAME]]
+    assert "something-else" not in repr(report) and "json" not in repr(report)
+
+
+def broker_profile(**changes):
+    from knight import profile
+
+    mapping = {
+        "host": HOST,
+        "method": "GET",
+        "paths": ["/v3/global/asset/host/{subject}"],
+        "credential": {"header": "Authorization", "scheme": "Bearer"},
+        "accept": ACCEPT,
+        "max_requests": 1,
+        "subject": "address",
+    }
+    mapping.update(changes)
+    return profile.Profile({"id": "censys", "broker": mapping})
+
+
+def a_call(subject="192.0.2.1"):
+    return {
+        "engagement": "agent-0123456789ab",
+        "run_id": "run-1",
+        "lane": "osint",
+        "tool": "censys",
+        "subject_kind": "ip_range",
+        "subject": subject,
+        "destination": HOST,
+        "destination_address": ADDRESS,
+    }
+
+
+def test_spec_for_fills_only_the_subject_and_refuses_a_path_the_broker_would_refuse(
+    kb, serve
+):
+    until = datetime.fromtimestamp(UNTIL, UTC)
+    spec = kb.spec_for(broker_profile(), a_call(), KEY_ID, until)
+    assert spec == kb.Spec(
+        source="censys",
+        key_id=KEY_ID,
+        host=HOST,
+        address=ADDRESS,
+        method="GET",
+        paths=("/v3/global/asset/host/192.0.2.1",),
+        header="Authorization",
+        scheme="Bearer",
+        accept=ACCEPT,
+        max_requests=1,
+        max_reply=kb.MAX_REPLY,
+        until=UNTIL,
+    )
+    # Two templates, each filled with the subject as written: nothing is percent-encoded.
+    two = kb.spec_for(
+        broker_profile(paths=["/a/{subject}", "/b/{subject}/c"]),
+        a_call("2001:db8::1"),
+        KEY_ID,
+        until,
+    )
+    assert two.paths == ("/a/2001:db8::1", "/b/2001:db8::1/c")
+    # The broker takes the spec's command line as it stands.
+    words = kb.broker_args(spec)
+    parsed = serve.arguments(words)
+    assert (parsed.host, parsed.address, parsed.path, parsed.until) == (
+        HOST,
+        ADDRESS,
+        list(spec.paths),
+        UNTIL,
+    )
+    for prof, call in [
+        (broker_profile(paths=["/v3/{subject}/{other}"]), a_call()),
+        (broker_profile(paths=["/v3/{subject"]), a_call()),
+        (broker_profile(paths=["v3/{subject}"]), a_call()),
+        (broker_profile(paths=["/v3 x/{subject}"]), a_call()),
+        (broker_profile(paths=["/v3/{subject}#top"]), a_call()),
+        (broker_profile(paths=["/v3\\{subject}"]), a_call()),
+        (broker_profile(paths=["/v3/%00/{subject}"]), a_call()),
+        (broker_profile(paths=["/" + "a" * 2040 + "/{subject}"]), a_call()),
+        (broker_profile(paths=[]), a_call()),
+        (broker_profile(paths=[f"/p{n}/{{subject}}" for n in range(17)]), a_call()),
+        (broker_profile(), a_call("192.0.2.1/../../admin")),
+        (broker_profile(), a_call("192.0.2.1?page=2")),
+        (broker_profile(), a_call("192.0.2.1#x")),
+        (broker_profile(), a_call("192.0.2.1%2f")),
+        (broker_profile(), a_call("192.0.2.1 x")),
+        (broker_profile(), a_call("")),
+        (broker_profile(host="API.example.test"), a_call()),
+        (broker_profile(method="POST"), a_call()),
+        (broker_profile(credential={"header": "Cookie", "scheme": "Bearer"}), a_call()),
+        (broker_profile(max_requests=33), a_call()),
+        (broker_profile(accept="json"), a_call()),
+        (profile_without_broker(), a_call()),
+    ]:
+        with pytest.raises(kb.BrokerError):
+            kb.spec_for(prof, call, KEY_ID, until)
+    with pytest.raises(kb.BrokerError):
+        kb.spec_for(
+            broker_profile(),
+            dict(a_call(), destination_address="127.0.0.1"),
+            KEY_ID,
+            until,
+        )
+
+
+def profile_without_broker():
+    from knight import profile
+
+    return profile.Profile({"id": "crtsh"})
+
+
+PATH_TABLE = [
+    "/a",
+    "/",
+    "/v3/host/192.0.2.1",
+    "/a?b=c",
+    "/a#b",
+    "/a\\b",
+    "/a%00",
+    "/a b",
+    "a",
+    "/a\x01",
+    "/a\x7f",
+    "/" + "a" * 2047,
+    "/" + "a" * 2048,
+    "/a%2F",
+    "/é",
+]
+
+
+@pytest.mark.parametrize("path", PATH_TABLE, ids=range(len(PATH_TABLE)))
+def test_the_harness_path_rule_is_the_brokers(kb, serve, path):
+    def broker_refuses() -> bool:
+        try:
+            serve._path(path)
+        except ValueError:
+            return True
+        return False
+
+    assert kb.path_refused(path) == broker_refuses()
+
+
+def test_the_harness_bounds_and_codes_are_the_brokers(kb, serve):
+    assert kb.PORT == serve.PORT == 9480
+    assert kb.URL == "http://127.0.0.1:9480"
+    assert (kb.REFUSAL_CAP, kb.BACKLOG, kb.MAX_REQUESTS, kb.MAX_PATHS) == (
+        serve.REFUSAL_CAP,
+        serve.BACKLOG,
+        serve.MAX_REQUESTS,
+        serve.MAX_PATHS,
+    )
+    assert kb.MAX_REPLY <= serve.MAX_REPLY
+    text = (ROOT / "broker" / "serve.py").read_text()
+    refusals = set(re.findall(r'Refused\("([a-z_]+)"\)', text)) | set(
+        re.findall(r'self\.refuse\(conn, "([a-z_]+)"\)', text)
+    )
+    errors = set(re.findall(r'Fatal\("([a-z_]+)"\)', text)) | set(
+        re.findall(r'error="([a-z_]+)"', text)
+    )
+    assert set(kb.REFUSAL_CODES) == refusals and set(kb.ERROR_CODES) == errors
+    assert set(kb.UID.split(":")) == {"65533"}
+    assert "USER " + kb.UID in (ROOT / "broker" / "Dockerfile").read_text()
+
+
+def test_the_broker_harness_is_a_security_module():
+    import tomllib
+
+    spec = importlib.util.spec_from_file_location(
+        "check_repo", ROOT / "scripts" / "check_repo.py"
+    )
+    check_repo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_repo)
+    assert "src/knight/broker.py" in check_repo.SECURITY_MODULES
+    files = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "tool"
+    ]["mypy"]["files"]
+    assert "src/knight/broker.py" in files
+
+
+def test_the_harness_reads_no_environment_variable():
+    tree = ast.parse((ROOT / "src" / "knight" / "broker.py").read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in ("environ", "getenv", "environb", "putenv"), (
+                node.attr
+            )
