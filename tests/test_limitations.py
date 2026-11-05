@@ -225,6 +225,14 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
     assert "no image carries it" not in effect and "no control stream" not in effect and "pull request 3" not in closed
     gap, effect, closed = _row_with(rows, "A slot whose kill no daemon confirmed stays held")
     assert "no image carries it yet" not in effect and "`container.WRAPPER_GRACE_SECONDS`" in effect and "slice 3.6" not in closed
+    # docs/architecture.md tells the same story of the release as this row: the wrapper is built for
+    # nmap and naabu only, and the release stays off.
+    architecture = (ROOT / "docs" / "architecture.md").read_text()
+    assert "would kill the tool itself is not built" not in architecture, "docs/architecture.md still says the in-image wrapper is not built"
+    release = [line for line in architecture.splitlines() if "safety argument for releasing" in line]
+    assert len(release) == 1, "docs/architecture.md holds no one paragraph on the slot release"
+    for phrase in ("in-image wrapper", "nmap's and naabu's", "nothing in any other tool's container", "the release stays off"):
+        assert phrase in release[0], f"docs/architecture.md's slot release paragraph does not say {phrase!r}"
     # Only nmap and naabu run under the wrapper, which holds while only their profiles declare an output manifest.
     gap, effect, closed = _row_with(rows, "Only nmap and naabu run under the in-image wrapper")
     for phrase in ("`output`", "`unwrapped`", "`image:`", "ZAP", "lab name lookup"):
