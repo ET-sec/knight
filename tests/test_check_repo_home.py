@@ -180,6 +180,47 @@ def test_monkeypatch_undo_under_tests_is_an_error(tmp_path):
         "        class Helper:\n"
         "            m.undo()\n"
         "        m.undo()\n"
+        "\n"
+        "\n"
+        "def test_imported(monkeypatch):\n"
+        "    with monkeypatch.context() as m:\n"
+        "        from os import path as m\n"
+        "        m.undo()\n"
+        "\n"
+        "\n"
+        "def test_caught(monkeypatch):\n"
+        "    with monkeypatch.context() as m:\n"
+        "        try:\n"
+        "            pass\n"
+        "        except OSError as m:\n"
+        "            m.undo()\n"
+        "\n"
+        "\n"
+        "def test_captured(monkeypatch, value):\n"
+        "    with monkeypatch.context() as m:\n"
+        "        match value:\n"
+        "            case m:\n"
+        "                m.undo()\n"
+        "\n"
+        "\n"
+        "def test_starred(monkeypatch, value):\n"
+        "    with monkeypatch.context() as m:\n"
+        "        match value:\n"
+        "            case [*m]:\n"
+        "                m.undo()\n"
+        "\n"
+        "\n"
+        "def test_rest(monkeypatch, value):\n"
+        "    with monkeypatch.context() as m:\n"
+        "        match value:\n"
+        "            case {**m}:\n"
+        "                m.undo()\n"
+        "\n"
+        "\n"
+        "def test_dotted(monkeypatch):\n"
+        "    with monkeypatch.context() as os:\n"
+        "        import os.path\n"
+        "        os.undo()\n"
     )
     mod = load()
     gitrepo.init(tmp_path)
@@ -193,7 +234,7 @@ def test_monkeypatch_undo_under_tests_is_an_error(tmp_path):
     mod.check_monkeypatch_undo(errors, mod.facts.Tree(tmp_path))
     assert errors == ([f"tests/helpers/stand_in.py:{line}: {UNDO}" for line in (4, 11)]
                       + [f"tests/test_aliases.py:{line}: {UNDO}" for line in (5, 9, 10, 11, 12, 16, 17, 20, 24, 28)]
-                      + [f"tests/test_bodies.py:{line}: {UNDO}" for line in (8, 12, 19, 24, 30, 37, 43)]
+                      + [f"tests/test_bodies.py:{line}: {UNDO}" for line in (8, 12, 19, 24, 30, 37, 43, 50, 58, 65, 72, 79, 85)]
                       + [f"tests/test_one.py:{line}: {UNDO}" for line in (4, 11)])
 
 

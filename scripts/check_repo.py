@@ -1581,12 +1581,14 @@ def _undo_lines(module: ast.Module) -> set[int]:
                                       scope.args.vararg, scope.args.kwarg) if a is not None}
             withs = [(node, _context_names(node)) for node in own if _context_names(node)]
             targets = {id(item.optional_vars) for node, _ in withs for item in node.items}
-            # A name bound any other way in the function (assigned, a loop or other With target, imported, caught)
-            # may name another object where the undo sits.
+            # A name bound any other way in the function (assigned, a loop or other With target, imported, caught,
+            # captured by a match case) may name another object where the undo sits.
             rebound = {node.id for node in own if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
                        and id(node) not in targets}
-            rebound |= {alias.asname or alias.name for node in own if isinstance(node, ast.alias) for alias in [node]}
-            rebound |= {node.name for node in own if isinstance(node, ast.ExceptHandler) and node.name}
+            rebound |= {node.asname or node.name.split(".")[0] for node in own if isinstance(node, ast.alias)}
+            rebound |= {node.name for node in own if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar))
+                        and node.name}
+            rebound |= {node.rest for node in own if isinstance(node, ast.MatchMapping) and node.rest}
             for node, names in withs:
                 body = {id(inner) for stmt in node.body for inner in (stmt, *_own_nodes(stmt))}
                 held |= {(name, inner) for name in names - params - rebound for inner in body}
