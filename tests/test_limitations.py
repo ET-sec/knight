@@ -642,6 +642,36 @@ def test_the_recheck_pages_say_the_old_summarys_record_stays_published_until_the
         assert "the run's calls hold" not in (ROOT / page).read_text(), page
 
 
+def test_the_signing_pages_say_every_path_signs_a_private_copy_of_one_read() -> None:
+    """`knight scope sign` and `knight approver add` sign an
+    owner-only copy of one read on every path, write nothing beside the file until the signature verifies over the
+    checked canonical form and a read after signing still has it, and put back a pin a refused sign wrote. The signing
+    summary row and the `signature_verified` row still described two reads, a check made only when no passkey is listed
+    or pinned and a pin that stays, and the 0030 note of 2026-11-05 did not say item 15's window is closed. The behavior
+    is tests/test_passkey_signing.py test_scope_sign_never_signs_a_file_swapped_in_after_its_check and tests/test_scope.py
+    test_a_private_copy_rewritten_before_it_is_signed_leaves_no_signature. Failed before: the pages said the pin stays."""
+    said = ("on every path, whether or not a passkey is listed or pinned, the command reads the file once into an owner-only temporary copy",
+            "it writes nothing beside the file until both of these hold after `scope.sign` returns",
+            "puts back a pin that the refused sign wrote",
+            "a passkey approver added to the file while it is signed gets no signature and leaves no pin")
+    gone = ("the pin stays", "between the reads", "one window stays", "stays after the signing is undone", "is undone")
+    gap, effect, closed = _row_with(_gap_rows(), "signing summary")
+    scope_md = (ROOT / "docs" / "scope.md").read_text()
+    row = next(line for line in scope_md.splitlines() if line.startswith("| `signature_verified` |"))
+    for page, text in (("the signing summary row", effect), ("the `signature_verified` row", row)):
+        for phrase in said:
+            assert phrase in text.lower(), f"{page} does not say {phrase!r}"
+        for phrase in gone:
+            assert phrase not in text.lower(), f"{page} still says {phrase!r}"
+    assert "not yet scheduled" not in closed.lower() and closed.startswith("Closed for `knight scope sign` and `knight approver add`")
+    adr30 = (ROOT / "docs" / "decisions" / "0030-authority-and-policy.md").read_text().split("## Notes", 1)[1]
+    note30 = next(line for line in adr30.splitlines() if line.startswith("- Note, 2026-11-05:"))
+    for phrase in ("Item 15's pin window is closed", "seven-key forge of item 17", "refused by the command's schema check"):
+        assert phrase in note30, f"the 0030 note of 2026-11-05 does not say {phrase!r}"
+    assert "def test_scope_sign_never_signs_a_file_swapped_in_after_its_check(" in (ROOT / "tests" / "test_passkey_signing.py").read_text()
+    assert "def test_a_private_copy_rewritten_before_it_is_signed_leaves_no_signature(" in (ROOT / "tests" / "test_scope.py").read_text()
+
+
 def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
     """What exists today names knightd and its four commands, a section says how they behave,
     and a Known gaps row says each thing the pull request leaves open. The closed rows are gone,
