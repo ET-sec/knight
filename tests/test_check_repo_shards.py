@@ -221,7 +221,6 @@ def test_a_shard_with_two_pytest_steps_is_reported(shards):
     ("env", {"PYTEST_ADDOPTS": "--collect-only"}),
     ("env", {"BASH_ENV": "/dev/null"}),
     ("defaults", {"run": {"shell": "true {0}"}}),
-    ("if", "false"),
     ("container", "python:3.12"),
     ("services", {"db": {"image": "postgres"}}),
     ("strategy", {"matrix": {"python": ["3.12"]}}),
@@ -233,8 +232,50 @@ def test_a_shard_job_key_that_could_change_what_it_runs_is_reported(shards, key,
     def soften(doc):
         doc["jobs"]["unit-3"][key] = value
 
-    assert shards(soften) == [f"{CI}: shard unit-3 sets {key}; a shard job has only runs-on, timeout-minutes, outputs and"
-                              " steps, so nothing around its steps changes what they run"]
+    assert shards(soften) == [f"{CI}: shard unit-3 sets {key}; a shard job has only runs-on, timeout-minutes, outputs,"
+                              " steps and the one if that skips it on a pull request, so nothing around its steps changes"
+                              " what they run"]
+
+
+# The Actions minutes trim (2026-11-05): until the repository's debut the shards run in the daily run on main and in a
+# run by hand, and skip on a pull request. The policy job's gate step passes a pull request only when every shard
+# was skipped (tests/injection/test_required_checks.py).
+SKIP_ON_PULL_REQUEST = "github.event_name != 'pull_request'"
+
+
+def test_each_shard_skips_on_a_pull_request_with_the_one_if_the_template_holds():
+    doc = yaml.safe_load((REPO / CI).read_text())
+    assert _module(REPO).SHARD_JOB["if"] == SKIP_ON_PULL_REQUEST
+    want = _module(REPO).shard_job(doc["jobs"]["policy"], 1, 3, ["tests/test_x.py"])
+    assert set(want) == {"runs-on", "timeout-minutes", "outputs", "steps", "if"}
+    assert want["if"] == SKIP_ON_PULL_REQUEST
+    for shard in SHARDS:
+        assert doc["jobs"][shard]["if"] == SKIP_ON_PULL_REQUEST, shard
+
+
+@pytest.mark.parametrize("value", [
+    None,
+    "false",
+    "always()",
+    "github.event_name == 'pull_request'",
+    "github.event_name != 'schedule'",
+    "${{ github.event_name != 'pull_request' }}",
+    "github.event_name != 'pull_request' || true",
+    "github.event_name != 'pull_request' && false",
+], ids=["dropped", "false", "always", "only-on-pull-requests", "skips-the-daily-run", "wrapped", "or-true",
+        "and-false"])
+def test_a_shard_if_other_than_the_one_that_skips_it_on_a_pull_request_is_reported(shards, value):
+    # The value is fixed, a wrapped form of the same test included, so no shard can skip the daily run, run on a pull
+    # request alone or never run.
+    def other(doc):
+        job = doc["jobs"]["unit-1"]
+        if value is None:
+            job.pop("if")
+        else:
+            job["if"] = value
+
+    assert shards(other) == [f"{CI}: shard unit-1 differs from the shard template at if; only its module list may"
+                             " change (scripts/check_repo.py shard_job)"]
 
 
 @pytest.mark.parametrize("change", [

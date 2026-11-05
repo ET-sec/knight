@@ -1091,8 +1091,12 @@ SHARD_MODULE = re.compile(r"tests/[A-Za-z0-9_/]+\.py")
 # to GITHUB_OUTPUT when KNIGHT_SHARD_COUNT is 1 (tests/shardcount.py); the policy job fails when the shards between
 # them ran fewer than the floor (scripts/facts.py gate_step, GA-314).
 SHARD_STEP_ID = "pytest"
+# Until the debut each shard skips on a pull request through this one `if`, fixed in value (owner, 2026-11-05, the
+# Actions minutes trim); the policy job's gate step passes a pull request only when every shard was skipped
+# (scripts/facts.py gate_step), so a shard that ran and failed there still fails it.
+SHARD_IF = "github.event_name != 'pull_request'"
 SHARD_JOB = {"runs-on": "ubuntu-latest", "timeout-minutes": 30,
-             "outputs": {"collected": f"${{{{ steps.{SHARD_STEP_ID}.outputs.collected }}}}"}}
+             "outputs": {"collected": f"${{{{ steps.{SHARD_STEP_ID}.outputs.collected }}}}"}, "if": SHARD_IF}
 SHARD_ENV = {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep", "KNIGHT_SHARD_COUNT": "1"}
 # The setup steps of the policy job and of every shard, held whole: name, run, with and env. Only the ref after the
 # `@` of an action is taken from the policy job, so a Dependabot bump that moves one pin in every job alike passes.
@@ -1245,13 +1249,14 @@ def check_shards(errors: list[str], tree: facts.Tree | None = None) -> None:
         if isinstance(want, str):
             errors.append(want)
             return
-        # Job keys reach every step: a job that may fail reports success to the job that needs it, an if or a matrix
-        # changes whether and how it runs, env and defaults change what the pytest step runs, a container or services
-        # change where, and a name of its own could be a second check called policy.
+        # Job keys reach every step: a job that may fail reports success to the job that needs it, a matrix changes
+        # how it runs and an if other than SHARD_IF whether it runs, env and defaults change what the pytest step runs,
+        # a container or services change where, and a name of its own could be a second check called policy.
         extra = sorted(set(job) - set(want))
         if extra:
             errors.append(f"{CI}: shard {shard} sets {', '.join(extra)}; a shard job has only runs-on, timeout-minutes,"
-                          " outputs and steps, so nothing around its steps changes what they run")
+                          " outputs, steps and the one if that skips it on a pull request, so nothing around its steps"
+                          " changes what they run")
         # Every step is held to the template too, so no step may set the environment of the next, soften the pytest
         # step, or run an unpinned action or an unchecked OPA.
         elif job != want:

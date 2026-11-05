@@ -1663,3 +1663,20 @@ def test_limitations_says_an_on_path_router_can_shrink_the_path_mtu() -> None:
     script = (ROOT / "guard" / "guard.sh").read_text()
     assert '$t -A INPUT -p "$proto" "$flag" "$mtu" -m conntrack --ctstate RELATED -j ACCEPT' in script
     assert "mtu=fragmentation-needed" in script and "mtu=packet-too-big" in script
+
+
+def test_known_gaps_says_ci_runs_no_unit_tests_on_a_pull_request_until_the_debut() -> None:
+    """The Actions minutes trim (2026-11-05): the unit test shards skip on a pull request, so a unit failure seen only
+    on Linux reaches main and shows in the next daily run. The row says what still runs and what closes it, and
+    ci.yml is as the row says."""
+    gap, effect, closed = _row_with(_gap_rows(), "CI runs no unit tests")
+    for phrase in ("`unit-1`, `unit-2` and `unit-3`", "skip on a pull request", "only when every shard was skipped",
+                   "daily run on main", "full suite", "before it pushes", "seen only on Linux reaches main",
+                   "next daily run", "`lab`, `repo-checks`, `secrets` and `workflow-audit`", "Semgrep"):
+        assert phrase in effect, phrase
+    assert closed.startswith("The debut") and "run on pull requests again" in closed
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    for shard in ("unit-1", "unit-2", "unit-3"):
+        assert ci["jobs"][shard]["if"] == "github.event_name != 'pull_request'", shard
+    for job in ("lab", "repo-checks", "secrets", "workflow-audit", "policy"):
+        assert "if" not in ci["jobs"][job] or ci["jobs"][job]["if"] == "always()", job

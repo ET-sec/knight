@@ -271,13 +271,20 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Every unit test shard this job needs passed, and between them they ran at least the floor of tests
+      - name: Every unit test shard this job needs passed, and between them they ran at least the floor of tests, or on a pull request every shard was skipped
         env:
+          EVENT_NAME: ${{ github.event_name }}
           RESULT_UNIT_1: ${{ needs.unit-1.result }}
           RESULT_UNIT_2: ${{ needs.unit-2.result }}
           COLLECTED_UNIT_1: ${{ needs.unit-1.outputs.collected }}
           COLLECTED_UNIT_2: ${{ needs.unit-2.outputs.collected }}
         run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            test "$RESULT_UNIT_1" = skipped || { echo "unit-1 ended $RESULT_UNIT_1 on a pull request, where every unit test shard is skipped"; exit 1; }
+            test "$RESULT_UNIT_2" = skipped || { echo "unit-2 ended $RESULT_UNIT_2 on a pull request, where every unit test shard is skipped"; exit 1; }
+            echo "On a pull request every unit test shard is skipped: the unit tests run in the daily run on main and on the developer's machine"
+            exit 0
+          fi
           test "$RESULT_UNIT_1" = success || { echo "unit-1 ended $RESULT_UNIT_1, not success"; exit 1; }
           test "$RESULT_UNIT_2" = success || { echo "unit-2 ended $RESULT_UNIT_2, not success"; exit 1; }
           [[ "$COLLECTED_UNIT_1" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-1 published no count of the tests it ran"; exit 1; }
@@ -327,6 +334,25 @@ def test_the_gate_check_runs_with_the_facts_check(repo):
     ci.write_text(GATED.replace("    if: always()\n", ""))
     errors = facts.run()
     assert len(errors) == 1 and "if: always()" in errors[0]
+
+
+def test_the_gate_step_without_its_pull_request_branch_is_refused(repo):
+    """The Actions minutes trim (2026-11-05): the shards skip on a pull request, so the gate step passes one only when
+    every shard was skipped. The step from before, which failed every pull request, and one whose pull request branch
+    lets a shard that ran through, are both refused with the step it expects."""
+    ci = repo / ".github/workflows/ci.yml"
+    ci.write_text(GATED)
+    facts.run(fix=True)
+    assert facts.run() == []
+    lines = GATED.splitlines(keepends=True)
+    start = lines.index('          if [ "$EVENT_NAME" = pull_request ]; then\n')
+    before = "".join(lines[:start] + lines[lines.index("          fi\n") + 1:])
+    before = before.replace("          EVENT_NAME: ${{ github.event_name }}\n", "").replace(
+        ", or on a pull request every shard was skipped", "")
+    for changed in (before, GATED.replace("= skipped ||", "!= success ||")):
+        ci.write_text(changed)
+        errors = facts.run()
+        assert len(errors) == 1 and "first step" in errors[0] and "= pull_request ]; then" in errors[0]
 
 
 def test_the_gate_steps_floor_comes_from_scripts_ci_floor_toml(repo):

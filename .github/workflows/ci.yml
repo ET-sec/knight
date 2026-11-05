@@ -30,14 +30,18 @@ jobs:
   # largest first, each into the shard with the lowest sum so far, about 850 seconds each. Each shard has the setup
   # the tests need: the pinned OPA checked against its hash for the tests that run the gate, and Semgrep in an
   # environment of its own for tests/test_semgrep.py. The shards are not required checks: the policy job needs them
-  # and fails unless each one passed. Each shard is held to one template (scripts/check_repo.py shard_job): the
-  # setup steps in SHARD_SETUP, which the policy job has too, then the pytest step, with only the module list free
-  # and no job key beyond runs-on, timeout-minutes, outputs and steps. Each pytest step counts the tests whose body
+  # and fails unless each one passed. Until the debut each shard skips on a pull request (the Actions minutes trim,
+  # 2026-11-05), so the unit tests run in the daily run on main, in a run by hand and on the developer's machine; on a
+  # pull request the policy job fails unless each one was skipped. Each shard is held to one template
+  # (scripts/check_repo.py shard_job): the setup steps in SHARD_SETUP, which the policy job has too, then the pytest
+  # step, with only the module list free and no job key beyond runs-on, timeout-minutes, outputs, steps and the one if
+  # that skips it on a pull request (SHARD_IF). Each pytest step counts the tests whose body
   # ran and prints the seconds of each module (tests/shardcount.py, on with KNIGHT_SHARD_COUNT), and the job
   # publishes the count as its `collected` output for the policy job. A setup step changes in SHARD_SETUP and every job at once; only an
   # action's pinned ref is read from the policy job, so a Dependabot bump passes. Nothing here sets env or defaults
   # at the workflow level, since those would reach every shard.
   unit-1:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -125,6 +129,7 @@ jobs:
           tests/test_zap.py
 
   unit-2:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -218,6 +223,7 @@ jobs:
           tests/test_wrapper_vectors.py
 
   unit-3:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -308,6 +314,8 @@ jobs:
   # job skipped because a job it needs failed reports a skipped check, which GitHub counts as passed; its first step
   # fails unless each shard's result is exactly success and, from the counts the shards publish, they ran at least the
   # floor of tests in scripts/ci-floor.toml between them (scripts/facts.py gate_errors holds this step and the if).
+  # On a pull request, where every shard skips until the debut, the first step instead fails unless each shard's
+  # result is exactly skipped, so a shard that ran and failed still fails it; the steps after it run on every event.
   # After adding tests, change the floor number in scripts/ci-floor.toml and on this step's floor line, then run
   # `python scripts/facts.py --check`; the step it prints on a mismatch is the reference.
   policy:
@@ -316,8 +324,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - name: Every unit test shard this job needs passed, and between them they ran at least the floor of tests
+      - name: Every unit test shard this job needs passed, and between them they ran at least the floor of tests, or on a pull request every shard was skipped
         env:
+          EVENT_NAME: ${{ github.event_name }}
           RESULT_UNIT_1: ${{ needs.unit-1.result }}
           RESULT_UNIT_2: ${{ needs.unit-2.result }}
           RESULT_UNIT_3: ${{ needs.unit-3.result }}
@@ -325,6 +334,13 @@ jobs:
           COLLECTED_UNIT_2: ${{ needs.unit-2.outputs.collected }}
           COLLECTED_UNIT_3: ${{ needs.unit-3.outputs.collected }}
         run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            test "$RESULT_UNIT_1" = skipped || { echo "unit-1 ended $RESULT_UNIT_1 on a pull request, where every unit test shard is skipped"; exit 1; }
+            test "$RESULT_UNIT_2" = skipped || { echo "unit-2 ended $RESULT_UNIT_2 on a pull request, where every unit test shard is skipped"; exit 1; }
+            test "$RESULT_UNIT_3" = skipped || { echo "unit-3 ended $RESULT_UNIT_3 on a pull request, where every unit test shard is skipped"; exit 1; }
+            echo "On a pull request every unit test shard is skipped: the unit tests run in the daily run on main and on the developer's machine"
+            exit 0
+          fi
           test "$RESULT_UNIT_1" = success || { echo "unit-1 ended $RESULT_UNIT_1, not success"; exit 1; }
           test "$RESULT_UNIT_2" = success || { echo "unit-2 ended $RESULT_UNIT_2, not success"; exit 1; }
           test "$RESULT_UNIT_3" = success || { echo "unit-3 ended $RESULT_UNIT_3, not success"; exit 1; }
