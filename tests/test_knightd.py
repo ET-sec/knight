@@ -930,6 +930,7 @@ def test_the_loop_exports_an_engagements_chain_on_its_own_thread_and_never_write
     """On the loop's own pass, the chain of an engagement with unfinished rows reaches its event log as chain_entry
     events, from the loop's thread alone, and the chain's bytes are left as they were."""
     fast(monkeypatch)
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
     entry = audit.append("eng-1", "scope_approved", {"scope": "lab"})
     chain = audit.chain_path("eng-1").read_bytes()
     threads: list[str] = []
@@ -957,6 +958,7 @@ def test_an_engagement_whose_chain_is_behind_is_exported_again_until_it_is_caugh
     chain held the loop, its heartbeat and its dead man's switch until every entry was written. A pass now exports at
     most eventlog.EXPORT_LINES entries of each chain, and an engagement whose chain has more is exported again on the
     next export even once it has no unfinished row, until it is caught up."""
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
     chain = audit.chain_path("eng-1")
     paths.private_dir(chain.parent)
     chain.write_bytes(b"".join((json.dumps({"seq": seq, "hash": f"{seq:064x}", "kind": "scope_approved",

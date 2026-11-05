@@ -18,21 +18,25 @@ caller: `emit` returns False, and the first time each of the two causes comes, o
 standard error says so, naming neither the value nor the path.
 
 `export_chain(engagement)` mirrors the audit chain into the engagement's log: each whole entry past the cursor
-(`audit.cursor` in the engagement's folder of the log, the byte offset read to) becomes one `chain_entry` event that
-carries the entry's seq, hash and kind at the entry's time, and nothing else of it. The chain is opened read-only with
-`O_NOFOLLOW`, before any folder of the log is made, and its lock is never taken, so a torn last line waits for the
-next pass. A pass exports at most `EXPORT_LINES` entries and reads about `EXPORT_BYTES`, so a long chain is
-exported over several passes of knightd's loop and never holds it. A line that is not an entry of the chain's form is skipped and counted. A lost or bad cursor exports the
-chain again from its start, so the mirror may repeat or lag and is never evidence; the chain is. A chain that cannot
-be read warns once, as a write does. This module is one of knightd's own
-(scripts/check_repo.py `KNIGHTD_MODULES`): it never writes the chain or the queue, and it runs no command and opens no
-socket. docs/events.md describes the logs for operators; LIMITATIONS.md, Known gaps, says what they leave open: a log
-keeps real engagement ids, and `knight engagement close` purges none.
+(`audit.cursor` in the engagement's folder of the log: the byte offset read to, and where the last line read starts
+and its SHA-256) becomes one `chain_entry` event that carries the entry's seq, hash and kind at the entry's time, and
+nothing else of it. The chain is opened read-only with `O_NOFOLLOW`, before any folder of the log is made, and its lock
+is never taken, so a torn last line waits for the next pass, and the last whole line waits while its time is within
+`SETTLE_SECONDS` of the present, as audit.py writes a line before it flushes it and cuts it back when the flush fails.
+A pass exports at most `EXPORT_LINES` entries and reads about `EXPORT_BYTES`, so a long chain is exported over several
+passes of knightd's loop and never holds it. A line that is not an entry of the chain's form is skipped and counted. A
+lost or bad cursor, or one whose last line the chain no longer holds where it was read, exports the chain again from
+its start, so the mirror may repeat or lag and is never evidence; the chain is. A chain that cannot be read warns
+once, as a write does. This module is one of knightd's own (scripts/check_repo.py `KNIGHTD_MODULES`): it never
+writes the chain or the queue, and it runs no command and opens no socket. docs/events.md describes the logs for
+operators; LIMITATIONS.md, Known gaps, says what they leave open: a log keeps real engagement ids, and
+`knight engagement close` purges none.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -52,15 +56,20 @@ ENGAGEMENT_FILE = "events.jsonl"
 ROTATED = ".1"
 # The size past which a log file is renamed to its one `.1` copy.
 MAX_FILE_BYTES = 8 * 1024 * 1024
-# The audit export's cursor, in an engagement's folder of the log: the byte offset of its chain the last pass read to.
+# The audit export's cursor, in an engagement's folder of the log: the byte offset of its chain the last pass read to,
+# and, past the first byte, where the last line it read starts and that line's SHA-256, which the next pass finds
+# there before it goes on.
 CURSOR_FILE = "audit.cursor"
-CURSOR_BYTES = 20
-CURSOR = re.compile(rb"[0-9]{1,20}")
+CURSOR_BYTES = 20 + 1 + 20 + 1 + 64
+CURSOR = re.compile(rb"([0-9]{1,20})(?: ([0-9]{1,20}) ([0-9a-f]{64}))?")
 READ_BYTES = 1024 * 1024
 # What one pass of the audit export takes at most, so a long chain never holds knightd's loop, its heartbeat or its
 # dead man's switch: the entries it exports, and the bytes it reads past the cursor once a newline is among them.
 EXPORT_LINES = 1000
 EXPORT_BYTES = 1024 * 1024
+# The chain's last whole line waits while its time is within this many seconds of the present: audit._write_entry
+# writes a line before it flushes it, and cuts it back when the flush fails.
+SETTLE_SECONDS = 2
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
@@ -186,24 +195,50 @@ class Export(NamedTuple):
     more: bool = False
 
 
-def _cursor(folder: int) -> int:
-    """The byte offset of the chain the last pass read to, or 0 when there is none or it holds anything but one."""
+class Cursor(NamedTuple):
+    """Where the last pass stopped: the byte offset of the chain it read to, and where the last line it read starts
+    and that line's SHA-256 in hex, both None at the first byte."""
+
+    offset: int
+    start: int | None = None
+    digest: str | None = None
+
+
+def _cursor(folder: int) -> Cursor:
+    """The cursor the last pass wrote, or the first byte when there is none or it holds anything but one: an offset
+    alone at the first byte, and past it the offset, the start of its last line and that line's hash."""
     try:
         fd = os.open(CURSOR_FILE, READ_FLAGS, dir_fd=folder)
     except FileNotFoundError:
-        return 0
+        return Cursor(0)
     try:
         _own(fd, stat.S_IFREG, "the audit export's cursor")
         text = os.read(fd, CURSOR_BYTES + 1)
     finally:
         os.close(fd)
-    return int(text) if CURSOR.fullmatch(text) else 0
+    found = CURSOR.fullmatch(text)
+    if found is None or int(found[1]) == 0 or found[2] is None or int(found[2]) >= int(found[1]):
+        return Cursor(0)
+    return Cursor(int(found[1]), int(found[2]), found[3].decode("ascii"))
 
 
-def _set_cursor(folder: int, offset: int) -> None:
-    """Replace the cursor with `offset`, through a file of this process's that is renamed over it."""
+def _holds(chain: int, cursor: Cursor) -> bool:
+    """Whether the chain still holds the cursor's last line where it was read: a whole line from its start, after a
+    newline or at the first byte, to the offset, with the same SHA-256."""
+    if cursor.start is None or cursor.digest is None:
+        return cursor.offset == 0
+    length = cursor.offset - cursor.start
+    line = os.pread(chain, length, cursor.start)
+    before = os.pread(chain, 1, cursor.start - 1) if cursor.start else b"\n"
+    return (len(line) == length and line.endswith(b"\n") and before == b"\n"
+            and hashlib.sha256(line).hexdigest() == cursor.digest)
+
+
+def _set_cursor(folder: int, cursor: Cursor) -> None:
+    """Replace the cursor with `cursor`, through a file of this process's that is renamed over it."""
     temp = f"{CURSOR_FILE}.{os.getpid()}.tmp"
-    line = str(offset).encode("ascii")
+    text = str(cursor.offset) if cursor.start is None else f"{cursor.offset} {cursor.start} {cursor.digest}"
+    line = text.encode("ascii")
     try:
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | READ_FLAGS, 0o600, dir_fd=folder)
         try:
@@ -231,6 +266,15 @@ def _read_from(fd: int, offset: int) -> tuple[bytes, bool]:
         if size >= EXPORT_BYTES and whole:
             return b"".join(chunks), False
     return b"".join(chunks), True
+
+
+def _settling(event: dict[str, Any] | None, now: datetime) -> bool:
+    """Whether a chain line whose event is `event` is too new to export: its time within SETTLE_SECONDS of `now`
+    either way, so a clock set back holds it no longer than a clock set forward."""
+    if event is None:
+        return False
+    when = datetime.strptime(event["time"], events.TIME_FORMAT).replace(tzinfo=UTC)
+    return abs((now - when).total_seconds()) < SETTLE_SECONDS
 
 
 def _entry_event(engagement: str, line: str) -> dict[str, Any] | None:
@@ -261,9 +305,12 @@ def export_chain(engagement: str) -> Export:
     is no such entry is skipped and counted. A pass takes at most EXPORT_LINES lines and reads about EXPORT_BYTES
     past the cursor, and says when the chain may hold more, which the next pass goes on with. The chain is read as it
     is, opened to read with no link followed and no wait on a first-in, first-out pipe, and never verified, locked or
-    written, so a torn last line waits for a later pass. A cursor past the chain's end restarts at its first byte, and a lost one re-exports every entry: the events
-    may repeat, and a reader keeps one per (engagement, seq, hash). An engagement with no chain writes nothing. It
-    never raises: a chain or log that cannot be read or written exports what it could and warns once."""
+    written, so a torn last line waits for a later pass, and the last whole line waits while its time is within
+    SETTLE_SECONDS of the present. A cursor past the chain's end, or whose last line the chain no longer holds where
+    it was read, as when audit.py cut back a line whose flush failed, restarts at the chain's first byte, and a lost
+    one re-exports every entry: the events may repeat, and a reader keeps the last one exported per (engagement,
+    seq). An engagement with no chain writes nothing. It never raises: a chain or log that cannot be read or written
+    exports what it could and warns once."""
     if type(engagement) is not str or not paths.safe_id(engagement):
         return Export(0, 0)
     exported = skipped = 0
@@ -278,25 +325,29 @@ def export_chain(engagement: str) -> Export:
         _own(chain, stat.S_IFREG, "the audit chain")
         opened.extend(_folders(engagement))
         folder = opened[-1]
-        cursor = offset = _cursor(folder)
-        if offset > os.fstat(chain).st_size:
-            offset = 0
-        read, ended = _read_from(chain, offset)
+        cursor = _cursor(folder)
+        at = cursor if cursor.offset <= os.fstat(chain).st_size and _holds(chain, cursor) else Cursor(0)
+        read, ended = _read_from(chain, at.offset)
         whole, _ = audit.whole_lines(read.decode("utf-8", "surrogateescape"))
         lines = whole.split("\n")[:-1]
         more = len(lines) > EXPORT_LINES or not ended
+        now = datetime.now(UTC)
         try:
-            for line in lines[:EXPORT_LINES]:
+            for n, line in enumerate(lines[:EXPORT_LINES]):
                 event = _entry_event(engagement, line)
+                if ended and n == len(lines) - 1 and _settling(event, now):
+                    more = True
+                    break
                 if event is None:
                     skipped += 1
                 else:
                     _append(folder, ENGAGEMENT_FILE, events.encode(event))
                     exported += 1
-                offset += len(line.encode("utf-8", "surrogateescape")) + 1
+                raw = line.encode("utf-8", "surrogateescape") + b"\n"
+                at = Cursor(at.offset + len(raw), at.offset, hashlib.sha256(raw).hexdigest())
         finally:
-            if offset != cursor:
-                _set_cursor(folder, offset)
+            if at != cursor:
+                _set_cursor(folder, at)
     except Exception as exc:  # noqa: BLE001 - an export that fails never fails knightd's loop
         reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
         if isinstance(exc, _NotOurs):

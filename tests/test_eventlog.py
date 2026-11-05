@@ -48,6 +48,13 @@ def probe(monkeypatch):
     return events.register(_probe())
 
 
+@pytest.fixture(autouse=True)
+def settled(monkeypatch):
+    """The audit export's newest entry waits for nothing here, so a pass right after an append exports it; the tests
+    of that wait set eventlog.SETTLE_SECONDS themselves."""
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
+
+
 def _emit(**changes):
     args = {"count": 3, "ready": True, "ratio": 0.5, "state": "on", "call": CALL}
     args.update(changes)
@@ -362,8 +369,9 @@ def test_eventlog_py_imports_only_the_standard_library_and_knights_own_modules()
             found |= {alias.name for alias in node.names}
         elif isinstance(node, ast.ImportFrom):
             found |= {f"{node.module}.{alias.name}" for alias in node.names}
-    # The audit export reads the chain through knight.audit, which it only reads.
-    assert found <= {"__future__.annotations", "contextlib", "json", "os", "re", "stat", "sys", "threading",
+    # The audit export reads the chain through knight.audit, which it only reads. hashlib,
+    # for the hash of the last line the cursor names.
+    assert found <= {"__future__.annotations", "contextlib", "hashlib", "json", "os", "re", "stat", "sys", "threading",
                      "datetime.UTC", "datetime.datetime", "typing.Any", "typing.NamedTuple", "knight.anchor",
                      "knight.audit", "knight.events", "knight.paths", "knight.output.terminal"}, found
 
@@ -516,7 +524,7 @@ def test_a_chain_entry_is_exported_with_seq_hash_kind_and_time_only():
     assert eventlog.export_chain(ENG) == (1, 0, False)
     assert [event["data"]["seq"] for event in _exported()] == [0, 1, 2]
     assert _exported()[-1]["data"]["hash"] == third["hash"]
-    assert _cursor_file().read_bytes() == str(_chain_file().stat().st_size).encode()
+    assert _cursor_file().read_bytes().split()[0] == str(_chain_file().stat().st_size).encode()
     assert _cursor_file().stat().st_mode & 0o777 == 0o600
     # An engagement with no chain exports nothing and writes nothing.
     assert eventlog.export_chain("eng-2") == (0, 0, False)
@@ -558,18 +566,20 @@ def test_a_torn_last_line_is_not_exported():
     torn = _line(1, "b" * 64, "call_committed")
     _raw_chain(whole, torn[:20])
     assert eventlog.export_chain(ENG) == (1, 0, False)
-    assert _cursor_file().read_bytes() == str(len(whole)).encode()
+    assert _cursor_file().read_bytes().split()[0] == str(len(whole)).encode()
     _raw_chain(whole, torn)
     assert eventlog.export_chain(ENG) == (1, 0, False)
     assert [event["data"]["seq"] for event in _exported()] == [0, 1]
     assert eventlog.export_chain(ENG) == (0, 0, False)
 
 
-@pytest.mark.parametrize("cursor", [None, b"999999999", b"abc", b"", b"-1", b"1" * 40])
+@pytest.mark.parametrize("cursor", [None, b"999999999", b"999999999 0 " + b"a" * 64, b"9 9 " + b"a" * 64, b"abc", b"",
+                                    b"-1", b"1" * 40])
 def test_a_cursor_past_the_file_restarts_and_a_lost_cursor_reexports(cursor):
-    """The cursor is the byte offset the next pass reads from. One past the chain's size, as a repair that cut the
-    chain leaves, restarts at the first byte; one that is gone or holds anything but a number re-exports from the
-    start. The events then repeat, so a reader keeps one per (engagement, seq, hash)."""
+    """The cursor is the byte offset the next pass reads from, with where its last line starts and that line's hash.
+    One past the chain's size, as a repair that cut the chain leaves, restarts at the first byte; one that is gone or
+    holds anything but a cursor's form re-exports from the start. The events then repeat, so a reader keeps the last
+    one exported per (engagement, seq)."""
     audit.append(ENG, "scope_approved", {"scope": "lab"})
     audit.append(ENG, "call_committed", {"n": 1})
     assert eventlog.export_chain(ENG) == (2, 0, False)
@@ -581,7 +591,7 @@ def test_a_cursor_past_the_file_restarts_and_a_lost_cursor_reexports(cursor):
     found = _exported()
     assert len(found) == 4
     assert len({(e["engagement"], e["data"]["seq"], e["data"]["hash"]) for e in found}) == 2
-    assert _cursor_file().read_bytes() == str(_chain_file().stat().st_size).encode()
+    assert _cursor_file().read_bytes().split()[0] == str(_chain_file().stat().st_size).encode()
 
 
 def test_a_forged_chain_line_with_a_bad_hash_or_kind_is_skipped_and_counted():
@@ -598,7 +608,7 @@ def test_a_forged_chain_line_with_a_bad_hash_or_kind_is_skipped_and_counted():
     assert eventlog.export_chain(ENG) == (2, len(forged), False)
     assert [(e["data"]["seq"], e["data"]["entry_kind"]) for e in _exported()] == [(0, "scope_approved"),
                                                                                   (11, "call_committed")]
-    assert _cursor_file().read_bytes() == str(_chain_file().stat().st_size).encode()
+    assert _cursor_file().read_bytes().split()[0] == str(_chain_file().stat().st_size).encode()
 
 
 def test_the_exported_event_holds_no_entry_data():
@@ -858,3 +868,44 @@ def test_a_pass_reads_a_bounded_part_of_the_chain(monkeypatch):
     passes = [eventlog.export_chain(ENG) for _ in range(6)]
     assert passes[-1] == (0, 0, False)
     assert [e["data"]["seq"] for e in _exported()] == [0, 1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("longer", [True, False], ids=["longer", "same-length"])
+def test_an_entry_the_chain_rolled_back_is_exported_again_from_the_start_with_the_real_one(longer):
+    """Failed before its change: an entry the export read in audit._write_entry's window between
+    its write and its flush, which the chain then cut back, stayed the mirror's last entry at that seq. The real entry
+    the next append wrote there was never exported: a longer one left the cursor inside it, where its tail was
+    skipped as a broken line, and one of the same length was passed over. The cursor now holds where the last line it
+    read starts and that line's SHA-256, and a pass whose chain no longer holds that line there exports the chain
+    again from its start, so the real entry is exported after the phantom and a reader keeps the last one per seq."""
+    first, phantom = _line(0), _line(1, "a" * 64, "call_committed")
+    _raw_chain(first, phantom)
+    assert eventlog.export_chain(ENG) == (2, 0, False)
+    real = _line(1, "b" * 64, "call_committed", n=12) if longer else _line(1, "b" * 64, "scope_approved")
+    assert (len(real) > len(phantom)) is longer and (len(real) == len(phantom)) is not longer
+    _raw_chain(first, real)
+    assert eventlog.export_chain(ENG) == (2, 0, False)
+    found = [(e["data"]["seq"], e["data"]["hash"]) for e in _exported()]
+    assert found == [(0, "a" * 64), (1, "a" * 64), (0, "a" * 64), (1, "b" * 64)]
+    assert {seq: digest for seq, digest in found} == {0: "a" * 64, 1: "b" * 64}
+    assert eventlog.export_chain(ENG) == (0, 0, False)
+
+
+def test_the_newest_entry_waits_until_its_time_is_settle_seconds_old(monkeypatch):
+    """Failed before its change: a pass exported the chain's last whole line at once, which can be
+    an entry still inside audit._write_entry's window between its write and its flush. The last whole line of the
+    chain now waits while its time is within SETTLE_SECONDS (2) of the present, and the pass says the chain has more;
+    an older line, or one with a line after it, is exported."""
+    assert eventlog.SETTLE_SECONDS == 0
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 2)
+    old = audit.append(ENG, "scope_approved", {"scope": "lab"})
+    new = audit.append(ENG, "call_committed", {"n": 1})
+    assert eventlog.export_chain(ENG) == (1, 0, True)
+    assert [e["data"]["hash"] for e in _exported()] == [old["hash"]]
+    assert eventlog.export_chain(ENG) == (0, 0, True)
+    newest = audit.append(ENG, "call_finished", {"n": 1})
+    assert eventlog.export_chain(ENG) == (1, 0, True)
+    assert [e["data"]["hash"] for e in _exported()] == [old["hash"], new["hash"]]
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
+    assert eventlog.export_chain(ENG) == (1, 0, False)
+    assert [e["data"]["hash"] for e in _exported()] == [old["hash"], new["hash"], newest["hash"]]

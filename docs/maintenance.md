@@ -93,6 +93,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `heartbeat_seconds` | 5 | `src/knight/knightd.py` `HEARTBEAT_SECONDS` |
 | `heartbeat_event_seconds` | 60 | `src/knight/knightd.py` `HEARTBEAT_EVENT_SECONDS` |
 | `event_export_seconds` | 5 | `src/knight/knightd.py` `EXPORT_SECONDS` |
+| `event_settle_seconds` | 2 | `src/knight/eventlog.py` `SETTLE_SECONDS` |
 | `event_log_mib` | 8 | `src/knight/eventlog.py` `MAX_FILE_BYTES` |
 | `crawler_output_cap_mb` | 8 | `crawler/crawl.py` `MAX_OUTPUT` |
 | `crawler_links_per_page` | 256 | `crawler/crawl.py` `MAX_LINKS` |

@@ -301,6 +301,11 @@ facts:
     source: {python: src/knight/knightd.py, name: EXPORT_SECONDS}
     untagged:
       - 'exports? [^.|]{0,40}every (\d+) seconds'
+  # How new the chain's last whole entry may be and still wait for a later export pass.
+  event_settle_seconds:
+    source: {python: src/knight/eventlog.py, name: SETTLE_SECONDS}
+    untagged:
+      - 'entry waits [^.|]{0,40}is less than (\d+) seconds old'
   event_log_mib:
     source: {python: src/knight/eventlog.py, name: MAX_FILE_BYTES, divide_by: 1048576}
     untagged:
