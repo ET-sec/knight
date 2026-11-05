@@ -3292,6 +3292,11 @@ def engagement_events(engagement: str = ENG) -> list[dict[str, Any]]:
     return _events_of(paths.home() / "events" / "engagements" / engagement / "events.jsonl")
 
 
+def mirrored_events(engagement: str = ENG) -> list[dict[str, Any]]:
+    """The chain_entry events of the mirror of `engagement`'s chain, a file of its own beside its events."""
+    return _events_of(paths.home() / "events" / "engagements" / engagement / "audit.jsonl")
+
+
 def daemon_events() -> list[dict[str, Any]]:
     return _events_of(paths.home() / "events" / "knightd.jsonl")
 
@@ -3341,9 +3346,10 @@ def test_a_live_engagements_event_log_names_no_lab_target(monkeypatch, signed):
         while eventlog.export_chain(ENG).more:
             pass
     kinds = [e["kind"] for e in engagement_events()]
-    assert set(kinds) == {"run_started", "run_ended", "chain_entry"}
+    assert set(kinds) == {"run_started", "run_ended"}
     assert kinds.count("run_started") == kinds.count("run_ended") == 1
-    assert {e["seq"] for e in chain} <= {e["data"]["seq"] for e in engagement_events() if e["kind"] == "chain_entry"}
+    assert {e["kind"] for e in mirrored_events()} == {"chain_entry"}
+    assert {e["seq"] for e in chain} <= {e["data"]["seq"] for e in mirrored_events()}
     assert any(e["kind"] == "lane_stopped" for e in chain)
     assert any(name in json.dumps(chain) for name in LAB_NAMES)
     raw = logged_bytes()

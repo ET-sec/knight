@@ -482,8 +482,9 @@ EXPORTED = ("audit", events.INFORMATIONAL, "chain_entry", ENG, None)
 
 
 def _exported(engagement: str = ENG) -> list[dict]:
-    """The chain_entry events in `engagement`'s event log, each checked against the schema and its kind's row."""
-    path = _engagement_file(engagement)
+    """The chain_entry events in `engagement`'s mirror of its chain, each checked against the schema and its kind's
+    row."""
+    path = _engagement_file(engagement).parent / "audit.jsonl"
     found = _lines(path) if path.exists() else []
     for event in found:
         events.validate(event)
@@ -740,7 +741,7 @@ def test_a_chain_cursor_or_cursor_temp_of_another_user_is_refused_and_warned_by_
         assert found == (0, 0, False) and _exported() == before
     else:
         assert found == (1, 0, True)
-        assert sorted(p.name for p in _cursor_file().parent.iterdir()) == ["events.jsonl"]
+        assert sorted(p.name for p in _cursor_file().parent.iterdir()) == ["audit.jsonl"]
 
 
 def test_a_cursor_written_in_part_is_never_renamed_and_its_temp_is_removed(monkeypatch, capsys):
@@ -761,7 +762,7 @@ def test_a_cursor_written_in_part_is_never_renamed_and_its_temp_is_removed(monke
     err = capsys.readouterr().err
     assert err.count("knightd: warning:") == 1
     assert "an audit chain could not be exported to the event log (OSError)" in err
-    assert sorted(p.name for p in _cursor_file().parent.iterdir()) == ["events.jsonl"]
+    assert sorted(p.name for p in _cursor_file().parent.iterdir()) == ["audit.jsonl"]
 
 
 def test_an_export_that_fails_on_no_os_error_warns_by_class_and_never_raises(monkeypatch, capsys):
@@ -993,3 +994,24 @@ def test_the_newest_entry_waits_when_a_pass_reads_to_the_bound_and_the_chains_en
     monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
     assert eventlog.export_chain(ENG) == (1, 0, False)
     assert [e["data"]["seq"] for e in _exported()] == [0, 1]
+
+
+def test_an_export_from_the_chains_start_never_rotates_the_engagements_other_events_out(monkeypatch):
+    """Failed before its change: the mirror of the chain went to the engagement's events.jsonl,
+    beside its error and notice events, so an export from the chain's start, after a lost cursor or a cut-back entry,
+    wrote every entry again there, rotated both files and left no engagement_held event of the hold logged before it.
+    The mirror now has a file of its own, audit.jsonl in the engagement's folder, with its own cap and `.1` copy."""
+    monkeypatch.setattr(eventlog, "MAX_FILE_BYTES", 64 * 1024)
+    assert eventlog.emit("engagement_held", engagement=ENG, reason_code="sched_unwritten",
+                         failure_class="infra_transient")
+    _raw_chain(*(_line(seq, f"{seq:064x}") for seq in range(600)))
+    for _ in range(2):
+        while eventlog.export_chain(ENG).more:
+            pass
+        _cursor_file().unlink()
+    folder = _engagement_file(ENG).parent
+    logged = [event for name in ("events.jsonl.1", "events.jsonl") if (folder / name).exists()
+              for event in _lines(folder / name)]
+    assert [event["kind"] for event in logged] == ["engagement_held"]
+    assert sorted(p.name for p in folder.iterdir()) == ["audit.jsonl", "audit.jsonl.1", "events.jsonl"]
+    assert all(event["kind"] == "chain_entry" for event in _lines(folder / "audit.jsonl"))

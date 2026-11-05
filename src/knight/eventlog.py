@@ -19,21 +19,22 @@ An event that does not fit (`events.EventError`, a kind no row names included) a
 caller: `emit` returns False, and the first time each of the two causes comes, one `knightd: warning:` line on
 standard error says so, naming neither the value nor the path.
 
-`export_chain(engagement)` mirrors the audit chain into the engagement's log: each whole entry past the cursor
-(`audit.cursor` in the engagement's folder of the log: the byte offset read to, and where the last line read starts
-and its SHA-256) becomes one `chain_entry` event that carries the entry's seq, hash and kind at the entry's time, and
-nothing else of it. The chain is opened read-only with `O_NOFOLLOW`, before any folder of the log is made, and its lock
-is never taken, so a torn last line waits for the next pass, and the last whole line waits while its time is within
-`SETTLE_SECONDS` of the present, as audit.py writes a line before it flushes it and cuts it back when the flush fails.
-A pass exports at most `EXPORT_LINES` entries and reads about `EXPORT_BYTES`, so a long chain is exported over several
-passes of knightd's loop and never holds it. A line that is not an entry of the chain's form is skipped and counted. A
-lost or bad cursor, or one whose last line the chain no longer holds where it was read, exports the chain again from
-its start, so the mirror may repeat or lag and is never evidence; the chain is. A chain that cannot be read warns
-once, as a write does. `behind()` names the engagements whose cursor stops short of their chain's end, which knightd
-exports from its start, so a chain one knightd left behind is taken up by the next. This module is one of knightd's own (scripts/check_repo.py `KNIGHTD_MODULES`): it never
-writes the chain or the queue, and it runs no command and opens no socket. docs/events.md describes the logs for
-operators; LIMITATIONS.md, Known gaps, says what they leave open: a log keeps real engagement ids, and
-`knight engagement close` purges none.
+`export_chain(engagement)` mirrors the audit chain into `audit.jsonl` in the engagement's folder of the log, a file of
+its own beside `events.jsonl`, capped and rotated as each file is, so an export from the chain's start never rotates the
+engagement's error and notice events out. Each whole entry past the cursor (`audit.cursor` in the same folder: the byte
+offset read to, and where the last line read starts and its SHA-256) becomes one `chain_entry` event that carries the
+entry's seq, hash and kind at the entry's time, and nothing else of it. The chain is opened read-only with `O_NOFOLLOW`,
+before any folder of the log is made, and its lock is never taken, so a torn last line waits for the next pass, and the
+last whole line waits while its time is within `SETTLE_SECONDS` of the present, as audit.py writes a line before it
+flushes it and cuts it back when the flush fails. A pass exports at most `EXPORT_LINES` entries and reads about
+`EXPORT_BYTES`, so a long chain is exported over several passes of knightd's loop and never holds it. A line that is not
+an entry of the chain's form is skipped and counted. A lost or bad cursor, or one whose last line the chain no longer
+holds where it was read, exports the chain again from its start, so the mirror may repeat or lag and is never evidence;
+the chain is. A chain that cannot be read warns once, as a write does. `behind()` names the engagements whose cursor
+stops short of their chain's end, which knightd exports from its start, so a chain one knightd left behind is taken up
+by the next. This module is one of knightd's own (scripts/check_repo.py `KNIGHTD_MODULES`): it never writes the chain or
+the queue, and it runs no command and opens no socket. docs/events.md describes the logs for operators; LIMITATIONS.md,
+Known gaps, says what they leave open: a log keeps real engagement ids, and `knight engagement close` purges none.
 """
 
 from __future__ import annotations
@@ -56,6 +57,9 @@ FOLDER = "events"
 DAEMON_FILE = "knightd.jsonl"
 ENGAGEMENTS = "engagements"
 ENGAGEMENT_FILE = "events.jsonl"
+# The mirror of an engagement's audit chain, beside its events.jsonl and capped and rotated as each file is, so an
+# export from the chain's start never pushes the engagement's other events out.
+AUDIT_FILE = "audit.jsonl"
 ROTATED = ".1"
 # The size past which a log file is renamed to its one `.1` copy.
 MAX_FILE_BYTES = 8 * 1024 * 1024
@@ -344,17 +348,17 @@ def _entry_event(engagement: str, line: str) -> dict[str, Any] | None:
 
 def export_chain(engagement: str) -> Export:
     """Log each whole line of `engagement`'s chain written since the last pass as one `chain_entry` audit event in
-    its event log, with the entry's time and its seq, hash and kind alone, and move the cursor past it; a line that
-    is no such entry is skipped and counted. A pass takes at most EXPORT_LINES lines and reads about EXPORT_BYTES
-    past the cursor, and says when the chain may hold more, which the next pass goes on with. The chain is read as it
-    is, opened to read with no link followed and no wait on a first-in, first-out pipe, and never verified, locked or
-    written, so a torn last line waits for a later pass, and the last whole line waits while its time is within
-    SETTLE_SECONDS of the present. A cursor past the chain's end, or whose last line the chain no longer holds where
-    it was read, as when audit.py cut back a line whose flush failed, restarts at the chain's first byte, and a lost
-    one re-exports every entry: the events may repeat, and a reader keeps the last one exported per (engagement,
-    seq). An engagement with no chain writes nothing. It never raises: a chain or log that cannot be read or written
-    exports what it could and warns once, and a pass that fails once it has read whole lines says the chain may have
-    more, so a later pass tries again."""
+    its mirror file, AUDIT_FILE, with the entry's time and its seq, hash and kind alone, and move the cursor past it;
+    a line that is no such entry is skipped and counted. A pass takes at most EXPORT_LINES lines and reads about
+    EXPORT_BYTES past the cursor, and says when the chain may hold more, which the next pass goes on with. The chain
+    is read as it is, opened to read with no link followed and no wait on a first-in, first-out pipe, and never
+    verified, locked or written, so a torn last line waits for a later pass, and the last whole line waits while its
+    time is within SETTLE_SECONDS of the present. A cursor past the chain's end, or whose last line the chain no
+    longer holds where it was read, as when audit.py cut back a line whose flush failed, restarts at the chain's first
+    byte, and a lost one re-exports every entry: the events may repeat, and a reader keeps the last one exported per
+    (engagement, seq). An engagement with no chain writes nothing. It never raises: a chain or log that cannot be read
+    or written exports what it could and warns once, and a pass that fails once it has read whole lines says the
+    chain may have more, so a later pass tries again."""
     if type(engagement) is not str or not paths.safe_id(engagement):
         return Export(0, 0)
     exported = skipped = 0
@@ -386,7 +390,7 @@ def export_chain(engagement: str) -> Export:
                 if event is None:
                     skipped += 1
                 else:
-                    _append(folder, ENGAGEMENT_FILE, events.encode(event))
+                    _append(folder, AUDIT_FILE, events.encode(event))
                     exported += 1
                 raw = line.encode("utf-8", "surrogateescape") + b"\n"
                 at = Cursor(at.offset + len(raw), at.offset, hashlib.sha256(raw).hexdigest())

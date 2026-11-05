@@ -1752,7 +1752,8 @@ def test_known_gaps_names_the_event_log_limits() -> None:
              ("engagement id", "identifies a client", "never holds a target"), "Accepted"),
             ("No `finding` or `alert` event yet", ("no kind of either",), "pull request 3"),
             ("The audit export may repeat or lag the chain",
-             ("`chain_entry`", "sequence number, hash, kind and time", "5<!--fact:event_export_seconds--> seconds",
+             ("`chain_entry`", "`audit.jsonl`", "sequence number, hash, kind and time",
+              "5<!--fact:event_export_seconds--> seconds", "the next `knightd`",
               "unfinished calls", "again from its start", "the chain stays the source"), "Accepted"),
             ("An event log is cut by size and outlives its engagement",
              ("8<!--fact:event_log_mib--> MiB", "`.1`", "no drive flush", "`knight engagement close`"),
@@ -1776,7 +1777,8 @@ def test_known_gaps_names_the_event_log_limits() -> None:
     assert "holds one command so far" not in today
     doc = (ROOT / "docs" / "events.md").read_text()
     for phrase in ("[src/knight/events.py](../src/knight/events.py)", "`$KNIGHT_HOME/events/knightd.jsonl`",
-                   "`$KNIGHT_HOME/events/engagements/<engagement>/events.jsonl`", "`knight.event/1`",
+                   "`$KNIGHT_HOME/events/engagements/<engagement>/events.jsonl`",
+                   "`$KNIGHT_HOME/events/engagements/<engagement>/audit.jsonl`", "`knight.event/1`",
                    "8<!--fact:event_log_mib--> MiB", "5<!--fact:event_export_seconds--> seconds",
                    "every 5<!--fact:heartbeat_seconds--> seconds", "every 60<!--fact:heartbeat_event_seconds--> seconds",
                    "never evidence", "[LIMITATIONS.md](../LIMITATIONS.md)"):

@@ -941,7 +941,7 @@ def test_the_loop_exports_an_engagements_chain_on_its_own_thread_and_never_write
         return real(engagement)
 
     monkeypatch.setattr(eventlog, "export_chain", export_chain)
-    log = paths.home() / "events" / "engagements" / "eng-1" / "events.jsonl"
+    log = paths.home() / "events" / "engagements" / "eng-1" / "audit.jsonl"
     with kf.running() as daemon:
         monkeypatch.setattr(daemon.commit, "unfinished_engagements", lambda: ["eng-1"])
         with serving(daemon):
@@ -965,7 +965,7 @@ def test_an_engagement_whose_chain_is_behind_is_exported_again_until_it_is_caugh
                                             "time": "2026-11-05T12:00:00.123456Z"}) + "\n").encode()
                                for seq in range(2500)))
     chain.chmod(0o600)
-    log = paths.home() / "events" / "engagements" / "eng-1" / "events.jsonl"
+    log = paths.home() / "events" / "engagements" / "eng-1" / "audit.jsonl"
     counts: list[int] = []
     with kf.running() as daemon:
         for now, unfinished in ((100.0, ["eng-1"]), (105.0, []), (110.0, []), (115.0, []), (120.0, [])):
@@ -994,7 +994,7 @@ def test_an_export_pass_that_fails_partway_is_tried_again_until_the_chain_is_cau
     from the cursor."""
     monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
     monkeypatch.setattr(eventlog, "_warned", set())
-    log = paths.home() / "events" / "engagements" / "eng-1" / "events.jsonl"
+    log = paths.home() / "events" / "engagements" / "eng-1" / "audit.jsonl"
     real = eventlog._append
     written: list[str] = []
 
@@ -1031,7 +1031,7 @@ def test_a_chain_still_behind_when_knightd_exits_is_exported_by_the_next_knightd
     _long_chain("eng-2", 3)
     assert eventlog.export_chain("eng-1").more and not eventlog.export_chain("eng-2").more
     assert eventlog.emit("run_started", engagement="eng-3", calls=1)
-    log = paths.home() / "events" / "engagements" / "eng-1" / "events.jsonl"
+    log = paths.home() / "events" / "engagements" / "eng-1" / "audit.jsonl"
     assert len(log.read_bytes().splitlines()) == 1000
     with kf.running() as daemon:
         assert daemon.to_export == {"eng-1"}

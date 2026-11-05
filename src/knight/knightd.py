@@ -82,7 +82,7 @@ What this module holds:
   `HEARTBEAT_EVENT_SECONDS`, so a wedged loop leaves the file old. The start and the close remove the file under the
   lock. docs/events.md describes the heartbeat and the logs for operators.
 - The audit export (`Daemon.export`): every `EXPORT_SECONDS` at the least, each poll exports the new entries of the
-  audit chains of the engagements it read with unfinished rows to their event logs, as `chain_entry` events
+  audit chains of the engagements it read with unfinished rows to their mirror files, as `chain_entry` events
   (eventlog.export_chain), a bounded part of each chain per pass, so a long one is exported over several passes and
   never holds the loop. A start takes up each chain a knightd before it left behind (eventlog.behind). It reads
   each chain without its lock and never writes one.
