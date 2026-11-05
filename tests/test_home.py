@@ -21,9 +21,11 @@ def test_the_home_is_the_folder_knight_home_names(tmp_path, monkeypatch):
 
 
 def test_with_no_knight_home_the_home_is_dot_knight_in_the_user_folder(tmp_path, monkeypatch):
-    monkeypatch.delenv("KNIGHT_HOME", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    assert paths.home() == Path(tmp_path) / ".knight"
+    # Scoped, so the private home stands again for the teardowns and conftest's seam check.
+    with monkeypatch.context() as m:
+        m.delenv("KNIGHT_HOME", raising=False)
+        m.setenv("HOME", str(tmp_path))
+        assert paths.home() == Path(tmp_path) / ".knight"
 
 
 def test_every_folder_knight_keeps_comes_from_the_one_home(tmp_path, monkeypatch):

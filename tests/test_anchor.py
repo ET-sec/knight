@@ -1087,11 +1087,13 @@ def test_relocated_knight_home_is_refused_above_recon(tmp_path, monkeypatch):
 
 def test_a_home_from_the_user_folder_is_held_to_the_pin_too(tmp_path, monkeypatch):
     # With KNIGHT_HOME unset the home is ~/.knight, so a changed HOME is a relocated home as well.
+    # Scoped, so the private home stands again for the teardowns and conftest's seam check.
     _pin_state(tmp_path, monkeypatch, tmp_path / "pinned")
-    monkeypatch.delenv("KNIGHT_HOME", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path / "user"))
-    with pytest.raises(anchor.AnchorError, match=re.escape(str(tmp_path / "user" / ".knight"))):
-        paths.home()
+    with monkeypatch.context() as m:
+        m.delenv("KNIGHT_HOME", raising=False)
+        m.setenv("HOME", str(tmp_path / "user"))
+        with pytest.raises(anchor.AnchorError, match=re.escape(str(tmp_path / "user" / ".knight"))):
+            paths.home()
 
 
 def test_the_pinned_folder_named_through_a_link_is_the_pinned_folder(tmp_path, monkeypatch):
