@@ -22,8 +22,8 @@ not apply:
 - `knight_version`: the version of Knight that wrote it.
 - `data`: a flat object of at most `MAX_DATA_KEYS` keys, each a lowercase name, each value a bool, an integer no
   larger in size than 2**53, a finite float or null, or a string its kind allows: one of a closed list (`Enum`) or
-  one of the fixed forms of `PATTERNS`, a call id, a hash or a lowercase name. No free text is taken, so no payload,
-  target, tool argument, receiver address or secret can enter an event.
+  one of the fixed forms of `PATTERNS`, a call id, a hash, a lowercase name or a tool's name. No free text is taken,
+  so no payload, target, tool argument, receiver address or secret can enter an event.
 
 Each kind is one row of `TABLE`, the one literal table of kinds, registered into `KINDS` as this module loads
 (`register`): its name, its one category, the severities it is emitted at (the first is its default) and its data
@@ -114,6 +114,9 @@ TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]
 KIND = re.compile(r"[a-z][a-z0-9_]{0,63}")
 CALL_ID = re.compile(r"[0-9a-f]{32}")
 HASH = re.compile(r"[0-9a-f]{64}")
+# A tool's name as the tools lock gives it: the form of supply.TOOL, which tests/test_cli_tools.py holds this to, kept
+# here since this module imports nothing of supply.py.
+TOOL = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 MAX_DATA_KEYS = 8
 # The longest encoded event, in bytes, its newline included.
 MAX_BYTES = 4096
@@ -140,8 +143,9 @@ class Pattern(NamedTuple):
 CALL_ID_PATTERN = Pattern("call id", CALL_ID)
 HASH_PATTERN = Pattern("hash", HASH)
 NAME_PATTERN = Pattern("lowercase name", KIND)
+TOOL_PATTERN = Pattern("tool name", TOOL)
 # The only forms a string data value takes outside an Enum.
-PATTERNS = (CALL_ID_PATTERN, HASH_PATTERN, NAME_PATTERN)
+PATTERNS = (CALL_ID_PATTERN, HASH_PATTERN, NAME_PATTERN, TOOL_PATTERN)
 
 # What one data key of a kind takes: `bool`, `int` (up to 2**53 in size), `float` (finite), an Enum or a Pattern.
 Spec = type | Enum | Pattern
@@ -339,6 +343,12 @@ TABLE: tuple[Kind, ...] = (
     Kind("run_ended", "notice", (INFORMATIONAL,), {"calls": int}),
     Kind("pump_stopped", "error", (CRITICAL,), {"reason_code": NAME_PATTERN, "failure_class": Enum(failure.NAMES)}),
     Kind("engagement_held", "error", (FAILURE,), {"reason_code": NAME_PATTERN, "failure_class": Enum(failure.NAMES)}),
+    # The command line (cli.py): a tool knight tools install reports installed, by its name alone, once the install has
+    # returned; and a setting of those a passkey policy record holds (passkey.Settings.summary), which no path emits yet.
+    Kind("tool_installed", "notice", (INFORMATIONAL,), {"tool": TOOL_PATTERN}),
+    Kind("settings_changed", "notice", (INFORMATIONAL,), {"setting": Enum((
+        "mode", "required", "device_bound", "allow_synced", "allow_key_file", "from_admin_file", "admin_approvers",
+        "anchored", "anchor_admin", "anchor_approvers", "anchor_sha256"))}),
 )
 KINDS: dict[str, Kind] = {}
 for _row in TABLE:

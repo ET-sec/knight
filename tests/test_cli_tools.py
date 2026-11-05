@@ -12,13 +12,14 @@ exits non-zero when the screen cannot be read; CI's lab job writes the CI runner
 
 import builtins
 import dataclasses
+import json
 import os
 import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from knight import audit, cli, credential, supply
+from knight import audit, cli, credential, eventlog, events, passkey, paths, supply
 from test_supply_consent import (  # noqa: F401 - fixtures, used by name
     ANSWER_KEYS,
     _no_run_credential_left_by_another_test,
@@ -321,3 +322,73 @@ def test_lock_hash_exits_non_zero_on_any_error_reading_the_screen(monkeypatch, c
     assert cli.main(["tools", "lock-hash"]) == 2
     out, err = capsys.readouterr()
     assert out == "" and err.startswith("refuse: "), err
+
+
+# --- A tool installed and a settings change as notice events ---------------------------
+
+
+def logged(kind: str) -> list[dict]:
+    """The events of `kind` in the event log of no engagement, each checked against the schema and its kind's row."""
+    path = paths.home() / "events" / "knightd.jsonl"
+    found = [json.loads(line) for line in path.read_bytes().splitlines()] if path.exists() else []
+    for event in found:
+        events.validate(event)
+    return [event for event in found if event["kind"] == kind]
+
+
+def test_tools_install_logs_a_tool_installed_notice_after_success_only(monkeypatch, capsys, terminal, no_install):
+    """Failed before its change: an install logged no event. Each tool the install reports installed is now logged
+    as one `tool_installed` notice, with the tool's name alone, once supply.install has returned; a tool the screen
+    named as not installable yet, beside it, logs nothing. The name is held to supply.TOOL, the pattern the lock's
+    tool names meet."""
+    assert events.TOOL_PATTERN.form.pattern == supply.TOOL.pattern
+    answer(monkeypatch, "yes")
+    given = stand_in_install(monkeypatch, INSTALLED, NOT_YET)
+    real = eventlog.emit
+    seen: list[tuple[str, int]] = []
+
+    def emit(kind: str, *args, **kwargs) -> bool:
+        seen.append((kind, len(given)))
+        return real(kind, *args, **kwargs)
+
+    monkeypatch.setattr(eventlog, "emit", emit)
+    assert cli.main(["tools", "install"]) == 0
+    assert seen == [("tool_installed", 1)]
+    found = logged("tool_installed")
+    assert [(e["category"], e["severity"], e["engagement"], e["call_id"], e["data"]) for e in found] == [
+        ("notice", events.INFORMATIONAL, None, None, {"tool": "nmap"})]
+    raw = (paths.home() / "events" / "knightd.jsonl").read_bytes()
+    for word in (b"7.993", b"knight-nmap", b"sha256:", b"zap"):
+        assert word not in raw
+    # A name outside the pattern is no event at all.
+    with pytest.raises(events.EventError):
+        events.make("tool_installed", "notice", events.INFORMATIONAL, None, None, {"tool": "Nmap 7"})
+
+
+def test_a_failed_install_logs_no_tool_installed_event(monkeypatch, capsys, terminal, no_install):
+    """A no, a refused consent, and an install whose every tool failed or is pending log no `tool_installed`, a kind
+    the event table names."""
+    assert events.KINDS["tool_installed"].data == {"tool": events.TOOL_PATTERN}
+    answer(monkeypatch, "no")
+    assert cli.main(["tools", "install"]) == 1
+    failed = {"status": "failed", "not_installable": False, "tool": "naabu", "version": "2.7.0", "stage": "build",
+              "reason": "cannot build naabu: no network"}
+    pending = {**failed, "status": "pending", "stage": "record", "reason": "taking the record back failed too"}
+    answer(monkeypatch, "yes")
+    stand_in_install(monkeypatch, failed, pending, NOT_YET)
+    assert cli.main(["tools", "install"]) == 1
+    monkeypatch.setattr(cli, "_at_a_terminal", lambda: False)
+    assert cli.main(["tools", "install"]) == 2
+    assert logged("tool_installed") == []
+
+
+def test_a_settings_change_names_one_of_the_settings_the_chain_records():
+    """`settings_changed` is registered, a notice whose `setting` is one of the names a passkey policy record holds
+    (passkey.Settings.summary, with the anchor's fields). No path of cli.py records a settings change itself, as
+    passkey.record_policy decides whether one is written and says nothing back, so nothing emits it yet."""
+    kind = events.KINDS["settings_changed"]
+    assert (kind.category, kind.severities) == ("notice", (events.INFORMATIONAL,))
+    assert kind.data["setting"].values == tuple(passkey.Settings(anchored=True).summary())
+    events.make("settings_changed", "notice", events.INFORMATIONAL, None, None, {"setting": "allow_key_file"})
+    with pytest.raises(events.EventError):
+        events.make("settings_changed", "notice", events.INFORMATIONAL, None, None, {"setting": "colour"})

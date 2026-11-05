@@ -57,7 +57,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, deadman, decide, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, intake, keystore, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, deadman, decide, decision, dispatch, doctor, estimate, eventlog, failure, findings, gate, graph, guard, images, imagescan, intake, keystore, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -1969,7 +1969,8 @@ def _tools_install(args: argparse.Namespace) -> int:
 
     Exits 1 on a decline, when a tool the screen did not already name as not installable failed, or when one is
     pending (its record could not be taken back); each is printed with its stage and reason, and a failure leaves that
-    tool's previous install as it was."""
+    tool's previous install as it was. Each tool installed is logged as a `tool_installed` notice (eventlog.py) once
+    the install has returned; a log that cannot be written changes no exit code."""
     try:
         entry = supply.consent(at_terminal=_at_a_terminal(), confirm=_confirm, accept_lock=args.accept_lock, show=print)
         if entry["kind"] != supply.CONSENT:
@@ -1988,6 +1989,10 @@ def _tools_install(args: argparse.Namespace) -> int:
         else:
             print(f"{t(r['tool'])} {t(r['version'])}: not installed, at the {r['stage']} stage: {t(r['reason'])}")
     print(f"the image ids are recorded in {t(supply.manifest_path())}")
+    # Once the install has returned, each tool it installed is a notice in the event log, by its name alone.
+    for r in results:
+        if r["status"] == "installed":
+            eventlog.emit("tool_installed", tool=r["tool"])
     unsettled = (r["status"] == "pending" or (r["status"] == "failed" and not r["not_installable"]) for r in results)
     return 1 if any(unsettled) else 0
 
