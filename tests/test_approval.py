@@ -41,7 +41,7 @@ def signed(keys):
 
 def test_an_over_deep_approval_file_is_an_approval_error(tmp_path):
     # On CPython 3.12 json.loads raises RecursionError on very deep nesting, which load_json let
-    # escape; on 3.14 the parser reads it and the list is refused as no JSON object. Either way it is an ApprovalError.
+    # escape; now the depth cap refuses it before the parser on every interpreter, as an ApprovalError.
     path = tmp_path / "approval.json"
     path.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
     with pytest.raises(approval.ApprovalError, match=f"{path}"):
@@ -59,6 +59,24 @@ def test_a_parser_that_recurses_too_deep_is_an_approval_error(tmp_path, monkeypa
     monkeypatch.setattr(approval.json, "loads", recurse)
     with pytest.raises(approval.ApprovalError, match=f"cannot read approval {path}: maximum recursion depth exceeded"):
         approval.load_json(path, "approval")
+
+
+def test_an_over_deep_object_is_refused_at_the_cap_before_the_parser_reads_it(tmp_path, monkeypatch):
+    # CPython 3.14's parser reads deep nesting without a RecursionError, and an object at
+    # the top level then passed load_json whole. Failed before: with the parser reading it as 3.14 does, load_json
+    # returned the object. The parser here is a stand in that returns an object, so the test means the same on every
+    # interpreter: the cap refuses the file before the parser is reached.
+    from knight import records
+
+    path = tmp_path / "call.json"
+    path.write_text('{"a": ' + "[" * (records.MAX_JSON_DEPTH + 1) + "]" * (records.MAX_JSON_DEPTH + 1) + "}", encoding="utf-8")
+    monkeypatch.setattr(approval.json, "loads", lambda text: {"a": []})
+    with pytest.raises(approval.ApprovalError, match=f"cannot read call {path}: JSON nests deeper than {records.MAX_JSON_DEPTH} levels"):
+        approval.load_json(path, "call")
+    # A file at the cap is read.
+    path.write_text('{"a": ' + "[" * (records.MAX_JSON_DEPTH - 1) + "]" * (records.MAX_JSON_DEPTH - 1) + "}", encoding="utf-8")
+    assert approval.load_json(path, "call") == {"a": []}
+
 
 def test_sign_then_verify_sets_the_flag(signed, keys):
     verified = approval.verify(signed, CALL, "operator-1", keys[1])
