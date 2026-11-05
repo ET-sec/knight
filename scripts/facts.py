@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import subprocess
 import sys
@@ -101,6 +102,52 @@ def load_yaml(text: str, name: str):
 
 
 CI_FILE = ".github/workflows/ci.yml"
+GITHUB = ".github/"
+
+
+class Tree:
+    """The files the workflow rules read: the names they take as tracked, and where each one lies.
+
+    Tree(ROOT) is the repository: every name git tracks, listed again on each call (scripts/tracked.py). With
+    `github`, a .github folder kept apart from `root`, such as a pull request's, its files stand in for the tracked
+    .github ones and every other name is read from `root` as git tracks it there (scripts/audit_workflows.py).
+    """
+
+    def __init__(self, root: Path, github: Path | None = None) -> None:
+        self.root = Path(root)
+        apart = github is not None and Path(github).resolve() != (self.root / GITHUB).resolve()
+        self.github = Path(github) if github is not None and apart else None
+
+    def names(self) -> tuple[str, ...]:
+        names = tracked.files(self.root)
+        if self.github is None:
+            return names
+        return tuple(sorted([n for n in names if not n.startswith(GITHUB)] + github_files(self.github)))
+
+    def path(self, name: str) -> Path:
+        if self.github is not None and name.startswith(GITHUB):
+            return self.github / name.removeprefix(GITHUB)
+        return self.root / name
+
+    def read(self, name: str) -> str:
+        return self.path(name).read_text(encoding="utf-8")
+
+
+def github_files(folder: Path) -> list[str]:
+    """Every file under `folder`, named as it would be under .github/, sorted.
+
+    A symbolic link is refused, to a file or a folder alike: the audit would read what it points at, which may lie
+    outside the folder, and tracked.files counts a link only when it points at another tracked file."""
+    found = []
+    for top, dirs, files in os.walk(folder, followlinks=False):
+        for name in sorted(dirs) + sorted(files):
+            path = Path(top, name)
+            at = GITHUB + path.relative_to(folder).as_posix()
+            if path.is_symlink():
+                raise FactError(f"{at}: a symbolic link; the workflow audit reads only regular files")
+            if name in files:
+                found.append(at)
+    return sorted(found)
 
 
 def load_ci() -> dict:
@@ -505,12 +552,13 @@ def collected_variable(job_id: str) -> str:
     return "COLLECTED_" + result_variable(job_id).removeprefix("RESULT_")
 
 
-def collected_floor() -> int:
-    """The fewest unit tests the shards the policy job needs may run between them, from FLOOR_FILE.
+def collected_floor(tree: Tree | None = None) -> int:
+    """The fewest unit tests the shards the policy job needs may run between them, from FLOOR_FILE in `tree`, by
+    default this repository.
 
     The file holds one key, `collected`, a whole number above 0, so a typo cannot turn the floor off."""
     try:
-        text = (ROOT / FLOOR_FILE).read_text(encoding="utf-8")
+        text = (tree or Tree(ROOT)).read(FLOOR_FILE)
     except OSError as exc:
         raise FactError(f"{FLOOR_FILE}: missing or unreadable: {exc}") from None
     try:
@@ -547,7 +595,7 @@ def gate_step(needs: list[str], floor: int | None = None) -> dict:
     return {"name": GATE_STEP_NAME, "env": env, "run": run}
 
 
-def gate_errors(ci: dict) -> list[str]:
+def gate_errors(ci: dict, tree: Tree | None = None) -> list[str]:
     """When the policy job needs other jobs, it must run whatever they ended in and fail unless each passed.
 
     A job skipped because a job it needs failed reports a skipped check, and GitHub counts a skipped required check
@@ -555,7 +603,8 @@ def gate_errors(ci: dict) -> list[str]:
     `gate_step` exactly, with the floor FLOOR_FILE holds, so no line can be dropped, softened or skipped and the floor
     in ci.yml cannot drift from the file. The policy job sets only GATE_KEYS and runs on
     ubuntu-latest, so no container, service or matrix runs the gate step another way, and the workflow's token stays
-    contents: read, with no job setting permissions of its own.
+    contents: read, with no job setting permissions of its own. The floor is read from `tree`, by default this
+    repository.
     """
     jobs = ci.get("jobs") or {}
     errors = check_name_errors(jobs)
@@ -598,7 +647,7 @@ def gate_errors(ci: dict) -> list[str]:
         errors.append(f"ci.yml: the {GATE} job runs on {job.get('runs-on')}; it runs on {GATE_RUNNER}, as the shards do")
     steps = job.get("steps") or []
     try:
-        want = gate_step(needs)
+        want = gate_step(needs, collected_floor(tree))
     except FactError as exc:
         return [*errors, str(exc)]
     if not steps or steps[0] != want:
@@ -644,7 +693,7 @@ def _write_grants(perms: object) -> list[str]:
     return [] if perms is None or perms == "read-all" else [str(perms)]
 
 
-def other_workflow_errors(ci: dict) -> list[str]:
+def other_workflow_errors(ci: dict, tree: Tree | None = None) -> list[str]:
     """No job in a workflow other than ci.yml has a required check's name as its id or its name, compared without
     case, none writes its name as an expression, no such workflow or job can write checks or statuses, and each such
     workflow sets permissions at its top.
@@ -656,15 +705,17 @@ def other_workflow_errors(ci: dict) -> list[str]:
     API, whatever its jobs are called. A workflow with no permissions key, or an
     empty one, gives each job that sets none of its own the repository's default token, which no file here shows, so
     it is refused even when every job sets its own: the next job added would not.
-    ci.yml's own permissions are held by gate_errors, to exactly contents: read.
+    ci.yml's own permissions are held by gate_errors, to exactly contents: read. The workflows are those of `tree`, by
+    default this repository.
     """
     required = {str(n).casefold() for n in ci_check_names(ci)}
     errors: list[str] = []
-    for file in tracked.matching(ROOT, WORKFLOWS):
+    tree = tree or Tree(ROOT)
+    for file in tracked.match(tree.names(), WORKFLOWS):
         if file == CI_FILE:
             continue
         try:
-            doc = load_yaml((ROOT / file).read_text(encoding="utf-8"), file)
+            doc = load_yaml(tree.read(file), file)
         except FactError as exc:
             errors.append(str(exc))
             continue

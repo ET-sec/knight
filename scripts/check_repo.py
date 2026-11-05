@@ -1028,17 +1028,23 @@ def check_files(errors: list[str], at: str, files: object) -> str | None:
     return kind
 
 
-def check_workflows(errors: list[str]) -> None:
+# The workflow rules below (check_workflows, check_shards, check_workflow_audit, check_semgrepignore) read the files of
+# `tree`, by default this repository. scripts/audit_workflows.py calls the same functions on a .github folder kept
+# apart, such as a pull request's, so the rules have one source.
+
+
+def check_workflows(errors: list[str], tree: facts.Tree | None = None) -> None:
     """Every action a workflow or a composite action under .github uses is pinned to a full commit SHA."""
-    actions = [ROOT / n for n in tracked.files(ROOT)
-               if n.startswith(".github/") and PurePosixPath(n).name in ("action.yml", "action.yaml")]
-    for path in under(ROOT / ".github/workflows", "*.y*ml") + actions:
-        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    tree = tree or facts.Tree(ROOT)
+    names = tree.names()
+    actions = [n for n in names if n.startswith(".github/") and PurePosixPath(n).name in ("action.yml", "action.yaml")]
+    for name in tracked.match(names, ".github/workflows/*.y*ml") + actions:
+        for n, line in enumerate(tree.read(name).splitlines(), 1):
             m = USES.match(line)
             if not m or m.group(1).startswith("./"):
                 continue
             if not re.search(r"@[0-9a-f]{40}$", m.group(1)):
-                errors.append(f"{rel(path)}:{n}: '{m.group(1)}' is not pinned to a commit SHA")
+                errors.append(f"{name}:{n}: '{m.group(1)}' is not pinned to a commit SHA")
 
 
 CI = ".github/workflows/ci.yml"
@@ -1155,7 +1161,7 @@ def _first_difference(job: dict, want: dict) -> str:
     return "its number of steps"
 
 
-def check_shards(errors: list[str]) -> None:
+def check_shards(errors: list[str], tree: facts.Tree | None = None) -> None:
     """The unit tests run in the shard jobs the policy job needs, and each tracked test module is in exactly one.
 
     Each shard names its modules one by one, so a new module no shard names would never run in CI and its tests
@@ -1163,15 +1169,16 @@ def check_shards(errors: list[str]) -> None:
     list, so no key, step or environment can let it pass with its tests unrun. The policy job's gate over the
     shards is held by scripts/facts.py `gate_errors`, reported here too.
     """
-    if CI not in tracked.files(ROOT):
+    source = tree or facts.Tree(ROOT)
+    if CI not in source.names():
         errors.append(f"{CI}: missing or not tracked; its shard jobs run the unit tests")
         return
     try:
-        ci = facts.load_yaml((ROOT / CI).read_text(encoding="utf-8"), CI)
+        ci = facts.load_yaml(source.read(CI), CI)
     except facts.FactError as exc:
         errors.append(str(exc))
         return
-    errors.extend(facts.gate_errors(ci))
+    errors.extend(facts.gate_errors(ci, tree))  # the floor of the tree given, else of facts.py's own root
     shards = facts.gate_needs(ci)
     if not shards:
         errors.append(f"{CI}: the {facts.GATE} job needs no unit test shard, so no job runs the unit tests")
@@ -1209,7 +1216,7 @@ def check_shards(errors: list[str]) -> None:
                           " module list may change (scripts/check_repo.py shard_job)")
         for name in files:
             seen.setdefault(name, []).append(shard)
-    modules = {n for n in tracked.files(ROOT) if is_test_module(n)}
+    modules = {n for n in source.names() if is_test_module(n)}
     for name in sorted(modules - seen.keys()):
         errors.append(f"{name}: no unit test shard in {CI} runs it; add it to the list of one shard the {facts.GATE} job needs")
     for name, where in sorted(seen.items()):
@@ -1277,10 +1284,11 @@ AUDIT_JOB = {
 ZIZMOR_CONFIG = re.compile(r"zizmor\.ya?ml", re.IGNORECASE)
 
 
-def check_workflow_audit(errors: list[str]) -> None:
+def check_workflow_audit(errors: list[str], tree: facts.Tree | None = None) -> None:
     """The workflow-audit job equals AUDIT_JOB, so zizmor runs online, reads nothing that hides a finding and fails
     closed, and no zizmor config file is kept in the tree."""
-    names = tracked.files(ROOT)
+    tree = tree or facts.Tree(ROOT)
+    names = tree.names()
     errors += [f"{n}: a zizmor config file, which could switch an audit off; the {AUDIT} job runs zizmor with"
                " --no-config, and no config file is kept in the tree"
                for n in names if ZIZMOR_CONFIG.fullmatch(PurePosixPath(n).name)]
@@ -1288,7 +1296,7 @@ def check_workflow_audit(errors: list[str]) -> None:
         errors.append(f"{CI}: missing or not tracked; its {AUDIT} job audits the workflows")
         return
     try:
-        ci = facts.load_yaml((ROOT / CI).read_text(encoding="utf-8"), CI)
+        ci = facts.load_yaml(tree.read(CI), CI)
     except facts.FactError as exc:
         errors.append(str(exc))
         return
@@ -1344,11 +1352,11 @@ def check_test_hooks(errors: list[str]) -> None:
 SEMGREPIGNORE = re.compile(r"\.semgrepignore", re.IGNORECASE)
 
 
-def check_semgrepignore(errors: list[str]) -> None:
+def check_semgrepignore(errors: list[str], tree: facts.Tree | None = None) -> None:
     """No .semgrepignore file is tracked anywhere in the tree, so no change can narrow the Semgrep scan by adding one."""
     errors += [f"{n}: a .semgrepignore file, which takes files out of the policy job's Semgrep scan while the scan still"
                " exits 0; none is kept in the tree"
-               for n in tracked.files(ROOT) if SEMGREPIGNORE.fullmatch(PurePosixPath(n).name)]
+               for n in (tree or facts.Tree(ROOT)).names() if SEMGREPIGNORE.fullmatch(PurePosixPath(n).name)]
 
 
 def check_docker_calls(errors: list[str]) -> None:

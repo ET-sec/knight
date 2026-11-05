@@ -1,0 +1,269 @@
+"""scripts/audit_workflows.py: every workflow rule scripts/check_repo.py runs on the repository's own .github runs on a
+.github folder given by path, with this checkout's checks.
+
+A pull request that edits ci.yml and scripts/check_repo.py together passes its own repo-checks, since that job runs the
+checker the pull request brings. audit_workflows reads a .github folder kept apart from the checkout as data and holds
+it to the checkout's rules, the same functions check_repo calls, so a guard can audit a pull request's workflows with
+main's copy of the checks (CI from main).
+"""
+
+import importlib.util
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import gitrepo
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "scripts"))
+import tracked  # noqa: E402
+
+CI = ".github/workflows/ci.yml"
+SCRIPT = REPO / "scripts" / "audit_workflows.py"
+SHARD_RUN = "python -m pytest -q -n auto --dist worksteal --durations=30"
+
+
+def _module():
+    spec = importlib.util.spec_from_file_location("audit_workflows_under_test", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _github_names():
+    return [n for n in tracked.files(REPO) if n.startswith(".github/")]
+
+
+def _copy_github(to: Path) -> Path:
+    """The tracked files of this repository's .github, copied under `to`/.github, which no git repository holds."""
+    for name in _github_names():
+        (to / name).parent.mkdir(parents=True, exist_ok=True)
+        (to / name).write_bytes((REPO / name).read_bytes())
+    return to / ".github"
+
+
+def _shard_modules(doc, shard):
+    step = next(s for s in doc["jobs"][shard]["steps"] if "-m pytest" in str(s.get("run", "")))
+    return step["run"].split()[len(SHARD_RUN.split()):]
+
+
+@pytest.fixture
+def pr(tmp_path):
+    """A copy of the real .github outside any repository; `audit(edit)` lets `edit` change its loaded ci.yml, then
+    audits the copy with the rest of the files read from this repository."""
+    github = _copy_github(tmp_path / "pr")
+    mod = _module()
+
+    def audit(edit=None, repo_root=None):
+        if edit:
+            path = github / "workflows/ci.yml"
+            doc = yaml.safe_load(path.read_text())
+            edit(doc)
+            path.write_text(yaml.safe_dump(doc, sort_keys=False))
+        return mod.audit(github, repo_root)
+
+    audit.github = github
+    return audit
+
+
+def test_the_real_github_folder_reports_nothing():
+    assert _module().audit(REPO / ".github") == []
+
+
+def test_the_command_on_the_real_github_folder_exits_0():
+    run = subprocess.run([sys.executable, str(SCRIPT), "--workflows", str(REPO / ".github")], capture_output=True,
+                         text=True, timeout=120, check=False, cwd=REPO)
+    assert (run.returncode, run.stdout.strip().splitlines()[-1:]) == (0, ["0 errors"]), run.stdout + run.stderr
+
+
+def test_a_copy_of_the_real_github_folder_outside_the_repository_reports_nothing(pr):
+    assert pr() == []
+    assert pr(lambda doc: None) == []  # loaded and written back as YAML, as every edit below is
+
+
+def test_a_dropped_shard_is_reported(pr):
+    def drop(doc):
+        drop.modules = _shard_modules(doc, "unit-3")
+        del doc["jobs"]["unit-3"]
+        doc["jobs"]["policy"]["needs"].remove("unit-3")
+
+    errors = pr(drop)
+    for name in drop.modules:
+        assert (f"{name}: no unit test shard in {CI} runs it; add it to the list of one shard the policy job needs"
+                in errors), name
+    assert any(e.startswith("ci.yml: the first step of the policy job must be exactly this") for e in errors), errors
+
+
+def test_a_renamed_policy_job_is_reported(pr):
+    def rename(doc):
+        doc["jobs"] = {("gate" if k == "policy" else k): v for k, v in doc["jobs"].items()}
+
+    assert f"{CI}: the policy job needs no unit test shard, so no job runs the unit tests" in pr(rename)
+
+
+def test_a_job_level_permission_is_reported(pr):
+    def grant(doc):
+        doc["jobs"]["repo-checks"]["permissions"] = {"contents": "read"}
+
+    assert ("ci.yml: the repo-checks job sets permissions; no job does, so each keeps the workflow's contents: read"
+            in pr(grant))
+
+
+def test_a_shard_that_strays_from_its_template_is_reported(pr):
+    def stray(doc):
+        step = next(s for s in doc["jobs"]["unit-2"]["steps"] if s.get("id") == "pytest")
+        step["env"]["KNIGHT_SHARD_COUNT"] = "0"
+
+    assert any(e.startswith(f"{CI}: shard unit-2 differs from the shard template at step 7") for e in pr(stray))
+
+
+def test_a_changed_setup_step_in_the_policy_job_is_reported(pr):
+    def soften(doc):
+        step = next(s for s in doc["jobs"]["policy"]["steps"] if str(s.get("name", "")).startswith("Check the OPA"))
+        step["run"] = "true\n"
+
+    assert any("differs from the setup each shard copies" in e for e in pr(soften))
+
+
+def test_a_changed_workflow_audit_job_is_reported(pr):
+    def offline(doc):
+        doc["jobs"]["workflow-audit"]["steps"][-1]["run"] = doc["jobs"]["workflow-audit"]["steps"][-1]["run"].replace(
+            "zizmor\" ", "zizmor\" --offline ", 1)
+
+    assert any(e.startswith(f"{CI}: the workflow-audit job differs from its template at step 4") for e in pr(offline))
+
+
+def test_an_unpinned_action_in_any_workflow_is_reported(pr):
+    path = pr.github / "workflows/tool-freshness.yml"
+    text = path.read_text()
+    first = next(line for line in text.splitlines() if "uses: actions/checkout@" in line)
+    path.write_text(text.replace(first, first.split("@")[0] + "@v7", 1))
+    n = text.splitlines().index(first) + 1
+    assert f".github/workflows/tool-freshness.yml:{n}: 'actions/checkout@v7' is not pinned to a commit SHA" in pr()
+
+
+def test_another_workflow_with_a_required_checks_name_is_reported(pr):
+    (pr.github / "workflows/other.yml").write_text(
+        "name: other\non: push\npermissions:\n  contents: read\njobs:\n  policy:\n    runs-on: ubuntu-latest\n"
+        "    steps:\n      - run: \"true\"\n")
+    assert any(e.startswith(".github/workflows/other.yml: the policy job could report its check as policy") for e in pr())
+
+
+@pytest.mark.parametrize("name, says", [
+    ("zizmor.yml", "a zizmor config file, which could switch an audit off"),
+    ("workflows/ZIZMOR.yaml", "a zizmor config file, which could switch an audit off"),
+    (".semgrepignore", "a .semgrepignore file, which takes files out of the policy job's Semgrep scan"),
+])
+def test_a_refused_file_in_the_github_folder_is_reported(pr, name, says):
+    (pr.github / name).write_text("rules: {}\n")
+    assert any(e.startswith(f".github/{name}: {says}") for e in pr()), pr()
+
+
+def test_a_symbolic_link_in_the_github_folder_stops_the_audit(pr, tmp_path):
+    (tmp_path / "outside.yml").write_text("on: push\n")
+    os.symlink(tmp_path / "outside.yml", pr.github / "workflows/linked.yml")
+    run = subprocess.run([sys.executable, str(SCRIPT), "--workflows", str(pr.github)], capture_output=True, text=True,
+                         timeout=120, check=False, cwd=REPO)
+    assert run.returncode == 1
+    assert "error: .github/workflows/linked.yml: a symbolic link" in run.stdout, run.stdout + run.stderr
+
+
+def test_the_command_reports_a_finding_and_exits_1(pr):
+    (pr.github / "zizmor.yml").write_text("rules: {}\n")
+    run = subprocess.run([sys.executable, str(SCRIPT), "--workflows", str(pr.github)], capture_output=True, text=True,
+                         timeout=120, check=False, cwd=REPO)
+    assert run.returncode == 1
+    assert run.stdout.strip().splitlines()[-2:][0].startswith("error: .github/zizmor.yml: a zizmor config file")
+    assert run.stdout.strip().splitlines()[-1] == "1 errors"
+
+
+def test_a_missing_github_folder_exits_1(tmp_path):
+    run = subprocess.run([sys.executable, str(SCRIPT), "--workflows", str(tmp_path / "none")], capture_output=True,
+                         text=True, timeout=120, check=False, cwd=REPO)
+    assert run.returncode == 1 and "is not a folder" in run.stdout, run.stdout + run.stderr
+
+
+@pytest.fixture
+def root(tmp_path):
+    """A git repository holding the files outside .github the rules read: the tracked test modules, by name only, and
+    scripts/ci-floor.toml. No .github folder, so every workflow comes from the folder given by --workflows."""
+    at = gitrepo.init(tmp_path / "root")
+    for name in [n for n in tracked.files(REPO) if n.startswith("tests/")] + ["scripts/ci-floor.toml"]:
+        (at / name).parent.mkdir(parents=True, exist_ok=True)
+        (at / name).write_bytes((REPO / name).read_bytes() if name == "scripts/ci-floor.toml" else b"")
+    gitrepo.stage(at, ".")
+    return at
+
+
+def test_the_test_modules_come_from_the_repo_root_given(pr, root):
+    assert pr(repo_root=root) == []
+    (root / "tests/test_only_in_this_root.py").write_text("")
+    gitrepo.stage(root, "tests/test_only_in_this_root.py")
+    assert pr(repo_root=root) == [f"tests/test_only_in_this_root.py: no unit test shard in {CI} runs it; add it to the"
+                                  " list of one shard the policy job needs"]
+    assert pr() == []  # without --repo-root the modules are this repository's
+
+
+def test_the_floor_comes_from_the_repo_root_given(pr, root):
+    floor = int((root / "scripts/ci-floor.toml").read_text().split("=")[1])
+    (root / "scripts/ci-floor.toml").write_text(f"collected = {floor + 1}\n")
+    errors = pr(repo_root=root)
+    assert len(errors) == 1 and "first step" in errors[0] and f"-ge {floor + 1} ||" in errors[0], errors
+    assert pr() == []
+
+
+def test_a_workflow_the_folder_lacks_is_not_read_from_the_repository(pr):
+    # The folder stands in for the whole of .github: a workflow it deleted is gone, not taken from this repository.
+    (pr.github / "workflows/tool-freshness.yml").unlink()
+    assert pr() == []
+    (pr.github / "workflows/ci.yml").unlink()
+    assert pr()[:1] == [f"{CI}: missing or not tracked; its shard jobs run the unit tests"]
+
+
+def test_the_repositorys_own_github_folder_is_read_as_git_tracks_it(tmp_path):
+    # Given the .github of the repo root itself, the audit reads it as check_repo does, so an untracked draft beside
+    # the tracked workflows is never read.
+    at = gitrepo.init(tmp_path / "repo")
+    _copy_github(at)
+    for name in [n for n in tracked.files(REPO) if n.startswith("tests/")] + ["scripts/ci-floor.toml"]:
+        (at / name).parent.mkdir(parents=True, exist_ok=True)
+        (at / name).write_bytes((REPO / name).read_bytes())
+    gitrepo.stage(at, ".")
+    (at / ".github/zizmor.yml").write_text("rules: {}\n")
+    assert _module().audit(at / ".github", at) == []
+    gitrepo.stage(at, ".github/zizmor.yml")
+    assert [e.split(":")[0] for e in _module().audit(at / ".github", at)] == [".github/zizmor.yml"]
+
+
+def test_a_repo_root_that_is_no_git_repository_stops_the_audit(pr, tmp_path):
+    (tmp_path / "plain").mkdir()
+    run = subprocess.run([sys.executable, str(SCRIPT), "--workflows", str(pr.github), "--repo-root",
+                          str(tmp_path / "plain")], capture_output=True, text=True, timeout=120, check=False, cwd=REPO)
+    assert run.returncode == 1 and "error: git ls-files failed" in run.stdout, run.stdout + run.stderr
+
+
+def test_check_repo_reports_the_same_findings_on_the_same_tree(tmp_path):
+    """One source: check_repo's own functions, on a git repository holding the edited ci.yml, find what the audit
+    finds on that .github folder."""
+    spec = importlib.util.spec_from_file_location("check_repo_beside_audit", REPO / "scripts" / "check_repo.py")
+    check_repo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_repo)
+    at = gitrepo.init(tmp_path / "repo")
+    for name in _github_names() + [n for n in tracked.files(REPO) if n.startswith("tests/")]:
+        (at / name).parent.mkdir(parents=True, exist_ok=True)
+        (at / name).write_bytes((REPO / name).read_bytes())
+    doc = yaml.safe_load((at / CI).read_text())
+    doc["jobs"]["lab"]["permissions"] = {"contents": "read"}
+    del doc["jobs"]["unit-1"]
+    (at / CI).write_text(yaml.safe_dump(doc, sort_keys=False))
+    gitrepo.stage(at, ".")
+    check_repo.ROOT = at
+    found: list[str] = []
+    for check in (check_repo.check_workflows, check_repo.check_shards, check_repo.check_workflow_audit,
+                  check_repo.check_semgrepignore):
+        check(found)
+    assert found
+    assert sorted(_module().audit(at / ".github")) == sorted(found)

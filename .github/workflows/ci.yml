@@ -168,6 +168,7 @@ jobs:
           tests/test_anchor.py
           tests/test_approval.py
           tests/test_approvals_v2_exit.py
+          tests/test_audit_workflows.py
           tests/test_authenticator.py
           tests/test_check_repo_catalog.py
           tests/test_check_repo_evidence.py
