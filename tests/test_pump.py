@@ -3108,6 +3108,56 @@ def test_a_batch_is_counted_in_the_best_class_of_its_calls_not_yet_answered(tmp_
     assert runner.next() == urgent
 
 
+class Counted(Admitted):
+    """Admitted, counting the submissions read by id and the queued rows read for a class."""
+
+    def __init__(self, subs: list[queuestore.Submission], classes: dict[str, str] | None = None) -> None:
+        super().__init__(subs, classes)
+        self.reads = 0
+        self.class_reads = 0
+
+    def submission(self, sub_id: str) -> queuestore.Submission | None:  # type: ignore[override]
+        self.reads += 1
+        return super().submission(sub_id)
+
+    def queued(self, sub_id: str, limit: int) -> list[queuestore.Row]:
+        self.class_reads += 1
+        return super().queued(sub_id, limit)
+
+
+def test_a_submission_whose_known_class_is_full_is_passed_over_without_reading_it(tmp_path):
+    """Under 1 slot with a P3 batch starting, two P3 submissions are read once
+    each to learn their class; at the next look their class is known and full, so neither is read again. Before the
+    change each look read every queued submission before it checked its class."""
+    base = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), admit_seq=1)
+    first, second = (dataclasses.replace(base, sub_id=c * 32) for c in "ab")
+    counted = Counted([first, second])
+    runner = pump.Pump(counted, control.Holds(), sched.Scheduler(1))  # type: ignore[arg-type]
+    with runner._lock:
+        runner._batches["p" * 32] = threading.Thread()
+        runner._kinds["p" * 32] = (ENG, "P3")
+    assert runner.next() is None
+    assert (counted.reads, counted.class_reads) == (2, 2)
+    assert runner.next() is None
+    assert (counted.reads, counted.class_reads) == (2, 2)
+
+
+def test_a_look_while_every_class_is_full_reads_no_queued_submission(tmp_path):
+    """With a batch of each class under 1 slot, every class is full, so a look
+    reads the queued ids and shows them to the scheduler, and reads no submission and no class. Before the change it
+    read each queued submission first."""
+    base = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), admit_seq=1)
+    waiting = dataclasses.replace(base, sub_id="w" * 32)
+    counted = Counted([waiting])
+    runner = pump.Pump(counted, control.Holds(), sched.Scheduler(1))  # type: ignore[arg-type]
+    with runner._lock:
+        for n, klass in enumerate(queuestore.PRIORITY_CLASSES):
+            runner._batches[f"{n}" * 32] = threading.Thread()
+            runner._kinds[f"{n}" * 32] = (ENG, klass)
+    assert runner.next() is None
+    assert (counted.reads, counted.class_reads) == (0, 0)
+
+
 # --- A pump that stops on an exception leaves a record for knight status -------------------------
 
 

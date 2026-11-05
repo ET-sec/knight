@@ -434,10 +434,15 @@ class Pump:
             del self._classes[sub_id]
         if live >= self.slots * len(queuestore.PRIORITY_CLASSES):
             # Each batch holds threads of its own, so a long queue waiting on one target never starts one per row.
+            # Every class at `slots` implies this too, so a look then reads no submission and no class.
             return None
         later: tuple[Submission, str] | None = None
         for sub_id in queued:
             if sub_id in running:
+                continue
+            known = self._classes.get(sub_id)
+            if known is not None and busy[known] >= self.slots:
+                # Its class is known and full, so the look reads nothing more of it.
                 continue
             sub = self.commit.submission(sub_id)
             if sub is None or sub.admit_seq is None or self.held(sub.engagement) or self._paused_beside(
