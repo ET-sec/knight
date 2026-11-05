@@ -13,12 +13,13 @@ class, so it never keeps another submission out of a slot it cannot use; while o
 submission of another engagement in its class is taken up before that engagement's next one. Whatever they wait on,
 at most `slots` times the four classes batches of engagements not held are under way at once, so a long queue of
 small submissions, one on a single busy target included, never has a batch, with its threads, under way for every
-one of them. A submission's class is the best class among its queued rows when it is taken up, so batches of a worse
-class never keep a call of a better one out of the scheduler, and P3 and P4 still share the slots (decide.py). A
-batch of a held engagement counts toward no bound, since it runs no call until continue, so a pause never keeps
-another engagement's submission waiting; once continue lets it go, more than `slots` batches of a class may run until
-enough of them end. A submission the bound keeps waiting is taken up on the pump's first poll after a batch of its
-class ends or stops competing. When the process can start no thread for a batch (thread.start() raises RuntimeError
+one of them. A submission's class is the best class among its queued rows when it is taken up, and once the
+scheduler holds its calls, the best class among those it has not yet answered, so batches of a worse class never
+keep a call of a better one out of the scheduler, and P3 and P4 still share the slots (decide.py). A batch of a held
+engagement counts toward no bound, since it runs no call until continue, so a pause never keeps another engagement's
+submission waiting; once continue lets it go, more than `slots` batches of a class may run until enough of them end.
+A submission the bound keeps waiting is taken up on the pump's first poll after a batch of its class ends, stops
+competing or moves to a worse class. When the process can start no thread for a batch (thread.start() raises RuntimeError
 at its thread limit), run/knightd.log names the submission, which stays queued, and the pump goes on and takes it up
 again on a later poll.
 
@@ -399,22 +400,25 @@ class Pump:
         start one were a slot free (`_competing`). A batch whose calls all wait on their target, on their
         submission's workers or on a hold, or that is parked beside a pausing batch, takes no place, so it never keeps
         another submission out of a slot it cannot use. While a batch of an engagement waits so, a submission of
-        another engagement in its class is taken up before that engagement's next one."""
+        another engagement in its class is taken up before that engagement's next one. A batch counts in the class it
+        was taken up in until the scheduler holds its calls, then in the best class among those it has left."""
         with self._lock:
             running = set(self._batches)
             kinds = dict(self._kinds)
             calls = {s: dict(c) for s, c in self._calls.items()}
             pausing = set(self._pausing)
-        competing = self._competing(calls)
+        competing, left = self._competing(calls)
         busy: Counter[str] = Counter()
         # The (engagement, class) of each batch the scheduler holds that takes no place, its calls all waiting.
         stalled: set[tuple[str, str]] = set()
         live = 0
-        for sub_id, (engagement, klass) in kinds.items():
+        for sub_id, (engagement, taken) in kinds.items():
             # A batch of a held engagement runs no call until continue, so it takes the place of no other batch.
             if self.holds.held(engagement):
                 continue
             live += 1
+            # The class it was taken up in until the scheduler holds its calls, then that of the calls it has left.
+            klass = left.get(sub_id, taken)
             if (engagement, sub_id) not in pausing and any(e == engagement and s != sub_id for e, s in pausing):
                 # Parked beside a pausing batch: the scheduler starts nothing of it before that batch ends.
                 continue
@@ -451,17 +455,27 @@ class Pump:
             return sub, klass
         return later
 
-    def _competing(self, calls: dict[str, dict[str, str]]) -> set[str]:
+    def _competing(self, calls: dict[str, dict[str, str]]) -> tuple[set[str], dict[str, str]]:
         """The batches in `calls` that hold a slot or may take one: the scheduler runs one of their calls, or decide(),
-        asked of the scheduler's snapshot, starts one or defers it for `capacity` alone. The snapshot is read under
-        the scheduler's lock, which the pump's thread takes here beside no other lock."""
+        asked of the scheduler's snapshot, starts one or defers it for `capacity` alone. Beside them, for each batch
+        with a call the scheduler still holds, waiting or running, the best class among those calls, so a batch whose
+        better calls have been answered counts in the class of the calls it has left. The snapshot is read under the
+        scheduler's lock, which the pump's thread takes here beside no other lock."""
         if not calls:
-            return set()
+            return set(), {}
         snapshot = self.sched.snapshot()
         decision = decide.decide(snapshot, self.sched.clock())
-        open_calls = ({r.call_id for r in snapshot.running} | {s.call_id for s in decision.starts}
+        running = {r.call_id for r in snapshot.running}
+        open_calls = (running | {s.call_id for s in decision.starts}
                       | {d.call_id for d in decision.defers if d.reason == decide.CAPACITY})
-        return {sub_id for sub_id, ids in calls.items() if not open_calls.isdisjoint(ids)}
+        held = running | {i.call_id for i in snapshot.items}
+        classes: dict[str, str] = {}
+        for sub_id, ids in calls.items():
+            left = {klass for call_id, klass in ids.items() if call_id in held}
+            best = next((c for c in queuestore.PRIORITY_CLASSES if c in left), None)
+            if best is not None:
+                classes[sub_id] = best
+        return {sub_id for sub_id, ids in calls.items() if not open_calls.isdisjoint(ids)}, classes
 
     def _class_of(self, sub_id: str) -> str:
         """The best class among the submission's queued rows, P1 first, read from the queue once while it waits to be

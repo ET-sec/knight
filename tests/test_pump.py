@@ -3090,6 +3090,24 @@ def test_batches_waiting_on_a_busy_target_are_taken_up_to_slots_times_the_classe
     assert runner.next() is None
 
 
+def test_a_batch_is_counted_in_the_best_class_of_its_calls_not_yet_answered(tmp_path):
+    """Under 1 slot, a batch holds one P1 call and one P4 call; once its P1
+    call has run, its P4 call holds the slot, so the batch counts in P4 and a P1 submission is taken up beside it.
+    Before the change the batch kept the P1 it was taken up with, and the P1 submission waited behind a P4 call."""
+    base = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), admit_seq=1)
+    mixed = dataclasses.replace(base, sub_id="m" * 32)
+    urgent = dataclasses.replace(base, sub_id="u" * 32)
+    runner = pump.Pump(Admitted([urgent], {urgent.sub_id: "P1"}), control.Holds(),  # type: ignore[arg-type]
+                       sched.Scheduler(1))
+    best, worst = _scheduled(runner, mixed, [("a.lab.test", "P1"), ("b.lab.test", "P4")])
+    assert runner.next() is None
+    assert runner.sched.pick_for(mixed.sub_id, lambda: False) == 0
+    runner.sched.took(best)
+    runner.sched.finished(best)
+    assert [r.call_id for r in runner.sched.snapshot().running] == [worst]
+    assert runner.next() == urgent
+
+
 # --- A pump that stops on an exception leaves a record for knight status -------------------------
 
 
