@@ -452,12 +452,24 @@ def test_continue_after_a_crash_signs_the_crash_entry_and_epoch_knightd_named(tm
         return sign
 
     monkeypatch.setattr(authenticator, "signer", signer)
+    recorded: list[tuple[str, bool]] = []
+    record_policy = passkey.record_policy
+
+    def recorder(engagement: str, current: Any, force: bool = False) -> None:
+        # scope.verify records the settings as well, for every foreground command; only the continue's own call counts.
+        if sys._getframe(1).f_code.co_name == "_signed_continue":
+            recorded.append((engagement, force))
+        record_policy(engagement, current, force=force)
+
+    monkeypatch.setattr(passkey, "record_policy", recorder)
     with kf.running() as daemon:
         (crash,) = sched_ops("crash")
         capsys.readouterr()
         assert cli.main(["continue", ENG, *signing_flags(signed)]) == 0
         out = capsys.readouterr().out
         assert len(questions) == 1
+        # The CLI recorded the passkey settings in force in the foreground, once, as knight resume does.
+        assert recorded == [(ENG, True)]
         # The statement the passkey signed names the crash entry and the epoch knightd named, and the operator.
         ((document, summary),) = shown
         statement = json.loads(document)
