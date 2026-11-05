@@ -487,8 +487,9 @@ def test_a_restart_over_a_closed_engagements_rows_holds_it_and_appends_nothing(m
     chain = audit.chain_path(ENG).read_bytes()
     before = stored()
     # Once its verified chain holds engagement_closed, the restart purges its queued rows
-    # and keeps the leased one, which nothing settles; the marker alone leaves every row as it was.
-    after = {ids[0]: before[ids[0]]} if "entry" in layers else before
+    # and the one the dead knightd leased, which no knightd holds now; the marker alone
+    # leaves every row as it was.
+    after = {} if "entry" in layers else before
     with kf.running() as daemon:
         assert daemon.holds.reason(ENG) == "halted"
         time.sleep(4 * knightd.POLL_SECONDS)
