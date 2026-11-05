@@ -341,7 +341,7 @@ jobs:
       # The planted cases in scripts/semgrep/ would fail the scan, so the scan leaves that folder out.
       # --disable-nosem keeps an inline nosem comment from silencing a rule.
       # A rule that times out on a file is skipped there and the scan still exits 0, so scripts/semgrep_clean.py
-      # fails the step on any error or result in the scan's JSON.
+      # fails the step on any error, result or skipped rule in the scan's JSON.
       - name: Knight's Semgrep rules catch their planted cases, then find nothing in the tree
         env:
           SEMGREP_ENABLE_VERSION_CHECK: "0"

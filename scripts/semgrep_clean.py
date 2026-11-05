@@ -3,8 +3,10 @@
 Semgrep skips a rule on a file when the rule runs past its time limit there, lists the timeout in the `errors` of
 its JavaScript Object Notation (JSON) output, prints a warning, and still exits 0 with `--error`, so the step passed
 with a rule that never ran on that file. Any other error it lists, a file it
-could not parse for one, also leaves rules unrun. The step writes the scan's JSON with `--json-output`, and this
-script exits 1 when that file is missing or unreadable, or lists any result or any error.
+could not parse for one, also leaves rules unrun. A rule Semgrep cannot load, an invalid pattern for one, goes in
+`skipped_rules` and runs on no file at all, and the scan still exits 0 (CI follow-up, 2026-11-05). The step writes the
+scan's JSON with `--json-output`, and this script exits 1 when that file is missing or unreadable, or lists any result,
+any error or any skipped rule.
 
 Usage: python scripts/semgrep_clean.py <scan.json>
 
@@ -29,8 +31,15 @@ def problems(path: Path) -> list[str]:
     for key in ("results", "errors"):
         if not isinstance(data.get(key), list):
             found.append(f"the scan's JSON in {path} has no {key} list")
+    skipped = data.get("skipped_rules", [])
+    if not isinstance(skipped, list):
+        found.append(f"the scan's JSON in {path} has a skipped_rules that is not a list")
     if found:
         return found
+    for rule in skipped:
+        rule = rule if isinstance(rule, dict) else {"details": str(rule)}
+        details = str(rule.get("details", "")).strip().splitlines()
+        found.append(f"skipped rule: {rule.get('rule_id', '-')}: {details[0] if details else ''}")
     for err in data["errors"]:
         err = err if isinstance(err, dict) else {"message": str(err)}
         message = str(err.get("message", "")).strip().splitlines()
@@ -51,10 +60,10 @@ def main(argv: list[str]) -> int:
     for line in found:
         print(f"semgrep: {line}", file=sys.stderr)
     if found:
-        print("semgrep: the scan did not pass; any error, a timeout among them, means a rule never ran on a file",
-              file=sys.stderr)
+        print("semgrep: the scan did not pass; any error, a timeout among them, means a rule never ran on a file, and"
+              " a skipped rule never ran at all", file=sys.stderr)
         return 1
-    print("semgrep: 0 results, 0 errors")
+    print("semgrep: 0 results, 0 errors, 0 skipped rules")
     return 0
 
 

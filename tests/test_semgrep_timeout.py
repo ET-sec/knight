@@ -1,7 +1,7 @@
 """A Semgrep rule that runs out of time on a file is skipped on that file, and the scan still exits 0, so the policy
 job's Semgrep step passed with a rule that never ran. The step now writes the
 scan's JavaScript Object Notation (JSON) to a file and scripts/semgrep_clean.py fails it when the JSON lists any
-error, a timeout among them, or any result.
+error, a timeout among them, any result, or any rule Semgrep skipped as one it could not load.
 
 The tests that run Semgrep need it, found as tests/test_semgrep.py finds it: they skip without it and fail under CI.
 """
@@ -118,10 +118,16 @@ def test_a_rule_that_times_out_on_a_file_fails_the_policy_job_semgrep_step(tmp_p
     ({"errors": []}, True, "results"),
     ({"results": [], "errors": "none"}, True, "errors"),
     ([], True, "object"),
+    ({"results": [], "errors": [], "skipped_rules": []}, False, "0 results, 0 errors"),
+    ({"results": [], "errors": [], "skipped_rules": [{"rule_id": "knight.x", "details": "invalid pattern\n more",
+                                                      "position": {"path": "knight.yml", "line": 4}}]},
+     True, "skipped rule: knight.x: invalid pattern"),
+    ({"results": [], "errors": [], "skipped_rules": "none"}, True, "skipped_rules"),
 ], ids=["clean", "timeout", "syntax-error", "result", "no-errors-key", "no-results-key", "errors-not-a-list",
-        "not-an-object"])
+        "not-an-object", "clean-with-no-skipped-rule", "skipped-rule", "skipped-rules-not-a-list"])
 def test_the_checker_passes_only_a_scan_with_no_result_and_no_error(tmp_path, data, fails, says):
-    # Failed before its fix: there was no checker.
+    # Failed before its fix: there was no checker. The skipped-rule cases failed before the checker read skipped_rules:
+    # a rule Semgrep skipped as invalid never ran on any file, and the scan passed.
     path = tmp_path / "semgrep.json"
     path.write_text(json.dumps(data), encoding="utf-8")
     run = check(path)
