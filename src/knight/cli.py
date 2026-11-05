@@ -1249,8 +1249,7 @@ def _in_flight(engagement: str, rows: list[queuestore.Row], found: list[dict[str
     started = knightd.process_started(holder) if holder is not None else None
     lines = []
     for call_id, record in listed:
-        age = max(0, int(observe.clock() - record["since"]))
-        shown = f"{age}s" if age < 60 else f"{age // 60}m{age % 60}s"
+        shown = _age(record["since"])
         if unknown:
             lines.append("    " + t(f"{call_id[:8]} in flight: {record['label']}, {shown} (not known whether the "
                                   "running knightd's: its lock file cannot be read)"))
@@ -1259,6 +1258,33 @@ def _in_flight(engagement: str, rows: list[queuestore.Row], found: list[dict[str
         else:
             lines.append("    " + t(f"{call_id[:8]} in flight: {record['label']}, {shown}"))
     return lines
+
+
+def _age(since: float) -> str:
+    """How long ago `since` was by observe.clock, in whole seconds under a minute and minutes and seconds above; a time
+    ahead of the clock reads as 0s."""
+    age = max(0, int(observe.clock() - since))
+    return f"{age}s" if age < 60 else f"{age // 60}m{age % 60}s"
+
+
+def _heartbeat_state() -> str | None:
+    """The line knight status prints for knightd's heartbeat (observe.read_heartbeat), or None when there is none or
+    it fails a check. It is the running knightd's only when its pid is the lock holder's and its start time is that
+    process's, as the pump's record is; the line then says how long ago the loop last made a healthy pass. Any other
+    heartbeat, and every one with knightd down, reads as a stale record. When the lock file cannot be read the line
+    names the age and says it is not known whether the heartbeat is the running knightd's."""
+    record = observe.read_heartbeat()
+    if record is None:
+        return None
+    try:
+        holder = _knightd_client().holder()
+    except intake.ClientError:
+        return (f"heartbeat: {_age(record['time'])} ago (not known whether the running knightd's: its lock file cannot "
+                "be read)")
+    started = knightd.process_started(holder) if holder is not None else None
+    if started is None or record["pid"] != holder or record["started"] != started:
+        return "heartbeat: stale record"
+    return f"heartbeat: {_age(record['time'])} ago"
 
 
 def _pump_state() -> str | None:
@@ -1303,9 +1329,9 @@ def _switch_state() -> str:
 
 @_knightd_errors
 def _status(args: argparse.Namespace) -> int:
-    """knightd's state, a line when its pump stopped (_pump_state), and its dead man's switch's (_switch_state), then
-    each engagement's pause, its counts by state
-    and its waiting calls, from queue.db read only, the lock file and the pause flags; under the calls listed, the
+    """knightd's state, a line when its pump stopped (_pump_state), one for its heartbeat (_heartbeat_state), and its
+    dead man's switch's (_switch_state), then each engagement's pause, its counts by state and its waiting calls,
+    from queue.db read only, the lock file and the pause flags; under the calls listed, the
     command each running call has in flight and for how long, from the in-flight files (observe.py), for every
     unfinished call, listed or not. It opens no socket, so it works, and says the same, with knightd down."""
     if args.engagement is not None:
@@ -1320,6 +1346,10 @@ def _status(args: argparse.Namespace) -> int:
         pumped = _pump_state()
         if pumped is not None:
             print(t(pumped))
+        # How long ago knightd's loop last made a healthy pass; a wedged loop's heartbeat grows old.
+        beat = _heartbeat_state()
+        if beat is not None:
+            print(t(beat))
         # knightd's own state while it runs, alerts.toml's with it down; never the address.
         print(f"dead man's switch: {t(_switch_state())}")
         if store is None:

@@ -452,3 +452,99 @@ def test_a_record_whose_time_is_an_integer_too_large_for_a_float_reads_as_none_a
     _write(f"{OTHER}.json", dict(record, call_id=OTHER, started=huge), observe.folder())
     _write(f"{'a' * 32}.json", dict(record, call_id="a" * 32, since=huge), observe.folder())
     assert observe.read() == observe.Found([record], 2)
+
+
+HEARTBEAT_KEYS = {"v", "pid", "started", "time"}
+
+
+def _heartbeat_path():
+    return paths.home() / "run" / "heartbeat.json"
+
+
+def test_the_heartbeat_holds_four_keys_owner_only_and_a_failed_write_warns_once(monkeypatch, capsys):
+    """knightd's heartbeat is run/heartbeat.json, mode 0600, holding exactly the version,
+    the pid and start time of the knightd that wrote it and the time by observe.clock; each write replaces the last,
+    `clear_heartbeat` removes it, and a write that fails warns once and never raises."""
+    monkeypatch.setattr(observe, "_heartbeat_warned", False)
+    monkeypatch.setattr(observe, "STARTED", 1234.25)
+    assert observe.HEARTBEAT_FILE == "heartbeat.json" and set(observe.HEARTBEAT_KEYS) == HEARTBEAT_KEYS
+    assert observe.read_heartbeat() is None
+    observe.heartbeat()
+    assert _heartbeat_path().stat().st_mode & 0o777 == 0o600
+    record = json.loads(_heartbeat_path().read_bytes())
+    assert record == {"v": 1, "pid": os.getpid(), "started": 1234.25, "time": 1000.5}
+    assert observe.read_heartbeat() == record
+    monkeypatch.setattr(observe, "clock", lambda: 1005.5)
+    observe.heartbeat()
+    assert observe.read_heartbeat() == dict(record, time=1005.5)
+    assert sorted(p.name for p in _heartbeat_path().parent.iterdir()) == ["heartbeat.json"]
+    observe.clear_heartbeat()
+    assert not _heartbeat_path().exists() and observe.read_heartbeat() is None
+    observe.clear_heartbeat()
+    _heartbeat_path().parent.rmdir()
+    observe.clear_heartbeat()
+    capsys.readouterr()
+
+    def refused(path, data):
+        raise PermissionError(13, "Permission denied", f"/{CANARY}/heartbeat.json")
+
+    monkeypatch.setattr(paths, "replace_volatile", refused)
+    observe.heartbeat()
+    observe.heartbeat()
+    err = capsys.readouterr().err
+    assert err.count("knightd: warning:") == 1 and "Permission denied" in err and "heartbeat" in err
+    assert CANARY not in err
+
+
+def test_a_forged_oversized_or_wrong_key_heartbeat_is_not_read(tmp_path, monkeypatch):
+    """status takes the heartbeat only as read_heartbeat passes it, by the recipe read_pump uses: a regular file of
+    this user of at most 4 KiB, opened with no link followed and no wait on a pipe, holding exactly its four keys,
+    each of its type."""
+    good = {"v": 1, "pid": 42, "started": 5.0, "time": 1000.5}
+    folder = paths.private_dir(paths.home() / "run")
+    path = folder / "heartbeat.json"
+
+    def put(body):
+        path.unlink(missing_ok=True)
+        path.write_bytes(body if isinstance(body, bytes) else json.dumps(body).encode())
+        return observe.read_heartbeat()
+
+    assert put(good) == good
+    assert put(dict(good, started=None)) == dict(good, started=None)
+    assert put(dict(good, time=1000)) == dict(good, time=1000)
+    exact = json.dumps(good).encode()
+    assert put(exact + b" " * (observe.MAX_BYTES - len(exact))) == good
+    for bad in (exact + b" " * (observe.MAX_BYTES - len(exact) + 1), dict(good, extra=1),
+                {k: v for k, v in good.items() if k != "time"}, dict(good, v=2), dict(good, v=True),
+                dict(good, pid="42"), dict(good, pid=0), dict(good, pid=True), dict(good, started="soon"),
+                dict(good, started=float("nan")), dict(good, time=None), dict(good, time="now"),
+                dict(good, time=float("inf")), dict(good, time=10**400), dict(good, time=True), b"\xff not json",
+                b"[1, 2]", b"", NESTED):
+        if bad is NESTED:
+            nested_fails(monkeypatch)
+        assert put(bad) is None, bad
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_bytes(json.dumps(good).encode())
+    path.unlink()
+    path.symlink_to(elsewhere)
+    assert observe.read_heartbeat() is None
+    path.unlink()
+    path.mkdir()
+    assert observe.read_heartbeat() is None
+    path.rmdir()
+    os.mkfifo(path, 0o600)
+    read: list[object] = []
+    reader = threading.Thread(target=lambda: read.append(observe.read_heartbeat()), daemon=True)
+    reader.start()
+    reader.join(5)
+    waited = reader.is_alive()
+    if waited:
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+        reader.join(5)
+    assert not waited, "a pipe in place of the heartbeat must be refused at once, with no wait for a writer"
+    assert read == [None]
+    path.unlink()
+    assert put(good) == good
+    other = os.geteuid() + 1
+    monkeypatch.setattr(observe.os, "geteuid", lambda: other)
+    assert observe.read_heartbeat() is None

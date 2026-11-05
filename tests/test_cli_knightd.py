@@ -942,3 +942,61 @@ def test_status_reads_a_pump_or_in_flight_record_with_a_time_too_large_for_a_flo
     assert pump_lines(shown) == [] and any(line.startswith("dead man's switch: ") for line in shown.splitlines())
     assert [line for line in shown.splitlines() if "skipped" not in line] == [
         line for line in before.splitlines() if "skipped" not in line]
+
+
+HEARTBEAT_STALE = "heartbeat: stale record"
+
+
+def heartbeat_lines(shown: str) -> list[str]:
+    return [line for line in shown.splitlines() if line.startswith("heartbeat: ")]
+
+
+def place_heartbeat(**over: Any) -> None:
+    """Write run/heartbeat.json as the knightd in this process would, with `over` in place of its fields."""
+    record = {"v": 1, "pid": os.getpid(), "started": knightd.process_started(os.getpid()), "time": observe.clock(),
+              **over}
+    paths.replace_volatile(paths.private_dir(paths.home() / "run") / "heartbeat.json",
+                           json.dumps(record).encode("ascii"))
+
+
+def test_status_prints_the_heartbeat_age_for_the_running_knightd_and_stale_for_another(monkeypatch, capsys):
+    """knight status prints the heartbeat's age after the knightd line when the heartbeat
+    is the running knightd's (its pid and start time are the lock holder's), `heartbeat: stale record` for any other,
+    with knightd down as well, and nothing when there is none; every line it printed before stays as it was."""
+    now = [1000.0]
+    monkeypatch.setattr(observe, "clock", lambda: now[0])
+    me, parent = os.getpid(), os.getppid()
+    started = knightd.process_started(me)
+    assert started is not None and knightd.process_started(parent) is not None
+    with kf.running() as daemon:
+        before = status(capsys)
+        assert heartbeat_lines(before) == []
+        daemon.beat(True, 0.0)
+        now[0] = 1072.4
+        lines = status(capsys).splitlines()
+        assert lines[1] == "heartbeat: 1m12s ago"
+        assert lines[:1] + lines[2:] == before.splitlines()
+        now[0] = 1009.9
+        assert heartbeat_lines(status(capsys)) == ["heartbeat: 9s ago"]
+        now[0] = 990.0
+        assert heartbeat_lines(status(capsys)) == ["heartbeat: 0s ago"]
+        for over in ({"pid": parent, "started": knightd.process_started(parent)}, {"pid": parent},
+                     {"started": started + 1}, {"started": None}):
+            place_heartbeat(**over)
+            assert heartbeat_lines(status(capsys)) == [HEARTBEAT_STALE], over
+        place_heartbeat(time=now[0] - 5)
+
+        def unreadable(self: intake.Client) -> int | None:
+            raise intake.ClientError(f"{self.folder / 'knightd.pid'} is not a file this user owns")
+
+        with monkeypatch.context() as m:
+            m.setattr(intake.Client, "holder", unreadable)
+            unknown = status(capsys)
+        assert heartbeat_lines(unknown) == ["heartbeat: 5s ago (not known whether the running knightd's: its lock file "
+                                            "cannot be read)"]
+        place_heartbeat(time="soon")
+        assert heartbeat_lines(status(capsys)) == []
+        place_heartbeat()
+    assert heartbeat_lines(status(capsys)) == []
+    place_heartbeat()
+    assert heartbeat_lines(status(capsys)) == [HEARTBEAT_STALE]

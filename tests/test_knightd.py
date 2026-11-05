@@ -13,6 +13,7 @@ socket or file is left behind. The queue's Time Machine exclusion is pointed at 
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
 import pwd
@@ -24,14 +25,16 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import knight
 import knightd_fixtures as kf
 import queue_rows
-from knight import audit, commitsvc, knightd, paths, queuestore
+from knight import audit, commitsvc, deadman, eventlog, events, knightd, observe, paths, queuestore
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
@@ -668,3 +671,232 @@ def test_a_withdraw_cut_short_leaves_its_row_queued_and_the_restart_writes_no_cr
         assert daemon.holds.reason(WITHDRAWN) == commitsvc.RESTART
     finally:
         daemon.close()
+
+
+# --- the heartbeat and knightd's health events ----------------------------------------
+
+RECEIVER_URL = "https://receiver.example.com/ping/canary-token-7f3a"
+
+
+@contextlib.contextmanager
+def serving(daemon: knightd.Daemon) -> Iterator[None]:
+    """Run `daemon.serve` on a thread of the test's, named test-serve, until the block ends."""
+    failed: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            daemon.serve()
+        except BaseException as exc:  # noqa: BLE001 - handed to the test
+            failed.append(exc)
+
+    thread = threading.Thread(target=run, name="test-serve")
+    thread.start()
+    try:
+        yield
+    finally:
+        daemon.stopping.set()
+        thread.join(30)
+    assert not failed, failed
+
+
+def wait_for(done: Callable[[], bool], seconds: float = 10) -> None:
+    deadline = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < deadline, "waited too long"
+        time.sleep(0.01)
+
+
+def fast(monkeypatch, heartbeat: float = 0.02) -> None:
+    monkeypatch.setattr(knightd, "POLL_SECONDS", 0.02)
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 600)
+    monkeypatch.setattr(knightd, "HEARTBEAT_SECONDS", heartbeat)
+
+
+def counted_polls(monkeypatch, daemon: knightd.Daemon, failing: threading.Event | None = None) -> dict[str, int]:
+    """Count the loop's polls, each once it has returned; while `failing` is set, the poll's own queue read raises
+    CommitError and the idle check's read still answers, so the loop runs on."""
+    polls = {"n": 0}
+    inside = threading.Event()
+    real_poll, real_read = daemon.poll, daemon.commit.unfinished_engagements
+
+    def poll() -> bool:
+        inside.set()
+        try:
+            return real_poll()
+        finally:
+            inside.clear()
+            polls["n"] += 1
+
+    def read() -> list[str]:
+        if failing is not None and failing.is_set() and inside.is_set():
+            raise commitsvc.CommitError("the drill's queue cannot be read")
+        return real_read()
+
+    monkeypatch.setattr(daemon, "poll", poll)
+    monkeypatch.setattr(daemon.commit, "unfinished_engagements", read)
+    return polls
+
+
+def logged(kind: str) -> list[dict[str, object]]:
+    """The events of `kind` in knightd's own event log, each checked against the schema and its kind's row."""
+    path = paths.home() / "events" / "knightd.jsonl"
+    found = [json.loads(line) for line in path.read_bytes().splitlines()] if path.exists() else []
+    for event in found:
+        events.validate(event)
+    return [event for event in found if event["kind"] == kind]
+
+
+def test_the_loop_writes_the_heartbeat_only_while_its_queue_read_and_pump_answer(monkeypatch):
+    """Failed before its change: knightd kept no heartbeat, so nothing outside it could tell a loop that runs from
+    one that is wedged. The loop writes run/heartbeat.json with its pid and start time on its own thread, on a pass
+    whose queue read answered and whose pump thread is alive, at most once every HEARTBEAT_SECONDS."""
+    fast(monkeypatch)
+    beats: list[str] = []
+    real = observe.heartbeat
+
+    def heartbeat() -> None:
+        beats.append(threading.current_thread().name)
+        real()
+
+    monkeypatch.setattr(observe, "heartbeat", heartbeat)
+    with kf.running() as daemon:
+        assert observe.read_heartbeat() is None
+        with serving(daemon):
+            wait_for(lambda: len(beats) >= 3)
+        record = observe.read_heartbeat()
+        assert observe.STARTED is not None
+        assert record == {"v": 1, "pid": os.getpid(), "started": observe.STARTED, "time": record["time"]}
+        assert set(beats) == {"test-serve"}
+        # The pacing by an injected clock, from no write yet.
+        beats.clear()
+        daemon.beat_at = None
+        monkeypatch.setattr(knightd, "HEARTBEAT_SECONDS", 5)
+        for now in (100.0, 104.9, 105.0, 109.0, 110.0):
+            daemon.beat(True, now)
+        assert len(beats) == 3
+        daemon.beat(False, 200.0)
+        assert len(beats) == 3
+        daemon.beat(True, 200.0)
+        assert len(beats) == 4
+
+
+def test_a_failed_queue_read_or_a_dead_pump_leaves_the_heartbeat_old(monkeypatch, capsys):
+    fast(monkeypatch)
+    failing = threading.Event()
+    with kf.running() as daemon:
+        polls = counted_polls(monkeypatch, daemon, failing)
+
+        def unchanged_for(passes: int) -> None:
+            # Two polls on, every pass that began before the change has written what it was going to.
+            start = polls["n"]
+            wait_for(lambda: polls["n"] >= start + 2)
+            before = observe.read_heartbeat()
+            later = polls["n"]
+            wait_for(lambda: polls["n"] >= later + passes)
+            assert observe.read_heartbeat() == before
+
+        with serving(daemon):
+            wait_for(lambda: observe.read_heartbeat() is not None)
+            failing.set()
+            unchanged_for(10)
+            old = observe.read_heartbeat()
+            failing.clear()
+            wait_for(lambda: observe.read_heartbeat() != old)
+            assert daemon.pump.alive
+            daemon.pump.stop()
+            assert not daemon.pump.alive
+            unchanged_for(10)
+    assert "the drill's queue cannot be read" in capsys.readouterr().err
+
+
+def test_the_heartbeat_event_goes_to_the_daemon_file_at_most_once_a_minute(monkeypatch):
+    """The heartbeat and capacity events go to events/knightd.jsonl from the loop's own pass, on a healthy one, at
+    most once every HEARTBEAT_EVENT_SECONDS (60), however often the file is written; capacity carries the slots and
+    how many engagements have unfinished rows, and neither carries an engagement or a call."""
+    assert knightd.HEARTBEAT_SECONDS == 5 and knightd.HEARTBEAT_EVENT_SECONDS == 60
+    with kf.running() as daemon:
+        daemon.unfinished = ["eng-a", "eng-b"]
+        for now, healthy in ((100.0, True), (159.9, True), (160.0, False), (160.0, True), (200.0, True),
+                             (219.9, True), (220.0, True)):
+            daemon.beat(healthy, now)
+        beats, sizes = logged("heartbeat"), logged("capacity")
+        assert len(beats) == 3 and len(sizes) == 3
+        for event in beats + sizes:
+            assert (event["category"], event["severity"]) == ("health", events.INFORMATIONAL)
+            assert event["engagement"] is None and event["call_id"] is None
+        assert [event["data"] for event in beats] == [{}] * 3
+        assert [event["data"] for event in sizes] == [{"slots": daemon.pump.slots, "engagements": 2}] * 3
+        assert not (paths.home() / "events" / "engagements").exists()
+    fast(monkeypatch)
+    emitted: list[tuple[str, str]] = []
+    real = eventlog.emit
+
+    def emit(kind: str, *args: Any, **kwargs: Any) -> bool:
+        emitted.append((kind, threading.current_thread().name))
+        return real(kind, *args, **kwargs)
+
+    monkeypatch.setattr(eventlog, "emit", emit)
+    with kf.running() as daemon:
+        polls = counted_polls(monkeypatch, daemon)
+        with serving(daemon):
+            wait_for(lambda: polls["n"] >= 20)
+    assert len(logged("heartbeat")) == 4 and len(logged("capacity")) == 4
+    assert [entry for entry in emitted if entry[0] in ("heartbeat", "capacity")] == [
+        ("heartbeat", "test-serve"), ("capacity", "test-serve")]
+
+
+def test_the_deadman_state_event_carries_a_state_code_and_never_the_address(monkeypatch):
+    """Each start logs the switch's state as a deadman_state health event once the pump runs: a code from a closed
+    list, at severity 6, or 4 when the switch is off by a fault. The receiver's address and the fault's words never
+    enter the log."""
+
+    def sender(cafile: Path | None = None) -> Callable[[str, bytes], None]:
+        def send(url: str, body: bytes) -> None:
+            raise AssertionError("a start with no unfinished call sent a ping")
+
+        return send
+
+    monkeypatch.setattr(deadman, "https_sender", sender)
+    alerts = paths.private_dir(paths.home()) / deadman.FILE
+    with kf.running() as daemon:
+        assert daemon.watch.state == deadman.NO_RECEIVER
+    alerts.write_text(f'[deadman]\nurl = "{RECEIVER_URL}"\n', encoding="utf-8")
+    os.chmod(alerts, 0o600)
+    with kf.running() as daemon:
+        assert daemon.watch.state == deadman.ON
+    os.chmod(alerts, 0o640)
+    with kf.running() as daemon:
+        fault = daemon.watch.state
+        assert fault.startswith("off: ") and fault not in (deadman.NO_RECEIVER, deadman.STOPPING)
+    found = logged("deadman_state")
+    assert [(event["data"], event["severity"]) for event in found] == [
+        ({"state": "off_no_receiver"}, events.INFORMATIONAL), ({"state": "on"}, events.INFORMATIONAL),
+        ({"state": "off_fault"}, events.WARNING)]
+    assert all(event["category"] == "health" and event["engagement"] is None for event in found)
+    raw = (paths.home() / "events" / "knightd.jsonl").read_bytes()
+    for secret in ("receiver.example.com", "canary-token-7f3a", deadman.FILE, fault.removeprefix("off: ")):
+        assert secret.encode() not in raw
+    assert [knightd._switch_code(state) for state in (deadman.ON, deadman.NO_RECEIVER, deadman.STOPPING, fault)] == [
+        "on", "off_no_receiver", "stopping", "off_fault"]
+
+
+def test_the_heartbeat_file_is_removed_at_start_and_close(monkeypatch):
+    """A heartbeat a dead knightd left goes once the next one holds the lock, and a knightd's own goes under the lock
+    as it closes, so a heartbeat never outlives the knightd that kept it."""
+    path = paths.home() / "run" / observe.HEARTBEAT_FILE
+    monkeypatch.setattr(observe, "STARTED", 5.0)
+    observe.heartbeat()
+    assert path.exists()
+    with kf.running() as daemon:
+        assert not path.exists()
+        daemon.beat(True, 0.0)
+        assert observe.read_heartbeat()["pid"] == os.getpid()
+        present: list[bool] = []
+        real_release = daemon.held.release
+
+        def release() -> None:
+            present.append(path.exists())
+            real_release()
+
+        monkeypatch.setattr(daemon.held, "release", release)
+    assert present == [False] and not path.exists()

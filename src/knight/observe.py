@@ -30,6 +30,13 @@ and start time of the knightd that wrote it. knightd removes it once it holds th
 lock as it closes (`clear_pump`). `read_pump` gives it back, checked, to knight status, which names it the running
 knightd's only when its pid and start time are the lock holder's, and stale otherwise. Same-user code can forge it as
 it can an in-flight file, which can only mislead knight status.
+
+knightd's heartbeat, `$KNIGHT_HOME/run/heartbeat.json` (`HEARTBEAT_FILE`), says when its loop last made a healthy
+pass: one whose queue read answered and whose pump thread was alive. The loop alone writes it (`heartbeat`), on its
+own thread, so a wedged loop leaves it old. It holds exactly `HEARTBEAT_KEYS`: `v` (1), the pid and start time of the
+knightd that wrote it, and the time by `clock`. It is written, removed (`clear_heartbeat`) and read
+(`read_heartbeat`) as the pump's record is, by the same checks, and status takes it as the running knightd's on the
+same terms.
 """
 
 from __future__ import annotations
@@ -63,6 +70,9 @@ KEYS = ("v", "call_id", "engagement", "label", "since", "pid", "started")
 PUMP_FILE = "pump.json"
 PUMP_REASONS = ("runtime_error", "memory_error", "os_error", "exception")
 PUMP_KEYS = ("v", "reason", "pid", "started")
+# knightd's heartbeat in the run folder, written by its loop on a healthy pass (knightd.Daemon.beat).
+HEARTBEAT_FILE = "heartbeat.json"
+HEARTBEAT_KEYS = ("v", "pid", "started", "time")
 
 # Wall-clock seconds for `since`; a test may replace it.
 clock: Callable[[], float] = time.time
@@ -92,6 +102,8 @@ class _Binding(threading.local):
 _bound = _Binding()
 _warned = False
 _warning = threading.Lock()
+# Whether a heartbeat that could not be written has been said once already; only knightd's loop writes it.
+_heartbeat_warned = False
 
 
 def _warn(what: str, exc: OSError | anchor.AnchorError) -> None:
@@ -327,12 +339,12 @@ def clear_pump() -> None:
         pass
 
 
-def read_pump() -> dict[str, Any] | None:
-    """The pump's record (`pump_stopped`), or None when there is none or it fails a check: a regular file of this user
-    of at most MAX_BYTES, opened with no link followed and no wait on a first-in, first-out pipe, holding a JSON object
-    with exactly PUMP_KEYS, `v` 1, a reason in PUMP_REASONS, a pid and a finite start time or none. Never raises."""
+def _read_record(name: str, keys: tuple[str, ...]) -> dict[str, Any] | None:
+    """The record `name` in the run folder, decoded, or None when there is none or it fails the checks every record
+    of the run folder takes: a regular file of this user of at most MAX_BYTES, opened with no link followed and no
+    wait on a first-in, first-out pipe, holding a JSON object with exactly `keys` and `v` 1. Never raises."""
     try:
-        fd = os.open(_pump_path(), OPEN_FLAGS)
+        fd = os.open(paths.home() / "run" / name, OPEN_FLAGS)
     except Exception:  # noqa: BLE001 - a record that cannot be had is no record
         return None
     try:
@@ -348,10 +360,60 @@ def read_pump() -> dict[str, Any] | None:
         record = json.loads(raw.decode("utf-8")) if len(raw) <= MAX_BYTES else None
     except (ValueError, RecursionError):
         return None
-    if not isinstance(record, dict) or sorted(record) != sorted(PUMP_KEYS):
+    if not isinstance(record, dict) or sorted(record) != sorted(keys):
         return None
-    reason, pid, started = record["reason"], record["pid"], record["started"]
-    if (type(record["v"]) is not int or record["v"] != VERSION or type(reason) is not str or reason not in PUMP_REASONS
-            or type(pid) is not int or pid <= 0 or not (started is None or _number(started))):
+    return record if type(record["v"]) is int and record["v"] == VERSION else None
+
+
+def _process(record: dict[str, Any]) -> bool:
+    """Whether the record's pid is a pid and its start time a finite one or none."""
+    pid, started = record["pid"], record["started"]
+    return type(pid) is int and pid > 0 and (started is None or _number(started))
+
+
+def read_pump() -> dict[str, Any] | None:
+    """The pump's record (`pump_stopped`), or None when there is none or it fails a check: a regular file of this user
+    of at most MAX_BYTES, opened with no link followed and no wait on a first-in, first-out pipe, holding a JSON object
+    with exactly PUMP_KEYS, `v` 1, a reason in PUMP_REASONS, a pid and a finite start time or none. Never raises."""
+    record = _read_record(PUMP_FILE, PUMP_KEYS)
+    if record is None or type(record["reason"]) is not str or record["reason"] not in PUMP_REASONS:
         return None
-    return record
+    return record if _process(record) else None
+
+
+def heartbeat() -> None:
+    """Write knightd's heartbeat, `$KNIGHT_HOME/run/heartbeat.json`: this process's pid and STARTED and the time by
+    `clock`, in place of the last, volatile and owner-only as the pump's record is. A write that fails is one
+    `knightd: warning:` line the first time and never raises."""
+    global _heartbeat_warned
+    record = {"v": VERSION, "pid": os.getpid(), "started": STARTED, "time": clock()}
+    try:
+        paths.replace_volatile(paths.private_dir(paths.home() / "run") / HEARTBEAT_FILE,
+                               json.dumps(record, sort_keys=True).encode("ascii"))
+    except (OSError, anchor.AnchorError) as exc:
+        if _heartbeat_warned:
+            return
+        _heartbeat_warned = True
+        cause = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
+        why = (f"the heartbeat could not be written ({cause}); knight status cannot show that the loop runs, and this "
+               "warning is not repeated")
+        print(f"knightd: warning: {t(why)}", file=sys.stderr)
+
+
+def clear_heartbeat() -> None:
+    """Remove knightd's heartbeat, if one is there. knightd calls it under its lock, as it starts and as it closes,
+    as it does `clear_pump`. A remove that fails is passed over: status names a heartbeat another process left
+    stale."""
+    try:
+        os.unlink(paths.home() / "run" / HEARTBEAT_FILE)
+    except (OSError, anchor.AnchorError):
+        pass
+
+
+def read_heartbeat() -> dict[str, Any] | None:
+    """knightd's heartbeat (`heartbeat`), or None when there is none or it fails a check: the checks `read_pump`
+    makes, with exactly HEARTBEAT_KEYS, a pid, a finite start time or none and a finite time. Never raises."""
+    record = _read_record(HEARTBEAT_FILE, HEARTBEAT_KEYS)
+    if record is None or not _number(record["time"]):
+        return None
+    return record if _process(record) else None

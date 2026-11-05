@@ -74,8 +74,13 @@ What this module holds:
   finishing its rows through the commit service.
 - The dead man's switch (deadman.py), set up from `$KNIGHT_HOME/alerts.toml` and the pinned certificate bundle
   before any socket or thread; once the pump runs knightd prints its state, never the address, and records it in
-  `run/deadman.json` for knight status. `Daemon.serve` ticks it after each poll, so it pings only from a loop whose
-  queue read answered and whose pump thread is alive, and `Daemon.close` stops it before it closes anything.
+  `run/deadman.json` for knight status, and logs it as a `deadman_state` event, a code only (eventlog.py).
+  `Daemon.serve` ticks it after each poll, so it pings only from a loop whose queue read answered and whose pump
+  thread is alive, and `Daemon.close` stops it before it closes anything.
+- The heartbeat (`Daemon.beat`): on the same healthy passes, the loop writes `run/heartbeat.json` (observe.py) every
+  `HEARTBEAT_SECONDS` and logs the `heartbeat` and `capacity` events to `events/knightd.jsonl` every
+  `HEARTBEAT_EVENT_SECONDS`, so a wedged loop leaves the file old. The start and the close remove the file under the
+  lock.
 - The environment a knightd is started with (`clean_env`): built from nothing in the caller's environment, so a
   variable an agent planted there never reaches it (decision B10). Its PATH is the fixed `SAFE_PATH` and the folder
   of this Python, so a docker installed elsewhere is not found. The knight command starts it as
@@ -113,12 +118,16 @@ from types import FrameType
 from typing import Any
 
 import knight
-from knight import (anchor, audit, commitsvc, control, deadman, intake, observe, passkey, paths, pump, queuestore, reconcile,
-                    sched, tokens)
+from knight import (anchor, audit, commitsvc, control, deadman, eventlog, events, intake, observe, passkey, paths, pump,
+                    queuestore, reconcile, sched, tokens)
 from knight.output import terminal as t
 
 IDLE_SECONDS: float = 60
 POLL_SECONDS: float = 0.25
+# How often a healthy pass of the loop writes the heartbeat file, and how often it logs the heartbeat and capacity
+# events, in seconds.
+HEARTBEAT_SECONDS: float = 5
+HEARTBEAT_EVENT_SECONDS: float = 60
 PID_FILE = "knightd.pid"
 # A fixed list, taken from nothing the caller set: Docker Desktop's and Homebrew's folders, then the system's.
 SAFE_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -338,6 +347,9 @@ class Daemon:
         self.watch = watch if watch is not None else deadman.DeadMan()
         # The engagements with unfinished rows the last poll read; empty when its read failed.
         self.unfinished: list[str] = []
+        # When by time.monotonic the loop last wrote the heartbeat and last logged its health events; None before.
+        self.beat_at: float | None = None
+        self.logged_at: float | None = None
 
     @property
     def holds(self) -> control.Holds:
@@ -369,6 +381,22 @@ class Daemon:
         self.pump.sync_held()
         return answered
 
+    def beat(self, healthy: bool, now: float) -> None:
+        """On a healthy pass of the loop, `now` by time.monotonic: write the heartbeat file (observe.heartbeat) when
+        HEARTBEAT_SECONDS have passed since the last write, and log the heartbeat and capacity events to knightd's
+        own log when HEARTBEAT_EVENT_SECONDS have passed since they were last logged. An unhealthy pass does
+        nothing, so a loop that cannot read its queue or has lost its pump leaves the heartbeat old. Neither the
+        file nor the log ever raises into the loop."""
+        if not healthy:
+            return
+        if self.beat_at is None or now - self.beat_at >= HEARTBEAT_SECONDS:
+            self.beat_at = now
+            observe.heartbeat()
+        if self.logged_at is None or now - self.logged_at >= HEARTBEAT_EVENT_SECONDS:
+            self.logged_at = now
+            eventlog.emit("heartbeat")
+            eventlog.emit("capacity", slots=self.pump.slots, engagements=len(self.unfinished))
+
     @property
     def epoch(self) -> int:
         return self.commit.epoch
@@ -392,12 +420,15 @@ class Daemon:
 
         After each poll it ticks the dead man's switch (deadman.py): active while an engagement has an unfinished
         row, and healthy only when that poll's queue read answered and the pump thread is alive, so a pass of a
-        loop that cannot read its queue or has lost its pump sends nothing."""
+        loop that cannot read its queue or has lost its pump sends nothing. On the same terms, and on this thread
+        alone, it writes the heartbeat and logs knightd's health events (`beat`)."""
         idle_since = time.monotonic()
         seen = self.accepted
         while not self.stopping.wait(POLL_SECONDS):
             answered = self.poll()
-            self.watch.tick(active=bool(self.unfinished), healthy=answered is True and self.pump.alive)
+            healthy = answered is True and self.pump.alive
+            self.watch.tick(active=bool(self.unfinished), healthy=healthy)
+            self.beat(healthy, time.monotonic())
             accepted = self.accepted
             came, seen = accepted != seen, accepted
             if self.connections or came or self.commit.unfinished_engagements():
@@ -413,8 +444,8 @@ class Daemon:
     def close(self) -> None:
         """Stop the pump, which lets each running call finish and be recorded, stop taking connections on either
         socket, let each open one end and close the sockets, stop the commit service, take the token file, the pump's
-        record of a stop (observe.clear_pump) and the switch's record (deadman.clear_state) away, then let the lock
-        go. The stop event is set first, so no submission is taken from here on. The dead man's switch stops before all of it and sends nothing more, so a
+        record of a stop (observe.clear_pump), the heartbeat (observe.clear_heartbeat) and the switch's record
+        (deadman.clear_state) away, then let the lock go. The stop event is set first, so no submission is taken from here on. The dead man's switch stops before all of it and sends nothing more, so a
         stop with calls still queued sends no end ping, and its record says `deadman.STOPPING` from then on, so
         status never shows it on while the pump finishes. A send already in flight is waited for only after the lock
         is let go, at most TIMEOUT_SECONDS, so a receiver that hangs never holds the shutdown."""
@@ -448,6 +479,7 @@ class Daemon:
                     finally:
                         # Under the lock still, so no later knightd's record is removed.
                         observe.clear_pump()
+                        observe.clear_heartbeat()
                         deadman.clear_state(self.held.path.parent)
         finally:
             self.held.release()
@@ -455,6 +487,17 @@ class Daemon:
 
 def _warn(why: str) -> None:
     print(f"knightd: warning: {t(why)}", file=sys.stderr)
+
+
+def _switch_code(state: str) -> str:
+    """The dead man's switch's state as the deadman_state event's code: never its address or a fault's words."""
+    if state == deadman.ON:
+        return "on"
+    if state == deadman.NO_RECEIVER:
+        return "off_no_receiver"
+    if state == deadman.STOPPING:
+        return "stopping"
+    return "off_fault"
 
 
 def _pause(engagement: str, reason: str, holds: control.Holds) -> None:
@@ -742,8 +785,10 @@ def start(stop: Stop | None = None) -> Daemon:
         # Once the lock is held, so a knightd refused it leaves the running one's files: the in-flight files a dead
         # knightd left are its own no longer, and each record this one writes names its start time.
         observe.sweep()
-        # The record of a stopped pump a knightd before this one left; this one's pump has not started yet.
+        # The record of a stopped pump and the heartbeat a knightd before this one left; this one's pump and loop have
+        # not started yet.
         observe.clear_pump()
+        observe.clear_heartbeat()
         observe.STARTED = process_started(os.getpid())
         # The receiver comes from alerts.toml alone, read with the pinned bundle before any socket or thread, so a
         # file that cannot be read turns the switch off and never holds a started service.
@@ -781,6 +826,8 @@ def start(stop: Stop | None = None) -> Daemon:
         print(f"knightd: dead man's switch: {t(watch.state)}", file=sys.stderr)
         # knight status shows this record, never alerts.toml, while this knightd runs: the file is read only here.
         deadman.record_state(folder, watch.state, observe.STARTED)
+        code = _switch_code(watch.state)
+        eventlog.emit("deadman_state", events.WARNING if code == "off_fault" else events.INFORMATIONAL, state=code)
     except BaseException:
         try:
             if runner is not None:

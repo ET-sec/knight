@@ -325,7 +325,14 @@ def encode(event: Mapping[str, Any]) -> bytes:
 
 
 # The one table of event kinds; each kind is a row once. Slice 2.5, PR2 adds its rows commit by commit.
-TABLE: tuple[Kind, ...] = ()
+TABLE: tuple[Kind, ...] = (
+    # knightd's own health (knightd.py): its loop's heartbeat; its dead man's switch's state as it starts, a code and
+    # never the address or the fault's words; and the slots it runs calls in, with the engagements of unfinished rows.
+    Kind("heartbeat", "health", (INFORMATIONAL,), {}),
+    Kind("deadman_state", "health", (INFORMATIONAL, WARNING),
+         {"state": Enum(("on", "off_no_receiver", "off_fault", "stopping"))}),
+    Kind("capacity", "health", (INFORMATIONAL,), {"slots": int, "engagements": int}),
+)
 KINDS: dict[str, Kind] = {}
 for _row in TABLE:
     register(_row)
