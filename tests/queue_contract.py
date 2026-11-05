@@ -156,6 +156,25 @@ class QueueContract:
         assert self.state(store, new[1].call_id).state == "started"
         assert self.state(store, new[2].call_id).state == "done"
 
+    def test_refuse_queued_leases_and_refuses_only_a_queued_row(self) -> None:
+        """The withdraw's one step. A queued row ends refused under the epoch, its lease counted, its
+        reason set and its document dropped; any other row, or none, is left as it was."""
+        store = self.make()
+        _, new = self.admitted(store, 4)
+        assert store.refuse_queued(new[0].call_id, 7, "payload_unsealed")
+        row = self.state(store, new[0].call_id)
+        assert (row.state, row.epoch, row.lease_count, row.wait_reason, row.payload) == \
+            ("refused", 7, 1, "payload_unsealed", None)
+        self.to_state(store, new[1].call_id, "leased")
+        self.to_state(store, new[2].call_id, "started")
+        before = store.rows()
+        for call_id in (new[0].call_id, new[1].call_id, new[2].call_id, secrets.token_hex(16)):
+            assert not store.refuse_queued(call_id, 8, "payload_unsealed")
+        assert store.rows() == before
+        with pytest.raises(QueueError):
+            store.refuse_queued(new[3].call_id, True, "payload_unsealed")  # type: ignore[arg-type]
+        assert self.state(store, new[3].call_id).state == "queued"
+
     def test_a_move_outside_moves_is_refused(self) -> None:
         store = self.make()
         _, new = self.admitted(store, 3)

@@ -19,6 +19,9 @@ What every store keeps:
   `set_wait(call_id, reason)` names why one queued row waits: the reason the scheduler last recorded for it.
 - `withdraw(sub_id)` takes a submission back whole, rows and all, only while its admit entry is unrecorded and every
   row is still queued: the commit service's undo when that entry cannot be written.
+- `refuse_queued(call_id, epoch, wait_reason)` leases one queued row under `epoch` and moves it to refused, waiting
+  `wait_reason`, with its document dropped, in one transaction, by the same two moves `lease` and `transition` make: a
+  failure takes both back, so the row is never left leased by a withdraw.
 - Each row carries its priority class (`PRIORITY_CLASSES`, P1 to P4) and its expected seconds (`cost`), which
   admission sets and nothing after it changes: no move and no method sets either, and `check_new` refuses a class
   outside the four.
@@ -233,6 +236,11 @@ class QueueStore(Protocol):
 
     def transition(self, call_id: str, to_state: str, **fields: object) -> bool:
         """Move a row to `to_state` when `MOVES` allows it, setting `fields`; False otherwise."""
+        ...
+
+    def refuse_queued(self, call_id: str, epoch: int, wait_reason: str) -> bool:
+        """Lease a queued row under `epoch` and move it to refused, waiting `wait_reason`, in one step; False, moving
+        nothing, for any other row."""
         ...
 
     def requeue_older(self, epoch: int) -> list[str]:
@@ -652,6 +660,22 @@ class SqliteQueue:
             done = db.execute(f"UPDATE calls SET {', '.join(sets)} WHERE call_id = ? AND state IN ({_marks(len(froms))})",
                               (to_state, now(), *changes.values(), call_id, *froms))
             return done.rowcount == 1
+
+    def refuse_queued(self, call_id: str, epoch: int, wait_reason: str) -> bool:
+        if type(epoch) is not int:
+            raise QueueError(f"the epoch {epoch!r} is not a whole number")
+        check_move("refused", {"wait_reason": wait_reason})
+        with self._write() as db:
+            stamp = now()
+            leased = db.execute("UPDATE calls SET state = 'leased', epoch = ?, lease_count = lease_count + 1, "
+                                "updated_at = ? WHERE call_id = ? AND state = 'queued'", (epoch, stamp, call_id))
+            if leased.rowcount != 1:
+                return False
+            done = db.execute("UPDATE calls SET state = 'refused', updated_at = ?, wait_reason = ?, payload = NULL "
+                              "WHERE call_id = ? AND state = 'leased'", (stamp, wait_reason, call_id))
+            if done.rowcount != 1:
+                raise QueueError(f"call {call_id} was leased and could not be refused")
+            return True
 
     def requeue_older(self, epoch: int) -> list[str]:
         if type(epoch) is not int:

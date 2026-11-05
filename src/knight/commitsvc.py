@@ -35,7 +35,7 @@ were written and whose `admit_seq` never was, writing that entry first, marked `
 holds none for it. `requeue` and `recover_admit` write their entry before they change a row, so a knightd that dies
 between the two leaves rows that the next restart settles in the same way. `withdraw` appends one `sched` withdraw
 entry counting the named rows still queued, then moves each through a lease to `refused` with the entry's reason as
-its `wait_reason`, dropping its document; the restart withdraws, `payload_unsealed`, the queued calls an older
+its `wait_reason`, dropping its document, the lease and the move in one transaction; the restart withdraws, `payload_unsealed`, the queued calls an older
 knightd stored in plaintext (`unsealed`), so none of them runs.
 
 The scheduler (sched.py) records each decision through two more requests before it acts on it. `dispatch` writes the
@@ -557,7 +557,9 @@ class CommitService:
     def withdraw(self, engagement: str, call_ids: Sequence[str], reason: str) -> list[str]:
         """Append one sched withdraw entry counting those of the engagement's `call_ids` still queued, then move each
         of them through a lease under this epoch to `refused`, waiting `reason`, which drops its call document as
-        `settle` does; then cut the log to nothing. Return the call ids moved. With none queued nothing is written."""
+        `settle` does, the lease and the move in one transaction (`QueueStore.refuse_queued`), so a withdraw cut short
+        leaves no row leased for the next restart to count as a crash; then cut the log to nothing. Return the call ids
+        moved. With none queued nothing is written."""
         why = check_reason(reason)
         ids = [_call_id(i) for i in dict.fromkeys(call_ids)]
 
@@ -568,8 +570,7 @@ class CommitService:
             if not moving:
                 return []
             self._append(engagement, {"op": "withdraw", "reason": why, "count": len(moving), "client": self._me()})
-            moved = [i for i in moving
-                     if store.lease(i, self.epoch) and store.transition(i, "refused", wait_reason=why)]
+            moved = [i for i in moving if store.refuse_queued(i, self.epoch, why)]
             self._dropped(True)
             return moved
 

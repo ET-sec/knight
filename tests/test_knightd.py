@@ -622,3 +622,49 @@ def test_purge_closed_engagement_names_a_hung_knightd(monkeypatch):
         assert [r.call_id for r in reader.rows(SHUT, ("queued",))] == [r.call_id for r in made]
     finally:
         reader.close()
+
+
+# --- A withdraw leases and refuses each row in one transaction ---------------------------------------
+
+WITHDRAWN = "eng-withdrawn"
+
+
+def test_a_withdraw_cut_short_leaves_its_row_queued_and_the_restart_writes_no_crash_entry():
+    """Failed before its change: a withdraw leased each row in one transaction and moved it to refused
+    in a second, so a withdraw cut short between the two left the row leased under that knightd's epoch, and the next
+    restart counted it as a call the dead knightd had taken and wrote a crash entry. The lease and the move are one
+    transaction now: a move that fails takes the lease back with it, the row stays queued with its document, and the
+    restart writes no crash entry."""
+    made = dead_queue(WITHDRAWN, ("queued",))
+    svc = commitsvc.CommitService()
+    svc.start()
+    try:
+        store = svc._store
+        real = store._db
+
+        class Failing:
+            def execute(self, sql, *args):
+                if sql.startswith("UPDATE calls") and ("'refused'" in sql or (args and "refused" in args[0])):
+                    raise sqlite3.OperationalError("disk I/O error")
+                return real.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+        store._db = Failing()
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+                svc.withdraw(WITHDRAWN, [made[0].call_id], knightd.PAYLOAD_UNSEALED)
+        finally:
+            store._db = real
+    finally:
+        svc.stop()
+    daemon = knightd.start()
+    try:
+        ops = [e["data"]["op"] for e in audit.entries(WITHDRAWN) if e["kind"] == commitsvc.SCHED]
+        assert "crash" not in ops and ops[0] == "withdraw"
+        rows = daemon.commit.rows(WITHDRAWN)
+        assert [(r.call_id, r.state, r.payload) for r in rows] == [(made[0].call_id, "queued", made[0].payload)]
+        assert daemon.holds.reason(WITHDRAWN) == commitsvc.RESTART
+    finally:
+        daemon.close()

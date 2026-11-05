@@ -67,6 +67,18 @@ class MemQueue:
             self._calls[call_id] = replace(row, state=to_state, updated_at=queuestore.now(), **changes)  # type: ignore[arg-type]
             return True
 
+    def refuse_queued(self, call_id: str, epoch: int, wait_reason: str) -> bool:
+        if type(epoch) is not int:
+            raise QueueError(f"the epoch {epoch!r} is not a whole number")
+        queuestore.check_move("refused", {"wait_reason": wait_reason})
+        with self._lock:
+            row = self._calls.get(call_id)
+            if row is None or row.state != "queued":
+                return False
+            self._calls[call_id] = replace(row, state="refused", epoch=epoch, lease_count=row.lease_count + 1,
+                                           wait_reason=wait_reason, payload=None, updated_at=queuestore.now())
+            return True
+
     def requeue_older(self, epoch: int) -> list[str]:
         with self._lock:
             moved = [r.call_id for r in self._ordered() if r.state == "leased" and r.epoch is not None and r.epoch < epoch]
