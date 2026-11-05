@@ -890,6 +890,33 @@ def test_a_re_signed_scope_whose_running_proof_still_holds_keeps_the_run_going(m
     assert not [e for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"]
 
 
+# Each summary is rechecked with the latest scope signed for it. Failed before: the
+# prover kept the first scope seen for a summary, so after S1 was signed again as S1', with the same summary and a host
+# dropped from well_known, and then as S2, the recheck read S1 and the served file kept proving the dropped host.
+def test_a_same_summary_re_sign_is_what_the_later_recheck_of_that_summary_reads(monkeypatch):
+    killed: list[str] = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or ["c1"])
+    s1 = internal_scope(token=LABEL, well_known=[HOST])
+    narrowed = {**s1, "authorization": {k: v for k, v in s1["authorization"].items() if k != "well_known"}}
+    s2 = {**narrowed, "window": {**narrowed["window"], "end": "2026-10-21T00:00:00Z"}}
+    assert authorize.summary_sha256(narrowed) == authorize.summary_sha256(s1) != authorize.summary_sha256(s2)
+    world = reverse_world({rec(HOST): [value(s1)]}, served=served(s1))
+    prover = world.prover()
+    checked = prover.attach_address(prover.attach(s1, HOST), ADDR, host=HOST)["authorization"]
+    proof = checked["address_proofs"][ADDR]
+    assert proof["verified"] is True and proof["method"] == "served"
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(s2))
+    prover.on_revoke = cred.revoke
+    # The renewal before any proof is due reads S1' from disk, then the file is signed again as S2.
+    world.clock[0] += prover.after(s1) / 2
+    assert prover.recheck(narrowed) is narrowed and killed == []
+    world.clock[0] += prover.after(s1)
+    with pytest.raises(authorize.AuthorizationError, match="is not listed under authorization.well_known"):
+        prover.recheck(s2)
+    assert cred.revoked_reason is not None and killed == ["eng-1"]
+    assert [e["entry"] for e in _kinds("authorization_revoked")] == [f"address:{ADDR}|{HOST}"]
+
+
 # --- An owner's proof Knight could not check is unknown (decision 0014, NEW-1.6-2) ---
 # Each test below failed before its change, but the pin.
 

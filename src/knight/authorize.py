@@ -649,8 +649,9 @@ class Prover:
         self.ended: Callable[[], bool] = lambda: False
         # (summary hash, entry) -> (checked at, proof)
         self._cache: dict[tuple[str, str], tuple[datetime, dict[str, Any]]] = {}
-        # summary hash -> the scope its first proof was cached for, so each recheck checks a proof with the scope of its
-        # own summary, whatever the scope file on disk says now: a call that started before a re-sign stands on these.
+        # summary hash -> the latest scope a renewal verified for it, else the one its first proof was cached for, so
+        # each recheck checks a proof with the latest signed scope of its own summary, whatever the scope file on disk
+        # says now: a call that started before a re-sign stands on these.
         self._cache_scopes: dict[str, dict[str, Any]] = {}
         # (summary hash, entry) -> the latest unknown answer for a proof whose holding answer the cache keeps.
         self._unknown: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1013,7 +1014,9 @@ class Prover:
         Every proof in this run's memory is checked when due, under whichever summary it was cached, not only under
         `scope`'s: once the file is signed again with another summary, a call that started before still stands on the
         proofs of its own, so each is checked with the scope its summary was cached for (_cache_scopes), and a proof of
-        `scope`'s summary with `scope`, as before.
+        `scope`'s summary with `scope`, as before. `scope` then becomes the one kept for its summary, so a later recheck
+        under another summary reads the latest scope signed for this one, not the first; a call's check never replaces
+        it (_settle keeps the first only when none is kept).
 
         In letter mode the phone callback is read again first, for every summary this run's calls carried and for
         `scope`'s (_recheck_authority): a withdrawal, or `scope` signed with another summary than the run's, stops the run.
@@ -1022,6 +1025,8 @@ class Prover:
         self._recheck_authority(scope, sha)
         now = self._now()
         with self._lock:
+            if any(s == sha for s, _ in self._cache):
+                self._cache_scopes[sha] = copy.deepcopy(scope)
             kept = {s: scope if s == sha else self._cache_scopes.get(s, scope) for s, _ in self._cache}
             due = [(k, v) for k, v in self._cache.items() if now - v[0] >= self.after(kept[k[0]]) or _expired(v[1], now)]
         for (summary_hash, entry), (checked, before) in due:
