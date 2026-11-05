@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+import queue_rows
 from knight import audit, commitsvc, control, decide, decision, paths, pump, queuestore, sched, schedjournal
 from knight.commitsvc import CommitService
 from knight.queuestore import Row, SqliteQueue, Submission
@@ -78,18 +79,20 @@ def rows(sub: Submission, count: int, targets: tuple[str, ...] = TARGETS, extra:
     for i in range(count):
         call = {"engagement": sub.engagement, "run_id": "r1", "lane": "recon", "tool": "nmap",
                 "target": targets[i % len(targets)], **(extra or {})}
-        out.append(Row(call_id=secrets.token_hex(16), sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1",
-                       lane="recon", tool="nmap", rank=None, payload=json.dumps(call).encode(),
+        call_id = secrets.token_hex(16)
+        out.append(Row(call_id=call_id, sub_id=sub.sub_id, idx=i, engagement=sub.engagement, run_id="r1", lane="recon",
+                       tool="nmap", rank=None, payload=queue_rows.document(sub.engagement, call_id, call),
                        wait_reason=wait_reason))
     return out
 
 
 def admitted(svc: CommitService, count: int, engagement: str = ENG, **kwargs: Any) -> tuple[Submission, list[Row]]:
-    """A submission admitted through the service, and its rows as the queue holds them, in index order."""
+    """A submission admitted through the service, and its rows as the queue holds them, in index order, each document
+    opened as the pump opens it before it hands them to the scheduler."""
     sub = submission(engagement)
     new = rows(sub, count, **kwargs)
     assert svc.admit(sub, new, cap=10_000, client=CLIENT).admitted
-    return sub, svc.queued(sub.sub_id, 10_000)
+    return sub, queue_rows.in_memory(svc.queued(sub.sub_id, 10_000))
 
 
 def recording(svc: CommitService, slots: int, clock: Clock | None = None) -> tuple[sched.Scheduler, Unwritten]:
@@ -241,7 +244,7 @@ def test_a_dispatch_whose_record_cannot_be_written_starts_no_call_and_holds_the_
     holds = control.Holds()
     again = sched.Scheduler(4, Clock())
     runner = pump.Pump(service, holds, again)
-    again.add(sub, service.queued(sub.sub_id, 10))
+    again.add(sub, queue_rows.in_memory(service.queued(sub.sub_id, 10)))
     assert now(again, sub) is None
     assert holds.reason(ENG) == pump.SCHED_UNWRITTEN == "sched_unwritten"
     err = capsys.readouterr().err

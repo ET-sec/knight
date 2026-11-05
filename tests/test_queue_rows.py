@@ -18,8 +18,9 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 
-# Their rows go to `sched.Scheduler` and `schedjournal` alone, never to a store.
-SCHEDULER_FILES = frozenset({"sched_sim.py", "test_sched.py", "test_sched_scenarios.py", "test_schedjournal.py"})
+# Their rows go to `sched.Scheduler` alone, never to a store. tests/test_schedjournal.py is checked: its rows go
+# through the commit service first.
+SCHEDULER_FILES = frozenset({"sched_sim.py", "test_sched.py", "test_sched_scenarios.py"})
 
 # Tests in other files whose rows go straight to the scheduler's `add`, never to a store or the pump's queue; and
 # queue_rows.py `in_memory`, which opens stored rows as the pump does before it hands them to the scheduler.
