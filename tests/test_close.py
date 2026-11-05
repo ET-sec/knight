@@ -21,8 +21,8 @@ import yaml
 
 import knightd_fixtures as kf
 import queue_rows
-from knight import (approval, audit, cli, close, commit, commitsvc, decision, graph, keystore, knightd, parse, queuestore,
-                    records, run, scope)
+from knight import (approval, audit, cli, close, commit, commitsvc, decision, graph, keystore, knightd, parse, paths,
+                    queuestore, records, run, scope)
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -709,24 +709,31 @@ def test_close_purges_the_queue_rows_with_knightd_down(pair, keys):
 
 
 @pytest.mark.usefixtures("threads_end_with_their_test")
-def test_a_close_after_a_killed_knightd_converges_across_a_restart_and_a_second_close(pair, keys):
-    """Failed before its change: the rows a killed knightd had leased and started stayed through the
-    close with knightd down, through the restart's purge of the closed engagement and through a second close, so the
-    close never finished. Now the first close takes them under the lock, and the restart and the second close, asked
-    of the running knightd, find nothing left."""
+def test_a_close_after_a_killed_knightd_converges_across_a_restart_and_a_second_close(pair, keys, monkeypatch):
+    """A knightd killed while it held rows leased and started under epoch 1, in an engagement a
+    close cut short had marked closed with no engagement_closed entry yet: the restart keeps the rows, since only that
+    entry lets it purge, and holds the engagement halted. The close that finishes it is asked of the running knightd,
+    never writing queue.db itself, and takes every row and its sealed document, the dead knightd's leased and started
+    ones included, with no step left by hand."""
+    def offline(engagement):
+        pytest.fail("close wrote queue.db beside a running knightd")
+
     made = left_queued(ENGAGEMENT, ("leased", "started", "queued"))
     halted(ENGAGEMENT)
-    first = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
-    assert first.failed == [] and "queue rows" in first.purged
-    assert stored(ENGAGEMENT) == []
+    marker = audit.closed_path(ENGAGEMENT)
+    paths.private_dir(marker.parent)
+    marker.write_text("", encoding="utf-8")
+    assert audit.CLOSED not in kinds(ENGAGEMENT)
+    monkeypatch.setattr(commitsvc, "purge_offline", offline)
     with kf.running() as daemon:
+        assert sorted(r.call_id for r in daemon.commit.rows(ENGAGEMENT)) == sorted(r.call_id for r in made)
+        assert daemon.holds.reason(ENGAGEMENT) == "halted"
+        out = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
+        assert out.failed == [] and "queue rows" in out.purged
+        assert not [step for step in out.manual if "settled" in step]
         assert daemon.commit.rows(ENGAGEMENT) == []
-        again = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
-        assert again.again and again.failed == [] and "queue rows" in again.purged
-        assert not [step for step in again.manual if "settled" in step]
-        assert daemon.commit.rows(ENGAGEMENT) == []
+        assert not [r for r in made if (r.payload or b"") in queue_bytes()]
     assert stored(ENGAGEMENT) == []
-    assert not [r for r in made if (r.payload or b"") in queue_bytes()]
 
 
 @pytest.mark.usefixtures("threads_end_with_their_test")
