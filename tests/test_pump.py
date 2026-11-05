@@ -3542,22 +3542,8 @@ def test_a_failed_log_write_does_not_change_a_batch_result(monkeypatch, signed, 
     assert len(warned) == 1 and warned[0].startswith("knightd: warning: an event could not be written"), warned
 
 
-def test_a_hold_a_workers_scheduler_call_places_is_logged_by_the_batch_thread_before_run_ended(monkeypatch, signed):
-    """Failed before its change: the worker whose `finished` or `pick_for` placed a
-    sched_unwritten hold logged its engagement_held event itself, a file write on a dispatch worker. The batch's own
-    thread, or the pump's loop, logs it now, and the batch's drain before run_ended puts the hold first in the
-    engagement's log."""
-    stub(monkeypatch, Starts())
-    real = audit.append
-    dispatched: list[str] = []
-
-    def append(engagement: str, kind: str, data: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        if engagement == ENG and kind == commitsvc.SCHED and data.get("op") == "dispatch":
-            dispatched.append(data["call_id"])
-            if len(dispatched) == 2:
-                raise audit.AuditError("the drill's second dispatch record fails")
-        return real(engagement, kind, data, *args, **kwargs)
-
+def _logged_by_thread(monkeypatch) -> list[tuple[str, str]]:
+    """Each event the pump logs from here on, with the name of the thread that logged it."""
     logged: list[tuple[str, str]] = []
     emit = pump.eventlog.emit
 
@@ -3565,16 +3551,56 @@ def test_a_hold_a_workers_scheduler_call_places_is_logged_by_the_batch_thread_be
         logged.append((kind, threading.current_thread().name))
         return emit(kind, *args, **kwargs)
 
-    monkeypatch.setattr(audit, "append", append)
     monkeypatch.setattr(pump.eventlog, "emit", named)
+    return logged
+
+
+@pytest.mark.parametrize("failing", [1, 2], ids=["batch-thread-add", "worker-finished"])
+def test_a_sched_unwritten_hold_is_logged_by_the_batch_thread_and_before_run_ended(monkeypatch, signed, failing):
+    """Failed before its change: the worker whose `finished` or `pick_for` placed a
+    sched_unwritten hold logged its engagement_held event itself, a file write on a dispatch worker. The pump's loop
+    is kept from logging here, as it waits in its next read of the queue, so the batch's own drains alone are left:
+    the one after `sched.add` logs a hold the first dispatch places while the batch waits on it, and the one before
+    run_ended logs a hold a worker's call placed, so it comes before run_ended in the engagement's log."""
+    stub(monkeypatch, Starts(seconds=0.2))
+    real = audit.append
+    dispatched: list[str] = []
+
+    def append(engagement: str, kind: str, data: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        if engagement == ENG and kind == commitsvc.SCHED and data.get("op") == "dispatch":
+            dispatched.append(data["call_id"])
+            if len(dispatched) == failing:
+                raise audit.AuditError("the drill's dispatch record fails")
+        return real(engagement, kind, data, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", append)
+    logged = _logged_by_thread(monkeypatch)
     with kf.running() as daemon:
-        submitted(signed, kf.calls(2), workers=1)
-        wait_for(lambda: daemon.holds.reason(ENG) == pump.SCHED_UNWRITTEN, what="the hold")
-        wait_for(lambda: any(kind == "engagement_held" for kind, _ in logged), what="the hold's event")
-        held = [name for kind, name in logged if kind == "engagement_held"]
-        assert len(held) == 1 and held[0].startswith(pump.THREAD), logged
-        # The batch waits on the hold, and the operator's continue lets its second call run.
-        assert _operator("continue", presence="terminal")["refused"] == []
-        wait_for(ended(), what="the run_ended event")
+        gate = threading.Event()
+        real_next = daemon.pump._next
+        taken: list[Any] = []
+
+        def next_one() -> Any:
+            if taken:
+                assert gate.wait(60), "the test never let the pump's loop go on"
+            found = real_next()
+            if found is not None:
+                taken.append(found)
+            return found
+
+        monkeypatch.setattr(daemon.pump, "_next", next_one)
+        try:
+            submitted(signed, kf.calls(2), workers=1)
+            wait_for(lambda: daemon.holds.reason(ENG) == pump.SCHED_UNWRITTEN, what="the hold")
+            if failing == 1:
+                wait_for(lambda: any(kind == "engagement_held" for kind, _ in logged), seconds=10,
+                         what="the hold's event while the batch waits on it")
+            # The batch waits on the hold, and the operator's continue lets the rest of it run.
+            assert _operator("continue", presence="terminal")["refused"] == []
+            wait_for(ended(), what="the run_ended event")
+        finally:
+            gate.set()
+    held = [name for kind, name in logged if kind == "engagement_held"]
+    assert len(held) == 1 and held[0].startswith(f"{pump.THREAD}-"), logged
     kinds_logged = [e["kind"] for e in engagement_events() if e["kind"] in ("engagement_held", "run_ended")]
     assert kinds_logged == ["engagement_held", "run_ended"]

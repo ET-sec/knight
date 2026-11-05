@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import collections
+import errno
 import fcntl
 import importlib.util
 import json
@@ -346,9 +347,28 @@ def test_a_failed_write_warns_once_and_never_raises(probe, capsys):
 
 
 def test_an_unusable_knight_home_warns_and_never_raises(probe, monkeypatch, capsys):
+    """A home the anchor refuses, and one that cannot be opened, each warn once and never raise. An
+    error that names the home's path, as an OSError of the open does, is named by its system words alone, so the
+    warning never holds the path."""
+    home = str(paths.home())
+    real = os.open
+
+    def unopenable(file, *args, **kwargs):
+        if os.fsdecode(file) == home:
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES), home)
+        return real(file, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(eventlog.os, "open", unopenable)
+        assert _emit() is False
+    err = capsys.readouterr().err
+    assert err.count("knightd: warning:") == 1 and os.strerror(errno.EACCES) in err
+    assert home not in err
+
     def refuse(strict=True):
         raise anchor.AnchorError("the anchor names another folder")
 
+    monkeypatch.setattr(eventlog, "_warned", set())
     monkeypatch.setattr(eventlog.paths, "home", refuse)
     assert _emit() is False
     assert capsys.readouterr().err.count("knightd: warning:") == 1
@@ -583,8 +603,8 @@ def test_a_torn_last_line_is_not_exported():
     assert eventlog.export_chain(ENG) == (0, 0, False)
 
 
-@pytest.mark.parametrize("cursor", [None, b"999999999", b"999999999 0 " + b"a" * 64, b"9 9 " + b"a" * 64, b"abc", b"",
-                                    b"-1", b"1" * 40])
+@pytest.mark.parametrize("cursor", [None, b"999999999", b"999999999 0 " + b"a" * 64, b"9 9 " + b"a" * 64,
+                                    b"5 9 " + b"a" * 64, b"abc", b"", b"-1", b"1" * 40])
 def test_a_cursor_past_the_file_restarts_and_a_lost_cursor_reexports(cursor):
     """The cursor is the byte offset the next pass reads from, with where its last line starts and that line's hash.
     One past the chain's size, as a repair that cut the chain leaves, restarts at the first byte; one that is gone or
@@ -907,9 +927,10 @@ def test_the_newest_entry_waits_until_its_time_is_settle_seconds_old(monkeypatch
     """Failed before its change: a pass exported the chain's last whole line at once, which can be
     an entry still inside audit._write_entry's window between its write and its flush. The last whole line of the
     chain now waits while its time is within SETTLE_SECONDS (2) of the present, and the pass says the chain has more;
-    an older line, or one with a line after it, is exported."""
+    an older line, or one with a line after it, is exported. The held steps use a wait of an hour,
+    so a stall of the machine between an append and the next pass never lets the newest entry through."""
     assert eventlog.SETTLE_SECONDS == 0
-    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 2)
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 3600)
     old = audit.append(ENG, "scope_approved", {"scope": "lab"})
     new = audit.append(ENG, "call_committed", {"n": 1})
     assert eventlog.export_chain(ENG) == (1, 0, True)
@@ -1015,3 +1036,13 @@ def test_an_export_from_the_chains_start_never_rotates_the_engagements_other_eve
     assert [event["kind"] for event in logged] == ["engagement_held"]
     assert sorted(p.name for p in folder.iterdir()) == ["audit.jsonl", "audit.jsonl.1", "events.jsonl"]
     assert all(event["kind"] == "chain_entry" for event in _lines(folder / "audit.jsonl"))
+
+
+def test_the_newest_entry_waits_either_way_of_the_present_and_no_longer(monkeypatch):
+    """The wait is for a newest entry whose time is within SETTLE_SECONDS of the present either
+    way: one dated 1 second ahead, by a clock set back, waits as one 1 second old does, and one dated an hour ahead is
+    exported at once rather than held until that hour comes."""
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 60)
+    for engagement, ahead, found in (("eng-near", 1, (0, 0, True)), ("eng-far", 3600, (1, 0, False))):
+        _raw_chain(_line(0, when=_now_stamp(ahead)), engagement=engagement)
+        assert eventlog.export_chain(engagement) == found, engagement
