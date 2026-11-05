@@ -72,8 +72,9 @@ taken goes back to queued when it asks the hold again, once it holds its slot or
 first chain write, unless that check finds the halt first and refuses the call for it as knight run --calls does, and
 each dispatcher returns before a renewal of its run credential can revoke it under the halt. The batches of other
 engagements run on. The calls not yet taken stay queued, and none of them is refused. knight continue refuses while the halt stands; once `knight resume`
-lifts it, continue lets the hold go and the pump takes the submission up again under a new run credential. Nothing
-lifts a close, so a closed engagement's calls stay queued while the other engagements' submissions run.
+lifts it, continue lets the hold go and the pump takes the submission up again under a new run credential. A close
+is never lifted: `knight engagement close` purges the engagement's queued and finished rows, through knightd or under
+its lock when knightd is down, and the other engagements' submissions run.
 
 When the dispatcher pauses the batch as likely injection, the pump holds the engagement `injection_suspected` and
 names the pause in run/knightd.log, so no other submission of that engagement starts, and none running beside it takes
