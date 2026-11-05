@@ -1620,3 +1620,19 @@ def test_limitations_says_the_replay_user_agent_is_a_fixed_public_string() -> No
                    "reopens the finding to a candidate", "`findings._verdicts`", "The drop is not permanent"):
         assert phrase in effect, phrase
     assert "D2" in closed and "not permanent" in closed
+
+
+def test_limitations_says_an_on_path_router_can_shrink_the_path_mtu() -> None:
+    """A Known gaps row says the guard accepts the path MTU error as RELATED from any address, so
+    an on-path router can shrink the path MTU of a live flow and nothing else gets past the guard, and the rule it
+    describes is the one guard/guard.sh sets."""
+    rows = _gap_rows()
+    _, effect, closed = _row_with(rows, "An on-path router can shrink the path MTU of a live flow")
+    for phrase in ("fragmentation needed", "packet too big", "RELATED state from any address", "`guard/guard.sh`",
+                   "a flow the guard already tracks", "and nothing more", "the error opens no flow", "time exceeded",
+                   "parameter problem", "ESTABLISHED", "approved address alone", "A resolve guard accepts none"):
+        assert phrase in effect, phrase
+    assert "F4" in closed and "knight-main" in closed
+    script = (ROOT / "guard" / "guard.sh").read_text()
+    assert '$t -A INPUT -p "$proto" "$flag" "$mtu" -m conntrack --ctstate RELATED -j ACCEPT' in script
+    assert "mtu=fragmentation-needed" in script and "mtu=packet-too-big" in script

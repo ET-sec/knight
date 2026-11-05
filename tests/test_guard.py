@@ -1173,7 +1173,12 @@ NDP = [
     for kind in ("neighbour-solicitation", "neighbour-advertisement") for chain in ("OUTPUT", "INPUT")
 ]
 V4_ERRORS = ("destination-unreachable", "time-exceeded", "parameter-problem")
-V6_ERRORS = ("destination-unreachable", "packet-too-big", "time-exceeded", "parameter-problem")
+V6_ERRORS = ("destination-unreachable", "time-exceeded", "parameter-problem")
+# The one path MTU error of each family, accepted as RELATED from any address.
+MTU_RULES = {
+    "iptables": "iptables -A INPUT -p icmp --icmp-type fragmentation-needed -m conntrack --ctstate RELATED -j ACCEPT",
+    "ip6tables": "ip6tables -A INPUT -p ipv6-icmp --icmpv6-type packet-too-big -m conntrack --ctstate RELATED -j ACCEPT",
+}
 MODES = [("192.0.2.7",), ("192.0.2.7", "3000"), (V6,), (V6, "3000"), ("resolve", "127.0.0.11")]
 MODE_IDS = ["ipv4", "ipv4-port", "ipv6", "ipv6-port", "resolve"]
 
@@ -1203,7 +1208,8 @@ def test_the_guard_opens_neighbor_discovery_only_for_an_ipv6_address_and_only_at
     # the link cannot carry. An IPv4 guard, which has ARP, gets none of them.
     proc, rules = _guard_sh(tmp_path, V6, *([port] if port else []))
     assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
-    icmp6 = [r for r in rules if "ipv6-icmp" in r and V6 not in r]
+    # The RELATED packet too big accept names no address either; the tests below read it.
+    icmp6 = [r for r in rules if "ipv6-icmp" in r and V6 not in r and r != MTU_RULES["ip6tables"]]
     assert icmp6 == NDP
     # After the route check and the loopback rules, before the address opens.
     first = rules.index(NDP[0])
@@ -1221,8 +1227,8 @@ def test_the_guard_opens_neighbor_discovery_only_for_an_ipv6_address_and_only_at
 @pytest.mark.parametrize("args", MODES, ids=MODE_IDS)
 def test_router_advertisements_and_redirects_stay_dropped(tmp_path, args):
     # No rule names router solicitation, router advertisement or a redirect in either family, so each meets the DROP
-    # policy. Every accept that names no address is loopback or NDP at hop limit 255, and every ICMP accept names one
-    # of the error types an answer may bring.
+    # policy. Every accept that names no address is loopback, NDP at hop limit 255 or the RELATED path MTU error, and
+    # every ICMP accept names one of the error types an answer may bring.
     proc, rules = _guard_sh(tmp_path, *args)
     assert proc.returncode == 0, proc.stderr
     for r in rules:
@@ -1233,7 +1239,7 @@ def test_router_advertisements_and_redirects_stay_dropped(tmp_path, args):
     address = args[0]
     for r in _accepts(rules):
         if address not in r.split():
-            assert r.endswith((" -o lo -j ACCEPT", " -i lo -j ACCEPT")) or r in NDP, r
+            assert r.endswith((" -o lo -j ACCEPT", " -i lo -j ACCEPT")) or r in NDP or r in MTU_RULES.values(), r
         elif " icmp " in f"{r} " or "ipv6-icmp" in r:
             kind = r.split("--icmp-type " if " icmp " in r else "--icmpv6-type ")[1].split()[0]
             assert kind in (V4_ERRORS if " icmp " in r else V6_ERRORS), r
@@ -1317,7 +1323,8 @@ def test_a_route_from_a_unique_local_or_site_local_source_opens_the_guard(tmp_pa
 def test_established_is_the_only_state_the_target_answers_in(tmp_path, args):
     # The target answered in ESTABLISHED or RELATED, and RELATED took any packet conntrack tied to the connection. Now
     # the address answers in ESTABLISHED alone, and RELATED is accepted from it only for the ICMP errors an answer may
-    # bring: destination unreachable, time exceeded and parameter problem, and in IPv6 packet too big.
+    # bring: destination unreachable, time exceeded and parameter problem. The path MTU error (IPv4 fragmentation
+    # needed, IPv6 packet too big) is the one RELATED accept with no -s, since a router on the path sends it.
     proc, rules = _guard_sh(tmp_path, *args)
     assert proc.returncode == 0, proc.stderr
     address, port = args[0], args[1] if len(args) > 1 else None
@@ -1326,7 +1333,7 @@ def test_established_is_the_only_state_the_target_answers_in(tmp_path, args):
     tcp = f" -p tcp --sport {port}" if port else ""
     assert [r for r in rules if "ESTABLISHED" in r] == [f"{t} -A INPUT -s {address}{tcp} -m conntrack --ctstate ESTABLISHED -j ACCEPT"]
     related = [r for r in rules if "RELATED" in r]
-    assert related == [f"{t} -A INPUT -s {address} -p {proto} {flag} {kind} -m conntrack --ctstate RELATED -j ACCEPT" for kind in errors]
+    assert related == [f"{t} -A INPUT -s {address} -p {proto} {flag} {kind} -m conntrack --ctstate RELATED -j ACCEPT" for kind in errors] + [MTU_RULES[t]]
     out = f"{t} -A OUTPUT -d {address} -p tcp --dport {port} -j ACCEPT" if port else f"{t} -A OUTPUT -d {address} -j ACCEPT"
     assert [r for r in _accepts(rules) if " OUTPUT " in r and address in r] == [out]
 
@@ -1348,3 +1355,113 @@ def test_an_ipv4_guard_opens_no_ipv6_rule(tmp_path):
             V6_RT_DROP, "ip6tables -A OUTPUT -o lo -j ACCEPT", "ip6tables -A INPUT -i lo -j ACCEPT",
         ]
         assert not [r for r in rules if r.startswith("ip ")]
+
+
+# --- A RELATED path MTU error from any address reaches the tool ---------------------------------
+# A router on the path, not the target, sends IPv4 fragmentation needed (destination unreachable, code 4) and IPv6
+# Packet Too Big for a flow the guard tracks. With -s on every RELATED rule that error met the DROP policy, so path MTU
+# discovery could not shrink a live flow's packets. Those two errors alone take any source, and only as RELATED, which
+# conntrack gives an error only when the header it carries matches a flow the guard tracks. Every other error, and
+# ESTABLISHED, still comes from the address alone. The reader below plays a packet through the rules the stand-ins
+# logged, first match wins, the INPUT policy (DROP) when none matches.
+
+THIRD = {"iptables": "198.51.100.9", "ip6tables": "2001:db8:ffff::9"}
+# (ICMP type, code name or None) for each family's errors; iptables matches a type name on every code of the type.
+MTU_ERROR = {"iptables": ("destination-unreachable", "fragmentation-needed"), "ip6tables": ("packet-too-big", None)}
+OTHER_ERRORS = {
+    "iptables": [("destination-unreachable", "port-unreachable"), ("destination-unreachable", "host-unreachable"), ("time-exceeded", None), ("parameter-problem", None)],
+    "ip6tables": [("destination-unreachable", None), ("time-exceeded", None), ("parameter-problem", None)],
+}
+
+
+def _input(rules: list[str], t: str, src: str, state: str, proto: str = "icmp", icmp: tuple[str, str | None] | None = None, sport: int | None = None) -> str:
+    """What `t`'s INPUT chain does with one packet arriving on eth0: the target of the first logged rule that matches,
+    else the chain's policy. A match the reader does not know raises, so it never reads a rule as wider than it is."""
+    if proto == "icmp" and t == "ip6tables":
+        proto = "ipv6-icmp"
+    verdict = None
+    for r in rules:
+        if r.startswith(f"{t} -P INPUT "):
+            verdict = r.split()[-1]
+    assert verdict == "DROP", rules
+    for r in rules:
+        words = r.split()
+        if words[:3] != [t, "-A", "INPUT"]:
+            continue
+        i, matched, target = 3, True, None
+        while i < len(words):
+            opt, val = words[i], words[i + 1] if i + 1 < len(words) else None
+            if opt == "-i":
+                matched &= val == "eth0"
+            elif opt == "-s":
+                matched &= val == src
+            elif opt == "-p":
+                matched &= val == proto
+            elif opt == "--sport":
+                matched &= sport == int(val)
+            elif opt in ("--icmp-type", "--icmpv6-type"):
+                matched &= icmp is not None and val in icmp
+            elif opt == "-m" and val == "conntrack":
+                assert words[i + 2] == "--ctstate", r
+                matched &= state in words[i + 3].split(",")
+                i += 2
+            elif opt == "-m" and val == "hl":
+                matched = False  # the hop limit 255 rules are NDP's, which no error here is
+                i += 2
+            elif opt == "-j":
+                target = val
+            else:
+                raise AssertionError(f"the reader does not know {opt} {val} in {r}")
+            i += 2
+        if matched:
+            assert target is not None, r
+            return target
+    return verdict
+
+
+def _family(address: str) -> str:
+    return "ip6tables" if ":" in address else "iptables"
+
+
+@pytest.mark.parametrize("args", MODES[:4], ids=MODE_IDS[:4])
+def test_a_related_path_mtu_error_from_a_third_address_reaches_the_tool(tmp_path, args):
+    proc, rules = _guard_sh(tmp_path, *args)
+    assert proc.returncode == 0, proc.stderr
+    t = _family(args[0])
+    assert _input(rules, t, THIRD[t], "RELATED", icmp=MTU_ERROR[t]) == "ACCEPT"
+    assert _input(rules, t, args[0], "RELATED", icmp=MTU_ERROR[t]) == "ACCEPT"
+
+
+@pytest.mark.parametrize("state", ["INVALID", "NEW", "ESTABLISHED"])
+@pytest.mark.parametrize("args", MODES[:4], ids=MODE_IDS[:4])
+def test_a_path_mtu_error_for_no_tracked_flow_is_dropped(tmp_path, args, state):
+    # conntrack reads an error whose carried header matches no flow it tracks as INVALID, never RELATED; NEW and
+    # ESTABLISHED are read too, so only RELATED opens the rule with no -s.
+    proc, rules = _guard_sh(tmp_path, *args)
+    assert proc.returncode == 0, proc.stderr
+    t = _family(args[0])
+    assert _input(rules, t, THIRD[t], state, icmp=MTU_ERROR[t]) == "DROP"
+
+
+@pytest.mark.parametrize("args", MODES[:4], ids=MODE_IDS[:4])
+def test_every_other_error_and_established_from_a_third_address_is_still_dropped(tmp_path, args):
+    proc, rules = _guard_sh(tmp_path, *args)
+    assert proc.returncode == 0, proc.stderr
+    address, port = args[0], int(args[1]) if len(args) > 1 else None
+    t = _family(address)
+    for icmp in OTHER_ERRORS[t]:
+        assert _input(rules, t, THIRD[t], "RELATED", icmp=icmp) == "DROP", icmp
+        assert _input(rules, t, address, "RELATED", icmp=icmp) == "ACCEPT", icmp
+    assert _input(rules, t, THIRD[t], "ESTABLISHED", proto="tcp", sport=port or 443) == "DROP"
+    assert _input(rules, t, address, "ESTABLISHED", proto="tcp", sport=port or 443) == "ACCEPT"
+    # Nothing else from the other family's rules opens the path MTU error of this one.
+    other = "iptables" if t == "ip6tables" else "ip6tables"
+    assert _input(rules, other, THIRD[other], "RELATED", icmp=MTU_ERROR[other]) == "DROP"
+
+
+def test_a_resolve_guard_accepts_no_path_mtu_error(tmp_path):
+    proc, rules = _guard_sh(tmp_path, "resolve", "127.0.0.11")
+    assert proc.returncode == 0, proc.stderr
+    assert not [r for r in rules if "RELATED" in r]
+    for t in ("iptables", "ip6tables"):
+        assert _input(rules, t, THIRD[t], "RELATED", icmp=MTU_ERROR[t]) == "DROP"

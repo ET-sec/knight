@@ -20,7 +20,11 @@
 # from a source outside fe80::/10 and exits 3 otherwise, then admits Neighbor
 # Discovery only at hop limit 255, which no packet from beyond the link can
 # carry. The address answers in ESTABLISHED alone, and RELATED is accepted
-# from it only for the ICMP errors an answer may bring. Router solicitation,
+# from it only for the ICMP errors an answer may bring. The path MTU error
+# (IPv4 fragmentation needed, IPv6 packet too big) comes from a router on the
+# path, so it is accepted as RELATED from any address: conntrack calls an
+# error RELATED only when the header it carries matches a flow the guard
+# tracks. Router solicitation,
 # router advertisement and redirects meet the DROP policy. A kernel without
 # the rt, u32 or hl match fails a rule under set -eu, before the ready file.
 # guard.sh ready: exec'd by the harness while the guard starts; exits 0 once
@@ -142,8 +146,8 @@ done
 if [ "$mode" = address ]; then
   case "$addr" in
     *:*)
-      t=ip6tables proto=ipv6-icmp flag=--icmpv6-type
-      errors="destination-unreachable packet-too-big time-exceeded parameter-problem"
+      t=ip6tables proto=ipv6-icmp flag=--icmpv6-type mtu=packet-too-big
+      errors="destination-unreachable time-exceeded parameter-problem"
       # Neighbour solicitation and advertisement go to and come from the
       # neighbour and its solicited-node multicast address, so they name no
       # address; hop limit 255 keeps them to this link.
@@ -154,7 +158,7 @@ if [ "$mode" = address ]; then
       done
       ;;
     *)
-      t=iptables proto=icmp flag=--icmp-type
+      t=iptables proto=icmp flag=--icmp-type mtu=fragmentation-needed
       errors="destination-unreachable time-exceeded parameter-problem"
       ;;
   esac
@@ -168,6 +172,10 @@ if [ "$mode" = address ]; then
   for kind in $errors; do
     $t -A INPUT -s "$addr" -p "$proto" "$flag" "$kind" -m conntrack --ctstate RELATED -j ACCEPT
   done
+  # Path MTU discovery: the error comes from whichever router on the path
+  # cannot pass the packet, so it names no source, and RELATED keeps it to an
+  # error about a flow the guard tracks. Every other error stays on -s.
+  $t -A INPUT -p "$proto" "$flag" "$mtu" -m conntrack --ctstate RELATED -j ACCEPT
 fi
 # After the last rule in every mode, so the probe says ready only once the firewall is whole.
 : > "$READY"
