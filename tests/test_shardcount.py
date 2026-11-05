@@ -61,6 +61,15 @@ def test_skipped_by_its_fixture(skipping):
     pass
 
 
+@pytest.fixture
+def broken():
+    raise RuntimeError("setup fails")
+
+
+def test_errors_in_its_setup(broken):
+    pass
+
+
 @pytest.mark.parametrize("n", range(5))
 def test_many(n):
     pass
@@ -88,10 +97,11 @@ def test_never():
     pass
 """
 
-# What pytest's own summary says of the tree: 5 + 1 + 2 passed, 3 skipped in tests and 1 module, 1 failed, 1 xfailed
-# and 1 xpassed.
-SUMMARY = {"passed": 8, "skipped": 4, "failed": 1, "xfailed": 1, "xpassed": 1}
-COUNT = sum(SUMMARY.values())
+# What pytest's own summary says of the tree: 5 + 1 + 2 passed, 3 skipped in tests and 1 module, 1 failed, 1 xfailed,
+# 1 xpassed and 1 error. The count is all of them but the error: a test whose setup errors never ran, and the error
+# fails the shard anyway.
+SUMMARY = {"passed": 8, "skipped": 4, "failed": 1, "xfailed": 1, "xpassed": 1, "error": 1}
+COUNT = sum(SUMMARY.values()) - SUMMARY["error"]
 
 
 @pytest.fixture
