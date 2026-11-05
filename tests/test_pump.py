@@ -1729,7 +1729,7 @@ class Admitted(Queued):
     def queued(self, sub_id: str, limit: int) -> list[queuestore.Row]:
         sub = self.subs[sub_id]
         return [queuestore.Row(call_id="c" * 32, sub_id=sub_id, idx=0, engagement=sub.engagement, run_id="r1",
-                               lane="scout", tool="nmap", rank=None, payload=b"",
+                               lane="scout", tool="nmap", rank=None, payload=None,
                                priority_class=self.classes.get(sub_id, "P3"), cost=0)][:limit]
 
 
