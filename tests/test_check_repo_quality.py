@@ -511,8 +511,11 @@ def _commit(root: Path, message: str) -> None:
                    env=env, check=True, capture_output=True, timeout=60)
 
 
-def _since(root: Path, ref: str) -> subprocess.CompletedProcess[str]:
+def _since(root: Path, ref: str, **config: str) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    # Each keyword is a git setting for this run only, as a user's git config would set it.
+    for i, (key, value) in enumerate(config.items()):
+        env |= {"GIT_CONFIG_COUNT": str(i + 1), f"GIT_CONFIG_KEY_{i}": key.replace("_", "."), f"GIT_CONFIG_VALUE_{i}": value}
     return subprocess.run([sys.executable, str(REPO / "scripts" / "acronyms.py"), "--since", ref], cwd=root, env=env,
                           capture_output=True, text=True, timeout=60, check=False)
 
@@ -534,7 +537,8 @@ def test_the_since_mode_reads_only_what_the_branch_adds(tmp_path):
     (root / "docs" / "binary.md").write_bytes(b"\x00\xff The ADR.\n")
     gitrepo.stage(root, "docs/new.md", "docs/old.md", "docs/moved.md", "docs/binary.md")
     _commit(root, "branch")
-    res = _since(root, "base")
+    # A git config that turns rename detection off changes nothing: the tool asks for it.
+    res = _since(root, "base", diff_renames="false")
     assert res.returncode == 1, res.stdout + res.stderr
     assert [line.split(" is ")[0] for line in res.stdout.splitlines() if line.startswith("error:")] == [
         "error: docs/moved.md:7: TLD", "error: docs/new.md:1: OSINT"]
