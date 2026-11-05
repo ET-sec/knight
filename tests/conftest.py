@@ -95,6 +95,9 @@ tests/inprocess_sandbox.py in place of `sandbox.backend`, so every parse runs
 in the test's own process and a run record says `parser_sandbox: none`. A
 test of the sandbox itself, or of a call parsed in it, asks for
 `real_sandbox`.
+
+In CI each unit test shard sets KNIGHT_SHARD_COUNT=1, and tests/shardcount.py, which `pytest_configure` below
+registers, then counts the tests the shard ran and times each module; without it nothing is registered.
 """
 
 import hashlib
@@ -113,6 +116,7 @@ from knight import anchor, audit, container, daemons, doh, guard, keystore, mode
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inprocess_sandbox  # noqa: E402
 import livelab  # noqa: E402
+import shardcount  # noqa: E402
 
 from knight import sandbox  # noqa: E402
 
@@ -136,6 +140,10 @@ LIVE_SWITCHES = ("KNIGHT_LAB_TESTS", "KNIGHT_RE_TESTS")
 LIVE = any(os.environ.get(name) == "1" for name in LIVE_SWITCHES)
 LIVE_DNS = "KNIGHT_LIVE_DNS"
 REAL_ANCHOR = "KNIGHT_REAL_ANCHOR_TESTS"
+
+
+# Each CI shard counts the tests it ran and times each module (tests/shardcount.py), only with KNIGHT_SHARD_COUNT=1.
+pytest_configure = shardcount.pytest_configure
 
 
 def live_test(node) -> bool:

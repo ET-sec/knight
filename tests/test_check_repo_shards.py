@@ -215,8 +215,8 @@ def test_a_shard_job_key_that_could_change_what_it_runs_is_reported(shards, key,
     def soften(doc):
         doc["jobs"]["unit-3"][key] = value
 
-    assert shards(soften) == [f"{CI}: shard unit-3 sets {key}; a shard job has only runs-on, timeout-minutes and steps,"
-                              " so nothing around its steps changes what they run"]
+    assert shards(soften) == [f"{CI}: shard unit-3 sets {key}; a shard job has only runs-on, timeout-minutes, outputs and"
+                              " steps, so nothing around its steps changes what they run"]
 
 
 @pytest.mark.parametrize("change", [
@@ -224,8 +224,10 @@ def test_a_shard_job_key_that_could_change_what_it_runs_is_reported(shards, key,
     {"continue-on-error": "${{ true }}"},
     {"if": "false"},
     {"shell": "bash {0} || true"},
-    {"env": {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep", "PYTEST_ADDOPTS": "--collect-only"}},
-    {"env": {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep", "BASH_ENV": "/dev/null"}},
+    {"env": {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep", "KNIGHT_SHARD_COUNT": "1",
+             "PYTEST_ADDOPTS": "--collect-only"}},
+    {"env": {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep", "KNIGHT_SHARD_COUNT": "1",
+             "BASH_ENV": "/dev/null"}},
     {"env": {"PYTHONPATH": "src"}},
     {"name": "Python unit tests"},
 ])
@@ -235,6 +237,57 @@ def test_a_pytest_step_off_the_template_is_reported(shards, change):
 
     assert shards(soften) == [f"{CI}: shard unit-3 differs from the shard template at step 7; only its module list may"
                               " change (scripts/check_repo.py shard_job)"]
+
+
+COLLECTED = {"collected": "${{ steps.pytest.outputs.collected }}"}
+
+
+def test_each_shard_publishes_the_count_its_pytest_step_writes():
+    # tests/shardcount.py writes collected=<n> to GITHUB_OUTPUT when KNIGHT_SHARD_COUNT is 1; the job output carries it
+    # to the policy job, which needs the shard (GA-314).
+    doc = yaml.safe_load((REPO / CI).read_text())
+    want = _module(REPO).shard_job(doc["jobs"]["policy"], 1, 3, ["tests/test_x.py"])
+    assert want["outputs"] == COLLECTED
+    assert want["steps"][-1]["id"] == "pytest" and want["steps"][-1]["env"]["KNIGHT_SHARD_COUNT"] == "1"
+    for shard in SHARDS:
+        job = doc["jobs"][shard]
+        assert job["outputs"] == COLLECTED, shard
+        assert _shard_step(job)["id"] == "pytest", shard
+        assert _shard_step(job)["env"]["KNIGHT_SHARD_COUNT"] == "1", shard
+
+
+@pytest.mark.parametrize("outputs", [
+    None,
+    {},
+    {"collected": "${{ steps.tests.outputs.collected }}"},
+    {"collected": "7917"},
+    {**COLLECTED, "other": "${{ steps.pytest.outputs.other }}"},
+], ids=["dropped", "empty", "another-step", "a-literal", "a-second-output"])
+def test_a_shard_whose_outputs_are_off_the_template_is_reported(shards, outputs):
+    # A literal count, or one read from another step, would satisfy the policy job's floor whatever pytest ran.
+    def other(doc):
+        job = doc["jobs"]["unit-2"]
+        if outputs is None:
+            job.pop("outputs")
+        else:
+            job["outputs"] = outputs
+
+    assert shards(other) == [f"{CI}: shard unit-2 differs from the shard template at outputs; only its module list may"
+                             " change (scripts/check_repo.py shard_job)"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda step: step.pop("id"),
+    lambda step: step.update(id="tests"),
+    lambda step: step["env"].pop("KNIGHT_SHARD_COUNT"),
+    lambda step: step["env"].update(KNIGHT_SHARD_COUNT="0"),
+], ids=["id-dropped", "id-renamed", "switch-dropped", "switch-off"])
+def test_a_pytest_step_that_would_publish_no_count_is_reported(shards, change):
+    def other(doc):
+        change(_shard_step(doc["jobs"]["unit-1"]))
+
+    assert shards(other) == [f"{CI}: shard unit-1 differs from the shard template at step 7; only its module list may"
+                             " change (scripts/check_repo.py shard_job)"]
 
 
 def test_an_earlier_step_that_sets_the_environment_is_reported(shards):

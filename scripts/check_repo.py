@@ -1075,8 +1075,13 @@ def check_lab_list(errors: list[str]) -> None:
 SHARD_RUN = ("python", "-m", "pytest", "-q", "-n", "auto")
 # A shard's module list is read by the shell, so each name is a plain path: no quote, separator or expansion.
 SHARD_MODULE = re.compile(r"tests/[A-Za-z0-9_/]+\.py")
-SHARD_JOB = {"runs-on": "ubuntu-latest", "timeout-minutes": 30}
-SHARD_ENV = {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep"}
+# Each shard publishes the count of tests it ran as its `collected` output, which its pytest step (id `pytest`) writes
+# to GITHUB_OUTPUT when KNIGHT_SHARD_COUNT is 1 (tests/shardcount.py); the policy job fails when the shards between
+# them ran fewer than the floor (scripts/facts.py gate_step, GA-314).
+SHARD_STEP_ID = "pytest"
+SHARD_JOB = {"runs-on": "ubuntu-latest", "timeout-minutes": 30,
+             "outputs": {"collected": f"${{{{ steps.{SHARD_STEP_ID}.outputs.collected }}}}"}}
+SHARD_ENV = {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep", "KNIGHT_SHARD_COUNT": "1"}
 # The setup steps of the policy job and of every shard, held whole: name, run, with and env. Only the ref after the
 # `@` of an action is taken from the policy job, so a Dependabot bump that moves one pin in every job alike passes.
 # Each is found in the policy job by its action, its name or, for the one without a name, its run line.
@@ -1131,8 +1136,9 @@ def shard_job(policy: dict, number: int, count: int, modules: list[str]) -> dict
                     " only the pinned ref of its action may change (scripts/check_repo.py SHARD_SETUP)")
         steps.append(step)
     run = " ".join([*SHARD_RUN, *modules])
-    steps.append({"name": f"Python unit tests, shard {number} of {count}", "env": dict(SHARD_ENV), "run": run})
-    return {**SHARD_JOB, "steps": steps}
+    steps.append({"name": f"Python unit tests, shard {number} of {count}", "id": SHARD_STEP_ID, "env": dict(SHARD_ENV),
+                  "run": run})
+    return {**SHARD_JOB, "outputs": dict(SHARD_JOB["outputs"]), "steps": steps}
 
 
 def _first_difference(job: dict, want: dict) -> str:
@@ -1192,8 +1198,8 @@ def check_shards(errors: list[str]) -> None:
         # change where, and a name of its own could be a second check called policy.
         extra = sorted(set(job) - set(want))
         if extra:
-            errors.append(f"{CI}: shard {shard} sets {', '.join(extra)}; a shard job has only runs-on, timeout-minutes and"
-                          " steps, so nothing around its steps changes what they run")
+            errors.append(f"{CI}: shard {shard} sets {', '.join(extra)}; a shard job has only runs-on, timeout-minutes,"
+                          " outputs and steps, so nothing around its steps changes what they run")
         # Every step is held to the template too, so no step may set the environment of the next, soften the pytest
         # step, or run an unpinned action or an unchecked OPA.
         elif job != want:

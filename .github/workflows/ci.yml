@@ -29,12 +29,16 @@ jobs:
   # its own for tests/test_semgrep.py. The shards are not required checks: the policy job needs them and fails
   # unless each one passed. Each shard is held to one template (scripts/check_repo.py shard_job): the setup steps in
   # SHARD_SETUP, which the policy job has too, then the pytest step, with only the module list free and no job key
-  # beyond runs-on, timeout-minutes and steps. A setup step changes in SHARD_SETUP and every job at once; only an
+  # beyond runs-on, timeout-minutes, outputs and steps. Each pytest step counts the tests it ran and prints the seconds
+  # of each module (tests/shardcount.py, on with KNIGHT_SHARD_COUNT), and the job publishes the count as its
+  # `collected` output for the policy job. A setup step changes in SHARD_SETUP and every job at once; only an
   # action's pinned ref is read from the policy job, so a Dependabot bump passes. Nothing here sets env or defaults
   # at the workflow level, since those would reach every shard.
   unit-1:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      collected: ${{ steps.pytest.outputs.collected }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,9 +60,11 @@ jobs:
           python -m venv "$RUNNER_TEMP/semgrep"
           "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
       - name: Python unit tests, shard 1 of 3
+        id: pytest
         env:
           PYTHONPATH: src
           KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
+          KNIGHT_SHARD_COUNT: "1"
         run: >-
           python -m pytest -q -n auto
           tests/injection/test_pipeline.py
@@ -117,6 +123,8 @@ jobs:
   unit-2:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      collected: ${{ steps.pytest.outputs.collected }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -138,9 +146,11 @@ jobs:
           python -m venv "$RUNNER_TEMP/semgrep"
           "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
       - name: Python unit tests, shard 2 of 3
+        id: pytest
         env:
           PYTHONPATH: src
           KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
+          KNIGHT_SHARD_COUNT: "1"
         run: >-
           python -m pytest -q -n auto
           tests/injection/test_advisor_attacks.py
@@ -198,6 +208,8 @@ jobs:
   unit-3:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      collected: ${{ steps.pytest.outputs.collected }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -219,9 +231,11 @@ jobs:
           python -m venv "$RUNNER_TEMP/semgrep"
           "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
       - name: Python unit tests, shard 3 of 3
+        id: pytest
         env:
           PYTHONPATH: src
           KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
+          KNIGHT_SHARD_COUNT: "1"
         run: >-
           python -m pytest -q -n auto
           tests/injection/test_injection.py
@@ -273,6 +287,7 @@ jobs:
           tests/test_sched.py
           tests/test_semgrep.py
           tests/test_semgrep_timeout.py
+          tests/test_shardcount.py
           tests/test_supply_install.py
           tests/test_tool_freshness.py
           tests/test_trust.py
