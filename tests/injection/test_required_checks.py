@@ -18,7 +18,9 @@ unless every shard's result is exactly success (scripts/facts.py
 The count alone would miss a check that comes from another workflow, since a
 pull request waits on every workflow it triggers. So these tests also hold
 every other workflow to the triggers `schedule` and `workflow_dispatch`, as
-.github/workflows/tool-freshness.yml has, and keep ci.yml's jobs from being
+.github/workflows/tool-freshness.yml has, apart from the one file
+.github/workflows/workflow-guard.yml, which GitHub runs from main on
+pull_request_target and scripts/check_repo.py holds byte for byte, and keep ci.yml's jobs from being
 switched on or off by the event that started the run, the weekly schedule
 above all, whether an expression or a step's shell reads it, apart from the
 one freshness flag that `repo-checks` passes to scripts/check_repo.py. A job
@@ -48,6 +50,7 @@ import workflows
 REPO = Path(__file__).resolve().parents[2]
 FOLDER = REPO / ".github" / "workflows"
 CI = FOLDER / "ci.yml"
+GUARD = FOLDER / "workflow-guard.yml"
 NEGATIVE = Path(__file__).resolve().parent / "data" / "workflow-pull-request.yml"
 
 # The required checks before slice 6.4, by the name GitHub gives each one.
@@ -332,8 +335,20 @@ def test_an_unquoted_on_key_is_read_as_the_triggers() -> None:
     assert workflows.triggers({True: ["push", "schedule"]}) == {"push", "schedule"}
 
 
+def check_repo_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("check_repo_for_required_checks", REPO / "scripts" / "check_repo.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_no_other_workflow_runs_on_a_pull_request() -> None:
-    others = [p for p in workflows.found(FOLDER) if p != CI]
+    # The one exception, by exact name: workflow-guard.yml runs on pull_request_target, as main's copy, and adds the
+    # workflow-guard check. scripts/check_repo.py holds it byte for byte, so it is the file this assert reads.
+    assert GUARD.read_bytes() == check_repo_module().GUARD_WORKFLOW.encode("utf-8")
+    assert workflows.triggers(workflows.load(GUARD)) == {"pull_request_target"}
+    others = [p for p in workflows.found(FOLDER) if p != CI and p.name != "workflow-guard.yml"]
     assert others, "tool-freshness.yml is the positive fixture"
     for path in others:
         assert workflows.outside_schedule(path) == set(), path.name

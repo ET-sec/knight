@@ -1,6 +1,7 @@
-"""Hold a .github folder given by path to every workflow rule of this checkout's repository checks.
+"""Hold a .github folder given by path, or every file of a commit, to every workflow rule of this checkout's checks.
 
 python scripts/audit_workflows.py --workflows <folder> [--repo-root <folder>]
+python scripts/audit_workflows.py --commit <rev> --into <new folder> [--repo-root <folder>]
 
 A pull request that edits ci.yml and scripts/check_repo.py together passes its own repo-checks job, which runs the
 checker the pull request brings. This runs the rules of the checkout it lives in on another .github folder, such as a
@@ -19,7 +20,16 @@ the repository's own .github, called here as they are, so they have one source:
 - check_test_hooks: no Python file under tests/ or src/ defines a pytest hook that can rewrite a test's result;
 - check_opa_versions: every setup-opa step installs the OPA version src/knight/opa.py pins;
 - check_pins: every image and release binary a workflow, profile, Dockerfile or compose file names is pinned, every
-  pip install is hashed, and Dependabot watches every build folder (scripts/pins.py).
+  pip install is hashed, and Dependabot watches every build folder (scripts/pins.py);
+- check_workflow_guard: .github/workflows/workflow-guard.yml is check_repo's GUARD_WORKFLOW byte for byte, and no
+  other workflow runs on pull_request_target or workflow_run;
+- floor_errors, here alone: the floor in scripts/ci-floor.toml is at most 2 percent below this checkout's, so a pull
+  request cannot lower the floor of tests far along with the tests (a raise always passes).
+
+--commit is how .github/workflows/workflow-guard.yml runs it, from main, on a pull request's merge commit: every file
+of the commit, listed with git ls-tree and read with git cat-file blob from the repository at --repo-root, by default
+this checkout's, is written into a new folder as plain data, and the rules read the whole tree from there. A symbolic
+link, a submodule, or a path that leaves the folder or names .git stops it before any file is written.
 
 The folder is read as data: nothing in it is run, imported or sourced, and a symbolic link in it stops the audit. A
 rule that reads a file outside .github (the test modules, their live markers and hooks, scripts/ci-floor.toml,
@@ -30,8 +40,10 @@ finding.
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_repo  # noqa: E402
@@ -42,7 +54,11 @@ import tracked  # noqa: E402
 def audit(github: Path, repo_root: Path | None = None) -> list[str]:
     """The findings of every workflow rule on the .github folder `github`, with the files outside it read from
     `repo_root`, by default this repository. FactError or TrackedError stops it before any rule runs."""
-    tree = facts.Tree(check_repo.ROOT if repo_root is None else repo_root, github)
+    return audit_tree(facts.Tree(check_repo.ROOT if repo_root is None else repo_root, github))
+
+
+def audit_tree(tree: facts.Tree) -> list[str]:
+    """The findings of every workflow rule on `tree`."""
     names = tree.names()  # a symbolic link in the folder, or a root git cannot list, stops the audit here
     errors: list[str] = []
     check_repo.check_workflows(errors, tree)
@@ -50,6 +66,7 @@ def audit(github: Path, repo_root: Path | None = None) -> list[str]:
     check_repo.check_shards(errors, tree)
     check_repo.check_test_hooks(errors, tree)
     check_repo.check_workflow_audit(errors, tree)
+    check_repo.check_workflow_guard(errors, tree)
     check_repo.check_semgrepignore(errors, tree)
     check_repo.check_opa_versions(errors, tree)
     check_repo.check_pins(errors, tree)
@@ -60,22 +77,126 @@ def audit(github: Path, repo_root: Path | None = None) -> list[str]:
             ci = None  # check_shards has reported it
         if isinstance(ci, dict):
             errors += facts.other_workflow_errors(ci, tree)
+    errors += [e for e in floor_errors(tree) if e not in errors]  # gate_errors reports a floor it cannot read too
     return errors
+
+
+# How far below this checkout's floor a tree's may be. Removing a handful of tests is ordinary work, and 2 percent of
+# about 8000 is about 160 tests; dropping a shard, a large module or a filter that skips many tests would cut far more,
+# so a cut that large lands in steps, each on main before the next (docs/maintenance.md).
+FLOOR_DROP_PERCENT = 2
+
+
+def floor_errors(tree, main=None) -> list[str]:
+    """The floor `tree` holds in scripts/ci-floor.toml is at most FLOOR_DROP_PERCENT below the floor of `main`, by
+    default this checkout. The floor is read as data; a raise always passes."""
+    try:
+        base = facts.collected_floor(main or facts.Tree(check_repo.ROOT))
+        floor = facts.collected_floor(tree)
+    except facts.FactError as exc:
+        return [str(exc)]
+    if 100 * (base - floor) > FLOOR_DROP_PERCENT * base:
+        return [f"{facts.FLOOR_FILE}: collected = {floor} is more than {FLOOR_DROP_PERCENT} percent below {base}, the"
+                f" floor in this checkout's {facts.FLOOR_FILE}; a larger cut lands in steps of at most"
+                f" {FLOOR_DROP_PERCENT} percent (docs/maintenance.md)"]
+    return []
+
+
+# The modes git gives a regular file, as git ls-tree prints them. Anything else is refused by name.
+FILE_MODES = ("100644", "100755")
+REFUSED_MODES = {"120000": "a symbolic link", "160000": "a submodule"}
+
+
+def _git(repo: Path, *args: str) -> bytes:
+    env = {k: v for k, v in os.environ.items() if k not in tracked.CLEARED}
+    try:
+        run = subprocess.run(["git", "-C", str(repo), *args], env=env, capture_output=True,
+                             timeout=tracked.GIT_SECONDS, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise facts.FactError(f"git {args[0]} failed in {repo}: {exc}") from exc
+    if run.returncode != 0:
+        line = next((x for x in run.stderr.decode(errors="replace").splitlines() if x.strip()),
+                    f"git {args[0]} exited {run.returncode}")
+        raise facts.FactError(f"git {args[0]} failed in {repo}: {line.strip()}")
+    return run.stdout
+
+
+def extract(rev: str, into: Path, repo: Path | None = None) -> list[str]:
+    """Write every file of the commit or tree `rev`, from the git repository `repo` (by default this checkout's),
+    into the new folder `into`, as plain files, and return their names, sorted.
+
+    git ls-tree lists the tree and git cat-file blob reads each file, so nothing in the commit runs: no checkout, no
+    filter or hook, and no attribute applies. Every entry is checked before the folder is made: a symbolic link or a
+    submodule is refused (ruled 2026-11-05), as is any mode but a regular file's, and a name with an empty, `.` or
+    `..` part, or a part that is .git in any case, which would land outside the folder or in a repository's own
+    files. Each file is written with mode 0644, so none is executable."""
+    repo = check_repo.ROOT if repo is None else repo
+    if not rev or rev.startswith("-"):
+        raise facts.FactError(f"{rev!r}: names no commit or tree in {repo}")
+    try:
+        tree = _git(repo, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}").decode().strip()
+    except facts.FactError:
+        raise facts.FactError(f"{rev!r}: names no commit or tree in {repo}") from None
+    files: list[tuple[str, str]] = []
+    for entry in _git(repo, "ls-tree", "-r", "-z", "--full-tree", tree).split(b"\0"):
+        if not entry:
+            continue
+        meta, _, raw = entry.partition(b"\t")
+        mode, kind, blob = meta.decode().split(" ")
+        name = os.fsdecode(raw)
+        if mode in REFUSED_MODES:
+            raise facts.FactError(f"{name}: {REFUSED_MODES[mode]} (mode {mode}); the guard writes out only regular"
+                                  " files")
+        if mode not in FILE_MODES or kind != "blob":
+            raise facts.FactError(f"{name}: a {kind} of mode {mode}; the guard writes out only regular files")
+        parts = name.split("/")
+        if any(part in ("", ".", "..") or part.casefold() == ".git" for part in parts):
+            raise facts.FactError(f"{name}: a path that leaves the folder or names .git; the guard writes out only"
+                                  " plain paths")
+        files.append((name, blob))
+    try:
+        into.mkdir(parents=True)
+    except FileExistsError:
+        raise facts.FactError(f"{into}: already exists; the guard writes the commit's files into a new folder") from None
+    for name, blob in files:
+        target = into.joinpath(*PurePosixPath(name).parts)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "xb") as out:
+                out.write(_git(repo, "cat-file", "blob", blob))
+            target.chmod(0o644)
+        except OSError as exc:
+            raise facts.FactError(f"{name}: cannot be written out: {exc}") from exc
+    return sorted(name for name, _ in files)
+
+
+def audit_commit(rev: str, into: Path, repo: Path | None = None) -> list[str]:
+    """Every workflow rule on every file of the commit `rev`, written out into the new folder `into` first."""
+    extract(rev, into, repo)
+    return audit_tree(facts.Folder(into))
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    ap.add_argument("--workflows", type=Path, required=True, help="the .github folder to audit")
+    what = ap.add_mutually_exclusive_group(required=True)
+    what.add_argument("--workflows", type=Path, help="the .github folder to audit")
+    what.add_argument("--commit", help="a commit or tree whose every file is written out into --into and audited")
+    ap.add_argument("--into", type=Path, help="with --commit, the new folder the commit's files are written into")
     ap.add_argument("--repo-root", type=Path,
-                    help="a git repository holding the files outside .github the rules read; default this repository")
+                    help="a git repository holding the files outside .github the rules read, or with --commit the"
+                    " commit; default this repository")
     args = ap.parse_args(argv)
-    if not args.workflows.is_dir() or args.workflows.is_symlink():
-        errors = [f"{args.workflows}: is not a folder; --workflows names the .github folder to audit"]
-    else:
-        try:
+    if (args.commit is None) != (args.into is None):
+        ap.error("--into goes with --commit, and --commit needs --into")
+    try:
+        if args.commit is not None:
+            errors = audit_commit(args.commit, args.into, args.repo_root)
+        elif not args.workflows.is_dir() or args.workflows.is_symlink():
+            errors = [f"{args.workflows}: is not a folder; --workflows names the .github folder to audit"]
+        else:
             errors = audit(args.workflows, args.repo_root)
-        except (facts.FactError, tracked.TrackedError) as exc:
-            errors = [str(exc)]
+    except (facts.FactError, tracked.TrackedError) as exc:
+        errors = [str(exc)]
     for e in errors:
         print("error:", e)
     print(f"{len(errors)} errors")

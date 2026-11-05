@@ -39,7 +39,11 @@ AUDIT = "workflow-audit"
 RUNNER = "ubuntu-24.04"
 TOKEN_ENV = {"GH_TOKEN": "${{ github.token }}"}
 ZIZMOR = '"$RUNNER_TEMP/zizmor/bin/zizmor"'
-RUN = f"{ZIZMOR} --no-config --no-ignores --collect=all --strict-collection .github\n"
+# zizmor reads a copy of .github without workflow-guard.yml, which scripts/check_repo.py holds byte for byte instead.
+COPY = ('mkdir "$RUNNER_TEMP/audit"\n'
+        'cp -R .github "$RUNNER_TEMP/audit/.github"\n'
+        'rm "$RUNNER_TEMP/audit/.github/workflows/workflow-guard.yml"\n')
+RUN = f'{COPY}{ZIZMOR} --no-config --no-ignores --collect=all --strict-collection "$RUNNER_TEMP/audit/.github"\n'
 # The job's run lines, word for word, so a change to the template in scripts/check_repo.py alone is caught here.
 FETCH = ("git init -q\n"
          "git -c http.extraheader=\"AUTHORIZATION: basic $(printf 'x-access-token:%s' \"$GH_TOKEN\" | base64 | tr -d"
@@ -56,8 +60,9 @@ VENV = ("python3 -m venv \"$RUNNER_TEMP/zizmor\"\n"
 TEMPLATE = (f"{CI}: the {AUDIT} job differs from its template at {{}}; it runs no action, fetches the commit with"
             " plain git and the token on the fetch command alone, installs zizmor by hash in a venv of the runner's"
             " checked python3, and zizmor runs online with the workflow's token at step level, reads no config file,"
-            " ignore comment or .gitignore, audits all of .github, fails on a file it cannot parse and has no fallback"
-            " to --offline (scripts/check_repo.py AUDIT_JOB)")
+            " ignore comment or .gitignore, audits all of .github but workflow-guard.yml, which check_workflow_guard"
+            " holds byte for byte, fails on a file it cannot parse and has no fallback to --offline"
+            " (scripts/check_repo.py AUDIT_JOB)")
 STEP_SECONDS = 60
 FAKE_TOKEN = "knight-test-token-0f1e2d3c4b5a"  # a stand-in, not a credential
 CONFIG = ("{}: a zizmor config file, which could switch an audit off; the {} job runs zizmor with --no-config, and"

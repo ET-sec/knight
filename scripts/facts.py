@@ -103,6 +103,10 @@ def load_yaml(text: str, name: str):
 
 CI_FILE = ".github/workflows/ci.yml"
 GITHUB = ".github/"
+# The workflow GitHub runs from main on every pull request, and the check it reports (scripts/audit_workflows.py, CI
+# from main, F1b). scripts/check_repo.py GUARD_WORKFLOW holds the file byte for byte.
+GUARD = "workflow-guard"
+GUARD_FILE = ".github/workflows/workflow-guard.yml"
 
 
 class Tree:
@@ -133,8 +137,16 @@ class Tree:
         return self.path(name).read_text(encoding="utf-8")
 
 
-def github_files(folder: Path) -> list[str]:
-    """Every file under `folder`, named as it would be under .github/, sorted.
+class Folder(Tree):
+    """A folder of plain files that stands for a whole tree, such as the files of a pull request's merge commit that
+    scripts/audit_workflows.py wrote out: every file in it is a name, and a symbolic link stops the listing."""
+
+    def names(self) -> tuple[str, ...]:
+        return tuple(github_files(self.root, ""))
+
+
+def github_files(folder: Path, prefix: str = GITHUB) -> list[str]:
+    """Every file under `folder`, named as it would be under `prefix`, by default .github/, sorted.
 
     A symbolic link is refused, to a file or a folder alike: the audit would read what it points at, which may lie
     outside the folder, and tracked.files counts a link only when it points at another tracked file."""
@@ -142,7 +154,7 @@ def github_files(folder: Path) -> list[str]:
     for top, dirs, files in os.walk(folder, followlinks=False):
         for name in sorted(dirs) + sorted(files):
             path = Path(top, name)
-            at = GITHUB + path.relative_to(folder).as_posix()
+            at = prefix + path.relative_to(folder).as_posix()
             if path.is_symlink():
                 raise FactError(f"{at}: a symbolic link; the workflow audit reads only regular files")
             if name in files:
@@ -666,10 +678,15 @@ def check_name_errors(jobs: dict) -> list[str]:
     other_workflow_errors holds the jobs of every other workflow to the same rule against the required names.
     """
     names = {jid: str(job.get("name", jid)) if isinstance(job, dict) else str(jid) for jid, job in jobs.items()}
-    return [f"ci.yml: the {jid} job reports its check as {name}; each job's check takes a name of its own, written out,"
-            " so no second check can answer for a required one" for jid, name in names.items()
-            if isinstance(jobs[jid], dict) and "name" in jobs[jid]
-            and ("${{" in name or any(other != jid and o.casefold() == name.casefold() for other, o in names.items()))]
+    errors = [f"ci.yml: the {jid} job reports its check as {name}; each job's check takes a name of its own, written"
+              " out, so no second check can answer for a required one" for jid, name in names.items()
+              if isinstance(jobs[jid], dict) and "name" in jobs[jid]
+              and ("${{" in name or any(other != jid and o.casefold() == name.casefold() for other, o in names.items()))]
+    # The guard's check is matched by name too, and only the guard's own job, from main, reports it.
+    errors += [f"ci.yml: the {jid} job reports its check as {name}, the name of the {GUARD} check, which only the"
+               f" {GUARD} job of {GUARD_FILE} reports" for jid, name in names.items()
+               if GUARD in (str(jid).casefold(), name.casefold())]
+    return errors
 
 
 def ci_check_names(ci: dict) -> set[str]:
@@ -706,7 +723,8 @@ def other_workflow_errors(ci: dict, tree: Tree | None = None) -> list[str]:
     API, whatever its jobs are called. A workflow with no permissions key, or an
     empty one, gives each job that sets none of its own the repository's default token, which no file here shows, so
     it is refused even when every job sets its own: the next job added would not.
-    ci.yml's own permissions are held by gate_errors, to exactly contents: read. The workflows are those of `tree`, by
+    ci.yml's own permissions are held by gate_errors, to exactly contents: read. The GUARD name is taken only by the
+    GUARD job of GUARD_FILE, so no other workflow can post the guard's check. The workflows are those of `tree`, by
     default this repository.
     """
     required = {str(n).casefold() for n in ci_check_names(ci)}
@@ -736,6 +754,10 @@ def other_workflow_errors(ci: dict, tree: Tree | None = None) -> list[str]:
             errors += [f"{file}: the {jid} job could report its check as {name}, the name of a required check in"
                        f" {CI_FILE}; outside ci.yml a job's id and name are written out and name no required check"
                        for name in names if "${{" in name or name.casefold() in required]
+            if (file, str(jid)) != (GUARD_FILE, GUARD):
+                errors += [f"{file}: the {jid} job could report its check as {name}, the name of the {GUARD} check,"
+                           f" which only the {GUARD} job of {GUARD_FILE} reports" for name in names
+                           if name.casefold() == GUARD]
             if isinstance(job, dict):
                 writes += [(f"the {jid} job", what) for what in _write_grants(job.get("permissions"))]
         errors += [f"{file}: {where} grants {what}; outside ci.yml no workflow or job may write checks or statuses,"
@@ -743,9 +765,49 @@ def other_workflow_errors(ci: dict, tree: Tree | None = None) -> list[str]:
     return errors
 
 
+# The triggers that run a workflow from the default branch's copy with that branch's token, whatever the pull
+# request or the run that started it brings. Only GUARD_FILE, held byte for byte, may use one (ruled 2026-11-05).
+MAIN_TRIGGERS = ("pull_request_target", "workflow_run")
+
+
+def triggers(doc: object) -> list[str]:
+    """The events a loaded workflow runs on, as written: `on` may be one name, a list or a mapping, and an unquoted
+    `on` key loads as True."""
+    found: list[str] = []
+    for key in (True, "on"):
+        on = doc.get(key) if isinstance(doc, dict) else None
+        if isinstance(on, str):
+            found.append(on)
+        elif isinstance(on, (list, dict)):
+            found += [str(event) for event in on]
+    return found
+
+
+def trigger_errors(tree: Tree | None = None) -> list[str]:
+    """No workflow but GUARD_FILE runs on pull_request_target or workflow_run, ci.yml included, matched without case.
+
+    Both run the workflow file of the default branch with its token, so a second one would take main's trust with
+    nothing holding it byte for byte as scripts/check_repo.py holds the guard. A file these checks cannot read is
+    reported by the rules that read it. The workflows are those of `tree`, by default this repository."""
+    tree = tree or Tree(ROOT)
+    errors: list[str] = []
+    for file in tracked.match(tree.names(), WORKFLOWS):
+        if file == GUARD_FILE:
+            continue
+        try:
+            doc = load_yaml(tree.read(file), file)
+        except (FactError, yaml.YAMLError, OSError, UnicodeDecodeError):
+            continue
+        errors += [f"{file}: runs on {event}, which runs the workflow from main with main's token; only {GUARD_FILE},"
+                   " which scripts/check_repo.py holds byte for byte, runs on it" for event in triggers(doc)
+                   if event.casefold() in MAIN_TRIGGERS]
+    return errors
+
+
 def check_ruleset() -> list[str]:
     """The required_checks fact assumes every ci.yml job is either required on main or needed by the policy job,
-    which passes only when each job it needs passed."""
+    which passes only when each job it needs passed. The ruleset may also require the GUARD check, which GUARD_FILE
+    reports from main and no ci.yml job may."""
     try:
         ci = load_ci()
     except FactError as exc:
@@ -762,7 +824,7 @@ def check_ruleset() -> list[str]:
     errors += [f"ci.yml job {j} is neither a required check on main nor in the {GATE} job's needs" for j in sorted(jobs - required)]
     errors += [f"required check {c} is a job the {GATE} job needs, which the required_checks fact leaves out"
                for c in sorted(required & needed)]
-    errors += [f"required check {c} is not a ci.yml job" for c in sorted(required - jobs - needed)]
+    errors += [f"required check {c} is not a ci.yml job" for c in sorted(required - jobs - needed - {GUARD})]
     return errors
 
 

@@ -383,10 +383,10 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     assert [(i.file, i.problem) for i in installs if i.problem] == []
     # ci.yml's policy and lab jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the three
     # unit test shards the dev requirements and a Semgrep environment; the freshness workflow's two (its scripts and,
-    # for the verified fetch a locked folder is staged through, Knight's own); the crawler.
+    # for the verified fetch a locked folder is staged through, Knight's own); the workflow guard's; the crawler.
     assert sorted({i.file for i in installs}) == [".github/workflows/ci.yml", ".github/workflows/tool-freshness.yml",
-                                                  "crawler/Dockerfile"]
-    assert len(installs) == 14
+                                                  ".github/workflows/workflow-guard.yml", "crawler/Dockerfile"]
+    assert len(installs) == 15
 
 
 def apk(root, rel, text):

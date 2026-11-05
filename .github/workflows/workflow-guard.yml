@@ -1,0 +1,71 @@
+# workflow-guard: main's repository checks judge a pull request's workflows.
+#
+# A pull request that edits ci.yml and scripts/check_repo.py together passes its own repo-checks job, since that job
+# runs the checker the pull request brings. GitHub runs a pull_request_target workflow from the file on main, so this
+# job holds the pull request's files to main's rules: main's scripts/audit_workflows.py and main's pinned zizmor.
+#
+# Nothing from the pull request runs. The job fetches main's commit and the pull request's merge commit with plain
+# git and checks out main. scripts/audit_workflows.py lists the merge commit's files with git ls-tree and writes each
+# one, read with git cat-file blob, into $RUNNER_TEMP/pr as data; a symbolic link or a submodule stops it. No step
+# runs, imports or sources a path there. No action runs, the workflow's token is contents: read, and it is in the
+# fetch step's env alone. The pull request's number and head commit reach the shell through env, never written into
+# a run line. GitHub recomputes the merge commit after a push, so the fetch waits until its second parent is the
+# head commit the event names; a pull request with conflicts has no merge commit and fails here.
+#
+# zizmor does not read this file. Its dangerous-triggers audit reports every pull_request_target workflow, since one
+# usually runs a pull request's code with a token that can write; this one runs none and can write nothing. The
+# workflow-audit job in ci.yml and the zizmor step below audit a copy of .github without this file, by name. In its
+# place scripts/check_repo.py holds this file byte for byte (GUARD_WORKFLOW) and refuses pull_request_target and
+# workflow_run in every other workflow, so no other workflow runs with main's trust (ruled 2026-11-05).
+name: workflow-guard
+
+on:
+  pull_request_target:
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch main and the pull request's merge commit with plain git, the token on the fetch command alone
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git init -q
+          for try in 1 2 3 4 5 6; do
+            git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY:?}" "+${GITHUB_SHA:?}:refs/guard/main" "+refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr" || exit 1
+            head="$(git cat-file commit refs/guard/pr | sed -n '/^$/q;s/^parent //p' | sed -n 2p)"
+            if [ "$head" = "${PR_HEAD:?}" ]; then break; fi
+            if [ "$try" = 6 ]; then
+              echo "refs/pull/$PR_NUMBER/merge merges $head, not the head commit $PR_HEAD" >&2
+              exit 1
+            fi
+            sleep 10
+          done
+          git checkout -q --detach refs/guard/main
+      - name: The runner's python3 is the Python scripts/requirements.txt is hashed for
+        run: |
+          want="$(sed -n 's/^# Hashed for Python \([0-9]*\.[0-9]*\) .*/\1/p' scripts/requirements.txt)"
+          have="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+          if [ -z "$want" ] || [ "$have" != "$want" ]; then
+            echo "python3 is $have; scripts/requirements.txt is hashed for Python ${want:-it does not name}" >&2
+            exit 1
+          fi
+      - name: Install PyYAML and zizmor by hash in a venv of the runner's python3
+        run: |
+          python3 -m venv "$RUNNER_TEMP/guard"
+          "$RUNNER_TEMP/guard/bin/pip" install --require-hashes -r scripts/requirements.txt
+      - name: Main's rules on every file of the merge commit, written out as data
+        run: |
+          "$RUNNER_TEMP/guard/bin/python" scripts/audit_workflows.py --commit refs/guard/pr --into "$RUNNER_TEMP/pr"
+      - name: Main's zizmor, offline, on the pull request's .github without this file
+        run: |
+          mkdir "$RUNNER_TEMP/zizmor-input"
+          cp -R "$RUNNER_TEMP/pr/.github" "$RUNNER_TEMP/zizmor-input/.github"
+          rm "$RUNNER_TEMP/zizmor-input/.github/workflows/workflow-guard.yml"
+          "$RUNNER_TEMP/guard/bin/zizmor" --offline --no-config --no-ignores --collect=all --strict-collection "$RUNNER_TEMP/zizmor-input/.github"

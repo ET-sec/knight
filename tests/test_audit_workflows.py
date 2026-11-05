@@ -263,7 +263,7 @@ def test_check_repo_reports_the_same_findings_on_the_same_tree(tmp_path):
     found: list[str] = []
     for check in (check_repo.check_workflows, check_repo.check_shards, check_repo.check_workflow_audit,
                   check_repo.check_semgrepignore, check_repo.check_lab_list, check_repo.check_test_hooks,
-                  check_repo.check_opa_versions, check_repo.check_pins):
+                  check_repo.check_opa_versions, check_repo.check_pins, check_repo.check_workflow_guard):
         check(found)
     assert any("tests/test_zap.py" in e for e in found) and any("pytest_runtest_call" in e for e in found), found
     assert sorted(_module().audit(at / ".github", at)) == sorted(found)

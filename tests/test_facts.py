@@ -252,6 +252,15 @@ def test_the_ruleset_compares_check_names(repo, monkeypatch):
     ]
 
 
+def test_the_ruleset_may_require_the_workflow_guard_check(repo, monkeypatch):
+    # workflow-guard is the check .github/workflows/workflow-guard.yml reports, from main, so it is no ci.yml job.
+    (repo / ".github/workflows/ci.yml").write_text("jobs:\n  a: {}\n")
+    _ruleset(monkeypatch, "a", "workflow-guard")
+    assert facts.check_ruleset() == []
+    _ruleset(monkeypatch, "a", "workflow-guard-2")
+    assert facts.check_ruleset() == ["required check workflow-guard-2 is not a ci.yml job"]
+
+
 GATED = """\
 permissions: {contents: read}
 jobs:

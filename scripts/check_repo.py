@@ -1029,7 +1029,8 @@ def check_files(errors: list[str], at: str, files: object) -> str | None:
 
 
 # The workflow rules below (check_workflows, check_lab_list, check_shards, check_workflow_audit, check_test_hooks,
-# check_semgrepignore, check_opa_versions and check_pins) read the files of `tree`, by default this repository.
+# check_semgrepignore, check_opa_versions, check_pins and check_workflow_guard) read the files of `tree`, by default
+# this repository.
 # scripts/audit_workflows.py calls the same functions on a tree kept apart, such as a pull request's, so the rules
 # have one source.
 
@@ -1251,6 +1252,11 @@ AUDIT = "workflow-audit"
 # the Python scripts/requirements.txt says it is hashed for, and zizmor is installed by hash into a venv of it.
 # GH_TOKEN is in the fetch and zizmor steps alone. Once the repository is public the fetch needs no token and loses it
 # (docs/security-checklist.md).
+#
+# zizmor reads a copy of .github without .github/workflows/workflow-guard.yml, removed by that exact name, and nothing
+# else (ruled 2026-11-05). zizmor's dangerous-triggers audit reports every pull_request_target workflow, and the guard
+# is one by design; check_workflow_guard holds that file byte for byte (GUARD_WORKFLOW) in its place and refuses
+# pull_request_target and workflow_run in every other workflow. rm fails the step when the file is gone.
 AUDIT_FETCH = (
     "git init -q\n"
     "git -c http.extraheader=\"AUTHORIZATION: basic $(printf 'x-access-token:%s' \"$GH_TOKEN\" | base64 | tr -d '\\n')\""
@@ -1269,7 +1275,13 @@ AUDIT_VENV = (
     "python3 -m venv \"$RUNNER_TEMP/zizmor\"\n"
     "\"$RUNNER_TEMP/zizmor/bin/pip\" install --require-hashes -r scripts/requirements.txt\n"
 )
-AUDIT_RUN = "\"$RUNNER_TEMP/zizmor/bin/zizmor\" --no-config --no-ignores --collect=all --strict-collection .github\n"
+AUDIT_RUN = (
+    "mkdir \"$RUNNER_TEMP/audit\"\n"
+    "cp -R .github \"$RUNNER_TEMP/audit/.github\"\n"
+    "rm \"$RUNNER_TEMP/audit/.github/workflows/workflow-guard.yml\"\n"
+    "\"$RUNNER_TEMP/zizmor/bin/zizmor\" --no-config --no-ignores --collect=all --strict-collection"
+    " \"$RUNNER_TEMP/audit/.github\"\n"
+)
 AUDIT_TOKEN = {"GH_TOKEN": "${{ github.token }}"}
 AUDIT_JOB = {
     "runs-on": "ubuntu-24.04",
@@ -1319,8 +1331,110 @@ def check_workflow_audit(errors: list[str], tree: facts.Tree | None = None) -> N
                       " no action, fetches the commit with plain git and the token on the fetch command alone, installs"
                       " zizmor by hash in a venv of the runner's checked python3, and zizmor runs online with the"
                       " workflow's token at step level, reads no config file, ignore comment or .gitignore, audits all"
-                      " of .github, fails on a file it cannot parse and has no fallback to --offline"
+                      " of .github but workflow-guard.yml, which check_workflow_guard holds byte for byte, fails on a"
+                      " file it cannot parse and has no fallback to --offline"
                       " (scripts/check_repo.py AUDIT_JOB)")
+
+
+# The workflow GitHub runs from main on every pull request (CI from main, F1b, ruled 2026-11-05), held byte for byte.
+# It runs on pull_request_target, so it runs main's copy with main's token, and zizmor's dangerous-triggers audit
+# reports it; the workflow-audit job and the guard's own zizmor run read .github without it. This constant stands in
+# for that audit: every line of the file is here, so a change to it is a change to this constant, in review, and the
+# guard holds a pull request to main's copy of it. Its header comment says why it runs nothing from the pull request.
+GUARD_FILE = facts.GUARD_FILE
+GUARD_WORKFLOW = r"""# workflow-guard: main's repository checks judge a pull request's workflows.
+#
+# A pull request that edits ci.yml and scripts/check_repo.py together passes its own repo-checks job, since that job
+# runs the checker the pull request brings. GitHub runs a pull_request_target workflow from the file on main, so this
+# job holds the pull request's files to main's rules: main's scripts/audit_workflows.py and main's pinned zizmor.
+#
+# Nothing from the pull request runs. The job fetches main's commit and the pull request's merge commit with plain
+# git and checks out main. scripts/audit_workflows.py lists the merge commit's files with git ls-tree and writes each
+# one, read with git cat-file blob, into $RUNNER_TEMP/pr as data; a symbolic link or a submodule stops it. No step
+# runs, imports or sources a path there. No action runs, the workflow's token is contents: read, and it is in the
+# fetch step's env alone. The pull request's number and head commit reach the shell through env, never written into
+# a run line. GitHub recomputes the merge commit after a push, so the fetch waits until its second parent is the
+# head commit the event names; a pull request with conflicts has no merge commit and fails here.
+#
+# zizmor does not read this file. Its dangerous-triggers audit reports every pull_request_target workflow, since one
+# usually runs a pull request's code with a token that can write; this one runs none and can write nothing. The
+# workflow-audit job in ci.yml and the zizmor step below audit a copy of .github without this file, by name. In its
+# place scripts/check_repo.py holds this file byte for byte (GUARD_WORKFLOW) and refuses pull_request_target and
+# workflow_run in every other workflow, so no other workflow runs with main's trust (ruled 2026-11-05).
+name: workflow-guard
+
+on:
+  pull_request_target:
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch main and the pull request's merge commit with plain git, the token on the fetch command alone
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git init -q
+          for try in 1 2 3 4 5 6; do
+            git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY:?}" "+${GITHUB_SHA:?}:refs/guard/main" "+refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr" || exit 1
+            head="$(git cat-file commit refs/guard/pr | sed -n '/^$/q;s/^parent //p' | sed -n 2p)"
+            if [ "$head" = "${PR_HEAD:?}" ]; then break; fi
+            if [ "$try" = 6 ]; then
+              echo "refs/pull/$PR_NUMBER/merge merges $head, not the head commit $PR_HEAD" >&2
+              exit 1
+            fi
+            sleep 10
+          done
+          git checkout -q --detach refs/guard/main
+      - name: The runner's python3 is the Python scripts/requirements.txt is hashed for
+        run: |
+          want="$(sed -n 's/^# Hashed for Python \([0-9]*\.[0-9]*\) .*/\1/p' scripts/requirements.txt)"
+          have="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+          if [ -z "$want" ] || [ "$have" != "$want" ]; then
+            echo "python3 is $have; scripts/requirements.txt is hashed for Python ${want:-it does not name}" >&2
+            exit 1
+          fi
+      - name: Install PyYAML and zizmor by hash in a venv of the runner's python3
+        run: |
+          python3 -m venv "$RUNNER_TEMP/guard"
+          "$RUNNER_TEMP/guard/bin/pip" install --require-hashes -r scripts/requirements.txt
+      - name: Main's rules on every file of the merge commit, written out as data
+        run: |
+          "$RUNNER_TEMP/guard/bin/python" scripts/audit_workflows.py --commit refs/guard/pr --into "$RUNNER_TEMP/pr"
+      - name: Main's zizmor, offline, on the pull request's .github without this file
+        run: |
+          mkdir "$RUNNER_TEMP/zizmor-input"
+          cp -R "$RUNNER_TEMP/pr/.github" "$RUNNER_TEMP/zizmor-input/.github"
+          rm "$RUNNER_TEMP/zizmor-input/.github/workflows/workflow-guard.yml"
+          "$RUNNER_TEMP/guard/bin/zizmor" --offline --no-config --no-ignores --collect=all --strict-collection "$RUNNER_TEMP/zizmor-input/.github"
+"""
+
+
+def check_workflow_guard(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """workflow-guard.yml is GUARD_WORKFLOW byte for byte, and no other workflow runs on pull_request_target or
+    workflow_run (scripts/facts.py trigger_errors). The bytes are compared, so a carriage return, a trailing space or
+    a byte order mark is a difference too."""
+    source = tree or facts.Tree(ROOT)
+    if GUARD_FILE not in source.names():
+        errors.append(f"{GUARD_FILE}: missing or not tracked; GitHub runs it from main on every pull request to hold the"
+                      " pull request's workflows to main's rules")
+    else:
+        have = source.path(GUARD_FILE).read_bytes()
+        want = GUARD_WORKFLOW.encode("utf-8")
+        if have != want:
+            lines = zip(have.splitlines(keepends=True), want.splitlines(keepends=True), strict=False)
+            line = next((n for n, (a, b) in enumerate(lines, 1) if a != b),
+                        min(len(have.splitlines()), len(want.splitlines())) + 1)
+            errors.append(f"{GUARD_FILE}: differs from GUARD_WORKFLOW in scripts/check_repo.py at line {line}; GitHub"
+                          " runs this file from main on every pull request, so it is held byte for byte, and a change"
+                          " to it changes the constant in the same commit")
+    errors += facts.trigger_errors(source)
 
 
 REPORT_HOOKS = ("pytest_pyfunc_call", "pytest_runtest_call", "pytest_runtest_protocol", "pytest_runtest_makereport",
@@ -1900,6 +2014,7 @@ def run(args: argparse.Namespace) -> int:
     check_shards(errors)
     check_test_hooks(errors)
     check_workflow_audit(errors)
+    check_workflow_guard(errors)
     check_semgrepignore(errors)
     check_docker_calls(errors)
     check_opa_calls(errors)

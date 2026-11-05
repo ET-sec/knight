@@ -296,6 +296,7 @@ jobs:
           tests/test_trust.py
           tests/test_verify.py
           tests/test_witness.py
+          tests/test_workflow_guard.py
 
   # The required check that stands for the unit test shards. It needs them and runs whatever they ended in, since a
   # job skipped because a job it needs failed reports a skipped check, which GitHub counts as passed; its first step
@@ -624,9 +625,14 @@ jobs:
       # one. GH_TOKEN is set in this step and the fetch alone, and no job-level env or permissions widen it. With no
       # route to GitHub's API zizmor fails, and nothing falls back to --offline. It reads no config file, honours no
       # ignore comment or .gitignore, audits all of .github, and fails on a file it cannot parse (--strict-collection),
-      # which it would otherwise skip with a warning (scripts/check_repo.py AUDIT_JOB).
+      # which it would otherwise skip with a warning (scripts/check_repo.py AUDIT_JOB). All of .github but one file:
+      # zizmor reads a copy without workflow-guard.yml, removed by that name, since its dangerous-triggers audit reports
+      # every pull_request_target workflow; scripts/check_repo.py holds that file byte for byte in its place.
       - name: Audit this repository's own workflows
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          "$RUNNER_TEMP/zizmor/bin/zizmor" --no-config --no-ignores --collect=all --strict-collection .github
+          mkdir "$RUNNER_TEMP/audit"
+          cp -R .github "$RUNNER_TEMP/audit/.github"
+          rm "$RUNNER_TEMP/audit/.github/workflows/workflow-guard.yml"
+          "$RUNNER_TEMP/zizmor/bin/zizmor" --no-config --no-ignores --collect=all --strict-collection "$RUNNER_TEMP/audit/.github"
