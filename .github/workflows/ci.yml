@@ -199,6 +199,7 @@ jobs:
           tests/test_livemods.py
           tests/test_loot.py
           tests/test_m1_exit.py
+          tests/test_osint_keys.py
           tests/test_parser_registry.py
           tests/test_passkey_browser.py
           tests/test_plan_caps.py

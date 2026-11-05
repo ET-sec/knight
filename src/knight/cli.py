@@ -16,7 +16,10 @@ audit chain), the kill switch, settling the calls a dead process left open
 with `knight reconcile`, reading the audit chain with `knight
 audit verify`, `show`, `decisions` and `attempts`, reading the scheduler's records of one call with `knight sched
 explain` and `replay`, and the osint lane's
-passive lookups with `knight osint run`, `list` and `queries`. Of these
+passive lookups with `knight osint run`, `list` and `queries`, with the sealed
+application programming interface (API)
+keys of the sources that take one kept by `knight osint key add`, `list` and
+`remove`. Of these
 only `knight run`, `knight verify` and `knight osint run` start a container
 themselves; `knight run --detach` and `knight continue` leave that to knightd,
 which runs the calls they hand it or let go.
@@ -35,6 +38,7 @@ import argparse
 import base64
 import functools
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -2413,6 +2417,81 @@ def _osint_queries(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tool_key_input(source: str, fd: int | None) -> bytearray:
+    """A source's API key, never from the command line or the environment, where shell history and process listings
+    keep it. On a terminal it is asked for with getpass, echo off; with no terminal it is read from file descriptor
+    `fd`, at most records.TOOL_KEY_MAX bytes and one line feed, with that one trailing line feed taken off, and the
+    descriptor is closed; with neither, refused. getpass is never reached without a terminal, where it would read
+    standard input with echo on, and standard input is never read. A terminal getpass cannot turn echo off on is refused
+    before the key is typed. The key read from a descriptor is kept in a bytearray only; one typed at a terminal passes
+    through getpass's string, which cannot be zeroed. No refusal holds a byte of the key."""
+    if sys.stdin.isatty():
+        try:
+            with warnings.catch_warnings():
+                # getpass warns with GetPassWarning, then reads with echo on, when it cannot turn echo off.
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                typed = getpass.getpass(f"API key for {t(source)} (not shown): ")
+        except getpass.GetPassWarning:
+            raise osint.OsintError("this terminal cannot turn echo off, so the key would show on the screen; nothing was "
+                                   "stored: give it on --key-fd N") from None
+        except EOFError:
+            raise osint.OsintError("the terminal closed before the key was given; nothing was stored") from None
+        return bytearray(typed.encode("utf-8"))
+    if fd is None:
+        raise osint.OsintError("a key never comes from the command line or the environment, where shell history and process "
+                               "listings keep it: run this on a terminal, or give it on --key-fd N")
+    # One byte past the largest key and its line feed, so a longer key is seen and refused, never cut short. The key is
+    # read into this buffer and copied once into one of its own length; neither is resized, so no copy is left behind
+    # in memory a resize freed, and the buffer is zeroed.
+    buf = bytearray(records.TOOL_KEY_MAX + 2)
+    got = 0
+    try:
+        with io.FileIO(fd, "rb", closefd=True) as fh, memoryview(buf) as view:
+            while got < len(buf):
+                n = fh.readinto(view[got:])
+                if not n:
+                    break
+                got += n
+        end = got - 1 if got and buf[got - 1] == 0x0A else got
+        key = bytearray(end)
+        with memoryview(buf) as head:
+            key[:] = head[:end]
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        # A closed descriptor, one open for writing only, or one past what the system can name: refused, never a traceback.
+        raise osint.OsintError(f"cannot read the key from file descriptor {fd}: {getattr(exc, 'strerror', None) or exc}") from None
+    finally:
+        buf[:] = bytes(len(buf))
+    return key
+
+
+def _osint_key_add(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    engagement = str(verified.get("engagement"))
+    # A source that takes no key is refused before the key is asked for.
+    osint.keyed_source(args.source)
+    key = _tool_key_input(args.source, args.key_fd)
+    try:
+        key_id = osint.add_key(engagement, args.source, key, verified)
+    finally:
+        key[:] = bytes(len(key))
+    print(f"stored key {key_id} for {t(args.source)} in {t(engagement)}")
+    return 0
+
+
+def _osint_key_list(args: argparse.Namespace) -> int:
+    for source, key_id in sorted(osint.stored_keys(args.engagement).items()):
+        print(f"{t(source)}  {t(key_id)}")
+    return 0
+
+
+def _osint_key_remove(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    engagement = str(verified.get("engagement"))
+    key_id = osint.remove_key(engagement, args.source, verified)
+    print(f"removed key {key_id} for {t(args.source)} from {t(engagement)}")
+    return 0
+
+
 def _lab_up(args: argparse.Namespace) -> int:
     ipv4_only = lab.up(injection=args.injection, verify=args.verify)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
@@ -2843,6 +2922,26 @@ def build_parser() -> argparse.ArgumentParser:
                     help="also open the fetcher's own text for each failed or skipped question, sealed under the engagement's key")
     _passphrase_option(oq)
     oq.set_defaults(func=_osint_queries)
+    okey = osint_sub.add_parser("key", help="keep one sealed API key per source for an engagement, for a source whose lookups run through the broker")
+    okey_sub = okey.add_subparsers(dest="key_cmd", required=True)
+    # No option takes the key itself: a key on the command line or in the environment stays in shell history and process listings.
+    # allow_abbrev is off so a mistyped --key is never taken as --key-fd, whose refusal would repeat the value.
+    kadd = okey_sub.add_parser("add", allow_abbrev=False, help="store a source's API key sealed in the engagement the scope names, replacing an earlier one; "
+                               "read on a terminal with echo off, or from --key-fd")
+    kadd.add_argument("--scope", required=True)
+    kadd.add_argument("--pub", required=True, help="the operator's public key")
+    kadd.add_argument("--source", required=True, help="catalog id of a source whose profile names a broker")
+    kadd.add_argument("--key-fd", type=_descriptor_number, metavar="N",
+                      help="with no terminal, read the key from this open file descriptor, which is then closed; one trailing line feed is taken off")
+    kadd.set_defaults(func=_osint_key_add)
+    klist = okey_sub.add_parser("list", help="list each source's stored key id, as the audit chain names it; no key is opened")
+    klist.add_argument("engagement")
+    klist.set_defaults(func=_osint_key_list)
+    kremove = okey_sub.add_parser("remove", help="remove a source's stored key from the engagement the scope names")
+    kremove.add_argument("--scope", required=True)
+    kremove.add_argument("--pub", required=True, help="the operator's public key")
+    kremove.add_argument("--source", required=True)
+    kremove.set_defaults(func=_osint_key_remove)
 
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
     doc.add_argument("--key", help="also check that this private signing key is owner-only")

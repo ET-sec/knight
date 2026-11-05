@@ -67,6 +67,12 @@ keys person tokens comes from the same writer card; no key file sits beside
 the data. Facts records and raw replies live under the engagement's folder,
 `records.osint_dir`. `knight engagement close` destroys the engagement's
 keys and purges that folder (close.py).
+
+A source whose profile names a broker map takes one application programming
+interface (API) key per engagement, which `knight osint key add` keeps sealed
+in the engagement's `toolkeys/` folder (records.write_tool_key; `add_key`,
+`remove_key`). The audit chain's `tool_key` entries name the source and the
+key id, never the key, and `stored_keys` reads the key ids from them alone.
 """
 
 from __future__ import annotations
@@ -1227,6 +1233,101 @@ def _redirect_base(location: str | None) -> str | None:
         return None
     host = urllib.parse.urlsplit(location).hostname
     return next((b for b in sorted(rdap_bases()) if urllib.parse.urlsplit(b).hostname == host), None)
+
+
+# --- source API keys ---------------------------------------------------------------
+
+# The chain entry `knight osint key add` and `remove` append: what was done, the source and the key id, and for an add
+# the id of the key it replaced. Nothing of the key itself is recorded; records.write_tool_key keeps it sealed.
+TOOL_KEY_ENTRY = "tool_key"
+
+
+def broker_map(tool: str) -> dict[str, Any] | None:
+    """The `broker` map the source's profile names, or None when it names none.
+
+    Only a source whose lookups run through a call's broker takes a key, since the broker is the one place a key is
+    handed to. The profile loader takes no such map yet, so this reads None for every source today.
+    """
+    try:
+        found = profile.load(LANE, tool).data.get("broker")
+    except profile.ProfileError as exc:
+        raise OsintError(f"source {tool!r} has no usable profile, so it takes no API key: {exc}") from exc
+    return found if isinstance(found, dict) else None
+
+
+def keyed_source(tool: str) -> None:
+    """Refuse a source that cannot take an API key: one that is not an osint source in the catalog, or whose profile
+    names no broker map. `knight osint key add` asks this before it reads the key, so nothing is typed for nothing."""
+    source(tool)
+    if broker_map(tool) is None:
+        raise OsintError(f"source {tool!r} names no broker in its profile, so its lookups send no API key and none is kept for it")
+
+
+def stored_keys(engagement: str) -> dict[str, str]:
+    """The key id of each source's stored key, as the verified audit chain's last `tool_key` entry per source names it.
+
+    The chain is the record: a key file whose id no entry names is never used (a lookup checks the file's id against
+    this). Nothing is opened.
+    """
+    keys: dict[str, str] = {}
+    for e in chain(engagement):
+        d = e.get("data") or {}
+        if e.get("kind") != TOOL_KEY_ENTRY or not isinstance(d.get("source"), str):
+            continue
+        if d.get("op") == "added" and isinstance(d.get("key_id"), str):
+            keys[d["source"]] = d["key_id"]
+        elif d.get("op") == "removed":
+            keys.pop(d["source"], None)
+    return keys
+
+
+def add_key(engagement: str, source_name: str, key: bytes | bytearray, verified_scope: dict[str, Any]) -> str:
+    """Keep `key` sealed as the source's API key in the engagement, replacing an earlier one; returns the new key id.
+
+    Refused (OsintError) for a source keyed_source refuses, and for an engagement the verified scope does not name or
+    one that cannot have a writer card (keystore.ensure), before anything is written. records.write_tool_key checks
+    the key, refuses a closed engagement and writes the file; the chain then gains one `tool_key` entry naming the
+    source, the new key id and the id it replaced. A chain that refuses the entry (closed meanwhile) leaves no key
+    file behind. No refusal holds a byte of the key.
+    """
+    keyed_source(source_name)
+    try:
+        keystore.ensure(engagement, scope=verified_scope)
+        replaced = stored_keys(engagement).get(source_name)
+        key_id = record_store.write_tool_key(engagement, source_name, key)
+    except (keystore.KeystoreError, record_store.RecordError, audit.AuditError) as exc:
+        raise OsintError(str(exc)) from exc
+    try:
+        audit.append(engagement, TOOL_KEY_ENTRY, {"op": "added", "source": source_name, "key_id": key_id, "replaced": replaced},
+                     check=audit.not_closed(engagement))
+    except BaseException:
+        # A key the chain does not name would never be used; it is not left lying in the store.
+        with contextlib.suppress(record_store.RecordError):
+            record_store.remove_tool_key(engagement, source_name)
+        raise
+    return key_id
+
+
+def remove_key(engagement: str, source_name: str, verified_scope: dict[str, Any]) -> str:
+    """Remove the source's stored key from the engagement and record its id in one `removed` entry; returns that id.
+
+    Refused for an engagement the verified scope does not name, a closed one, and one that keeps no key for the source.
+    """
+    why = keystore.scope_refusal(engagement, verified_scope)
+    if why:
+        raise OsintError(why)
+    if audit.closed_path(engagement).exists():
+        raise OsintError(f"engagement {engagement} is closed, and close removed its API keys with the rest of its store")
+    try:
+        key_id = record_store.tool_key_id(engagement, source_name)
+        if key_id is None:
+            raise OsintError(f"engagement {engagement!r} has no API key stored for source {source_name!r}")
+        record_store.remove_tool_key(engagement, source_name)
+        audit.append(engagement, TOOL_KEY_ENTRY, {"op": "removed", "source": source_name, "key_id": key_id},
+                     check=audit.not_closed(engagement))
+    except (record_store.RecordError, audit.AuditError) as exc:
+        raise OsintError(str(exc)) from exc
+    return key_id
 
 
 # --- reading back ------------------------------------------------------------------
