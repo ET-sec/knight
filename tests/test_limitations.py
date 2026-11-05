@@ -30,6 +30,31 @@ def _row_with(rows, phrase: str) -> tuple[str, str, str]:
     return found[0]
 
 
+# The capture holds the whole stream in memory until slice 3.6 pull request 3b, so no doc may say it streams.
+STREAMING = re.compile(
+    r"(?i)capture (that )?streams|streaming capture|capture hands"
+    r"|(capture|stdout|stream)[^|.]{0,40}(as it arrives|as the wrapper writes|frame by frame)"
+    r"|captur\w* (is )?stream|streams? the (capture|tool's output)"
+)
+
+
+def _says_the_capture_streams(text: str) -> bool:
+    return STREAMING.search(text) is not None
+
+
+def test_the_streaming_tripwire_catches_each_way_of_saying_it() -> None:
+    """The tripwire catches each form the claim that the capture streams can take, and none of the
+    sentences the docs hold today that say it does not."""
+    for claim in ("the capture that streams each frame", "a streaming capture", "the capture hands each frame on",
+                  "stdout is handed to the frame reader as it arrives", "the stream reaches the reader frame by frame",
+                  "the tool's stdout goes to the reader as the wrapper writes it", "the capture is streamed",
+                  "Knight streams the tool's output to the reader", "the harness streams the capture to the reader"):
+        assert _says_the_capture_streams(claim), claim
+    for honest in ("the harness still holds the whole stream in memory before it reads the first frame",
+                   "each sealed as a stream into a temporary file", "frames of nmap and naabu"):
+        assert not _says_the_capture_streams(honest), honest
+
+
 def test_limitations_names_each_stated_residual():
     """The six residuals the editions research states (07 section ES0) each have a Known gaps row."""
     rows = _gap_rows()
@@ -185,7 +210,7 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
     for _gap, row_effect, row_closed in rows:
         assert "until 2.1" not in row_effect + row_closed and "today's store" not in row_effect, _gap
         # The capture holds the whole stream until pull request 3b, so no row says it streams.
-        assert not re.search(r"(?i)capture (that )?streams|streaming capture|capture hands", _gap + " " + row_effect), _gap
+        assert not _says_the_capture_streams(_gap + " " + row_effect), _gap
     # A bake fetches nothing, so its base must already be on the daemon.
     gap, effect, closed = _row_with(rows, "must already be on")
     for phrase in ("`images.bake`", "knight-re", "`RUN`", "`--pull=false`", "fetches nothing"):
@@ -294,6 +319,8 @@ def test_threat_model_names_frames_at_b5_and_the_evidence_store() -> None:
     # A halted framed call keeps nothing, and members are sealed as a stream.
     assert "as one blob" not in evidence[0] and "halted framed call keeps nothing" in evidence[0]
     assert "as a stream" in evidence[0]
+    # The capture holds the whole stream until pull request 3b, so this row does not say it streams.
+    assert "still holds the whole stream in memory" in evidence[0] and not _says_the_capture_streams(evidence[0])
     # The in-image wrapper writes the frames for nmap and naabu, on pipes of its own.
     assert "in-image wrapper" in evidence[0] and "nmap" in evidence[0] and "naabu" in evidence[0] and "pipes of its own" in evidence[0]
     # The one member body holds only while the tool stays behind the shared user id's defences, which
