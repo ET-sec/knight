@@ -44,7 +44,11 @@ Section 6 lists every finding that is not in section 4: a dropped one with
 the verifier's or the tester's reason, and a candidate with its latest
 inconclusive verdict, a drop a later scan reported again with the drop and
 that scan, its replay with no verdict, or what the verifier would do with it
-(`verify.web.replayable`) and the SHA-256 of the criteria table.
+(`verify.web.replayable`) and the SHA-256 of the criteria table. Only
+`knight.report/3` reads such a drop as reopened: a report rendered as
+`knight.report/1` or `knight.report/2` reads the chain with every drop final
+(`DROPS_FINAL`), as it did when it was written, so its "Dropped" line and its
+lint stay as they were.
 A dropped finding cites every replay entry its verdict rests on
 (`_replay_entries`), an inconclusive verdict cites its `replay_entries`, and
 a replay with no verdict cites each replay call that names the finding;
@@ -194,9 +198,12 @@ from knight.verify import VerifyError
 from knight.verify import web as verify_web
 from knight.output import markdown_cell, markdown_code, markdown_text, terminal
 
-RENDERER = "knight.report/2"
+RENDERER = "knight.report/3"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
+# The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
+# one of them wrote renders and lints as it did; only knight.report/3 reads a drop a later scan reported again as reopened.
+DROPS_FINAL = (CITES_ONE_REPLAY, "knight.report/2")
 TIERS = ("full", "sanitized")
 RENDERED = "report_rendered"
 SIGNED = "report_signed"
@@ -360,7 +367,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         if head is None:
             raise ReportError(f"the audit chain for {engagement!r} holds no entry to report from")
         seq = head["seq"]
-        found = findings.collect(engagement, seq)
+        found = findings.collect(engagement, seq, reopen=renderer not in DROPS_FINAL)
         life = findings.lifecycle(engagement, seq)
         reader = records.open(engagement)
         read_at, vouched = reader.vouched_records(seq)
@@ -836,10 +843,12 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
         cited = _verdict_cites(last, renderer)
         if last["kind"] == "finding_replay_inconclusive":
             return [f"the verifier could not decide at audit chain entry {last['seq']}: ", _v(d.get("reason"), "text"), "."], cited
-        again = _reopened_by(f, last)
+        # Under DROPS_FINAL the reader reopens no drop, so these lines are left out and the line reads as it did then.
+        reopens = renderer not in DROPS_FINAL
+        again = _reopened_by(f, last) if reopens else None
         stood: list[int] = []
         drops = [e for e in verdicts if e.get("kind") == "finding_dropped"]
-        if again is None and last["kind"] != "finding_dropped" and drops:
+        if reopens and again is None and last["kind"] != "finding_dropped" and drops:
             # A verdict read while a drop stood has no TRANSITIONS row from dropped, so it moved nothing; when the scan that
             # reopened that drop comes after every such verdict, the drop and the scan are why the finding is a candidate.
             back = _reopened_by(f, drops[-1])
@@ -1420,7 +1429,7 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
 
 
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (CITES_ONE_REPLAY, RENDERER)
+RENDERERS = (*DROPS_FINAL, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")
@@ -2083,7 +2092,8 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     seq = at["seq"]
     loaded = load_notes(Path(notes))
     try:
-        found = findings.collect(engagement, seq)
+        # The findings as the pair's renderer read them, so the lists signed are the ones the report shows.
+        found = findings.collect(engagement, seq, reopen=one.get("renderer") not in DROPS_FINAL)
         _head, entries = records.counted(engagement, seq)
     except (findings.FindingError, records.RecordError) as exc:
         raise ReportError(f"the findings at audit chain entry {seq} cannot be read: {exc}") from exc

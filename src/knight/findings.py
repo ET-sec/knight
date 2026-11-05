@@ -45,6 +45,9 @@ A dropped finding a later scan reports again after its verdict returns to a
 candidate, as a stale replay leaves a verdict moving nothing, so the next
 `knight verify` replays it and a target cannot make a drop permanent; a scan
 no later than the verdict only adds the source and the finding stays dropped.
+`collect` with `reopen=False` keeps every drop final, as the chain read
+before that rule; `report` reads that way for a report rendered as
+`knight.report/1` or `knight.report/2`, so such a report lints as written.
 `lifecycle` lists the entries that named each finding, from the
 same read. Both take `upto`, a chain sequence number: records and verdicts
 are then read only from entries up to and including it, so a finding's
@@ -380,14 +383,16 @@ def _origin(body: dict[str, Any], name: str) -> tuple[str, int]:
     return origin["scheme"], origin["port"]
 
 
-def collect(engagement: str, upto: int | None = None, reader: records.Reader | None = None) -> list[dict[str, Any]]:
+def collect(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True) -> list[dict[str, Any]]:
     """Every finding from the run records the engagement's audit chain vouches for, in the state its verdicts give, ordered by id.
 
     With `upto`, only chain entries up to and including that sequence number
     count, for records and verdicts alike, so a finding reads as it stood at
     that entry. `reader` reads the records, the engagement's own reader by default.
+    With `reopen` False a verifier's drop stays final when a later scan reports
+    the finding again; the entries each finding names do not change.
     """
-    found, _life = _read(engagement, upto, reader)
+    found, _life = _read(engagement, upto, reader, reopen)
     return [found[k] for k in sorted(found)]
 
 
@@ -404,7 +409,7 @@ def lifecycle(engagement: str, upto: int | None = None) -> dict[str, list[dict[s
     return {k: life[k] for k in sorted(life)}
 
 
-def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """The findings by id, each moved by the verdicts that hold, and the entries that named each, from one read of the chain."""
     found: dict[str, dict[str, Any]] = {}
     # The finished replay calls the chain vouches for, by sequence number, each with its entry data and record.
@@ -458,7 +463,7 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
                     continue
                 found[f["id"]] = f
         # Every source is merged in before a verdict is read, so a drop a later scan reports again can reopen on that source.
-        life = _verdicts(reader, found, replays, _entries(engagement, head))
+        life = _verdicts(reader, found, replays, _entries(engagement, head), reopen)
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
@@ -479,8 +484,10 @@ def _entries(engagement: str, head: dict[str, Any] | None) -> list[dict[str, Any
     return entries
 
 
-def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], entries: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    """Walk the chain once: list the entries that name each finding, check every verdict, and move each finding by TRANSITIONS."""
+def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], entries: list[dict[str, Any]],
+              reopen: bool) -> dict[str, list[dict[str, Any]]]:
+    """Walk the chain once: list the entries that name each finding, check every verdict, and move each finding by TRANSITIONS.
+    With `reopen` False no scan reopens a drop."""
     life: dict[str, list[dict[str, Any]]] = {fid: [] for fid in found}
     rows = {(row[0], row[1]): row for row in TRANSITIONS}
     by_seq = {e["seq"]: e for e in entries}
@@ -532,7 +539,7 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             f["status"] = row[2]
             f["reproduce"], f["verification"] = held
             # Only a verifier drop reopens on a later scan; a verified finding keeps its verdict.
-            if f["status"] == "dropped":
+            if f["status"] == "dropped" and reopen:
                 reopenable.add(f["id"])
     return life
 

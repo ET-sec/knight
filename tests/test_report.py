@@ -396,7 +396,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     report = importlib.import_module("knight.report")
     path, pub = signed
     notes = report.load_notes(NOTES)
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2") and report.RENDERER == "knight.report/2"
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3") and report.RENDERER == "knight.report/3"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
     raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
     assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
@@ -425,10 +425,10 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
-    # The same chain under knight.report/2 names every replay entry, and lints too.
+    # The same chain under knight.report/3, the renderer new reports take, names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
-    assert b"Renderer\\: `knight.report/2`" in raw
+    assert b"Renderer\\: `knight.report/3`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
     (again,) = rows_with(raw, 4, "Reproduced again: ")
@@ -436,11 +436,11 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
     assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
     kept_new, entry = report.write(new, "full", raw)
-    assert entry["data"]["renderer"] == "knight.report/2"
+    assert entry["data"]["renderer"] == "knight.report/3"
     assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
-    with pytest.raises(report.ReportError, match="knight.report/3"):
-        report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/3")
+    with pytest.raises(report.ReportError, match="knight.report/4"):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/4")
 
 
 def steady(raw: bytes) -> str:
@@ -566,7 +566,7 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     (copy,) = [p for p in out.iterdir() if "-full-" in p.name]
     entry = entries[0]
     d = entry["data"]
-    assert d["tier"] == "full" and d["renderer"] == "knight.report/2"
+    assert d["tier"] == "full" and d["renderer"] == "knight.report/3"
     assert d["at"] == {"seq": plan_entry["seq"], "hash": plan_entry["hash"]}
     assert d["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
     assert d["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
@@ -794,9 +794,8 @@ def test_a_candidate_the_verifier_could_not_decide_is_listed_with_its_reason(hom
     assert "F-" not in section(raw, 4)
 
 
-@pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2"])
 @pytest.mark.parametrize("case", ["reopened", "reopened_then_replayed", "stale", "verdict_while_dropped"])
-def test_a_drop_a_later_scan_reported_again_is_listed_with_the_drop_and_the_scan(home, signed, renderer, case):
+def test_a_drop_a_later_scan_reported_again_is_listed_with_the_drop_and_the_scan(home, signed, case):
     # A drop that a later scan reports again is a candidate once more (findings-E row 5). Section 6 says the
     # verdict that dropped it and the scan that reported it again, and cites both; with a replay since and no verdict
     # yet, it says that too. Before, the line read that the drop moved nothing, since its replay was older than a
@@ -804,6 +803,7 @@ def test_a_drop_a_later_scan_reported_again_is_listed_with_the_drop_and_the_scan
     # A verdict written while the drop stood, before the scan that reopened it, moved nothing (the reader has
     # no row for it from dropped), so the line names the drop and the scan, and says that verdict moved nothing; before,
     # it read that the later verdict's replay was older than a source, which it was not.
+    # Only knight.report/3 reads the reopen, so this is that renderer's line.
     report = importlib.import_module("knight.report")
     scan()
     f = csp_at_root()
@@ -817,8 +817,7 @@ def test_a_drop_a_later_scan_reported_again_is_listed_with_the_drop_and_the_scan
         again = scan("z2")
     got = {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]
     assert got["status"] == "candidate" and len(got["sources"]) == 2
-    one_entry = renderer == "knight.report/1"
-    cites = {reps[-1]["seq"]} if one_entry else {r["seq"] for r in reps}
+    cites = {r["seq"] for r in reps}
     head = f"Not verified: finding {f['id']}, {f['title']} at {f['location']['url']}: "
     if case == "stale":
         words = f"{head}the verdict at audit chain entry {drop['seq']} moved nothing, since its replay was older than a source the finding had."
@@ -838,8 +837,8 @@ def test_a_drop_a_later_scan_reported_again_is_listed_with_the_drop_and_the_scan
         later = [replay_one(f, "10038-negative.jsonl", n, f"w{n + 1}", n + 1) for n in range(2)]
         words += (f"and it was replayed at audit chain entry {later[-1]['seq']} with no verdict recorded as of audit chain entry "
                   f"{audit.entries(ENGAGEMENT)[-1]['seq']}.")
-        want |= {later[-1]["seq"]} if one_entry else {r["seq"] for r in later}
-    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
+        want |= {r["seq"] for r in later}
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/3")
     for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
         raw = report.render(m, tier)
         # The sanitized tier gives the finding, host and path pseudonyms, so the line is found by what follows them.
@@ -850,12 +849,12 @@ def test_a_drop_a_later_scan_reported_again_is_listed_with_the_drop_and_the_scan
         assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
 
 
-@pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2"])
-@pytest.mark.parametrize("case", ["no_drop", "after_the_reopen"])
+@pytest.mark.parametrize(("renderer", "case"), [*((r, "no_drop") for r in ("knight.report/1", "knight.report/2", "knight.report/3")),
+                                                ("knight.report/3", "after_the_reopen")])
 def test_a_stale_verdict_with_no_drop_or_after_the_reopen_keeps_the_moved_nothing_line(home, signed, renderer, case):
     # The look-back to a drop (R2) is only for a verdict read while that drop stood. A stale verdict on a
     # finding no drop moved, or one written after the scan that reopened the drop, moved nothing because its replay
-    # was older than that scan, and its line says so.
+    # was older than that scan, and its line says so. Only knight.report/3 reads the reopen.
     report = importlib.import_module("knight.report")
     scan()
     f = csp_at_root()
@@ -876,6 +875,59 @@ def test_a_stale_verdict_with_no_drop_or_after_the_reopen_keeps_the_moved_nothin
         assert {v["seq"], *cites} <= seqs_of(raw, row[1]), tier
         kept, _entry = report.write(m, tier, raw)
         assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+
+
+@pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3"])
+@pytest.mark.parametrize("case", ["reopened", "verified_after"])
+def test_a_drop_a_later_scan_reported_again_reopens_only_under_report_3(home, signed, keys, renderer, case):
+    # A report naming knight.report/1 or knight.report/2 was written while a
+    # verifier's drop was final, so it reads the chain with drops final and renders the "Dropped:" line it rendered then,
+    # and a report already signed under either still lints clean. Only knight.report/3 reads the reopen (findings row 5):
+    # section 6 names the drop and the scan, a verdict on later replays moves the finding, and the signature lists what
+    # that report shows. A drop followed by a rescan, read under each renderer.
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    scan()
+    f = csp_at_root()
+    reps = three(f, "10038-negative.jsonl")
+    drop = three_verdict("finding_dropped", f, reps)
+    again = scan("z2")
+    if case == "verified_after":
+        later = three(f, "10038-positive.jsonl", run="w")
+        moved = three_verdict("finding_replayed", f, later)
+    final = renderer != "knight.report/3"
+    cites = {reps[-1]["seq"]} if renderer == "knight.report/1" else {r["seq"] for r in reps}
+    dropped = f": result not_reproduced by knight verify at audit chain entry {drop['seq']}: {drop['data']['reason']}."
+    reopened = (f"the verdict at audit chain entry {drop['seq']} dropped it, result not_reproduced: {drop['data']['reason']}; "
+                f"a scan at audit chain entry {again['seq']} reported it again, so it is a candidate for the next replay.")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
+    kept = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        assert f"Renderer\\: `{renderer}`".encode() in raw, tier
+        assert b"reported it again" not in raw if final else b"Dropped: " not in raw, tier
+        if final:
+            (row,) = rows_with(raw, 6, dropped)
+            assert row[0].startswith("Dropped: finding ") and row[0].endswith(dropped), tier
+            assert {drop["seq"], *cites} <= seqs_of(raw, row[1]), tier
+            assert "F-" not in section(raw, 4), tier
+        elif case == "reopened":
+            (row,) = rows_with(raw, 6, reopened)
+            assert row[0].startswith("Not verified: finding ") and row[0].endswith(": " + reopened), tier
+            assert {drop["seq"], again["seq"], *cites} <= seqs_of(raw, row[1]), tier
+        else:
+            (ver,) = rows_with(raw, 4, "Verified: ")
+            assert {moved["seq"], *(r["seq"] for r in later)} <= seqs_of(raw, ver[1]), tier
+        kept[tier], entry = report.write(m, tier, raw)
+        assert entry["data"]["renderer"] == renderer, tier
+        assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == [], tier
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=path, key=keys[0], pub=pub)
+    said = json.loads(signature["data"]["statement"])
+    held = "dropped" if final else "verified" if case == "verified_after" else "candidates"
+    assert said["renderer"] == renderer
+    assert [k for k in ("verified", "dropped", "candidates") if report.keyed_id(ENGAGEMENT, f["id"]) in said[k]] == [held]
+    for tier in report.TIERS:
+        assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
 
 
 # --- the sanitized tier ------------------------------------------------------------------------------------
@@ -1040,7 +1092,7 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     assert set(said) == {"engagement", "at", "renderer", "tiers", "verified", "dropped", "candidates", "not_tested_sha256", "notes_sha256",
                          "tester", "operator", "time"}
     assert data["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
-    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/2", sha)
+    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/3", sha)
     # The statement names findings by their keyed ids, so neither signature file carries a raw id.
     keyed = importlib.import_module("knight.report").keyed_id
     assert said["verified"] == [keyed(ENGAGEMENT, f["id"])] and said["dropped"] == [keyed(ENGAGEMENT, others[0]["id"])]
