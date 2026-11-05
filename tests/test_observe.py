@@ -164,7 +164,7 @@ def test_the_file_holds_only_the_seven_keys_and_no_target_argument_or_call_docum
     assert record["label"] in observe.LABELS
     for word in (CANARY, "nmap", "-sV", "target", "args", "tool"):
         assert word.encode() not in raw
-    assert observe.LABELS == (LABEL,)
+    assert observe.LABELS == (LABEL, "waiting on the install lock")
 
 
 def _write(name, body, folder):

@@ -1059,6 +1059,11 @@ def execute(
             # An install lock Knight cannot open (a link planted in its place, ELOOP) is Knight's own state: nothing
             # ran, nothing was written, and no run credential counts it.
             return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_FATAL)
+        except audit.LockTimeout as exc:
+            # knight tools install held the install lock past the bound (supply.call_hold, audit.LOCK_SECONDS):
+            # Knight's own scheduling, nothing ran, so the refusal is infra_transient and no run credential counts it
+            # (findings-C row 16).
+            return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_TRANSIENT)
         kept.enter_context(reconcile.lease(engagement, call_id))
         return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held)
 

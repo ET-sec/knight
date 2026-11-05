@@ -752,6 +752,84 @@ def test_an_install_refuses_while_another_install_or_a_call_holds_the_install_lo
     assert {r["status"] for r in supply.install(given, repo, docker=daemons.lanes())} == {"installed"}
 
 
+def test_call_hold_bounds_the_wait_and_refuses_infra_transient_when_an_install_holds_the_lock(monkeypatch):
+    # Row 16 (findings-C). call_hold waits on the install lock with a bound (audit.LOCK_SECONDS), as the chain does,
+    # not a plain blocking flock that never returns. When knight tools install holds it exclusive past the bound the
+    # wait raises audit.LockTimeout, class infra_transient (never counted), naming knight tools install, and the call
+    # acquires nothing.
+    import fcntl
+    import threading
+
+    from knight import audit, failure
+
+    monkeypatch.setattr(audit, "LOCK_SECONDS", 0.5)
+    fd = _hold_install_lock(fcntl.LOCK_EX)
+    seen: dict[str, object] = {}
+    done = threading.Event()
+
+    def waiter() -> None:
+        try:
+            with supply.call_hold():
+                seen["acquired"] = True
+        except BaseException as exc:  # noqa: BLE001 - the test inspects whatever call_hold raised
+            seen["exc"] = exc
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=waiter)
+    worker.start()
+    try:
+        assert done.wait(timeout=10), "call_hold did not return within the bound: it waits on the install lock unbounded"
+        assert "acquired" not in seen
+        assert isinstance(seen.get("exc"), audit.LockTimeout)
+        assert seen["exc"].failure_class == failure.INFRA_TRANSIENT  # type: ignore[attr-defined]
+        assert "knight tools install" in str(seen["exc"])
+    finally:
+        os.close(fd)
+        worker.join()
+
+
+def test_call_hold_names_waiting_on_the_install_lock_in_flight(monkeypatch):
+    # Row 16 (findings-C). The wait is wrapped in observe.in_flight("waiting on the install lock") so knight status
+    # shows why a bound call is unfinished. The record is written for the wait and removed once the lock is held.
+    from knight import audit, observe
+
+    call_id = "a" * 32
+    observe.bind(call_id, "eng-1")
+    seen: dict[str, object] = {}
+
+    def fake_wait(fd: int, operation: int, seconds: float, what: str) -> None:
+        seen["records"] = list(observe.read().records)
+
+    monkeypatch.setattr(audit, "wait_lock", fake_wait)
+    try:
+        with supply.call_hold():
+            # Once the lock is held the wait is over and nothing is named in flight.
+            assert observe.read().records == []
+    finally:
+        observe.unbind()
+    assert [r["label"] for r in seen["records"]] == ["waiting on the install lock"]  # type: ignore[union-attr]
+    assert seen["records"][0]["call_id"] == call_id  # type: ignore[index]
+
+
+def test_call_hold_takes_the_install_lock_shared_so_a_call_runs_alongside_another(monkeypatch):
+    # Row 16 (findings-C). call_hold takes the install lock shared, not exclusive, so a second call may hold it at the
+    # same time and calls run alongside each other; only knight tools install (which needs it exclusive) waits. Were
+    # the acquire exclusive, this call would block on the shared holder and time out at the bound.
+    import fcntl
+
+    from knight import audit
+
+    monkeypatch.setattr(audit, "LOCK_SECONDS", 0.5)
+    fd = _hold_install_lock(fcntl.LOCK_SH)
+    try:
+        with supply.call_hold():
+            acquired = True
+        assert acquired
+    finally:
+        os.close(fd)
+
+
 def test_a_manifest_knight_refuses_fails_each_tool_at_the_record_stage_and_the_install_goes_on(repo, store):
     # A manifest Knight refuses (here one others may read) failed the whole install with an
     # exception, at the first tool, and left no tool_install_failed entry. Each tool now fails alone at "record", the

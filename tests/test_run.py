@@ -6899,6 +6899,32 @@ def test_a_call_waits_while_knight_tools_install_runs(verified, home, docker):
 
 
 @needs_opa
+def test_a_call_refuses_infra_transient_when_the_install_lock_stays_held_past_the_bound(verified, home, docker, monkeypatch):
+    # Row 16 (findings-C). call_hold now waits on the install lock with a bound (audit.LOCK_SECONDS), as the chain
+    # waits, not a plain blocking flock. When knight tools install holds it past the bound the wait raises
+    # audit.LockTimeout, and run.execute refuses the call infra_transient (never counted), naming knight tools
+    # install, with nothing claimed and no container run.
+    import contextlib
+
+    from knight import audit
+
+    @contextlib.contextmanager
+    def timing_out():
+        raise audit.LockTimeout("the install lock knight tools install holds was still locked by another writer "
+                                "after 60 seconds; nothing was read or written, so try again once that writer "
+                                "finishes or is stopped")
+        yield  # pragma: no cover - never reached, marks this a generator for contextmanager
+
+    monkeypatch.setattr(run.supply, "call_hold", timing_out)
+    before = len(docker.calls)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused", result.reasons
+    assert result.failure_class == failure.INFRA_TRANSIENT
+    assert "knight tools install" in result.reasons[0]
+    assert _claims() == [] and len(docker.calls) == before
+
+
+@needs_opa
 def test_tools_knight_cannot_name_refuse_only_a_call_that_runs_a_third_party_image(verified, home, docker, monkeypatch):
     # When the tools in force cannot be named (here a tools chain that does not verify), a call on
     # Knight's own images goes on with no tool_set entry: a replay on the approved address runs the replay image alone,

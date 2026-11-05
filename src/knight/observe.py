@@ -51,7 +51,7 @@ from knight import anchor, paths
 from knight.output import terminal as t
 
 # The fixed vocabulary of commands a file may name. A label joins only with the site that uses it.
-LABELS = ("docker image inspect",)
+LABELS = ("docker image inspect", "waiting on the install lock")
 VERSION = 1
 # The largest file `read` takes, in bytes.
 MAX_BYTES = 4096

@@ -2223,10 +2223,19 @@ def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
 def call_hold() -> Iterator[None]:
     """Hold INSTALL_LOCK shared for a call's whole run (run.execute): wait first while knight tools install holds it, so
     a call never reads a manifest an install is about to replace or runs an image it is building, and keep any install
-    from starting until the call returns."""
+    from starting until the call returns.
+
+    The wait is bounded (audit.LOCK_SECONDS), as the audit chain's waits are, not a plain blocking flock with no
+    bound: when knight tools install holds the lock exclusive past the bound, the wait raises audit.LockTimeout,
+    class infra_transient, which run.execute refuses and no run credential counts, instead of blocking the call for
+    the length of every build. The wait is named in flight (observe.in_flight) so knight status shows why a queued
+    call is unfinished (findings-C row 16)."""
+    from knight import audit, observe
+
     fd = _open_install_lock(HoldError)
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
+        with observe.in_flight("waiting on the install lock"):
+            audit.wait_lock(fd, fcntl.LOCK_SH, audit.LOCK_SECONDS, "the install lock knight tools install holds")
         yield
     finally:
         os.close(fd)
