@@ -34,7 +34,9 @@ def _row_with(rows, phrase: str) -> tuple[str, str, str]:
 STREAMING = re.compile(
     r"(?i)capture (that )?streams|streaming capture|capture hands"
     r"|(capture|stdout|stream)[^|.]{0,40}(as it arrives|as the wrapper writes|frame by frame)"
-    r"|captur\w* (is )?stream|streams? the (capture|tool's output)"
+    r"|captur\w* (is )?stream|streams? (stdout|the (capture|tool's (output|stdout)))"
+    # A subject, up to three words, then the verb, as in "the capture now streams".
+    r"|(capture|stdout|stream|output)(\s+[\w']+){0,3}\s+streams\b"
 )
 
 
@@ -48,10 +50,13 @@ def test_the_streaming_tripwire_catches_each_way_of_saying_it() -> None:
     for claim in ("the capture that streams each frame", "a streaming capture", "the capture hands each frame on",
                   "stdout is handed to the frame reader as it arrives", "the stream reaches the reader frame by frame",
                   "the tool's stdout goes to the reader as the wrapper writes it", "the capture is streamed",
-                  "Knight streams the tool's output to the reader", "the harness streams the capture to the reader"):
+                  "Knight streams the tool's output to the reader", "the harness streams the capture to the reader",
+                  # A subject a few words before the verb, and the verb before stdout.
+                  "the capture now streams", "stdout streams to the frame reader", "Knight streams stdout to the reader"):
         assert _says_the_capture_streams(claim), claim
     for honest in ("the harness still holds the whole stream in memory before it reads the first frame",
-                   "each sealed as a stream into a temporary file", "frames of nmap and naabu"):
+                   "each sealed as a stream into a temporary file", "frames of nmap and naabu",
+                   "so the tool never holds the control stream or the stream the harness reads"):
         assert not _says_the_capture_streams(honest), honest
 
 
@@ -326,6 +331,8 @@ def test_threat_model_names_frames_at_b5_and_the_evidence_store() -> None:
     text = (ROOT / "docs" / "threat-model.md").read_text()
     b5 = [line for line in text.splitlines() if line.startswith("| B5 |")]
     assert len(b5) == 1 and "frames" in b5[0], "row B5 does not say frames"
+    # Row B5 describes the wrapper and the member cap path, so it may not say the capture streams either.
+    assert not _says_the_capture_streams(b5[0]), "row B5 says the capture streams"
     evidence = [line for line in text.splitlines() if line.startswith("| Evidence store and audit chain |")]
     assert len(evidence) == 1 and "frames" in evidence[0], "the evidence store row does not say frames"
     # A halted framed call keeps nothing, and members are sealed as a stream.
