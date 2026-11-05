@@ -716,11 +716,11 @@ def _copied(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
     return found
 
 
-def _names_version(name: str, version: str) -> bool:
-    """A file name carries the lock's version as the token after a hyphen, as nmap-<version>.tar.bz2 does: the
-    version is set off by a hyphen before it and a non-alphanumeric character (a dot, a hyphen or the end) after it,
-    so version 7.8 does not match the file of 7.80."""
-    return re.search(rf"(?:^|-){re.escape(version)}(?![0-9A-Za-z])", name) is not None
+def _names_version(name: str, tool: str, version: str) -> bool:
+    """A file name carries the lock's version right after the tool's name, as nmap-<version>.tar.bz2 does: the name
+    starts with `<tool>-<version>` and a dot and a non-digit follow, so version 7 or 7.99 does not match the file of
+    7.993 or 7.99.1, and a version that appears later in the name, as in nmap-7.80-1.src.rpm, does not match either."""
+    return re.match(rf"{re.escape(tool)}-{re.escape(version)}\.[^0-9]", name) is not None
 
 
 def _file_versions(shown: str, entry: dict[str, Any]) -> list[str]:
@@ -728,11 +728,11 @@ def _file_versions(shown: str, entry: dict[str, Any]) -> list[str]:
     as `_wheels` and `_bases` hold their kinds to the version, so the version the operator consents to on the screen
     is the one that is fetched, built and named in the manifest, every tool_set entry and the report (findings-C row
     14)."""
-    version = entry["version"]
+    tool, version = entry["tool"], entry["version"]
     found = [f"{shown}: artifact {a['name']} does not carry the lock's version {version} in its file name"
-             for a in entry["artifacts"] if not _names_version(a["name"], version)]
+             for a in entry["artifacts"] if not _names_version(a["name"], tool, version)]
     signature = entry["signature"]
-    if signature and not _names_version(signature.rsplit("/", 1)[-1], version):
+    if signature and not _names_version(signature.rsplit("/", 1)[-1], tool, version):
         found.append(f"{shown}: the detached signature {signature.rsplit('/', 1)[-1]} does not carry the lock's "
                      f"version {version} in its file name")
     return found
@@ -1918,7 +1918,7 @@ def _live_credentials(entries: list[dict[str, Any]], now: datetime.datetime) -> 
 #
 # An install holds INSTALL_LOCK alone (exclusive) from before its consent check to its last record, every build
 # included, and each call (run.execute) holds it shared for its whole run (`call_hold`): a call waits while an install
-# runs, and an install refuses while a call runs, as it refuses open work and a live run credential (`in_use`), which
+# runs, up to audit.LOCK_SECONDS, then it refuses infra_transient, and an install refuses while a call runs, as it refuses open work and a live run credential (`in_use`), which
 # it checks again under the lock after the consent.
 #
 # The manifest and the machine lock move together through an install record, `install_record_path`: the new contents

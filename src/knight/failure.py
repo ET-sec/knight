@@ -9,7 +9,8 @@ Every refusal and every failed or halted call this version writes carries one cl
   third-party tool's image whose id moved (`image_id_moved`) or whose supply state exists and cannot be trusted
   (`tool_state_untrusted`), since either can mean tampering.
 - `infra_transient`: a Docker daemon that does not answer, an `opa` that cannot answer even a fixed question, a
-  resolver Knight could not reach, or an owner's proof it could not check.
+  resolver Knight could not reach, an owner's proof it could not check, or a chain lock or the install lock
+  (supply.call_hold, held by knight tools install) still held past audit.LOCK_SECONDS (`audit.LockTimeout`).
 - `infra_fatal`: an image that cannot be built, a lookup Knight will not make, a call that raised out of its lane,
   or a `sha256` input member or an output member cap the harness refuses before anything is claimed (failure `harness`).
 - `infra_disruption`: reserved for a later slice (a container disrupted after the commit point).

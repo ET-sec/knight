@@ -611,10 +611,11 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
     the machine lock in force (supply.effective_lock), as a call holds it (supply.installed_refusal): a row for an
     older folder or lock is not this install.
 
-    A missing gpgv, a manifest Knight cannot read, an id that moved and an install record holding a row the tools
-    chain does not (supply.unheld) fail: an install cannot check nmap's signature, an image under an installed tag is
-    not the one built, and that tool's calls refuse as tool_state_untrusted. A tool not installed is a warning, as are
-    a daemon that does not answer, an install record left behind (supply.install_record_path), which names a pending
+    A missing gpgv, a manifest Knight cannot read, an image present under an installed tag with another id and an
+    install record holding a row the tools chain does not (supply.unheld) fail: an install cannot check nmap's
+    signature, an image under an installed tag is not the one built, and that tool's calls refuse as
+    tool_state_untrusted. A tool not installed is a warning, as are an installed tag the daemon holds no image under
+    (after a prune or a Docker reset; its calls refuse tool_not_installed, uncounted), a daemon that does not answer, an install record left behind (supply.install_record_path), which names a pending
     install, and a machine lock row the checkout's lock moved past (supply.moved_locks); a tool whose trust row pins
     no identity and that is not exempt by name (supply.exempt) is named as not installable yet.
     """
@@ -656,7 +657,7 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
     except (supply.ConsentError, supply.TrustRootError, supply.LockError, images.ImageError, OSError) as exc:
         return Check("tools", FAIL, "; ".join([*failing, f"cannot read the installed tools: {exc}"]))
     missing = [tool for tool in wanted if tool not in installed]
-    moved, elsewhere, here = [], [], []
+    moved, gone, elsewhere, here = [], [], [], []
     try:
         daemon = daemon or daemons.lanes()
         for tool in wanted:
@@ -667,15 +668,20 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
                 elsewhere.append(f"{tool} (on {row.docker['name']})")
                 continue
             found = images.image_id(row.tag, daemon=daemon)
-            if found != row.image_id:
-                moved.append(f"{tool}'s image {row.tag} has id {found[:19] if found else 'none, it is gone'}, and the "
-                             f"manifest records {row.image_id[:19]}")
+            if found is None:
+                gone.append(f"the daemon holds no image under {tool}'s tag {row.tag}, as after a prune or a Docker "
+                            "reset, so its calls refuse tool_not_installed")
+            elif found != row.image_id:
+                moved.append(f"{tool}'s image {row.tag} has id {found[:19]}, and the manifest records "
+                             f"{row.image_id[:19]}")
             else:
                 here.append(tool)
     except (daemons.DaemonError, images.ImageError) as exc:
         warning.append(f"cannot ask the daemon for the installed image ids: {exc}")
     if moved:
         failing.append("; ".join(moved) + "; run knight tools install to build it again")
+    if gone:
+        warning.append("; ".join(gone) + "; run knight tools install to build it again")
     if missing:
         warning.append(f"not installed: {', '.join(missing)}; run knight tools install")
     if elsewhere:

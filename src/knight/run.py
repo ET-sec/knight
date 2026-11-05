@@ -1043,8 +1043,8 @@ def execute(
     # (reconcile.lease) is held from here until the call returns, so knight reconcile leaves the call alone while this
     # process lives and may settle it once the process has died. A dry run, which writes nothing, takes no lease, and
     # neither does a call whose engagement cannot name a folder, which _execute refuses before any entry. Any other call
-    # holds the install lock shared for its whole run (supply.call_hold): it waits while knight tools install runs, and
-    # no install starts until it returns.
+    # holds the install lock shared for its whole run (supply.call_hold): it waits while knight tools install runs, up
+    # to audit.LOCK_SECONDS, then it refuses infra_transient, and no install starts until it returns.
     if call_id is None:
         call_id = secrets.token_hex(16)
     elif not isinstance(call_id, str) or not re.fullmatch(r"[0-9a-f]{32}", call_id):

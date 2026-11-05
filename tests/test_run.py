@@ -6953,12 +6953,18 @@ def test_a_call_refuses_infra_transient_when_the_install_lock_stays_held_past_th
         yield  # pragma: no cover - never reached, marks this a generator for contextmanager
 
     monkeypatch.setattr(run.supply, "call_hold", timing_out)
-    before = len(docker.calls)
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: verified[0], verified[0])
+    before, calls_before = len(docker.calls), len(_calls())
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "refused", result.reasons
     assert result.failure_class == failure.INFRA_TRANSIENT
-    assert "knight tools install" in result.reasons[0]
+    # The reason is the stub's own text, so no assert on it here: the supply test of the bound
+    # (test_call_hold_bounds_the_wait_...) pins the real text naming knight tools install.
     assert _claims() == [] and len(docker.calls) == before
+    # No call entry lands on the chain, so the run's credential counts nothing and renews.
+    assert len(_calls()) == calls_before
+    assert cred._refused_since_renewal() == 0
+    assert cred.renew(), cred.revoked_reason
 
 
 @needs_opa

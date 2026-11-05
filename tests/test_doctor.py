@@ -926,6 +926,46 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     assert "run knight tools install" in row.detail
 
 
+def test_the_tools_row_warns_for_an_image_the_daemon_lacks_and_fails_for_one_with_another_id(tmp_path, monkeypatch):
+    # A call refuses a missing image as tool_not_installed, operator and uncounted (findings-C row
+    # 15), so the row warns for it as for a tool not installed, naming the prune and the install. An image present
+    # under the tag with another id is still not the one built, and still fails.
+    from knight import daemons, images, paths, supply
+    from test_supply_lock import copy_repo, lock
+
+    repo = copy_repo(tmp_path / "repo")
+    daemon = daemons.lanes()
+    held: dict[str, str] = {}
+    monkeypatch.setattr(images, "image_id", lambda wanted, *, daemon: held.get(wanted))
+    gpgv = tmp_path / "bin" / "gpgv"
+    gpgv.parent.mkdir()
+    gpgv.write_text("#!/bin/sh\nexit 0\n")
+    gpgv.chmod(0o755)
+    monkeypatch.setattr(supply, "GPGV_PATHS", (str(gpgv),))
+    rows = {}
+    for folder, tool in supply.locked_folders(repo).items():
+        entry = lock(repo, folder)
+        context = images.source_sha256(folder, repo, lock=supply.effective_lock(folder, repo))
+        tag = f"knight-{folder}:{context[:16]}"
+        held[tag] = "sha256:" + hashlib.sha256(tool.encode()).hexdigest()
+        rows[tool] = {"tool": tool, "version": entry["version"], "lock_entry_sha256": supply.lock_sha256(entry),
+                      "context_sha256": context, "tag": tag, "image_id": held[tag],
+                      "daemon": {"name": daemon.name, "host": daemon.host}, "built": "2026-11-03T09:00:00+00:00"}
+    paths.private_dir(supply.manifest_path().parent)
+    paths.replace_private(supply.manifest_path(), json.dumps(rows).encode())
+    del held[rows["nmap"]["tag"]]
+    row = doctor.tools_installed(repo, daemon)
+    assert row.status == doctor.WARN, row
+    assert (f"the daemon holds no image under nmap's tag {rows['nmap']['tag']}, as after a prune or a Docker reset, "
+            "so its calls refuse tool_not_installed; run knight tools install to build it again") in row.detail, row
+    assert "has id" not in row.detail and "naabu, zap, scrapling installed" in row.detail, row
+    held[rows["nmap"]["tag"]] = "sha256:" + "f" * 64
+    row = doctor.tools_installed(repo, daemon)
+    assert row.status == doctor.FAIL, row
+    assert f"nmap's image {rows['nmap']['tag']} has id {'sha256:' + 'f' * 12}" in row.detail, row
+    assert "no image under" not in row.detail, row
+
+
 def test_the_tools_row_counts_an_install_only_at_the_build_context_in_force(tmp_path, monkeypatch):
     # A call runs a third-party tool only when the manifest holds a row at the context the folder
     # hashes to now (supply.installed_refusal), so the row counts an install the same way: a row for nmap at another

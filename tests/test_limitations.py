@@ -1034,6 +1034,8 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     assert "`knight tools install`" in effect and "GA-306c" in closed
     gap, effect, closed = _row_with(rows, "the manifest are the user's own files")
     assert "running as the user" in effect and "daemon's own word" in effect and "`image_id_moved`" in effect
+    # A tag with no image under it refuses tool_not_installed, uncounted, not image_id_moved.
+    assert "with another id, and `tool_not_installed`, uncounted, when it holds none" in effect, effect
     # The counting of supply refusals rests on the agent loop having no write access to the home.
     gap, effect, closed = _row_with(rows, "`tool_state_untrusted`")
     for named in ("counted", "`tool_not_installed`", "no write access", "knightd", "`manifest.json`", "anchor",
@@ -1392,7 +1394,7 @@ def test_known_gaps_names_the_observability_limits() -> None:
     for anything but stopped pings."""
     text = (ROOT / "LIMITATIONS.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
-    for phrase in ("`run/inflight/<call id>.json`", "`docker image inspect`", "no drive flush", "(stale)",
+    for phrase in ("`run/inflight/<call id>.json`", "`docker image inspect`", "`waiting on the install lock`", "no drive flush", "(stale)",
                    "dead man's switch", "`$KNIGHT_HOME/alerts.toml`", "`[deadman]`", "`end_url`", '`{"event":"alive"}`',
                    '`{"event":"end"}`', "60<!--fact:deadman_ping_seconds--> seconds",
                    "5<!--fact:deadman_timeout_seconds--> seconds", "pinned certificate bundle", "follows no redirect",
@@ -1400,7 +1402,8 @@ def test_known_gaps_names_the_observability_limits() -> None:
         assert phrase in today, phrase
     rows = _gap_rows()
     for phrase, says, owed in (
-            ("The in-flight record names one command", ("`docker image inspect`", "no stage", "shows no"),
+            ("The in-flight record names two commands", ("`docker image inspect`", "`waiting on the install lock`",
+                                                          "no stage", "shows no"),
              "pull request 2"),
             ("The in-flight record and status are the operator's own view",
              ("volatile", "unsigned", "same user", "only mislead `knight status`", "never a decision"), "Accepted"),
@@ -1596,3 +1599,10 @@ def test_decisions_0013_0022_and_0033_note_slice_2_3_pull_request_2() -> None:
     for number in ("0013", "0022", "0033"):
         row = next(line for line in index.splitlines() if line.startswith(f"| [{number}]("))
         assert "2026-11-04 for slice 2.3 pull request 2" in row, row
+
+
+def test_the_infrastructure_row_names_the_install_lock_held_past_its_bound():
+    # A call that waits on the install lock past audit.LOCK_SECONDS refuses
+    # infra_transient, which nothing counts, so the row listing the uncounted infrastructure causes names it.
+    gap, effect, closed = _row_with(_gap_rows(), "Infrastructure refusals are not counted")
+    assert "a call waited on the install lock past the same limit while `knight tools install` held it" in effect, effect

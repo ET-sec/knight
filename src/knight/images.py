@@ -238,7 +238,8 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
 
     A third-party folder (`third_party`) is never built or pulled here unless `installing` is set, which only
     supply.install sets: its tag's id on `daemon` is held against the manifest (supply.installed_refusal), and NotInstalled
-    is raised with the reason when the tool was not installed at this hash or its image id moved since. With
+    is raised with the reason when the tool was not installed at this hash, the daemon holds no image under its tag, or
+    its image id moved since. With
     `installing` set the folder is always built, even when an image with its label already holds the tag.
 
     `bound` is the image as a call's exec_sha256 names it (`build_ref`). When the folder hashes to anything else now,
