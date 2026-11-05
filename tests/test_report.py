@@ -16,6 +16,7 @@ import shutil
 import socket
 import sqlite3
 import sys
+import types
 import urllib.parse
 from pathlib import Path
 
@@ -1100,6 +1101,19 @@ def test_conftests_tripwire_fails_its_test_after_a_refused_operation(request):
     with pytest.raises(AssertionError, match="reached this machine's real Knight state"):
         next(tripwire)
     assert realknight._armed == before
+
+
+def test_conftests_tripwire_stands_aside_for_the_real_anchor_tests(request, monkeypatch):
+    # CI's policy job reads the installed anchor on purpose in tests/test_anchor_real.py; there the fixture arms nothing.
+    real = types.SimpleNamespace(node=types.SimpleNamespace(path=Path("tests/test_anchor_real.py")))
+    before = list(realknight._armed)
+    with monkeypatch.context() as m:
+        m.setenv("KNIGHT_REAL_ANCHOR_TESTS", "1")
+        tripwire = _conftest_fixture(request, "_armed_tripwire")(real)
+        next(tripwire)
+        assert realknight._armed == before
+        with pytest.raises(StopIteration):
+            next(tripwire)
 
 
 def test_conftests_seam_check_fails_a_test_that_ends_with_a_seam_lost(request, monkeypatch):
