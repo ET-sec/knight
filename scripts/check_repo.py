@@ -1632,14 +1632,17 @@ def check_monkeypatch_undo(errors: list[str], tree: facts.Tree | None = None) ->
                    for line in sorted(_undo_lines(module))]
 
 
-# A slice id as the plans write it (1.7, 3.7a, 3A), and a pull request of it.
+# A slice id as the plans write it (1.7, 3.7a, 3A), and its pull requests (pull
+# request (PR) 2). A number followed by ".digit" is the next slice, as in "pull request 2 and 1.7".
 SLICE_ID = r"(\d+\.\d+[a-z]?|\d+[A-Z])\b"
-SLICE_PR = r"(?:,?\s+(?:(?i:pull request)\s+|PR\s*)(\d+[a-z]?)\b)?"
+_PR_NUM = r"\d+[a-z]?\b(?!\.\d)"
+_PR_LIST = rf"(?:(?i:pull\s+requests?)\s+(?:\(PRs?\)\s*)?|PRs?\s*){_PR_NUM}(?:(?:,\s*|,?\s+and\s+){_PR_NUM})*"
+SLICE_PR = rf"(?:,?\s+({_PR_LIST}))?"
 SLICE_ENTRY = re.compile(rf"{SLICE_ID}(?: pull request (\d+[a-z]?))?")
 # A slice named in a stale shape, as "1.7", "3.7a, pull request 2" or the item form "3.4/7",
 # and a list of them, as "slices 1.7 and 1.8".
 SLICE_REF = re.compile(rf"{SLICE_ID}(?:/\d+\b)?{SLICE_PR}")
-_PR = r"(?:,?\s+(?:(?i:pull request)\s+|PR\s*)\d+[a-z]?\b)?"
+_PR = rf"(?:,?\s+{_PR_LIST})?"
 _REF = rf"(?:\d+\.\d+[a-z]?|\d+[A-Z])\b(?:/\d+\b)?{_PR}"
 _REFS = rf"{_REF}(?:(?:,\s*|,?\s+and\s+){_REF})*"
 # The shapes that speak of a slice as still to come: a verb before it ("until slice N.M", "a later step of", "waits
@@ -1665,7 +1668,9 @@ def _slice_lines(text: str) -> Iterator[tuple[int, str, str]]:
             if m.start() < len(line):
                 span = m.group("before") or m.group("item") or m.group("after") or m.group("closer")
                 for ref in SLICE_REF.finditer(span):
-                    yield i + 1, ref.group(1), ref.group(2) or ""
+                    prs = re.findall(r"\d+[a-z]?", re.sub(r"(?i)^pull\s+requests?|^PRs?", "", ref.group(2) or ""))
+                    for pr in prs or [""]:
+                        yield i + 1, ref.group(1), pr
 
 
 def check_stale_slices(errors: list[str], tree: facts.Tree | None = None) -> None:

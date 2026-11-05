@@ -35,7 +35,8 @@ GIT_SECONDS = 60
 CLEARED = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 GLOSSARY = "docs/glossary.md"
 # Widely known acronyms, and capitalized words the docs use that are no acronym: file names, environment variables,
-# signal and errno names, and the keywords of HTTP, SQL and Dockerfiles. Each is a word tokens() reads whole.
+# signal names, the errno names listed, and the keywords of HTTP, SQL and Dockerfiles. Each is a word tokens() reads
+# whole.
 ALLOWED = frozenset({
     "API", "ASCII", "CI", "CLI", "CPU", "CSS", "CSV", "DNS", "GPU", "HTML", "HTTP", "HTTPS", "ID", "IP",
     "JSON", "OK", "OPA", "OS", "PDF", "PNG", "PR", "RAM", "SHA", "SQL", "SSH", "TCP", "TLS", "UDP", "UI",
@@ -122,10 +123,16 @@ def explained(text: str) -> dict[str, int]:
     return first
 
 
+def _lines(text: str) -> list[str]:
+    """The lines of `text` as git numbers them: split on "\n" only, where str.splitlines() also splits on U+2028,
+    U+0085, a form feed and more. The empty item after a final newline is never an added line, so it is kept."""
+    return text.split("\n")
+
+
 def glossary_terms(text: str) -> set[str]:
     """The acronyms docs/glossary.md spells out, and the ones in its first column."""
     terms = set(explained(text))
-    for line in text.splitlines():
+    for line in _lines(text):
         cells = line.split("|")
         if line.startswith("|") and len(cells) > 2:
             terms |= {base for _, base in tokens(cells[1])}
@@ -161,7 +168,7 @@ def _python_prose(text: str) -> tuple[dict[int, str], set[str]]:
     except SyntaxError:
         return prose, set()
     names: set[str] = set()
-    lines = text.splitlines()
+    lines = _lines(text)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
             names.add(node.id)
@@ -186,7 +193,7 @@ def _python_prose(text: str) -> tuple[dict[int, str], set[str]]:
 
 def scan(name: str, text: str, added: set[int], known: set[str]) -> tuple[list[str], list[str]]:
     """The errors and warnings for the lines `added` to the file `name`, whose text at HEAD is `text`."""
-    lines = text.splitlines()
+    lines = _lines(text)
     if name.endswith(".py"):
         prose, names = _python_prose(text)
     else:
@@ -213,9 +220,10 @@ def scan(name: str, text: str, added: set[int], known: set[str]) -> tuple[list[s
 
 def _git(*args: str) -> str:
     env = {k: v for k, v in os.environ.items() if k not in CLEARED}
-    # A file that is not UTF-8 is read with its bad bytes replaced, so it is still checked.
-    return subprocess.run(["git", *args], env=env, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=GIT_SECONDS, check=True).stdout
+    # The output is read as bytes, since text mode turns a lone "\r" into a line break git does not count. A file that
+    # is not UTF-8 is read with its bad bytes replaced, so it is still checked.
+    out = subprocess.run(["git", *args], env=env, capture_output=True, timeout=GIT_SECONDS, check=True).stdout
+    return out.decode("utf-8", "replace")
 
 
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -239,7 +247,7 @@ def added_lines(diff: str) -> dict[str, set[int]]:
     added: dict[str, set[int]] = {}
     name = None
     new = 0
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         if line.startswith("+") and new:
             new -= 1
         elif line.startswith("+++ "):

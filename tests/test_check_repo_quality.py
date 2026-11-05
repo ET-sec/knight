@@ -301,8 +301,13 @@ PARTLY = 'merged_slices: ["1.7", "3.3", "3.7a pull request 2", "3A", "3.4 pull r
     ("Until slices 4.1 and 1.7 the gate is off.\n", "slice 1.7"),
     ("The old fields are left for 3.4/7.\n", "slice 3.4"),
     ("Until 1.7/2 the gate is off.\n", "slice 1.7"),
+    ("The resolver waits for slice 3.7a pull request (PR) 2.\n", "slice 3.7a pull request 2"),
+    ("Until slice 3.7a pull requests 3 and 2 the resolver is off.\n", "slice 3.7a pull request 2"),
+    ("Until slices 3.4 pull request 2 and 1.7 the fields stay.\n", "slice 1.7"),
+    ("Until slice 3.7a PRs 3 and 2 the resolver is off.\n", "slice 3.7a pull request 2"),
 ], ids=["bare-partly-merged", "closer-cell", "closer-cell-pull-request", "closer-after-semicolon", "once-lands",
-        "after-merges", "deferred-to", "lands-in", "plural", "item-form", "item-form-merged"])
+        "after-merges", "deferred-to", "lands-in", "plural", "item-form", "item-form-merged", "spelled-pr",
+        "plural-pull-requests", "pull-request-then-slice", "plural-prs"])
 def test_every_forward_shape_of_a_merged_slice_or_pull_request_is_refused(monkeypatch, tmp_path, text, label):
     errors = stale(monkeypatch, planted(tmp_path, {"docs/x.md": text}, PARTLY))
     assert len(errors) == 1 and errors[0].startswith(f"docs/x.md:1: speaks of {label} as still to come"), errors
@@ -318,7 +323,11 @@ def test_every_forward_shape_of_a_merged_slice_or_pull_request_is_refused(monkey
     "Until slices 4.1 and 4.2 the gate is off.\n",
     "The 3.4/7 row names the fields.\n",
     "Until slice 3.4 pull request 2 the fields stay.\n",
-], ids=["closer-unmerged", "closer-item", "plural-unmerged", "item-no-verb", "named-unmerged"])
+    "The fields wait for slice 3.4 pull request (PR) 2 to land.\n",
+    "Until slice 3.4 pull requests 2 and 3 the fields stay.\n",
+    "Until slice 3.4 pull requests (PRs) 2 and 3 the fields stay.\n",
+], ids=["closer-unmerged", "closer-item", "plural-unmerged", "item-no-verb", "named-unmerged", "spelled-pr-unmerged",
+        "plural-pull-requests-unmerged", "spelled-prs-unmerged"])
 def test_a_forward_reference_to_an_unmerged_pull_request_passes(monkeypatch, tmp_path, text):
     assert stale(monkeypatch, planted(tmp_path, {"docs/x.md": text}, PARTLY)) == []
 
@@ -480,6 +489,19 @@ def test_a_closing_fence_with_text_after_it_still_closes_the_block():
         "ALLOWED; write the words first with the acronym after them in parentheses, as Open Policy Agent (OPA)"]
 
 
+# str.splitlines() also splits on U+2028, U+0085 and a form feed, where git counts only "\n", so
+# an added line was read at the wrong number.
+@pytest.mark.parametrize("sep", ["\u2028", "\x85", "\x0c", "\x1c"], ids=["line-separator", "next-line", "form-feed",
+                                                                          "file-separator"])
+def test_a_line_that_holds_a_unicode_line_break_keeps_the_numbers_git_gives(sep):
+    text = f"Base.\nA line with {sep} in it.\nThe XQZ thing.\n"
+    assert [e.split(" is ")[0] for e in scan("docs/a.md", text, {3})[0]] == ["docs/a.md:3: XQZ"]
+    code = f'"""Doc."""\nX = "a{sep}b"\n\n\ndef f():\n    """The XQZ value."""\n'
+    assert [e.split(" is ")[0] for e in scan("src/a.py", code, {6})[0]] == ["src/a.py:6: XQZ"]
+    # A table row that starts after the break is no row of the glossary, since git reads one line.
+    assert "XQZ" not in acronyms().glossary_terms(f"Text x{sep}| XQZ | the thing |\n")
+
+
 # A name with a space, a quoted name and an added line that reads as a file header each sent the
 # diff reader to a file that does not exist.
 def test_the_diff_reader_takes_names_from_headers_only_and_unquotes_them():
@@ -489,6 +511,8 @@ def test_the_diff_reader_takes_names_from_headers_only_and_unquotes_them():
             "diff --git \"a/docs/t\\tb.md\" \"b/docs/t\\tb.md\"\n--- /dev/null\n+++ \"b/docs/t\\tb\\303\\251.md\"\n@@ -0,0 +1 @@\n+x\n"
             "diff --git a/docs/gone.md b/docs/gone.md\n--- a/docs/gone.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n")
     assert mod.added_lines(diff) == {"docs/a b.md": {1, 2, 7}, "docs/t\tb\u00e9.md": {1}}
+    # A line break git does not count splits no added line, so its tail is no hunk header.
+    assert mod.added_lines("+++ b/docs/u.md\n@@ -0,0 +1 @@\n+x\u2028@@ -0,0 +9 @@\n") == {"docs/u.md": {1}}
 
 
 def test_a_file_git_cannot_show_exits_2(monkeypatch, capsys):
@@ -571,3 +595,16 @@ def test_the_since_mode_reads_a_file_that_is_not_utf_8_and_a_name_with_a_space(t
     res = _since(root, "base")
     assert (res.returncode, [line.split(" is ")[0] for line in res.stdout.splitlines()], res.stderr) == (
         1, ["error: docs/a b.md:1: OSINT", "error: docs/latin.md:1: RDAP", "acronyms: 2 errors, 0 warnings"], "")
+
+
+def test_the_since_mode_counts_lines_as_git_does_with_a_lone_carriage_return(tmp_path):
+    # Git output read as text turned a lone "\r" into a line break, so the line after it moved.
+    root = planted(tmp_path, {"docs/old.md": "Old.\n"})
+    _commit(root, "base")
+    subprocess.run(["git", "-C", str(root), "branch", "base"], check=True, timeout=60)
+    (root / "docs" / "cr.md").write_bytes(b"One\rtwo.\nThe XQZ thing.\n")
+    gitrepo.stage(root, "docs/cr.md")
+    _commit(root, "branch")
+    res = _since(root, "base")
+    assert [line.split(" is ")[0] for line in res.stdout.splitlines()] == [
+        "error: docs/cr.md:2: XQZ", "acronyms: 1 errors, 0 warnings"], res.stdout + res.stderr
