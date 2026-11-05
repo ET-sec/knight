@@ -28,7 +28,7 @@ import pytest
 
 import fakebackend
 import knightd_fixtures as kf
-from knight import audit, commitsvc, control, intake, knightd, paths, run, scope
+from knight import audit, commitsvc, control, intake, knightd, passkey, paths, run, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -654,13 +654,33 @@ def test_a_scope_whose_signers_leave_out_the_key_file_refuses_a_key_file_continu
     auth = SoftAuthenticator()
     signed = kf.passkey_scope(tmp_path, auth)
     kf.died_holding(signed)
+    # knightd writes no passkey state when it checks the continue's passkey signature.
+    wrote: list[str] = []
+
+    def never(name: str) -> Callable[..., Any]:
+        def write(*args: Any, **kwargs: Any) -> Any:
+            wrote.append(name)
+            pytest.fail(f"knightd called passkey.{name} on a continue")
+        return write
+
+    monkeypatch.setattr(passkey, "note_counter", never("note_counter"))
+    monkeypatch.setattr(passkey, "record_policy", never("record_policy"))
+
+    def passkey_state() -> dict[str, bytes]:
+        home = passkey.home()
+        return {str(p.relative_to(home)): p.read_bytes() for p in sorted(home.iterdir()) if p.is_file()} | {
+            str(p.relative_to(home)): p.read_bytes() for p in sorted((home / "attestation-roots").rglob("*"))
+            if p.is_file()}
+
     with kf.running() as daemon:
         found = kf.signed_continue(signed)
         assert codes(found) == ["signature_refused"]
         assert "needs a passkey signature from a listed approver to continue after a crash" in found["refused"][0]["reason"]
         assert still_held(daemon)
+        before = passkey_state()
         found = kf.signed_continue(signed, passkey_signer=auth.signer())
         assert codes(found) == []
+        assert passkey_state() == before and wrote == []
         (entry,) = [d for d in scheds() if d["op"] == "continue"]
         assert (entry["presence"], entry["signer"], entry["signer_name"]) == ("signed", "webauthn", "laptop")
         assert entry["crash_seq"] == crashes()[0]["seq"]
