@@ -29,6 +29,21 @@ needs_semgrep = pytest.mark.skipif(SEMGREP is None and "CI" not in os.environ,
                                    reason="semgrep not installed; set KNIGHT_SEMGREP or put it on the path")
 
 
+# Each rule by id, with the `paths` it carries, word for word: an exclude, or a narrower include, would take files out of
+# one rule while the scan still passes, so a change to a rule's files moves this table in the same pull request.
+RULE_PATHS = {
+    "knight.subprocess-shell": None,
+    "knight.os-shell": None,
+    "knight.eval-exec": None,
+    "knight.unsafe-load": None,
+    "knight.archive-extract": None,
+    "knight.tls-unverified": {"include": ["/src/", "/scripts/"]},
+    "knight.tempfile-mktemp": None,
+    "knight.subprocess-timeout": {"include": ["/src/knight/"]},
+    "knight.no-container-logs": {"include": ["/src/knight/"]},
+}
+
+
 def rule_ids() -> list[str]:
     return [r["id"] for r in yaml.safe_load(RULES.read_text(encoding="utf-8"))["rules"]]
 
@@ -55,6 +70,14 @@ def test_every_knight_semgrep_rule_has_a_planted_case():
     for rid in ids:
         assert re.search(rf"#\s*ruleid:\s*{re.escape(rid)}\s*$", text, re.M), f"{rid} has no # ruleid: case"
         assert re.search(rf"#\s*ok:\s*{re.escape(rid)}\s*$", text, re.M), f"{rid} has no # ok: case"
+
+
+def test_each_rule_keeps_its_id_and_the_files_it_reads():
+    # Failed before its fix, in a copy whose eval-exec rule gained `paths: exclude: [src/]`: no test read a rule's
+    # paths, so the rule stopped reading src/ and every test passed.
+    rules = yaml.safe_load(RULES.read_text(encoding="utf-8"))["rules"]
+    assert [r["id"] for r in rules] == list(RULE_PATHS)
+    assert {r["id"]: r.get("paths") for r in rules} == RULE_PATHS
 
 
 @needs_semgrep
