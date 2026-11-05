@@ -18,6 +18,12 @@ engagement's OSINT folder whole, keys included, and the shared output and run re
 shared file another chain needs is kept and named as a step by hand; `knight evidence migrate` on the closed
 engagement deletes it later (migrate.py).
 
+The queue rows row takes the engagement's queued and finished rows out of knightd's queue.db, and the sealed call
+documents with them (knightd.purge_closed_engagement): a running knightd is asked on its control socket, so it stays
+the one writer of its queue, and with none running close writes queue.db under the daemon lock. A row a worker holds,
+leased or started, stays and is named as a step by hand; a knightd that does not answer fails this row alone, and
+close run again finishes it.
+
 What close cannot reach is said, never claimed: UNREACHED, the rendered reports, which are the operator's deliverable
 and stay where they are, and the plans an older Knight wrote, which hold the graph a plan read in plaintext
 (a plan sealed since lies in the engagement's folder, which the store row removes whole).
@@ -98,6 +104,16 @@ def _store(engagement: str) -> str | None:
     return None
 
 
+def _queue_rows(engagement: str) -> str | None:
+    """Purge the engagement's rows in queue.db, with the sealed call documents they hold, through knightd's one entry
+    point for close (knightd.purge_closed_engagement): a running knightd is asked on its control socket, and with none
+    running the rows go under the daemon lock. Imported here, so no other command loads knightd. A leased or started
+    row stays and is named in the step returned; a knightd that cannot be reached raises KnightdError."""
+    from knight import knightd
+
+    return knightd.purge_closed_engagement(engagement)
+
+
 def _loot(engagement: str) -> str | None:
     _remove_tree(records.loot_dir(engagement))
     _remove_tree(records.plaintext_loot(engagement))
@@ -172,11 +188,14 @@ def _knight_re(engagement: str) -> str | None:
 
 # What close deletes, in order: the wrapped root first, so nothing on this disk opens what is sealed even when a later
 # row is cut short. Each row takes the engagement and returns the steps left to do by hand, or None. Running a row again
-# is harmless. Slice 2.3 adds its rows (payload store, queue rows, logs).
+# is harmless. The queue rows row takes the engagement's rows out of knightd's queue.db, with their sealed call
+# documents, through a running knightd or under its lock; one that does not answer fails that row alone, and close run
+# again finishes it. knightd's other files (the pause flag, the lane flag, the scheduler journal, run/knightd.log) stay.
 PURGES: tuple[tuple[str, Callable[[str], str | list[str] | None]], ...] = (
     ("wrapped root", _wrapped_root),
     ("writer card", _writer_card),
     ("sealed store", _store),
+    ("queue rows", _queue_rows),
     ("loot store", _loot),
     ("plaintext layout", _plaintext),
     ("knight-re", _knight_re),
@@ -259,10 +278,13 @@ def _mark(engagement: str) -> None:
 
 
 def _purge(engagement: str, out: Outcome) -> Outcome:
+    # Imported here as the queue rows row imports knightd, so only a close loads it.
+    from knight.knightd import KnightdError
+
     for name, purge in PURGES:
         try:
             step = purge(engagement)
-        except (OSError, audit.AuditError, keystore.KeystoreError, records.RecordError) as exc:
+        except (OSError, audit.AuditError, keystore.KeystoreError, records.RecordError, KnightdError) as exc:
             out.failed.append((name, str(exc)))
             continue
         out.purged.append(name)

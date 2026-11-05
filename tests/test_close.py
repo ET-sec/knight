@@ -9,6 +9,7 @@ import contextlib
 import json
 import os
 import secrets
+import time
 import warnings
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,7 +18,11 @@ import pytest
 import sealed
 import yaml
 
-from knight import approval, audit, cli, close, commit, decision, graph, keystore, parse, records, run, scope
+import knightd_fixtures as kf
+import queue_rows
+from knight import (approval, audit, cli, close, commit, commitsvc, decision, graph, keystore, knightd, parse, queuestore,
+                    records, run, scope)
+from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGAGEMENT, OTHER = "lab-001", "lab-002"
@@ -593,3 +598,202 @@ def test_an_entry_that_lands_while_a_close_is_signed_refuses_it(home, tmp_path, 
                           passkey_signer=owner.signer())
         assert out.entry["data"]["head"] == json.loads(out.entry["data"]["statement"])["head"]
         assert out.entry["data"]["head"]["seq"] == landed[0]["seq"]
+
+
+# --- Close purges the engagement's queue rows -----------------------------------
+# Each test below binds or takes knightd's run folder, so it runs under a short home (tests/knightd_fixtures.py), set
+# up as `home` sets up its own.
+
+
+@pytest.fixture
+def short(short_home, monkeypatch):
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    from knight import guard
+
+    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: [])
+    return short_home
+
+
+@pytest.fixture
+def pair(short, tmp_path, keys, idle_daemons):
+    """lab-001 and lab-002 under a short home, each with a sealed scan and its evidence key; neither halted. Their
+    verified scopes, by engagement."""
+    scopes = {}
+    for engagement in (ENGAGEMENT, OTHER):
+        scopes[engagement] = signed(tmp_path, keys, engagement)[1]
+        scanned(engagement, scopes[engagement])
+    records.forget()
+    return scopes
+
+
+def left_queued(engagement: str, states: tuple[str, ...]) -> list[queuestore.Row]:
+    """One submission of `engagement` with a row in each of `states`, as a knightd that died left them, written with
+    no knightd running; the rows, each with its sealed document."""
+    store = queuestore.SqliteQueue(queuestore.queue_path(), writer=True)
+    try:
+        epoch = store.bump_epoch()
+        sub = queuestore.Submission(sub_id=f"sub-{engagement}", engagement=engagement, run_ids=("r1",),
+                                    scope_path="/s.yaml", pub_path="/s.pub", batch_path=None, workers=1, per_target=1,
+                                    client_kind="operator", payload_sha256="0" * 64,
+                                    admitted_at="2026-11-03T00:00:00+00:00")
+        made = []
+        for n in range(len(states)):
+            call_id = secrets.token_hex(16)
+            made.append(queuestore.Row(call_id=call_id, sub_id=sub.sub_id, idx=n, engagement=engagement, run_id="r1",
+                                       lane="scout", tool="nmap", rank=n + 1,
+                                       payload=queue_rows.document(engagement, call_id, {"target": f"h{n}.lab.test"})))
+        assert store.enqueue(sub, made, cap=100) == len(made)
+        for row, state in zip(made, states, strict=True):
+            if state != "queued":
+                assert store.lease(row.call_id, epoch)
+            if state in queuestore.FINAL:
+                assert store.transition(row.call_id, state)
+        assert store.admit_seq(sub.sub_id, 1) is not False
+    finally:
+        store.close()
+    return made
+
+
+def stored(engagement: str) -> list[tuple[str, str]]:
+    """Each row of the engagement as a reader of queue.db sees it: its call id and state."""
+    reader = queuestore.SqliteQueue(queuestore.queue_path())
+    try:
+        return [(r.call_id, r.state) for r in reader.rows(engagement)]
+    finally:
+        reader.close()
+
+
+def queue_bytes() -> bytes:
+    path = queuestore.queue_path()
+    return b"".join((path.parent / n).read_bytes() for n in (path.name, path.name + "-wal", path.name + "-shm")
+                    if (path.parent / n).exists())
+
+
+def paused(engagement: str) -> None:
+    """Pause `engagement` over a running knightd's control socket and wait for its `sched` pause entry, so no later
+    entry of knightd's moves the chain's head under a close."""
+    found = kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": engagement}, kf.control_path(), 10)
+    assert found["refused"] == [] and found["paused"] is True
+    deadline = time.monotonic() + 10
+    while not [e for e in audit.entries(engagement) if e["kind"] == "sched"]:
+        assert time.monotonic() < deadline, "the pause entry never landed"
+        time.sleep(0.01)
+
+
+def admitted(tmp_path, keys, engagement: str, count: int) -> list[str]:
+    """Submit `count` calls of `engagement` to the running knightd, under its signed scope; their call ids."""
+    found = kf.ask(kf.submit((tmp_path / f"{engagement}.yaml", keys[1]), kf.calls(count, engagement),
+                             kf.operator_token()))
+    assert found["refused"] == [] and len(found["admitted"]) == count, found["refused"]
+    return list(found["admitted"])
+
+
+def test_close_purges_the_queue_rows_with_knightd_down(pair, keys):
+    """Failed before its change: close reached none of knightd's files, so the rows and their documents stayed. With
+    no knightd, close takes the daemon lock and purges the closed engagement's queued and finished rows; the leased
+    one stays and is named as a step by hand, and the other engagement's rows stay."""
+    made = left_queued(ENGAGEMENT, ("queued", "done", "leased"))
+    other = left_queued(OTHER, ("queued",))
+    halted(ENGAGEMENT)
+    out = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
+    assert out.failed == [] and "queue rows" in out.purged
+    assert stored(ENGAGEMENT) == [(made[2].call_id, "leased")]
+    assert stored(OTHER) == [(other[0].call_id, "queued")]
+    held = queue_bytes()
+    assert (made[0].payload or b"") not in held and (other[0].payload or b"") in held
+    assert [step for step in out.manual if made[2].call_id in step
+            and "run knight engagement close again once knightd has settled them" in step]
+    # The lock went with the purge.
+    knightd.lock(knightd.run_dir()).release()
+
+
+@pytest.mark.usefixtures("threads_end_with_their_test")
+def test_close_asks_a_running_knightd_to_purge_and_leaves_other_engagements_rows(pair, keys, tmp_path, monkeypatch):
+    """Failed before its change: the rows stayed in the running knightd's queue. While knightd holds the lock close
+    asks it on control.sock, never writing queue.db itself; the closed engagement's rows and their documents go, and
+    the other engagement's stay queued."""
+    def offline(engagement):
+        pytest.fail("close wrote queue.db beside a running knightd")
+
+    monkeypatch.setattr(commitsvc, "purge_offline", offline)
+    with kf.running() as daemon:
+        for engagement in (ENGAGEMENT, OTHER):
+            paused(engagement)
+        mine = admitted(tmp_path, keys, ENGAGEMENT, 3)
+        theirs = admitted(tmp_path, keys, OTHER, 2)
+        documents = [r.payload or b"" for r in daemon.commit.rows(ENGAGEMENT)]
+        assert sorted(r.call_id for r in daemon.commit.rows(ENGAGEMENT)) == sorted(mine) and len(documents) == 3
+        halted(ENGAGEMENT)
+        out = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
+        assert out.failed == [] and "queue rows" in out.purged
+        assert daemon.commit.rows(ENGAGEMENT) == []
+        assert sorted((r.call_id, r.state) for r in daemon.commit.rows(OTHER)) == sorted((i, "queued") for i in theirs)
+        held = queue_bytes()
+        assert not [d for d in documents if d in held]
+        assert daemon.holds.held(ENGAGEMENT)
+
+
+def test_close_with_a_hung_knightd_fails_the_queue_row_and_a_second_close_finishes_it(pair, keys, monkeypatch, capsys):
+    """A knightd that holds its lock and never answers on control.sock fails the queue rows row alone, naming its
+    pid; every other row is purged and the queue rows stay. Once it is gone, close run again purges them."""
+    from knight import intake, tokens
+
+    made = left_queued(ENGAGEMENT, ("queued", "queued"))
+    other = left_queued(OTHER, ("queued",))
+    halted(ENGAGEMENT)
+    monkeypatch.setattr(knightd, "PURGE_SECONDS", 0.5)
+    folder = knightd.run_dir()
+    held = knightd.lock(folder)
+    places = [folder / intake.INTAKE_SOCKET, folder / intake.CONTROL_SOCKET]
+    # Listening and never accepting, with this epoch's operator token written: a knightd that hung.
+    bound = list(zip(intake.bind_sockets(places), places, strict=True))
+    tokens.Tokens(1, folder)
+    try:
+        first = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
+    finally:
+        intake.close_sockets(bound)
+        held.release()
+    assert [name for name, _why in first.failed] == ["queue rows"]
+    why = first.failed[0][1]
+    assert f"pid {os.getpid()}" in why and "stop it, then run knight engagement close again" in why
+    assert first.purged == [name for name, _purge in close.PURGES if name != "queue rows"]
+    assert not records.engagement_dir(ENGAGEMENT).exists()
+    assert sorted(stored(ENGAGEMENT)) == sorted((r.call_id, "queued") for r in made)
+    again = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
+    assert again.again and again.failed == [] and "queue rows" in again.purged
+    assert again.entry["seq"] == first.entry["seq"] and kinds(ENGAGEMENT).count(audit.CLOSED) == 1
+    assert stored(ENGAGEMENT) == [] and stored(OTHER) == [(other[0].call_id, "queued")]
+    assert not [r for r in made if (r.payload or b"") in queue_bytes()]
+
+
+@pytest.mark.usefixtures("threads_end_with_their_test")
+def test_rows_knightd_held_under_the_halt_are_gone_after_close(pair, keys, tmp_path, monkeypatch):
+    """The case the owner asked about. Failed before its change: a running knightd held the halted engagement's
+    queued calls, and after close they stayed queued for good, so knightd never went idle. After close none of them
+    is left, and another engagement's calls run on; no call of the closed engagement ever ran."""
+    ran: list[dict] = []
+
+    def execute(c, *args, **kwargs):
+        ran.append(dict(c))
+        return run.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", execute)
+    with kf.running() as daemon:
+        paused(ENGAGEMENT)
+        admitted(tmp_path, keys, ENGAGEMENT, 3)
+        halted(ENGAGEMENT)
+        deadline = time.monotonic() + 10
+        while daemon.holds.reason(ENGAGEMENT) is None:
+            assert time.monotonic() < deadline, "knightd never held the engagement"
+            time.sleep(0.01)
+        assert [r.state for r in daemon.commit.rows(ENGAGEMENT)] == ["queued"] * 3
+        out = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
+        assert out.failed == [] and "queue rows" in out.purged
+        assert daemon.commit.rows(ENGAGEMENT) == []
+        assert ENGAGEMENT not in daemon.commit.unfinished_engagements()
+        theirs = admitted(tmp_path, keys, OTHER, 2)
+        deadline = time.monotonic() + 30
+        while daemon.commit.counts(OTHER)["done"] < len(theirs):
+            assert time.monotonic() < deadline, "the other engagement's calls never ran"
+            time.sleep(0.01)
+    assert {c["engagement"] for c in ran} == {OTHER} and len(ran) == len(theirs)
