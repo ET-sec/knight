@@ -654,6 +654,27 @@ def test_a_scope_swapped_after_its_summary_is_shown_is_not_signed(lab, keys, cap
     assert not scope.signature_path(lab).exists() and not scope.passkey_path(lab).exists()
 
 
+# The signature written beside the file must verify over the bytes that were checked.
+# Passes on the branch and fails on the mutant without that check: a process that rewrites the private copy before
+# scope.sign reads it gets other bytes signed, while the file the person named, unchanged, passes the read after signing.
+def test_a_private_copy_rewritten_before_it_is_signed_leaves_no_signature(lab, keys, capsys, monkeypatch):
+    real = scope.sign
+
+    def rewrite_copy(path, *args, **kwargs):
+        assert path != lab
+        _with_targets(path, ["203.0.113.0/16"])
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(scope, "sign", rewrite_copy)
+    engagement = str(scope.load(lab)["engagement"])
+    pin, shown = passkey.pinned(engagement), lab.read_text()
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    assert capsys.readouterr().err.startswith(f"refuse: {lab} changed while it was signed")
+    assert not scope.signature_path(lab).exists() and not scope.passkey_path(lab).exists()
+    assert lab.read_text() == shown and passkey.pinned(engagement) == pin
+
+
 def test_a_swap_leaves_a_signature_that_was_there_before(lab, keys, capsys, monkeypatch):
     _sign_out(lab, keys, capsys)
     before = scope.signature_path(lab).read_bytes()
