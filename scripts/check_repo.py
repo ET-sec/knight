@@ -1649,7 +1649,6 @@ def _slice_lines(text: str) -> Iterator[tuple[int, str, str]]:
     """Each line, slice and pull request a stale shape names, a line read with the next so a wrapped comment counts."""
     lines = text.splitlines()
     for i, line in enumerate(lines):
-        line = line.rstrip()
         joined = line + " " + WRAP.sub("", lines[i + 1]) if i + 1 < len(lines) else line
         for m in STALE_SLICE.finditer(joined):
             if m.start() < len(line):

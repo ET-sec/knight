@@ -18,6 +18,7 @@ scripts/acronyms.py, which only a person runs before a pull request, refuses an
 acronym a branch adds that nothing spells out.
 """
 
+import argparse
 import importlib.util
 import os
 import subprocess
@@ -290,6 +291,17 @@ def test_dated_history_and_untracked_files_are_not_read(monkeypatch, tmp_path):
     assert stale(monkeypatch, root) == []
 
 
+def test_check_repo_runs_the_stale_slice_check(tmp_path, capsys):
+    mod = load()
+    # Every other check stands down, so the one error printed is this check's.
+    for name in [n for n in vars(mod) if n.startswith("check_") and n != "check_stale_slices"]:
+        setattr(mod, name, lambda *args, **kwargs: None)
+    mod.ROOT = planted(tmp_path, {"docs/x.md": "Until slice 1.7 a call wrote three entries.\n"})
+    assert mod.run(argparse.Namespace(record_renders=False, strict_freshness=False)) == 1
+    out = capsys.readouterr().out
+    assert out.splitlines()[0].startswith("error: docs/x.md:1: speaks of slice 1.7") and "1 errors, 0 warnings" in out
+
+
 @pytest.mark.parametrize("registry", ["facts: {}\n", 'merged_slices: "1.7"\nfacts: {}\n',
                                       'merged_slices: ["1.7 PR 2"]\nfacts: {}\n', "merged_slices: [1.7]\nfacts: {}\n"],
                          ids=["missing", "not-a-list", "bad-entry", "a-number"])
@@ -339,9 +351,34 @@ def test_an_allowed_or_glossary_acronym_passes():
     glossary = ("Acronyms in this table: virtual machine (VM), security operations center (SOC).\n\n"
                 "| Term | Meaning |\n|---|---|\n| MCP | Model Context Protocol |\n| SPIFFE / SPIRE | Identities |\n")
     assert mod.glossary_terms(glossary) == {"VM", "SOC", "MCP", "SPIFFE", "SPIRE"}
+    # A pipe in a prose line makes no table row, and words in parentheses that spell nothing out explain nothing.
+    assert mod.glossary_terms(glossary + "\nRead a | OSINT | b, or (see RDAP).\n") == {"VM", "SOC", "MCP", "SPIFFE",
+                                                                                   "SPIRE"}
     text = "The SOC reads MCP and SPIRE.\n"
     assert len(scan("docs/x.md", text, {1})[0]) == 3
     assert scan("docs/x.md", text, {1}, set(mod.ALLOWED) | mod.glossary_terms(glossary)) == ([], [])
+
+
+def test_words_in_parentheses_that_spell_nothing_out_explain_nothing():
+    errors, _ = scan("docs/x.md", "The gate asks a server (see RDAP).\n\nThe RDAP server.\n", {3})
+    assert [e.split(" is ")[0] for e in errors] == ["docs/x.md:3: RDAP"]
+
+
+def test_prose_after_a_comment_or_beside_one_is_read():
+    text = "<!--\nOSINT\n-->\nThe RDAP server.\n<!-- note --> An ADR here.\n~~~ TLD notes\nOSINT\n~~~\n"
+    errors, _ = scan("docs/x.md", text, set(range(1, 9)))
+    assert [e.split(" is ")[0] for e in errors] == ["docs/x.md:4: RDAP", "docs/x.md:5: ADR"]
+
+
+def test_a_python_name_and_a_string_are_code_and_a_docstring_is_read_whole():
+    python = ("import numpy as NP\nx = os.SEP\n\n\ndef RDAP(TLD):\n    pass\n\n\nclass ADR:\n    pass\n\n\n"
+              "# NP, SEP, RDAP, TLD and ADR are names here.\n")
+    assert scan("src/x.py", python, set(range(1, 14))) == ([], [])
+    assert scan("src/x.py", 'x = "The OSINT lane."\n', {1}) == ([], [])
+    errors, _ = scan("src/x.py", '"""Lanes.\n\nThe OSINT lane.\n"""\n', {1, 2, 3, 4})
+    assert [e.split(" is ")[0] for e in errors] == ["src/x.py:3: OSINT"]
+    # A file Python cannot parse has no prose this tool can tell apart from code.
+    assert scan("src/x.py", "def (:\n# The OSINT lane.\n", {1, 2}) == ([], [])
 
 
 def test_code_and_lines_the_branch_did_not_add_are_not_read():
@@ -393,9 +430,16 @@ def test_the_since_mode_reads_only_what_the_branch_adds(tmp_path):
     assert res.returncode == 1, res.stdout + res.stderr
     assert [line.split(" is ")[0] for line in res.stdout.splitlines() if line.startswith("error:")] == [
         "error: docs/new.md:1: OSINT"]
-    (root / "docs" / "new.md").write_text("Open source intelligence (OSINT) lanes ask MCP.\n")
+    (root / "docs" / "new.md").write_text("Open source intelligence (OSINT) lanes ask MCP.\nIt is not a bug, it is a rule.\n")
     gitrepo.stage(root, "docs/new.md")
     _commit(root, "spelled out")
     res = _since(root, "base")
-    assert (res.returncode, res.stdout.splitlines()[-1]) == (0, "acronyms: 0 errors, 0 warnings"), res.stdout
-    assert _since(root, "no-such-ref").returncode == 2
+    assert (res.returncode, res.stdout.splitlines()) == (0, [
+        'warning: docs/new.md:2: reads as a "not X, Y" contrast; say what the thing is in a plain sentence',
+        "acronyms: 0 errors, 1 warnings"]), res.stdout
+    res = _since(root, "no-such-ref")
+    assert res.returncode == 2 and "git could not give the diff against no-such-ref" in res.stderr
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    res = subprocess.run([sys.executable, str(REPO / "scripts" / "acronyms.py")], cwd=root, env=env,
+                         capture_output=True, text=True, timeout=60, check=False)
+    assert res.returncode == 2 and "--since" in res.stderr
