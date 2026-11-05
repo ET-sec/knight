@@ -1,15 +1,15 @@
-"""A call's own approval that expires while the call waits in knightd's queue.
+"""A call's own approval that lapses while the call waits in knightd's queue.
 
-Admission reads no approval's expiry: approval feasibility at admission (design section 7, checks 5 and 6,
-`approval_infeasible` and `window_too_short`) is slice 2.3 pull request 2. So a signed call admitted with a valid
-approval can wait past its expiry, under a pause or behind other work (the head of P4 waits up to its cost over P4's
-share plus one full turn of the busy slots), and `run.execute` refuses it when it runs, through `approval.verify`. This
-test pins what that refusal is today: its failure class, and whether a run credential counts it (`failure.counted`).
-LIMITATIONS.md states both.
+Admission refuses a submission whose approved calls cannot start before their approvals expire
+(`approval_infeasible`), but a call admitted in time can still wait past its expiry, under a pause or behind other
+work. The pump withdraws such a call before any worker takes it: one `sched` withdraw entry, the row `refused`
+waiting `approval_expired`, and no `call` entry, so `run.execute` never sees it and no run credential counts it at
+renewal (`credential.refused_since`). This test pins that; it replaces the one that pinned the refusal of class
+`policy` that `run.execute` wrote, and counted, before this commit. LIMITATIONS.md states what is left.
 
-The call runs through the real `run.execute`. The gate is answered allow, as tests/test_run.py does for an approved
-call, and the refusal comes before the gate is asked and before any container, so no Docker is reached. The clock that
-moves is `approval._now`, the one `approval.verify` reads; nothing sleeps for the expiry.
+knightd runs with the real `run.execute` behind a recorder, and the gate is answered allow, as tests/test_run.py does
+for an approved call, so the call would reach no Docker even if it ran. The clock that moves is `approval._now`, the
+one `approval.verify` reads and the pump reads too; nothing sleeps for the expiry.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import approval, audit, failure, run, scope
+from knight import approval, audit, credential, pump, run, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -43,12 +43,23 @@ def operator(verb: str, **more: Any) -> dict[str, Any]:
     return kf.ask({"verb": verb, "token": kf.operator_token(), "engagement": ENG, **more}, kf.control_path())
 
 
-def test_a_call_whose_approval_expires_while_it_waits_in_the_queue_is_refused_policy_and_counted(monkeypatch, tmp_path):
+def test_a_call_whose_approval_lapses_in_the_queue_is_withdrawn_and_never_counted(monkeypatch, tmp_path):
     path, public = kf.signed_scope(tmp_path)
     verified = scope.verify(path, public)
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     dry = run.execute(dict(CALL), verified, public, dry_run=True)
     signed = approval.sign(dict(dry.call), verified["operator"], tmp_path / "op.key", ttl_minutes=5)
+    executed: list[Any] = []
+    real = run.execute
+
+    def execute(*args: Any, **kwargs: Any) -> Any:
+        executed.append(kwargs.get("call_id"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(run, "execute", execute)
+    monkeypatch.setattr(credential, "_ISSUED", [])
+    # A run credential of the call's run, issued before the call lapses, as a batch of that run would hold one.
+    cred = credential.RunCredential(ENG, {"r1"}, lambda: scope.verify(path, public, read_only=True), verified)
     with kf.running() as daemon:
         assert operator("pause")["refused"] == []
         found = kf.ask(kf.submit((path, public), [dict(CALL, approval=signed)], kf.operator_token(), workers=1),
@@ -60,14 +71,22 @@ def test_a_call_whose_approval_expires_while_it_waits_in_the_queue_is_refused_po
         later = approval._now() + timedelta(minutes=6)
         monkeypatch.setattr(approval, "_now", lambda: later)
         assert operator("continue", presence="terminal")["refused"] == []
-        wait_for(lambda: daemon.commit.counts(ENG)["refused"] == 1, what="the call to be refused")
-    refusals = [e["data"] for e in audit.entries(ENG) if e["kind"] == "call" and e["data"].get("status") == "refused"]
-    assert len(refusals) == 1
-    data = refusals[0]
-    assert data["call_id"] == call_id
-    assert any(f"approval expired at {signed['expires']}" in reason for reason in data["reasons"])
-    # As it is today: an expired approval is a policy refusal (decision 0039), and a run credential counts it.
-    assert data["failure_class"] == failure.POLICY
-    assert failure.of(data) == failure.POLICY
-    assert failure.counted(data) is True
-    assert audit.CALL_STARTED not in [e["kind"] for e in audit.entries(ENG)]
+        wait_for(lambda: daemon.commit.counts(ENG)["refused"] == 1, what="the call to be withdrawn")
+        (row,) = daemon.commit.rows(ENG)
+    # No worker took it: run.execute never saw it, and the chain holds no call entry for it.
+    assert executed == []
+    entries = audit.entries(ENG)
+    assert [e for e in entries if e["kind"] == "call"] == []
+    assert (row.call_id, row.state, row.wait_reason, row.payload) == (call_id, "refused", "approval_expired", None)
+    withdraws = [e for e in entries if e["kind"] == "sched" and e["data"].get("op") == "withdraw"]
+    assert [(e["data"]["reason"], e["data"]["count"]) for e in withdraws] == [("approval_expired", 1)]
+    assert not [e for e in entries if isinstance(e.get("data"), dict) and e["data"].get("call_id") == call_id
+                and e["kind"] != "sched"]
+    assert audit.CALL_STARTED not in [e["kind"] for e in entries]
+    # So the run credential counts nothing at its next renewal, and renews.
+    assert credential.refused_since(entries, {"r1"}, cred.issued_seq) == 0
+    assert cred.renew() is True
+    renewals = [e for e in audit.entries(ENG) if e["kind"] == "credential_renew"]
+    assert len(renewals) == 1 and renewals[0]["seq"] > withdraws[0]["seq"]
+    cred.end()
+    assert pump.APPROVAL_EXPIRED == "approval_expired"

@@ -21,14 +21,14 @@ import shutil
 import threading
 import time
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, audit, commitsvc, control, credential, dispatch, failure, keystore, knightd, observe, osint, passkey, paths, pump, queuestore, run, sched, scope
+from knight import admission, approval, audit, commitsvc, control, credential, dispatch, failure, keystore, knightd, observe, osint, passkey, paths, pump, queuestore, run, sched, scope
 from knight import records as knight_records
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
@@ -2550,3 +2550,106 @@ def test_a_document_that_does_not_open_holds_the_engagement_and_runs_nothing(mon
         assert _operator("continue", presence="terminal")["refused"] == []
         wait_for(finished(daemon, 3), what="the three calls to run once the card is back")
     assert sorted(starts.ids()) == sorted(admitted)
+
+
+# --- A call whose approval lapsed in the queue is withdrawn untaken ------------
+
+
+def approved(target: str, expires: datetime, nonce: str) -> dict[str, Any]:
+    """An unranked call carrying its own approval, unsigned, which expires at `expires`: admission reads only the
+    expiry, and the stubbed run.execute verifies nothing."""
+    return {**call(target), "approval": {"nonce": nonce, "expires": expires.strftime(approval.STAMP)}}
+
+
+def sched_ops(op: str) -> list[dict[str, Any]]:
+    return [e["data"] for e in audit.entries(ENG) if e["kind"] == "sched" and e["data"].get("op") == op]
+
+
+def approval_clock(monkeypatch) -> list[datetime]:
+    """The approval clock, `approval._now`, the one approval.verify and the pump read, set a day ahead to the second
+    and moved by the test through the list it returns. Admission reads the wall clock, so an expiry it takes as in time
+    can have lapsed by this one."""
+    at = [datetime.now(UTC).replace(microsecond=0) + timedelta(days=1)]
+    monkeypatch.setattr(approval, "_now", lambda: at[0])
+    return at
+
+
+def test_rows_whose_approval_lapsed_before_take_up_are_withdrawn_in_one_record(monkeypatch, signed):
+    """Failed before its change, as the pump handed every queued row to the scheduler and the lapsed calls ran. Two
+    calls whose approvals lapsed while the engagement was paused, one past its expiry and one inside the margin, are
+    withdrawn in one sched withdraw entry before the batch starts: each row refused waiting approval_expired with its
+    document dropped, and no dispatch entry names either. The calls beside them run."""
+    starts = stub(monkeypatch, Starts())
+    now = approval_clock(monkeypatch)[0]
+    batch = [approved("a.lab.test", now - timedelta(seconds=1), "n-a"), call("b.lab.test"),
+             approved("c.lab.test", now + timedelta(seconds=30), "n-c"),
+             approved("d.lab.test", now + timedelta(hours=1), "n-d")]
+    with kf.running() as daemon:
+        assert _operator("pause")["refused"] == []
+        admitted = submitted(signed, batch, workers=1)["admitted"]
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(finished(daemon, 4), what="the submission to finish")
+        wait_for(lambda: daemon.pump.running is None, what="the batch to end")
+    lapsed, ran = [admitted[0], admitted[2]], [admitted[1], admitted[3]]
+    assert starts.ids() == ran
+    rows = by_id(stored())
+    assert [(rows[i].state, rows[i].wait_reason, rows[i].payload) for i in lapsed] == [
+        ("refused", pump.APPROVAL_EXPIRED, None)] * 2
+    assert [rows[i].state for i in ran] == ["done"] * 2
+    assert [(d["reason"], d["count"]) for d in sched_ops("withdraw")] == [("approval_expired", 2)]
+    assert [d["call_id"] for d in sched_ops("dispatch")] == ran
+
+
+def test_an_assignment_whose_approval_lapsed_is_withdrawn_and_frees_its_slot(monkeypatch, signed):
+    """Failed before its change, as a call the scheduler assigned after its approval lapsed was leased and run. One
+    worker runs a first call while the approval clock passes the expiry of the two calls behind it. The scheduler then
+    assigns the first of them: the pump withdraws both in one record and hands neither to a worker, the slot each
+    assignment took is freed, and the last call runs. The second, withdrawn before the scheduler assigned it, is only
+    freed."""
+    starts = stub(monkeypatch, Starts(blocked=("first.lab.test",)))
+    at = approval_clock(monkeypatch)
+    now = at[0]
+    batch = [call("first.lab.test"), approved("a.lab.test", now + timedelta(hours=1), "n-a"),
+             approved("b.lab.test", now + timedelta(hours=1), "n-b"), call("last.lab.test")]
+    with kf.running() as daemon:
+        admitted = submitted(signed, batch, workers=1)["admitted"]
+        wait_for(lambda: starts.in_flight() == [admitted[0]], what="the first call to start")
+        # The approvals lapse while the first call runs, once the batch has handed every row to the scheduler.
+        at[0] = now + timedelta(hours=2)
+        starts.release.set()
+        wait_for(finished(daemon, 4), what="the submission to finish")
+        wait_for(lambda: daemon.pump.running is None, what="the batch to end")
+        assert daemon.pump.sched.snapshot().running == ()
+        assert daemon.holds.reason(ENG) is None
+    assert starts.ids() == [admitted[0], admitted[3]]
+    rows = by_id(stored())
+    assert [(rows[i].state, rows[i].wait_reason, rows[i].payload) for i in admitted[1:3]] == [
+        ("refused", pump.APPROVAL_EXPIRED, None)] * 2
+    assert [rows[i].state for i in (admitted[0], admitted[3])] == ["done"] * 2
+    withdraws = [e for e in audit.entries(ENG) if e["kind"] == "sched" and e["data"].get("op") == "withdraw"]
+    assert [(e["data"]["reason"], e["data"]["count"]) for e in withdraws] == [("approval_expired", 2)]
+    # The scheduler assigned each call in turn; the withdraw came after the first lapsed assignment and before the
+    # second, which was only freed.
+    dispatched = [e for e in audit.entries(ENG) if e["kind"] == "sched" and e["data"].get("op") == "dispatch"]
+    assert [e["data"]["call_id"] for e in dispatched] == admitted
+    assert dispatched[1]["seq"] < withdraws[0]["seq"] < dispatched[2]["seq"]
+
+
+def test_a_call_with_more_than_the_margin_left_runs(monkeypatch, signed):
+    """A call whose approval has a second more than admission's margin left when its batch takes it up runs as
+    today, and so does one with the margin exactly; one with a second less is withdrawn (which failed before the
+    change, as it ran)."""
+    starts = stub(monkeypatch, Starts())
+    now = approval_clock(monkeypatch)[0]
+    margin = admission.APPROVAL_MARGIN_SECONDS
+    batch = [approved(f"m{n}.lab.test", now + timedelta(seconds=margin + extra), f"n-{n}")
+             for n, extra in enumerate((1, 0, -1))]
+    with kf.running() as daemon:
+        admitted = submitted(signed, batch, workers=1)["admitted"]
+        wait_for(finished(daemon, 3), what="the submission to finish")
+        wait_for(lambda: daemon.pump.running is None, what="the batch to end")
+    assert starts.ids() == admitted[:2]
+    rows = by_id(stored())
+    assert [(rows[i].state, rows[i].wait_reason) for i in admitted] == [
+        ("done", None), ("done", None), ("refused", pump.APPROVAL_EXPIRED)]
+    assert [(d["reason"], d["count"]) for d in sched_ops("withdraw")] == [("approval_expired", 1)]

@@ -102,6 +102,17 @@ itself writes none of it. A card that cannot be read, or a document that does no
 engagement `payload_unreadable`, names the call id in run/knightd.log and runs nothing of the batch, every row left
 queued and sealed.
 
+A call whose approval lapsed while it waited is withdrawn before any worker takes it. A row has lapsed (`lapsed`) when
+admission stored an expiry on it and `approval._now()`, the clock approval.verify reads, plus admission's
+`APPROVAL_MARGIN_SECONDS` is past that expiry. Before a batch starts, the pump withdraws its lapsed rows in one request
+to the commit service (`withdraw`, reason `approval_expired`), which writes one `sched` withdraw entry and moves each
+row to `refused` waiting `approval_expired`, dropping its document, and leaves them out of the batch. `pick` does the
+same for an assignment whose approval lapsed in the scheduler: it withdraws that call and every other call of the
+batch no worker was handed whose approval has lapsed, in one request, frees the assignment's slot (`finished`) and
+picks again; a call withdrawn so and assigned later is only freed. A withdrawn call is never leased and no `call`
+entry is written for it, so no run credential counts it at renewal (credential.refused_since). A call handed out
+with at least the margin left runs, and run.execute checks its approval as under knight run --calls.
+
 These holds live in memory and are named in run/knightd.log; knight status, which reads only files, does not show
 them. Continue lets them go as it lets a pause go.
 
@@ -130,11 +141,12 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import (admission, audit, authorize, batch, commitsvc, control, dispatch, failure, observe, osint, queuestore,
-                    records, run, sched, scope)
+from knight import (admission, approval, audit, authorize, batch, commitsvc, control, dispatch, failure, observe, osint,
+                    queuestore, records, run, sched, scope)
 from knight.output import terminal as t
 from knight.queuestore import Row, Submission
 
@@ -157,6 +169,18 @@ INJECTION_SUSPECTED = "injection_suspected"
 SCHED_UNWRITTEN = "sched_unwritten"
 # A queued call document did not open under the engagement's payload key, or the card was not there to open it.
 PAYLOAD_UNREADABLE = "payload_unreadable"
+# Why a call whose approval lapsed while it waited is withdrawn (`lapsed`): its row's wait_reason, and the reason of
+# the one sched withdraw entry.
+APPROVAL_EXPIRED = "approval_expired"
+
+
+def lapsed(row: Row, now: datetime) -> bool:
+    """Whether the approval `row` waits under has lapsed: its expiry is set and `now` plus admission's margin
+    (admission.APPROVAL_MARGIN_SECONDS) is past it. An expiry that does not read as a time counts as lapsed."""
+    if row.approval_expires is None:
+        return False
+    at = admission.expiry_time(row.approval_expires)
+    return at is None or now + timedelta(seconds=admission.APPROVAL_MARGIN_SECONDS) > at
 
 
 class PumpError(Exception):
@@ -403,6 +427,20 @@ class Pump:
             return
         verified, batch_doc, prover = found
         scope_path, pub = Path(sub.scope_path), Path(sub.pub_path)
+        # A call whose approval lapsed while it waited is withdrawn in one record and left out of the batch, so no
+        # worker leases it and no run credential counts it.
+        now = approval._now()
+        stale = {r.call_id for r in rows if lapsed(r, now)}
+        if stale:
+            try:
+                self.commit.withdraw(sub.engagement, [r.call_id for r in rows if r.call_id in stale], APPROVAL_EXPIRED)
+            except Exception as exc:  # noqa: BLE001 - nothing of the batch starts; its rows stay as the queue holds them
+                self._hold(sub, SETUP_FAILED, f"submission {sub.sub_id} cannot start: its calls whose approval lapsed "
+                           f"could not be withdrawn ({exc})")
+                return
+            rows = [r for r in rows if r.call_id not in stale]
+            if not rows:
+                return
         opened = self._open(sub, rows)
         if opened is None:
             return
@@ -419,6 +457,8 @@ class Pump:
         # The calls the scheduler handed to this batch's workers, and those whose slot this batch has freed since.
         handed: set[int] = set()
         freed: set[int] = set()
+        # The calls this batch withdrew once their approval lapsed in the scheduler, never handed to a worker.
+        withdrawn: set[int] = set()
         # The scheduler records why each call waits from here on, starting from rows that name no reason.
         self.commit.wait(sub.sub_id, None)
         try:
@@ -474,6 +514,33 @@ class Pump:
                     return False
             return not self._stop.is_set()
 
+        def withdrew(n: int) -> bool:
+            """Hand assignment `n` to its worker, or, when its approval has lapsed, withdraw it and every other call
+            of the batch no worker was handed whose approval has lapsed too, in one record, and free its slot. A call
+            withdrawn earlier is only freed. True when `n` is not handed out."""
+            now = approval._now()
+            with lock:
+                if n in withdrawn:
+                    stale: list[int] = []
+                elif lapsed(rows[n], now):
+                    stale = [m for m in range(len(rows))
+                             if m not in handed and m not in withdrawn and lapsed(rows[m], now)]
+                    withdrawn.update(stale)
+                else:
+                    handed.add(n)
+                    return False
+            if stale:
+                try:
+                    self.commit.withdraw(sub.engagement, [ids[m] for m in stale], APPROVAL_EXPIRED)
+                except Exception as exc:
+                    with lock:
+                        failed.append(f"the calls whose approval lapsed could not be withdrawn: {exc}")
+                    # Never leased, so it stays queued; the batch ends held dispatch_failed.
+                    self.sched.gave_back(ids[n])
+                    raise
+            self.sched.finished(ids[n])
+            return True
+
         def pick() -> int | None:
             while True:
                 self.sync_held()
@@ -483,8 +550,8 @@ class Pump:
                     return None
                 if n is not None:
                     if not give_up():
-                        with lock:
-                            handed.add(n)
+                        if withdrew(n):
+                            continue
                         return n
                     # Assigned as a hold, a stop or a worker's death landed: it goes back to its place, never leased,
                     # and stays queued.
