@@ -1,6 +1,10 @@
 version: 2
 # Every update waits out a 7-day cooldown and arrives as a pull request that the
 # lab tests in CI and a human reviews. Nothing merges itself (docs/tool-freshness.md).
+# Each entry puts all its updates in one group, `all`, so it opens at most one
+# pull request a week: one for the nine docker folders together, and one for each
+# other entry. The grouping saves GitHub Actions minutes, since each pull request
+# runs CI.
 # The image pins inside profiles/*.yaml are not a format Dependabot reads; the
 # daily tool-freshness workflow covers them.
 updates:
@@ -8,39 +12,47 @@ updates:
     directory: /
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   - package-ecosystem: pip
     directory: /scripts
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # requirements-dev.txt, compiled from pyproject.toml with hashes.
   - package-ecosystem: pip
     directory: /
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # The crawler's lock file, compiled from requirements.in with hashes (crawler/README.md).
   - package-ecosystem: pip
     directory: /crawler
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # naabu is built from source against this module file (naabu/Dockerfile).
   - package-ecosystem: gomod
     directory: /naabu
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # The in-image wrapper's module (wrapper/README.md). It lists no requirement today, so this entry proposes
   # nothing until one is added, and check_repo.py fails a requirement there.
   - package-ecosystem: gomod
     directory: /wrapper
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   - package-ecosystem: npm
     directory: /
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   - package-ecosystem: docker-compose
     directory: /lab
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # One line per folder with a Dockerfile. scripts/check_repo.py fails when a
   # folder with a Dockerfile or Containerfile is missing here, so a new build
   # folder cannot be forgotten.
@@ -57,3 +69,4 @@ updates:
       - /zap
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
