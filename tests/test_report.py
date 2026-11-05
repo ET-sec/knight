@@ -1075,6 +1075,42 @@ def test_the_tripwire_refuses_each_way_into_a_watched_folder(tmp_path, monkeypat
     assert sorted(os.listdir(watched)) == ["f"] and (other / "g").read_text() == "kept\n"
 
 
+def _conftest_fixture(request, name):
+    """The function behind one of tests/conftest.py's fixtures, to drive by hand."""
+    return request._fixturemanager.getfixturedefs(name, request.node)[-1].func
+
+
+def test_conftest_arms_the_tripwire_around_every_test_and_its_fixtures(request):
+    # This test asks for no tripwire of its own. tests/conftest.py arms one first, before monkeypatch and every
+    # other fixture, so it spans their teardowns, and checks the seams before monkeypatch undoes them.
+    names = request.fixturenames
+    first = [n for n in names if (request._fixturemanager.getfixturedefs(n, request.node) or [None])[-1] is not None
+             and request._fixturemanager.getfixturedefs(n, request.node)[-1].scope == "function"][0]
+    assert first == "_armed_tripwire"
+    assert "_seams_stand" in names
+    assert realknight._armed[0][0] == realknight.REAL_ROOTS
+
+
+def test_conftests_tripwire_fails_its_test_after_a_refused_operation(request):
+    tripwire = _conftest_fixture(request, "_armed_tripwire")(request)
+    before = list(realknight._armed)
+    next(tripwire)
+    assert len(realknight._armed) == len(before) + 1 and realknight._armed[-1][0] == realknight.REAL_ROOTS
+    realknight._armed[-1][1].append("open /etc/knight/anchor.toml")
+    with pytest.raises(AssertionError, match="reached this machine's real Knight state"):
+        next(tripwire)
+    assert realknight._armed == before
+
+
+def test_conftests_seam_check_fails_a_test_that_ends_with_a_seam_lost(request, monkeypatch):
+    seams = _conftest_fixture(request, "_seams_stand")(None, None, request)
+    next(seams)
+    with monkeypatch.context() as m:
+        m.delenv("KNIGHT_HOME")
+        with pytest.raises(AssertionError, match="lost its isolation: KNIGHT_HOME is unset"):
+            next(seams)
+
+
 def test_the_innermost_tripwire_decides(tmp_path):
     outer, inner = tmp_path / "outer", tmp_path / "inner"
     for folder in (outer, inner):

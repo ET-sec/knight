@@ -137,14 +137,26 @@ def watching(roots: tuple[str, ...]) -> Iterator[list[str]]:
 
 
 @contextmanager
-def armed(roots: tuple[str, ...]) -> Iterator[None]:
+def untouched(roots: tuple[str, ...]) -> Iterator[None]:
     """`watching`, failing with AssertionError when the block ends after any refused operation, even one the code
-    under test caught, or ends with the private home or the anchor seam lost."""
+    under test caught."""
     with watching(roots) as hits:
         yield
     assert hits == [], f"the test reached this machine's real Knight state: {hits}"
+
+
+def check_seams(roots: tuple[str, ...]) -> None:
+    """Fail with AssertionError when the private home or the anchor seam is lost."""
     lost = lost_seams(roots)
     assert lost == [], f"the test lost its isolation: {'; '.join(lost)}"
+
+
+@contextmanager
+def armed(roots: tuple[str, ...]) -> Iterator[None]:
+    """`untouched`, and `check_seams` when the block ends."""
+    with untouched(roots):
+        yield
+    check_seams(roots)
 
 
 @pytest.fixture

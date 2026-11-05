@@ -96,6 +96,22 @@ in the test's own process and a run record says `parser_sandbox: none`. A
 test of the sandbox itself, or of a call parsed in it, asks for
 `real_sandbox`.
 
+No test reaches this machine's real Knight state. `_armed_tripwire`
+arms tests/realknight.py's audit hook around every test: it asks for no other
+fixture and its name sorts first, and pytest sets up one conftest's autouse
+fixtures of a scope in name order, so it is set up before monkeypatch and
+every other function fixture and torn down after them. An open, a listing, a
+write, a move or a remove under /etc/knight or a real home's .knight, a
+sqlite3 connect or an AF_UNIX socket there, is refused before it happens and
+fails the test. `_seams_stand` tears down before monkeypatch undoes the seams,
+and fails a test that ends with KNIGHT_HOME unset or under a watched folder,
+or with the anchor back at its real path. `_no_admin_file` points
+`passkey.admin_path` at a file in the test's private home that does not
+exist, so no test checks for or reads /etc/knight/knight.toml;
+REAL_ADMIN_PATH is the real function, for its own test. tests/test_anchor_real.py
+under KNIGHT_REAL_ANCHOR_TESTS=1 reads the real anchor on purpose, so the
+tripwire and the seam check stand aside for it.
+
 In CI each unit test shard sets KNIGHT_SHARD_COUNT=1, and tests/shardcount.py, which `pytest_configure` below
 registers, then counts the tests the shard ran and times each module; without it nothing is registered.
 """
@@ -111,11 +127,12 @@ from pathlib import Path
 
 import pytest
 
-from knight import anchor, audit, container, daemons, doh, guard, keystore, mode, opa, providers, records
+from knight import anchor, audit, container, daemons, doh, guard, keystore, mode, opa, passkey, providers, records
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inprocess_sandbox  # noqa: E402
 import livelab  # noqa: E402
+import realknight  # noqa: E402
 import shardcount  # noqa: E402
 
 from knight import sandbox  # noqa: E402
@@ -133,6 +150,7 @@ REAL_HTTPS = doh.https
 REAL_HTTPS_AT = doh.https_at
 REAL_OPA_PATH = opa.path
 REAL_SANDBOX_BACKEND = sandbox.backend
+REAL_ADMIN_PATH = passkey.admin_path
 TEST_DAEMON = daemons.Daemon("test", "unix:///knight-test/docker.sock")
 # What the test daemon says about itself: rootful, as Docker Desktop is, so exploit and capture class work is refused on it.
 TEST_IDENTITY = {"name": TEST_DAEMON.name, "host": TEST_DAEMON.host, "id": "test-daemon", "rootless": False, "version": "28.5.1"}
@@ -205,6 +223,30 @@ def real_anchor_test(node) -> bool:
     Only CI's policy job sets the switch, after it installs an anchor with the runner's sudo (step 3B/3).
     """
     return os.environ.get(REAL_ANCHOR) == "1" and node.path.name == "test_anchor_real.py"
+
+
+@pytest.fixture(autouse=True)
+def _armed_tripwire(request):
+    """The outermost function fixture: the name sorts first and it asks for no other fixture (docstring above)."""
+    if real_anchor_test(request.node):
+        yield
+        return
+    with realknight.untouched(realknight.REAL_ROOTS):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _seams_stand(_private_knight_home, _no_anchor, request):
+    """Set up after the private home and the anchor seams, so it tears down before monkeypatch undoes them."""
+    yield
+    if not real_anchor_test(request.node):
+        realknight.check_seams(realknight.REAL_ROOTS)
+
+
+@pytest.fixture(autouse=True)
+def _no_admin_file(_private_knight_home, monkeypatch):
+    admin = Path(os.environ["KNIGHT_HOME"]) / "admin" / "knight.toml"
+    monkeypatch.setattr(passkey, "admin_path", lambda: admin)
 
 
 @pytest.fixture(autouse=True)

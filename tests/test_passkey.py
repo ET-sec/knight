@@ -3,11 +3,13 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+import conftest
 from knight import passkey
 from softauth import SoftAuthenticator, cbor, certificate, client_data
 
@@ -1011,7 +1013,14 @@ def test_an_administrator_file_anyone_can_write_is_refused(tmp_path, monkeypatch
 
 
 def test_the_admin_path_default():
-    assert str(passkey.admin_path()) == "/etc/knight/knight.toml"
+    assert str(conftest.REAL_ADMIN_PATH()) == "/etc/knight/knight.toml"
+
+
+def test_no_test_reads_the_administrators_file():
+    # tests/conftest.py points the administrator's file into the test's private home, where none exists, so no test
+    # checks for or reads this machine's /etc/knight/knight.toml.
+    assert passkey.admin_path() == Path(os.environ["KNIGHT_HOME"]) / "admin" / "knight.toml"
+    assert not passkey.admin_path().exists()
 
 
 def test_scope_problems_for_admin_approvers_and_duplicate_names(approver):
