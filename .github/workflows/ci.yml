@@ -570,7 +570,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git init -q
-          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY}" "+${GITHUB_SHA}"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY:?}" "+${GITHUB_SHA:?}"
           git checkout -q --detach FETCH_HEAD
       - name: The runner's python3 is the Python scripts/requirements.txt is hashed for
         run: |

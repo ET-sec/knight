@@ -43,7 +43,7 @@ RUN = f"{ZIZMOR} --no-config --no-ignores --collect=all --strict-collection .git
 # The job's run lines, word for word, so a change to the template in scripts/check_repo.py alone is caught here.
 FETCH = ("git init -q\n"
          "git -c http.extraheader=\"AUTHORIZATION: basic $(printf 'x-access-token:%s' \"$GH_TOKEN\" | base64 | tr -d"
-         " '\\n')\" fetch -q --no-tags --depth=1 \"https://github.com/${GITHUB_REPOSITORY}\" \"+${GITHUB_SHA}\"\n"
+         " '\\n')\" fetch -q --no-tags --depth=1 \"https://github.com/${GITHUB_REPOSITORY:?}\" \"+${GITHUB_SHA:?}\"\n"
          "git checkout -q --detach FETCH_HEAD\n")
 PYTHON_CHECK = ("want=\"$(sed -n 's/^# Hashed for Python \\([0-9]*\\.[0-9]*\\) .*/\\1/p' scripts/requirements.txt)\"\n"
                 "have=\"$(python3 -c 'import sys; print(\"%d.%d\" % sys.version_info[:2])')\"\n"
@@ -302,7 +302,7 @@ def origin(tmp_path):
     served = tmp_path / "served.git"
     _git(tmp_path, env, "clone", "-q", "--mirror", str(work), str(served))
     _git(served, env, "config", "uploadpack.allowReachableSHA1InWant", "true")
-    (tmp_path / "gitconfig").write_text(f'[url "file://{served}"]\n\tinsteadOf = https://github.com/owner/repo\n')
+    (tmp_path / "gitconfig").write_text(f'[url "file://{served}"]\n\tinsteadOf = https://github.com/owner/repo\n\tinsteadOf = https://github.com/\n')
     real = shutil.which("git")
     (tmp_path / "bin").mkdir()
     (tmp_path / "bin/git").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "{tmp_path}/argv.log"\nexec "{real}" "$@"\n')
@@ -347,6 +347,28 @@ def test_the_fetch_step_checks_out_the_commit_ci_runs_on(origin, event, sha):
             assert FAKE_TOKEN.encode() not in data and encoded.encode() not in data, path
     assert "extraheader" not in _git(ws, env, "config", "--list", "--show-origin")
 
+
+@pytest.mark.parametrize("name, value", [("GITHUB_SHA", None), ("GITHUB_SHA", ""), ("GITHUB_REPOSITORY", None),
+                                         ("GITHUB_REPOSITORY", "")],
+                         ids=["sha-unset", "sha-empty", "repository-unset", "repository-empty"])
+def test_the_fetch_step_fails_without_a_commit_or_repository_to_fetch(origin, name, value):
+    # With GITHUB_SHA empty the refspec is a bare +, which fetches the remote's HEAD and exits 0, so main would be
+    # audited in place of the commit under test; with GITHUB_REPOSITORY empty the URL names no repository. The served
+    # repository answers for https://github.com/ too, so only the step's own check stops either fetch.
+    step = yaml.safe_load((REPO / CI).read_text())["jobs"][AUDIT]["steps"][0]
+    ws = origin["root"] / "workspace"
+    ws.mkdir()
+    env = {**origin["env"], "GH_TOKEN": FAKE_TOKEN, "GITHUB_REPOSITORY": "owner/repo", "GITHUB_SHA": origin["merge"]}
+    if value is None:
+        env.pop(name)
+    else:
+        env[name] = value
+    ran = _run_step(step["run"], ws, env)
+    assert ran.returncode != 0, ran.stdout + ran.stderr
+    head = subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=ws, env=env, capture_output=True,
+                          text=True, check=False)
+    assert head.returncode != 0 and origin["main"] not in head.stdout
+    assert not (ws / ".git/FETCH_HEAD").exists()
 
 def _python_check(tmp_path: Path, version: str | None, header: bool = True) -> subprocess.CompletedProcess:
     """The python3 check step, with a python3 on the path that reports `version`, or fails when it is None."""
