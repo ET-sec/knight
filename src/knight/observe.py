@@ -20,6 +20,16 @@ line on standard error and never reaches the caller, so observing a call never f
 knightd's own (scripts/check_repo.py `KNIGHTD_MODULES`): it never writes the chain or the queue, and it runs no
 command and opens no socket. LIMITATIONS.md says what the record leaves open: one label so far, no stage, and
 files any same-user code can forge, which can only mislead knight status.
+
+The pump's record, `$KNIGHT_HOME/run/pump.json` (`PUMP_FILE`), says that knightd's pump thread stopped on an
+exception, so knight status does not read a knightd that takes up no more submissions as one that runs them. The pump
+writes it once as its loop leaves by an exception (`pump_stopped`), never on a stop, in the same way as the in-flight
+files: volatile, owner-only, through a temp file of a name nobody can predict. It holds exactly `PUMP_KEYS`: `v` (1),
+a reason from the fixed vocabulary `PUMP_REASONS`, which names the kind of exception and never its text, and the pid
+and start time of the knightd that wrote it. knightd removes it once it holds the lock as it starts, and under the
+lock as it closes (`clear_pump`). `read_pump` gives it back, checked, to knight status, which names it the running
+knightd's only when its pid and start time are the lock holder's, and stale otherwise. Same-user code can forge it as
+it can an in-flight file, which can only mislead knight status.
 """
 
 from __future__ import annotations
@@ -48,6 +58,11 @@ MAX_BYTES = 4096
 CALL_ID = re.compile(r"[0-9a-f]{32}")
 OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 KEYS = ("v", "call_id", "engagement", "label", "since", "pid", "started")
+# The record the pump leaves in the run folder when its loop stops on an exception, and why it may say it stopped:
+# the kind of exception, by its class, never its text.
+PUMP_FILE = "pump.json"
+PUMP_REASONS = ("runtime_error", "memory_error", "os_error", "exception")
+PUMP_KEYS = ("v", "reason", "pid", "started")
 
 # Wall-clock seconds for `since`; a test may replace it.
 clock: Callable[[], float] = time.time
@@ -273,3 +288,65 @@ def _valid(record: object, call_id: str) -> bool:
             and _number(record["since"])
             and type(record["pid"]) is int and record["pid"] > 0
             and (started is None or _number(started)))
+
+
+def _pump_path() -> Path:
+    return paths.home() / "run" / PUMP_FILE
+
+
+def pump_stopped(reason: str) -> None:
+    """Write the pump's record that its loop stopped for `reason`, with this process's pid and STARTED, in place of
+    any record there. A write that fails is one `knightd: warning:` line and never raises.
+
+    ObserveError, before anything is written, when `reason` is not in PUMP_REASONS.
+    """
+    if type(reason) is not str or reason not in PUMP_REASONS:
+        raise ObserveError("the reason is not in observe.PUMP_REASONS, the fixed vocabulary of why the pump stopped")
+    record = {"v": VERSION, "reason": reason, "pid": os.getpid(), "started": STARTED}
+    try:
+        paths.replace_volatile(paths.private_dir(_pump_path().parent) / PUMP_FILE,
+                               json.dumps(record, sort_keys=True).encode("ascii"))
+    except (OSError, anchor.AnchorError) as exc:
+        cause = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
+        why = f"the record that the pump stopped could not be written ({cause}); knight status cannot name the stopped pump"
+        print(f"knightd: warning: {t(why)}", file=sys.stderr)
+
+
+def clear_pump() -> None:
+    """Remove the pump's record, if one is there. knightd calls it under its lock, as it starts and as it closes, so
+    it never removes a later knightd's record. A remove that fails is passed over: status names a record another
+    process left stale."""
+    try:
+        os.unlink(_pump_path())
+    except (OSError, anchor.AnchorError):
+        pass
+
+
+def read_pump() -> dict[str, Any] | None:
+    """The pump's record (`pump_stopped`), or None when there is none or it fails a check: a regular file of this user
+    of at most MAX_BYTES, opened with no link followed and no wait on a first-in, first-out pipe, holding a JSON object
+    with exactly PUMP_KEYS, `v` 1, a reason in PUMP_REASONS, a pid and a finite start time or none. Never raises."""
+    try:
+        fd = os.open(_pump_path(), OPEN_FLAGS)
+    except Exception:  # noqa: BLE001 - a record that cannot be had is no record
+        return None
+    try:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid() or found.st_size > MAX_BYTES:
+            return None
+        raw = os.read(fd, MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        record = json.loads(raw.decode("utf-8")) if len(raw) <= MAX_BYTES else None
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(record, dict) or sorted(record) != sorted(PUMP_KEYS):
+        return None
+    reason, pid, started = record["reason"], record["pid"], record["started"]
+    if (type(record["v"]) is not int or record["v"] != VERSION or type(reason) is not str or reason not in PUMP_REASONS
+            or type(pid) is not int or pid <= 0 or not (started is None or _number(started))):
+        return None
+    return record

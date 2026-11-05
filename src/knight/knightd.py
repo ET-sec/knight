@@ -10,6 +10,9 @@ What this module holds:
 - The in-flight files (observe.py), `run/inflight`: once the lock is held, every file a knightd before it left there
   is removed (`observe.sweep`), and `observe.STARTED` takes this process's start time, which each record the pump's
   workers write names beside the pid.
+- The pump's record, `run/pump.json` (observe.py), which the pump writes when its loop stops on an exception: removed
+  once the lock is held, before the pump starts, and again under the lock as knightd closes or a start fails, so
+  knight status names a stopped pump of the running knightd and reads any other record as stale.
 - Its sockets (intake.py): `run/knightd.sock`, where calls are submitted, and `run/control.sock`, where an
   engagement is paused and continued, and a closed one's queue rows are purged (control.py). Both are bound owner-only on the main thread once the lock is held
   and before any thread starts, and each is served on threads of its own.
@@ -407,9 +410,9 @@ class Daemon:
 
     def close(self) -> None:
         """Stop the pump, which lets each running call finish and be recorded, stop taking connections on either
-        socket, let each open one end and close the sockets, stop the commit service, take the token file and the
-        switch's record (deadman.clear_state) away, then let the lock go. The stop event is set first, so no
-        submission is taken from here on. The dead man's switch stops before all of it and sends nothing more, so a
+        socket, let each open one end and close the sockets, stop the commit service, take the token file, the pump's
+        record of a stop (observe.clear_pump) and the switch's record (deadman.clear_state) away, then let the lock
+        go. The stop event is set first, so no submission is taken from here on. The dead man's switch stops before all of it and sends nothing more, so a
         stop with calls still queued sends no end ping, and its record says `deadman.STOPPING` from then on, so
         status never shows it on while the pump finishes. A send already in flight is waited for only after the lock
         is let go, at most TIMEOUT_SECONDS, so a receiver that hangs never holds the shutdown."""
@@ -442,6 +445,7 @@ class Daemon:
                         self.tokens.forget()
                     finally:
                         # Under the lock still, so no later knightd's record is removed.
+                        observe.clear_pump()
                         deadman.clear_state(self.held.path.parent)
         finally:
             self.held.release()
@@ -736,6 +740,8 @@ def start(stop: Stop | None = None) -> Daemon:
         # Once the lock is held, so a knightd refused it leaves the running one's files: the in-flight files a dead
         # knightd left are its own no longer, and each record this one writes names its start time.
         observe.sweep()
+        # The record of a stopped pump a knightd before this one left; this one's pump has not started yet.
+        observe.clear_pump()
         observe.STARTED = process_started(os.getpid())
         # The receiver comes from alerts.toml alone, read with the pinned bundle before any socket or thread, so a
         # file that cannot be read turns the switch off and never holds a started service.
@@ -786,7 +792,10 @@ def start(stop: Stop | None = None) -> Daemon:
             if held_tokens is not None:
                 held_tokens.forget()
         finally:
-            held.release()
+            try:
+                observe.clear_pump()
+            finally:
+                held.release()
         raise
     return Daemon(held, commit, stop, held_tokens, server, steer, runner, watch=watch)
 

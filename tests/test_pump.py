@@ -2913,3 +2913,47 @@ def test_batches_of_a_held_engagement_keep_no_other_engagements_submission_waiti
     assert runner.next() is None
     holds.hold(ENG, "paused")
     assert runner.next() == other
+
+
+# --- A pump that stops on an exception leaves a record for knight status -------------------------
+
+
+@pytest.mark.parametrize(("raised", "reason"), [(RuntimeError, "runtime_error"), (MemoryError, "memory_error"),
+                                                (OSError, "os_error"), (KeyError, "exception")])
+def test_a_pump_whose_loop_raises_writes_one_stopped_record_naming_its_reason_and_no_text_of_the_error(
+        monkeypatch, capsys, raised, reason):
+    """Failed before its change: a pump whose `_serve` left by an exception ended its thread and wrote nothing, so
+    knight status, which reads only files, still read knightd as running. Now it writes run/pump.json, owner-only,
+    with a reason from observe.PUMP_REASONS and this process's pid and start time, and never the error's own text."""
+    monkeypatch.setattr(observe, "STARTED", 1234.25)
+    died: list[BaseException | None] = []
+    monkeypatch.setattr(threading, "excepthook", lambda hooked: died.append(hooked.exc_value))
+    runner = pump.Pump(Queued([]), control.Holds(), sched.Scheduler(1))  # type: ignore[arg-type]
+
+    def broken() -> None:
+        raise raised("the queue named canary.lab.test")
+
+    monkeypatch.setattr(runner, "_next", broken)
+    path = paths.home() / "run" / "pump.json"
+    runner.start()
+    wait_for(lambda: not runner.alive, seconds=10, what="the pump's thread to end")
+    runner.stop()
+    assert len(died) == 1 and isinstance(died[0], raised)
+    raw = path.read_bytes()
+    assert json.loads(raw) == {"v": 1, "reason": reason, "pid": os.getpid(), "started": 1234.25}
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert b"canary" not in raw and b"queue" not in raw
+    lines = [line for line in capsys.readouterr().err.splitlines() if "pump" in line]
+    assert lines == [f"knightd: warning: the pump stopped ({reason}); knightd takes up no more submissions until it is "
+                     "restarted, and knight status says so"], lines
+
+
+def test_a_pump_that_is_stopped_writes_no_stopped_record():
+    runner = pump.Pump(Queued([]), control.Holds(), sched.Scheduler(1))  # type: ignore[arg-type]
+    runner.start()
+    try:
+        assert runner.alive
+    finally:
+        runner.stop()
+    assert not runner.alive
+    assert not (paths.home() / "run" / "pump.json").exists()

@@ -144,7 +144,11 @@ the submission (`observe.clear`), so none outlives its batch, a worker that died
 knightd removes every file a knightd before it left when it starts (`observe.sweep`), once it holds the lock.
 
 `Pump.alive` is whether the pump thread runs. knightd's loop pings the dead man's switch (deadman.py) only while it
-does, so a knightd that lost its pump stops pinging and the receiver alerts.
+does, so a knightd that lost its pump stops pinging and the receiver alerts. When the pump's loop leaves by an
+exception rather than the stop, the pump writes `run/pump.json` (observe.pump_stopped), with a reason from
+observe.PUMP_REASONS that names the kind of exception (`stop_reason`) and never its text, and names the stop in
+run/knightd.log, before it waits for the batches under way. knight status then says the pump stopped and that knightd
+must be restarted; knightd removes the record as it starts and as it closes.
 
 The pump never writes queue.db or the chain itself: every row change goes through the commit service, and the
 calls write their own entries as they do under `knight run --calls`. It passes neither `allow_rootful` nor a reader,
@@ -350,6 +354,14 @@ class Pump:
                     self._warn(f"submission {sub.sub_id} could not be taken up, as no thread could be started for "
                                f"its batch ({exc}); it stays queued and is taken up again")
                     self._stop.wait(POLL_SECONDS)
+        except BaseException as exc:
+            # The loop is gone, so no submission is taken up again before knightd restarts: the record says so to knight
+            # status, with the kind of exception alone, before the batches under way are waited for.
+            reason = stop_reason(exc)
+            observe.pump_stopped(reason)
+            self._warn(f"the pump stopped ({reason}); knightd takes up no more submissions until it is restarted, and "
+                       "knight status says so")
+            raise
         finally:
             # Each batch takes no more calls once the stop is set, and ends once its running calls are recorded.
             with self._lock:
@@ -813,6 +825,14 @@ class Pump:
                 self._answer(ids[n], result)
             except Exception as exc:  # noqa: BLE001 - the row stays leased; the next knightd settles it
                 self._warn(f"call {ids[n]} of submission {sub.sub_id} stays leased: {exc}")
+
+
+def stop_reason(exc: BaseException) -> str:
+    """The reason in observe.PUMP_REASONS for an exception that ended the pump's loop, by its class alone."""
+    for kind, reason in ((RuntimeError, "runtime_error"), (MemoryError, "memory_error"), (OSError, "os_error")):
+        if isinstance(exc, kind):
+            return reason
+    return "exception"
 
 
 def _may_pause(result: run.Result | osint.Result) -> bool:

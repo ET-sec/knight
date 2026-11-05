@@ -23,6 +23,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -819,3 +820,94 @@ def test_status_prints_the_switch_state_and_never_the_address(capsys, monkeypatc
     assert len(built) == 1
     for text in (shown, up, off, plain):
         assert "receiver.example.com" not in text and "canary-token" not in text
+
+
+# --- knight status says when knightd's pump has stopped -------------------------------------------
+PUMP_STALE = "pump: a stopped pump record is not the running knightd's (stale)"
+
+
+def pump_lines(shown: str) -> list[str]:
+    return [line for line in shown.splitlines() if line.startswith("pump: ")]
+
+
+def place_pump(**over: Any) -> None:
+    """Write run/pump.json as the knightd in this process would, with `over` in place of its fields."""
+    record = {"v": 1, "reason": "runtime_error", "pid": os.getpid(),
+              "started": knightd.process_started(os.getpid()), **over}
+    paths.replace_volatile(paths.private_dir(paths.home() / "run") / "pump.json",
+                           json.dumps(record).encode("ascii"))
+
+
+def test_status_names_the_stopped_pump_of_the_running_knightd_and_its_close_removes_the_record(monkeypatch, capsys):
+    """Failed before its change: a knightd whose pump thread died on an exception read as running in knight status,
+    with nothing to say that it takes up no more calls. Now the pump's record (observe.pump_stopped) gives one line
+    after the knightd line, with its reason and that knightd must be restarted; a clean close removes the record under
+    the lock, so status then says knightd is down and prints no pump line."""
+    died: list[BaseException | None] = []
+    monkeypatch.setattr(threading, "excepthook", lambda hooked: died.append(hooked.exc_value))
+    path = paths.home() / "run" / "pump.json"
+    with kf.running() as daemon:
+        before = status(capsys)
+        assert pump_lines(before) == []
+
+        def broken() -> None:
+            raise RuntimeError("can't start new thread near canary.lab.test")
+
+        monkeypatch.setattr(daemon.pump, "_next", broken)
+        wait_for(lambda: not daemon.pump.alive)
+        shown = status(capsys)
+        present: list[bool] = []
+        real_release = daemon.held.release
+
+        def release() -> None:
+            present.append(path.exists())
+            real_release()
+
+        monkeypatch.setattr(daemon.held, "release", release)
+    assert len(died) == 1
+    lines = shown.splitlines()
+    assert lines[0].startswith(f"knightd: running, pid {os.getpid()}")
+    assert lines[1] == (f"pump: stopped (runtime_error); knightd (pid {os.getpid()}) takes up no more submissions until "
+                        "it is restarted")
+    assert lines[:1] + lines[2:] == before.splitlines()
+    assert "canary" not in shown
+    assert present == [False] and not path.exists()
+    after = status(capsys)
+    assert "knightd: down" in after and pump_lines(after) == []
+
+
+def test_status_names_a_stopped_pump_record_of_another_process_stale_and_a_start_removes_it(monkeypatch, capsys):
+    """A record counts as the running knightd's only when its pid is the lock holder's and its start time is that
+    process's, as an in-flight record does: one forged with another live process's pid and start time, one with this
+    pid and another start time, and one with no start time each read as stale while knightd runs, as does any record
+    with knightd down. With the lock file unreadable the line says it is not known whose it is. A knightd that starts
+    removes whatever record a knightd before it left."""
+    me, parent = os.getpid(), os.getppid()
+    started = knightd.process_started(me)
+    assert started is not None and knightd.process_started(parent) is not None
+    # A record a knightd that crashed left: knightd is down, so it is stale.
+    place_pump()
+    assert pump_lines(status(capsys)) == [PUMP_STALE]
+    with kf.running() as daemon:
+        assert not (paths.home() / "run" / "pump.json").exists()
+        assert daemon.pump.alive
+        assert pump_lines(status(capsys)) == []
+        for over in ({"pid": parent, "started": knightd.process_started(parent)}, {"pid": parent},
+                     {"started": started + 1}, {"started": None}):
+            place_pump(**over)
+            shown = status(capsys)
+            assert pump_lines(shown) == [PUMP_STALE], over
+            assert "runtime_error" not in shown
+        place_pump(reason="exception")
+
+        def unreadable(self: intake.Client) -> int | None:
+            raise intake.ClientError(f"{self.folder / 'knightd.pid'} is not a file this user owns")
+
+        with monkeypatch.context() as m:
+            m.setattr(intake.Client, "holder", unreadable)
+            unknown = status(capsys)
+        assert pump_lines(unknown) == ["pump: stopped (exception) (not known whether the running knightd's: its lock "
+                                       "file cannot be read)"]
+        # A record status cannot read prints nothing, as the switch's record does.
+        place_pump(reason="stopped near canary.lab.test")
+        assert pump_lines(status(capsys)) == []

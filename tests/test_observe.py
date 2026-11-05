@@ -338,3 +338,95 @@ def test_observe_imports_nothing_that_writes_the_chain_or_runs_a_command():
     attrs = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
     assert not {"__import__", "exec", "eval"} & names
     assert not {"replace_private", "write_private", "system", "popen", "spawn", "execv", "execve"} & attrs
+
+
+# --- The record a pump that stopped leaves for knight status ------------------------------------
+
+
+PUMP_KEYS = {"v", "reason", "pid", "started"}
+
+
+def _pump_path():
+    return paths.home() / "run" / "pump.json"
+
+
+def test_a_stopped_pump_record_is_owner_only_holds_four_keys_and_goes_on_clear(monkeypatch):
+    """Failed before its change: observe kept no record of a pump that stopped, so knight status read a knightd whose
+    pump thread had died as running. The record is run/pump.json, mode 0600, with exactly the version, a reason from
+    the fixed vocabulary, and the pid and start time of the knightd that wrote it; `clear_pump` removes it."""
+    monkeypatch.setattr(observe, "STARTED", 1234.25)
+    assert observe.PUMP_FILE == "pump.json"
+    assert observe.read_pump() is None
+    for reason in observe.PUMP_REASONS:
+        observe.pump_stopped(reason)
+        assert _pump_path().stat().st_mode & 0o777 == 0o600
+        record = json.loads(_pump_path().read_bytes())
+        assert record == {"v": 1, "reason": reason, "pid": os.getpid(), "started": 1234.25}
+        assert observe.read_pump() == record
+    assert sorted(p.name for p in _pump_path().parent.iterdir()) == ["pump.json"]
+    observe.clear_pump()
+    assert not _pump_path().exists() and observe.read_pump() is None
+    # Neither raises when there is nothing to remove, or no run folder at all.
+    observe.clear_pump()
+    _pump_path().parent.rmdir()
+    observe.clear_pump()
+
+
+def test_a_pump_reason_outside_the_vocabulary_is_refused_before_a_write(monkeypatch):
+    monkeypatch.setattr(paths, "replace_volatile", lambda *a: pytest.fail("a reason outside the vocabulary was written"))
+    for reason in (f"queue unreadable: {CANARY}", CANARY, "RuntimeError", "", None):
+        with pytest.raises(observe.ObserveError) as caught:
+            observe.pump_stopped(reason)  # type: ignore[arg-type]
+        assert CANARY not in str(caught.value)
+    assert not _pump_path().exists()
+
+
+def test_a_pump_record_that_fails_a_check_reads_as_none(tmp_path, monkeypatch):
+    """status takes the record only as read_pump passes it: a regular file of this user of at most 4 KiB, opened with
+    no link followed and no wait on a first-in, first-out pipe, holding exactly its four keys, each of its type."""
+    good = {"v": 1, "reason": observe.PUMP_REASONS[0], "pid": 42, "started": 5.0}
+    folder = paths.private_dir(paths.home() / "run")
+    path = folder / "pump.json"
+
+    def put(body):
+        path.unlink(missing_ok=True)
+        path.write_bytes(body if isinstance(body, bytes) else json.dumps(body).encode())
+        return observe.read_pump()
+
+    assert put(good) == good
+    assert put(dict(good, started=None)) == dict(good, started=None)
+    exact = json.dumps(good).encode()
+    assert put(exact + b" " * (observe.MAX_BYTES - len(exact))) == good
+    for bad in (exact + b" " * (observe.MAX_BYTES - len(exact) + 1), dict(good, extra=1),
+                {k: v for k, v in good.items() if k != "pid"}, dict(good, v=2), dict(good, v=True),
+                dict(good, reason=f"stopped near {CANARY}"), dict(good, reason=observe.PUMP_REASONS[0] + "\x1b[2J"),
+                dict(good, pid="42"), dict(good, pid=0), dict(good, pid=True), dict(good, started="soon"),
+                dict(good, started=float("nan")), b"\xff not json", b"[1, 2]", NESTED):
+        if bad is NESTED:
+            nested_fails(monkeypatch)
+        assert put(bad) is None, bad
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_bytes(json.dumps(good).encode())
+    path.unlink()
+    path.symlink_to(elsewhere)
+    assert observe.read_pump() is None
+    path.unlink()
+    path.mkdir()
+    assert observe.read_pump() is None
+    path.rmdir()
+    os.mkfifo(path, 0o600)
+    read: list[object] = []
+    reader = threading.Thread(target=lambda: read.append(observe.read_pump()), daemon=True)
+    reader.start()
+    reader.join(5)
+    waited = reader.is_alive()
+    if waited:
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+        reader.join(5)
+    assert not waited, "a pipe in place of the record must be refused at once, with no wait for a writer"
+    assert read == [None]
+    path.unlink()
+    assert put(good) == good
+    other = os.geteuid() + 1
+    monkeypatch.setattr(observe.os, "geteuid", lambda: other)
+    assert observe.read_pump() is None

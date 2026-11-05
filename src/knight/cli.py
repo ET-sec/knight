@@ -1197,6 +1197,27 @@ def _in_flight(engagement: str, rows: list[queuestore.Row], found: list[dict[str
     return lines
 
 
+def _pump_state() -> str | None:
+    """The line knight status prints for the pump's record of a stop (observe.read_pump), or None when there is none
+    or it fails a check. The record is the running knightd's only when its pid is the lock holder's and its start
+    time is that process's (knightd.process_started), as an in-flight record is; the line then names the reason and
+    that knightd must be restarted. Any other record, and every record with knightd down, reads as stale. When the
+    lock file cannot be read (intake.ClientError) the line names the reason and says it is not known whether the
+    record is the running knightd's. Only the checked reason and pid are printed."""
+    record = observe.read_pump()
+    if record is None:
+        return None
+    try:
+        holder = _knightd_client().holder()
+    except intake.ClientError:
+        return (f"pump: stopped ({record['reason']}) (not known whether the running knightd's: its lock file cannot be "
+                "read)")
+    started = knightd.process_started(holder) if holder is not None else None
+    if started is None or record["pid"] != holder or record["started"] != started:
+        return "pump: a stopped pump record is not the running knightd's (stale)"
+    return f"pump: stopped ({record['reason']}); knightd (pid {holder}) takes up no more submissions until it is restarted"
+
+
 def _switch_state() -> str:
     """The dead man's switch line's state. While a knightd runs it is that knightd's own record (deadman.read_state),
     since knightd reads alerts.toml only at start: taken only when the record's pid is the lock holder's and its start
@@ -1218,7 +1239,8 @@ def _switch_state() -> str:
 
 @_knightd_errors
 def _status(args: argparse.Namespace) -> int:
-    """knightd's state and its dead man's switch's (_switch_state), then each engagement's pause, its counts by state
+    """knightd's state, a line when its pump stopped (_pump_state), and its dead man's switch's (_switch_state), then
+    each engagement's pause, its counts by state
     and its waiting calls, from queue.db read only, the lock file and the pause flags; under the calls listed, the
     command each running call has in flight and for how long, from the in-flight files (observe.py), for every
     unfinished call, listed or not. It opens no socket, so it works, and says the same, with knightd down."""
@@ -1230,6 +1252,10 @@ def _status(args: argparse.Namespace) -> int:
         # Read once, so each engagement's lines come from the same files; a file observe.read refuses is passed over.
         found = observe.read().records if store is not None else []
         print(f"knightd: {t(_knightd_state(store))}")
+        # A knightd whose pump stopped still holds its lock, so the line beside it says it takes up nothing more.
+        pumped = _pump_state()
+        if pumped is not None:
+            print(t(pumped))
         # knightd's own state while it runs, alerts.toml's with it down; never the address.
         print(f"dead man's switch: {t(_switch_state())}")
         if store is None:
