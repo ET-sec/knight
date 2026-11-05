@@ -318,6 +318,33 @@ def test_a_counter_that_did_not_go_up_is_warned_in_the_chain(tmp_path, home, key
     assert "counter_warning" not in spent[0] and "did not increase" in spent[1]["counter_warning"]
 
 
+def test_a_call_handed_back_under_the_chain_lock_stores_no_counter_so_its_rerun_warns_of_none(tmp_path, home, keys, owner, docker, exploit_scan):
+    """The commit stored the passkey's signature counter before it took the chain's lock,
+    so a call the hold handed back there, with nothing in the chain, had stored it already, and its rerun with the
+    same approval read a counter that did not go up and wrote a false clone warning into the chain. The counter is
+    now stored only once the hold under the lock lets the commit go ahead."""
+    verified = scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    dry = run.execute(dict(SCAN), verified, keys[1], dry_run=True)
+    signed = approval.sign(dry.call, "operator-1", keys[0], approvers=verified["approvers"], passkey_signer=owner.signer())
+    asked: list[bool] = []
+
+    def held() -> bool:
+        # Lets the call through every ask but its first under the chain lock, as a pause that lands while the commit
+        # waits for that lock and lifts before the rerun would.
+        if not run.under_chain_lock():
+            return False
+        asked.append(True)
+        return len(asked) == 1
+
+    first = run.execute(dict(SCAN), verified, keys[1], approval_doc=signed, held=held)
+    assert first.held_back and first.reasons == [run.HELD_BEFORE_COMMIT]
+    assert list(approval.spends(audit.read("lab-001"))) == []
+    assert run.execute(dict(SCAN), verified, keys[1], approval_doc=signed, held=held).status == "done"
+    assert len(asked) == 2
+    (spent,) = [e["data"]["signer"] for e in approval.spends(audit.read("lab-001"))]
+    assert "counter_warning" not in spent
+
+
 def test_the_run_loop_refuses_a_key_file_approval_for_a_passkey_scope(tmp_path, home, keys, owner, docker, exploit_scan):
     verified = scope.verify(enrolled(tmp_path, keys, owner), keys[1])
     dry = run.execute(dict(SCAN), verified, keys[1], dry_run=True)

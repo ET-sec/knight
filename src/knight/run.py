@@ -1701,12 +1701,11 @@ def _execute(
             if holding():
                 return HELD_BEFORE_COMMIT
             data: dict[str, Any] = {}
-            spent_by: dict[str, Any] | None = None
             # The class of a refusal the check gave one, a busy address's infra_transient; any other is policy.
             classed: list[str] = []
+            # Who signed, with what, and a hash of the whole signature object (decision 0013).
+            signer = dict(call["approval"].get("signer") or {}) if spend is not None else {}
             if spend is not None:
-                # Who signed, with what, and a hash of the whole signature object (decision 0013).
-                signer = dict(call["approval"].get("signer") or {})
                 try:
                     # The passkey settings in force, recorded again when they changed since the last record. Before the
                     # commit: a settings file that cannot be read refuses the call and leaves the approval unspent.
@@ -1714,10 +1713,6 @@ def _execute(
                 except (passkey.PasskeyError, audit.AuditError) as exc:
                     commit_refused.append(failure.of_error(exc, failure.POLICY))
                     return str(exc)
-                warning = passkey.note_counter(signer)
-                if warning:
-                    signer["counter_warning"] = warning
-                spent_by = {"nonce": spend["nonce"], "batch": spend["batch"]["nonce"] if from_batch else None, "signer": signer}
 
             def checked(entries: list[dict[str, Any]]) -> str | None:
                 # Under the chain's write lock: it reads and never appends (commit.py), so of two runs racing on one
@@ -1739,6 +1734,15 @@ def _execute(
                 # that landed while this append waited for the lock hands the call back, with nothing written for it.
                 if holding(under_lock=True):
                     return HELD_BEFORE_COMMIT
+                spent_by: dict[str, Any] | None = None
+                if spend is not None:
+                    # The signature counter is stored only now that the commit goes ahead: a call handed back above
+                    # stores none, so its rerun with the same approval reads no counter that did not go up. It is a
+                    # file write alone, and takes no lock.
+                    warning = passkey.note_counter(signer)
+                    if warning:
+                        signer["counter_warning"] = warning
+                    spent_by = {"nonce": spend["nonce"], "batch": spend["batch"]["nonce"] if from_batch else None, "signer": signer}
                 # The plan record the claim was checked against, so the attempt log ties the call to it.
                 plan = {**ref, "entry": verdict.claim["plan_entry"]} if ref is not None and verdict.claim is not None else None
                 data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard, anchor_admin=anchor_admin,
