@@ -11,8 +11,14 @@ window from the creation of its own run, lists the head commit's check runs (che
 (actions: read), and maps each check run to its workflow run through the check suite.
 
 A check run with a required check's name collides unless it comes from a run of ci.yml, or, for workflow-guard, from
-a run of workflow-guard.yml on pull_request_target, the one event that runs main's copy. A check run of a suite with no
-workflow run on the commit comes from an app and collides too. On a collision the step waits until every colliding
+a run of workflow-guard.yml on pull_request_target, the one event that runs main's copy, and that run is for pull
+requests into main alone (ruled 2026-11-05): a second pull request of the same head into another branch
+runs that branch's ci.yml, or its copy of the guard, on the head commit, files main's rules never judged. GitHub lists
+a run's pull requests in its pull_requests field, every base of which must be main; for a head in a fork that list is
+empty, and the run is judged by the open pull requests whose head is this commit (commits/{sha}/pulls,
+pull-requests: read): it stands only when there is one and each targets main. The guard's own run stands for its own
+check whatever it lists. An open pull request of the head commit into another branch fails the guard by itself. A
+check run of a suite with no workflow run on the commit comes from an app and collides too. On a collision the step waits until every colliding
 check and run has completed, so the guard's failure is the latest workflow-guard check, then fails. It waits for
 colliding runs alone, never for every run (ruled 2026-11-05, (i)). With no collision it passes, or fails at once when
 an earlier step of the job failed (GUARD_STATUS is the job's status, and the step runs with if: !cancelled()). A
@@ -43,8 +49,10 @@ import facts  # noqa: E402
 # How long after its run was created the guard first looks. A collider's workflow run and check runs are made when the
 # event that starts it is handled, about when the guard's own run is, so two minutes covers a slow start.
 GRACE_SECONDS = 120
-# How often it looks again while a colliding check or run has not completed.
-POLL_SECONDS = 30
+# How often it looks again while a colliding check or run has not completed. A look makes one request for each list it
+# reads, and the workflow's token shares the repository's 1000 requests an hour with every other job, so the wait may
+# spend at most 300 an hour (tests/test_guard_checks.py holds the bound).
+POLL_SECONDS = 45
 REQUEST_SECONDS = 30
 API = "https://api.github.com"
 PER_PAGE = 100
@@ -52,6 +60,8 @@ REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 # The event that runs the guard file from main; a run of that file on any other event runs the pull request's copy.
 GUARD_EVENT = "pull_request_target"
+# The branch whose rules the guard holds a pull request to, the only base a run that posts a required check may serve.
+BASE = "main"
 
 
 class GuardError(Exception):
@@ -95,19 +105,49 @@ def _owner(check: Mapping[str, Any], runs: Mapping[Any, Mapping[str, Any]]) -> M
     return runs.get(suite.get("id")) if isinstance(suite, Mapping) else None
 
 
-def _legitimate(name: str, run: Mapping[str, Any] | None) -> bool:
+def _base(pull: Any) -> str | None:
+    base = pull.get("base") if isinstance(pull, Mapping) else None
+    ref = base.get("ref") if isinstance(base, Mapping) else None
+    return ref if isinstance(ref, str) else None
+
+
+def _bases(run: Mapping[str, Any]) -> list[str | None] | None:
+    """The base branches of the pull requests GitHub lists on a run, in order, once each; None for no list."""
+    pulls = run.get("pull_requests")
+    if not isinstance(pulls, list):
+        return None
+    return list(dict.fromkeys(_base(pull) for pull in pulls))
+
+
+def _legitimate(name: str, run: Mapping[str, Any] | None, own: int, into_main: bool) -> bool:
+    """Whether the check run `name` of `run` is its own workflow's, run for pull requests into main alone.
+    `into_main` is true when the commit's open pull requests are one or more and each targets main."""
     if run is None:
         return False
+    if run.get("id") == own:
+        return name == facts.GUARD
     if name == facts.GUARD:
-        return run.get("path") == facts.GUARD_FILE and run.get("event") == GUARD_EVENT
-    return run.get("path") == facts.CI_FILE
+        right = run.get("path") == facts.GUARD_FILE and run.get("event") == GUARD_EVENT
+    else:
+        right = run.get("path") == facts.CI_FILE
+    bases = _bases(run)
+    return right and (bases == [BASE] or (bases == [] and into_main))
 
 
-def decide(checks: list[Mapping[str, Any]], runs: list[Mapping[str, Any]], required: set[str],
-           failing: bool) -> tuple[str, list[str]]:
-    """"pass", "wait" or "fail", and the lines that say why, for one look at the head commit's check runs and
-    workflow runs. `failing` is true when an earlier step of the guard's job failed."""
+def _where(run: Mapping[str, Any]) -> str:
+    bases = _bases(run)
+    served = (f", run for a pull request into {', '.join(str(b) for b in bases)}" if bases
+              else ", run for no pull request GitHub names")
+    return f"{run.get('path')} on {run.get('event')}{served}"
+
+
+def decide(checks: list[Mapping[str, Any]], runs: list[Mapping[str, Any]], required: set[str], failing: bool, *,
+           own: int, pulls: list[Mapping[str, Any]]) -> tuple[str, list[str]]:
+    """"pass", "wait" or "fail", and the lines that say why, for one look at the head commit's check runs, workflow
+    runs and open pull requests (`pulls`, Api.pulls). `failing` is true when an earlier step of the guard's job failed;
+    `own` is the id of the guard's own run."""
     by_suite = {run.get("check_suite_id"): run for run in runs}
+    into_main = bool(pulls) and all(_base(pull) == BASE for pull in pulls)
     lines: list[str] = []
     waiting = False
     for check in checks:
@@ -115,20 +155,23 @@ def decide(checks: list[Mapping[str, Any]], runs: list[Mapping[str, Any]], requi
         if name.casefold() not in required:
             continue
         run = _owner(check, by_suite)
-        if _legitimate(name.casefold(), run):
+        if _legitimate(name.casefold(), run, own, into_main):
             continue
         if run is None:
             app = check.get("app")
             slug = app.get("slug") if isinstance(app, Mapping) else None
             where = f"the {slug or 'unnamed'} app, from no workflow run on this commit"
         else:
-            where = f"{run.get('path')} on {run.get('event')}"
+            where = _where(run)
         line = f"check run {check.get('id')} {name} comes from {where}, and only its own workflow posts a required check"
         done = check.get("status") == "completed" and (run is None or run.get("status") == "completed")
         if not done:
             waiting = True
             line += "; it has not completed, so the guard waits for it, to fail after it"
         lines.append(line)
+    lines += [f"pull request #{pull.get('number')} of this head commit targets {_base(pull)}, not {BASE}: GitHub runs"
+              f" its workflows on this commit with {_base(pull)}'s files, which {BASE}'s rules never judged"
+              for pull in pulls if _base(pull) != BASE]
     if waiting:
         return "wait", lines
     if failing:
@@ -137,7 +180,8 @@ def decide(checks: list[Mapping[str, Any]], runs: list[Mapping[str, Any]], requi
 
 
 class Api:
-    """GitHub's REST answers for one commit: its check runs and its workflow runs, every page."""
+    """GitHub's REST answers for one commit: its check runs, its workflow runs and its open pull requests, every
+    page."""
 
     def __init__(self, repo: str, sha: str, token: str,
                  opener: Callable[..., Any] = urllib.request.urlopen) -> None:
@@ -147,21 +191,25 @@ class Api:
             raise GuardError(f"{sha!r}: not a full commit SHA")
         self.repo, self.sha, self._token, self._opener = repo, sha, token, opener
 
+    def _get(self, path: str, page: int) -> tuple[str, Any]:
+        """The URL of one page of `path` and its answer, read as JSON."""
+        url = f"{API}/repos/{self.repo}/{path}{'&' if '?' in path else '?'}per_page={PER_PAGE}&page={page}"
+        request = urllib.request.Request(url, headers={
+            "Accept": "application/vnd.github+json", "Authorization": f"Bearer {self._token}",
+            "X-GitHub-Api-Version": "2022-11-28"})
+        try:
+            with self._opener(request, timeout=REQUEST_SECONDS) as answer:
+                return url, json.loads(answer.read())
+        except urllib.error.HTTPError as exc:
+            raise _http_error(url, exc) from None
+        except (OSError, ValueError) as exc:
+            raise GuardError(f"GET {url}: {type(exc).__name__}: {exc}") from None
+
     def _list(self, path: str, key: str) -> list[dict[str, Any]]:
         found: list[dict[str, Any]] = []
         page = 1
         while True:
-            url = f"{API}/repos/{self.repo}/{path}&per_page={PER_PAGE}&page={page}"
-            request = urllib.request.Request(url, headers={
-                "Accept": "application/vnd.github+json", "Authorization": f"Bearer {self._token}",
-                "X-GitHub-Api-Version": "2022-11-28"})
-            try:
-                with self._opener(request, timeout=REQUEST_SECONDS) as answer:
-                    body = json.loads(answer.read())
-            except urllib.error.HTTPError as exc:
-                raise _http_error(url, exc) from None
-            except (OSError, ValueError) as exc:
-                raise GuardError(f"GET {url}: {type(exc).__name__}: {exc}") from None
+            url, body = self._get(path, page)
             items = body.get(key) if isinstance(body, dict) else None
             total = body.get("total_count") if isinstance(body, dict) else None
             if not isinstance(items, list) or not isinstance(total, int):
@@ -176,6 +224,21 @@ class Api:
 
     def workflow_runs(self) -> list[dict[str, Any]]:
         return self._list(f"actions/runs?head_sha={self.sha}", "workflow_runs")
+
+    def pulls(self) -> list[dict[str, Any]]:
+        """The open pull requests whose head is this commit. GitHub's answer also holds closed ones and those that
+        hold the commit below their head; neither runs a workflow on it now."""
+        found: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            url, items = self._get(f"commits/{self.sha}/pulls", page)
+            if not isinstance(items, list):
+                raise GuardError(f"GET {url}: the answer has no list of pull requests")
+            found += [pull for pull in items if isinstance(pull, dict) and pull.get("state") == "open"
+                      and isinstance(pull.get("head"), dict) and pull["head"].get("sha") == self.sha]
+            if len(items) < PER_PAGE:
+                return found
+            page += 1
 
 
 def watch(api: Any, required: set[str], run_id: int, failing: bool, now: Callable[[], float] = time.time,
@@ -197,16 +260,18 @@ def watch(api: Any, required: set[str], run_id: int, failing: bool, now: Callabl
         sleep(left)
     while True:
         # Check runs first, then workflow runs: a workflow run is made before its check runs, so each check run listed
-        # has its workflow run in the second list.
+        # has its workflow run in the second list. Pull requests last: a run is made after the pull request it serves,
+        # so a fork head's run listed has its pull request in the third list.
         try:
             checks = api.check_runs()
             runs = api.workflow_runs()
+            pulls = api.pulls()
         except GuardError as exc:
             pause = _pause(exc, now())
             say(f"{exc}; the guard looks again in {pause:.0f} seconds")
             sleep(pause)
             continue
-        state, lines = decide(checks, runs, required, failing)
+        state, lines = decide(checks, runs, required, failing, own=run_id, pulls=pulls)
         for line in lines:
             say(line)
         if state != "wait":

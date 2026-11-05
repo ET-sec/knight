@@ -4,7 +4,9 @@ A required check is matched by name on the pull request's head commit, so a pass
 other workflow, or a second workflow-guard check, could stand in for the real one. The
 fixtures under tests/fixtures/workflow_guard/ are API answers in the shape of a recorded one: the fields the script
 reads, kept from GitHub's check-runs and actions/runs answers for a public pull request (zizmorcore/zizmor #2521,
-head 4455736e, 2026-11-05), with names, paths and ids set to this repository's checks.
+head 4455736e, 2026-11-05), with names, paths and ids set to this repository's checks. Each run keeps its
+pull_requests list, and each fixture holds the answer of commits/{sha}/pulls under commit_pulls: in both,
+pull request #7 of the head commit into main.
 """
 
 import importlib.util
@@ -36,14 +38,30 @@ def gc():
     return _load()
 
 
+def _data(name):
+    return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+
+
 def _fixture(name):
-    data = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+    data = _data(name)
     return data["check_runs"]["check_runs"], data["actions_runs"]["workflow_runs"]
+
+
+def _pull(number, base, state="open", head=HEAD):
+    return {"id": 30000 + number, "number": number, "state": state, "head": {"ref": "topic", "sha": head},
+            "base": {"ref": base, "sha": "c0ffee00" * 5}}
+
+
+INTO_MAIN = [_pull(7, "main")]
+
+
+def _judge(gc, checks, runs, failing=False, pulls=None):
+    return gc.decide(checks, runs, REQUIRED, failing, own=GUARD_RUN, pulls=INTO_MAIN if pulls is None else pulls)
 
 
 def _decide(gc, name, failing=False):
     checks, runs = _fixture(name)
-    return gc.decide(checks, runs, REQUIRED, failing)
+    return _judge(gc, checks, runs, failing, pulls=_data(name)["commit_pulls"])
 
 
 def test_the_required_names_are_ci_ymls_required_checks_and_the_guards(gc):
@@ -111,9 +129,12 @@ def _check(id_, name, suite, status="completed"):
             "check_suite": {"id": suite}, "app": {"slug": "github-actions"}}
 
 
-def _run(id_, path, event, suite, status="completed"):
+def _run(id_, path, event, suite, status="completed", bases=("main",)):
+    """A workflow run; `bases` are the base branches of the pull requests GitHub lists on it, none for a fork head."""
+    prs = [{"id": 30000 + n, "number": n, "head": {"ref": "topic", "sha": HEAD}, "base": {"ref": base}}
+           for n, base in enumerate(bases, 7)]
     return {"id": id_, "path": path, "event": event, "status": status, "check_suite_id": suite,
-            "created_at": "2026-11-05T09:00:00Z"}
+            "created_at": "2026-11-05T09:00:00Z", "pull_requests": prs}
 
 
 def test_a_workflow_guard_check_in_other_case_from_ci_yml_is_a_collision(gc):
@@ -121,14 +142,14 @@ def test_a_workflow_guard_check_in_other_case_from_ci_yml_is_a_collision(gc):
     checks, runs = _fixture("clean")
     runs = [dict(r, status="completed") for r in runs]
     checks = [dict(c, status="completed") for c in checks] + [_check(7051, "Workflow-Guard", 9001)]
-    state, lines = gc.decide(checks, runs, REQUIRED, False)
+    state, lines = _judge(gc, checks, runs)
     assert state == "fail", lines
     assert any(line.startswith("check run 7051 Workflow-Guard comes from .github/workflows/ci.yml on") for line in lines)
 
 
 def test_a_workflow_guard_check_from_ci_yml_is_a_collision(gc):
     checks, runs = _with("clean", _check(7050, "workflow-guard", 9001))
-    state, lines = gc.decide(checks, runs, REQUIRED, False)
+    state, lines = _judge(gc, checks, runs)
     assert state == "wait"  # ci.yml's run is still in progress
     assert any(line.startswith("check run 7050 workflow-guard comes from .github/workflows/ci.yml on pull_request")
                for line in lines), lines
@@ -138,18 +159,18 @@ def test_another_run_of_the_guard_file_on_pull_request_target_is_not_a_collision
     # An edited or reopened event runs the guard again from main on the same head commit.
     checks, runs = _with("clean", _check(7050, "workflow-guard", 9004),
                          _run(5004, ".github/workflows/workflow-guard.yml", "pull_request_target", 9004))
-    assert gc.decide(checks, runs, REQUIRED, False)[0] == "pass"
+    assert _judge(gc, checks, runs)[0] == "pass"
 
 
 def test_a_required_name_from_ci_yml_on_any_event_is_its_own(gc):
     checks, runs = _with("clean", _check(7050, "policy", 9005),
                          _run(5005, ".github/workflows/ci.yml", "push", 9005))
-    assert gc.decide(checks, runs, REQUIRED, False)[0] == "pass"
+    assert _judge(gc, checks, runs)[0] == "pass"
 
 
 def test_an_unfinished_check_from_no_workflow_run_is_waited_for(gc):
     checks, runs = _with("clean", {**_check(7050, "lab", 9050, status="in_progress"), "app": {"slug": "some-app"}})
-    state, lines = gc.decide(checks, runs, REQUIRED, False)
+    state, lines = _judge(gc, checks, runs)
     assert state == "wait"
     assert any(line.startswith("check run 7050 lab comes from the some-app app") and "has not completed" in line
                for line in lines), lines
@@ -158,7 +179,7 @@ def test_an_unfinished_check_from_no_workflow_run_is_waited_for(gc):
 def test_after_a_failed_step_the_guards_own_runs_are_not_waited_for(gc):
     checks, runs = _fixture("others-done")
     assert [r["status"] for r in runs if r["id"] == GUARD_RUN] == ["in_progress"]
-    assert gc.decide(checks, runs, REQUIRED, True)[0] == "fail"
+    assert _judge(gc, checks, runs, True)[0] == "fail"
 
 
 class _Api:
@@ -166,6 +187,7 @@ class _Api:
 
     def __init__(self, names):
         self.snapshots = [_fixture(n) for n in names]
+        self.pulled = [_data(n)["commit_pulls"] for n in names]
         self.calls = 0
 
     def _now(self):
@@ -178,6 +200,9 @@ class _Api:
         snapshot = self._now()
         self.calls += 1
         return snapshot[1]
+
+    def pulls(self):
+        return self.pulled[min(self.calls, len(self.pulled)) - 1]
 
 
 def _watch(gc, names, start=T0, failing=False, run_id=GUARD_RUN):
@@ -351,17 +376,10 @@ def test_a_guard_check_from_another_file_on_pull_request_target_is_a_collision(g
     # file, which may come from another base branch, posts no workflow-guard check the guard takes as its own.
     checks, runs = _with("clean", _check(7050, "workflow-guard", 9006),
                          _run(5006, ".github/workflows/other.yml", "pull_request_target", 9006))
-    state, lines = gc.decide(checks, runs, REQUIRED, False)
+    state, lines = _judge(gc, checks, runs)
     assert state == "fail", lines
     assert any(line.startswith("check run 7050 workflow-guard comes from .github/workflows/other.yml on"
                                " pull_request_target") for line in lines), lines
-
-
-def test_the_poll_keeps_a_six_hour_wait_within_the_shared_request_budget(gc):
-    # The guard's token shares the repository's 1000 requests an hour with every other job, workflow-audit's online
-    # zizmor included. A look takes two requests (one page of each list), so the guard may spend at most 300 an
-    # hour while it waits for a collider, which holds POLL_SECONDS at 24 or more.
-    assert 2 * 3600 / gc.POLL_SECONDS <= 300
 
 
 def _headers(**fields):
@@ -387,6 +405,8 @@ def _scripted(gc, script):
             code, headers = entry
             raise urllib.error.HTTPError(request.full_url, code, "error", headers, None)
         checks, runs = _fixture(entry)
+        if "/pulls?" in request.full_url:
+            return _Response(_data(entry)["commit_pulls"])
         key, items = ("check_runs", checks) if "/check-runs" in request.full_url else ("workflow_runs", runs)
         return _Response({"total_count": len(items), key: items})
 
@@ -408,15 +428,31 @@ def _watch_api(gc, script, start=T0):
     return code, slept, said, clock[0]
 
 
-@pytest.mark.parametrize("script", [
-    # The own-run lookup, one look at a running collider, then a failed look (its first or its second request), then
-    # the collider has completed.
-    ["clean", "collider-running", "collider-running", (502, _headers()), "collider-done", "collider-done"],
-    ["clean", "collider-running", "collider-running", "collider-running", (502, _headers()),
-     "collider-done", "collider-done"],
-])
-def test_a_failed_look_while_waiting_is_said_and_the_guard_looks_again(gc, script):
-    # A failed look must not end the wait, or the collider's later success is the latest check on the commit.
+# The requests one look makes: one page each of the check runs, the workflow runs and the pull requests of the head.
+LOOK = 3
+
+
+def _look(name):
+    return [name] * LOOK
+
+
+def test_the_poll_keeps_a_six_hour_wait_within_the_shared_request_budget(gc):
+    # The guard's token shares the repository's 1000 requests an hour with every other job, workflow-audit's online
+    # zizmor included. The guard may spend at most 300 an hour while it waits for a collider.
+    opener, asked = _scripted(gc, ["clean", *_look("clean")])
+    clock = [T0 + 600]
+    api = gc.Api("ET-sec/knight", HEAD, "tok", opener=opener)
+    assert gc.watch(api, REQUIRED, GUARD_RUN, False, now=lambda: clock[0], sleep=lambda s: None, say=lambda s: None) == 0
+    assert len(asked) - 1 == LOOK  # the own-run lookup, then one look
+    assert LOOK * 3600 / gc.POLL_SECONDS <= 300
+
+
+@pytest.mark.parametrize("failed", range(LOOK))
+def test_a_failed_look_while_waiting_is_said_and_the_guard_looks_again(gc, failed):
+    # The own-run lookup, one look at a running collider, then a look whose request number `failed` fails, then the
+    # collider has completed. A failed look must not end the wait, or the collider's later success is the latest check.
+    script = ["clean", *_look("collider-running"), *["collider-running"] * failed, (502, _headers()),
+              *_look("collider-done")]
     code, slept, said, _ = _watch_api(gc, script)
     assert code == 1
     assert slept == [gc.GRACE_SECONDS, gc.POLL_SECONDS, gc.POLL_SECONDS]
@@ -428,7 +464,7 @@ def test_a_failed_look_while_waiting_is_said_and_the_guard_looks_again(gc, scrip
 
 
 def test_a_failed_look_with_no_collider_waits_for_the_next_look_to_pass(gc):
-    code, slept, said, _ = _watch_api(gc, ["clean", (500, _headers()), "clean", "clean"])
+    code, slept, said, _ = _watch_api(gc, ["clean", (500, _headers()), *_look("clean")])
     assert (code, slept) == (0, [gc.GRACE_SECONDS, gc.POLL_SECONDS])
     assert said[-1].startswith("no check with a required check's name")
 
@@ -436,13 +472,13 @@ def test_a_failed_look_with_no_collider_waits_for_the_next_look_to_pass(gc):
 def test_a_rate_limited_look_waits_for_the_reset_time_the_answer_gives(gc):
     reset = int(T0) + gc.GRACE_SECONDS + 900
     limited = (403, _headers(x_ratelimit_remaining="0", x_ratelimit_reset=str(reset)))
-    code, slept, _, end = _watch_api(gc, ["clean", limited, "clean", "clean"])
+    code, slept, _, end = _watch_api(gc, ["clean", limited, *_look("clean")])
     assert (code, slept) == (0, [gc.GRACE_SECONDS, 900])
     assert end == reset
 
 
 def test_a_look_answered_with_retry_after_waits_that_long(gc):
-    code, slept, _, _ = _watch_api(gc, ["clean", (429, _headers(retry_after="75")), "clean", "clean"])
+    code, slept, _, _ = _watch_api(gc, ["clean", (429, _headers(retry_after="75")), *_look("clean")])
     assert (code, slept) == (0, [gc.GRACE_SECONDS, 75])
 
 
@@ -454,7 +490,7 @@ def test_a_look_answered_with_retry_after_waits_that_long(gc):
 def test_a_hint_that_is_unreadable_too_short_or_not_a_limit_waits_the_poll_time(gc, headers):
     # A short or past hint would spend the shared request budget faster than POLL_SECONDS allows, and a reset time
     # with requests left says nothing about this error.
-    code, slept, _, _ = _watch_api(gc, ["clean", (403, headers), "clean", "clean"])
+    code, slept, _, _ = _watch_api(gc, ["clean", (403, headers), *_look("clean")])
     assert (code, slept) == (0, [gc.GRACE_SECONDS, gc.POLL_SECONDS])
 
 
@@ -501,3 +537,113 @@ def test_the_limitations_row_names_the_jobs_time_limit(gc):
     row = next(line for line in (REPO / "LIMITATIONS.md").read_text(encoding="utf-8").splitlines()
                if line.startswith("| The workflow guard sees only the checks posted before it decides |"))
     assert f"outlasts the guard's job, which GitHub stops after {job['timeout-minutes']} minutes" in row
+
+
+# A run for a pull request of the same head into another base branch runs that branch's files.
+
+
+def test_a_passing_policy_from_a_second_pull_request_of_the_head_into_another_branch_fails(gc):
+    # Branch x holds a ci.yml whose policy job passes anything. A second pull request of the same head into x runs it
+    # on pull_request, from the merge with x, and its policy check lands on the head commit with path ci.yml.
+    checks, runs = _with("clean", _check(7050, "policy", 9007),
+                         _run(5007, ".github/workflows/ci.yml", "pull_request", 9007, bases=("x",)))
+    state, lines = _judge(gc, checks, runs, pulls=[_pull(7, "main"), _pull(8, "x")])
+    assert state == "fail", lines
+    assert any(line.startswith("check run 7050 policy comes from .github/workflows/ci.yml on pull_request, run for a"
+                               " pull request into x") for line in lines), lines
+    assert any(line.startswith("pull request #8 of this head commit targets x, not main") for line in lines), lines
+
+
+def test_a_guard_run_for_a_pull_request_into_another_branch_is_a_collision_and_is_waited_for(gc):
+    # pull_request_target runs the base branch's copy of the guard, so x's copy posts a workflow-guard check on the
+    # head commit from the guard's own path and event.
+    run = _run(5008, ".github/workflows/workflow-guard.yml", "pull_request_target", 9008, status="in_progress",
+               bases=("x",))
+    checks, runs = _with("clean", _check(7050, "workflow-guard", 9008, status="in_progress"), run)
+    state, lines = _judge(gc, checks, runs, pulls=[_pull(7, "main"), _pull(8, "x")])
+    assert state == "wait", lines
+    assert any(line.startswith("check run 7050 workflow-guard comes from .github/workflows/workflow-guard.yml on"
+                               " pull_request_target, run for a pull request into x") and "has not completed" in line
+               for line in lines), lines
+
+
+def test_a_run_for_pull_requests_into_main_and_another_branch_is_a_collision(gc):
+    checks, runs = _with("clean", _check(7050, "policy", 9007),
+                         _run(5007, ".github/workflows/ci.yml", "pull_request", 9007, bases=("main", "x")))
+    state, lines = _judge(gc, checks, runs)
+    assert state == "fail", lines
+    assert any(line.startswith("check run 7050 policy comes from .github/workflows/ci.yml on pull_request, run for a"
+                               " pull request into main, x") for line in lines), lines
+
+
+def test_an_open_pull_request_of_the_head_into_another_branch_fails_the_guard(gc):
+    # Its runs may post no required check yet; the guard fails on the pull request itself.
+    state, lines = _judge(gc, *_fixture("clean"), pulls=[_pull(7, "main"), _pull(9, "release")])
+    assert state == "fail", lines
+    assert lines == ["pull request #9 of this head commit targets release, not main: GitHub runs its workflows on this"
+                     " commit with release's files, which main's rules never judged"]
+
+
+def _fork(name):
+    """The fixture `name` as GitHub answers for a head in a fork: no workflow run lists a pull request."""
+    checks, runs = _fixture(name)
+    return checks, [dict(run, pull_requests=[]) for run in runs]
+
+
+def test_a_fork_heads_runs_are_judged_by_the_pull_requests_of_the_commit(gc):
+    checks, runs = _fork("clean")
+    assert _judge(gc, checks, runs, pulls=[_pull(7, "main")])[0] == "pass"
+    state, lines = _judge(gc, checks, runs, pulls=[_pull(7, "main"), _pull(8, "x")])
+    assert state == "wait", lines  # ci.yml's run is still in progress; once it completes the guard fails
+    assert any(line.startswith("check run 7002 repo-checks comes from .github/workflows/ci.yml on pull_request, run"
+                               " for no pull request GitHub names") for line in lines), lines
+    assert any(line.startswith("pull request #8 of this head commit targets x") for line in lines), lines
+
+
+def test_a_fork_heads_runs_are_never_passed_when_the_commit_lists_no_pull_request(gc):
+    # An empty list says nothing about which base branch's files ran, so the run is a collider, never passed by default.
+    checks, runs = _fork("clean")
+    state, lines = _judge(gc, checks, runs, pulls=[])
+    assert state == "wait", lines  # ci.yml's run is still in progress
+    assert any(line.startswith("check run 7001 secrets comes from .github/workflows/ci.yml") for line in lines), lines
+
+
+def test_the_guards_own_run_is_its_own_whatever_pull_requests_it_lists(gc):
+    # The guard's own run is main's copy on this pull request; a fork head's run lists no pull request.
+    checks, runs = _fixture("clean")
+    runs = [dict(run, pull_requests=[]) if run["id"] == GUARD_RUN else run for run in runs]
+    assert _judge(gc, checks, runs, pulls=[])[0] == "pass"
+    # The same run, were it another guard run, would be a collider (still running, so waited for).
+    state, lines = gc.decide(checks, runs, REQUIRED, False, own=GUARD_RUN + 1, pulls=[])
+    assert state == "wait", lines
+    assert any(line.startswith("check run 7010 workflow-guard comes from") for line in lines), lines
+
+
+def test_the_guards_own_run_stands_only_for_its_own_check(gc):
+    checks, runs = _with("clean", _check(7050, "policy", 9002))
+    state, lines = _judge(gc, checks, runs)
+    assert state == "wait", lines  # the guard's own run is still in progress
+    assert any(line.startswith("check run 7050 policy comes from .github/workflows/workflow-guard.yml") for line in lines)
+
+
+def test_the_pull_requests_of_the_commit_are_the_open_ones_whose_head_it_is(gc):
+    pulls = [_pull(n, "main") for n in range(1, 151)] + [_pull(200, "x", state="closed"), _pull(201, "x", head="e" * 40)]
+    seen = []
+
+    def opener(request, timeout):
+        seen.append(request.full_url)
+        page = int(request.full_url.rsplit("page=", 1)[1])
+        return _Response(pulls[(page - 1) * 100:page * 100])
+
+    found = gc.Api("ET-sec/knight", HEAD, "tok", opener=opener).pulls()
+    assert [pr["number"] for pr in found] == list(range(1, 151))
+    assert seen[0] == f"https://api.github.com/repos/ET-sec/knight/commits/{HEAD}/pulls?per_page=100&page=1"
+    assert len(seen) == 2
+
+
+def test_an_answer_for_pull_requests_that_is_no_list_stops_the_look(gc):
+    def opener(request, timeout):
+        return _Response({"message": "Not Found"})
+
+    with pytest.raises(gc.GuardError, match="no list of pull requests"):
+        gc.Api("ET-sec/knight", HEAD, "tok", opener=opener).pulls()

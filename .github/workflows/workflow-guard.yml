@@ -17,9 +17,11 @@
 # The ruleset matches a required check by name, so a check of that name posted by another workflow or an app could
 # stand in for the real one. The last step, main's scripts/guard_checks.py, waits 120 seconds from the run's start,
 # lists the head commit's check runs and its workflow runs through the API, and fails when a required check's name
-# comes from anywhere but ci.yml, or workflow-guard from anywhere but this file on pull_request_target. That is why
-# the token holds checks: read, to list the check runs, and actions: read, to map each one to the workflow run that
-# posted it; neither can write. It waits for a colliding run to complete before it fails, so its failure is the last
+# comes from anywhere but ci.yml, or workflow-guard from anywhere but this file on pull_request_target, or from a run
+# for a pull request into a branch other than main, whose files main's rules never judged. That is why the token holds
+# checks: read, to list the check runs, actions: read, to map each one to the workflow run that posted it, and
+# pull-requests: read, to list the open pull requests whose head is the commit, since a run for a head in a fork names
+# no pull request; none of them can write. It waits for a colliding run to complete before it fails, so its failure is the last
 # workflow-guard check, and the job may run for 360 minutes, the most GitHub allows. It runs after a failed step too
 # (if: !cancelled()), and then fails at once unless a collider is still running.
 #
@@ -39,6 +41,7 @@ permissions:
   contents: read
   checks: read
   actions: read
+  pull-requests: read
 
 jobs:
   workflow-guard:

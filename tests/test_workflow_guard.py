@@ -73,9 +73,9 @@ def test_it_runs_on_pull_request_target_and_again_when_the_pull_request_is_edite
     assert sorted(map(str, doc)) == ["True", "jobs", "name", "permissions"]
 
 
-def test_its_token_reads_contents_checks_and_runs_and_no_job_widens_it():
+def test_its_token_reads_contents_checks_runs_and_pull_requests_and_no_job_widens_it():
     doc = _doc()
-    assert doc["permissions"] == {"contents": "read", "checks": "read", "actions": "read"}
+    assert doc["permissions"] == {"contents": "read", "checks": "read", "actions": "read", "pull-requests": "read"}
     assert list(doc["jobs"]) == ["workflow-guard"]
     job = _job()
     assert sorted(job) == ["runs-on", "steps", "timeout-minutes"]
@@ -122,9 +122,10 @@ def test_the_fetch_takes_mains_commit_and_the_merge_commit_alone_then_checks_out
     assert '"$head" = "${PR_HEAD:?}"' in fetch
 
 
-def test_the_header_says_why_the_token_reads_checks_and_runs():
+def test_the_header_says_why_the_token_reads_checks_runs_and_pull_requests():
     header = GUARD.read_text(encoding="utf-8").split("\nname:", 1)[0]
     assert "checks: read" in header and "actions: read" in header
+    assert "pull-requests: read, to list the open pull requests whose head is the commit" in header
     assert "scripts/guard_checks.py" in header
 
 
