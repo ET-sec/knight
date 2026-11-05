@@ -218,7 +218,7 @@ def _git(*args: str) -> str:
                           errors="replace", timeout=GIT_SECONDS, check=True).stdout
 
 
-HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 def _new_path(header: str) -> str | None:
@@ -233,21 +233,19 @@ def _new_path(header: str) -> str | None:
 def added_lines(diff: str) -> dict[str, set[int]]:
     """Each file a `git diff -U0` adds lines to, with the numbers of those lines at the new side.
 
-    A header is read only between hunks: the lines a hunk header counts are skipped, so an added line that reads as
-    `+++ b/x` is a line, not a file.
+    A header is read only between hunks: the added lines a hunk header counts are skipped, so an added line that
+    reads as `+++ b/x` is a line, not a file. A removed line starts with "-" and can be read as neither.
     """
     added: dict[str, set[int]] = {}
     name = None
-    old = new = 0
+    new = 0
     for line in diff.splitlines():
-        if line.startswith("-") and old:
-            old -= 1
-        elif line.startswith("+") and new:
+        if line.startswith("+") and new:
             new -= 1
         elif line.startswith("+++ "):
             name = _new_path(line[4:])
         elif name is not None and (m := HUNK.match(line)):
-            old, start, new = int(m.group(1) or 1), int(m.group(2)), int(m.group(3) or 1)
+            start, new = int(m.group(1)), int(m.group(2) or 1)
             if new:
                 added.setdefault(name, set()).update(range(start, start + new))
     return added

@@ -518,17 +518,28 @@ def _since(root: Path, ref: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_the_since_mode_reads_only_what_the_branch_adds(tmp_path):
-    root = planted(tmp_path, {"docs/old.md": "The RDAP server.\n", "docs/glossary.md": "| MCP | Model Context |\n"})
+    # A renamed file gives only its added line, and a pure rename, a deleted file and a binary file give none
+    # (dropping -M or R from --diff-filter went unseen).
+    unexplained = "".join(f"The RDAP server {n} answers.\n" for n in range(6))
+    root = planted(tmp_path, {"docs/old.md": "The RDAP server.\n", "docs/glossary.md": "| MCP | Model Context |\n",
+                              "docs/edited.md": unexplained, "docs/pure.md": unexplained, "docs/gone.md": unexplained})
     _commit(root, "base")
     subprocess.run(["git", "-C", str(root), "branch", "base"], check=True, timeout=60)
     (root / "docs" / "new.md").write_text("The OSINT lane asks MCP.\n")
     (root / "docs" / "old.md").write_text("The RDAP server.\nIt answers JSON.\n")
-    gitrepo.stage(root, "docs/new.md", "docs/old.md")
+    for name, to in (("edited", "moved"), ("pure", "renamed")):
+        subprocess.run(["git", "-C", str(root), "mv", f"docs/{name}.md", f"docs/{to}.md"], check=True, timeout=60)
+    (root / "docs" / "moved.md").write_text(unexplained + "The TLD list.\n")
+    subprocess.run(["git", "-C", str(root), "rm", "-q", "docs/gone.md"], check=True, timeout=60)
+    (root / "docs" / "binary.md").write_bytes(b"\x00\xff The ADR.\n")
+    gitrepo.stage(root, "docs/new.md", "docs/old.md", "docs/moved.md", "docs/binary.md")
     _commit(root, "branch")
     res = _since(root, "base")
     assert res.returncode == 1, res.stdout + res.stderr
     assert [line.split(" is ")[0] for line in res.stdout.splitlines() if line.startswith("error:")] == [
-        "error: docs/new.md:1: OSINT"]
+        "error: docs/moved.md:7: TLD", "error: docs/new.md:1: OSINT"]
+    (root / "docs" / "moved.md").write_text(unexplained + "The top-level domain (TLD) list.\n")
+    gitrepo.stage(root, "docs/moved.md")
     (root / "docs" / "new.md").write_text("Open source intelligence (OSINT) lanes ask MCP.\nIt is not a bug, it is a rule.\n")
     gitrepo.stage(root, "docs/new.md")
     _commit(root, "spelled out")
