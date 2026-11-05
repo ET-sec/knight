@@ -9,11 +9,21 @@ key, an extra step or a softened step could put it back offline. A finding can a
 by itself can switch the audit off, an ignore comment on the uses line hides it, and a .gitignore hides a tracked
 workflow from collection. --no-config, --no-ignores and --collect=all close those, and no zizmor config file is kept.
 A workflow zizmor cannot parse is skipped with a warning, so --strict-collection makes it fail the job instead.
+
+No action runs before zizmor (M1, 2026-11-05): an action pinned to an impostor commit could plant a zizmor of its
+own, so the job fetches the commit with plain git, the token on that one command line, checks the runner's python3
+is the Python scripts/requirements.txt is hashed for, and installs zizmor by hash in a venv of it. The step tests run
+the fetch as CI does, for the merge commit a pull request runs on and for a push to main; the real proof is this pull
+request's own CI run.
 """
 
 import argparse
+import base64
 import importlib.util
+import os
+import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -26,10 +36,30 @@ sys.path.insert(0, str(REPO / "scripts"))
 
 CI = ".github/workflows/ci.yml"
 AUDIT = "workflow-audit"
-RUN = "zizmor --no-config --no-ignores --collect=all --strict-collection .github"
-TEMPLATE = (f"{CI}: the {AUDIT} job differs from its template at {{}}; zizmor runs online with the workflow's token"
-            " at step level, reads no config file, ignore comment or .gitignore, audits all of .github, fails on a"
-            " file it cannot parse and has no fallback to --offline (scripts/check_repo.py AUDIT_JOB)")
+RUNNER = "ubuntu-24.04"
+TOKEN_ENV = {"GH_TOKEN": "${{ github.token }}"}
+ZIZMOR = '"$RUNNER_TEMP/zizmor/bin/zizmor"'
+RUN = f"{ZIZMOR} --no-config --no-ignores --collect=all --strict-collection .github\n"
+# The job's run lines, word for word, so a change to the template in scripts/check_repo.py alone is caught here.
+FETCH = ("git init -q\n"
+         "git -c http.extraheader=\"AUTHORIZATION: basic $(printf 'x-access-token:%s' \"$GH_TOKEN\" | base64 | tr -d"
+         " '\\n')\" fetch -q --no-tags --depth=1 \"https://github.com/${GITHUB_REPOSITORY}\" \"+${GITHUB_SHA}\"\n"
+         "git checkout -q --detach FETCH_HEAD\n")
+PYTHON_CHECK = ("want=\"$(sed -n 's/^# Hashed for Python \\([0-9]*\\.[0-9]*\\) .*/\\1/p' scripts/requirements.txt)\"\n"
+                "have=\"$(python3 -c 'import sys; print(\"%d.%d\" % sys.version_info[:2])')\"\n"
+                "if [ -z \"$want\" ] || [ \"$have\" != \"$want\" ]; then\n"
+                "  echo \"python3 is $have; scripts/requirements.txt is hashed for Python ${want:-it does not name}\" >&2\n"
+                "  exit 1\n"
+                "fi\n")
+VENV = ("python3 -m venv \"$RUNNER_TEMP/zizmor\"\n"
+        "\"$RUNNER_TEMP/zizmor/bin/pip\" install --require-hashes -r scripts/requirements.txt\n")
+TEMPLATE = (f"{CI}: the {AUDIT} job differs from its template at {{}}; it runs no action, fetches the commit with"
+            " plain git and the token on the fetch command alone, installs zizmor by hash in a venv of the runner's"
+            " checked python3, and zizmor runs online with the workflow's token at step level, reads no config file,"
+            " ignore comment or .gitignore, audits all of .github, fails on a file it cannot parse and has no fallback"
+            " to --offline (scripts/check_repo.py AUDIT_JOB)")
+STEP_SECONDS = 60
+FAKE_TOKEN = "knight-test-token-0f1e2d3c4b5a"  # a stand-in, not a credential
 CONFIG = ("{}: a zizmor config file, which could switch an audit off; the {} job runs zizmor with --no-config, and"
           " no config file is kept in the tree")
 
@@ -43,7 +73,7 @@ def _module(root):
 
 
 def _audit_step(job):
-    return next(s for s in job["steps"] if "zizmor" in str(s.get("run", "")))
+    return next(s for s in job["steps"] if s.get("name") == "Audit this repository's own workflows")
 
 
 @pytest.fixture
@@ -79,21 +109,34 @@ def test_zizmor_runs_online_with_the_workflow_token_at_step_level():
     job = yaml.safe_load((REPO / CI).read_text())["jobs"][AUDIT]
     step = _audit_step(job)
     assert step["run"] == RUN
-    assert step["env"] == {"GH_TOKEN": "${{ github.token }}"}
+    assert step["env"] == TOKEN_ENV
     assert not any("--offline" in str(s.get("run", "")) for s in job["steps"])
     assert "permissions" not in job and "env" not in job
+
+
+def test_the_job_runs_no_action_and_is_held_to_these_lines():
+    # Each line here is the template's, so loosening scripts/check_repo.py AUDIT_JOB and ci.yml together still fails.
+    job = yaml.safe_load((REPO / CI).read_text())["jobs"][AUDIT]
+    assert job["runs-on"] == RUNNER
+    assert [s.get("run") for s in job["steps"]] == [FETCH, PYTHON_CHECK, VENV, RUN]
+    assert [s.get("env") for s in job["steps"]] == [TOKEN_ENV, None, None, TOKEN_ENV]
+    assert not any("uses" in s for s in job["steps"])
+    assert _module(REPO).AUDIT_JOB == job
+    # Every other job keeps its actions; only this one has none.
+    others = [j for jid, j in yaml.safe_load((REPO / CI).read_text())["jobs"].items() if jid != AUDIT]
+    assert any("uses" in s for j in others for s in j.get("steps", []))
 
 
 @pytest.mark.parametrize("change", [
     {"run": "zizmor --offline .github/workflows"},
     {"run": "zizmor -o .github/workflows"},
-    {"run": "zizmor .github/workflows || zizmor --offline .github/workflows"},
-    {"run": "zizmor --no-online-audits .github/workflows"},
-    {"run": "zizmor --no-ignores --collect=all --strict-collection .github"},
-    {"run": "zizmor --no-config --collect=all --strict-collection .github"},
-    {"run": "zizmor --no-config --no-ignores --strict-collection .github"},
-    {"run": "zizmor --no-config --no-ignores --collect=all --strict-collection .github/workflows"},
-    {"run": "zizmor --no-config --no-ignores --collect=all .github"},
+    {"run": f"{ZIZMOR} .github/workflows || {ZIZMOR} --offline .github/workflows\n"},
+    {"run": f"{ZIZMOR} --no-online-audits .github/workflows\n"},
+    {"run": f"{ZIZMOR} --no-ignores --collect=all --strict-collection .github\n"},
+    {"run": f"{ZIZMOR} --no-config --collect=all --strict-collection .github\n"},
+    {"run": f"{ZIZMOR} --no-config --no-ignores --strict-collection .github\n"},
+    {"run": f"{ZIZMOR} --no-config --no-ignores --collect=all --strict-collection .github/workflows\n"},
+    {"run": f"{ZIZMOR} --no-config --no-ignores --collect=all .github\n"},
     {"env": {}},
     {"env": {"GH_TOKEN": "${{ github.token }}", "ZIZMOR_OFFLINE": "true"}},
     {"env": {"GH_TOKEN": "${{ github.token }}", "ZIZMOR_NO_ONLINE_AUDITS": "true"}},
@@ -163,27 +206,186 @@ def test_a_job_key_that_could_change_what_zizmor_runs_is_reported(audit, key, va
                              " nothing around its steps changes what zizmor runs"]
 
 
-@pytest.mark.parametrize("key, value", [("runs-on", "self-hosted"), ("timeout-minutes", 300)])
+@pytest.mark.parametrize("key, value", [("runs-on", "self-hosted"), ("runs-on", "ubuntu-latest"),
+                                        ("runs-on", "ubuntu-22.04"), ("timeout-minutes", 300)])
 def test_a_job_key_off_the_template_is_reported(audit, key, value):
+    # ubuntu-latest moves to a new image, and its python3, when GitHub says so; the runner is named.
     def other(job):
         job[key] = value
 
     assert audit(other) == [TEMPLATE.format(key)]
 
 
-def test_an_action_pin_bumped_passes(audit):
-    # Dependabot moves the pin after the `@`; check_workflows holds it to a full commit SHA.
-    def bump(job):
-        job["steps"][0]["uses"] = "actions/checkout@" + "0" * 40
-
-    assert audit(bump) == []
+CHECKOUT = {"uses": "actions/checkout@" + "0" * 40, "with": {"persist-credentials": False}}
+SETUP = {"uses": "actions/setup-python@" + "0" * 40, "with": {"python-version": "3.12"}}
 
 
-def test_another_action_in_place_of_checkout_is_reported(audit):
-    def other(job):
-        job["steps"][0]["uses"] = "example/checkout@" + "0" * 40
+@pytest.mark.parametrize("at, step, where", [
+    (0, CHECKOUT, "step 1"),
+    (1, SETUP, "step 2"),
+    (3, {"uses": "example/tool@" + "0" * 40}, "step 4"),
+    (None, CHECKOUT, "step 1"),
+], ids=["checkout-first", "setup-python", "any-action", "checkout-in-place-of-the-fetch"])
+def test_an_action_before_zizmor_is_reported(audit, at, step, where):
+    # An action pinned to an impostor commit runs before zizmor and could put a zizmor of its own on the path.
+    def action(job):
+        if at is None:
+            job["steps"][0] = dict(step)
+        else:
+            job["steps"].insert(at, dict(step))
 
-    assert audit(other) == [TEMPLATE.format("step 1")]
+    assert audit(action) == [TEMPLATE.format(where)]
+
+
+@pytest.mark.parametrize("index, change", [
+    (0, {"run": FETCH.replace("git checkout -q --detach FETCH_HEAD", "git checkout -q FETCH_HEAD")}),
+    (0, {"run": FETCH.replace("git init -q\n", "git init -q\ngit config http.extraheader \"AUTHORIZATION: basic"
+                                               " $(printf 'x-access-token:%s' \"$GH_TOKEN\" | base64)\"\n")}),
+    (0, {"run": "set -x\n" + FETCH}),
+    (0, {"run": FETCH.replace("--depth=1 ", "")}),
+    (0, {"env": {}}),
+    (1, {"run": "true\n"}),
+    (1, {"env": TOKEN_ENV}),
+    (2, {"env": TOKEN_ENV}),
+    (2, {"run": VENV.replace("--require-hashes ", "")}),
+], ids=["no-detach", "token-in-git-config", "trace", "full-history", "fetch-no-token", "no-python-check",
+        "token-to-python-check", "token-to-install", "install-unhashed"])
+def test_a_changed_fetch_check_or_install_step_is_reported(audit, index, change):
+    def soften(job):
+        step = job["steps"][index]
+        step.update(change)
+        if change.get("env") == {}:
+            step.pop("env")
+
+    assert audit(soften) == [TEMPLATE.format(f"step {index + 1}")]
+
+
+def _git_env(tmp_path: Path) -> dict[str, str]:
+    """git as a clean runner has it: no system or global config but the one written here, no hook's GIT_DIR."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({"HOME": str(tmp_path / "home"), "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+    return env
+
+
+def _git(cwd: Path, env: dict[str, str], *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=STEP_SECONDS,
+                          check=True).stdout.strip()
+
+
+def _commit(work: Path, env: dict[str, str], name: str) -> str:
+    (work / name).write_text(name)
+    _git(work, env, "add", name)
+    _git(work, env, "commit", "-q", "-m", name)
+    return _git(work, env, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def origin(tmp_path):
+    """A repository served the way github.com serves this one: main, and a pull request's merge commit held only under
+    refs/pull/1/merge. https://github.com/<owner>/<repo> is rewritten to it, and git logs each command line it runs."""
+    env = _git_env(tmp_path)
+    (tmp_path / "home").mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    _git(work, env, "init", "-q", "-b", "main")
+    main = _commit(work, env, "main.txt")
+    _git(work, env, "checkout", "-q", "-b", "feature")
+    _commit(work, env, "feature.txt")
+    _git(work, env, "checkout", "-q", "main")
+    _git(work, env, "merge", "-q", "--no-ff", "--no-edit", "feature")
+    merge = _git(work, env, "rev-parse", "HEAD")
+    _git(work, env, "reset", "-q", "--hard", main)
+    _git(work, env, "update-ref", "refs/pull/1/merge", merge)
+    _git(work, env, "branch", "-q", "-D", "feature")
+    served = tmp_path / "served.git"
+    _git(tmp_path, env, "clone", "-q", "--mirror", str(work), str(served))
+    _git(served, env, "config", "uploadpack.allowReachableSHA1InWant", "true")
+    (tmp_path / "gitconfig").write_text(f'[url "file://{served}"]\n\tinsteadOf = https://github.com/owner/repo\n')
+    real = shutil.which("git")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/git").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "{tmp_path}/argv.log"\nexec "{real}" "$@"\n')
+    (tmp_path / "bin/git").chmod(0o755)
+    env["PATH"] = f"{tmp_path / 'bin'}{os.pathsep}{env['PATH']}"
+    return {"env": env, "main": main, "merge": merge, "root": tmp_path}
+
+
+def _run_step(script: str, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
+    # GitHub runs a bash step as bash --noprofile --norc -eo pipefail {0}.
+    return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=cwd, env=env,
+                          capture_output=True, text=True, timeout=STEP_SECONDS, check=False)
+
+
+@pytest.mark.parametrize("event, sha", [("pull_request", "merge"), ("push", "main")])
+def test_the_fetch_step_checks_out_the_commit_ci_runs_on(origin, event, sha):
+    # On pull_request GITHUB_SHA is the merge commit GitHub keeps under refs/pull/<n>/merge, on no branch; on a push to
+    # main it is the pushed commit. Either is fetched alone, by its SHA, and checked out detached.
+    job = yaml.safe_load((REPO / CI).read_text())["jobs"][AUDIT]
+    step = job["steps"][0]
+    want = origin[sha]
+    ws = origin["root"] / "workspace"
+    ws.mkdir()
+    env = {**origin["env"], **{k: v.replace("${{ github.token }}", FAKE_TOKEN) for k, v in step["env"].items()},
+           "GITHUB_REPOSITORY": "owner/repo", "GITHUB_SHA": want, "GITHUB_EVENT_NAME": event}
+    ran = _run_step(step["run"], ws, env)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert _git(ws, env, "rev-parse", "HEAD") == want
+    assert subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=ws, env=env, check=False).returncode != 0
+    assert _git(ws, env, "rev-list", "--count", "HEAD") == "1"
+    assert (ws / "feature.txt").exists() == (sha == "merge")
+    # The token went out once, as the fetch's basic auth header, and is nowhere in the step's output or the clone.
+    argv = (origin["root"] / "argv.log").read_text().splitlines()
+    headers = [a for a in argv if a.startswith("http.extraheader=")]
+    assert len(headers) == 1
+    assert base64.b64decode(headers[0].split("basic ", 1)[1]).decode() == f"x-access-token:{FAKE_TOKEN}"
+    assert FAKE_TOKEN not in ran.stdout + ran.stderr
+    encoded = headers[0].split("basic ", 1)[1]
+    for path in (ws / ".git").rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            assert FAKE_TOKEN.encode() not in data and encoded.encode() not in data, path
+    assert "extraheader" not in _git(ws, env, "config", "--list", "--show-origin")
+
+
+def _python_check(tmp_path: Path, version: str | None, header: bool = True) -> subprocess.CompletedProcess:
+    """The python3 check step, with a python3 on the path that reports `version`, or fails when it is None."""
+    job = yaml.safe_load((REPO / CI).read_text())["jobs"][AUDIT]
+    (tmp_path / "scripts").mkdir()
+    text = (REPO / "scripts/requirements.txt").read_text()
+    if not header:
+        text = re.sub(r"(?m)^# Hashed for Python .*\n", "", text)
+    (tmp_path / "scripts/requirements.txt").write_text(text)
+    (tmp_path / "bin").mkdir()
+    body = f"echo {version}" if version else "exit 127"
+    (tmp_path / "bin/python3").write_text(f"#!/bin/sh\n{body}\n")
+    (tmp_path / "bin/python3").chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+    return _run_step(job["steps"][1]["run"], tmp_path, env)
+
+
+def test_the_python_check_passes_the_python_requirements_txt_is_hashed_for(tmp_path):
+    want = re.search(r"(?m)^# Hashed for Python (\d+\.\d+) ", (REPO / "scripts/requirements.txt").read_text())
+    assert want, "scripts/requirements.txt names no Python it is hashed for"
+    ran = _python_check(tmp_path, want.group(1))
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+@pytest.mark.parametrize("version, header", [("3.11", True), ("3.13", True), ("3.1", True), (None, True),
+                                             ("3.12", False)],
+                         ids=["older", "newer", "prefix", "no-python3", "no-header"])
+def test_the_python_check_fails_closed_on_another_python(tmp_path, version, header):
+    ran = _python_check(tmp_path, version, header)
+    assert ran.returncode != 0, ran.stdout + ran.stderr
+
+
+def test_requirements_txt_names_the_python_every_ci_job_sets_up():
+    # The other jobs install scripts/requirements.txt under setup-python; the version they ask for is the one it names.
+    want = re.search(r"(?m)^# Hashed for Python (\d+\.\d+) ", (REPO / "scripts/requirements.txt").read_text())
+    jobs = yaml.safe_load((REPO / CI).read_text())["jobs"].values()
+    asked = {str(s["with"]["python-version"]) for j in jobs for s in j.get("steps", [])
+             if str(s.get("uses", "")).startswith("actions/setup-python@")}
+    assert want and asked == {want.group(1)}
 
 
 def test_a_missing_audit_job_is_reported(audit):

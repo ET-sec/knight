@@ -1222,29 +1222,49 @@ AUDIT = "workflow-audit"
 # switch an audit off (--no-config, and check_workflow_audit refuses the file), a `# zizmor: ignore[...]` comment on
 # the line hides it (--no-ignores), and a .gitignore hides a tracked workflow from collection (--collect=all). It audits
 # all of .github, so composite actions there too. A file zizmor cannot parse as a workflow or action is only warned
-# about and skipped with exit 0, so --strict-collection makes it fail the job (CI follow-up, 2026-11-05). zizmor is
-# the version scripts/requirements.txt pins by hash. Only the ref after an action's `@` may change; check_workflows
-# holds it to a full commit SHA.
-AUDIT_RUN = "zizmor --no-config --no-ignores --collect=all --strict-collection .github"
+# about and skipped with exit 0, so --strict-collection makes it fail the job (CI follow-up, 2026-11-05).
+#
+# No action runs before zizmor (M1, ruled 2026-11-05): an action pinned to an impostor commit runs before the audit
+# that would catch it and could put a zizmor of its own on the path. So the job fetches the commit CI runs on with
+# plain git, by its SHA (on pull_request the merge commit under refs/pull/<n>/merge, on a push the pushed commit),
+# depth 1, checked out detached. The repository is private, so the fetch needs the token; it goes only on that one
+# command line as an http.extraheader, never into git config or the clone, and no step traces its commands. Then the
+# runner's own python3, on the named ubuntu-24.04 image, must be the Python scripts/requirements.txt says it is hashed
+# for, and zizmor is installed by hash into a venv of it. GH_TOKEN is in the fetch and zizmor steps alone. Once the
+# repository is public the fetch needs no token and loses it (docs/security-checklist.md).
+AUDIT_FETCH = (
+    "git init -q\n"
+    "git -c http.extraheader=\"AUTHORIZATION: basic $(printf 'x-access-token:%s' \"$GH_TOKEN\" | base64 | tr -d '\\n')\""
+    " fetch -q --no-tags --depth=1 \"https://github.com/${GITHUB_REPOSITORY}\" \"+${GITHUB_SHA}\"\n"
+    "git checkout -q --detach FETCH_HEAD\n"
+)
+AUDIT_PYTHON = (
+    "want=\"$(sed -n 's/^# Hashed for Python \\([0-9]*\\.[0-9]*\\) .*/\\1/p' scripts/requirements.txt)\"\n"
+    "have=\"$(python3 -c 'import sys; print(\"%d.%d\" % sys.version_info[:2])')\"\n"
+    "if [ -z \"$want\" ] || [ \"$have\" != \"$want\" ]; then\n"
+    "  echo \"python3 is $have; scripts/requirements.txt is hashed for Python ${want:-it does not name}\" >&2\n"
+    "  exit 1\n"
+    "fi\n"
+)
+AUDIT_VENV = (
+    "python3 -m venv \"$RUNNER_TEMP/zizmor\"\n"
+    "\"$RUNNER_TEMP/zizmor/bin/pip\" install --require-hashes -r scripts/requirements.txt\n"
+)
+AUDIT_RUN = "\"$RUNNER_TEMP/zizmor/bin/zizmor\" --no-config --no-ignores --collect=all --strict-collection .github\n"
+AUDIT_TOKEN = {"GH_TOKEN": "${{ github.token }}"}
 AUDIT_JOB = {
-    "runs-on": "ubuntu-latest",
+    "runs-on": "ubuntu-24.04",
     "timeout-minutes": 10,
     "steps": [
-        {"uses": "actions/checkout", "with": {"persist-credentials": False}},
-        {"uses": "actions/setup-python", "with": {"python-version": "3.12"}},
-        {"run": "pip install --require-hashes -r scripts/requirements.txt"},
-        {"name": "Audit this repository's own workflows", "env": {"GH_TOKEN": "${{ github.token }}"}, "run": AUDIT_RUN},
+        {"name": "Fetch this commit with plain git, the token on the fetch command alone", "env": AUDIT_TOKEN,
+         "run": AUDIT_FETCH},
+        {"name": "The runner's python3 is the Python scripts/requirements.txt is hashed for", "run": AUDIT_PYTHON},
+        {"name": "Install zizmor by hash in a venv of the runner's python3", "run": AUDIT_VENV},
+        {"name": "Audit this repository's own workflows", "env": AUDIT_TOKEN, "run": AUDIT_RUN},
     ],
 }
 # The names zizmor looks for a config file under, matched without case anywhere in the tree.
 ZIZMOR_CONFIG = re.compile(r"zizmor\.ya?ml", re.IGNORECASE)
-
-
-def _without_ref(step: object) -> object:
-    """A step with the ref after its action's `@` cut off, so a Dependabot bump compares equal."""
-    if isinstance(step, dict) and isinstance(step.get("uses"), str):
-        return {**step, "uses": step["uses"].split("@", 1)[0]}
-    return step
 
 
 def check_workflow_audit(errors: list[str]) -> None:
@@ -1274,12 +1294,12 @@ def check_workflow_audit(errors: list[str]) -> None:
         errors.append(f"{CI}: the {AUDIT} job sets {', '.join(extra)}; it has only runs-on, timeout-minutes and steps,"
                       " so nothing around its steps changes what zizmor runs")
         return
-    steps = job.get("steps")
-    have = {**job, "steps": [_without_ref(s) for s in steps] if isinstance(steps, list) else steps}
-    if have != AUDIT_JOB:
-        errors.append(f"{CI}: the {AUDIT} job differs from its template at {_first_difference(have, AUDIT_JOB)}; zizmor"
-                      " runs online with the workflow's token at step level, reads no config file, ignore comment or"
-                      " .gitignore, audits all of .github, fails on a file it cannot parse and has no fallback to --offline"
+    if job != AUDIT_JOB:
+        errors.append(f"{CI}: the {AUDIT} job differs from its template at {_first_difference(job, AUDIT_JOB)}; it runs"
+                      " no action, fetches the commit with plain git and the token on the fetch command alone, installs"
+                      " zizmor by hash in a venv of the runner's checked python3, and zizmor runs online with the"
+                      " workflow's token at step level, reads no config file, ignore comment or .gitignore, audits all"
+                      " of .github, fails on a file it cannot parse and has no fallback to --offline"
                       " (scripts/check_repo.py AUDIT_JOB)")
 
 

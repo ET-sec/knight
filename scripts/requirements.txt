@@ -1,4 +1,6 @@
 # Tools used by CI. Pinned by version and hash; Dependabot proposes updates.
+# Hashed for Python 3.12 on Linux x86_64: setup-python in the CI jobs, and the runner's python3 in workflow-audit,
+# whose job checks it against this line before it installs.
 pyyaml==6.0.3 \
     --hash=sha256:00c4bdeba853cc34e7dd471f16b4114f4162dc03e6b7afcc2128711f0eca823c \
     --hash=sha256:0150219816b6a1fa26fb4699fb7daa9caf09eb1999f3b70fb6e786805e80375a \

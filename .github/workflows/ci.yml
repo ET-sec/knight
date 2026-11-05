@@ -556,24 +556,42 @@ jobs:
       - name: Scan full history for secrets
         run: ./gitleaks git . --redact --no-banner --config .gitleaks.toml
 
+  # No action runs in this job: one pinned to an impostor commit would run before the audit that catches it and could
+  # put a zizmor of its own on the path. Every line is held by scripts/check_repo.py AUDIT_JOB.
   workflow-audit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - run: pip install --require-hashes -r scripts/requirements.txt
+      # The commit CI runs on, by SHA: on pull_request the merge commit under refs/pull/<n>/merge, on a push the
+      # pushed one. The repository is private, so the fetch needs the token; it goes on this one command line, never
+      # into git config or the clone, and nothing here traces commands. Once the repository is public the token goes.
+      - name: Fetch this commit with plain git, the token on the fetch command alone
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY}" "+${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+      - name: The runner's python3 is the Python scripts/requirements.txt is hashed for
+        run: |
+          want="$(sed -n 's/^# Hashed for Python \([0-9]*\.[0-9]*\) .*/\1/p' scripts/requirements.txt)"
+          have="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+          if [ -z "$want" ] || [ "$have" != "$want" ]; then
+            echo "python3 is $have; scripts/requirements.txt is hashed for Python ${want:-it does not name}" >&2
+            exit 1
+          fi
+      - name: Install zizmor by hash in a venv of the runner's python3
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zizmor"
+          "$RUNNER_TEMP/zizmor/bin/pip" install --require-hashes -r scripts/requirements.txt
       # Online, so the impostor-commit audit asks GitHub whether each pinned commit is on a branch or tag of its
       # action's repository; a commit only a fork holds passes offline. The token is the workflow's contents: read
-      # one. GH_TOKEN is set in this step alone, and no job-level env or permissions widen it. With no route to
-      # GitHub's API zizmor fails, and nothing falls back to --offline. It reads no config file, honours no ignore
-      # comment or .gitignore, audits all of .github, and fails on a file it cannot parse (--strict-collection), which
-      # it would otherwise skip with a warning (scripts/check_repo.py AUDIT_JOB).
+      # one. GH_TOKEN is set in this step and the fetch alone, and no job-level env or permissions widen it. With no
+      # route to GitHub's API zizmor fails, and nothing falls back to --offline. It reads no config file, honours no
+      # ignore comment or .gitignore, audits all of .github, and fails on a file it cannot parse (--strict-collection),
+      # which it would otherwise skip with a warning (scripts/check_repo.py AUDIT_JOB).
       - name: Audit this repository's own workflows
         env:
           GH_TOKEN: ${{ github.token }}
-        run: zizmor --no-config --no-ignores --collect=all --strict-collection .github
+        run: |
+          "$RUNNER_TEMP/zizmor/bin/zizmor" --no-config --no-ignores --collect=all --strict-collection .github
