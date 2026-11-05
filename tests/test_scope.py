@@ -708,10 +708,12 @@ def test_an_ipv4_mapped_range_reads_as_its_ipv4_network():
     assert "read as" not in scope.target_lines({"targets": ["::/80"]})[0]
 
 
-# 3A/10 repair: a scope with a malformed field shows no summary. Failed before: the summary iterated `targets: 5` and
-# knight scope sign ended in a TypeError traceback. Since the review of 2026-11-05 the command refuses it, with the
-# schema's words, before it shows or signs anything.
-def test_a_scope_whose_targets_is_not_a_list_shows_no_summary(lab, keys, capsys):
+# 3A/10 repair: a scope with a malformed field is refused before anything is shown. Failed before: the summary
+# iterated `targets: 5` and knight scope sign ended in a TypeError traceback. The schema check
+# refuses it, with the schema's words, before the summary is built, so the summary's own guard against a
+# malformed field is not reached here: removing it leaves this test green, an equivalent mutant while the schema
+# refuses every field the summary reads.
+def test_a_scope_whose_targets_is_not_a_list_is_refused_by_the_schema_before_any_summary(lab, keys, capsys):
     _with_targets(lab, 5)
     capsys.readouterr()
     assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
