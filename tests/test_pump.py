@@ -2983,33 +2983,37 @@ def test_a_batch_thread_that_cannot_start_is_logged_and_its_submission_runs_on_a
 
 def test_a_better_class_is_taken_up_beside_slots_batches_of_a_worse_one(tmp_path):
     """Deviation from the plan, which bounds the batches at `slots` whatever their class: a P2 submission is taken up
-    beside `slots` running P3 batches, so the scheduler still starts its calls first (decide.py), and a P3 one waits."""
+    beside `slots` running P3 batches, so the scheduler still starts its calls first (decide.py), and a P3 one waits.
+    The state is set up in a form the base pump also takes, so on base 55325804 the test
+    fails on the bound itself, the first look taking up the older P3 `later` beside a full P3 class."""
     base = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), admit_seq=1)
     urgent = dataclasses.replace(base, sub_id="u" * 32)
     later = dataclasses.replace(base, sub_id="l" * 32)
     runner = pump.Pump(Admitted([later, urgent], {urgent.sub_id: "P2"}), control.Holds(),  # type: ignore[arg-type]
                        sched.Scheduler(1))
-    assert runner.slots == 1
+    assert runner.sched.slots == 1
     with runner._lock:
         runner._batches["p" * 32] = threading.Thread()
-        runner._kinds["p" * 32] = (ENG, "P3")
+        vars(runner).setdefault("_kinds", {})["p" * 32] = (ENG, "P3")
     assert runner.next() == urgent
     with runner._lock:
         runner._batches["q" * 32] = threading.Thread()
-        runner._kinds["q" * 32] = (ENG, "P2")
+        vars(runner).setdefault("_kinds", {})["q" * 32] = (ENG, "P2")
     assert runner.next() is None
 
 
 def test_batches_of_a_held_engagement_keep_no_other_engagements_submission_waiting(tmp_path):
     """Deviation from the plan: a batch of a held engagement waits for continue and runs no call, so it counts toward
-    no bound, and a pause that holds `slots` batches never keeps another engagement's submission out."""
+    no bound, and a pause that holds `slots` batches never keeps another engagement's submission out. The
+    state is set up in a form the base pump also takes, so on base 55325804 the test fails on the
+    bound itself, the first look taking up `other` beside a full P3 class."""
     base = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), admit_seq=1)
     other = dataclasses.replace(base, sub_id="o" * 32, engagement="lab-002")
     holds = control.Holds()
     runner = pump.Pump(Admitted([other]), holds, sched.Scheduler(1))  # type: ignore[arg-type]
     with runner._lock:
         runner._batches["p" * 32] = threading.Thread()
-        runner._kinds["p" * 32] = (ENG, "P3")
+        vars(runner).setdefault("_kinds", {})["p" * 32] = (ENG, "P3")
     assert runner.next() is None
     holds.hold(ENG, "paused")
     assert runner.next() == other
