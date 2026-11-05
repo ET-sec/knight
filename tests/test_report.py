@@ -1054,6 +1054,8 @@ TRIPWIRE_CASES = {
     "sqlite": ("sqlite3.connect", "q.db", lambda watched, other: sqlite3.connect(watched / "q.db")),
     "sqlite-uri": ("sqlite3.connect", "q.db",
                    lambda watched, other: sqlite3.connect(f"file:{urllib.parse.quote(str(watched / 'q.db'))}?mode=rwc", uri=True)),
+    # A database name that does not start "file:" is the file of that name, percent sign and all.
+    "sqlite-percent": ("sqlite3.connect", "q%41.db", lambda watched, other: sqlite3.connect(watched / "q%41.db")),
     "unix-connect": ("socket.connect", "s.sock", lambda watched, other: _on_unix_socket("connect")),
     "unix-bind": ("socket.bind", "s.sock", lambda watched, other: _on_unix_socket("bind")),
     # Only a database name is read as a URI: a file whose name starts "file:" is the file of that name.
@@ -1106,17 +1108,37 @@ def test_conftests_tripwire_fails_its_test_after_a_refused_operation(request):
     assert realknight._armed == before
 
 
-def test_conftests_tripwire_stands_aside_for_the_real_anchor_tests(request, monkeypatch):
-    # CI's policy job reads the installed anchor on purpose in tests/test_anchor_real.py; there the fixture arms nothing.
-    real = types.SimpleNamespace(node=types.SimpleNamespace(path=Path("tests/test_anchor_real.py")))
+def _a_test_in(name):
+    """A stand-in for a test's request, as far as tests/conftest.py's `real_anchor_test` reads it."""
+    return types.SimpleNamespace(node=types.SimpleNamespace(path=Path("tests") / name))
+
+
+@pytest.mark.parametrize("flag, name, arms", [("1", "test_anchor_real.py", False), ("1", "test_report.py", True),
+                                              (None, "test_anchor_real.py", True)])
+def test_conftests_tripwire_stands_aside_for_the_real_anchor_tests(request, monkeypatch, flag, name, arms):
+    # CI's policy job reads the installed anchor on purpose in tests/test_anchor_real.py; there the fixture arms
+    # nothing. It takes both the flag and that file: any other file with the flag, or that file without it, is armed.
     before = list(realknight._armed)
     with monkeypatch.context() as m:
-        m.setenv("KNIGHT_REAL_ANCHOR_TESTS", "1")
-        tripwire = _conftest_fixture(request, "_armed_tripwire")(real)
+        m.delenv("KNIGHT_REAL_ANCHOR_TESTS", raising=False)
+        if flag:
+            m.setenv("KNIGHT_REAL_ANCHOR_TESTS", flag)
+        tripwire = _conftest_fixture(request, "_armed_tripwire")(_a_test_in(name))
         next(tripwire)
-        assert realknight._armed == before
+        assert len(realknight._armed) == len(before) + arms
         with pytest.raises(StopIteration):
             next(tripwire)
+    assert realknight._armed == before
+
+
+def test_conftests_seam_check_stands_aside_for_the_real_anchor_tests(request, monkeypatch):
+    with monkeypatch.context() as m:
+        m.setenv("KNIGHT_REAL_ANCHOR_TESTS", "1")
+        m.setattr(anchor, "anchor_path", lambda: anchor.REAL_PATH)
+        seams = _conftest_fixture(request, "_seams_stand")(None, None, _a_test_in("test_anchor_real.py"))
+        next(seams)
+        with pytest.raises(StopIteration):
+            next(seams)
 
 
 def test_conftests_seam_check_fails_a_test_that_ends_with_a_seam_lost(request, monkeypatch):
@@ -1126,6 +1148,46 @@ def test_conftests_seam_check_fails_a_test_that_ends_with_a_seam_lost(request, m
         m.delenv("KNIGHT_HOME")
         with pytest.raises(AssertionError, match="lost its isolation: KNIGHT_HOME is unset"):
             next(seams)
+
+
+def test_the_tripwire_fixture_fails_a_test_that_ends_with_a_seam_lost(monkeypatch):
+    fixture = realknight.real_knight_untouched.__wrapped__()
+    next(fixture)
+    with monkeypatch.context() as m:
+        m.delenv("KNIGHT_HOME")
+        with pytest.raises(AssertionError, match="lost its isolation: KNIGHT_HOME is unset"):
+            next(fixture)
+
+
+class _EmptiedOnIndex(list):
+    """An armed list another thread emptied between a check that it was not empty and the read of its last entry."""
+
+    def __bool__(self):
+        return True
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return []
+        raise IndexError("list index out of range")
+
+
+def test_the_hook_reads_the_armed_list_once(tmp_path, monkeypatch):
+    # A thread that outlives its test may fire an event while the last block is disarmed; the hook takes one slice.
+    with monkeypatch.context() as m:
+        m.setattr(realknight, "_armed", _EmptiedOnIndex())
+        assert realknight._hook("open", (str(tmp_path / "f"),)) is None
+
+
+def test_the_hook_is_added_once_however_many_blocks_arm(tmp_path, monkeypatch):
+    # Every audit event calls every hook, so a hook per block would slow each later test.
+    added = []
+    with monkeypatch.context() as m:
+        m.setattr(realknight, "_installed", False)
+        m.setattr(sys, "addaudithook", added.append)
+        for _ in range(2):
+            with realknight.watching((str(tmp_path),)):
+                pass
+    assert added == [realknight._hook]
 
 
 def test_the_ipv6_live_families_fixture_reads_a_private_home_under_the_tripwire(tmp_path_factory, monkeypatch):
@@ -1179,6 +1241,7 @@ def test_the_tripwire_matches_a_doubled_slash_and_on_macos_any_case(tmp_path):
     watched = str(tmp_path / "watched")
     assert realknight.under("/" + watched + "/f", (watched,))
     assert realknight.under(watched.upper() + "/F", (watched,)) is (sys.platform == "darwin")
+    assert realknight.under("/users/someone/.knight/f", ("/Users/Someone/.Knight",)) is (sys.platform == "darwin")
 
 
 SEAMS_LOST = {
