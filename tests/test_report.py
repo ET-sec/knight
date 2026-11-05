@@ -8,6 +8,8 @@ markdown-it-py, the dev dependency, as a reader's viewer would show it."""
 import hashlib
 import html
 import importlib
+import importlib.util
+import inspect
 import json
 import os
 import pwd
@@ -24,6 +26,7 @@ import pytest
 import sealed
 import yaml
 from markdown_it import MarkdownIt
+import conftest
 import realknight
 from opabin import needs_opa
 
@@ -1123,6 +1126,37 @@ def test_conftests_seam_check_fails_a_test_that_ends_with_a_seam_lost(request, m
         m.delenv("KNIGHT_HOME")
         with pytest.raises(AssertionError, match="lost its isolation: KNIGHT_HOME is unset"):
             next(seams)
+
+
+def test_the_ipv6_live_families_fixture_reads_a_private_home_under_the_tripwire(tmp_path_factory, monkeypatch):
+    # A module fixture is set up before every function fixture, so conftest's private home, anchor seams and tripwire
+    # are not there yet. Driven by hand from that state, with Docker and the lab stubbed, the fixture must bring its own.
+    spec = importlib.util.spec_from_file_location("ipv6_live_under_test", ROOT / "tests" / "live" / "test_ipv6_live.py")
+    live = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(live)
+    seen = []
+    armed_before = len(realknight._armed)
+
+    def lanes():
+        seen.append((os.environ.get("KNIGHT_HOME"), anchor.anchor_path(), len(realknight._armed)))
+        return conftest.TEST_DAEMON
+
+    box = types.SimpleNamespace(egress_subnets=lambda: [], lab_subnets=lambda: [], lab_gateways=lambda: [])
+    request = types.SimpleNamespace(config=types.SimpleNamespace(pluginmanager=types.SimpleNamespace(get_plugin=lambda name: None)))
+    with monkeypatch.context() as m:
+        m.delenv("KNIGHT_HOME")
+        m.setattr(anchor, "anchor_path", lambda: anchor.REAL_PATH)
+        m.setattr(live.lab, "up", lambda: None)
+        m.setattr(live.daemons, "lanes", lanes)
+        m.setattr(live.container, "backend", lambda daemon: box)
+        m.setattr(live.livelab, "docker", lambda *args: types.SimpleNamespace(returncode=0, stdout="[]", stderr=""))
+        given = {"request": request, "tmp_path_factory": tmp_path_factory}
+        families = live.families.__wrapped__
+        found = families(**{name: given[name] for name in inspect.signature(families).parameters})
+    assert found["daemon"] == conftest.TEST_DAEMON.name and len(seen) == 2
+    for knight_home, path, armed in seen:
+        assert knight_home and not realknight.under(knight_home, realknight.REAL_ROOTS)
+        assert path != anchor.REAL_PATH and armed == armed_before + 1
 
 
 def test_the_innermost_tripwire_decides(tmp_path):

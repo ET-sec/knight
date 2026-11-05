@@ -29,8 +29,9 @@ import pytest
 
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
+import realknight
 import sealed
-from knight import audit, container, daemons, guard, images, lab, profile, run
+from knight import anchor, audit, container, daemons, guard, images, lab, profile, run
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -62,20 +63,29 @@ CUT_ND = (
 
 
 @pytest.fixture(scope="module")
-def families(request) -> dict[str, Any]:
-    """The families knight-egress and knight-lab carry on the lanes daemon, as Knight's code made them, written to the log."""
-    why = lab.up()
-    box = container.backend(daemons.lanes())
-    config = livelab.docker("network", "inspect", lab.NETWORK, "--format", "{{json .IPAM.Config}}")
-    assert config.returncode == 0, config.stderr
-    found = {
-        "daemon": daemons.lanes().name,
-        guard.EGRESS_NETWORK: sorted(str(n) for n in box.egress_subnets()),
-        lab.NETWORK: sorted(str(n) for n in box.lab_subnets()),
-        "lab_ipam_config": json.loads(config.stdout),
-        "lab_gateways": {str(n): None if g is None else str(g) for n, g in box.lab_gateways()},
-        "lab_ipv4_only_because": why,
-    }
+def families(request, tmp_path_factory) -> dict[str, Any]:
+    """The families knight-egress and knight-lab carry on the lanes daemon, as Knight's code made them, written to the log.
+
+    A module fixture is set up before tests/conftest.py's private home, anchor seams and tripwire, so it sets its own
+    for its run: daemons.lanes reads the home's knight.toml, and the operator's must not decide the daemon here.
+    """
+    base = tmp_path_factory.getbasetemp()
+    with realknight.untouched(realknight.REAL_ROOTS), pytest.MonkeyPatch.context() as m:
+        m.setenv("KNIGHT_HOME", str(tmp_path_factory.mktemp("families-home")))
+        m.setattr(anchor, "anchor_path", lambda: base / "no-anchor" / "anchor.toml")
+        m.setattr(anchor, "STOP_AT", base)
+        why = lab.up()
+        box = container.backend(daemons.lanes())
+        config = livelab.docker("network", "inspect", lab.NETWORK, "--format", "{{json .IPAM.Config}}")
+        assert config.returncode == 0, config.stderr
+        found = {
+            "daemon": daemons.lanes().name,
+            guard.EGRESS_NETWORK: sorted(str(n) for n in box.egress_subnets()),
+            lab.NETWORK: sorted(str(n) for n in box.lab_subnets()),
+            "lab_ipam_config": json.loads(config.stdout),
+            "lab_gateways": {str(n): None if g is None else str(g) for n, g in box.lab_gateways()},
+            "lab_ipv4_only_because": why,
+        }
     reporter = request.config.pluginmanager.get_plugin("terminalreporter")
     if reporter is not None:
         reporter.write_line(f"ipv6 live: networks as Knight made them: {json.dumps(found)}")

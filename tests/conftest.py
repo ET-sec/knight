@@ -112,7 +112,11 @@ REAL_ADMIN_PATH is the real function, for its own test. A Python a test
 spawns with tests/childenv.py `child_env` gets the same admin_path from
 tests/noanchor/sitecustomize.py; the tripwire does not watch it. tests/test_anchor_real.py
 under KNIGHT_REAL_ANCHOR_TESTS=1 reads the real anchor on purpose, so the
-tripwire and the seam check stand aside for it.
+tripwire and the seam check stand aside for it. All of this holds for
+function fixtures only: a module or session fixture is set up before them
+and torn down after them, outside the private home, the anchor seams and
+the tripwire, so one that reaches a Knight home sets its own, as
+tests/live/test_ipv6_live.py `families` does.
 
 In CI each unit test shard sets KNIGHT_SHARD_COUNT=1, and tests/shardcount.py, which `pytest_configure` below
 registers, then counts the tests the shard ran and times each module; without it nothing is registered.
