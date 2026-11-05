@@ -187,3 +187,21 @@ def test_a_missing_audit_job_is_reported(audit):
     errors: list[str] = []
     _module(audit.root).check_workflow_audit(errors)
     assert errors == [f"{CI}: no {AUDIT} job; it audits the workflows with zizmor, online"]
+
+
+def test_an_untracked_ci_yml_is_reported(tmp_path):
+    # The checks read only what git tracks, so a ci.yml left out of the index is not the one a pull request runs.
+    (tmp_path / CI).parent.mkdir(parents=True)
+    shutil.copy2(REPO / CI, tmp_path / CI)
+    gitrepo.init(tmp_path)
+    errors: list[str] = []
+    _module(tmp_path).check_workflow_audit(errors)
+    assert errors == [f"{CI}: missing or not tracked; its {AUDIT} job audits the workflows"]
+
+
+def test_a_key_given_twice_is_reported_not_read_by_its_last_value(audit):
+    # A second workflow-audit job below the first would be the one yaml.safe_load keeps.
+    path = audit.root / CI
+    path.write_text(path.read_text() + "  workflow-audit:\n    runs-on: ubuntu-latest\n    steps: []\n")
+    errors = audit()
+    assert len(errors) == 1 and "the key workflow-audit is given twice in one mapping" in errors[0]
