@@ -1623,14 +1623,22 @@ def test_the_pump_shows_the_scheduler_the_admission_order_of_the_queued_submissi
 
 
 class Admitted(Queued):
-    """A commit service that names queued submissions and returns each, admitted, by its id."""
+    """A commit service that names queued submissions and returns each, admitted, by its id, with one queued row of
+    the class `classes` names for it, P3 when it names none."""
 
-    def __init__(self, subs: list[queuestore.Submission]) -> None:
+    def __init__(self, subs: list[queuestore.Submission], classes: dict[str, str] | None = None) -> None:
         super().__init__([s.sub_id for s in subs])
         self.subs = {s.sub_id: s for s in subs}
+        self.classes = classes or {}
 
     def submission(self, sub_id: str) -> queuestore.Submission | None:  # type: ignore[override]
         return self.subs.get(sub_id)
+
+    def queued(self, sub_id: str, limit: int) -> list[queuestore.Row]:
+        sub = self.subs[sub_id]
+        return [queuestore.Row(call_id="c" * 32, sub_id=sub_id, idx=0, engagement=sub.engagement, run_id="r1",
+                               lane="scout", tool="nmap", rank=None, payload=b"",
+                               priority_class=self.classes.get(sub_id, "P3"), cost=0)][:limit]
 
 
 def test_the_pump_takes_up_no_submission_while_another_batch_of_its_engagement_is_pausing(tmp_path):
@@ -2792,3 +2800,116 @@ def test_a_chain_lock_held_past_its_wait_when_the_pump_reads_the_card_holds_noth
     assert sorted(starts.ids()) == sorted(admitted)
     err = capsys.readouterr().err
     assert pump.PAYLOAD_UNREADABLE not in err and "lock was held past its wait" in err, err
+
+
+# --- The pump runs at most `slots` batches of a class at once ----------------------------------
+
+
+def test_the_pump_runs_at_most_slots_batches_at_once_and_every_row_runs_in_turn(monkeypatch, signed):
+    """Failed before its change: the pump took up every admitted submission at once, each as a batch on threads of its
+    own, so a queue of one-call submissions could reach the process's thread limit. Now `slots` + 3 one-call
+    submissions run at most `slots` batches at once, the rest wait queued behind them, and every row runs in turn."""
+    slots = 2
+    kf.scheduler_slots(slots)
+    targets = [f"h{n}.lab.test" for n in range(slots + 3)]
+    starts = stub(monkeypatch, Starts(blocked=tuple(targets)))
+    peak: list[int] = []
+    begin = pump.Pump._begin
+
+    def counted(self: pump.Pump, *args: Any) -> None:
+        begin(self, *args)
+        # Only `_begin` adds a batch, so the count read just after each add is the most that ever ran at once.
+        with self._lock:
+            peak.append(len(self._batches))
+
+    monkeypatch.setattr(pump.Pump, "_begin", counted)
+    with kf.running() as daemon:
+        admitted = [submitted(signed, [call(t)], workers=1)["admitted"][0] for t in targets]
+        wait_for(lambda: starts.count == slots, what="a call in each slot")
+        # Room for several polls, in which the pump took up every other submission before the change.
+        time.sleep(4 * pump.POLL_SECONDS)
+        assert starts.count == slots
+        assert len(daemon.pump._batches) == slots and max(peak) == slots, peak
+        rows = by_id(stored())
+        waiting = [i for i in admitted if rows[i].state == "queued"]
+        assert len(waiting) == 3
+        assert all(rows[i].wait_reason == queuestore.BEHIND_SUBMISSION for i in waiting)
+        starts.release.set()
+        wait_for(finished(daemon, slots + 3), what="every submission to run in turn")
+    assert max(peak) == slots
+    assert sorted(starts.ids()) == sorted(admitted)
+    rows = by_id(stored())
+    assert all(rows[i].state == "done" and rows[i].lease_count == 1 for i in admitted)
+
+
+def test_a_batch_thread_that_cannot_start_is_logged_and_its_submission_runs_on_a_later_poll(monkeypatch, signed,
+                                                                                             capsys):
+    """Failed before its change: the RuntimeError that thread.start() raises at the process's thread limit left
+    `_begin` and ended the pump's thread, so `Pump.alive` turned false and no submission ran again before a restart.
+    Now run/knightd.log names the submission once, it stays queued, and the pump takes it up again."""
+    starts = stub(monkeypatch, Starts())
+    start = threading.Thread.start
+    refused = threading.Event()
+    again = threading.Event()
+    go = threading.Event()
+
+    def limited(self: threading.Thread) -> None:
+        # Only a batch's thread is refused, once, as the thread limit would; the pump's second try waits for the test.
+        if self.name.startswith(f"{pump.THREAD}-"):
+            if not refused.is_set():
+                refused.set()
+                raise RuntimeError("can't start new thread")
+            again.set()
+            go.wait(30)
+        start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", limited)
+    with kf.running() as daemon:
+        try:
+            found = submitted(signed, [call("h.lab.test")], workers=1)
+            assert refused.wait(10), "the pump never tried to start the batch"
+            wait_for(lambda: again.is_set() or not daemon.pump.alive, seconds=10,
+                     what="the pump to try the batch again, or to die")
+            assert daemon.pump.alive, "the pump's thread ended on the refused start"
+            assert again.is_set()
+            assert [r.state for r in stored()] == ["queued"]
+        finally:
+            go.set()
+        wait_for(finished(daemon, 1), what="the call to run on a later poll")
+    assert starts.ids() == found["admitted"]
+    lines = [line for line in capsys.readouterr().err.splitlines() if found["sub_id"] in line]
+    assert len(lines) == 1 and "can't start new thread" in lines[0] and "stays queued" in lines[0], lines
+
+
+def test_a_better_class_is_taken_up_beside_slots_batches_of_a_worse_one(tmp_path):
+    """Deviation from the plan, which bounds the batches at `slots` whatever their class: a P2 submission is taken up
+    beside `slots` running P3 batches, so the scheduler still starts its calls first (decide.py), and a P3 one waits."""
+    base = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), admit_seq=1)
+    urgent = dataclasses.replace(base, sub_id="u" * 32)
+    later = dataclasses.replace(base, sub_id="l" * 32)
+    runner = pump.Pump(Admitted([later, urgent], {urgent.sub_id: "P2"}), control.Holds(),  # type: ignore[arg-type]
+                       sched.Scheduler(1))
+    assert runner.slots == 1
+    with runner._lock:
+        runner._batches["p" * 32] = threading.Thread()
+        runner._kinds["p" * 32] = (ENG, "P3")
+    assert runner.next() == urgent
+    with runner._lock:
+        runner._batches["q" * 32] = threading.Thread()
+        runner._kinds["q" * 32] = (ENG, "P2")
+    assert runner.next() is None
+
+
+def test_batches_of_a_held_engagement_keep_no_other_engagements_submission_waiting(tmp_path):
+    """Deviation from the plan: a batch of a held engagement waits for continue and runs no call, so it counts toward
+    no bound, and a pause that holds `slots` batches never keeps another engagement's submission out."""
+    base = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), admit_seq=1)
+    other = dataclasses.replace(base, sub_id="o" * 32, engagement="lab-002")
+    holds = control.Holds()
+    runner = pump.Pump(Admitted([other]), holds, sched.Scheduler(1))  # type: ignore[arg-type]
+    with runner._lock:
+        runner._batches["p" * 32] = threading.Thread()
+        runner._kinds["p" * 32] = (ENG, "P3")
+    assert runner.next() is None
+    holds.hold(ENG, "paused")
+    assert runner.next() == other

@@ -1,8 +1,21 @@
 """knightd's pump: the thread that runs each admitted submission through the dispatcher.
 
-`Pump` is one thread, `knightd-pump`, that takes up every submission whose engagement is not held, whose `sched`
-admit entry is in the chain and whose batch is not already running, the oldest first, and runs each on a thread of
-its own, so the submissions knightd has admitted run side by side. Every new row is admitted waiting
+`Pump` is one thread, `knightd-pump`, that takes up each submission whose engagement is not held, whose `sched`
+admit entry is in the chain and whose batch is not already running, the oldest first, as the bound below allows, and
+runs each on a thread of its own, so the submissions knightd has admitted run side by side.
+
+The pump runs at most `slots` batches of each class at once, `slots` being the scheduler's, which knightd reads once
+from knight.toml (sched.configured_slots). So a long queue of small submissions never has a batch, with its threads,
+under way for every one of them. A submission's class is the best class among its queued rows when it is taken up,
+so batches of a worse class never keep a call of a better one out of the scheduler, and P3 and P4 still share the
+slots (decide.py). A batch of a held engagement counts toward no bound, since it runs no call until continue, so a
+pause never keeps another engagement's submission waiting; once continue lets it go, more than `slots` batches of a
+class may run until enough of them end. A submission the bound keeps waiting is taken up on the pump's first poll
+after a batch of its class ends. When the process can start no thread for a batch (thread.start() raises
+RuntimeError at its thread limit), run/knightd.log names the submission, which stays queued, and the pump goes on and
+takes it up again on a later poll.
+
+Every new row is admitted waiting
 `behind_submission` (queuestore.BEHIND_SUBMISSION); the pump clears that on a submission's rows as its thread hands
 them to the scheduler, which from then on records why a call waits when its reason changes, at most
 `sched.DEFER_WINDOW` calls a tick, those nearest to starting (sched.py).
@@ -145,6 +158,7 @@ import json
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -209,6 +223,10 @@ class Pump:
         self._thread: threading.Thread | None = None
         # The thread of each submission whose batch runs now, oldest taken up first.
         self._batches: dict[str, threading.Thread] = {}
+        # The engagement and the class of each batch in `_batches`, which `next` counts against `slots`.
+        self._kinds: dict[str, tuple[str, str]] = {}
+        # The best class of each submission waiting to be taken up, by submission, kept by the pump's thread alone.
+        self._classes: dict[str, str] = {}
         self._lock = threading.Lock()
         # Taken while the held engagements are read and handed to the scheduler, so an older read never lands last.
         self._syncing = threading.Lock()
@@ -227,6 +245,12 @@ class Pump:
         """The oldest submission whose batch runs now, or None when none runs."""
         with self._lock:
             return next(iter(self._batches), None)
+
+    @property
+    def slots(self) -> int:
+        """How many batches of one class run at once: the scheduler's slots, which knightd reads once from knight.toml
+        (sched.configured_slots) and builds the scheduler with, before the pump."""
+        return self.sched.slots
 
     @property
     def alive(self) -> bool:
@@ -307,14 +331,25 @@ class Pump:
         try:
             while not self._stop.is_set():
                 try:
-                    sub = self.next()
+                    found = self._next()
                 except (commitsvc.CommitError, queuestore.QueueError) as exc:
                     self._warn(f"the pump could not read the queue: {exc}")
-                    sub = None
-                if sub is None:
+                    found = None
+                if found is None:
                     self._stop.wait(POLL_SECONDS)
                     continue
-                self._begin(sub)
+                sub, klass = found
+                try:
+                    self._begin(sub, klass)
+                except RuntimeError as exc:
+                    # thread.start() raises RuntimeError once the process holds as many threads as it may. The batch
+                    # never ran, so its rows are as the queue holds them, and a later poll takes it up again.
+                    with self._lock:
+                        self._batches.pop(sub.sub_id, None)
+                        self._kinds.pop(sub.sub_id, None)
+                    self._warn(f"submission {sub.sub_id} could not be taken up, as no thread could be started for "
+                               f"its batch ({exc}); it stays queued and is taken up again")
+                    self._stop.wait(POLL_SECONDS)
         finally:
             # Each batch takes no more calls once the stop is set, and ends once its running calls are recorded.
             with self._lock:
@@ -324,12 +359,25 @@ class Pump:
 
     def next(self) -> Submission | None:
         """The oldest submission with a queued row, an admit entry in the chain, an engagement not held and no batch
-        running."""
+        running, whose class has fewer than `slots` batches of engagements not held running now. A submission's class
+        is the best class among its queued rows."""
+        found = self._next()
+        return None if found is None else found[0]
+
+    def _next(self) -> tuple[Submission, str] | None:
+        """`next`'s submission and the class it is counted in while its batch runs, or None. Asked by one thread at a
+        time, in knightd the pump's own, which is the only one that reads or writes `_classes`."""
         with self._lock:
             running = set(self._batches)
+            kinds = list(self._kinds.values())
+        # A batch of a held engagement runs no call until continue, so it takes the place of no other batch.
+        busy = Counter(klass for engagement, klass in kinds if not self.holds.held(engagement))
         queued = self.commit.queued_submissions()
         # The scheduler places each submission by admission order, so one taken up again keeps its place.
         self.sched.seen(queued)
+        waiting = set(queued)
+        for sub_id in [s for s in self._classes if s not in waiting]:
+            del self._classes[sub_id]
         for sub_id in queued:
             if sub_id in running:
                 continue
@@ -337,13 +385,29 @@ class Pump:
             if sub is None or sub.admit_seq is None or self.held(sub.engagement) or self._paused_beside(
                     sub.engagement, None):
                 continue
-            return sub
+            klass = self._class_of(sub_id)
+            if busy[klass] >= self.slots:
+                continue
+            return sub, klass
         return None
 
-    def _begin(self, sub: Submission) -> None:
+    def _class_of(self, sub_id: str) -> str:
+        """The best class among the submission's queued rows, P1 first, read from the queue once while it waits to be
+        taken up; the queue's default class when no row of a class it knows is left."""
+        klass = self._classes.get(sub_id)
+        if klass is None:
+            found = {r.priority_class for r in self.commit.queued(sub_id, admission.MAX_CALLS)}
+            klass = next((c for c in queuestore.PRIORITY_CLASSES if c in found), queuestore.DEFAULT_CLASS)
+            self._classes[sub_id] = klass
+        return klass
+
+    def _begin(self, sub: Submission, klass: str) -> None:
         thread = threading.Thread(target=self._batch, args=(sub,), name=f"{THREAD}-{sub.sub_id[:8]}")
         with self._lock:
             self._batches[sub.sub_id] = thread
+            self._kinds[sub.sub_id] = (sub.engagement, klass)
+        # Read again when the submission is next taken up, since its batch may finish its best rows.
+        self._classes.pop(sub.sub_id, None)
         thread.start()
 
     def _batch(self, sub: Submission) -> None:
@@ -354,6 +418,7 @@ class Pump:
         finally:
             with self._lock:
                 self._batches.pop(sub.sub_id, None)
+                self._kinds.pop(sub.sub_id, None)
 
     def _setup(self, sub: Submission) -> tuple[dict[str, Any], dict[str, Any] | None, authorize.Prover] | None:
         """The verified scope, the batch approval and the prover for `sub`; None, holding its engagement, when one
