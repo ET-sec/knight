@@ -1027,8 +1027,9 @@ def test_limitations_says_what_sealed_queue_documents_leave_open() -> None:
     writer card's name key, names the codes of a document that is not sealed or does not open, and the Known gaps row
     that remains says whoever reads the card opens the documents, until the separate Knight user (owner answer 1)."""
     today = _today()
-    for code in ("no_evidence_key", "payload_unreadable", "payload_unsealed"):
+    for code in ("no_evidence_key", "payload_unreadable", "payload_unsealed", "transient", "chain_broken"):
         assert f"`{code}`" in today, code
+    assert "lock held by another writer past the wait (`transient`)" in today
     for phrase in ("writer card's name key", "AES-GCM", "`knight evidence migrate`", "keyed target alias",
                    "submit them again with `knight run --detach`"):
         assert phrase in today, phrase

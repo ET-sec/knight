@@ -203,6 +203,27 @@ class RecordError(Exception):
     """A record or its evidence cannot be read from what the audit chain vouches for."""
 
 
+class ChainUnread(RecordError):
+    """The writer card could not be matched because the engagement's audit chain could not be read (`queue_card`):
+    `transient` when its lock was held past the wait (audit.LockTimeout), else the chain does not verify. `cause` is
+    the chain's own error, which is also the exception's cause chain."""
+
+    def __init__(self, message: str, cause: Exception) -> None:
+        super().__init__(message)
+        self.cause = cause
+        self.transient = isinstance(cause, audit.LockTimeout)
+
+
+def _chain_fault(exc: BaseException) -> Exception | None:
+    """The audit.AuditError under `exc`, itself or along its causes, or None."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, audit.AuditError):
+            return seen
+        seen = seen.__cause__
+    return None
+
+
 # --- where things live ------------------------------------------------------------
 
 
@@ -434,12 +455,18 @@ ALIAS, DEDUP = "alias", "dedup"
 def queue_card(engagement: str) -> keystore.WriterCard:
     """The writer card a queued call document of the engagement is sealed and opened with, read through
     keystore.writer_card, so it matches the `evidence_key` entry of the verified chain and nothing is unwrapped.
-    Refused once the engagement is closed, as a writer's card is refused (`_card`)."""
+    Refused once the engagement is closed, as a writer's card is refused (`_card`). A chain that could not be read, its
+    lock held past the wait or the chain not verifying, raises ChainUnread with that cause, since the engagement may
+    well have its key; anything else raises RecordError."""
     try:
         if audit.closed_path(engagement).exists():
             raise keystore.KeystoreError(_closed(engagement))
         return keystore.writer_card(engagement)
     except (keystore.KeystoreError, audit.AuditError) as exc:
+        fault = _chain_fault(exc)
+        if fault is not None:
+            raise ChainUnread(f"the audit chain of {engagement!r} could not be read to match its writer card: {fault}",
+                              fault) from exc
         raise RecordError(f"engagement {engagement!r} has no payload key here for its queued call documents: {exc}") from exc
 
 

@@ -36,7 +36,9 @@
 9. The engagement's evidence key (`no_evidence_key`): the writer card is read once (records.queue_card), matched to
    the `evidence_key` entry of the verified chain, and nothing is unwrapped. An engagement with none is refused,
    naming `knight run --detach` under file custody and `knight evidence migrate` under passphrase custody: knightd
-   never makes a key. Each call document is then sealed for its call id under the payload key the card derives
+   never makes a key. A chain that cannot be read for the match is no missing key: its lock held past the wait is
+   `transient`, to submit again, and a chain that does not verify is `chain_broken`, naming `knight audit repair`
+   (records.ChainUnread). Each call document is then sealed for its call id under the payload key the card derives
    (records.seal_payload), and its row carries the keyed name of the dispatcher's slot key as its target alias
    (`dispatch._key`, records.queue_alias) and the keyed name of `dedup_identity` as its dedup key
    (records.queue_dedup), so queue.db holds no call document, target or subject in plaintext. The submission
@@ -112,6 +114,10 @@ OSINT_SECONDS = 30
 CLASS_NOT_ALLOWED = "class_not_allowed"
 FILE_REFUSED = "file_refused"
 NO_EVIDENCE_KEY = "no_evidence_key"
+# Why the writer card could not be matched when the chain could not be read (records.ChainUnread): its lock was held
+# past the wait, or it does not verify.
+TRANSIENT = "transient"
+CHAIN_BROKEN = "chain_broken"
 APPROVAL_INFEASIBLE = "approval_infeasible"
 # The least time a call's approval must still have left when the call starts at the latest admission bounds.
 APPROVAL_MARGIN_SECONDS = 60
@@ -505,6 +511,8 @@ def submit(request: Any, client: dict[str, Any], commit: CommitService, now: dat
                                      f"{len(kept)} would pass its queue cap of {cap}")])
     try:
         card = records.queue_card(engagement)
+    except records.ChainUnread as exc:
+        return check.answer([chain_refusal(engagement, exc)])
     except records.RecordError as exc:
         return check.answer([Refusal(NO_EVIDENCE_KEY, no_key_reason(engagement, exc))])
     feasible = feasibility(check, kept, engagement, card)
@@ -678,6 +686,17 @@ def infeasible_reason(n: int, missed: Expiry, found: list[Expiry | None], latest
                        "ahead has gone down")
     span = f"call {indexes[0]}" if len(indexes) == 1 else f"calls {indexes[0]} to {indexes[-1]}"
     return head + f"submit {span} now, and the rest once their approvals are signed again later"
+
+
+def chain_refusal(engagement: str, exc: records.ChainUnread) -> Refusal:
+    """The refusal of a submission whose writer card could not be matched because the chain could not be read: its
+    lock held past the wait is `transient`, and a chain that does not verify is `chain_broken`. Neither says the
+    engagement has no key."""
+    if exc.transient:
+        return Refusal(TRANSIENT, f"the audit chain of {engagement} was held by another writer past the wait "
+                       f"({exc.cause}), so its evidence key could not be read; submit again")
+    return Refusal(CHAIN_BROKEN, f"the audit chain of {engagement} does not verify ({exc.cause}), so its evidence key "
+                   f"cannot be matched; mend it with knight audit repair {engagement}")
 
 
 def no_key_reason(engagement: str, exc: Exception) -> str:

@@ -101,7 +101,9 @@ reads the engagement's card once per batch (records.queue_card) and opens each d
 (records.open_payload); the scheduler and the dispatcher are handed the plaintext in memory alone, and the pump
 itself writes none of it. A card that cannot be read, or a document that does not open as a call, holds the
 engagement `payload_unreadable`, names the call id in run/knightd.log and runs nothing of the batch, every row left
-queued and sealed.
+queued and sealed. A chain lock another writer held past its wait while the card is matched (audit.LockTimeout,
+records.ChainUnread) holds nothing: run/knightd.log says so, the rows stay queued, and the pump takes the submission
+up again on a later turn.
 
 A call whose approval lapsed while it waited is withdrawn before any worker takes it. A row has lapsed (`lapsed`) when
 admission stored an expiry on it and `approval._now()`, the clock approval.verify reads, plus admission's
@@ -399,7 +401,9 @@ class Pump:
         """Each row's call document, opened in memory with the engagement's card (records.queue_card), read once for
         the batch, and the call it holds. When the card cannot be read or a document does not open as a call, the
         engagement is held `payload_unreadable`, run/knightd.log names the call, and None is returned: every row stays
-        queued and sealed, and continue takes the submission up again."""
+        queued and sealed, and continue takes the submission up again. A chain lock held past its wait while the card
+        is matched holds nothing: run/knightd.log says so, every row stays queued, and the pump takes the submission
+        up again on a later turn."""
         call_id = rows[0].call_id
         try:
             card = records.queue_card(sub.engagement)
@@ -411,6 +415,15 @@ class Pump:
                 if not isinstance(call, dict):
                     raise ValueError("it holds no JSON object")
                 out.append((plain, call))
+        except records.ChainUnread as exc:
+            if not exc.transient:
+                self._hold(sub, PAYLOAD_UNREADABLE, f"submission {sub.sub_id} cannot start ({PAYLOAD_UNREADABLE}): "
+                           f"the card its queued documents open with cannot be read: {exc}")
+                return None
+            self._warn(f"submission {sub.sub_id} waits: the audit chain of {sub.engagement} was held by another writer "
+                       f"past the wait ({exc.cause}), so its card could not be read; its calls stay queued and are "
+                       "taken up again")
+            return None
         except (records.RecordError, ValueError) as exc:
             self._hold(sub, PAYLOAD_UNREADABLE, f"submission {sub.sub_id} cannot start ({PAYLOAD_UNREADABLE}): the "
                        f"queued document of call {call_id} cannot be opened: {exc}")

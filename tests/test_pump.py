@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -2751,3 +2752,42 @@ def test_a_withdraw_that_raises_once_runs_no_lapsed_call_and_continue_withdraws_
     assert [(rows[i].state, rows[i].wait_reason, rows[i].payload) for i in lapsed] == [
         ("refused", pump.APPROVAL_EXPIRED, None)] * 2
     assert [(d["reason"], d["count"]) for d in sched_ops("withdraw")] == [("approval_expired", 2)]
+
+
+# --- A chain lock held past its wait is no unreadable document -------------------------------------
+
+
+def test_a_chain_lock_held_past_its_wait_when_the_pump_reads_the_card_holds_nothing_and_the_calls_run_later(
+        monkeypatch, signed, capsys):
+    """Failed before its change: the pump read every fault under the writer card as an unreadable
+    document, so a chain lock another writer held past the wait (audit.LockTimeout) held the engagement
+    payload_unreadable until the operator continued it. Now the pump warns, holds nothing and leaves every row queued,
+    and takes the submission up again once the lock is free, with no continue."""
+    starts = stub(monkeypatch, Starts())
+    real = audit.entries
+    locked = threading.Event()
+    locked.set()
+    refused: list[int] = []
+
+    def entries(engagement, *args, **kwargs):
+        caller = sys._getframe(1)
+        if locked.is_set() and caller.f_globals.get("__name__") == "knight.keystore" \
+                and caller.f_code.co_name == "_entries":
+            refused.append(1)
+            raise audit.LockTimeout("the chain's lock was held past its wait")
+        return real(engagement, *args, **kwargs)
+
+    with kf.running() as daemon:
+        assert _operator("pause")["refused"] == []
+        admitted = submitted(signed, kf.calls(3), workers=1)["admitted"]
+        monkeypatch.setattr(audit, "entries", entries)
+        assert _operator("continue", presence="terminal")["refused"] == []
+        wait_for(lambda: len(refused) >= 2 or daemon.holds.reason(ENG) is not None or starts.count > 0,
+                 what="the pump to read the card")
+        assert daemon.holds.reason(ENG) is None and starts.count == 0
+        assert [r.state for r in stored()] == ["queued"] * 3
+        locked.clear()
+        wait_for(finished(daemon, 3), what="the three calls to run once the lock is free")
+    assert sorted(starts.ids()) == sorted(admitted)
+    err = capsys.readouterr().err
+    assert pump.PAYLOAD_UNREADABLE not in err and "lock was held past its wait" in err, err

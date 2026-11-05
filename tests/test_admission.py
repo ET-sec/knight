@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -1083,3 +1084,42 @@ def test_two_submissions_at_once_cannot_both_pass_the_approval_bound(service, si
     assert f"may start as late as {stamp(now, 900)}" in answers[0]["refused"][0]["reason"]
     assert [r.call_id for r in stored()] == second["admitted"]
     assert [(d["op"], d.get("reason")) for d in sched()] == [("admit", None), ("refuse", "approval_infeasible")]
+
+
+# --- A chain that cannot be read is not an engagement with no evidence key -------------------------
+
+
+def keystore_reads_chain(monkeypatch, fault: Exception) -> list[int]:
+    """Make the chain read keystore makes to match the writer card raise `fault`, and every other read of the chain
+    answer as it does; return a list that counts the reads refused."""
+    real = audit.entries
+    refused: list[int] = []
+
+    def entries(engagement, *args, **kwargs):
+        caller = sys._getframe(1)
+        if caller.f_globals.get("__name__") == "knight.keystore" and caller.f_code.co_name == "_entries":
+            refused.append(1)
+            raise fault
+        return real(engagement, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "entries", entries)
+    return refused
+
+
+@pytest.mark.parametrize(("fault", "code"), [(audit.LockTimeout("the chain's lock was held past its wait"), "transient"),
+                                              (audit.AuditError("entry 3 does not hash to its successor"), "chain_broken")])
+def test_a_chain_that_cannot_be_read_at_admission_is_refused_for_what_it_is(service, signed, monkeypatch, fault, code):
+    """Failed before its change: records.queue_card turned every fault under the writer card into a
+    RecordError, so a chain lock held past its wait, or a chain that does not verify, was refused no_evidence_key and
+    named knight run --detach, which makes no key the engagement lacks. The cause is kept now: a lock timeout is
+    refused `transient`, to submit again, and a chain that does not verify `chain_broken`, naming knight audit
+    repair."""
+    refused = keystore_reads_chain(monkeypatch, fault)
+    found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+    assert refused and codes(found) == [code] and found["admitted"] == [] and stored() == []
+    reason = found["refused"][0]["reason"]
+    assert str(fault) in reason and "knight run --detach" not in reason and "knight evidence migrate" not in reason
+    if code == "transient":
+        assert "submit again" in reason
+    else:
+        assert f"knight audit repair {kf.ENGAGEMENT}" in reason
