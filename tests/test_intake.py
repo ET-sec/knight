@@ -237,6 +237,34 @@ def test_the_client_names_the_pid_of_a_held_lock(monkeypatch):
     assert intake.Client(path.parent).holder() is None
 
 
+@pytest.mark.usefixtures("short_home")
+def test_a_fifo_at_the_lock_file_is_refused_at_once():
+    # A FIFO (first in, first out special file) with no writer: a blocking open waits for one for ever.
+    folder = paths.home() / "run"
+    paths.private_dir(folder)
+    fifo = folder / intake.PID_FILE
+    os.mkfifo(fifo, 0o600)
+    found: list[object] = []
+
+    def ask() -> None:
+        try:
+            found.append(intake.Client(folder).holder())
+        except intake.ClientError as exc:
+            found.append(exc)
+
+    asker = threading.Thread(target=ask, daemon=True)
+    asker.start()
+    asker.join(5)
+    answered = not asker.is_alive()
+    # The asker ends with its test either way.
+    while asker.is_alive():
+        _release(fifo)
+        asker.join(0.1)
+    assert answered, "Client.holder waited on a FIFO at the lock file"
+    assert len(found) == 1 and isinstance(found[0], intake.ClientError)
+    assert "is not a file this user owns" in str(found[0])
+
+
 def test_proc_locks_names_an_flock_on_the_file_and_no_other_lock():
     dev, ino = os.makedev(0xFD, 0x01), 131074
     key = "fd:01:131074"

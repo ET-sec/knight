@@ -437,12 +437,14 @@ class Client:
 
     def holder(self) -> int | None:
         """The pid of the knightd that holds this run folder's lock; None when no process holds it. ClientError when
-        the lock file is not one this user owns, or its holder has not written its pid yet."""
+        the lock file is not one this user owns, or its holder has not written its pid yet. The file opens with
+        O_NONBLOCK, so a FIFO (first in, first out special file) at that path is refused at once rather than waiting
+        for a writer."""
         if not self._folder_ready():
             return None
         path = self.folder / PID_FILE
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         except FileNotFoundError:
             return None
         except OSError as exc:
