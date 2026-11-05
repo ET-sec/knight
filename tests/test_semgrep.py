@@ -96,6 +96,49 @@ def test_each_rule_keeps_its_id_and_what_it_matches():
     assert {r["id"]: rule_digest(r) for r in rules} == RULE_DIGESTS
 
 
+# A narrowing that reads only a module's header: every module in src/ but one opens with this import, so a rule behind
+# it skipped 87 of the 88 files there.
+HEADER_SKIP = "from __future__ import annotations\n...\n"
+
+
+def narrowed(rule: dict) -> dict:
+    """`rule` with its patterns behind a pattern-not-inside of HEADER_SKIP."""
+    logic = [{k: rule.pop(k)} for k in ("pattern", "pattern-either", "patterns", "pattern-regex") if k in rule]
+    return {**rule, "patterns": [{"pattern-not-inside": HEADER_SKIP}, *logic]}
+
+
+def planted_test(rules: list[dict], tmp_path: Path) -> subprocess.CompletedProcess:
+    """`semgrep --test`, as the policy job runs it, over `rules` and a copy of the planted cases."""
+    if SEMGREP is None:
+        pytest.fail("CI is set and Semgrep is missing, so the planted cases were never tested")
+    folder = tmp_path / "planted"
+    folder.mkdir(exist_ok=True)
+    shutil.copy2(PLANTED, folder / "knight.py")
+    (folder / "knight.yml").write_text(yaml.safe_dump({"rules": rules}, sort_keys=False), encoding="utf-8")
+    env = {**os.environ, "SEMGREP_ENABLE_VERSION_CHECK": "0",
+           "SEMGREP_SETTINGS_FILE": str(tmp_path / "semgrep-settings.yml"),
+           "SEMGREP_LOG_FILE": str(tmp_path / "semgrep.log")}
+    return subprocess.run([SEMGREP, "--test", "--metrics=off", str(folder)], env=env, capture_output=True, text=True,
+                          timeout=SCAN_SECONDS, check=False)
+
+
+@needs_semgrep
+def test_a_rule_that_skips_a_module_header_fails_its_planted_cases(tmp_path):
+    """Every rule's planted cases sit below a header like a src module's, so a rule narrowed to skip such a module
+    catches none of them and `semgrep --test` fails, whichever rule it is.
+
+    Failed before its fix: the planted file opened with comments and no __future__ import, so eval-exec behind
+    HEADER_SKIP still caught its cases and `semgrep --test` passed while the scan skipped nearly all of src/.
+    """
+    rules = yaml.safe_load(RULES.read_text(encoding="utf-8"))["rules"]
+    ok = planted_test(rules, tmp_path)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    bad = planted_test([narrowed(dict(r)) for r in rules], tmp_path)
+    assert bad.returncode != 0, bad.stdout + bad.stderr
+    out = bad.stdout + bad.stderr
+    assert set(re.findall(r"\u2716 (\S+)", out)) == set(RULE_DIGESTS), out  # each rule's ✖ line: it missed its cases
+
+
 @needs_semgrep
 def test_a_planted_shell_true_call_fails_the_policy_job_semgrep_scan(tmp_path):
     # Failed before its fix: there was no rules file.

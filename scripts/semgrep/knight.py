@@ -1,6 +1,13 @@
-# Planted cases for scripts/semgrep/knight.yml. Never imported or run: `semgrep --test` reads it, and the scan of
-# the tree and ruff leave it out. Each case sits under a comment that names its rule, after the word ruleid for a
-# line the rule must catch and after the word ok for a line it must leave alone.
+"""Planted cases for scripts/semgrep/knight.yml. Never imported or run: `semgrep --test` reads it, and the scan of
+the tree and ruff leave it out. Each case sits under a comment that names its rule, after the word ruleid for a line
+the rule must catch and after the word ok for a line it must leave alone.
+
+The file opens as a module in src/ does, with a docstring, the __future__ import and the imports, and every case sits
+below that header, so a rule narrowed to skip such a module fails here too.
+"""
+
+from __future__ import annotations
+
 import asyncio
 import os
 import pickle
