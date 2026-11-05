@@ -357,6 +357,22 @@ def test_a_verified_finding_a_later_scan_reports_again_stays_verified(home):
     assert findings.problems(got) == []
 
 
+def test_a_verdict_between_a_drop_and_the_scan_that_reopens_it_moves_nothing(home):
+    # The drop reopens when the walk reaches the scan that reports the finding again, not at the drop, so a
+    # verdict written between the two is read against the drop and moves nothing, as knight verify's append check read
+    # it. Before, the drop reopened at its own entry and that verdict verified the finding on a replay older than the scan.
+    scan()
+    f = csp_at_root()
+    drop = verdict("finding_dropped", f, replay(f, "10038-negative.jsonl"))
+    verdict("finding_replayed", f, replay(f, "10038-positive.jsonl", run_id="v2"))
+    assert by_id(f["id"])["status"] == "dropped"
+    again = scan("z2")
+    got = by_id(f["id"])
+    assert got["status"] == "candidate" and got["verification"] is None and got["reproduce"] == {}
+    assert [s["chain_seq"] for s in got["sources"]][-1] == again["seq"] > drop["seq"]
+    assert findings.problems(got) == []
+
+
 def test_a_dropped_finding_with_no_source_after_its_verdict_stays_dropped(home):
     # Only a source strictly newer than the verdict reopens the drop; with none after it, the finding stays dropped.
     scan()

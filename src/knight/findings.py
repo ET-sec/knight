@@ -30,7 +30,7 @@ policy, as a pause is acknowledged; the finding becomes `dropped` with result
 table of which entry kind moves a finding from which state to which, and who
 may write it; an inconclusive verdict has no row, so it moves nothing, and a
 rejection is checked for its statement before it moves anything. `collect`
-fills `reproduce` and `verification` from the first verdict that moved a
+fills `reproduce` and `verification` from the verdict that last moved a
 finding, and before it accepts any verdict it checks it: each replay entry is a finished replay call the chain
 vouches for, of this finding's request, the first of them later than every
 source the finding had when the verdict was written, and the replies in

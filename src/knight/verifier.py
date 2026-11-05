@@ -39,6 +39,7 @@ The steps, in order:
    `finding_replay_inconclusive`. The verdict cites every replay entry of the
    request that reached the chain, in chain order (`replay_entries`). The
    append's check refuses a verdict for a finding a verdict already moved,
+   unless it is a drop a later scan reported again,
    one with a replay entry that is not in the chain or is a replay of another
    request, and one judged on finished replays that a later scan call on the
    finding's target overtook after the first of them

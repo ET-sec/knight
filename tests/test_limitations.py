@@ -1620,19 +1620,43 @@ def test_limitations_says_the_replay_user_agent_is_a_fixed_public_string() -> No
                    "reopens the finding to a candidate", "`findings._verdicts`", "The drop is not permanent"):
         assert phrase in effect, phrase
     assert "D2" in closed and "not permanent" in closed
+    # The "Dropped:" line prints the verifier's reason, and shows nothing of how the target told the
+    # replay apart; a reopen needs a scan, and section 6 then names the drop and that scan; a target that matches the
+    # string drops the finding again on every verify, so it is never verified that way.
+    assert "answered differently from the scan" not in effect
+    assert "with the verifier's reason, which names the criteria the replies missed and not how the target told the replay from ZAP" in effect
+    assert "a reopen needs a scan: a scan that reports the finding again after the drop verdict" in effect
+    assert "section 6 then names the drop and that scan" in effect
+    assert "can drop it again on every `knight verify` after each reopen" in effect
+    assert "a candidate only between a scan and the next verify and is never verified that way" in effect
+    # The row on the replay's client points at this one where it says a drop keeps its reason.
+    _, client, _ = _row_with(rows, "The replay is not the scanner's client")
+    assert 'keeps its reason and replay evidence for the tester of record; a target that tells the replay apart by its fixed User-Agent' in client
+    assert "can keep a finding dropped this way, as the next row says" in client
+    names = [row[0] for row in rows]
+    assert names.index("The replay User-Agent is a fixed public string") == names.index("The replay is not the scanner's client") + 1
 
 
 def test_limitations_says_an_on_path_router_can_shrink_the_path_mtu() -> None:
     """A Known gaps row says the guard accepts the path MTU error as RELATED from any address, so
-    an on-path router can shrink the path MTU of a live flow and nothing else gets past the guard, and the rule it
-    describes is the one guard/guard.sh sets."""
+    an on-path router can shrink the path MTU of a live flow, names what a forged error can do, says every other error
+    still comes from the approved address, and the rule it describes is the one guard/guard.sh sets."""
     rows = _gap_rows()
     _, effect, closed = _row_with(rows, "An on-path router can shrink the path MTU of a live flow")
     for phrase in ("fragmentation needed", "packet too big", "RELATED state from any address", "`guard/guard.sh`",
-                   "a flow the guard already tracks", "and nothing more", "the error opens no flow", "time exceeded",
+                   "a flow the guard already tracks", "The error opens no flow", "time exceeded",
                    "parameter problem", "ESTABLISHED", "approved address alone", "A resolve guard accepts none"):
         assert phrase in effect, phrase
-    assert "F4" in closed and "knight-main" in closed
+    # The row no longer says a forged error does nothing more, and names
+    # each of its three IPv4 effects, what holds in IPv6 and for TCP, and that all of it is read from source, not run.
+    assert "nothing more" not in effect
+    assert "can send one that gets in, a forged one included. In IPv4 such an error does three things:" in effect
+    assert "the kernel keeps the smaller route MTU for that destination for 600 seconds" in effect
+    assert "a value below 552 locks the route at 552 with the Don't Fragment (DF) bit cleared, so the tool's packets can be fragmented on the path" in effect
+    assert "a connected UDP socket is handed an EMSGSIZE error" in effect
+    assert "IPv6 holds the path MTU at 1280 or more, and TCP takes the error only when the sequence number it carries falls inside the flow's window" in effect
+    assert "the kernel behaviour above, and its matching of an error to its flow, is read from the Linux source, not run here" in effect
+    assert closed == "Not yet scheduled: an MTU floor on the rule, once every supported backend is known to have xt_u32."
     script = (ROOT / "guard" / "guard.sh").read_text()
     assert '$t -A INPUT -p "$proto" "$flag" "$mtu" -m conntrack --ctstate RELATED -j ACCEPT' in script
     assert "mtu=fragmentation-needed" in script and "mtu=packet-too-big" in script
