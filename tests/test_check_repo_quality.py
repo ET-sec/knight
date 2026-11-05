@@ -11,6 +11,9 @@ mypy holds the security modules to strict typing. Each module in
 the day it lands and the gate cannot be loosened quietly. A key that takes files
 or checks out of either gate, such as ruff's `ignore` or mypy's `ignore_errors`,
 is an error too.
+
+The check of stale slice references reads facts.yaml merged_slices and refuses a
+comment in src/ or a current doc that speaks of a listed slice as still to come.
 """
 
 import importlib.util
@@ -217,3 +220,75 @@ def test_the_named_test_ignores_and_the_planted_case_exclude_pass(monkeypatch, t
     ruff = ('[tool.ruff]\nextend-exclude = ["scripts/semgrep/knight.py"]\n' + RUFF +
             '[tool.ruff.lint.per-file-ignores]\n"tests/**" = ["F811"]\n"tests/live/zap_hostile_target.py" = ["E402", "E702"]\n')
     assert gates(monkeypatch, tree(tmp_path, ruff + MYPY)) == []
+
+
+# check_stale_slices: a comment or doc that speaks of a merged slice as still to come is refused. Each test below
+# failed before its fix: no check read facts.yaml merged_slices, and "Until slice 1.7" stood in src/knight/commit.py
+# long after slice 1.7 merged.
+
+MERGED = 'merged_slices: ["1.7", "3.3", "3.7a pull request 2", "3A"]\nfacts: {}\n'
+
+
+def stale(monkeypatch, root: Path) -> list[str]:
+    mod = load()
+    monkeypatch.setattr(mod, "ROOT", root)
+    errors: list[str] = []
+    mod.check_stale_slices(errors)
+    return errors
+
+
+def planted(root: Path, files: dict[str, str], registry: str = MERGED) -> Path:
+    gitrepo.init(root)
+    (root / "facts.yaml").write_text(registry)
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    gitrepo.stage(root, "facts.yaml", *files)
+    return root
+
+
+def test_the_real_tree_names_no_merged_slice_as_still_to_come(monkeypatch):
+    assert stale(monkeypatch, REPO) == []
+
+
+def test_a_forward_reference_to_a_merged_slice_is_refused(monkeypatch, tmp_path):
+    root = planted(tmp_path, {
+        "src/knight/x.py": "x = 1\n# Until slice 1.7 a call wrote three entries.\n",
+        "docs/x.md": "# X\n\nThe guard lands in a later step of slice 3.3.\n",
+        "src/knight/y.py": "# The resolver waits for slice\n# 3.7a pull request 2, which binds it.\n",
+        "README.md": "Slice 3A adds the gate.\n",
+        "docs/z.md": "Reserved for slice 3.3, PR 1.\n",
+    })
+    errors = stale(monkeypatch, root)
+    assert [e.split(": ")[0] for e in errors] == ["README.md:1", "docs/x.md:3", "docs/z.md:1", "src/knight/x.py:2",
+                                                  "src/knight/y.py:1"]
+    assert "slice 1.7" in errors[3] and "facts.yaml merged_slices" in errors[3]
+    assert "slice 3.7a pull request 2" in errors[4]
+
+
+@pytest.mark.parametrize("text", [
+    "Until slice 4.1 the gate is off.\n",
+    "Slice 3.7a pull request 3 adds the resolver.\n",
+    "Before slice 1.7 a call wrote three entries.\n",
+    "Slice 1.7 added one entry per call.\n",
+    "Until slice 1.75 lands, nothing.\n",
+    "Until slice 3B the gate is off.\n",
+], ids=["unmerged-slice", "unmerged-pull-request", "past-tense", "past-adds", "longer-id", "other-letter"])
+def test_a_reference_to_work_still_to_come_or_done_passes(monkeypatch, tmp_path, text):
+    assert stale(monkeypatch, planted(tmp_path, {"docs/x.md": text})) == []
+
+
+def test_dated_history_and_untracked_files_are_not_read(monkeypatch, tmp_path):
+    text = "Until slice 1.7 a call wrote three entries.\n"
+    root = planted(tmp_path, {"docs/research/r.md": text, "docs/decisions/0001-x.md": text, "docs/lessons.md": text,
+                              "tests/test_x.py": f"# {text}", "scripts/x.py": f"# {text}"})
+    (root / "docs" / "draft.md").write_text(text)
+    assert stale(monkeypatch, root) == []
+
+
+@pytest.mark.parametrize("registry", ["facts: {}\n", 'merged_slices: "1.7"\nfacts: {}\n',
+                                      'merged_slices: ["1.7 PR 2"]\nfacts: {}\n', "merged_slices: [1.7]\nfacts: {}\n"],
+                         ids=["missing", "not-a-list", "bad-entry", "a-number"])
+def test_a_merged_slice_list_that_cannot_be_read_is_an_error(monkeypatch, tmp_path, registry):
+    errors = stale(monkeypatch, planted(tmp_path, {"docs/x.md": "Until slice 1.7.\n"}, registry))
+    assert len(errors) == 1 and errors[0].startswith("facts.yaml: merged_slices"), errors

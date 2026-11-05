@@ -1632,6 +1632,57 @@ def check_monkeypatch_undo(errors: list[str], tree: facts.Tree | None = None) ->
                    for line in sorted(_undo_lines(module))]
 
 
+# A slice id as the plans write it (1.7, 3.7a, 3A), and a pull request of it.
+SLICE_ID = r"(\d+\.\d+[a-z]?|\d+[A-Z])\b"
+SLICE_PR = r"(?:,?\s+(?:(?i:pull request)\s+|PR\s*)(\d+[a-z]?)\b)?"
+SLICE_ENTRY = re.compile(rf"{SLICE_ID}(?: pull request (\d+[a-z]?))?")
+# The shapes that speak of a slice as still to come.
+STALE_SLICE = re.compile(
+    rf"\b(?:(?i:until|(?:a\s+)?later\s+steps?\s+of|waits?\s+for|planned\s+for|reserved\s+for)\s+(?i:slice)\s+"
+    rf"{SLICE_ID}{SLICE_PR}|(?i:slice)\s+{SLICE_ID}{SLICE_PR},?\s+(?i:adds|will\s+add)\b)")
+# Dated history keeps what was true when it was written (docs/maintenance.md, "Facts in the docs").
+DATED = ("docs/research/", "docs/decisions/", "docs/lessons.md")
+WRAP = re.compile(r"^\s*(?:#+|>|\*)?\s*")
+
+
+def _slice_lines(text: str) -> Iterator[tuple[int, str, str]]:
+    """Each line, slice and pull request a stale shape names, a line read with the next so a wrapped comment counts."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        line = line.rstrip()
+        joined = line + " " + WRAP.sub("", lines[i + 1]) if i + 1 < len(lines) else line
+        for m in STALE_SLICE.finditer(joined):
+            if m.start() < len(line):
+                yield i + 1, m.group(1) or m.group(3), m.group(2) or m.group(4) or ""
+
+
+def check_stale_slices(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """No comment in src/ and no current doc speaks of a slice facts.yaml merged_slices lists as still to come.
+
+    "Until slice 1.7" stood in src/knight/commit.py long after slice 1.7 merged, and read as work still owed. The
+    shapes are "until slice N.M", "a later step of slice N.M", "slice N.M adds" and "waits for", "planned for" and
+    "reserved for" a slice, each with an optional pull request after the id. A reference to a pull request is stale
+    when the list holds the slice or that pull request; a bare slice only when the list holds the whole slice.
+    """
+    source = tree or facts.Tree(ROOT)
+    merged = yaml.safe_load(source.read("facts.yaml")).get("merged_slices")
+    if not isinstance(merged, list) or not all(isinstance(e, str) and SLICE_ENTRY.fullmatch(e) for e in merged):
+        errors.append("facts.yaml: merged_slices must be a list of slice ids, each a slice such as \"1.7\" or one of "
+                      "its pull requests such as \"3.7a pull request 2\"")
+        return
+    done = set(merged)
+    for name in source.names():
+        current = (name.startswith("src/") and name.endswith(".py")) or (name.endswith(".md") and (
+            "/" not in name or name.startswith("docs/")) and not name.startswith(DATED))
+        if not current:
+            continue
+        for line, slice_id, pr in _slice_lines(source.read(name)):
+            label = f"slice {slice_id} pull request {pr}" if pr else f"slice {slice_id}"
+            if slice_id in done or label.removeprefix("slice ") in done:
+                errors.append(f"{name}:{line}: speaks of {label} as still to come, and facts.yaml merged_slices "
+                              "lists it as merged; say what the code or the doc does now")
+
+
 # A .semgrepignore file in any folder takes the files it lists out of the policy job's Semgrep scan, which still exits
 # 0: one listing Semgrep's defaults took src/ from 88 files scanned to 0. The name is
 # matched without case, since Semgrep reads .SemgrepIgnore on a file system that ignores case. The policy job's
@@ -2273,6 +2324,7 @@ def run(args: argparse.Namespace) -> int:
     check_shards(errors)
     check_test_hooks(errors)
     check_monkeypatch_undo(errors)
+    check_stale_slices(errors)
     check_workflow_audit(errors)
     check_workflow_guard(errors)
     check_semgrepignore(errors)

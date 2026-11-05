@@ -36,6 +36,8 @@ Numbers and versions the docs repeat (approval lifetimes, output caps, required 
 
 To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narrow enough to find only real copies, and run `--tag`. Dated history (`docs/research/`, `docs/decisions/` and `docs/lessons.md`) is not scanned: it keeps the values that were true at the time and carries no markers.
 
+When a slice's last pull request merges, add the slice to `merged_slices` at the top of `facts.yaml`; while it is partly open, list each merged pull request, as `"3.7a pull request 2"`. The repo checker refuses a comment in `src/` or a current doc that speaks of a listed slice as still to come, such as "until slice N.M" or "slice N.M adds", so rewrite it to say what the code does now. Dated history is not read here either.
+
 <!-- facts:index:start -->
 | Fact | Value | Lives in |
 |---|---|---|

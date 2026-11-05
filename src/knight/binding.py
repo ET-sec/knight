@@ -77,7 +77,7 @@ FORMAT = "knight-exec/1"
 ISOLATION = "runc"
 # The class a catalog entry with no `isolation_min` reads as.
 ISOLATION_MIN = "runc"
-# A tool runs behind a guard open to one address (container.GUARDED); slice 3.3 adds `none` (container.NONE), which no profile uses yet.
+# A tool runs behind a guard open to one address (container.GUARDED); there is `none` (container.NONE) as well, which no profile uses yet.
 NETWORK_MODE = container.GUARDED
 # Copies of the limits container.container_argv passes when a profile names none. A change to its literals reaches
 # the hash only through these copies; test_a_profile_that_names_no_limits_hashes_the_containers_defaults fails

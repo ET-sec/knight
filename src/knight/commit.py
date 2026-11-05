@@ -1,8 +1,8 @@
 """The commit point: one checked chain entry that holds a call's claim, its approval spend and its start.
 
-Until slice 1.7 a call wrote three entries at three times, all before its
-first container: a `plan_claim` for a planned call, a `call_started`, and
-an `approval_spent` for an approved one. A call refused or killed in
+With an older Knight a call wrote three entries at three times, all before
+its first container: a `plan_claim` for a planned call, a `call_started`,
+and an `approval_spent` for an approved one. A call refused or killed in
 between had spent its plan rank or its approval on work that never ran.
 Now the run loop writes one `call_started` entry, its commit, once the
 tool's egress guard is up and the stop check has been asked again, just
