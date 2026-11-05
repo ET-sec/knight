@@ -29,7 +29,8 @@ A pass exports at most `EXPORT_LINES` entries and reads about `EXPORT_BYTES`, so
 passes of knightd's loop and never holds it. A line that is not an entry of the chain's form is skipped and counted. A
 lost or bad cursor, or one whose last line the chain no longer holds where it was read, exports the chain again from
 its start, so the mirror may repeat or lag and is never evidence; the chain is. A chain that cannot be read warns
-once, as a write does. This module is one of knightd's own (scripts/check_repo.py `KNIGHTD_MODULES`): it never
+once, as a write does. `behind()` names the engagements whose cursor stops short of their chain's end, which knightd
+exports from its start, so a chain one knightd left behind is taken up by the next. This module is one of knightd's own (scripts/check_repo.py `KNIGHTD_MODULES`): it never
 writes the chain or the queue, and it runs no command and opens no socket. docs/events.md describes the logs for
 operators; LIMITATIONS.md, Known gaps, says what they leave open: a log keeps real engagement ids, and
 `knight engagement close` purges none.
@@ -239,6 +240,40 @@ def _holds(chain: int, cursor: Cursor) -> bool:
     before = os.pread(chain, 1, cursor.start - 1) if cursor.start else b"\n"
     return (len(line) == length and line.endswith(b"\n") and before == b"\n"
             and hashlib.sha256(line).hexdigest() == cursor.digest)
+
+
+def behind() -> list[str]:
+    """The engagements whose cursor stops short of their chain's size, each a folder of the log, sorted: the chains a
+    knightd before this one had not exported to their end, as one that exits leaves them. One stat of each chain,
+    and the cursor's few bytes, are all it reads. A folder or cursor that is not this user's, or a chain that cannot
+    be found, is passed over, and nothing is made, written or warned: the export of each engagement it names warns."""
+    found: list[str] = []
+    opened: list[int] = []
+    try:
+        opened.append(os.open(paths.home(), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
+        for name in (FOLDER, ENGAGEMENTS):
+            opened.append(os.open(name, DIR_FLAGS, dir_fd=opened[-1]))
+            _own(opened[-1], stat.S_IFDIR)
+        for engagement in sorted(os.listdir(opened[-1])):
+            if not paths.safe_id(engagement):
+                continue
+            try:
+                folder = os.open(engagement, DIR_FLAGS, dir_fd=opened[-1])
+                try:
+                    _own(folder, stat.S_IFDIR)
+                    offset = _cursor(folder).offset
+                finally:
+                    os.close(folder)
+                size = os.stat(audit.chain_path(engagement), follow_symlinks=False).st_size
+            except Exception:  # noqa: BLE001 - an engagement that cannot be looked at is passed over
+                continue
+            if offset < size:
+                found.append(engagement)
+    except Exception:  # noqa: BLE001 - a log that cannot be looked at names no engagement, and never fails a start
+        pass
+    finally:
+        _close(opened)
+    return found
 
 
 def _set_cursor(folder: int, cursor: Cursor) -> None:

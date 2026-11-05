@@ -1019,3 +1019,24 @@ def test_an_export_pass_that_fails_partway_is_tried_again_until_the_chain_is_cau
     assert counts == [0, 399, 800, 800]
     assert [json.loads(line)["data"]["seq"] for line in log.read_bytes().splitlines()] == list(range(800))
     assert not daemon.to_export
+
+
+def test_a_chain_still_behind_when_knightd_exits_is_exported_by_the_next_knightd(monkeypatch):
+    """Failed before its change: the engagements whose chains were behind lived in one knightd's
+    memory alone, so a knightd that exited idle or on a signal left the rest of a long chain until that engagement's
+    next call, which a closed engagement never has. A knightd now starts with each engagement whose cursor stops short
+    of its chain's size to export; one caught up, and a folder of the log with no chain, are left out."""
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
+    _long_chain("eng-1", 2500)
+    _long_chain("eng-2", 3)
+    assert eventlog.export_chain("eng-1").more and not eventlog.export_chain("eng-2").more
+    assert eventlog.emit("run_started", engagement="eng-3", calls=1)
+    log = paths.home() / "events" / "engagements" / "eng-1" / "events.jsonl"
+    assert len(log.read_bytes().splitlines()) == 1000
+    with kf.running() as daemon:
+        assert daemon.to_export == {"eng-1"}
+        for now in (100.0, 105.0, 110.0):
+            daemon.unfinished = []
+            daemon.export(now)
+    assert [json.loads(line)["data"]["seq"] for line in log.read_bytes().splitlines()] == list(range(2500))
+    assert not daemon.to_export

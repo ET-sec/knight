@@ -84,7 +84,8 @@ What this module holds:
 - The audit export (`Daemon.export`): every `EXPORT_SECONDS` at the least, each poll exports the new entries of the
   audit chains of the engagements it read with unfinished rows to their event logs, as `chain_entry` events
   (eventlog.export_chain), a bounded part of each chain per pass, so a long one is exported over several passes and
-  never holds the loop. It reads each chain without its lock and never writes one.
+  never holds the loop. A start takes up each chain a knightd before it left behind (eventlog.behind). It reads
+  each chain without its lock and never writes one.
 - The environment a knightd is started with (`clean_env`): built from nothing in the caller's environment, so a
   variable an agent planted there never reaches it (decision B10). Its PATH is the fixed `SAFE_PATH` and the folder
   of this Python, so a docker installed elsewhere is not found. The knight command starts it as
@@ -397,7 +398,7 @@ class Daemon:
         """`now` by time.monotonic: when EXPORT_SECONDS have passed since the last export, export the new entries
         of the audit chain of each engagement read with unfinished rows since then (eventlog.export_chain), so an
         engagement whose last call has just ended is exported once more, and of each whose last pass said its chain
-        has more. The export reads each chain and never writes it or takes its lock, and it never raises into the
+        has more or that the start found behind. The export reads each chain and never writes it or takes its lock, and it never raises into the
         loop."""
         self.to_export.update(self.unfinished)
         if self.exported_at is not None and now - self.exported_at < EXPORT_SECONDS:
@@ -873,7 +874,10 @@ def start(stop: Stop | None = None) -> Daemon:
             finally:
                 held.release()
         raise
-    return Daemon(held, commit, stop, held_tokens, server, steer, runner, watch=watch)
+    daemon = Daemon(held, commit, stop, held_tokens, server, steer, runner, watch=watch)
+    # A chain a knightd before this one left behind is exported from the first pass on, whatever its rows.
+    daemon.to_export.update(eventlog.behind())
+    return daemon
 
 
 def _take_signals(stop: Stop) -> dict[int, Any]:
