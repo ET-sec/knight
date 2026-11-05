@@ -248,9 +248,12 @@ def _sign(args: argparse.Namespace) -> int:
     doc = scope.load(path)
     # A file the scope schema refuses is not signed, so the command never signs what verify would refuse, such as a
     # file made of exactly a callback statement's seven keys, which the same key signs with no domain prefix
-    # (LIMITATIONS.md). scope.sign itself still signs what it is given.
+    # (LIMITATIONS.md). scope.sign itself still signs what it is given. The canonical bytes come first, as in verify:
+    # a value that is not plain JSON, such as an unquoted date, is refused with their words, and the schema check
+    # never meets one.
     from knight.schema import check_scope
 
+    checked = scope.canonical_bytes(doc)
     problems = check_scope({"scope": scope.unverified(doc)})
     if problems:
         listed = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
@@ -263,7 +266,7 @@ def _sign(args: argparse.Namespace) -> int:
     if alone:
         try:
             lines = [scope.summary(doc), *scope.target_lines(doc)]
-            shown = scope.canonical_bytes(doc)
+            shown = checked
         except (TypeError, AttributeError, ValueError, scope.ScopeError):
             # A field the summary cannot read shows nothing, and scope.sign gets the file as it is. The schema check
             # above refuses the malformed fields known, such as targets that are not a list.

@@ -761,3 +761,21 @@ def test_scope_sign_refuses_a_file_made_of_the_callback_statements_seven_keys(la
     # A real scope still signs, and its signature verifies.
     assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 0
     assert scope.verify(lab, keys[1])["authorization"]["signature_verified"] is True
+
+
+# knight scope sign reads a value that is not plain JSON as verify does, before the
+# schema check. Failed before: the schema check ran first, its uniqueItems check fed a YAML date to json.dumps, and the
+# command ended in a TypeError traceback where scope.sign had refused the file with its "quote timestamps" words.
+@pytest.mark.parametrize("field", ["techniques", "capture"])
+def test_an_unquoted_date_in_a_unique_list_is_refused_with_the_quote_timestamps_words(lab, keys, capsys, field):
+    import datetime
+
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"][field] = [datetime.date(2026, 1, 1)]
+    lab.write_text(yaml.safe_dump(doc))
+    assert "2026-01-01" in lab.read_text() and "'2026-01-01'" not in lab.read_text()
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and out.err.startswith("refuse: scope holds a value that is not plain text") and "quote timestamps" in out.err
+    assert not scope.signature_path(lab).exists()
