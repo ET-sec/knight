@@ -752,3 +752,16 @@ def inflight_writes(monkeypatch):
 
     monkeypatch.setattr(paths, "replace_volatile", spy)
     return writes
+
+
+def test_the_same_call_bound_again_inside_two_stages_leaves_no_file_of_the_outer_stage():
+    """With two stages open and the same call bound again inside the inner one, the new binding has no stage: no file
+    is left once the inner stage ends, nor once the outer one does."""
+    observe.bind(CALL, "eng-1")
+    with observe.stage("prepare"):
+        with observe.stage("commit"):
+            observe.bind(CALL, "eng-1")
+        assert observe.read() == observe.Found([], 0)
+        with observe.in_flight(LABEL):
+            assert [(r["stage"], r["label"]) for r in observe.read().records] == [(None, LABEL)]
+    assert observe.read() == observe.Found([], 0)
