@@ -538,10 +538,11 @@ FAKE = ("{file}: the {jid} job could report its check as {name}, the name of a"
         " required check")
 
 
-def _other(repo: Path, jobs: str, file: str = OTHER) -> None:
-    """A second tracked workflow with `jobs`, beside the GATED ci.yml, whose required checks are policy and lab."""
+def _other(repo: Path, jobs: str, file: str = OTHER, head: str = "permissions: {}\n") -> None:
+    """A second tracked workflow with `jobs` under `head`, beside the GATED ci.yml, whose required checks are policy and
+    lab."""
     (repo / ".github/workflows/ci.yml").write_text(GATED)
-    (repo / file).write_text("on: [workflow_dispatch]\njobs:\n" + textwrap.indent(textwrap.dedent(jobs), "  "))
+    (repo / file).write_text(head + "on: [workflow_dispatch]\njobs:\n" + textwrap.indent(textwrap.dedent(jobs), "  "))
     gitrepo.stage(repo, ".")
     facts.run(fix=True)  # the index counts the GATED ci.yml's two required jobs
 
@@ -583,7 +584,7 @@ def test_other_workflows_with_names_of_their_own_pass(repo):
 
 def test_a_key_given_twice_in_another_workflow_is_refused(repo):
     _other(repo, "check: {steps: []}\ncheck: {name: policy, steps: []}\n")
-    assert facts.run() == [f"{OTHER}: line 4: the key check is given twice in one mapping; GitHub and these checks"
+    assert facts.run() == [f"{OTHER}: line 5: the key check is given twice in one mapping; GitHub and these checks"
                            " could read different values, so each key appears once"]
 
 
@@ -614,7 +615,7 @@ def test_a_workflow_whose_name_ends_like_ci_yml_is_read(repo):
     assert facts.run() == [FAKE.format(jid="policy", file=".github/workflows/other-ci.yml", name="policy")]
 
 
-@pytest.mark.parametrize("text", ["", "[]\n", "on: push\n", "on: push\njobs: [a]\n"])
+@pytest.mark.parametrize("text", ["", "[]\n", "permissions: {}\non: push\n", "permissions: {}\non: push\njobs: [a]\n"])
 def test_another_workflow_with_no_jobs_mapping_passes(repo, text):
     _other(repo, "check: {steps: []}\n")
     (repo / OTHER).write_text(text)
@@ -646,10 +647,7 @@ WRITES = ("{file}: {where} grants {what}; outside ci.yml no workflow or job may 
         "job-statuses-key-case"])
 def test_another_workflow_that_can_write_checks_or_statuses_is_refused(repo, monkeypatch, head, jobs, where, what):
     # A token with checks: write posts a check run under any name, policy too, and statuses: write a commit status.
-    _other(repo, jobs)
-    text = (repo / OTHER).read_text()
-    (repo / OTHER).write_text(head + text)
-    gitrepo.stage(repo, ".")
+    _other(repo, jobs, head=head or "permissions: {}\n")
     message = WRITES.format(file=OTHER, where=where, what=what)
     assert facts.run() == [message]
     _ruleset(monkeypatch, "policy", "lab")
@@ -664,7 +662,40 @@ def test_another_workflow_that_can_write_checks_or_statuses_is_refused(repo, mon
     ("", "check: {permissions: {}, steps: []}\n"),
 ])
 def test_another_workflow_that_only_reads_checks_and_statuses_passes(repo, head, jobs):
-    _other(repo, jobs)
-    (repo / OTHER).write_text(head + (repo / OTHER).read_text())
-    gitrepo.stage(repo, ".")
+    _other(repo, jobs, head=head or "permissions: {}\n")
     assert facts.run() == []
+
+
+NO_PERMISSIONS = ("{file}: the workflow sets no permissions, so a job that sets none of its own runs with the"
+                  " repository's default token; every workflow sets permissions at its top, as ci.yml sets contents: read")
+
+
+@pytest.mark.parametrize("head, jobs", [
+    ("", "check: {steps: []}\n"),
+    ("name: other\n", "check: {runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n"),
+    ("", "check: {permissions: {contents: read}, steps: []}\n"),
+    ("permissions:\n", "check: {steps: []}\n"),
+], ids=["no-key", "named-no-key", "only-the-job-sets-it", "empty-key"])
+def test_another_workflow_with_no_permissions_is_refused(repo, monkeypatch, head, jobs):
+    # Failed before its fix: a workflow with no permissions key passed, and its jobs took the
+    # repository's default token, which these checks cannot see. A job that sets its own leaves the next job added
+    # without them, so the key at the top is what counts.
+    _other(repo, jobs, head=head)
+    message = NO_PERMISSIONS.format(file=OTHER)
+    assert facts.run() == [message]
+    _ruleset(monkeypatch, "policy", "lab")
+    assert facts.check_ruleset() == [message]
+
+
+def test_ci_yml_with_no_permissions_is_refused(repo):
+    # ci.yml is held by gate_errors to exactly contents: read, so a ci.yml with no key fails there.
+    (repo / ".github/workflows/ci.yml").write_text(GATED.replace("permissions: {contents: read}\n", ""))
+    gitrepo.stage(repo, ".")
+    assert "ci.yml: the workflow's permissions are None; they are exactly contents: read" in facts.run()
+
+
+def test_every_real_workflow_sets_permissions_at_its_top():
+    files = sorted(facts.tracked.matching(REPO, facts.WORKFLOWS))
+    assert ".github/workflows/tool-freshness.yml" in files and facts.CI_FILE in files
+    for file in files:
+        assert facts.yaml.safe_load((REPO / file).read_text(encoding="utf-8")).get("permissions") is not None, file

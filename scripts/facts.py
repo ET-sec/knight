@@ -646,14 +646,17 @@ def _write_grants(perms: object) -> list[str]:
 
 def other_workflow_errors(ci: dict) -> list[str]:
     """No job in a workflow other than ci.yml has a required check's name as its id or its name, compared without
-    case, none writes its name as an expression, and no such workflow or job can write checks or statuses.
+    case, none writes its name as an expression, no such workflow or job can write checks or statuses, and each such
+    workflow sets permissions at its top.
 
     A required check is matched by name across every workflow a pull request starts, so a job elsewhere called policy
     could post the check that stands for the unit test shards.
     Both the id and the name count, since the id is the check's name when the name is dropped. A
     token with checks: write, statuses: write or write-all can post a check run or status under any name through the
-    API, whatever its jobs are called. ci.yml's own permissions are held by
-    gate_errors.
+    API, whatever its jobs are called. A workflow with no permissions key, or an
+    empty one, gives each job that sets none of its own the repository's default token, which no file here shows, so
+    it is refused even when every job sets its own: the next job added would not.
+    ci.yml's own permissions are held by gate_errors, to exactly contents: read.
     """
     required = {str(n).casefold() for n in ci_check_names(ci)}
     errors: list[str] = []
@@ -670,6 +673,10 @@ def other_workflow_errors(ci: dict) -> list[str]:
             continue
         if not isinstance(doc, dict):
             continue
+        if doc.get("permissions") is None:
+            errors.append(f"{file}: the workflow sets no permissions, so a job that sets none of its own runs with the"
+                          " repository's default token; every workflow sets permissions at its top, as ci.yml sets"
+                          " contents: read")
         writes = [("the workflow", what) for what in _write_grants(doc.get("permissions"))]
         jobs = doc.get("jobs")
         for jid, job in jobs.items() if isinstance(jobs, dict) else ():
