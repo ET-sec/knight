@@ -919,7 +919,20 @@ def test_a_crash_a_second_restart_leaves_unanswered_still_needs_the_signed_conti
         assert seen.ids == []
         assert kf.signed_continue(signed)["refused"] == []
         wait_for(lambda: counted("done") == 3, what="the three calls to run")
+        # One more call, admitted under a pause, waits for the third restart.
+        assert kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": ENG},
+                      kf.control_path())["refused"] == []
+        found = kf.ask(kf.submit(signed, kf.calls(1), kf.operator_token(), workers=1))
+        assert found["refused"] == [] and len(found["admitted"]) == 1
+        (last,) = found["admitted"]
     assert sorted(seen.ids) == sorted(ids)
-    # Answered, the crash asks no more: the next restart, with nothing unfinished, holds nothing.
+    assert control.clear_pause(ENG)
+    # Answered, the crash asks no more: the third restart holds the queued call for a continue, and the terminal
+    # alone is enough for it, with no crash entry written.
     with kf.running() as daemon:
-        assert daemon.holds.reason(ENG) is None
+        assert daemon.epoch == 4 and daemon.holds.reason(ENG) == "knightd_restart"
+        found = proceed()
+        assert found["refused"] == [] and "crash_entry" not in found
+        assert sched("crash") == [crash]
+        wait_for(lambda: counted("done") == 4, what="the call the third restart held to run")
+    assert sorted(seen.ids) == sorted([*ids, last])
