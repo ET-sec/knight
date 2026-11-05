@@ -22,6 +22,7 @@ import json
 import os
 import secrets
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -456,6 +457,46 @@ def test_continue_after_a_broken_chain_is_mended_records_the_missing_admit_and_r
         assert daemon.commit.submission(sub.sub_id).admit_seq == admits[0]["seq"]
         wait_for(lambda: counted("done") == 2, what="the recovered submission to run")
     assert sorted(seen.ids) == sorted(r.call_id for r in new)
+
+
+def test_continue_after_a_broken_chain_is_mended_withdraws_the_plaintext_rows_and_runs_the_sealed_ones(monkeypatch,
+                                                                                                       signed):
+    """Failed before its change: the start left alone the plaintext rows of an engagement whose
+    chain did not verify, and the continue that settled it once the chain was mended withdrew none of them, so they
+    held the engagement `payload_unreadable` and its sealed rows never ran. Now the continue's rerun of the restart
+    withdraws them (`payload_unsealed`, one entry) before the pause lifts, and the sealed rows run."""
+    seen = Seen()
+    monkeypatch.setattr(run, "execute", seen)
+    batch = kf.calls(4)
+    ids = admitted(signed, batch)
+    # An older knightd stored the first two documents in plaintext.
+    plain = {ids[n]: json.dumps(batch[n], sort_keys=True).encode() for n in (0, 1)}
+    raw = sqlite3.connect(queuestore.queue_path())
+    with raw:
+        for call_id, doc in plain.items():
+            assert raw.execute("UPDATE calls SET payload = ? WHERE call_id = ?", (doc, call_id)).rowcount == 1
+    raw.close()
+    # The chain does not verify at the start, and is mended (knight audit repair) before continue.
+    chain = audit.chain_path(ENG)
+    whole = chain.read_bytes()
+    text = whole.decode("utf-8").splitlines(keepends=True)
+    last = json.loads(text[-1])
+    last["data"]["tampered"] = True
+    chain.write_text("".join(text[:-1]) + json.dumps(last) + "\n", encoding="utf-8")
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) == "chain_broken"
+        assert [stored()[i].payload for i in plain] == list(plain.values())
+        chain.write_bytes(whole)
+        assert proceed()["refused"] == []
+        withdrawn = sched("withdraw")
+        assert [(e["data"]["reason"], e["data"]["count"]) for e in withdrawn] == [("payload_unsealed", 2)]
+        rows = stored()
+        for call_id in plain:
+            assert (rows[call_id].state, rows[call_id].wait_reason, rows[call_id].payload) == (
+                "refused", "payload_unsealed", None)
+        wait_for(lambda: counted("done") == 2, what="the sealed rows to run")
+        assert daemon.holds.reason(ENG) is None
+    assert sorted(seen.ids) == sorted(ids[2:])
 
 
 def test_a_started_row_with_no_start_in_the_chain_is_abandoned_and_not_counted_as_requeued(monkeypatch, signed):

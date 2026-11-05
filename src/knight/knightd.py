@@ -47,7 +47,9 @@ What this module holds:
 - The calls an older knightd queued in plaintext (`withdraw_unsealed`), once the restart is done and before any token
   is written: each engagement that is not closed takes one `sched` withdraw entry for its queued rows whose document is
   not sealed, and each of them moves to `refused`, waiting `payload_unsealed`, with its document dropped, so none of
-  them runs. knightd warns with the count and says to submit them again. A closed engagement's are left as they are.
+  them runs. knightd warns with the count and says to submit them again. A closed engagement's are left as they are,
+  held as halted, until its purge takes them; one whose chain does not verify keeps them until the knight continue
+  that settles it, which withdraws them the same way (`withdraw_unsealed_of`) before its pause lifts.
 - The lanes a decoy stopped (`rebuild_lanes`, control.LaneHolds), once the restart is done: held again from each lane
   flag and each chain's `lane_stopped` entries with no operator continue after them, so neither a restart nor a crash
   reopens a lane.
@@ -606,24 +608,35 @@ def recover(commit: commitsvc.CommitService, holds: control.Holds) -> set[str]:
 def withdraw_unsealed(commit: commitsvc.CommitService) -> None:
     """Once the restart is done, withdraw `payload_unsealed` the queued calls an older knightd stored with their call
     documents in plaintext: one sched withdraw entry per engagement, and each row refused with its document dropped,
-    so none of them runs. A closed engagement's rows are left as they are, held as halted, and so are those of an
-    engagement whose chain does not verify, which takes no entry; the pump opens neither kind of document
-    (`payload_unreadable`), so neither runs either."""
+    so none of them runs (`withdraw_unsealed_of`). The rows of an engagement whose chain does not verify are left as
+    they are and it takes no entry: it stays paused `chain_broken`, and the knight continue that settles it once the
+    chain is mended withdraws them before its pause lifts. A closed engagement's rows are left as they are, held as
+    halted: its purge takes them once its chain holds `engagement_closed`, and with its marker alone they stay. The
+    pump opens no such document (`payload_unreadable`), so none of these runs either."""
     for engagement, call_ids in commit.unsealed().items():
-        if audit.closed_path(engagement).exists():
-            continue
-        try:
-            entries = audit.entries(engagement)
-        except (audit.AuditError, UnicodeDecodeError, ValueError):
-            # recover named knight audit repair for it already; the next start withdraws them once it verifies.
-            continue
-        if audit.closed_entry(entries) is not None:
-            continue
-        moved = commit.withdraw(engagement, call_ids, PAYLOAD_UNSEALED)
-        if moved:
-            count = f"{len(moved)} call{'' if len(moved) == 1 else 's'}"
-            _warn(f"{count} of {engagement} that an older knightd queued with their documents in plaintext were "
-                  f"withdrawn ({PAYLOAD_UNSEALED}) and never ran; submit them again with knight run --detach")
+        withdraw_unsealed_of(commit, engagement, call_ids)
+
+
+def withdraw_unsealed_of(commit: commitsvc.CommitService, engagement: str, call_ids: list[str] | None = None) -> None:
+    """Withdraw `payload_unsealed` the engagement's queued calls whose documents are in plaintext, `call_ids`, or
+    every such call the queue holds when None, unless it is closed or its chain does not verify. Run by
+    `withdraw_unsealed` at start, and after the restart a knight continue runs again settles the engagement."""
+    if call_ids is None:
+        call_ids = commit.unsealed().get(engagement, [])
+    if not call_ids or audit.closed_path(engagement).exists():
+        return
+    try:
+        entries = audit.entries(engagement)
+    except (audit.AuditError, UnicodeDecodeError, ValueError):
+        # recover named knight audit repair for it already; the continue that settles it withdraws them.
+        return
+    if audit.closed_entry(entries) is not None:
+        return
+    moved = commit.withdraw(engagement, call_ids, PAYLOAD_UNSEALED)
+    if moved:
+        count = f"{len(moved)} call{'' if len(moved) == 1 else 's'}"
+        _warn(f"{count} of {engagement} that an older knightd queued with their documents in plaintext were "
+              f"withdrawn ({PAYLOAD_UNSEALED}) and never ran; submit them again with knight run --detach")
 
 
 def _left(engagement: str, kept: list[str]) -> str | None:
@@ -742,7 +755,11 @@ def start(stop: Stop | None = None) -> Daemon:
         settle = commit
 
         def again(engagement: str) -> str | None:
-            return recover_engagement(settle, engagement, holds, pause=False)
+            reason = recover_engagement(settle, engagement, holds, pause=False)
+            if reason is None:
+                # The start skipped its plaintext rows while the engagement was unsettled; they go now.
+                withdraw_unsealed_of(settle, engagement)
+            return reason
 
         steer = control.Control(bound[1][0], bound[1][1], held_tokens, commit, holds, recover=again,
                                 unrecovered=unrecovered, lanes=lanes)
