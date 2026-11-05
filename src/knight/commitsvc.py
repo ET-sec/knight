@@ -28,7 +28,10 @@ When knightd starts again after it died (knightd.py, the restart), three more re
 the final state its outcome in the chain names; `recover_admit` records the admit entry of a submission whose rows
 were written and whose `admit_seq` never was, writing that entry first, marked `"recovered": true`, when the chain
 holds none for it. `requeue` and `recover_admit` write their entry before they change a row, so a knightd that dies
-between the two leaves rows that the next restart settles in the same way.
+between the two leaves rows that the next restart settles in the same way. `withdraw` appends one `sched` withdraw
+entry counting the named rows still queued, then moves each through a lease to `refused` with the entry's reason as
+its `wait_reason`, dropping its document; the restart withdraws, `payload_unsealed`, the queued calls an older
+knightd stored in plaintext (`unsealed`), so none of them runs.
 
 The scheduler (sched.py) records each decision through two more requests before it acts on it. `dispatch` writes the
 tick's snapshot frame to the journal (schedjournal.py), flushed, then appends one `sched` dispatch entry naming the
@@ -452,6 +455,40 @@ class CommitService:
             return found
 
         return self._call(recover)
+
+    def withdraw(self, engagement: str, call_ids: Sequence[str], reason: str) -> list[str]:
+        """Append one sched withdraw entry counting those of the engagement's `call_ids` still queued, then move each
+        of them through a lease under this epoch to `refused`, waiting `reason`, which drops its call document as
+        `settle` does; then cut the log to nothing. Return the call ids moved. With none queued nothing is written."""
+        why = check_reason(reason)
+        ids = [_call_id(i) for i in dict.fromkeys(call_ids)]
+
+        def withdraw() -> list[str]:
+            store = self._held()
+            queued = {r.call_id for r in store.rows(engagement, ("queued",))}
+            moving = [i for i in ids if i in queued]
+            if not moving:
+                return []
+            self._append(engagement, {"op": "withdraw", "reason": why, "count": len(moving), "client": self._me()})
+            moved = [i for i in moving
+                     if store.lease(i, self.epoch) and store.transition(i, "refused", wait_reason=why)]
+            self._dropped(True)
+            return moved
+
+        return self._call(withdraw)
+
+    def unsealed(self) -> dict[str, list[str]]:
+        """The call ids of the unfinished rows whose call document is not sealed (an older knightd stored it in
+        plaintext), by engagement, in queue order."""
+
+        def read() -> dict[str, list[str]]:
+            found: dict[str, list[str]] = {}
+            for row in self._held().rows(None, queuestore.UNFINISHED):
+                if row.payload is None or not row.payload.startswith(queuestore.SEALED_PREFIX):
+                    found.setdefault(row.engagement, []).append(row.call_id)
+            return found
+
+        return self._call(read)
 
     def wait(self, sub_id: str, reason: str | None) -> int:
         """Name why the submission's queued rows wait, or clear it with None (pump.py)."""

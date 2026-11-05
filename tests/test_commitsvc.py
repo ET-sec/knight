@@ -377,3 +377,66 @@ def test_an_admitted_submission_keeps_the_ranks_admission_ignored(service):
     assert service.admit(sub, rows(sub, 2), cap=1_000, client={"kind": "loop", "pid": 4243}, ranks_ignored=2).admitted
     found = service.submission(sub.sub_id)
     assert found is not None and found.ranks_ignored == 2
+
+
+# --- Calls an older knightd queued in plaintext are withdrawn --------------------
+
+
+def test_withdraw_writes_one_entry_then_refuses_each_named_queued_row(service, monkeypatch):
+    """Failed before its change: the service had no `withdraw`. The entry goes first, so a withdraw whose entry cannot
+    be written changes no row; then each named row still queued moves through a lease to refused, dropping its
+    document, and the log is cut to nothing."""
+    sub = submission()
+    new, marks = marked(sub, 4)
+    assert service.admit(sub, new, cap=1_000, client=CLIENT).admitted
+    assert service.unsealed() == {}
+    assert service.lease(new[1].call_id)
+    assert service.lease(new[2].call_id) and service.finish(new[2].call_id, Done())
+    named = [new[0].call_id, new[1].call_id, new[2].call_id, new[3].call_id, new[0].call_id, "f" * 32]
+    real_append = audit.append
+
+    def fails(engagement, kind, data, *args, **kwargs):
+        if data.get("op") == "withdraw":
+            raise audit.AuditError("the disk is full")
+        return real_append(engagement, kind, data, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(audit, "append", fails)
+        with pytest.raises(audit.AuditError, match="the disk is full"):
+            service.withdraw(ENGAGEMENT, named, "payload_unsealed")
+    assert [r.state for r in service.rows(ENGAGEMENT)] == ["queued", "leased", "done", "queued"]
+    before = len(sched())
+    assert service.withdraw(ENGAGEMENT, named, "payload_unsealed") == [new[0].call_id, new[3].call_id]
+    entries = sched()
+    assert len(entries) == before + 1
+    assert entries[-1]["data"] == {"op": "withdraw", "reason": "payload_unsealed", "count": 2,
+                                   "client": {"kind": commitsvc.KNIGHTD, "pid": entries[-1]["data"]["client"]["pid"]}}
+    found = {r.call_id: r for r in service.rows(ENGAGEMENT)}
+    for row in (new[0], new[3]):
+        got = found[row.call_id]
+        assert (got.state, got.wait_reason, got.payload, got.outcome_seq, got.epoch) == (
+            "refused", "payload_unsealed", None, None, service.epoch)
+    assert (found[new[1].call_id].state, found[new[2].call_id].state) == ("leased", "done")
+    db = queuestore.queue_path()
+    assert on_disk(db.with_name(db.name + "-wal")) == b""
+    assert not [m for m in (marks[0], marks[3]) if m in on_disk(db)]
+    with pytest.raises(commitsvc.CommitError, match="reason code"):
+        service.withdraw(ENGAGEMENT, [new[1].call_id], "Not A Code")
+    with pytest.raises(commitsvc.CommitError, match="32 lowercase hexadecimal"):
+        service.withdraw(ENGAGEMENT, ["not-a-call-id"], "payload_unsealed")
+
+
+def test_withdraw_writes_nothing_when_no_named_row_is_queued(service):
+    sub, other = submission(), submission("eng-other")
+    new, theirs = rows(sub, 2), rows(other, 1)
+    assert service.admit(sub, new, cap=1_000, client=CLIENT).admitted
+    assert service.admit(other, theirs, cap=1_000, client=CLIENT).admitted
+    assert service.lease(new[0].call_id)
+    assert service.lease(new[1].call_id) and service.finish(new[1].call_id, Done())
+    mine, elsewhere = len(audit.entries(ENGAGEMENT)), len(audit.entries("eng-other"))
+    # A leased row, a finished one, another engagement's queued row and no row at all: none is the engagement's queued.
+    assert service.withdraw(ENGAGEMENT, [new[0].call_id, new[1].call_id, theirs[0].call_id], "payload_unsealed") == []
+    assert service.withdraw(ENGAGEMENT, [], "payload_unsealed") == []
+    assert (len(audit.entries(ENGAGEMENT)), len(audit.entries("eng-other"))) == (mine, elsewhere)
+    assert [r.state for r in service.rows(ENGAGEMENT)] == ["leased", "done"]
+    assert [r.state for r in service.rows("eng-other")] == ["queued"]

@@ -39,6 +39,10 @@ What this module holds:
   Every step reads the queue and the chain again, so a knightd that dies during the restart leaves what the next
   one settles in the same way. An engagement the restart could not settle is settled by knight continue, which runs
   it again first (control.py). Whether a call started is read from the chain alone, never from a clock.
+- The calls an older knightd queued in plaintext (`withdraw_unsealed`), once the restart is done and before any token
+  is written: each engagement that is not closed takes one `sched` withdraw entry for its queued rows whose document is
+  not sealed, and each of them moves to `refused`, waiting `payload_unsealed`, with its document dropped, so none of
+  them runs. knightd warns with the count and says to submit them again. A closed engagement's are left as they are.
 - The lanes a decoy stopped (`rebuild_lanes`, control.LaneHolds), once the restart is done: held again from each lane
   flag and each chain's `lane_stopped` entries with no operator continue after them, so neither a restart nor a crash
   reopens a lane.
@@ -110,6 +114,8 @@ _exit_now = os._exit
 RESTART = commitsvc.RESTART
 CHAIN_BROKEN = "chain_broken"
 RECONCILE_FAILED = "reconcile_failed"
+# Why a queued call an older knightd stored in plaintext is withdrawn at start (`withdraw_unsealed`).
+PAYLOAD_UNSEALED = "payload_unsealed"
 # An engagement closed (its marker on disk, or engagement_closed in its chain) is held as halted and settled by nobody.
 HALTED = pump.HALTED
 # The states a dead knightd may have left a row in with its call possibly taken.
@@ -555,6 +561,29 @@ def recover(commit: commitsvc.CommitService, holds: control.Holds) -> set[str]:
     return {e for e in commit.unfinished_engagements() if recover_engagement(commit, e, holds) is not None}
 
 
+def withdraw_unsealed(commit: commitsvc.CommitService) -> None:
+    """Once the restart is done, withdraw `payload_unsealed` the queued calls an older knightd stored with their call
+    documents in plaintext: one sched withdraw entry per engagement, and each row refused with its document dropped,
+    so none of them runs. A closed engagement's rows are left as they are, held as halted, and so are those of an
+    engagement whose chain does not verify, which takes no entry; the pump opens neither kind of document
+    (`payload_unreadable`), so neither runs either."""
+    for engagement, call_ids in commit.unsealed().items():
+        if audit.closed_path(engagement).exists():
+            continue
+        try:
+            entries = audit.entries(engagement)
+        except (audit.AuditError, UnicodeDecodeError, ValueError):
+            # recover named knight audit repair for it already; the next start withdraws them once it verifies.
+            continue
+        if audit.closed_entry(entries) is not None:
+            continue
+        moved = commit.withdraw(engagement, call_ids, PAYLOAD_UNSEALED)
+        if moved:
+            count = f"{len(moved)} call{'' if len(moved) == 1 else 's'}"
+            _warn(f"{count} of {engagement} that an older knightd queued with their documents in plaintext were "
+                  f"withdrawn ({PAYLOAD_UNSEALED}) and never ran; submit them again with knight run --detach")
+
+
 def rebuild_lanes(commit: commitsvc.CommitService, lanes: control.LaneHolds) -> None:
     """Hold again each lane a decoy stopped and no continue reopened, from the lane flags and the chains, for every
     engagement with unfinished rows or a lane flag. One that cannot be read is read again, and holds its engagement,
@@ -577,7 +606,7 @@ def rebuild_lanes(commit: commitsvc.CommitService, lanes: control.LaneHolds) -> 
 def start(stop: Stop | None = None) -> Daemon:
     """Check the run folder, take the lock, read the dead man's switch's receiver and the scheduler's slots, bind the
     sockets, start the commit service, which takes a new epoch, settle and pause what a dead knightd left (`recover`),
-    write the epoch's operator token, hold every engagement a pause flag names, serve the control socket, start
+    withdraw the calls an older knightd queued in plaintext (`withdraw_unsealed`), write the epoch's operator token, hold every engagement a pause flag names, serve the control socket, start
     taking submissions, then start the pump under one scheduler."""
     stop = stop or Stop()
     folder = run_dir()
@@ -604,6 +633,7 @@ def start(stop: Stop | None = None) -> Daemon:
         commit.start()
         holds = control.Holds()
         unrecovered = recover(commit, holds)
+        withdraw_unsealed(commit)
         lanes = control.LaneHolds()
         rebuild_lanes(commit, lanes)
         held_tokens = tokens.Tokens(commit.epoch, folder)

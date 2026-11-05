@@ -366,3 +366,89 @@ def test_a_start_that_fails_on_anything_exits_2_with_one_refuse_line(monkeypatch
     err = capsys.readouterr().err
     assert err.startswith("refuse: knightd could not start") and "UnicodeDecodeError" in err
     assert "Traceback" not in err
+
+
+# --- Calls an older knightd queued in plaintext are withdrawn at start ----------
+
+OLD = ("eng-old-a", "eng-old-b", "eng-old-shut")
+
+
+def older_queue(canary: dict[str, str]) -> dict[str, bytes]:
+    """A version 2 queue file as an older knightd left it, written by hand as tests/test_queuestore.py writes one: two
+    queued calls and a finished one of eng-old-a, one queued call of eng-old-b and one of eng-old-shut, each queued
+    document in plaintext naming its engagement's canary. Return each queued document by call id."""
+    from test_queuestore import V2_COLUMNS, VERSION_2
+
+    layout = [("eng-old-a", "queued"), ("eng-old-a", "queued"), ("eng-old-a", "done"), ("eng-old-b", "queued"),
+              ("eng-old-shut", "queued")]
+    path = queuestore.queue_path()
+    paths.private_dir(path.parent)
+    raw = sqlite3.connect(path)
+    raw.execute("PRAGMA journal_mode = WAL")
+    docs: dict[str, bytes] = {}
+    with raw:
+        for sql in VERSION_2:
+            raw.execute(sql)
+        raw.execute("UPDATE meta SET value = '4' WHERE key = 'epoch'")
+        for n, engagement in enumerate(OLD):
+            raw.execute("INSERT INTO submissions VALUES (?, ?, '[\"r1\"]', '/scope.yaml', '/scope.pub', NULL, 1, 1, "
+                        "'operator', ?, '2026-11-01T00:00:00+00:00', ?)", (f"sub-{engagement}", engagement, "0" * 64, n))
+        for n, (engagement, state) in enumerate(layout):
+            call_id, final = f"{n:032x}", state in queuestore.FINAL
+            doc = json.dumps({"engagement": engagement, "run_id": "r1", "lane": "scout", "tool": "nmap",
+                              "target": f"{canary[engagement]}.lab.test"}, sort_keys=True).encode()
+            if not final:
+                docs[call_id] = doc
+            raw.execute(f"INSERT INTO calls ({', '.join(V2_COLUMNS)}) VALUES ({', '.join('?' * len(V2_COLUMNS))})",
+                        (call_id, f"sub-{engagement}", n, engagement, "r1", "scout", "nmap", n + 1, None if final else doc,
+                         state, None if final else "behind_submission", 3 if final else None, 1 if final else 0,
+                         40 if final else None, "2026-11-01T00:00:00+00:00", "P3", 300))
+    raw.close()
+    path.chmod(0o600)
+    return docs
+
+
+def test_queued_calls_an_older_knightd_left_in_plaintext_are_withdrawn_at_start_and_never_run(monkeypatch, capsys):
+    """Failed before its change: knightd started with the plaintext rows still queued and their documents in the file.
+    Each open engagement takes one withdraw entry for its queued calls, which end refused waiting `payload_unsealed`
+    with no document; a continue runs none of them. A closed engagement's rows and chain are left as they were."""
+    from knight import run
+
+    canary = {e: f"plain-{e}-{os.urandom(8).hex()}" for e in OLD}
+    docs = older_queue(canary)
+    shut = audit.closed_path("eng-old-shut")
+    paths.private_dir(shut.parent)
+    shut.write_text("", encoding="utf-8")
+    ran: list[object] = []
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: ran.append(c))
+    with kf.running() as daemon:
+        for engagement in OLD[:2]:
+            answer = kf.ask({"verb": "continue", "token": kf.operator_token(), "engagement": engagement,
+                             "presence": "terminal"}, kf.control_path())
+            assert answer["refused"] == []
+        time.sleep(0.5)
+        found = {r.call_id: r for r in daemon.commit.rows()}
+    assert ran == []
+    ids = sorted(found)
+    for call_id in (ids[0], ids[1], ids[3]):
+        row = found[call_id]
+        assert (row.state, row.wait_reason, row.payload) == ("refused", "payload_unsealed", None)
+    assert found[ids[2]].state == "done"
+    assert (found[ids[4]].state, found[ids[4]].payload) == ("queued", docs[ids[4]])
+    pid = os.getpid()
+    for engagement, count in (("eng-old-a", 2), ("eng-old-b", 1)):
+        withdrawn = [e["data"] for e in audit.entries(engagement)
+                     if e["kind"] == commitsvc.SCHED and e["data"]["op"] == "withdraw"]
+        assert withdrawn == [{"op": "withdraw", "reason": "payload_unsealed", "count": count,
+                              "client": {"kind": commitsvc.KNIGHTD, "pid": pid}}]
+        assert canary[engagement].encode() not in audit.chain_path(engagement).read_bytes()
+    assert audit.entries("eng-old-shut") == []
+    warned = [line for line in capsys.readouterr().err.splitlines() if "submit them again" in line]
+    assert len(warned) == 2
+    assert "2 calls of eng-old-a" in warned[0] and "1 call of eng-old-b" in warned[1]
+    path = queuestore.queue_path()
+    held = b"".join((path.parent / n).read_bytes() for n in (path.name, path.name + "-wal", path.name + "-shm")
+                    if (path.parent / n).exists())
+    assert canary["eng-old-a"].encode() not in held and canary["eng-old-b"].encode() not in held
+    # The closed engagement's rows are left where they are: the engagement stays held as halted.
+    assert canary["eng-old-shut"].encode() in held
