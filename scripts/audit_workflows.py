@@ -22,7 +22,7 @@ the repository's own .github, called here as they are, so they have one source:
 - check_pins: every image and release binary a workflow, profile, Dockerfile or compose file names is pinned, every
   pip install is hashed, and Dependabot watches every build folder (scripts/pins.py);
 - check_workflow_guard: .github/workflows/workflow-guard.yml is check_repo's GUARD_WORKFLOW byte for byte, and no
-  other workflow runs on pull_request_target or workflow_run;
+  other workflow runs on pull_request_target, workflow_run, issue_comment, check_run, check_suite or status;
 - floor_errors, here alone: the floor in scripts/ci-floor.toml is at most 2 percent below this checkout's, so a pull
   request cannot lower the floor of tests far along with the tests (a raise always passes).
 

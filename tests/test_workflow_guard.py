@@ -66,35 +66,44 @@ def test_the_file_is_the_constant_check_repo_holds_byte_for_byte():
     assert GUARD.read_bytes() == _load("check_repo").GUARD_WORKFLOW.encode("utf-8")
 
 
-def test_it_runs_on_pull_request_target_with_the_default_types_and_no_filter():
+def test_it_runs_on_pull_request_target_and_again_when_the_pull_request_is_edited_or_retargeted():
+    # A pull request moved to another base branch is an edited event, and the guard must judge it against main again.
     doc = _doc()
-    assert doc[True] == {"pull_request_target": None}
+    assert doc[True] == {"pull_request_target": {"types": ["opened", "synchronize", "reopened", "edited"]}}
     assert sorted(map(str, doc)) == ["True", "jobs", "name", "permissions"]
 
 
-def test_its_token_is_contents_read_and_no_job_widens_it():
+def test_its_token_reads_contents_checks_and_runs_and_no_job_widens_it():
     doc = _doc()
-    assert doc["permissions"] == {"contents": "read"}
+    assert doc["permissions"] == {"contents": "read", "checks": "read", "actions": "read"}
     assert list(doc["jobs"]) == ["workflow-guard"]
     job = _job()
     assert sorted(job) == ["runs-on", "steps", "timeout-minutes"]
     assert job["runs-on"] == "ubuntu-24.04"
+    # The last step can wait for a colliding run as long as GitHub lets a job run.
+    assert job["timeout-minutes"] == 360
 
 
 def test_no_action_runs_and_every_step_is_a_shell_step():
     assert "uses:" not in GUARD.read_text(encoding="utf-8")
-    for step in _job()["steps"]:
-        assert set(step) <= {"name", "env", "run"}, step
+    steps = _job()["steps"]
+    for step in steps:
+        assert set(step) <= {"name", "env", "run", "if"}, step
+    # The collision step runs after a failed step too, so the guard's failure is still the last check it reports.
+    assert [s.get("if") for s in steps] == [None] * 5 + ["${{ !cancelled() }}"]
 
 
-def test_the_token_is_in_the_fetch_steps_env_alone_and_no_secret_is_read():
+def test_the_token_is_in_the_fetch_and_collision_steps_env_alone_and_no_secret_is_read():
     text = GUARD.read_text(encoding="utf-8")
     assert "secrets." not in text
     steps = _job()["steps"]
-    assert [i for i, s in enumerate(steps) if "github.token" in str(s)] == [0]
+    assert [i for i, s in enumerate(steps) if "github.token" in str(s)] == [0, 5]
     assert steps[0]["env"] == {"GH_TOKEN": "${{ github.token }}",
                                "PR_NUMBER": "${{ github.event.pull_request.number }}",
                                "PR_HEAD": "${{ github.event.pull_request.head.sha }}"}
+    assert steps[5]["env"] == {"GH_TOKEN": "${{ github.token }}",
+                               "PR_HEAD": "${{ github.event.pull_request.head.sha }}",
+                               "GUARD_STATUS": "${{ job.status }}"}
 
 
 def test_no_run_line_holds_an_expression():
@@ -113,9 +122,77 @@ def test_the_fetch_takes_mains_commit_and_the_merge_commit_alone_then_checks_out
     assert '"$head" = "${PR_HEAD:?}"' in fetch
 
 
+def test_the_header_says_why_the_token_reads_checks_and_runs():
+    header = GUARD.read_text(encoding="utf-8").split("\nname:", 1)[0]
+    assert "checks: read" in header and "actions: read" in header
+    assert "scripts/guard_checks.py" in header
+
+
+# The fetch step, run by bash -e as GitHub runs a step with no shell named, against a git that answers from a plan:
+# each fetch takes the next word, "missing" (no refs/pull/<n>/merge yet), "stale" (a merge commit of an older head)
+# or "ok". sleep only records how long it was asked to wait.
+FAKE_GIT = r"""#!/bin/sh
+case " $* " in
+  *" fetch "*)
+    n=$(( $(cat "$FAKE/fetches") + 1 )); echo "$n" > "$FAKE/fetches"
+    word=$(echo "$FAKE_PLAN" | cut -d, -f"$n")
+    echo "$word" > "$FAKE/state"
+    if [ "$word" = missing ]; then echo "fatal: couldn't find remote ref refs/pull/7/merge" >&2; exit 128; fi ;;
+  *" cat-file "*)
+    if [ "$(cat "$FAKE/state")" = ok ]; then second="$PR_HEAD"; else second=$(printf 'e%.0s' $(seq 40)); fi
+    printf 'tree %s\nparent %s\nparent %s\n\nmerge\n' "$(printf 'a%.0s' $(seq 40))" "$GITHUB_SHA" "$second" ;;
+  *" checkout "*) echo checked-out > "$FAKE/checkout" ;;
+esac
+exit 0
+"""
+
+
+def _fetch(tmp_path, plan):
+    fake = tmp_path / "fake"
+    (fake / "bin").mkdir(parents=True)
+    for name, text in (("git", FAKE_GIT), ("sleep", '#!/bin/sh\necho "$1" >> "$FAKE/sleeps"\n')):
+        (fake / "bin" / name).write_text(text)
+        (fake / "bin" / name).chmod(0o755)
+    (fake / "fetches").write_text("0\n")
+    (fake / "sleeps").write_text("")
+    (fake / "step.sh").write_text(_runs()[0])
+    env = {"PATH": f"{fake / 'bin'}:/usr/bin:/bin", "FAKE": str(fake), "FAKE_PLAN": ",".join(plan),
+           "GH_TOKEN": "not-a-token", "PR_NUMBER": "7", "PR_HEAD": "b" * 40, "GITHUB_SHA": "c" * 40,
+           "GITHUB_REPOSITORY": "example/knight"}
+    run = subprocess.run(["bash", "-e", str(fake / "step.sh")], env=env, cwd=tmp_path, capture_output=True,
+                         text=True, timeout=60, check=False)
+    return run, (fake / "sleeps").read_text().split(), (fake / "checkout").exists()
+
+
+@pytest.mark.parametrize("plan, tries", [
+    (["ok"], 1),
+    (["missing", "missing", "ok"], 3),  # GitHub had not made refs/pull/<n>/merge yet at the opened event
+    (["stale", "ok"], 2),
+    (["missing", "stale", "missing", "stale", "missing", "ok"], 6),
+])
+def test_the_fetch_waits_for_the_merge_commit_of_the_events_head(tmp_path, plan, tries):
+    run, sleeps, checked_out = _fetch(tmp_path, plan)
+    assert run.returncode == 0, run.stderr
+    assert sleeps == ["10"] * (tries - 1)
+    assert checked_out
+    assert "not-a-token" not in run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("word, says", [
+    ("missing", "refs/pull/7/merge cannot be fetched"),
+    ("stale", f"refs/pull/7/merge merges {'e' * 40}, not the head commit {'b' * 40}"),
+])
+def test_the_fetch_fails_after_six_tries(tmp_path, word, says):
+    run, sleeps, checked_out = _fetch(tmp_path, [word] * 6)
+    assert run.returncode == 1
+    assert says in run.stderr, run.stderr
+    assert sleeps == ["10"] * 5
+    assert not checked_out
+
+
 # The first word of each line any step runs. The pull request's files lie under $RUNNER_TEMP/pr, and the copy zizmor
 # reads under $RUNNER_TEMP/zizmor-input; none of these is a path there, and no shell or source runs a file.
-LINE_STARTS = {"git", "for", "if", "fi", "done", "sleep", "echo", "exit", "python3", "mkdir", "cp", "rm",
+LINE_STARTS = {"git", "for", "if", "else", "fi", "done", "sleep", "echo", "exit", "python3", "mkdir", "cp", "rm",
                '"$RUNNER_TEMP/guard/bin/pip"', '"$RUNNER_TEMP/guard/bin/python"', '"$RUNNER_TEMP/guard/bin/zizmor"'}
 PR_FILES = ("$RUNNER_TEMP/pr", "$RUNNER_TEMP/zizmor-input")
 
@@ -140,7 +217,13 @@ def test_the_audit_is_mains_script_on_the_merge_commits_files():
     runs = _runs()
     assert runs[3] == ('"$RUNNER_TEMP/guard/bin/python" scripts/audit_workflows.py --commit refs/guard/pr'
                        ' --into "$RUNNER_TEMP/pr"\n')
-    assert [r for r in runs if "audit_workflows" in r or "bin/python" in r] == [runs[3]]
+    assert [r for r in runs if "audit_workflows" in r] == [runs[3]]
+
+
+def test_the_last_step_is_mains_collision_script():
+    runs = _runs()
+    assert runs[5] == '"$RUNNER_TEMP/guard/bin/python" scripts/guard_checks.py\n'
+    assert [r for r in runs if "bin/python" in r] == [runs[3], runs[5]]
 
 
 def test_zizmor_reads_the_pull_requests_github_folder_without_this_file_alone():
@@ -278,6 +361,19 @@ def test_two_names_one_folder_holds_as_one_file_stop_the_writing(tmp_path):
         _load("audit_workflows").extract(tree, tmp_path / "pr", at)
 
 
+def test_two_entries_of_one_name_stop_the_writing(tmp_path):
+    # git mktree takes two entries of one name, which git add never makes; the second would overwrite the first, so
+    # the audit would read another file than the one GitHub reads. This holds on any filesystem.
+    at = _repo(tmp_path / "repo")
+    one, two = _blob(at, "one\n"), _blob(at, "two\n")
+    folder = _git(at, "mktree", stdin=f"100644 blob {one}\tci.yml\n100644 blob {two}\tci.yml\n")
+    tree = _git(at, "mktree", stdin=f"040000 tree {folder}\ta\n")
+    assert _git(at, "ls-tree", "-r", "--name-only", tree).splitlines() == ["a/ci.yml", "a/ci.yml"]
+    with pytest.raises(facts.FactError, match="^a/ci.yml: cannot be written out"):
+        _load("audit_workflows").extract(tree, tmp_path / "pr", at)
+    assert (tmp_path / "pr/a/ci.yml").read_text() == "one\n"
+
+
 # The audit of a pull request's merge commit, with this checkout's rules.
 
 
@@ -386,6 +482,84 @@ def test_a_pull_request_whose_own_checker_passes_its_ci_edit_is_refused(copy, tm
     assert any(finding in e for e in errors), errors
 
 
+OPA_MODULE = "src/knight/opa.py"
+PY_HASHED = "scripts/requirements.txt"
+
+
+def _opa(at):
+    return re.search(r'^VERSION = "([^"]+)"$', (at / OPA_MODULE).read_text(), re.M).group(1)
+
+
+def _python(at):
+    return re.search(r"^# Hashed for Python (\d+\.\d+) ", (at / PY_HASHED).read_text(), re.M).group(1)
+
+
+def _opa_bump(at, new, ci=True):
+    old = _opa(at)
+    changes = {OPA_MODULE: (at / OPA_MODULE).read_text().replace(f'VERSION = "{old}"', f'VERSION = "{new}"').encode()}
+    if ci:
+        changes[CI] = (at / CI).read_text().replace(f"version: {old}\n", f"version: {new}\n").encode()
+    return changes
+
+
+def _python_bump(at, new, ci=True):
+    old = _python(at)
+    changes = {PY_HASHED: (at / PY_HASHED).read_text().replace(f"# Hashed for Python {old} ",
+                                                                 f"# Hashed for Python {new} ").encode()}
+    if ci:
+        changes[CI] = (at / CI).read_text().replace(f'python-version: "{old}"', f'python-version: "{new}"').encode()
+    return changes
+
+
+def test_an_opa_bump_of_opa_py_and_ci_yml_alone_passes(copy, tmp_path):
+    # The documented OPA bump changes src/knight/opa.py and the setup-opa steps of ci.yml in one pull request; the
+    # shard template takes the version from the tree it judges (ruled 2026-11-05, (iii)).
+    changes = _opa_bump(copy.at, "1.99.0")
+    assert (copy.at / CI).read_text().count(f"version: {_opa(copy.at)}\n") >= 4
+    assert _audit(copy, tmp_path, changes) == []
+
+
+def test_an_opa_bump_of_opa_py_alone_is_refused(copy, tmp_path):
+    errors = _audit(copy, tmp_path, _opa_bump(copy.at, "1.99.0", ci=False))
+    assert f"{CI}: job policy installs OPA {_opa(copy.at)} with setup-opa, and {OPA_MODULE} VERSION is 1.99.0" in errors
+    assert any("the policy job's setup step with uses open-policy-agent/setup-opa@ differs" in e for e in errors), errors
+
+
+def test_an_opa_bump_of_ci_yml_alone_is_refused(copy, tmp_path):
+    changes = {CI: _opa_bump(copy.at, "1.99.0")[CI]}
+    errors = _audit(copy, tmp_path, changes)
+    assert any("the policy job's setup step with uses open-policy-agent/setup-opa@ differs" in e for e in errors), errors
+
+
+def test_a_python_bump_of_the_requirements_header_and_ci_yml_passes(copy, tmp_path):
+    changes = _python_bump(copy.at, "3.99")
+    assert _audit(copy, tmp_path, changes) == []
+
+
+def test_a_python_bump_of_ci_yml_alone_is_refused(copy, tmp_path):
+    changes = {CI: _python_bump(copy.at, "3.99")[CI]}
+    errors = _audit(copy, tmp_path, changes)
+    assert any("the policy job's setup step with uses actions/setup-python@ differs" in e for e in errors), errors
+
+
+@pytest.mark.parametrize("header", ["", "# Hashed for Python 3.12 on Linux\n# Hashed for Python 3.13 on Linux\n"])
+def test_a_requirements_file_that_names_no_one_python_is_refused(copy, tmp_path, header):
+    text = (copy.at / PY_HASHED).read_text()
+    kept = "".join(line for line in text.splitlines(keepends=True) if not line.startswith("# Hashed for Python"))
+    errors = _audit(copy, tmp_path, {PY_HASHED: (header + kept).encode()})
+    assert any(e.startswith(f"{PY_HASHED}: names the Python it is hashed for") for e in errors), errors
+
+
+def test_the_shard_setup_of_this_tree_names_its_opa_and_python():
+    check_repo = _load("check_repo")
+    setup = check_repo.shard_setup(facts.Tree(REPO))
+    by_action = {s["uses"]: s.get("with") for s in setup if "uses" in s}
+    assert by_action["open-policy-agent/setup-opa"] == {"version": _opa(REPO)}
+    assert by_action["actions/setup-python"] == {"python-version": _python(REPO)}
+    assert [{k: v for k, v in s.items() if k != "with"} for s in setup] == [
+        {k: v for k, v in s.items() if k != "with"} for s in check_repo.SHARD_SETUP]
+
+
 def _floor(at):
     return int((at / FLOOR).read_text().split("=")[1])
 
@@ -478,11 +652,20 @@ OTHER = "permissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-24.04\
     ("on:\n  workflow_run:\n    workflows: [ci]\n", "workflow_run"),
     ('"on": pull_request_target\n', "pull_request_target"),
     ("on: Pull_Request_Target\n", "Pull_Request_Target"),
+    ("on: issue_comment\n", "issue_comment"),
+    ("on:\n  check_run:\n    types: [completed]\n", "check_run"),
+    ("on: [check_suite]\n", "check_suite"),
+    ("on: [push, status]\n", "status"),
 ])
 def test_another_workflow_on_a_trigger_that_runs_mains_copy_is_refused(github, on, event):
     (github.folder / "workflows/other.yml").write_text(on + OTHER)
     assert (f".github/workflows/other.yml: runs on {event}, which runs the workflow from main with main's token; only"
             f" {GUARD_NAME}, which scripts/check_repo.py holds byte for byte, runs on it") in github()
+
+
+def test_every_trigger_that_runs_mains_copy_is_held():
+    assert facts.MAIN_TRIGGERS == ("pull_request_target", "workflow_run", "issue_comment", "check_run", "check_suite",
+                                   "status")
 
 
 def test_ci_yml_on_pull_request_target_is_refused(github):
@@ -494,7 +677,7 @@ def test_ci_yml_on_pull_request_target_is_refused(github):
 @pytest.mark.parametrize("change", [
     lambda text: text + " ",
     lambda text: text.replace("\n", "\r\n"),
-    lambda text: text.replace("timeout-minutes: 10", "timeout-minutes: 11"),
+    lambda text: text.replace("timeout-minutes: 360", "timeout-minutes: 361"),
     lambda text: "# a comment\n" + text,
 ])
 def test_a_guard_file_whose_bytes_differ_from_the_constant_is_refused(github, change):

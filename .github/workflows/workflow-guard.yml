@@ -2,33 +2,48 @@
 #
 # A pull request that edits ci.yml and scripts/check_repo.py together passes its own repo-checks job, since that job
 # runs the checker the pull request brings. GitHub runs a pull_request_target workflow from the file on main, so this
-# job holds the pull request's files to main's rules: main's scripts/audit_workflows.py and main's pinned zizmor.
+# job holds the pull request's files to main's rules: main's scripts/audit_workflows.py and main's pinned zizmor. It
+# runs again when the pull request is edited, since moving it to another base branch is an edited event.
 #
 # Nothing from the pull request runs. The job fetches main's commit and the pull request's merge commit with plain
 # git and checks out main. scripts/audit_workflows.py lists the merge commit's files with git ls-tree and writes each
 # one, read with git cat-file blob, into $RUNNER_TEMP/pr as data; a symbolic link or a submodule stops it. No step
-# runs, imports or sources a path there. No action runs, the workflow's token is contents: read, and it is in the
-# fetch step's env alone. The pull request's number and head commit reach the shell through env, never written into
-# a run line. GitHub recomputes the merge commit after a push, so the fetch waits until its second parent is the
-# head commit the event names; a pull request with conflicts has no merge commit and fails here.
+# runs, imports or sources a path there. No action runs, and the workflow's token can write nothing; it is in the env
+# of the fetch step and of the last step alone. The pull request's number and head commit reach the shell through
+# env, never written into a run line. GitHub makes the merge commit after the event and again after a push, so the
+# fetch tries six times, 10 seconds apart, until the merge commit exists and its second parent is the head commit
+# the event names; a pull request with conflicts has no merge commit and fails here.
+#
+# The ruleset matches a required check by name, so a check of that name posted by another workflow or an app could
+# stand in for the real one. The last step, main's scripts/guard_checks.py, waits 120 seconds from the run's start,
+# lists the head commit's check runs and its workflow runs through the API, and fails when a required check's name
+# comes from anywhere but ci.yml, or workflow-guard from anywhere but this file on pull_request_target. That is why
+# the token holds checks: read, to list the check runs, and actions: read, to map each one to the workflow run that
+# posted it; neither can write. It waits for a colliding run to complete before it fails, so its failure is the last
+# workflow-guard check, and the job may run for 360 minutes, the most GitHub allows. It runs after a failed step too
+# (if: !cancelled()), and then fails at once unless a collider is still running.
 #
 # zizmor does not read this file. Its dangerous-triggers audit reports every pull_request_target workflow, since one
 # usually runs a pull request's code with a token that can write; this one runs none and can write nothing. The
 # workflow-audit job in ci.yml and the zizmor step below audit a copy of .github without this file, by name. In its
-# place scripts/check_repo.py holds this file byte for byte (GUARD_WORKFLOW) and refuses pull_request_target and
-# workflow_run in every other workflow, so no other workflow runs with main's trust (ruled 2026-11-05).
+# place scripts/check_repo.py holds this file byte for byte (GUARD_WORKFLOW) and refuses pull_request_target,
+# workflow_run, issue_comment, check_run, check_suite and status in every other workflow, so no other workflow runs
+# with main's trust (ruled 2026-11-05).
 name: workflow-guard
 
 on:
   pull_request_target:
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
+  checks: read
+  actions: read
 
 jobs:
   workflow-guard:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 360
     steps:
       - name: Fetch main and the pull request's merge commit with plain git, the token on the fetch command alone
         env:
@@ -38,13 +53,14 @@ jobs:
         run: |
           git init -q
           for try in 1 2 3 4 5 6; do
-            git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY:?}" "+${GITHUB_SHA:?}:refs/guard/main" "+refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr" || exit 1
-            head="$(git cat-file commit refs/guard/pr | sed -n '/^$/q;s/^parent //p' | sed -n 2p)"
-            if [ "$head" = "${PR_HEAD:?}" ]; then break; fi
-            if [ "$try" = 6 ]; then
-              echo "refs/pull/$PR_NUMBER/merge merges $head, not the head commit $PR_HEAD" >&2
-              exit 1
+            if git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY:?}" "+${GITHUB_SHA:?}:refs/guard/main" "+refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr"; then
+              head="$(git cat-file commit refs/guard/pr | sed -n '/^$/q;s/^parent //p' | sed -n 2p)"
+              if [ "$head" = "${PR_HEAD:?}" ]; then break; fi
+              echo "refs/pull/$PR_NUMBER/merge merges $head, not the head commit $PR_HEAD (try $try of 6)" >&2
+            else
+              echo "refs/pull/$PR_NUMBER/merge cannot be fetched (try $try of 6): GitHub may not have made it yet, and a pull request with conflicts has none" >&2
             fi
+            if [ "$try" = 6 ]; then exit 1; fi
             sleep 10
           done
           git checkout -q --detach refs/guard/main
@@ -69,3 +85,11 @@ jobs:
           cp -R "$RUNNER_TEMP/pr/.github" "$RUNNER_TEMP/zizmor-input/.github"
           rm "$RUNNER_TEMP/zizmor-input/.github/workflows/workflow-guard.yml"
           "$RUNNER_TEMP/guard/bin/zizmor" --offline --no-config --no-ignores --collect=all --strict-collection "$RUNNER_TEMP/zizmor-input/.github"
+      - name: No other workflow or app posts a check under a required check's name on the head commit
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          GUARD_STATUS: ${{ job.status }}
+        run: |
+          "$RUNNER_TEMP/guard/bin/python" scripts/guard_checks.py

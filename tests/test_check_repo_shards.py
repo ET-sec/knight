@@ -54,7 +54,7 @@ def _shard_step(job):
 def shards(tmp_path):
     """A tree with the real ci.yml and test modules; `run(edit)` lets `edit` change the loaded ci.yml, then checks."""
     mod = _module(tmp_path)
-    for name in [CI, *_tests()]:
+    for name in [CI, "src/knight/opa.py", "scripts/requirements.txt", *_tests()]:  # the shard setup reads both
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / name, tmp_path / name)
     gitrepo.init(tmp_path)
@@ -175,7 +175,7 @@ def test_a_module_name_with_shell_syntax_is_reported(shards, name):
 
 
 def test_a_test_module_outside_tests_is_no_shard_module(shards):
-    (shards.root / "scripts").mkdir()
+    (shards.root / "scripts").mkdir(exist_ok=True)  # the fixture holds scripts/requirements.txt
     (shards.root / "scripts/test_helper.py").write_text("def test_x():\n    pass\n")
     gitrepo.stage(shards.root, "scripts/test_helper.py")
     assert shards() == []

@@ -1095,7 +1095,10 @@ SHARD_JOB = {"runs-on": "ubuntu-latest", "timeout-minutes": 30,
 SHARD_ENV = {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep", "KNIGHT_SHARD_COUNT": "1"}
 # The setup steps of the policy job and of every shard, held whole: name, run, with and env. Only the ref after the
 # `@` of an action is taken from the policy job, so a Dependabot bump that moves one pin in every job alike passes.
-# Each is found in the policy job by its action, its name or, for the one without a name, its run line.
+# Each is found in the policy job by its action, its name or, for the one without a name, its run line. The OPA and
+# Python versions are read from the tree judged (shard_setup), so a bump of src/knight/opa.py VERSION or of the Python
+# scripts/requirements.txt is hashed for passes with the matching ci.yml change, and the guard, which judges a pull
+# request with main's copy of this file, needs no change on main first (ruled 2026-11-05, (iii)).
 OPA_CHECK_RUN = (
     'want="$(grep -oE \'"opa_linux_amd64": "[0-9a-f]{64}"\' src/knight/opa.py | cut -d\'"\' -f4)"\n'
     'test "$(printf \'%s\\n\' "$want" | grep -cE \'^[0-9a-f]{64}$\')" -eq 1\n'
@@ -1105,14 +1108,43 @@ SEMGREP_INSTALL_RUN = (
     'python -m venv "$RUNNER_TEMP/semgrep"\n'
     '"$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt\n'
 )
+SETUP_OPA_ACTION = "open-policy-agent/setup-opa"
+SETUP_PYTHON_ACTION = "actions/setup-python"
+REQUIREMENTS = "scripts/requirements.txt"
+HASHED_FOR = re.compile(r"^# Hashed for Python (\d+\.\d+) ", re.M)
 SHARD_SETUP = (
     {"uses": "actions/checkout", "with": {"persist-credentials": False}},
-    {"uses": "open-policy-agent/setup-opa", "with": {"version": "1.22.0"}},  # src/knight/opa.py VERSION
+    {"uses": SETUP_OPA_ACTION, "with": {"version": None}},  # src/knight/opa.py VERSION, set by shard_setup
     {"name": "Check the OPA binary against the SHA-256 src/knight/opa.py pins", "run": OPA_CHECK_RUN},
-    {"uses": "actions/setup-python", "with": {"python-version": "3.12"}},
+    {"uses": SETUP_PYTHON_ACTION, "with": {"python-version": None}},  # scripts/requirements.txt's, set by shard_setup
     {"run": "pip install --require-hashes -r requirements-dev.txt"},
     {"name": "Install Semgrep in an environment of its own (version and hashes pinned)", "run": SEMGREP_INSTALL_RUN},
 )
+
+
+def shard_setup(tree: facts.Tree | None = None) -> tuple[dict, ...]:
+    """SHARD_SETUP with the versions of `tree`, by default this repository: setup-opa installs src/knight/opa.py
+    VERSION, read with facts.py's AST reader, and setup-python the Python of the one "# Hashed for Python X.Y" line
+    of scripts/requirements.txt. Both files are read as data, never imported or run. A FactError says which cannot
+    be read."""
+    source = tree or facts.Tree(ROOT)
+    try:
+        opa = facts.python_constant(OPA_MODULE, "VERSION", tree=source)
+    except (OSError, facts.FactError) as exc:
+        raise facts.FactError(f"{OPA_MODULE}: the shard setup installs its VERSION, which cannot be read: {exc}") from None
+    if not isinstance(opa, str):
+        raise facts.FactError(f"{OPA_MODULE}: VERSION is {opa!r}, and the shard setup installs it as a version string")
+    try:
+        found = HASHED_FOR.findall(source.read(REQUIREMENTS))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise facts.FactError(f"{REQUIREMENTS}: the shard setup installs the Python it is hashed for, and it cannot be"
+                              f" read: {exc}") from None
+    if len(found) != 1:
+        raise facts.FactError(f"{REQUIREMENTS}: names the Python it is hashed for in {len(found)} \"# Hashed for Python"
+                              " X.Y\" lines; it names one, which the shard setup installs")
+    versions = {SETUP_OPA_ACTION: {"version": opa}, SETUP_PYTHON_ACTION: {"python-version": found[0]}}
+    return tuple({**step, "with": dict(versions[step["uses"]])} if step.get("uses") in versions else step
+                 for step in SHARD_SETUP)
 
 
 def _setup_key(step: dict) -> tuple[str, str]:
@@ -1128,12 +1160,14 @@ def is_test_module(name: str) -> bool:
     return name.startswith("tests/") and base.endswith(".py") and (base.startswith("test_") or base.endswith("_test.py"))
 
 
-def shard_job(policy: dict, number: int, count: int, modules: list[str]) -> dict | str:
-    """The one job unit test shard `number` of `count` may be: the SHARD_SETUP steps, each action at the ref the
-    policy job pins, then one pytest step over `modules`. Only the module list differs from shard to shard. The policy
-    job's own setup steps must equal SHARD_SETUP too; a string names one it lacks, has twice, or has changed."""
+def shard_job(policy: dict, number: int, count: int, modules: list[str],
+              setup: tuple[dict, ...] | None = None) -> dict | str:
+    """The one job unit test shard `number` of `count` may be: the `setup` steps, by default this repository's
+    shard_setup, each action at the ref the policy job pins, then one pytest step over `modules`. Only the module list
+    differs from shard to shard. The policy job's own setup steps must equal `setup` too; a string names one it lacks,
+    has twice, or has changed."""
     steps = []
-    for template in SHARD_SETUP:
+    for template in shard_setup() if setup is None else setup:
         key, value = _setup_key(template)
         found = [s for s in policy.get("steps") or [] if isinstance(s, dict)
                  and (str(s.get(key, "")).startswith(value) if key == "uses" else s.get(key) == value)]
@@ -1186,6 +1220,11 @@ def check_shards(errors: list[str], tree: facts.Tree | None = None) -> None:
     if not shards:
         errors.append(f"{CI}: the {facts.GATE} job needs no unit test shard, so no job runs the unit tests")
         return
+    try:
+        setup = shard_setup(source)
+    except facts.FactError as exc:
+        errors.append(str(exc))
+        return
     seen: dict[str, list[str]] = {}
     for shard in shards:
         job = (ci.get("jobs") or {}).get(shard)
@@ -1201,7 +1240,7 @@ def check_shards(errors: list[str], tree: facts.Tree | None = None) -> None:
                 or not all(SHARD_MODULE.fullmatch(w) and is_test_module(w) for w in files)):
             errors.append(f"{CI}: shard {shard} runs pytest some other way; a shard runs `{' '.join(SHARD_RUN)}` followed only by test modules")
             continue
-        want = shard_job(ci["jobs"][facts.GATE], int(shard.split("-")[1]), len(shards), files)
+        want = shard_job(ci["jobs"][facts.GATE], int(shard.split("-")[1]), len(shards), files, setup)
         if isinstance(want, str):
             errors.append(want)
             return
@@ -1346,33 +1385,48 @@ GUARD_WORKFLOW = r"""# workflow-guard: main's repository checks judge a pull req
 #
 # A pull request that edits ci.yml and scripts/check_repo.py together passes its own repo-checks job, since that job
 # runs the checker the pull request brings. GitHub runs a pull_request_target workflow from the file on main, so this
-# job holds the pull request's files to main's rules: main's scripts/audit_workflows.py and main's pinned zizmor.
+# job holds the pull request's files to main's rules: main's scripts/audit_workflows.py and main's pinned zizmor. It
+# runs again when the pull request is edited, since moving it to another base branch is an edited event.
 #
 # Nothing from the pull request runs. The job fetches main's commit and the pull request's merge commit with plain
 # git and checks out main. scripts/audit_workflows.py lists the merge commit's files with git ls-tree and writes each
 # one, read with git cat-file blob, into $RUNNER_TEMP/pr as data; a symbolic link or a submodule stops it. No step
-# runs, imports or sources a path there. No action runs, the workflow's token is contents: read, and it is in the
-# fetch step's env alone. The pull request's number and head commit reach the shell through env, never written into
-# a run line. GitHub recomputes the merge commit after a push, so the fetch waits until its second parent is the
-# head commit the event names; a pull request with conflicts has no merge commit and fails here.
+# runs, imports or sources a path there. No action runs, and the workflow's token can write nothing; it is in the env
+# of the fetch step and of the last step alone. The pull request's number and head commit reach the shell through
+# env, never written into a run line. GitHub makes the merge commit after the event and again after a push, so the
+# fetch tries six times, 10 seconds apart, until the merge commit exists and its second parent is the head commit
+# the event names; a pull request with conflicts has no merge commit and fails here.
+#
+# The ruleset matches a required check by name, so a check of that name posted by another workflow or an app could
+# stand in for the real one. The last step, main's scripts/guard_checks.py, waits 120 seconds from the run's start,
+# lists the head commit's check runs and its workflow runs through the API, and fails when a required check's name
+# comes from anywhere but ci.yml, or workflow-guard from anywhere but this file on pull_request_target. That is why
+# the token holds checks: read, to list the check runs, and actions: read, to map each one to the workflow run that
+# posted it; neither can write. It waits for a colliding run to complete before it fails, so its failure is the last
+# workflow-guard check, and the job may run for 360 minutes, the most GitHub allows. It runs after a failed step too
+# (if: !cancelled()), and then fails at once unless a collider is still running.
 #
 # zizmor does not read this file. Its dangerous-triggers audit reports every pull_request_target workflow, since one
 # usually runs a pull request's code with a token that can write; this one runs none and can write nothing. The
 # workflow-audit job in ci.yml and the zizmor step below audit a copy of .github without this file, by name. In its
-# place scripts/check_repo.py holds this file byte for byte (GUARD_WORKFLOW) and refuses pull_request_target and
-# workflow_run in every other workflow, so no other workflow runs with main's trust (ruled 2026-11-05).
+# place scripts/check_repo.py holds this file byte for byte (GUARD_WORKFLOW) and refuses pull_request_target,
+# workflow_run, issue_comment, check_run, check_suite and status in every other workflow, so no other workflow runs
+# with main's trust (ruled 2026-11-05).
 name: workflow-guard
 
 on:
   pull_request_target:
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
+  checks: read
+  actions: read
 
 jobs:
   workflow-guard:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 360
     steps:
       - name: Fetch main and the pull request's merge commit with plain git, the token on the fetch command alone
         env:
@@ -1382,13 +1436,14 @@ jobs:
         run: |
           git init -q
           for try in 1 2 3 4 5 6; do
-            git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY:?}" "+${GITHUB_SHA:?}:refs/guard/main" "+refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr" || exit 1
-            head="$(git cat-file commit refs/guard/pr | sed -n '/^$/q;s/^parent //p' | sed -n 2p)"
-            if [ "$head" = "${PR_HEAD:?}" ]; then break; fi
-            if [ "$try" = 6 ]; then
-              echo "refs/pull/$PR_NUMBER/merge merges $head, not the head commit $PR_HEAD" >&2
-              exit 1
+            if git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY:?}" "+${GITHUB_SHA:?}:refs/guard/main" "+refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr"; then
+              head="$(git cat-file commit refs/guard/pr | sed -n '/^$/q;s/^parent //p' | sed -n 2p)"
+              if [ "$head" = "${PR_HEAD:?}" ]; then break; fi
+              echo "refs/pull/$PR_NUMBER/merge merges $head, not the head commit $PR_HEAD (try $try of 6)" >&2
+            else
+              echo "refs/pull/$PR_NUMBER/merge cannot be fetched (try $try of 6): GitHub may not have made it yet, and a pull request with conflicts has none" >&2
             fi
+            if [ "$try" = 6 ]; then exit 1; fi
             sleep 10
           done
           git checkout -q --detach refs/guard/main
@@ -1413,13 +1468,21 @@ jobs:
           cp -R "$RUNNER_TEMP/pr/.github" "$RUNNER_TEMP/zizmor-input/.github"
           rm "$RUNNER_TEMP/zizmor-input/.github/workflows/workflow-guard.yml"
           "$RUNNER_TEMP/guard/bin/zizmor" --offline --no-config --no-ignores --collect=all --strict-collection "$RUNNER_TEMP/zizmor-input/.github"
+      - name: No other workflow or app posts a check under a required check's name on the head commit
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          GUARD_STATUS: ${{ job.status }}
+        run: |
+          "$RUNNER_TEMP/guard/bin/python" scripts/guard_checks.py
 """
 
 
 def check_workflow_guard(errors: list[str], tree: facts.Tree | None = None) -> None:
-    """workflow-guard.yml is GUARD_WORKFLOW byte for byte, and no other workflow runs on pull_request_target or
-    workflow_run (scripts/facts.py trigger_errors). The bytes are compared, so a carriage return, a trailing space or
-    a byte order mark is a difference too."""
+    """workflow-guard.yml is GUARD_WORKFLOW byte for byte, and no other workflow runs on an event of
+    facts.MAIN_TRIGGERS (scripts/facts.py trigger_errors). The bytes are compared, so a carriage return, a trailing
+    space or a byte order mark is a difference too."""
     source = tree or facts.Tree(ROOT)
     if GUARD_FILE not in source.names():
         errors.append(f"{GUARD_FILE}: missing or not tracked; GitHub runs it from main on every pull request to hold the"

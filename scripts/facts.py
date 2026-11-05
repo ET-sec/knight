@@ -723,9 +723,11 @@ def other_workflow_errors(ci: dict, tree: Tree | None = None) -> list[str]:
     API, whatever its jobs are called. A workflow with no permissions key, or an
     empty one, gives each job that sets none of its own the repository's default token, which no file here shows, so
     it is refused even when every job sets its own: the next job added would not.
-    ci.yml's own permissions are held by gate_errors, to exactly contents: read. The GUARD name is taken only by the
-    GUARD job of GUARD_FILE, so no other workflow can post the guard's check. The workflows are those of `tree`, by
-    default this repository.
+    ci.yml's own permissions are held by gate_errors, to exactly contents: read. In the workflows judged here the GUARD
+    name is taken only by the GUARD job of GUARD_FILE. That holds for these files alone: a workflow on the head commit
+    that main never judged, or an app, can still post a check under the guard's name or a required one at run time,
+    and the guard's last step, scripts/guard_checks.py, fails on it. The workflows are
+    those of `tree`, by default this repository.
     """
     required = {str(n).casefold() for n in ci_check_names(ci)}
     errors: list[str] = []
@@ -766,8 +768,9 @@ def other_workflow_errors(ci: dict, tree: Tree | None = None) -> list[str]:
 
 
 # The triggers that run a workflow from the default branch's copy with that branch's token, whatever the pull
-# request or the run that started it brings. Only GUARD_FILE, held byte for byte, may use one (ruled 2026-11-05).
-MAIN_TRIGGERS = ("pull_request_target", "workflow_run")
+# request, comment, check or status that started it brings. Only GUARD_FILE, held byte for byte, may use one, and it
+# uses pull_request_target alone (ruled 2026-11-05).
+MAIN_TRIGGERS = ("pull_request_target", "workflow_run", "issue_comment", "check_run", "check_suite", "status")
 
 
 def triggers(doc: object) -> list[str]:
@@ -784,9 +787,10 @@ def triggers(doc: object) -> list[str]:
 
 
 def trigger_errors(tree: Tree | None = None) -> list[str]:
-    """No workflow but GUARD_FILE runs on pull_request_target or workflow_run, ci.yml included, matched without case.
+    """No workflow but GUARD_FILE runs on a MAIN_TRIGGERS event (pull_request_target, workflow_run, issue_comment,
+    check_run, check_suite or status), ci.yml included, matched without case.
 
-    Both run the workflow file of the default branch with its token, so a second one would take main's trust with
+    Each runs the workflow file of the default branch with its token, so a second one would take main's trust with
     nothing holding it byte for byte as scripts/check_repo.py holds the guard. A file these checks cannot read is
     reported by the rules that read it. The workflows are those of `tree`, by default this repository."""
     tree = tree or Tree(ROOT)

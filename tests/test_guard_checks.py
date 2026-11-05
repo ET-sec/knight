@@ -1,0 +1,346 @@
+"""scripts/guard_checks.py: the workflow guard's last step, which fails when another workflow posts a required check.
+
+A required check is matched by name on the pull request's head commit, so a passing check under that name from any
+other workflow, or a second workflow-guard check, could stand in for the real one. The
+fixtures under tests/fixtures/workflow_guard/ are API answers in the shape of a recorded one: the fields the script
+reads, kept from GitHub's check-runs and actions/runs answers for a public pull request (zizmorcore/zizmor #2521,
+head 4455736e, 2026-11-05), with names, paths and ids set to this repository's checks.
+"""
+
+import importlib.util
+import json
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+FIXTURES = REPO / "tests/fixtures/workflow_guard"
+HEAD = "4f6c0a1d2e3b4c5d6e7f8091a2b3c4d5e6f70812"
+REQUIRED = {"lab", "policy", "repo-checks", "secrets", "workflow-audit", "workflow-guard"}
+GUARD_RUN = 5002
+T0 = datetime(2026, 11, 5, 9, 0, tzinfo=UTC).timestamp()
+
+
+def _load():
+    sys.path.insert(0, str(REPO / "scripts"))
+    spec = importlib.util.spec_from_file_location("guard_checks_for_test", REPO / "scripts/guard_checks.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture(scope="module")
+def gc():
+    return _load()
+
+
+def _fixture(name):
+    data = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+    return data["check_runs"]["check_runs"], data["actions_runs"]["workflow_runs"]
+
+
+def _decide(gc, name, failing=False):
+    checks, runs = _fixture(name)
+    return gc.decide(checks, runs, REQUIRED, failing)
+
+
+def test_the_required_names_are_ci_ymls_required_checks_and_the_guards(gc):
+    assert gc.required_names() == REQUIRED
+
+
+def test_no_collision_passes(gc):
+    state, lines = _decide(gc, "clean")
+    assert state == "pass", lines
+
+
+@pytest.mark.parametrize("name, check, where", [
+    ("fake-policy", "policy", ".github/workflows/other.yml on pull_request"),
+    ("second-guard", "workflow-guard", ".github/workflows/other.yml on pull_request"),
+    ("guard-file-on-pull-request", "workflow-guard", ".github/workflows/workflow-guard.yml on pull_request"),
+    ("collider-done", "Workflow-Guard", ".github/workflows/other.yml on pull_request"),
+    ("app-policy", "policy", "the some-app app, from no workflow run on this commit"),
+])
+def test_a_required_check_from_anywhere_but_its_own_workflow_fails(gc, name, check, where):
+    state, lines = _decide(gc, name)
+    assert state == "fail"
+    assert any(line.startswith("check run 70") and f" {check} " in line and where in line for line in lines), lines
+
+
+def test_a_collider_still_running_is_waited_for(gc):
+    state, lines = _decide(gc, "collider-running")
+    assert state == "wait"
+    assert any("Workflow-Guard" in line and "has not completed" in line for line in lines), lines
+
+
+def test_a_workflow_of_another_file_that_posts_no_required_name_passes(gc):
+    assert _decide(gc, "other-running")[0] == "pass"
+
+
+def test_after_a_failed_step_with_no_collision_it_fails_at_once(gc):
+    # An earlier step found the pull request's files break main's rules. The step waits only for colliding runs
+    # (ruled 2026-11-05, (i)), so a run of another workflow that posts no required name is not waited for.
+    for name in ("clean", "other-running"):
+        state, lines = _decide(gc, name, failing=True)
+        assert state == "fail", name
+        assert any(line.startswith("an earlier step of this job failed") for line in lines), lines
+        assert not any("has not completed" in line for line in lines), lines
+
+
+def test_after_a_failed_step_a_collider_is_still_waited_for_then_it_fails(gc):
+    # The guard's failure must be the last workflow-guard check on the commit, so a colliding run still running is
+    # waited for whether or not an earlier step failed.
+    state, lines = _decide(gc, "collider-running", failing=True)
+    assert state == "wait"
+    assert any("Workflow-Guard" in line and "has not completed" in line for line in lines), lines
+    state, lines = _decide(gc, "collider-done", failing=True)
+    assert state == "fail"
+    assert any(line.startswith("check run 7030 Workflow-Guard ") for line in lines), lines
+    assert any(line.startswith("an earlier step of this job failed") for line in lines), lines
+
+
+def _with(name, check=None, run=None):
+    """The fixture `name` with one more check run and, if given, the workflow run it belongs to."""
+    checks, runs = _fixture(name)
+    return checks + ([check] if check else []), runs + ([run] if run else [])
+
+
+def _check(id_, name, suite, status="completed"):
+    return {"id": id_, "name": name, "status": status, "conclusion": "success" if status == "completed" else None,
+            "check_suite": {"id": suite}, "app": {"slug": "github-actions"}}
+
+
+def _run(id_, path, event, suite, status="completed"):
+    return {"id": id_, "path": path, "event": event, "status": status, "check_suite_id": suite,
+            "created_at": "2026-11-05T09:00:00Z"}
+
+
+def test_a_workflow_guard_check_in_other_case_from_ci_yml_is_a_collision(gc):
+    # Names are compared without case, the guard's own name included, so Workflow-Guard from ci.yml is no ci.yml check.
+    checks, runs = _fixture("clean")
+    runs = [dict(r, status="completed") for r in runs]
+    checks = [dict(c, status="completed") for c in checks] + [_check(7051, "Workflow-Guard", 9001)]
+    state, lines = gc.decide(checks, runs, REQUIRED, False)
+    assert state == "fail", lines
+    assert any(line.startswith("check run 7051 Workflow-Guard comes from .github/workflows/ci.yml on") for line in lines)
+
+
+def test_a_workflow_guard_check_from_ci_yml_is_a_collision(gc):
+    checks, runs = _with("clean", _check(7050, "workflow-guard", 9001))
+    state, lines = gc.decide(checks, runs, REQUIRED, False)
+    assert state == "wait"  # ci.yml's run is still in progress
+    assert any(line.startswith("check run 7050 workflow-guard comes from .github/workflows/ci.yml on pull_request")
+               for line in lines), lines
+
+
+def test_another_run_of_the_guard_file_on_pull_request_target_is_not_a_collision(gc):
+    # An edited or reopened event runs the guard again from main on the same head commit.
+    checks, runs = _with("clean", _check(7050, "workflow-guard", 9004),
+                         _run(5004, ".github/workflows/workflow-guard.yml", "pull_request_target", 9004))
+    assert gc.decide(checks, runs, REQUIRED, False)[0] == "pass"
+
+
+def test_a_required_name_from_ci_yml_on_any_event_is_its_own(gc):
+    checks, runs = _with("clean", _check(7050, "policy", 9005),
+                         _run(5005, ".github/workflows/ci.yml", "push", 9005))
+    assert gc.decide(checks, runs, REQUIRED, False)[0] == "pass"
+
+
+def test_an_unfinished_check_from_no_workflow_run_is_waited_for(gc):
+    checks, runs = _with("clean", {**_check(7050, "lab", 9050, status="in_progress"), "app": {"slug": "some-app"}})
+    state, lines = gc.decide(checks, runs, REQUIRED, False)
+    assert state == "wait"
+    assert any(line.startswith("check run 7050 lab comes from the some-app app") and "has not completed" in line
+               for line in lines), lines
+
+
+def test_after_a_failed_step_the_guards_own_runs_are_not_waited_for(gc):
+    checks, runs = _fixture("others-done")
+    assert [r["status"] for r in runs if r["id"] == GUARD_RUN] == ["in_progress"]
+    assert gc.decide(checks, runs, REQUIRED, True)[0] == "fail"
+
+
+class _Api:
+    """Answers from fixtures, one snapshot per poll, the last one repeated."""
+
+    def __init__(self, names):
+        self.snapshots = [_fixture(n) for n in names]
+        self.calls = 0
+
+    def _now(self):
+        return self.snapshots[min(self.calls, len(self.snapshots) - 1)]
+
+    def check_runs(self):
+        return self._now()[0]
+
+    def workflow_runs(self):
+        snapshot = self._now()
+        self.calls += 1
+        return snapshot[1]
+
+
+def _watch(gc, names, start=T0, failing=False, run_id=GUARD_RUN):
+    clock = [start]
+    slept: list[float] = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+
+    said: list[str] = []
+    code = gc.watch(_Api(names), REQUIRED, run_id, failing, now=lambda: clock[0], sleep=sleep, say=said.append)
+    return code, slept, said
+
+
+def test_it_waits_out_the_grace_window_from_the_runs_creation_then_passes(gc):
+    code, slept, _ = _watch(gc, ["clean"], start=T0 + 30)
+    assert code == 0
+    assert slept == [gc.GRACE_SECONDS - 30]
+
+
+def test_past_the_grace_window_it_looks_at_once(gc):
+    code, slept, _ = _watch(gc, ["clean"], start=T0 + 600)
+    assert (code, slept) == (0, [])
+
+
+def test_it_polls_a_running_collider_until_it_completes_then_fails(gc):
+    code, slept, said = _watch(gc, ["clean", "collider-running", "collider-running", "collider-done"], start=T0)
+    assert code == 1
+    assert slept == [gc.GRACE_SECONDS, gc.POLL_SECONDS, gc.POLL_SECONDS]
+    assert any("Workflow-Guard" in line for line in said)
+
+
+def test_after_a_failed_step_it_waits_out_the_grace_window_then_fails_at_once(gc):
+    code, slept, said = _watch(gc, ["other-running"], start=T0, failing=True)
+    assert (code, slept) == (1, [gc.GRACE_SECONDS])
+    assert any(line.startswith("an earlier step of this job failed") for line in said), said
+
+
+def test_a_run_that_starts_after_the_guard_decides_is_not_seen(gc):
+    # LIMITATIONS.md, the workflow guard row: once the guard has decided it stops looking, so a user with write
+    # access who re-runs a colliding workflow after the guard finished posts a check the guard never sees.
+    api = _Api(["clean", "clean", "second-guard"])
+    clock = [T0 + 600]
+    assert gc.watch(api, REQUIRED, GUARD_RUN, False, now=lambda: clock[0], sleep=lambda s: None, say=lambda s: None) == 0
+    assert api.calls == 2
+
+
+def test_its_own_run_missing_from_the_head_commits_runs_fails(gc):
+    code, slept, said = _watch(gc, ["clean"], run_id=1)
+    assert code == 1 and slept == []
+    assert any("run 1 is not among the workflow runs" in line for line in said), said
+
+
+class _Response:
+    def __init__(self, body):
+        self.body = json.dumps(body).encode()
+
+    def read(self):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_the_api_pages_through_both_lists_with_the_token_in_the_header_alone(gc):
+    checks, runs = _fixture("clean")
+    seen = []
+
+    def opener(request, timeout):
+        seen.append((request.full_url, dict(request.header_items()), timeout))
+        key, items = ("check_runs", checks) if "/check-runs" in request.full_url else ("workflow_runs", runs)
+        page = int(request.full_url.rsplit("page=", 1)[1])
+        return _Response({"total_count": len(items), key: items[(page - 1) * 5:page * 5]})
+
+    api = gc.Api("ET-sec/knight", HEAD, "tok", opener=opener)
+    assert api.check_runs() == checks
+    assert api.workflow_runs() == runs
+    urls = [url for url, _, _ in seen]
+    assert urls[0] == f"https://api.github.com/repos/ET-sec/knight/commits/{HEAD}/check-runs?filter=all&per_page=100&page=1"
+    assert f"https://api.github.com/repos/ET-sec/knight/actions/runs?head_sha={HEAD}&per_page=100&page=1" in urls
+    assert len(urls) == 2 + 1
+    assert all(h["Authorization"] == "Bearer tok" for _, h, _ in seen)
+    assert all("tok" not in url for url in urls)
+    assert all(t == gc.REQUEST_SECONDS for _, _, t in seen)
+
+
+def test_an_empty_page_ends_the_list_though_the_count_says_more(gc):
+    # total_count can run ahead of the pages while runs are added; an empty page ends the list instead of looping.
+    checks, _ = _fixture("clean")
+    calls = []
+
+    def opener(request, timeout):
+        calls.append(request.full_url)
+        assert len(calls) <= 3, "the list kept asking after an empty page"
+        page = int(request.full_url.rsplit("page=", 1)[1])
+        return _Response({"total_count": len(checks) + 5, "check_runs": checks if page == 1 else []})
+
+    assert gc.Api("ET-sec/knight", HEAD, "tok", opener=opener).check_runs() == checks
+    assert len(calls) == 2
+
+
+def test_the_grace_window_is_the_one_the_header_and_the_docs_give(gc):
+    header = (REPO / ".github/workflows/workflow-guard.yml").read_text(encoding="utf-8")
+    docs = (REPO / "docs/maintenance.md").read_text(encoding="utf-8")
+    assert f"waits {gc.GRACE_SECONDS} seconds from the run's start" in header
+    assert f"grace window of {gc.GRACE_SECONDS} seconds" in docs
+
+
+@pytest.mark.parametrize("repo, sha", [("ET-sec/knight/x", HEAD), ("ET-sec", HEAD), ("ET-sec/knight", "HEAD"),
+                                       ("ET-sec/knight", HEAD[:-1]), ("ET-sec/k night", HEAD)])
+def test_the_api_takes_only_a_repository_name_and_a_full_commit(gc, repo, sha):
+    with pytest.raises(gc.GuardError):
+        gc.Api(repo, sha, "tok")
+
+
+def test_the_command_needs_its_environment_and_never_prints_the_token(gc, capsys):
+    env = {"GH_TOKEN": "s3cr3t-token", "GITHUB_REPOSITORY": "ET-sec/knight", "GITHUB_RUN_ID": "5002",
+           "PR_HEAD": "not-a-sha", "GUARD_STATUS": "success"}
+    assert gc.main(env) == 2
+    out = capsys.readouterr()
+    assert "PR_HEAD" in out.err
+    assert "s3cr3t-token" not in out.out + out.err
+    del env["GH_TOKEN"]
+    env["PR_HEAD"] = HEAD
+    assert gc.main(env) == 2
+    assert "GH_TOKEN" in capsys.readouterr().err
+
+
+def test_an_api_failure_stops_the_step_and_names_no_token(gc):
+    import urllib.error
+
+    def opener(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, None)
+
+    with pytest.raises(gc.GuardError) as err:
+        gc.Api("ET-sec/knight", HEAD, "s3cr3t-token", opener=opener).check_runs()
+    assert "403" in str(err.value) and "s3cr3t-token" not in str(err.value)
+
+
+@pytest.mark.parametrize("status, failing", [("success", False), ("failure", True), ("cancelled", True)])
+def test_the_command_reads_the_jobs_status_and_its_own_run(gc, monkeypatch, status, failing):
+    seen = {}
+
+    def watch(api, required, run_id, failing, now, sleep, say):
+        seen.update(api=api, required=required, run_id=run_id, failing=failing)
+        return 0
+
+    monkeypatch.setattr(gc, "watch", watch)
+    env = {"GH_TOKEN": "tok", "GITHUB_REPOSITORY": "ET-sec/knight", "GITHUB_RUN_ID": "5002", "PR_HEAD": HEAD,
+           "GUARD_STATUS": status}
+    assert gc.main(env) == 0
+    assert (seen["run_id"], seen["failing"], seen["required"]) == (GUARD_RUN, failing, REQUIRED)
+    assert seen["api"].sha == HEAD and seen["api"].repo == "ET-sec/knight"
+
+
+@pytest.mark.parametrize("drop", ["GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GUARD_STATUS"])
+def test_the_command_refuses_a_missing_variable(gc, capsys, drop):
+    env = {"GH_TOKEN": "tok", "GITHUB_REPOSITORY": "ET-sec/knight", "GITHUB_RUN_ID": "5002", "PR_HEAD": HEAD,
+           "GUARD_STATUS": "success"}
+    del env[drop]
+    assert gc.main(env) == 2
+    assert drop in capsys.readouterr().err
