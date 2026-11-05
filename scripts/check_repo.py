@@ -1029,8 +1029,10 @@ def check_files(errors: list[str], at: str, files: object) -> str | None:
 
 
 def check_workflows(errors: list[str]) -> None:
-    """Every action a workflow uses is pinned to a full commit SHA."""
-    for path in under(ROOT / ".github/workflows", "*.y*ml"):
+    """Every action a workflow or a composite action under .github uses is pinned to a full commit SHA."""
+    actions = [ROOT / n for n in tracked.files(ROOT)
+               if n.startswith(".github/") and PurePosixPath(n).name in ("action.yml", "action.yaml")]
+    for path in under(ROOT / ".github/workflows", "*.y*ml") + actions:
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             m = USES.match(line)
             if not m or m.group(1).startswith("./"):
@@ -1137,7 +1139,8 @@ def _first_difference(job: dict, want: dict) -> str:
     for key in want:
         if key != "steps" and job.get(key) != want[key]:
             return key
-    have, steps = job.get("steps") or [], want["steps"]
+    have = job.get("steps") if isinstance(job.get("steps"), list) else []
+    steps = want["steps"]
     for i, step in enumerate(steps):
         if i >= len(have) or have[i] != step:
             return f"step {i + 1}"
@@ -1214,9 +1217,13 @@ AUDIT = "workflow-audit"
 # network under the parent's name. Online, with the workflow's read-only token in the one step that reads it, zizmor
 # asks GitHub whether the commit is on a branch or tag of that repository. zizmor
 # with no token runs offline and exits 0, so the token is part of the template; with a token and no route to GitHub's
-# API it exits 1, so the job fails closed, and no step or flag falls back to --offline. zizmor is the version
-# scripts/requirements.txt pins by hash. Only the ref after an action's `@` may change; check_workflows holds it to a
-# full commit SHA.
+# API it exits 1, so the job fails closed, and no step or flag falls back to --offline. A finding can be hidden three
+# ways, each closed by a flag: a zizmor.yml or .github/zizmor.yml found by itself can
+# switch an audit off (--no-config, and check_workflow_audit refuses the file), a `# zizmor: ignore[...]` comment on
+# the line hides it (--no-ignores), and a .gitignore hides a tracked workflow from collection (--collect=all). It audits
+# all of .github, so composite actions there too. zizmor is the version scripts/requirements.txt pins by hash. Only
+# the ref after an action's `@` may change; check_workflows holds it to a full commit SHA.
+AUDIT_RUN = "zizmor --no-config --no-ignores --collect=all .github"
 AUDIT_JOB = {
     "runs-on": "ubuntu-latest",
     "timeout-minutes": 10,
@@ -1224,10 +1231,11 @@ AUDIT_JOB = {
         {"uses": "actions/checkout", "with": {"persist-credentials": False}},
         {"uses": "actions/setup-python", "with": {"python-version": "3.12"}},
         {"run": "pip install --require-hashes -r scripts/requirements.txt"},
-        {"name": "Audit this repository's own workflows", "env": {"GH_TOKEN": "${{ github.token }}"},
-         "run": "zizmor .github/workflows"},
+        {"name": "Audit this repository's own workflows", "env": {"GH_TOKEN": "${{ github.token }}"}, "run": AUDIT_RUN},
     ],
 }
+# The names zizmor looks for a config file under, matched without case anywhere in the tree.
+ZIZMOR_CONFIG = re.compile(r"zizmor\.ya?ml", re.IGNORECASE)
 
 
 def _without_ref(step: object) -> object:
@@ -1238,8 +1246,13 @@ def _without_ref(step: object) -> object:
 
 
 def check_workflow_audit(errors: list[str]) -> None:
-    """The workflow-audit job equals AUDIT_JOB, so zizmor runs online and fails closed."""
-    if CI not in tracked.files(ROOT):
+    """The workflow-audit job equals AUDIT_JOB, so zizmor runs online, reads nothing that hides a finding and fails
+    closed, and no zizmor config file is kept in the tree."""
+    names = tracked.files(ROOT)
+    errors += [f"{n}: a zizmor config file, which could switch an audit off; the {AUDIT} job runs zizmor with"
+               " --no-config, and no config file is kept in the tree"
+               for n in names if ZIZMOR_CONFIG.fullmatch(PurePosixPath(n).name)]
+    if CI not in names:
         errors.append(f"{CI}: missing or not tracked; its {AUDIT} job audits the workflows")
         return
     try:
@@ -1247,7 +1260,8 @@ def check_workflow_audit(errors: list[str]) -> None:
     except facts.FactError as exc:
         errors.append(str(exc))
         return
-    job = (ci.get("jobs") or {}).get(AUDIT)
+    jobs = ci.get("jobs") if isinstance(ci, dict) else None
+    job = jobs.get(AUDIT) if isinstance(jobs, dict) else None
     if not isinstance(job, dict):
         errors.append(f"{CI}: no {AUDIT} job; it audits the workflows with zizmor, online")
         return
@@ -1262,7 +1276,8 @@ def check_workflow_audit(errors: list[str]) -> None:
     have = {**job, "steps": [_without_ref(s) for s in steps] if isinstance(steps, list) else steps}
     if have != AUDIT_JOB:
         errors.append(f"{CI}: the {AUDIT} job differs from its template at {_first_difference(have, AUDIT_JOB)}; zizmor"
-                      " runs online with the workflow's token at step level and no fallback to --offline"
+                      " runs online with the workflow's token at step level, reads no config file, ignore comment or"
+                      " .gitignore, audits all of .github and has no fallback to --offline"
                       " (scripts/check_repo.py AUDIT_JOB)")
 
 

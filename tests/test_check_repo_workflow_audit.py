@@ -5,9 +5,12 @@ in a fork of the action's repository passes it: GitHub serves every commit of a 
 name. Online, with the workflow's read-only token at step level, zizmor asks GitHub whether the commit belongs to a
 branch or tag of that repository. zizmor with no token runs offline and passes, so the token is part of the
 template; with a token and no route to GitHub's API it fails, so the job fails closed. The job is held whole: a job
-key, an extra step or a softened step could put it back offline.
+key, an extra step or a softened step could put it back offline. A finding can also be hidden: a zizmor.yml found
+by itself can switch the audit off, an ignore comment on the uses line hides it, and a .gitignore hides a tracked
+workflow from collection. --no-config, --no-ignores and --collect=all close those, and no zizmor config file is kept.
 """
 
+import argparse
 import importlib.util
 import shutil
 import sys
@@ -22,8 +25,12 @@ sys.path.insert(0, str(REPO / "scripts"))
 
 CI = ".github/workflows/ci.yml"
 AUDIT = "workflow-audit"
+RUN = "zizmor --no-config --no-ignores --collect=all .github"
 TEMPLATE = (f"{CI}: the {AUDIT} job differs from its template at {{}}; zizmor runs online with the workflow's token"
-            " at step level and no fallback to --offline (scripts/check_repo.py AUDIT_JOB)")
+            " at step level, reads no config file, ignore comment or .gitignore, audits all of .github and has no"
+            " fallback to --offline (scripts/check_repo.py AUDIT_JOB)")
+CONFIG = ("{}: a zizmor config file, which could switch an audit off; the {} job runs zizmor with --no-config, and"
+          " no config file is kept in the tree")
 
 
 def _module(root):
@@ -70,14 +77,10 @@ def test_the_real_workflow_audit_passes():
 def test_zizmor_runs_online_with_the_workflow_token_at_step_level():
     job = yaml.safe_load((REPO / CI).read_text())["jobs"][AUDIT]
     step = _audit_step(job)
-    assert step["run"] == "zizmor .github/workflows"
+    assert step["run"] == RUN
     assert step["env"] == {"GH_TOKEN": "${{ github.token }}"}
     assert not any("--offline" in str(s.get("run", "")) for s in job["steps"])
     assert "permissions" not in job and "env" not in job
-
-
-def test_the_check_runs_with_the_repository_checks():
-    assert "check_workflow_audit(errors)" in (REPO / "scripts/check_repo.py").read_text()
 
 
 @pytest.mark.parametrize("change", [
@@ -85,13 +88,18 @@ def test_the_check_runs_with_the_repository_checks():
     {"run": "zizmor -o .github/workflows"},
     {"run": "zizmor .github/workflows || zizmor --offline .github/workflows"},
     {"run": "zizmor --no-online-audits .github/workflows"},
+    {"run": "zizmor --no-ignores --collect=all .github"},
+    {"run": "zizmor --no-config --collect=all .github"},
+    {"run": "zizmor --no-config --no-ignores .github"},
+    {"run": "zizmor --no-config --no-ignores --collect=all .github/workflows"},
     {"env": {}},
     {"env": {"GH_TOKEN": "${{ github.token }}", "ZIZMOR_OFFLINE": "true"}},
     {"env": {"GH_TOKEN": "${{ github.token }}", "ZIZMOR_NO_ONLINE_AUDITS": "true"}},
     {"env": {"GH_TOKEN": "${{ secrets.ADMIN_TOKEN }}"}},
     {"continue-on-error": True},
     {"if": "false"},
-], ids=["offline", "offline-short", "fallback", "no-online-audits", "no-token", "zizmor-offline-env",
+], ids=["offline", "offline-short", "fallback", "no-online-audits", "config-read", "ignores-honoured",
+        "gitignore-honoured", "workflows-only", "no-token", "zizmor-offline-env",
         "no-online-audits-env", "another-token", "may-fail", "switched-off"])
 def test_an_audit_step_that_could_run_offline_or_pass_failing_is_reported(audit, change):
     # With no token zizmor runs offline and exits 0, so dropping the env is as good as --offline.
@@ -205,3 +213,85 @@ def test_a_key_given_twice_is_reported_not_read_by_its_last_value(audit):
     path.write_text(path.read_text() + "  workflow-audit:\n    runs-on: ubuntu-latest\n    steps: []\n")
     errors = audit()
     assert len(errors) == 1 and "the key workflow-audit is given twice in one mapping" in errors[0]
+
+
+@pytest.mark.parametrize("name", ["zizmor.yml", "zizmor.yaml", ".github/zizmor.yml", ".github/zizmor.yaml",
+                                  "docs/zizmor.yml", ".github/Zizmor.YML"])
+def test_a_tracked_zizmor_config_file_is_reported(audit, name):
+    # --no-config already keeps zizmor from reading one; refusing the file keeps a later run line from finding it.
+    (audit.root / name).parent.mkdir(parents=True, exist_ok=True)
+    (audit.root / name).write_text("rules:\n  impostor-commit:\n    disable: true\n")
+    gitrepo.stage(audit.root, name)
+    assert audit() == [CONFIG.format(name, AUDIT)]
+
+
+def test_an_untracked_zizmor_config_file_is_not_the_tree_ci_audits(audit):
+    (audit.root / "zizmor.yml").write_text("rules: {}\n")
+    assert audit() == []
+
+
+def test_a_file_that_only_starts_like_a_zizmor_config_passes(audit):
+    (audit.root / "docs").mkdir()
+    (audit.root / "docs/zizmor.yml.md").write_text("# notes\n")
+    gitrepo.stage(audit.root, "docs/zizmor.yml.md")
+    assert audit() == []
+
+
+def test_a_non_mapping_audit_job_is_reported_as_missing(audit):
+    path = audit.root / CI
+    doc = yaml.safe_load(path.read_text())
+    doc["jobs"][AUDIT] = "zizmor"
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    assert audit() == [f"{CI}: no {AUDIT} job; it audits the workflows with zizmor, online"]
+
+
+@pytest.mark.parametrize("text", ["", "[]\n", "jobs: []\n"])
+def test_a_ci_yml_with_no_jobs_mapping_is_reported_as_missing_the_job(audit, text):
+    (audit.root / CI).write_text(text)
+    assert audit() == [f"{CI}: no {AUDIT} job; it audits the workflows with zizmor, online"]
+
+
+def test_audit_steps_that_are_not_a_list_are_reported(audit):
+    def mapping(job):
+        job["steps"] = {"run": RUN}
+
+    assert audit(mapping) == [TEMPLATE.format("step 1")]
+
+
+def test_check_repo_reports_a_softened_audit_job(audit, capsys):
+    # run() itself, with every other check stood down, so the one error printed is this check's.
+    mod = _module(audit.root)
+    for name in [n for n in vars(mod) if n.startswith("check_") and n != "check_workflow_audit"]:
+        setattr(mod, name, lambda *args, **kwargs: None)
+    path = audit.root / CI
+    doc = yaml.safe_load(path.read_text())
+    _audit_step(doc["jobs"][AUDIT])["run"] = "zizmor --offline .github/workflows"
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    assert mod.run(argparse.Namespace(record_renders=False, strict_freshness=False)) == 1
+    out = capsys.readouterr().out
+    assert f"error: {TEMPLATE.format('step 4')}" in out.splitlines()
+    assert "1 errors, 0 warnings" in out
+
+
+@pytest.mark.parametrize("name", [".github/workflows/x.yml", ".github/actions/setup/action.yml",
+                                  ".github/action.yaml", ".github/a/b/c/action.yml"])
+def test_an_unpinned_action_in_a_workflow_or_a_composite_action_is_reported(tmp_path, name):
+    # zizmor audits all of .github, composite actions too, and every uses: there is pinned to a full commit SHA.
+    (tmp_path / name).parent.mkdir(parents=True)
+    (tmp_path / name).write_text("runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n")
+    gitrepo.init(tmp_path)
+    gitrepo.stage(tmp_path, name)
+    errors: list[str] = []
+    _module(tmp_path).check_workflows(errors)
+    assert errors == [f"{name}:4: 'actions/checkout@v4' is not pinned to a commit SHA"]
+
+
+def test_a_pinned_composite_action_passes(tmp_path):
+    name = ".github/actions/setup/action.yml"
+    (tmp_path / name).parent.mkdir(parents=True)
+    (tmp_path / name).write_text(f"runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@{'0' * 40}\n")
+    gitrepo.init(tmp_path)
+    gitrepo.stage(tmp_path, name)
+    errors: list[str] = []
+    _module(tmp_path).check_workflows(errors)
+    assert errors == []

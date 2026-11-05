@@ -569,9 +569,10 @@ jobs:
       - run: pip install --require-hashes -r scripts/requirements.txt
       # Online, so the impostor-commit audit asks GitHub whether each pinned commit is on a branch or tag of its
       # action's repository; a commit only a fork holds passes offline. The token is the workflow's contents: read
-      # one, in this step alone. With no route to GitHub's API zizmor fails, and nothing falls back to --offline
-      # (scripts/check_repo.py AUDIT_JOB).
+      # one. GH_TOKEN is set in this step alone, and no job-level env or permissions widen it. With no route to
+      # GitHub's API zizmor fails, and nothing falls back to --offline. It reads no config file, honours no ignore
+      # comment or .gitignore, and audits all of .github (scripts/check_repo.py AUDIT_JOB).
       - name: Audit this repository's own workflows
         env:
           GH_TOKEN: ${{ github.token }}
-        run: zizmor .github/workflows
+        run: zizmor --no-config --no-ignores --collect=all .github
