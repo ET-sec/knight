@@ -529,6 +529,20 @@ class QueueContract:
         assert store.submission(sub.sub_id) is None
         assert store.submission(other.sub_id) == other
 
+    def test_purge_refuses_an_epoch_that_is_not_a_whole_number_and_takes_nothing(self) -> None:
+        """An epoch that is not a whole number, a bool, a string or a float, is refused before
+        anything is read, so no row goes, the leased and started ones included."""
+        store = self.make()
+        sub, a = self.admitted(store, 3)
+        self.to_state(store, a[0].call_id, "leased", epoch=1)
+        self.to_state(store, a[1].call_id, "started", epoch=1)
+        before = [(r.call_id, r.state) for r in store.rows()]
+        for bad in (True, "3", 1.0):
+            with pytest.raises(QueueError, match="is not a whole number"):
+                store.purge(ENGAGEMENT, older_than=bad)  # type: ignore[arg-type]
+            assert [(r.call_id, r.state) for r in store.rows()] == before
+        assert store.submission(sub.sub_id) == sub
+
     def test_purge_takes_a_submission_left_with_no_row_and_leaves_other_engagements_alone(self) -> None:
         store = self.make()
         gone, _ = self.admitted(store, 3)
