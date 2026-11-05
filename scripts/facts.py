@@ -450,7 +450,9 @@ def run(fix: bool = False, tag: bool = False) -> list[str]:
     ci = ROOT / ".github/workflows/ci.yml"
     if ci.is_file():  # the required_checks count holds only while the policy job stands for the jobs it needs
         try:
-            errors += gate_errors(load_ci())
+            ci_doc = load_ci()
+            errors += gate_errors(ci_doc)
+            errors += other_workflow_name_errors(ci_doc)
         except FactError as exc:
             errors.append(str(exc))
     if not errors or len(facts) == len(yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))["facts"]):
@@ -563,6 +565,7 @@ def check_name_errors(jobs: dict) -> list[str]:
 
     A required check is matched by its name, so a second job named `policy` could pass for the job that gates the
     shards. Names are compared without case, and an expression could evaluate to any name, so neither is allowed.
+    other_workflow_name_errors holds the jobs of every other workflow to the same rule against the required names.
     """
     names = {jid: str(job.get("name", jid)) if isinstance(job, dict) else str(jid) for jid, job in jobs.items()}
     return [f"ci.yml: the {jid} job reports its check as {name}; each job's check takes a name of its own, written out,"
@@ -574,6 +577,39 @@ def check_name_errors(jobs: dict) -> list[str]:
 def ci_check_names(ci: dict) -> set[str]:
     """The name GitHub gives each required job's check: its `name:`, else its id."""
     return {job.get("name", jid) if isinstance(job, dict) else jid for jid, job in required_jobs(ci).items()}
+
+
+WORKFLOWS = ".github/workflows/*.y*ml"
+
+
+def other_workflow_name_errors(ci: dict) -> list[str]:
+    """No job in a workflow other than ci.yml has a required check's name as its id or its name, compared without
+    case, and none writes its name as an expression.
+
+    A required check is matched by name across every workflow a pull request starts, so a job elsewhere called policy
+    could post the check that stands for the unit test shards.
+    Both the id and the name count, since the id is the check's name when the name is dropped.
+    """
+    required = {str(n).casefold() for n in ci_check_names(ci)}
+    errors: list[str] = []
+    for file in tracked.matching(ROOT, WORKFLOWS):
+        if file == CI_FILE:
+            continue
+        try:
+            doc = load_yaml((ROOT / file).read_text(encoding="utf-8"), file)
+        except FactError as exc:
+            errors.append(str(exc))
+            continue
+        except yaml.YAMLError as exc:
+            errors.append(f"{file}: not a workflow these checks can read: {exc}")
+            continue
+        jobs = doc.get("jobs") if isinstance(doc, dict) else None
+        for jid, job in jobs.items() if isinstance(jobs, dict) else ():
+            names = [str(jid)] + ([str(job["name"])] if isinstance(job, dict) and "name" in job else [])
+            errors += [f"{file}: the {jid} job could report its check as {name}, the name of a required check in"
+                       f" {CI_FILE}; outside ci.yml a job's id and name are written out and name no required check"
+                       for name in names if "${{" in name or name.casefold() in required]
+    return errors
 
 
 def check_ruleset() -> list[str]:
@@ -591,7 +627,7 @@ def check_ruleset() -> list[str]:
         return [f"gh api failed: {out.stderr.strip()}"]
     required = {c["context"] for r in json.loads(out.stdout) if r["type"] == "required_status_checks"
                 for c in r["parameters"]["required_status_checks"]}
-    errors = gate_errors(ci)
+    errors = gate_errors(ci) + other_workflow_name_errors(ci)
     errors += [f"ci.yml job {j} is neither a required check on main nor in the {GATE} job's needs" for j in sorted(jobs - required)]
     errors += [f"required check {c} is a job the {GATE} job needs, which the required_checks fact leaves out"
                for c in sorted(required & needed)]

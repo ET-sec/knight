@@ -228,10 +228,22 @@ def test_missing_index_markers_fail(repo):
     assert facts.run() == ["docs/maintenance.md: the facts index markers are missing"]
 
 
+def _gh_answers(monkeypatch, stdout: str) -> None:
+    """gh api answers with `stdout`; git, which scripts/tracked.py runs through the same subprocess module, still runs."""
+    real = facts.subprocess.run
+
+    def run(args, *a, **k):
+        if args[0] != "gh":
+            return real(args, *a, **k)
+        return type("R", (), {"returncode": 0, "stdout": stdout, "stderr": ""})()
+
+    monkeypatch.setattr(facts.subprocess, "run", run)
+
+
 def test_the_ruleset_compares_check_names(repo, monkeypatch):
     (repo / ".github/workflows/ci.yml").write_text("jobs:\n  a: {}\n  b: {name: Bee}\n")
     rules = '[{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "a"}, {"context": "c"}]}}]'
-    monkeypatch.setattr(facts.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": rules, "stderr": ""})())
+    _gh_answers(monkeypatch, rules)
     assert facts.check_ruleset() == [
         "ci.yml job Bee is neither a required check on main nor in the policy job's needs",
         "required check c is not a ci.yml job",
@@ -262,7 +274,7 @@ jobs:
 
 def _ruleset(monkeypatch, *contexts):
     rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": c} for c in contexts]}}]
-    monkeypatch.setattr(facts.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": json.dumps(rules), "stderr": ""})())
+    _gh_answers(monkeypatch, json.dumps(rules))
 
 
 def test_the_ruleset_leaves_out_the_jobs_policy_needs(repo, monkeypatch):
@@ -448,3 +460,70 @@ def test_a_key_given_twice_in_ci_yml_is_refused(repo, monkeypatch):
     assert set(facts.run()) == {message}
     _ruleset(monkeypatch, "policy", "lab")
     assert facts.check_ruleset() == [message]
+
+
+OTHER = ".github/workflows/other.yml"
+FAKE = ("{file}: the {jid} job could report its check as {name}, the name of a"
+        " required check in .github/workflows/ci.yml; outside ci.yml a job's id and name are written out and name no"
+        " required check")
+
+
+def _other(repo: Path, jobs: str, file: str = OTHER) -> None:
+    """A second tracked workflow with `jobs`, beside the GATED ci.yml, whose required checks are policy and lab."""
+    (repo / ".github/workflows/ci.yml").write_text(GATED)
+    (repo / file).write_text("on: [workflow_dispatch]\njobs:\n" + textwrap.indent(textwrap.dedent(jobs), "  "))
+    gitrepo.stage(repo, ".")
+    facts.run(fix=True)  # the index counts the GATED ci.yml's two required jobs
+
+
+@pytest.mark.parametrize("jobs, jid, name", [
+    ("policy: {runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "policy", "policy"),
+    ("fake: {name: lab, runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "fake", "lab"),
+    ("fake: {name: Policy, runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "fake", "Policy"),
+    ("LAB: {runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "LAB", "LAB"),
+    ("fake: {name: \"${{ 'policy' }}\", runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "fake", "${{ 'policy' }}"),
+], ids=["id", "name", "name-case", "id-case", "expression"])
+def test_a_job_in_another_workflow_named_like_a_required_check_is_refused(repo, monkeypatch, jobs, jid, name):
+    """A required check is matched by name across every workflow a pull request starts, so a job elsewhere called
+    policy could post the check that stands for the unit test shards."""
+    _other(repo, jobs)
+    message = FAKE.format(jid=jid, file=OTHER, name=name)
+    assert facts.run() == [message]
+    _ruleset(monkeypatch, "policy", "lab")
+    assert facts.check_ruleset() == [message]
+
+
+def test_a_job_named_like_a_required_check_by_both_id_and_name_is_reported_once_per_name(repo):
+    _other(repo, "policy: {name: lab, runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n")
+    assert facts.run() == [FAKE.format(jid="policy", file=OTHER, name="policy"),
+                           FAKE.format(jid="policy", file=OTHER, name="lab")]
+
+
+def test_every_workflow_file_is_read_whatever_its_extension(repo):
+    _other(repo, "policy: {runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", file=".github/workflows/other.yaml")
+    assert facts.run() == [FAKE.format(jid="policy", file=".github/workflows/other.yaml", name="policy")]
+
+
+def test_other_workflows_with_names_of_their_own_pass(repo):
+    _other(repo, "check: {runs-on: ubuntu-latest, steps: [{run: 'true'}]}\nissue: {name: lab issue, steps: []}\n"
+                 "unit-1: {steps: []}\n")
+    assert facts.run() == []
+
+
+def test_a_key_given_twice_in_another_workflow_is_refused(repo):
+    _other(repo, "check: {steps: []}\ncheck: {name: policy, steps: []}\n")
+    assert facts.run() == [f"{OTHER}: line 4: the key check is given twice in one mapping; GitHub and these checks"
+                           " could read different values, so each key appears once"]
+
+
+def test_the_real_workflows_name_no_required_check_outside_ci_yml():
+    ci = facts.load_ci()
+    assert facts.other_workflow_name_errors(ci) == []
+    assert facts.ci_check_names(ci) == {"policy", "lab", "repo-checks", "secrets", "workflow-audit"}
+
+
+def test_another_workflow_these_checks_cannot_read_is_refused(repo):
+    _other(repo, "check: {steps: []}\n")
+    (repo / OTHER).write_text("on: [workflow_dispatch]\njobs: [\n")
+    errors = facts.run()
+    assert len(errors) == 1 and errors[0].startswith(f"{OTHER}: not a workflow these checks can read: ")
