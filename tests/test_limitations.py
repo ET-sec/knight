@@ -81,11 +81,11 @@ def test_limitations_names_each_stated_residual():
 
 
 def test_each_open_critical_bypass_has_a_row_that_names_its_closing_slice():
-    """Every critical bypass left open has a row that names what closes it."""
+    """Every critical bypass left open has a row that names what closes it.
+    The two rows (Rego planted under catalog/, and an opa binary from PATH) are closed and removed: gate.py
+    loads only the named tracked rule files and opa.py runs only the hash-pinned binary."""
     rows = _gap_rows()
     bypasses = {
-        "planted under `catalog/`": "slice 1.2b",
-        "`opa` binary": "slice 1.2b",
         "certificate bundle": "slice 3A",
         "what the operator types": "slice 3A",
         "mint its own key pair": "slice 3B",
@@ -100,8 +100,6 @@ def test_each_open_critical_bypass_has_a_row_that_names_its_closing_slice():
     gap, effect, closed = _row_with(rows, "need proof tied to them")
     assert "never authorizes alone" in effect and "Knight checks the reverse zone record now" in effect
     assert "Knight checks the served record now too" in effect and "not checked yet" not in effect
-    gap, effect, closed = _row_with(rows, "`opa` binary")
-    assert "PATH" in effect
 
 
 def test_adr_0013_notes_correct_the_second_approver_claim():

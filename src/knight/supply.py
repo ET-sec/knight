@@ -2404,7 +2404,7 @@ NOT_INSTALLED = "tool_not_installed"
 # has a mode or owner other users could use, holds a row an install never writes or is torn, or a lock Knight refuses.
 # It can mean tampering, so it is counted, and a run never retries a tampered tool for free.
 UNTRUSTED = "tool_state_untrusted"
-# Reserved for slice 2.5: the alert code image_id_moved, raised to the operator when a call refuses on an image whose
+# Reserved: the alert code image_id_moved, raised to the operator when a call refuses on an image whose
 # id moved since install, since that can mean tampering. Knight has no alert code table yet, so the code is held here.
 ID_MOVED = "image_id_moved"
 BUILD_REF = re.compile(r"build:(?P<folder>[a-z0-9_-]+)@(?P<context>[0-9a-f]{64})")

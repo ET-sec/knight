@@ -27,6 +27,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 
 import gitrepo
 
@@ -281,6 +282,51 @@ def test_a_forward_reference_to_a_merged_slice_is_refused(monkeypatch, tmp_path)
 ], ids=["unmerged-slice", "unmerged-pull-request", "past-tense", "past-adds", "longer-id", "other-letter"])
 def test_a_reference_to_work_still_to_come_or_done_passes(monkeypatch, tmp_path, text):
     assert stale(monkeypatch, planted(tmp_path, {"docs/x.md": text})) == []
+
+
+# A bare reference to a slice with a merged pull request, the closer cell of LIMITATIONS.md and the
+# verbs "lands", "merges", "deferred to", "left for", plural slices and the N.M/K item form were all passed.
+PARTLY = 'merged_slices: ["1.7", "3.3", "3.7a pull request 2", "3A", "3.4 pull request 1", "2.3 pull request 1"]\n'
+
+
+@pytest.mark.parametrize("text, label", [
+    ("The resolver waits for slice 3.7a.\n", "slice 3.7a"),
+    ("| Gap | Why | Slice 1.7: the commit point |\n", "slice 1.7"),
+    ("| Gap | Why | Slice 3.7a, pull request 2: the resolver |\n", "slice 3.7a pull request 2"),
+    ("| Gap | Why | Slice 4.1: the subject; slice 1.7: the commit point |\n", "slice 1.7"),
+    ("Once slice 1.7 lands, a call writes one entry.\n", "slice 1.7"),
+    ("After slice 1.7 merges the guard binds.\n", "slice 1.7"),
+    ("The rest is deferred to slice 1.7.\n", "slice 1.7"),
+    ("The guard lands in slice 1.7.\n", "slice 1.7"),
+    ("Until slices 4.1 and 1.7 the gate is off.\n", "slice 1.7"),
+    ("The old fields are left for 3.4/7.\n", "slice 3.4"),
+    ("Until 1.7/2 the gate is off.\n", "slice 1.7"),
+], ids=["bare-partly-merged", "closer-cell", "closer-cell-pull-request", "closer-after-semicolon", "once-lands",
+        "after-merges", "deferred-to", "lands-in", "plural", "item-form", "item-form-merged"])
+def test_every_forward_shape_of_a_merged_slice_or_pull_request_is_refused(monkeypatch, tmp_path, text, label):
+    errors = stale(monkeypatch, planted(tmp_path, {"docs/x.md": text}, PARTLY))
+    assert len(errors) == 1 and errors[0].startswith(f"docs/x.md:1: speaks of {label} as still to come"), errors
+    if label in ("slice 3.7a", "slice 3.4"):
+        assert "lists pull requests of it as merged; name the pull request" in errors[0]
+    else:
+        assert "lists it as merged" in errors[0]
+
+
+@pytest.mark.parametrize("text", [
+    "| Gap | Why | Slice 3.7a, pull request 3: the ipv6 row |\n",
+    "| Gap | Why | Slice 2.3, item 2.3/4: the commit service |\n",
+    "Until slices 4.1 and 4.2 the gate is off.\n",
+    "The 3.4/7 row names the fields.\n",
+    "Until slice 3.4 pull request 2 the fields stay.\n",
+], ids=["closer-unmerged", "closer-item", "plural-unmerged", "item-no-verb", "named-unmerged"])
+def test_a_forward_reference_to_an_unmerged_pull_request_passes(monkeypatch, tmp_path, text):
+    assert stale(monkeypatch, planted(tmp_path, {"docs/x.md": text}, PARTLY)) == []
+
+
+def test_merged_slices_lists_only_the_merged_pull_requests_of_a_slice_still_open():
+    # Slices 2.1 and 2.2 each have a second pull request still to come.
+    merged = yaml.safe_load((REPO / "facts.yaml").read_text())["merged_slices"]
+    assert {"2.1 pull request 1", "2.2 pull request 1"} <= set(merged) and not {"2.1", "2.2"} & set(merged)
 
 
 def test_dated_history_and_untracked_files_are_not_read(monkeypatch, tmp_path):

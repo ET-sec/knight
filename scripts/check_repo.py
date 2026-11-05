@@ -1636,10 +1636,21 @@ def check_monkeypatch_undo(errors: list[str], tree: facts.Tree | None = None) ->
 SLICE_ID = r"(\d+\.\d+[a-z]?|\d+[A-Z])\b"
 SLICE_PR = r"(?:,?\s+(?:(?i:pull request)\s+|PR\s*)(\d+[a-z]?)\b)?"
 SLICE_ENTRY = re.compile(rf"{SLICE_ID}(?: pull request (\d+[a-z]?))?")
-# The shapes that speak of a slice as still to come.
+# A slice named in a stale shape, as "1.7", "3.7a, pull request 2" or the item form "3.4/7",
+# and a list of them, as "slices 1.7 and 1.8".
+SLICE_REF = re.compile(rf"{SLICE_ID}(?:/\d+\b)?{SLICE_PR}")
+_PR = r"(?:,?\s+(?:(?i:pull request)\s+|PR\s*)\d+[a-z]?\b)?"
+_REF = rf"(?:\d+\.\d+[a-z]?|\d+[A-Z])\b(?:/\d+\b)?{_PR}"
+_REFS = rf"{_REF}(?:(?:,\s*|,?\s+and\s+){_REF})*"
+# The shapes that speak of a slice as still to come: a verb before it ("until slice N.M", "a later step of", "waits
+# for", "planned for", "reserved for", "deferred to", "lands in", "left for"; the item form needs no "slice"), a verb
+# after it ("slice N.M adds", "will add", "lands", "merges"), and the closer cell of a LIMITATIONS.md row
+# ("| Slice N.M: what closes it", or after a semicolon in that cell).
 STALE_SLICE = re.compile(
-    rf"\b(?:(?i:until|(?:a\s+)?later\s+steps?\s+of|waits?\s+for|planned\s+for|reserved\s+for)\s+(?i:slice)\s+"
-    rf"{SLICE_ID}{SLICE_PR}|(?i:slice)\s+{SLICE_ID}{SLICE_PR},?\s+(?i:adds|will\s+add)\b)")
+    r"\b(?i:until|(?:a\s+)?later\s+steps?\s+of|waits?\s+for|planned\s+for|reserved\s+for|deferred\s+to|lands?\s+in"
+    rf"|left\s+for)\s+(?:(?i:slices?)\s+(?P<before>{_REFS})|(?P<item>\d+\.\d+[a-z]?/\d+\b{_PR}))"
+    rf"|\b(?i:slices?)\s+(?P<after>{_REFS}),?\s+(?i:adds|will\s+add|lands|will\s+land|merges)\b"
+    rf"|(?:\||;)\s*(?i:slice)\s+(?P<closer>{_REF}):")
 # Dated history keeps what was true when it was written (docs/maintenance.md, "Facts in the docs").
 DATED = ("docs/research/", "docs/decisions/", "docs/lessons.md")
 WRAP = re.compile(r"^\s*(?:#+|>|\*)?\s*")
@@ -1652,16 +1663,19 @@ def _slice_lines(text: str) -> Iterator[tuple[int, str, str]]:
         joined = line + " " + WRAP.sub("", lines[i + 1]) if i + 1 < len(lines) else line
         for m in STALE_SLICE.finditer(joined):
             if m.start() < len(line):
-                yield i + 1, m.group(1) or m.group(3), m.group(2) or m.group(4) or ""
+                span = m.group("before") or m.group("item") or m.group("after") or m.group("closer")
+                for ref in SLICE_REF.finditer(span):
+                    yield i + 1, ref.group(1), ref.group(2) or ""
 
 
 def check_stale_slices(errors: list[str], tree: facts.Tree | None = None) -> None:
     """No comment in src/ and no current doc speaks of a slice facts.yaml merged_slices lists as still to come.
 
     "Until slice 1.7" stood in src/knight/commit.py long after slice 1.7 merged, and read as work still owed. The
-    shapes are "until slice N.M", "a later step of slice N.M", "slice N.M adds" and "waits for", "planned for" and
-    "reserved for" a slice, each with an optional pull request after the id. A reference to a pull request is stale
-    when the list holds the slice or that pull request; a bare slice only when the list holds the whole slice.
+    shapes are in STALE_SLICE, each with an optional pull request after the id. A reference to a pull request is
+    stale when the list holds the slice or that pull request. A bare slice is stale when the list holds the whole
+    slice, and is refused too when the list holds a pull request of it: its work may have merged already, so the
+    reference names the pull request it waits for.
     """
     source = tree or facts.Tree(ROOT)
     merged = yaml.safe_load(source.read("facts.yaml")).get("merged_slices")
@@ -1670,6 +1684,7 @@ def check_stale_slices(errors: list[str], tree: facts.Tree | None = None) -> Non
                       "its pull requests such as \"3.7a pull request 2\"")
         return
     done = set(merged)
+    partly = {e.split(" ", 1)[0] for e in merged if " " in e}
     for name in source.names():
         current = (name.startswith("src/") and name.endswith(".py")) or (name.endswith(".md") and (
             "/" not in name or name.startswith("docs/")) and not name.startswith(DATED))
@@ -1680,6 +1695,10 @@ def check_stale_slices(errors: list[str], tree: facts.Tree | None = None) -> Non
             if slice_id in done or label.removeprefix("slice ") in done:
                 errors.append(f"{name}:{line}: speaks of {label} as still to come, and facts.yaml merged_slices "
                               "lists it as merged; say what the code or the doc does now")
+            elif not pr and slice_id in partly:
+                errors.append(f"{name}:{line}: speaks of {label} as still to come, and facts.yaml merged_slices "
+                              "lists pull requests of it as merged; name the pull request that does the work, or say "
+                              "what the code or the doc does now")
 
 
 # A .semgrepignore file in any folder takes the files it lists out of the policy job's Semgrep scan, which still exits
