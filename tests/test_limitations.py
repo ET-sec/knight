@@ -284,7 +284,12 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
                    "by more than about `container.WRAPPER_GRACE_SECONDS`", "exit 137", "`tool_exit`", "No check compares the two clocks"):
         assert phrase in effect, f"the wrapper clock row does not say {phrase!r}"
     assert "less `container.KILL_SECONDS`" not in effect, "the wrapper clock row still puts the misread at the grace less the kill's bound"
-    assert closed.startswith("Not yet scheduled")
+    # Pull request 3b closes it with a kill reason in the final frame, so the harness
+    # never infers a deadline kill from either clock; a clock check and a relative deadline were both rejected.
+    assert closed.startswith("Slice 3.6 pull request 3b: the final frame names why the wrapper killed"), closed
+    for phrase in ("deadline", "heartbeat", "never infers a deadline kill from either clock"):
+        assert phrase in closed, f"the wrapper clock row's Closed by does not say {phrase!r}"
+    assert "counts from its own start" not in closed and "check of the daemon's clock" not in closed, closed
     gap, effect, closed = _row_with(rows, "A call's cap cuts a member's cap")
     for phrase in ("`member_caps`", "`container.MIN_MEMBER`", "`wire.MAX_CAP`", "`max_output_mb`", "`tool_exit`", "memory limit"):
         assert phrase in effect, f"the cut cap row does not say {phrase!r}"
