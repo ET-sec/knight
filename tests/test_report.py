@@ -10,8 +10,13 @@ import html
 import importlib
 import json
 import os
+import pwd
 import re
 import shutil
+import socket
+import sqlite3
+import sys
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -21,7 +26,7 @@ from markdown_it import MarkdownIt
 import realknight
 from opabin import needs_opa
 
-from knight import audit, cli, credential, decision, findings, parse, passkey, records, run, scope
+from knight import anchor, audit, cli, credential, decision, findings, parse, passkey, records, run, scope
 from knight.verify import web as verify_web
 from test_findings import (APPROVED, ENGAGEMENT, REPLIES, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, replay_one, request_of, scan, three, three_verdict,
                            verdict)
@@ -1015,6 +1020,101 @@ def test_the_tripwire_fails_its_block_even_when_the_refusal_was_caught(tmp_path)
 
 def test_the_tripwire_fixture_watches_the_real_roots(real_knight_untouched):
     assert realknight._armed[-1][0] == realknight.REAL_ROOTS
+
+
+def test_the_tripwire_watches_the_password_database_home_and_the_knight_home_named_at_import(tmp_path):
+    # A throwaway HOME leaves the home the password database names watched, and a KNIGHT_HOME set when the module was
+    # imported, before any test's own, is the real home too: watched as named and as resolved.
+    pw_knight = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".knight")
+    assert pw_knight in realknight.REAL_ROOTS
+    throwaway, real_home, link = tmp_path / "throwaway", tmp_path / "real-home", tmp_path / "link"
+    real_home.mkdir()
+    link.symlink_to(real_home)
+    roots = set(realknight.real_roots({"HOME": str(throwaway), "KNIGHT_HOME": str(link)}))
+    assert {"/etc/knight", "/private/etc/knight", pw_knight, str(throwaway / ".knight"), str(link), str(real_home)} <= roots
+    assert not {str(link), str(real_home)} & set(realknight.real_roots({"HOME": str(throwaway)}))
+
+
+def _on_unix_socket(verb):
+    with socket.socket(socket.AF_UNIX) as sock:
+        getattr(sock, verb)("s.sock")
+
+
+# Each way in: the event the hook must see, the name under the watched folder it lists, and the operation. The block
+# runs with the watched folder as the working folder, so a relative name resolves into it.
+TRIPWIRE_CASES = {
+    "rename": ("os.rename", "moved", lambda watched, other: os.rename(other / "g", watched / "moved")),
+    "move": ("shutil.move", "", lambda watched, other: shutil.move(str(other / "g"), str(watched))),
+    "bytes": ("os.listdir", "", lambda watched, other: os.listdir(os.fsencode(watched))),
+    "relative": ("open", "f", lambda watched, other: open("f", "rb")),
+    "sqlite": ("sqlite3.connect", "q.db", lambda watched, other: sqlite3.connect(watched / "q.db")),
+    "sqlite-uri": ("sqlite3.connect", "q.db",
+                   lambda watched, other: sqlite3.connect(f"file:{urllib.parse.quote(str(watched / 'q.db'))}?mode=rwc", uri=True)),
+    "unix-connect": ("socket.connect", "s.sock", lambda watched, other: _on_unix_socket("connect")),
+    "unix-bind": ("socket.bind", "s.sock", lambda watched, other: _on_unix_socket("bind")),
+}
+
+
+@pytest.mark.parametrize("case", sorted(TRIPWIRE_CASES))
+def test_the_tripwire_refuses_each_way_into_a_watched_folder(tmp_path, monkeypatch, case):
+    event, leaf, act = TRIPWIRE_CASES[case]
+    # The space makes the URI case quote the name, so the hook must unquote it.
+    watched, other = tmp_path / "wat ched", tmp_path / "other"
+    for folder in (watched, other):
+        folder.mkdir()
+    (watched / "f").write_text("kept\n")
+    (other / "g").write_text("kept\n")
+    with monkeypatch.context() as m:
+        m.chdir(watched)
+        with realknight.watching((str(watched),)) as hits:
+            with pytest.raises(realknight.RealKnightTouched):
+                act(watched, other)
+    assert hits == [f"{event} {watched / leaf}"]
+    assert sorted(os.listdir(watched)) == ["f"] and (other / "g").read_text() == "kept\n"
+
+
+def test_the_innermost_tripwire_decides(tmp_path):
+    outer, inner = tmp_path / "outer", tmp_path / "inner"
+    for folder in (outer, inner):
+        folder.mkdir()
+        (folder / "f").write_text("kept\n")
+    with realknight.watching((str(outer),)) as outer_hits:
+        with realknight.watching((str(inner),)) as inner_hits:
+            assert (outer / "f").read_text() == "kept\n"
+            with pytest.raises(realknight.RealKnightTouched):
+                (inner / "f").read_text()
+        with pytest.raises(realknight.RealKnightTouched):
+            (outer / "f").read_text()
+    assert inner_hits == [f"open {inner / 'f'}"] and outer_hits == [f"open {outer / 'f'}"]
+
+
+def test_the_tripwire_matches_a_doubled_slash_and_on_macos_any_case(tmp_path):
+    # POSIX keeps a leading "//" through abspath, and APFS takes /USERS/... for /Users/..., so both name the same file.
+    watched = str(tmp_path / "watched")
+    assert realknight.under("/" + watched + "/f", (watched,))
+    assert realknight.under(watched.upper() + "/F", (watched,)) is (sys.platform == "darwin")
+
+
+SEAMS_LOST = {
+    "unset": ("KNIGHT_HOME is unset", lambda m, watched: m.delenv("KNIGHT_HOME")),
+    "watched": ("KNIGHT_HOME names", lambda m, watched: m.setenv("KNIGHT_HOME", str(watched / "home"))),
+    "anchor": ("anchor_path", lambda m, watched: m.setattr(anchor, "anchor_path", lambda: anchor.REAL_PATH)),
+}
+
+
+@pytest.mark.parametrize("lost", sorted(SEAMS_LOST))
+def test_the_tripwire_fails_a_block_that_ends_with_a_seam_lost(tmp_path, monkeypatch, lost):
+    # However the isolation was lost (a sqlite file, a socket, a child process), the block fails when it ends with
+    # KNIGHT_HOME unset or under a watched folder, or with the anchor at its real path.
+    why, lose = SEAMS_LOST[lost]
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    home, path = os.environ["KNIGHT_HOME"], anchor.anchor_path()
+    with monkeypatch.context() as m:
+        with pytest.raises(AssertionError, match=f"lost its isolation: .*{why}"):
+            with realknight.armed((str(watched),)):
+                lose(m, watched)
+    assert (os.environ["KNIGHT_HOME"], anchor.anchor_path()) == (home, path)
 
 
 def test_sign_refuses_when_the_pinned_entry_reads_with_another_hash_under_the_lock(real_knight_untouched, home, tmp_path, keys, signed, monkeypatch):
