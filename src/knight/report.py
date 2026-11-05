@@ -42,8 +42,9 @@ that version cites only the last replay entry of a verdict.
 
 Section 6 lists every finding that is not in section 4: a dropped one with
 the verifier's or the tester's reason, and a candidate with its latest
-inconclusive verdict, its replay with no verdict, or what the verifier would
-do with it (`verify.web.replayable`) and the SHA-256 of the criteria table.
+inconclusive verdict, a drop a later scan reported again with the drop and
+that scan, its replay with no verdict, or what the verifier would do with it
+(`verify.web.replayable`) and the SHA-256 of the criteria table.
 A dropped finding cites every replay entry its verdict rests on
 (`_replay_entries`), an inconclusive verdict cites its `replay_entries`, and
 a replay with no verdict cites each replay call that names the finding;
@@ -832,18 +833,28 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
     if verdicts:
         last = verdicts[-1]
         d = last.get("data") or {}
-        cited = [last["seq"], *([d["replay_entry"]] if type(d.get("replay_entry")) is int else [])]
-        entries = d.get("replay_entries")
-        if renderer != CITES_ONE_REPLAY and isinstance(entries, list):
-            # Every replay call the verdict names, in chain order: each call of its request that reached the chain.
-            cited = [last["seq"], *entries, *cited[1:]]
+        cited = _verdict_cites(last, renderer)
         if last["kind"] == "finding_replay_inconclusive":
             return [f"the verifier could not decide at audit chain entry {last['seq']}: ", _v(d.get("reason"), "text"), "."], cited
         again = _reopened_by(f, last)
+        stood: list[int] = []
+        drops = [e for e in verdicts if e.get("kind") == "finding_dropped"]
+        if again is None and last["kind"] != "finding_dropped" and drops:
+            # A verdict read while a drop stood has no TRANSITIONS row from dropped, so it moved nothing; when the scan that
+            # reopened that drop comes after every such verdict, the drop and the scan are why the finding is a candidate.
+            back = _reopened_by(f, drops[-1])
+            after = [e["seq"] for e in verdicts if e["seq"] > drops[-1]["seq"]]
+            if back is not None and all(n < back for n in after):
+                again, last, stood = back, drops[-1], after
+                d, cited = last.get("data") or {}, [*_verdict_cites(last, renderer), *after]
         if again is not None:
             # A drop a later scan reported again is a candidate once more (findings._verdicts): the drop moved it, and the scan reopened it.
             said: list[Part] = [f"the verdict at audit chain entry {last['seq']} dropped it, result ", _v(d.get("result"), "name"), ": ",
-                                _v(d.get("reason"), "text"), f"; a scan at audit chain entry {again} reported it again, "]
+                                _v(d.get("reason"), "text"), "; "]
+            if stood:
+                entries_said = f"entry {stood[0]}" if len(stood) == 1 else "entries " + ", ".join(map(str, stood[:-1])) + f" and {stood[-1]}"
+                said.append(f"the verdict{'s' if len(stood) > 1 else ''} at audit chain {entries_said} moved nothing while the drop stood; ")
+            said.append(f"a scan at audit chain entry {again} reported it again, ")
             since = [e for e in replays if e["seq"] > again]
             if not since:
                 return [*said, "so it is a candidate for the next replay."], [*cited, again]
@@ -863,6 +874,17 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
     if why is None:
         return [f"not replayed by the verifier as of audit chain entry {chain.head['seq']}; criteria table ", _v(table, "hash"), " can judge it."], []
     return ["the verifier cannot replay it: ", _v(why, "text"), "; criteria table ", _v(table, "hash"), "."], []
+
+
+def _verdict_cites(v: dict[str, Any], renderer: str) -> list[int]:
+    """The entries a verdict's section 6 line cites: the verdict and its replay entry, or under knight.report/2 every
+    replay call the verdict names, in chain order (each call of its request that reached the chain)."""
+    d = v.get("data") or {}
+    cited = [v["seq"], *([d["replay_entry"]] if type(d.get("replay_entry")) is int else [])]
+    entries = d.get("replay_entries")
+    if renderer != CITES_ONE_REPLAY and isinstance(entries, list):
+        cited = [v["seq"], *entries, *cited[1:]]
+    return cited
 
 
 def _reopened_by(f: dict[str, Any], drop: dict[str, Any]) -> int | None:

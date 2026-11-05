@@ -795,12 +795,15 @@ def test_a_candidate_the_verifier_could_not_decide_is_listed_with_its_reason(hom
 
 
 @pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2"])
-@pytest.mark.parametrize("case", ["reopened", "reopened_then_replayed", "stale"])
+@pytest.mark.parametrize("case", ["reopened", "reopened_then_replayed", "stale", "verdict_while_dropped"])
 def test_a_drop_a_later_scan_reported_again_is_listed_with_the_drop_and_the_scan(home, signed, renderer, case):
     # A drop that a later scan reports again is a candidate once more (findings-E row 5). Section 6 says the
     # verdict that dropped it and the scan that reported it again, and cites both; with a replay since and no verdict
     # yet, it says that too. Before, the line read that the drop moved nothing, since its replay was older than a
     # source, and both halves were false. A drop judged on a replay older than a source still reads that way.
+    # A verdict written while the drop stood, before the scan that reopened it, moved nothing (the reader has
+    # no row for it from dropped), so the line names the drop and the scan, and says that verdict moved nothing; before,
+    # it read that the later verdict's replay was older than a source, which it was not.
     report = importlib.import_module("knight.report")
     scan()
     f = csp_at_root()
@@ -808,6 +811,8 @@ def test_a_drop_a_later_scan_reported_again_is_listed_with_the_drop_and_the_scan
     if case == "stale":
         again = scan("z2")
     drop = three_verdict("finding_dropped", f, reps)
+    if case == "verdict_while_dropped":
+        stood = three_verdict("finding_replayed", f, three(f, "10038-positive.jsonl", run="w"))
     if case != "stale":
         again = scan("z2")
     got = {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]
@@ -822,6 +827,11 @@ def test_a_drop_a_later_scan_reported_again_is_listed_with_the_drop_and_the_scan
         words = (f"{head}the verdict at audit chain entry {drop['seq']} dropped it, result not_reproduced: {drop['data']['reason']}; "
                  f"a scan at audit chain entry {again['seq']} reported it again, ")
         want = {drop["seq"], again["seq"], *cites}
+    if case == "verdict_while_dropped":
+        words = (f"{head}the verdict at audit chain entry {drop['seq']} dropped it, result not_reproduced: {drop['data']['reason']}; "
+                 f"the verdict at audit chain entry {stood['seq']} moved nothing while the drop stood; "
+                 f"a scan at audit chain entry {again['seq']} reported it again, so it is a candidate for the next replay.")
+        want = {drop["seq"], stood["seq"], again["seq"], *cites}
     if case == "reopened":
         words += "so it is a candidate for the next replay."
     elif case == "reopened_then_replayed":

@@ -1648,13 +1648,16 @@ def test_limitations_says_an_on_path_router_can_shrink_the_path_mtu() -> None:
                    "parameter problem", "ESTABLISHED", "approved address alone", "A resolve guard accepts none"):
         assert phrase in effect, phrase
     # The row no longer says a forged error does nothing more, and names
-    # each of its three IPv4 effects, what holds in IPv6 and for TCP, and that all of it is read from source, not run.
+    # what a forged error does in each family and for TCP, and that all of it is read from source, not run.
     assert "nothing more" not in effect
-    assert "can send one that gets in, a forged one included. In IPv4 such an error does three things:" in effect
-    assert "the kernel keeps the smaller route MTU for that destination for 600 seconds" in effect
-    assert "a value below 552 locks the route at 552 with the Don't Fragment (DF) bit cleared, so the tool's packets can be fragmented on the path" in effect
-    assert "a connected UDP socket is handed an EMSGSIZE error" in effect
-    assert "IPv6 holds the path MTU at 1280 or more, and TCP takes the error only when the sequence number it carries falls inside the flow's window" in effect
+    # The 600 second route MTU and the EMSGSIZE on a connected UDP socket hold in both families, so they
+    # are no longer read as IPv4's alone; only the 552 lock is IPv4's.
+    assert "In IPv4 such an error does three things" not in effect
+    assert ("can send one that gets in, a forged one included. In both families such an error makes the kernel keep the smaller route "
+            "MTU for that destination for 600 seconds and hands a connected UDP socket an EMSGSIZE error.") in effect
+    assert ("In IPv4 a value below 552 also locks the route at 552 with the Don't Fragment (DF) bit cleared, so the tool's packets can "
+            "be fragmented on the path; IPv6 holds the path MTU at 1280 or more.") in effect
+    assert "TCP takes the error only when the sequence number it carries falls inside the flow's window" in effect
     assert "the kernel behaviour above, and its matching of an error to its flow, is read from the Linux source, not run here" in effect
     assert closed == "Not yet scheduled: an MTU floor on the rule, once every supported backend is known to have xt_u32."
     script = (ROOT / "guard" / "guard.sh").read_text()

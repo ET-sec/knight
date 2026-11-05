@@ -1184,9 +1184,28 @@ MODES = [("192.0.2.7",), ("192.0.2.7", "3000"), (V6,), (V6, "3000"), ("resolve",
 MODE_IDS = ["ipv4", "ipv4-port", "ipv6", "ipv6-port", "resolve"]
 
 
+CHAINS = ("INPUT", "OUTPUT", "FORWARD")
+
+
+def _command(r: str) -> tuple[str, str | None] | None:
+    """The command and chain of a logged iptables or ip6tables line, or None for another stand-in's line. guard.sh
+    sets a policy (-P), appends (-A) and flushes (-F), each as its own word before a chain of its own; any other
+    command, or one written with its chain attached (-AINPUT, --append=INPUT), raises, so no rule escapes a test by
+    how it was spelled."""
+    words = r.split()
+    if words[0] not in ("iptables", "ip6tables"):
+        return None
+    if words[1:] == ["-F"]:
+        return "-F", None
+    if len(words) > 2 and words[1] in ("-A", "-P", "-F") and words[2] in CHAINS:
+        return words[1], words[2]
+    raise AssertionError(f"the reader does not know the command {' '.join(words[1:3])} in {r}")
+
+
 def _accepts(rules: list[str]) -> list[str]:
-    # An accept inserted or appended under any spelling counts, so no accept escapes a test by how it was written.
-    return [r for r in rules if any(f" {op} " in r for op in ("-A", "-I", "--append", "--insert")) and r.endswith(" -j ACCEPT")]
+    # Every logged iptables or ip6tables line is read by its command word first, so an accept in any spelling either
+    # counts here or raises.
+    return [r for r in rules if (_command(r) or ("", None))[0] == "-A" and r.endswith(" -j ACCEPT")]
 
 
 @pytest.mark.parametrize("address", ["::ffff:192.0.2.7", "64:ff9b::192.0.2.7", "2001:db8::192.0.2.7", "::192.0.2.7"])
@@ -1382,9 +1401,10 @@ ICMP_NAMES = {*V4_ERRORS, *V6_ERRORS, "fragmentation-needed", "packet-too-big", 
 
 def _input(rules: list[str], t: str, src: str, state: str, proto: str = "icmp", icmp: tuple[str, str | None] | None = None, sport: int | None = None) -> str:
     """What `t`'s INPUT chain does with one packet arriving on eth0: the target of the first logged rule that matches,
-    else the chain's policy. Every INPUT line is read, and one the reader does not know raises: a command other than
-    -P or -A, a source that is not one host, a protocol or ICMP type it does not name, or a match it does not know. So
-    it never reads a rule as narrower or wider than it is, and never skips one."""
+    else the chain's policy. Every iptables or ip6tables line is read by its command and chain (`_command`), a flush
+    forgets the INPUT rules before it, and an INPUT line the reader does not know raises: a source that is not one
+    host, a protocol or ICMP type it does not name, or a match it does not know. So it never reads a rule as narrower
+    or wider than it is, and never skips one."""
     if proto == "icmp" and t == "ip6tables":
         proto = "ipv6-icmp"
     verdict = None
@@ -1394,11 +1414,15 @@ def _input(rules: list[str], t: str, src: str, state: str, proto: str = "icmp", 
     assert verdict == "DROP", rules
     first = None
     for r in rules:
+        command = _command(r)
         words = r.split()
-        if words[0] != t or "INPUT" not in words or words[1:3] == ["-P", "INPUT"]:
+        if command is None or words[0] != t:
             continue
-        if words[1:3] != ["-A", "INPUT"]:
-            raise AssertionError(f"the reader does not know how {r} changes INPUT")
+        if command[0] == "-F" and command[1] in (None, "INPUT"):
+            first = None
+            continue
+        if command != ("-A", "INPUT"):
+            continue
         i, matched, target = 3, True, None
         while i < len(words):
             opt, val = words[i], words[i + 1] if i + 1 < len(words) else None
