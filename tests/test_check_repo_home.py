@@ -27,7 +27,7 @@ from pathlib import Path
 import gitrepo
 
 REPO = Path(__file__).resolve().parents[1]
-UNDO = ("names undo on an object no `with <x>.context() as <name>:` in the same function bound, and a test's monkeypatch"
+UNDO = ("names undo outside the body of a `with <x>.context() as <name>:` that bound its object, and a test's monkeypatch"
         " undone that way also undoes tests/conftest.py's private home and anchor seams and every fixture's patches;"
         " scope the test's own patches in `with monkeypatch.context() as m:` or set each back with monkeypatch.setattr")
 WHY = "reads KNIGHT_HOME outside src/knight/paths.py; take the Knight home from paths.home so it is resolved in one place"
@@ -99,7 +99,6 @@ def test_monkeypatch_undo_under_tests_is_an_error(tmp_path):
         "    with monkeypatch.context() as m:\n"
         "        m.setattr(x, 'y', 1)\n"
         "        m.undo()\n"
-        "    m.undo()\n"
         "    monkeypatch.setattr(x, 'y', 0)\n"
         '    text = "monkeypatch.undo()"\n'
     )
@@ -134,9 +133,57 @@ def test_monkeypatch_undo_under_tests_is_an_error(tmp_path):
         "with pytest.MonkeyPatch.context() as m:\n"
         "    m.undo()\n"
     )
+    # The name a context bound, reached where the context does not hold it, or a context in name only: refused at
+    # lines 8, 12, 19, 24, 30, 37 and 43. Lines 35 and 44 are inside the body of the With that bound the name.
+    bodies = (
+        "import contextlib\n"
+        "\n"
+        "\n"
+        "def test_rebound(monkeypatch):\n"
+        "    with monkeypatch.context() as m:\n"
+        "        pass\n"
+        "    m = monkeypatch\n"
+        "    m.undo()\n"
+        "\n"
+        "\n"
+        "def helper(m):\n"
+        "    m.undo()\n"
+        "    with m.context() as m:\n"
+        "        pass\n"
+        "\n"
+        "\n"
+        "def test_entered(monkeypatch, stack):\n"
+        "    m = stack.enter_context(monkeypatch.context())\n"
+        "    m.undo()\n"
+        "\n"
+        "\n"
+        "def test_null(monkeypatch):\n"
+        "    with contextlib.nullcontext(monkeypatch) as mp:\n"
+        "        mp.undo()\n"
+        "\n"
+        "\n"
+        "def test_after(monkeypatch):\n"
+        "    with monkeypatch.context() as m:\n"
+        "        pass\n"
+        "    m.undo()\n"
+        "\n"
+        "\n"
+        "async def test_async(monkeypatch):\n"
+        "    with monkeypatch.context() as m:\n"
+        "        m.undo()\n"
+        "    async with monkeypatch.context() as n:\n"
+        "        n.undo()\n"
+        "\n"
+        "\n"
+        "def test_class(monkeypatch):\n"
+        "    with monkeypatch.context() as m:\n"
+        "        class Helper:\n"
+        "            m.undo()\n"
+        "        m.undo()\n"
+    )
     mod = load()
     gitrepo.init(tmp_path)
-    files = {"tests/test_one.py": body, "tests/helpers/stand_in.py": body, "tests/test_fine.py": fine, "src/knight/stray.py": body,
+    files = {"tests/test_bodies.py": bodies, "tests/test_one.py": body, "tests/helpers/stand_in.py": body, "tests/test_fine.py": fine, "src/knight/stray.py": body,
              "scripts/tool.py": body, "tests/test_aliases.py": aliases}
     for name, text in {**files, "tests/test_untracked.py": body}.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
@@ -146,6 +193,7 @@ def test_monkeypatch_undo_under_tests_is_an_error(tmp_path):
     mod.check_monkeypatch_undo(errors, mod.facts.Tree(tmp_path))
     assert errors == ([f"tests/helpers/stand_in.py:{line}: {UNDO}" for line in (4, 11)]
                       + [f"tests/test_aliases.py:{line}: {UNDO}" for line in (5, 9, 10, 11, 12, 16, 17, 20, 24, 28)]
+                      + [f"tests/test_bodies.py:{line}: {UNDO}" for line in (8, 12, 19, 24, 30, 37, 43)]
                       + [f"tests/test_one.py:{line}: {UNDO}" for line in (4, 11)])
 
 

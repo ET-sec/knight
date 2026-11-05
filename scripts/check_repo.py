@@ -1562,19 +1562,37 @@ def _own_nodes(scope: ast.AST) -> Iterator[ast.AST]:
             yield from _own_nodes(child)
 
 
+def _context_names(node: ast.AST) -> set[str]:
+    """The names `node`, a With, binds to `<x>.context()`."""
+    if not isinstance(node, ast.With):
+        return set()
+    return {item.optional_vars.id for item in node.items if isinstance(item.optional_vars, ast.Name)
+            and isinstance(item.context_expr, ast.Call) and isinstance(item.context_expr.func, ast.Attribute)
+            and item.context_expr.func.attr == "context"}
+
+
 def _undo_lines(module: ast.Module) -> set[int]:
     lines = set()
     for scope in [module, *(node for node in ast.walk(module) if isinstance(node, SCOPES))]:
         own = [node for node in _own_nodes(scope) if not isinstance(node, SCOPES)]
-        bound = set()
+        held: set[tuple[str, int]] = set()
         if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            bound = {item.optional_vars.id for node in own if isinstance(node, (ast.With, ast.AsyncWith))
-                     for item in node.items if isinstance(item.optional_vars, ast.Name)
-                     and isinstance(item.context_expr, ast.Call) and isinstance(item.context_expr.func, ast.Attribute)
-                     and item.context_expr.func.attr == "context"}
+            params = {a.arg for a in (*scope.args.posonlyargs, *scope.args.args, *scope.args.kwonlyargs,
+                                      scope.args.vararg, scope.args.kwarg) if a is not None}
+            withs = [(node, _context_names(node)) for node in own if _context_names(node)]
+            targets = {id(item.optional_vars) for node, _ in withs for item in node.items}
+            # A name bound any other way in the function (assigned, a loop or other With target, imported, caught)
+            # may name another object where the undo sits.
+            rebound = {node.id for node in own if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+                       and id(node) not in targets}
+            rebound |= {alias.asname or alias.name for node in own if isinstance(node, ast.alias) for alias in [node]}
+            rebound |= {node.name for node in own if isinstance(node, ast.ExceptHandler) and node.name}
+            for node, names in withs:
+                body = {id(inner) for stmt in node.body for inner in (stmt, *_own_nodes(stmt))}
+                held |= {(name, inner) for name in names - params - rebound for inner in body}
         for node in own:
             if isinstance(node, ast.Attribute) and node.attr == "undo" and not (
-                    isinstance(node.value, ast.Name) and node.value.id in bound):
+                    isinstance(node.value, ast.Name) and (node.value.id, id(node)) in held):
                 lines.add(node.lineno)
             elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
                   and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and node.args[1].value == "undo"):
@@ -1590,16 +1608,18 @@ def check_monkeypatch_undo(errors: list[str], tree: facts.Tree | None = None) ->
     The code after it then ran against the operator's ~/.knight and /etc/knight/anchor.toml, as tests/test_report.py
     and tests/test_cli_knightd.py did until 2026-11-05. A test scopes its own patches in
     `with monkeypatch.context() as m:` or sets each value back with setattr. The check refuses an `undo` attribute,
-    called or not, on anything but a name a `with <x>.context() as <name>:` in the same function bound, and
-    `getattr(<x>, "undo")`, so a helper's argument, an alias, `pytest.MonkeyPatch.undo(monkeypatch)` and the fixture
-    fetched with request.getfixturevalue are refused with `monkeypatch.undo` itself. A lambda, a class body and the
-    module bind no such name; a nested function binds its own.
+    called or not, unless it sits on a name in the body of the `with <x>.context() as <name>:` that bound it, in a
+    function where the name is no parameter and is bound no other way; and it refuses `getattr(<x>, "undo")`. So a
+    helper's argument, an alias, a name rebound or used after its block, `pytest.MonkeyPatch.undo(monkeypatch)` and
+    the fixture fetched with request.getfixturevalue are refused with `monkeypatch.undo` itself. A lambda, a class
+    body, an `async with` and the module bind no such name; a nested function binds its own. A context entered any
+    other way, as `m = stack.enter_context(monkeypatch.context())`, is refused too, on the safe side.
     """
     source = tree or facts.Tree(ROOT)
     for name in [n for n in source.names() if n.startswith("tests/") and n.endswith(".py")]:
         module = ast.parse(source.read(name), filename=str(source.path(name)))
-        errors += [f"{name}:{line}: names undo on an object no `with <x>.context() as <name>:` in the same function"
-                   " bound, and a test's monkeypatch undone that way also undoes tests/conftest.py's private home and"
+        errors += [f"{name}:{line}: names undo outside the body of a `with <x>.context() as <name>:` that bound its"
+                   " object, and a test's monkeypatch undone that way also undoes tests/conftest.py's private home and"
                    " anchor seams and every fixture's patches; scope the test's own patches in `with"
                    " monkeypatch.context() as m:` or set each back with monkeypatch.setattr"
                    for line in sorted(_undo_lines(module))]
