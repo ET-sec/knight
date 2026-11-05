@@ -17,7 +17,8 @@ An admission inserts the submission and its rows in one transaction, then append
 records that entry's sequence on the submission (`admit_seq`). When the entry cannot be written the submission is
 taken back in a new transaction (`withdraw`) and the answer is a refusal of class infra_transient, so no row waits
 in the queue without the entry that admitted it. A batch past the engagement's cap is refused inside the insert,
-and a refusal appends one `sched` refuse entry and writes no row.
+and a refusal appends one `sched` refuse entry and writes no row. Admission reads what is ahead of a submission through
+the service too (`unfinished_costs`), on the same thread.
 
 No `sched` entry names a target or holds a list of calls: it carries a submission's id, its call count, the digest
 of what was sent and who sent it, so it stays under 16 KiB (kibibytes) however large the submission. Every entry is
@@ -600,6 +601,11 @@ class CommitService:
 
     def counts(self, engagement: str) -> dict[str, int]:
         return self._call(lambda: self._held().counts(engagement))
+
+    def unfinished_costs(self) -> list[tuple[str, str | None, int]]:
+        """The engagement, target alias and cost of every unfinished row, in queue order: the work admission's
+        approval bound puts ahead of a new submission (admission.latest_starts)."""
+        return self._call(lambda: self._held().unfinished_costs())
 
     def submission(self, sub_id: str) -> Submission | None:
         return self._call(lambda: self._held().submission(sub_id))

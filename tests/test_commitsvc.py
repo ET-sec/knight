@@ -524,3 +524,29 @@ def test_a_crash_entry_names_no_call_and_stays_under_16_kib(service):
     with pytest.raises(audit.AuditError, match="closed"):
         service.crashed(other, 1)
     assert audit.chain_path(other).read_bytes() == chain
+
+
+# --- Admission reads the queue's unfinished costs through the service ----------
+
+
+def test_unfinished_costs_reads_through_the_commit_thread(service, monkeypatch):
+    """Failed before its change: the service had no `unfinished_costs`. It answers the store's read, from the commit
+    thread, naming each queued, leased or started row of every engagement once, and no finished one."""
+    sub, other = submission(), submission("eng-other")
+    new = [replace(r, target_alias=secrets.token_hex(32), cost=100 * (n + 1)) for n, r in enumerate(rows(sub, 3))]
+    theirs = [replace(r, cost=7) for r in rows(other, 1)]
+    assert service.admit(sub, new, cap=1_000, client=CLIENT).admitted
+    assert service.admit(other, theirs, cap=1_000, client=CLIENT).admitted
+    assert service.lease(new[0].call_id) and service.finish(new[0].call_id, Done())
+    assert service.lease(new[1].call_id)
+    seen: list[str] = []
+    real = SqliteQueue.unfinished_costs
+
+    def watch(store: SqliteQueue) -> list[tuple[str, str | None, int]]:
+        seen.append(threading.current_thread().name)
+        return real(store)
+
+    monkeypatch.setattr(SqliteQueue, "unfinished_costs", watch)
+    assert service.unfinished_costs() == [(ENGAGEMENT, new[1].target_alias, 200), (ENGAGEMENT, new[2].target_alias, 300),
+                                          ("eng-other", None, 7)]
+    assert seen == [commitsvc.THREAD]

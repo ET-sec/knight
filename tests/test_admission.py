@@ -4,7 +4,9 @@ Admission checks, in order and stopping at the first: the request's own shape an
 index), a call that would replay a finding (knightd holds no passphrase), the halt file, the closed marker and the
 signed window, the scope's signature, and the engagement's queue cap. The cap is 1,000 unfinished calls per
 engagement, which `knight.toml` `[queue] cap` sets up to 10,000; the commit service checks it again inside the
-transaction that inserts the rows. Admission never asks the gate, spends a nonce, takes a claim or looks a name up:
+transaction that inserts the rows. After the cap and the evidence key, a submission whose
+approved calls cannot start before their approvals expire is refused whole with `approval_infeasible`, naming the wave
+that fits. Admission never asks the gate, spends a nonce, takes a claim or looks a name up:
 `run.execute` keeps its own checks when the call runs. Each admitted call gets a call id only knightd mints.
 
 The exit clause "a 1,500-call batch refused whole with `queue_cap`" goes over knightd's real socket under a short
@@ -19,14 +21,15 @@ import os
 import stat
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, audit, cli, commitsvc, dispatch, gate, keystore, osint, passkey, paths, queuestore, records, run, scope
+from knight import (admission, approval, audit, batch, cli, commitsvc, dispatch, gate, keystore, osint, passkey, paths,
+                    queuestore, records, run, scope)
 from knight.commitsvc import CommitService
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
@@ -55,8 +58,8 @@ def signed(tmp_path):
     return kf.signed_scope(tmp_path)
 
 
-def request(signed, batch: list[Any], **more: Any) -> dict[str, Any]:
-    return {"scope": str(signed[0]), "pub": str(signed[1]), "calls": batch, **more}
+def request(signed, calls: list[Any], **more: Any) -> dict[str, Any]:
+    return {"scope": str(signed[0]), "pub": str(signed[1]), "calls": calls, **more}
 
 
 def codes(answer: dict[str, Any]) -> list[str]:
@@ -291,12 +294,22 @@ def test_a_caller_cannot_choose_a_call_id(service, signed):
     assert not set(again["admitted"]) & set(found["admitted"]) and chosen not in again["admitted"]
 
 
-def test_admission_never_asks_the_gate(service, signed, monkeypatch):
+def test_admission_never_asks_the_gate(service, signed, monkeypatch, tmp_path):
     def never(*args, **kwargs):
-        raise AssertionError("admission reached the gate, a call or the dispatcher")
+        raise AssertionError("admission reached the gate, a call, the dispatcher, a signature check or the ledger")
 
-    for module, name in ((gate, "ask"), (run, "execute"), (osint, "execute"), (dispatch, "execute_many")):
+    # Admission reads an approval's expiry and nothing else of it, so it never
+    # verifies an approval, expands a batch or opens the nonce ledger.
+    for module, name in ((gate, "ask"), (run, "execute"), (osint, "execute"), (dispatch, "execute_many"),
+                         (approval, "verify"), (batch, "expand"), (approval, "Ledger")):
         monkeypatch.setattr(module, name, never)
+    # An approved batch that fits is admitted with none of them asked.
+    plan = "d" * 64
+    expires = stamp(datetime.now(UTC), 1800)
+    path = batch_file(tmp_path, plan, [1, 2], expires)
+    found = admission.submit(request(signed, planned(2, plan), batch=str(path)), CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 2
+    assert [r.approval_expires for r in stored()] == [expires, expires]
     found = admission.submit(request(signed, kf.calls(5)), CLIENT, service)
     assert found["refused"] == [] and len(found["admitted"]) == 5
     # A call the gate would refuse (a target outside the scope) is still admitted: run.execute keeps that check.
@@ -820,3 +833,206 @@ def test_an_engagement_with_no_evidence_key_is_refused_no_evidence_key(service, 
     assert records.migrate_command(kf.ENGAGEMENT) in found["refused"][0]["reason"]
     # knightd never makes a key: the chain names none.
     assert keystore.KEY not in {e["kind"] for e in audit.entries(kf.ENGAGEMENT)}
+
+
+# --- Approved calls that cannot start before their approvals expire -------------
+# Each failed before its change, as admission read no approval's expiry and admitted every such submission. A batch
+# approval here is written unsigned: admission reads only its plan, its ranks and its expiry, and verifies nothing,
+# which the pump and run.execute do when the call runs.
+
+SLOW = 300
+
+
+def stamp(now: datetime, seconds: float) -> str:
+    return (now + timedelta(seconds=seconds)).strftime(approval.STAMP)
+
+
+def batch_file(folder: Path, plan: str, ranks: list[int], expires: Any, name: str = "batch.json") -> Path:
+    path = folder / name
+    path.write_text(json.dumps({"format": batch.FORMAT, "engagement": kf.ENGAGEMENT, "run_id": "r1", "plan_sha256": plan,
+                                "plan_entry": 1, "items": [{"rank": r} for r in ranks], "signed_by": "operator",
+                                "expires": expires, "nonce": "n-batch"}), encoding="utf-8")
+    return path
+
+
+def planned(count: int, plan: str) -> list[dict[str, Any]]:
+    """`count` calls of plan `plan`, ranked 1 to `count`, each on a target of its own (for `count` up to 7), of a tool
+    with no profile, which costs the default timeout."""
+    return [{**call, "plan_sha256": plan, "tool": "nosuchtool"} for call in kf.calls(count)]
+
+
+def approved(target: str, expires: Any, nonce: str) -> dict[str, Any]:
+    """An unranked call of SLOW seconds carrying its own approval, which expires at `expires`."""
+    return {"engagement": kf.ENGAGEMENT, "run_id": "r1", "lane": "scout", "tool": "nosuchtool", "target": target,
+            "approval": {"nonce": nonce, "expires": expires}}
+
+
+def scope_for(folder: Path, engagement: str) -> tuple[Path, Path]:
+    """The lab scope rewritten for `engagement`, signed with a throwaway key made in `folder`, with its evidence key."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "lab.yaml"
+    path.write_text(kf.EXAMPLE.read_text(encoding="utf-8").replace(kf.ENGAGEMENT, engagement), encoding="utf-8")
+    private, public = folder / "op.key", folder / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    kf.evidence_key(path, public)
+    return path, public
+
+
+@pytest.fixture
+def slow(monkeypatch):
+    monkeypatch.setattr(admission.profile, "DEFAULT_TIMEOUT_SECONDS", SLOW)
+
+
+@pytest.mark.usefixtures("slow")
+def test_approval_infeasible_names_the_wave(service, signed, tmp_path):
+    """Map row 2.3/6. A batch approval ends in 10 minutes and one worker runs five ranks on five targets, each of 300
+    seconds: rank 1 may start now and rank 2 after 300 seconds, both with more than the 60-second margin left, and
+    rank 3 after 600, with none. The submission is refused whole, naming ranks 1 to 2 as the wave to sign now."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    plan = "b" * 64
+    expires = stamp(now, 600)
+    path = batch_file(tmp_path, plan, [1, 2, 3, 4, 5], expires)
+    calls = planned(5, plan)
+    found = admission.submit(request(signed, calls, batch=str(path), workers=1, per_target=1), CLIENT, service, now=now)
+    assert codes(found) == ["approval_infeasible"] and found["admitted"] == [] and found["sub_id"] is None
+    refusal = found["refused"][0]
+    assert refusal["index"] == 2
+    reason = refusal["reason"]
+    assert f"call 2 (rank 3) may start as late as {expires}" in reason and f"expires at {expires}" in reason
+    assert "sign ranks 1 to 2 now with knight approve --plan and --ranks 1,2, and the rest later" in reason
+    assert stored() == []
+    refuses = [d for d in sched() if d["op"] == "refuse"]
+    assert [(d["reason"], d["count"]) for d in refuses] == [("approval_infeasible", 5)] and len(sched()) == 1
+    # The wave it named fits.
+    wave = batch_file(tmp_path, plan, [1, 2], expires, "wave.json")
+    found = admission.submit(request(signed, calls[:2], batch=str(wave), workers=1, per_target=1), CLIENT, service,
+                             now=now)
+    assert found["refused"] == [] and len(found["admitted"]) == 2
+    # With per-call approvals the wave is named by index. Behind the 600 seconds now queued, call 2 may start 1,200
+    # seconds from now, when its approval ends.
+    own = [approved(f"p{n}.lab.test", stamp(now, 1200), f"n-{n}") for n in range(4)]
+    found = admission.submit(request(signed, own, workers=1, per_target=1), CLIENT, service, now=now)
+    assert codes(found) == ["approval_infeasible"] and found["refused"][0]["index"] == 2
+    assert "submit calls 0 to 1 now, and the rest once their approvals are signed again later" in \
+        found["refused"][0]["reason"]
+    assert len(stored()) == 2
+    assert admission.APPROVAL_MARGIN_SECONDS == 60
+
+
+@pytest.mark.usefixtures("slow")
+def test_a_batch_that_fits_is_admitted_and_each_row_keeps_its_expiry(service, signed, tmp_path):
+    now = datetime.now(UTC).replace(microsecond=0)
+    plan = "c" * 64
+    expires = stamp(now, 1800)
+    path = batch_file(tmp_path, plan, [1, 2, 3], expires)
+    own = stamp(now, 1500)
+    plain = {"engagement": kf.ENGAGEMENT, "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "h6.lab.test"}
+    calls = [*planned(3, plan), approved("h5.lab.test", own, "n-own"), plain]
+    found = admission.submit(request(signed, calls, batch=str(path), workers=1, per_target=1), CLIENT, service, now=now)
+    assert found["refused"] == [] and len(found["admitted"]) == 5
+    rows = {r.call_id: r for r in stored()}
+    assert [rows[i].approval_expires for i in found["admitted"]] == [expires, expires, expires, own, None]
+    assert [opened(rows[i]) for i in found["admitted"]] == calls
+
+
+@pytest.mark.usefixtures("slow")
+def test_the_bound_counts_every_unfinished_row_ahead_and_same_target_rows_by_alias(service, signed, tmp_path):
+    """Another engagement's unfinished call is work ahead of every call; only this engagement's calls on the same
+    target, by the alias the dispatcher's slot key gives, wait on its target too."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    other = scope_for(tmp_path / "other", "lab-002")
+    theirs = [{**kf.calls(1, engagement="lab-002")[0], "tool": "nosuchtool", "target": "h1.lab.test"}]
+    first = admission.submit(request(other, theirs), CLIENT, service, now=now)["admitted"]
+    mine = [{**kf.calls(1)[0], "tool": "nosuchtool", "target": "h1.lab.test"}]
+    first += admission.submit(request(signed, mine), CLIENT, service, now=now)["admitted"]
+    assert len(first) == 2
+    # 600 seconds ahead over two workers, and this engagement's 300 on h1 over one slot a target: the call on
+    # H1.lab.test. (h1 by its slot key) may start 600 seconds from now, past its approval's 500. Without the same
+    # target term it would start at 300 and fit; with the other engagement's call on h1 counted as the same target, at
+    # 900.
+    found = admission.submit(request(signed, [approved("H1.lab.test.", stamp(now, 500), "n-h1")], workers=2,
+                                     per_target=1), CLIENT, service, now=now)
+    assert codes(found) == ["approval_infeasible"]
+    assert f"may start as late as {stamp(now, 600)}" in found["refused"][0]["reason"]
+    # On h5, only the work ahead counts: 300 seconds, then the margin, so an approval ending 359 seconds from now is
+    # refused and one ending 360 seconds from now is admitted. Without the other engagement's call it would be 150.
+    found = admission.submit(request(signed, [approved("h5.lab.test", stamp(now, 359), "n-h5")], workers=2,
+                                     per_target=1), CLIENT, service, now=now)
+    assert codes(found) == ["approval_infeasible"]
+    assert f"may start as late as {stamp(now, 300)}" in found["refused"][0]["reason"]
+    found = admission.submit(request(signed, [approved("h5.lab.test", stamp(now, 360), "n-h5")], workers=2,
+                                     per_target=1), CLIENT, service, now=now)
+    assert found["refused"] == [] and len(found["admitted"]) == 1
+    # A finished call is no longer ahead: with the two first calls done, the call on h1 waits only for the one on h5.
+    for call_id in first:
+        assert service.lease(call_id) and service.finish(call_id, Done())
+    found = admission.submit(request(signed, [approved("h1.lab.test", stamp(now, 500), "n-h1")], workers=2,
+                                     per_target=1), CLIENT, service, now=now)
+    assert found["refused"] == [] and len(found["admitted"]) == 1
+
+
+@pytest.mark.usefixtures("slow")
+def test_a_call_with_no_approval_is_never_refused_infeasible(service, signed, tmp_path):
+    now = datetime.now(UTC).replace(microsecond=0)
+    assert len(admission.submit(request(signed, kf.calls(50)), CLIENT, service, now=now)["admitted"]) == 50
+    plan = "e" * 64
+    path = batch_file(tmp_path, plan, [1], stamp(now, 120))
+    # 90,000 seconds of nmap are ahead, and none of these calls has an expiry to miss: no approval, an approval that
+    # states none, a rank the batch does not list, and a call of another plan.
+    unlisted = planned(2, plan)[1]
+    elsewhere = {**planned(1, "f" * 64)[0], "target": "h3.lab.test"}
+    bare = {**kf.calls(1)[0], "approval": {"nonce": "n-bare"}}
+    calls = [*kf.calls(3), bare, unlisted, elsewhere]
+    found = admission.submit(request(signed, calls, batch=str(path), workers=1, per_target=1), CLIENT, service, now=now)
+    assert found["refused"] == [] and len(found["admitted"]) == 6
+    rows = {r.call_id: r for r in stored()}
+    assert {rows[i].approval_expires for i in found["admitted"]} == {None}
+    # A batch path with nothing there names no expiry either; the pump refuses it when it reads it.
+    found = admission.submit(request(signed, planned(1, plan), batch=str(tmp_path / "gone.json")), CLIENT, service,
+                             now=now)
+    assert found["refused"] == [] and len(found["admitted"]) == 1
+    assert [d["op"] for d in sched()] == ["admit", "admit", "admit"]
+
+
+@pytest.mark.parametrize("expires", ["soon", "2026-1-05T00:00:00Z", "2026-02-30T00:00:00Z", "2026-11-04 10:00:00Z",
+                                     12345, None])
+def test_an_approval_whose_expiry_cannot_be_read_is_refused_infeasible(service, signed, tmp_path, expires):
+    now = datetime.now(UTC).replace(microsecond=0)
+    calls = [kf.calls(1)[0], approved("h5.lab.test", expires, "n-bad")]
+    found = admission.submit(request(signed, calls), CLIENT, service, now=now)
+    assert codes(found) == ["approval_infeasible"] and found["refused"][0]["index"] == 1
+    assert "call 1" in found["refused"][0]["reason"] and "YYYY-MM-DDTHH:MM:SSZ" in found["refused"][0]["reason"]
+    # A batch whose expiry does not read refuses the first call that names it.
+    plan = "a" * 64
+    path = batch_file(tmp_path, plan, [1, 2], expires)
+    found = admission.submit(request(signed, [kf.calls(1)[0], *planned(2, plan)], batch=str(path)), CLIENT, service,
+                             now=now)
+    assert codes(found) == ["approval_infeasible"] and found["refused"][0]["index"] == 1
+    assert stored() == []
+    assert [(d["op"], d["reason"]) for d in sched()] == [("refuse", "approval_infeasible")] * 2
+
+
+T0 = datetime(2026, 11, 4, 12, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(("calls", "queued", "workers", "slots", "per_target", "seconds"), [
+    # Nothing ahead: the first call starts now, and each later one waits for those before it.
+    ([("a", 300), ("b", 300), ("c", 300)], [], 1, 8, 1, [0, 300, 600]),
+    # Two workers share the work before each call.
+    ([("a", 300), ("b", 300), ("c", 300)], [], 2, 8, 1, [0, 150, 300]),
+    # The configured slots bound the workers.
+    ([("a", 300), ("b", 300), ("c", 300)], [], 4, 2, 1, [0, 150, 300]),
+    # A call on the same target waits for the earlier ones on it too, over the slots a target has.
+    ([("a", 300), ("a", 300), ("a", 300)], [], 2, 8, 1, [0, 450, 900]),
+    ([("a", 300), ("a", 300), ("a", 300)], [], 2, 8, 2, [0, 300, 600]),
+    # Every unfinished row is ahead; only the engagement's own rows with the alias wait on the target as well.
+    ([("a", 100)], [("eng", "a", 600), ("other", "a", 600), ("eng", None, 600), ("eng", "b", 600)], 2, 8, 1, [1800]),
+    ([("a", 100), ("b", 100)], [("eng", "b", 1000)], 1, 8, 1, [1000, 2100]),
+    ([], [("eng", "a", 600)], 1, 8, 1, []),
+])
+def test_latest_starts_is_a_pure_bound(calls, queued, workers, slots, per_target, seconds):
+    found = admission.latest_starts(T0, calls, queued, "eng", workers, slots, per_target)
+    assert found == [T0 + timedelta(seconds=s) for s in seconds]
+    # The same question gets the same answer: nothing but its arguments is read.
+    assert admission.latest_starts(T0, calls, queued, "eng", workers, slots, per_target) == found

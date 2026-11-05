@@ -42,6 +42,15 @@
    (records.queue_dedup), so queue.db holds no call document, target or subject in plaintext. The submission
    carries the count of ranks admission ignored (`ranks_ignored`), which the commit service cannot read from a
    sealed document.
+10. The approvals' expiries (`approval_infeasible`). A call's expiry is its own approval's `expires`; else, when the
+    submission names a batch approval and the call names that batch's plan and a rank it lists (`decision.plan_ref`,
+    `batch.load`), the batch's `expires`; else it has none. One that is not written as `approval.STAMP` writes a time
+    is refused, naming the call. When any call has an expiry, `latest_starts` bounds when each call may start, behind
+    every unfinished row (`CommitService.unfinished_costs`) and over `[scheduler] slots` (`sched.configured_slots`), and
+    a call fits when its latest start plus `APPROVAL_MARGIN_SECONDS` is no later than its expiry. A submission with a
+    call that does not fit is refused whole, naming that expiry, the first call in the scheduler's order that misses
+    and the wave that fits: the longest run of fitting calls from the first approved one, by rank for a batch and by
+    index for calls with their own approvals. Each row keeps its call's expiry (`approval_expires`).
 
 The cap is `QUEUE_CAP`, which `knight.toml` `[queue] cap` sets to a whole number from 1 to `QUEUE_CAP_MAX`; an unknown
 key or a value out of range refuses every submission (`config_invalid`), naming the file, as `daemons.context_name`
@@ -55,7 +64,8 @@ call's tool profile, read as `estimate.py` reads it, or `profile.DEFAULT_TIMEOUT
 load; a lookup in the OSINT lane costs `OSINT_SECONDS`.
 
 Admission never asks the gate, spends a nonce, takes a claim or looks a name up: `run.execute` and `osint.execute`
-keep every check of their own for when the call runs. It writes nothing itself. An admitted submission's rows and its
+keep every check of their own for when the call runs. Of an approval it reads only the expiry the document states,
+and it never verifies one, expands a batch or opens the nonce ledger. It writes nothing itself. An admitted submission's rows and its
 `sched` admit entry go through the commit service, and so does the one `sched` refuse entry of a refused submission.
 A refusal is recorded only in a chain the submission's scope verified for, and never in a closed engagement's: a
 request whose scope does not verify could name any engagement. The answer is
@@ -72,11 +82,13 @@ import secrets
 import stat
 import tomllib
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePath
 from typing import Any
 
-from knight import audit, decision, dispatch, gate, keystore, osint, paths, profile, queuestore, records, run, scope
+from knight import (approval, audit, batch, decision, dispatch, gate, keystore, osint, paths, profile, queuestore, records,
+                    run, sched, scope)
 from knight.commitsvc import CommitService
 from knight.queuestore import Row, Submission
 
@@ -96,6 +108,9 @@ OSINT_SECONDS = 30
 CLASS_NOT_ALLOWED = "class_not_allowed"
 FILE_REFUSED = "file_refused"
 NO_EVIDENCE_KEY = "no_evidence_key"
+APPROVAL_INFEASIBLE = "approval_infeasible"
+# The least time a call's approval must still have left when the call starts at the latest admission bounds.
+APPROVAL_MARGIN_SECONDS = 60
 # What a call's content hash leaves out, so the same work in the same run has one dedup key whatever its rank.
 NOT_CONTENT = ("rank", "approval", "run_id")
 # The most knightd reads of a scope, its signature, its passkey signature or a public key: 256 KiB (kibibytes). The
@@ -488,7 +503,163 @@ def submit(request: Any, client: dict[str, Any], commit: CommitService, now: dat
         card = records.queue_card(engagement)
     except records.RecordError as exc:
         return check.answer([Refusal(NO_EVIDENCE_KEY, no_key_reason(engagement, exc))])
-    return admit(check, kept, engagement, cap, card)
+    expiries = feasibility(check, kept, engagement, card)
+    if isinstance(expiries, Refusal):
+        return check.answer([expiries])
+    return admit(check, kept, engagement, cap, card, expiries)
+
+
+@dataclass(frozen=True)
+class Expiry:
+    """When a call's approval ends: `stamp` as the approval writes it, `at` as a time, and the rank a batch approval
+    gives the call, or None for the call's own approval."""
+    stamp: str
+    at: datetime
+    rank: int | None = None
+
+
+def expiry_time(value: Any) -> datetime | None:
+    """`value` as a time when it is a real time written as approval.STAMP writes one, else None."""
+    if not isinstance(value, str) or not queuestore.EXPIRY.fullmatch(value):
+        return None
+    try:
+        return datetime.strptime(value, approval.STAMP).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def unreadable(n: int, what: str, value: Any) -> Refusal:
+    return Refusal(APPROVAL_INFEASIBLE, f"call {n}: {what} expires at {value!r}, which is not a time admission can "
+                   "read; an approval's expiry is written YYYY-MM-DDTHH:MM:SSZ, in UTC", n)
+
+
+def call_expiries(kept: list[dict[str, Any]], batch_path: str | None) -> list[Expiry | None] | Refusal:
+    """Each call's expiry (module docstring, step 10), or the refusal of the first call whose expiry cannot be read. A
+    batch approval that does not load gives no call an expiry: the pump refuses it when it reads it."""
+    loaded: dict[str, Any] | None = None
+    if batch_path is not None:
+        try:
+            loaded = batch.load(Path(batch_path))
+        except batch.BatchError:
+            loaded = None
+    items = loaded.get("items") if loaded is not None else None
+    listed = {i["rank"] for i in items if isinstance(i, dict) and type(i.get("rank")) is int} \
+        if isinstance(items, list) else set()
+    found: list[Expiry | None] = []
+    for n, call in enumerate(kept):
+        own = call.get("approval")
+        if own is not None:
+            # A call carrying its own approval runs under it alone: the run refuses one that also has a batch.
+            if not isinstance(own, dict) or "expires" not in own:
+                found.append(None)
+                continue
+            at = expiry_time(own["expires"])
+            if at is None:
+                return unreadable(n, "its approval", own["expires"])
+            found.append(Expiry(own["expires"], at))
+            continue
+        try:
+            ref = decision.plan_ref(call)
+        except decision.DecisionError:
+            ref = None
+        if loaded is None or ref is None or ref["sha256"] != loaded.get("plan_sha256") or ref["rank"] not in listed:
+            found.append(None)
+            continue
+        at = expiry_time(loaded.get("expires"))
+        if at is None:
+            return unreadable(n, f"the batch approval {batch_path}, which approves its rank {ref['rank']},",
+                              loaded.get("expires"))
+        found.append(Expiry(loaded["expires"], at, ref["rank"]))
+    return found
+
+
+def latest_starts(now: datetime, calls: Sequence[tuple[str | None, int]], queued: Sequence[tuple[str, str | None, int]],
+                  engagement: str, workers: int, slots: int, per_target: int) -> list[datetime]:
+    """The latest each of `calls`, each its target alias and cost in the scheduler's order, may start: `now`, plus the
+    cost of every row in `queued` and of the calls before it shared over `min(workers, slots)`, plus the cost of the
+    engagement's rows and earlier calls on its alias shared over `per_target`. Nothing but the arguments is read."""
+    width = min(workers, slots)
+    ahead = sum(cost for _, _, cost in queued)
+    same: dict[str, int] = {}
+    for named, alias, cost in queued:
+        if named == engagement and alias is not None:
+            same[alias] = same.get(alias, 0) + cost
+    earlier = 0
+    found = []
+    for alias, cost in calls:
+        on_target = same.get(alias, 0) if alias is not None else 0
+        found.append(now + timedelta(seconds=(ahead + earlier) / width + on_target / per_target))
+        earlier += cost
+        if alias is not None:
+            same[alias] = on_target + cost
+    return found
+
+
+def feasibility(check: Check, kept: list[dict[str, Any]], engagement: str,
+                card: keystore.WriterCard) -> list[str | None] | Refusal:
+    """Each call's expiry as its row keeps it, or the refusal of a submission whose approved calls cannot all start
+    before their approvals expire (module docstring, step 10)."""
+    req: dict[str, Any] = check.request
+    found = call_expiries(kept, req.get("batch"))
+    if isinstance(found, Refusal):
+        return found
+    if all(e is None for e in found):
+        return [None] * len(kept)
+    try:
+        slots = sched.configured_slots()
+    except sched.SchedError as exc:
+        return Refusal("config_invalid", str(exc))
+    operator = check.client.get("kind") == "operator"
+    # The scheduler's order: by rank for the operator, then by index.
+    order = sorted(range(len(kept)), key=lambda n: (dispatch._rank(kept[n]) if operator else dispatch.UNRANKED, n))
+    costs: dict[tuple[Any, Any, Any], int] = {}
+    starts = latest_starts(check.now, [(records.queue_alias(card, dispatch._key(kept[n])), call_cost(kept[n], costs))
+                                       for n in order], check.commit.unfinished_costs(), engagement,
+                           req.get("workers", dispatch.DEFAULT_WORKERS),
+                           slots, req.get("per_target", dispatch.DEFAULT_PER_TARGET))
+    latest = dict(zip(order, starts, strict=True))
+    margin = timedelta(seconds=APPROVAL_MARGIN_SECONDS)
+    fits = [e is None or latest[n] + margin <= e.at for n, e in enumerate(found)]
+    for n in order:
+        missed = found[n]
+        if missed is not None and not fits[n]:
+            return Refusal(APPROVAL_INFEASIBLE, infeasible_reason(n, missed, found, latest[n], fits), n)
+    return [e.stamp if e is not None else None for e in found]
+
+
+def infeasible_reason(n: int, missed: Expiry, found: list[Expiry | None], latest: datetime, fits: list[bool]) -> str:
+    """Why call `n`, whose approval ends at `missed`, cannot start in time, and the wave that can: the fitting calls
+    from the first approved one, by rank for a batch and by index for calls with their own approvals, up to the first
+    that does not fit."""
+    named = f"call {n}" if missed.rank is None else f"call {n} (rank {missed.rank})"
+    head = (f"{named} may start as late as {latest.strftime(approval.STAMP)}, and its approval expires at "
+            f"{missed.stamp}, without the {APPROVAL_MARGIN_SECONDS} seconds admission keeps between the two; ")
+    if missed.rank is not None:
+        by_rank = sorted((e.rank, m) for m, e in enumerate(found) if e is not None and e.rank is not None)
+        ranks: list[int] = []
+        for rank, m in by_rank:
+            if not fits[m]:
+                break
+            if rank not in ranks:
+                ranks.append(rank)
+        if not ranks:
+            return head + ("no rank the batch approves can start in time; sign the plan again with knight approve "
+                           "--plan once the work ahead has gone down")
+        span = f"rank {ranks[0]}" if len(ranks) == 1 else f"ranks {ranks[0]} to {ranks[-1]}"
+        return head + (f"sign {span} now with knight approve --plan and --ranks {','.join(map(str, ranks))}, and the "
+                       "rest later")
+    indexes: list[int] = []
+    for m, e in enumerate(found):
+        if e is None or e.rank is not None:
+            continue
+        if not fits[m]:
+            break
+        indexes.append(m)
+    if not indexes:
+        return head + ("no call with its own approval can start in time; sign their approvals again once the work "
+                       "ahead has gone down")
+    span = f"call {indexes[0]}" if len(indexes) == 1 else f"calls {indexes[0]} to {indexes[-1]}"
+    return head + f"submit {span} now, and the rest once their approvals are signed again later"
 
 
 def no_key_reason(engagement: str, exc: Exception) -> str:
@@ -530,9 +701,9 @@ def dedup_identity(call: dict[str, Any]) -> dict[str, Any]:
 
 
 def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int,
-          card: keystore.WriterCard) -> dict[str, Any]:
+          card: keystore.WriterCard, expiries: list[str | None]) -> dict[str, Any]:
     """Seal each call document under `card` and hand the rows to the commit service, which checks the cap again inside
-    the insert."""
+    the insert. Each row keeps its call's approval expiry from `expiries`."""
     req: dict[str, Any] = check.request
     sub_id = secrets.token_hex(16)
     profiles: dict[tuple[Any, Any, Any], int] = {}
@@ -553,7 +724,7 @@ def admit(check: Check, kept: list[dict[str, Any]], engagement: str, cap: int,
             wait_reason=queuestore.BEHIND_SUBMISSION,
             priority_class=priority_class(call, req, check.client), cost=call_cost(call, profiles),
             target_alias=records.queue_alias(card, dispatch._key(call)),
-            dedup_key=records.queue_dedup(card, dedup_identity(call))))
+            dedup_key=records.queue_dedup(card, dedup_identity(call)), approval_expires=expiries[n]))
     sub = Submission(sub_id=sub_id, engagement=engagement, run_ids=tuple(sorted({r.run_id for r in rows})),
                      scope_path=req["scope"], pub_path=req["pub"], batch_path=req.get("batch"),
                      workers=req.get("workers", dispatch.DEFAULT_WORKERS),
