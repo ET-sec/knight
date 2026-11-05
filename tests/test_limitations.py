@@ -263,12 +263,16 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
     gap, effect, closed = _row_with(rows, "The heartbeat and its loss window are fixed")
     for phrase in ("`wire.INTERVAL_SECONDS`", "`wire.LOSS_WINDOW_SECONDS`", "`HeartbeatIntervalMS`", "`LossWindowMS`", "exit 137"):
         assert phrase in effect, f"the heartbeat row does not say {phrase!r}"
-    # The wrapper's deadline is the harness host's wall clock, read on the daemon's, so a daemon clock
-    # running ahead by more than the grace less the kill's bound puts the wrapper's kill first.
+    # The wrapper's deadline is the harness host's wall clock, read on the daemon's. daemons.bounded
+    # classes the call at the harness's timeout whatever the container does after, and KILL_SECONDS
+    # bounds only the docker kill that follows, so the call reads as the tool's exit only once the daemon's clock
+    # leads by about the whole grace.
     gap, effect, closed = _row_with(rows, "The wrapper's deadline is read on the daemon's clock")
-    for phrase in ("`container.control_header`", "wall clock time from the harness host's clock", "`container.WRAPPER_GRACE_SECONDS` less `container.KILL_SECONDS`",
-                   "the wrapper's kill lands before the harness's", "exit 137", "`tool_exit`", "No check compares the two clocks"):
+    for phrase in ("`container.control_header`", "wall clock time from the harness host's clock", "`daemons.bounded`",
+                   "`container.KILL_SECONDS` only bounds the docker kill that follows", "still reads as Knight's timeout",
+                   "by more than about `container.WRAPPER_GRACE_SECONDS`", "exit 137", "`tool_exit`", "No check compares the two clocks"):
         assert phrase in effect, f"the wrapper clock row does not say {phrase!r}"
+    assert "less `container.KILL_SECONDS`" not in effect, "the wrapper clock row still puts the misread at the grace less the kill's bound"
     assert closed.startswith("Not yet scheduled")
     gap, effect, closed = _row_with(rows, "A call's cap cuts a member's cap")
     for phrase in ("`member_caps`", "`container.MIN_MEMBER`", "`wire.MAX_CAP`", "`max_output_mb`", "`tool_exit`", "memory limit"):
