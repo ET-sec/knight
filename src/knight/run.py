@@ -202,7 +202,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, evidence, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, wire
+from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, evidence, failure, findings, gate, guard, images, lab, loot, observe, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -1418,7 +1418,9 @@ def _execute(
                 if waiting:
                     extra["claim_refused"] = True
                     return refuse([waiting], failure.POLICY)
-        verdict = gate.ask({**call, **gate_class}, verified_scope, catalog=catalog_raw)
+        # A call bound to this thread (observe.bind, knightd's pump) is named in its qualify stage, its opa eval in flight.
+        with observe.stage("qualify"), observe.in_flight("opa eval"):
+            verdict = gate.ask({**call, **gate_class}, verified_scope, catalog=catalog_raw)
         if not verdict.allow:
             return refuse_gate(verdict)
         try:
@@ -1449,26 +1451,27 @@ def _execute(
         # tag's id and holds it against the manifest, raising images.NotInstalled. The resolver's image comes first,
         # then the tool's, then the guard's, so a third-party image is checked before an in-house one is built.
         try:
-            lookup = network == lab.NETWORK and not gate.is_ip_literal(target)
-            resolve_image = None
-            if lookup and lookup_prof is not prof:
-                resolve_image = box.image(lookup_prof, call["engagement"], bound=bound["resolver"]["image"])
-                if "build" not in lookup_prof.data and resolve_image != bound["resolver"]["image"]:
-                    raise images.SourceMoved(
-                        f"the resolver image {resolve_image!r} is not {bound['resolver']['image']!r}, the one the call's exec_sha256 is bound to; nothing was run"
-                    )
-            image = box.image(prof, call["engagement"], bound=bound["image"])
-            if "build" not in prof.data and image != bound["image"]:
-                raise images.SourceMoved(f"the image {image!r} is not {bound['image']!r}, the one the call's exec_sha256 is bound to; nothing was run")
-            if lookup and lookup_prof is prof:
-                resolve_image = image
-            guard_image = box.guard_image(call["engagement"], bound=bound["guard_image"])
-            # The id the daemon gives each image the call readied, asked now, before any container: the record says
-            # which images the daemon held when the call was let through, None for one it has no id for (a pinned image
-            # it has not pulled). The daemon's own word, never what ran, and nothing runs by id (GA-032).
-            image_ids = {"image_id": box.image_id(image), "guard_image_id": box.image_id(guard_image)}
-            if resolve_image:
-                image_ids["resolve_image_id"] = box.image_id(resolve_image)
+            with observe.stage("prepare"):
+                lookup = network == lab.NETWORK and not gate.is_ip_literal(target)
+                resolve_image = None
+                if lookup and lookup_prof is not prof:
+                    resolve_image = box.image(lookup_prof, call["engagement"], bound=bound["resolver"]["image"])
+                    if "build" not in lookup_prof.data and resolve_image != bound["resolver"]["image"]:
+                        raise images.SourceMoved(
+                            f"the resolver image {resolve_image!r} is not {bound['resolver']['image']!r}, the one the call's exec_sha256 is bound to; nothing was run"
+                        )
+                image = box.image(prof, call["engagement"], bound=bound["image"])
+                if "build" not in prof.data and image != bound["image"]:
+                    raise images.SourceMoved(f"the image {image!r} is not {bound['image']!r}, the one the call's exec_sha256 is bound to; nothing was run")
+                if lookup and lookup_prof is prof:
+                    resolve_image = image
+                guard_image = box.guard_image(call["engagement"], bound=bound["guard_image"])
+                # The id the daemon gives each image the call readied, asked now, before any container: the record says
+                # which images the daemon held when the call was let through, None for one it has no id for (a pinned image
+                # it has not pulled). The daemon's own word, never what ran, and nothing runs by id (GA-032).
+                image_ids = {"image_id": box.image_id(image), "guard_image_id": box.image_id(guard_image)}
+                if resolve_image:
+                    image_ids["resolve_image_id"] = box.image_id(resolve_image)
         except daemons.DaemonError as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
         except images.SourceMoved as exc:
@@ -1708,7 +1711,8 @@ def _execute(
         call["resolved_address"] = address
         # A name's owner can point it anywhere, so in letter mode, and in internal mode outside the free ranges, the address needs its owner's proof too.
         verified_scope = prover.attach_address(verified_scope, address, call.get("target"))
-        verdict = gate.ask({**call, **gate_class}, verified_scope, catalog=catalog_raw)
+        with observe.in_flight("opa eval"):
+            verdict = gate.ask({**call, **gate_class}, verified_scope, catalog=catalog_raw)
         if not verdict.allow:
             return refuse_gate(verdict)
         if family == 6 and network != lab.NETWORK:
@@ -1783,7 +1787,8 @@ def _execute(
                 return None
 
             try:
-                started = audit.append(call["engagement"], audit.CALL_STARTED, data, check=checked)
+                with observe.stage("commit"), observe.in_flight("chain lock wait"):
+                    started = audit.append(call["engagement"], audit.CALL_STARTED, data, check=checked)
             except audit.AuditError as exc:
                 # Nothing is written: refused with the chain's or the check's words, and a lock that stayed held, or an
                 # address another commit holds, carries its own class, infra_transient, which no run credential counts.
@@ -1949,7 +1954,8 @@ def _execute(
             # Which sandbox the parse runs in (sandbox.py): `seatbelt` on macOS, `none` where the parser runs in this process.
             extra["parser_sandbox"] = sandbox.backend()
             # Through the sandbox, whose parent checks every record against its parser's declared fields before anything reads it.
-            records = sandbox.parse(entry, output)
+            with observe.stage("collect"):
+                records = sandbox.parse(entry, output)
             fields = loot.FIELDS.get(entry.name)
             if fields:
                 # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);

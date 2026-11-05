@@ -34,7 +34,8 @@ import dockerinfo
 import fakebackend
 import gitrepo
 import sealed
-from knight import audit, cli, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, images, keystore, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope, supply
+from knight import audit, cli, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, images, keystore, observe, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope, supply
+from test_observe import inflight_writes
 from knight.schema import check_scope
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
@@ -2919,3 +2920,42 @@ def test_a_hold_that_lands_while_the_start_waits_for_the_chain_lock_hands_the_lo
     # The answer that handed the lookup back was asked under the chain lock, through
     # run.ask_under_lock.
     assert contended.answers == [True]
+
+
+# --- The stages of a lookup and the waits it has in flight are named ------------------
+# Each test below failed before its fix: osint.execute named no stage and no wait, so a lookup bound to knightd's worker
+# thread showed nothing in knight status.
+INFLIGHT_CALL = "0123456789abcdef" * 2
+
+
+@needs_opa
+def test_a_lookups_stages_and_waits_are_named_in_order_for_a_bound_thread_and_gone_after(signed, box, monkeypatch):
+    # Both gate asks qualify the lookup, the address lookup between them names nothing, the images are its prepare
+    # stage, the start entry waits on the chain's lock in its commit stage, the fetcher's docker run is its start
+    # (container.py) and the record of its replies its collect stage.
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    writes = inflight_writes(monkeypatch)
+    observe.bind(INFLIGHT_CALL, "lab-001")
+    try:
+        result = go(box, call(), verified(signed))
+        assert observe.read() == observe.Found([], 0)
+    finally:
+        observe.unbind()
+    assert result.status == "done", result.reasons
+    assert writes == [
+        ("qualify", None), ("qualify", "opa eval"), ("qualify", None),
+        ("qualify", None), ("qualify", "opa eval"), ("qualify", None),
+        ("prepare", None),
+        ("commit", None), ("commit", "chain lock wait"), ("commit", None),
+        ("start", None), ("start", "docker run"), ("start", None),
+        ("collect", None),
+    ]
+
+
+@needs_opa
+def test_an_unbound_lookup_writes_no_file(signed, box, monkeypatch):
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    writes = inflight_writes(monkeypatch)
+    result = go(box, call(), verified(signed))
+    assert result.status == "done", result.reasons
+    assert writes == [] and not (paths.home() / "run" / "inflight").exists()

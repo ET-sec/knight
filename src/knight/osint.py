@@ -93,7 +93,7 @@ from pathlib import Path
 from typing import Any
 
 
-from knight import anchor, audit, authorize, commit, container, credential, daemons, failure, gate, guard, images, keystore, osint_parse, parse, paths, profile, reconcile, run, supply, tools
+from knight import anchor, audit, authorize, commit, container, credential, daemons, failure, gate, guard, images, keystore, observe, osint_parse, parse, paths, profile, reconcile, run, supply, tools
 # Imported under another name: `records` below is this module's own public reader.
 from knight import records as record_store
 
@@ -864,7 +864,9 @@ def _execute(
         return refuse([f"cannot read a file Knight bundles: {exc}"], cls=failure.INFRA_FATAL)
     except (OsintError, authorize.AuthorizationError, ValueError) as exc:
         return refuse([str(exc)], cls=failure.POLICY if suffixes_read else failure.INFRA_FATAL)
-    verdict = gate.ask(call, verified_scope)
+    # A lookup bound to this thread (observe.bind, knightd's pump) is named in its qualify stage, its opa eval in flight.
+    with observe.stage("qualify"), observe.in_flight("opa eval"):
+        verdict = gate.ask(call, verified_scope)
     if not verdict.allow:
         return refuse_gate(verdict)
     # A run paused or a lane stopped since this call was handed over: nothing resolved, no wait, nothing sent.
@@ -877,7 +879,8 @@ def _execute(
         call["destination_address"] = resolver(call["destination"])
     except OsintError as exc:
         return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)
-    verdict = gate.ask(call, verified_scope)
+    with observe.stage("qualify"), observe.in_flight("opa eval"):
+        verdict = gate.ask(call, verified_scope)
     if not verdict.allow:
         # A destination address the gate refuses is the kind of refusal a poisoned answer causes, so the dispatcher counts it.
         return refuse_gate(verdict)
@@ -904,8 +907,9 @@ def _execute(
             "osint.dkim_selectors": ",".join(selectors) or ".",
             "resolved_ip": call["destination_address"],
         })
-        image = box.image(prof, call["engagement"])
-        guard_image = box.guard_image(call["engagement"])
+        with observe.stage("prepare"):
+            image = box.image(prof, call["engagement"])
+            guard_image = box.guard_image(call["engagement"])
         # After the images and before the rate wait, as run.execute asks it before its claim: a daemon that is not
         # there costs no wait, and every query from here on names the one that runs the fetcher.
         ident = box.identity()
@@ -1009,12 +1013,13 @@ def _execute(
         try:
             # Without a caller's hold the start is appended as before, with no check, so `knight osint run` reads the
             # chain under the lock no more than it did.
-            started = audit.append(call["engagement"], audit.CALL_STARTED, {
-                "call_id": call_id, "run_id": call["run_id"], "lane": LANE, "tool": call["tool"], "plan": None, "daemon": call["daemon"],
-                "address": call["destination_address"], "deadline": hard.strftime(commit.DEADLINE_FORMAT),
-                # Only under admin mode, so every other start keeps its shape (commit.py entry_data).
-                **({"anchor_admin": True, "anchor_sha256": pinned.sha256} if pinned is not None and pinned.admin else {}),
-            }, check=unheld if held is not None else None)
+            with observe.stage("commit"), observe.in_flight("chain lock wait"):
+                started = audit.append(call["engagement"], audit.CALL_STARTED, {
+                    "call_id": call_id, "run_id": call["run_id"], "lane": LANE, "tool": call["tool"], "plan": None, "daemon": call["daemon"],
+                    "address": call["destination_address"], "deadline": hard.strftime(commit.DEADLINE_FORMAT),
+                    # Only under admin mode, so every other start keeps its shape (commit.py entry_data).
+                    **({"anchor_admin": True, "anchor_sha256": pinned.sha256} if pinned is not None and pinned.admin else {}),
+                }, check=unheld if held is not None else None)
         except audit.AuditError:
             if held_under_lock:
                 return held_back()
@@ -1073,7 +1078,8 @@ def _execute(
         # A fetch that finished keeps its reply when only its guard's removal was not confirmed: every query it records
         # says so, so none of them closes the start (audit.open_starts) and the next halt dials the daemon.
         after = {"unstopped": True, "cleanup": outcome.cleanup} if outcome.cleanup else {}
-        recorded = _record(call, verified_scope, outcome.proc, result, call_id=call_id, **after)
+        with observe.stage("collect"):
+            recorded = _record(call, verified_scope, outcome.proc, result, call_id=call_id, **after)
     # A halt or a lane stop kills the lane's containers, this fetcher's among them. What it wrote before it died is
     # recorded as queries and never kept as facts, as run.execute stores a killed tool's output and parses none of it.
     killed = lane_stopped() if lane_stopped else None

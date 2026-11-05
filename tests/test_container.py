@@ -30,7 +30,8 @@ import dockerargv
 import dockercli
 import dockerinfo
 import fakebackend
-from knight import authorize, binding, container, daemons, frames, guard, images, profile, wire
+from knight import authorize, binding, container, daemons, frames, guard, images, observe, profile, wire
+from test_observe import inflight_writes
 
 REAL_RUN = subprocess.run
 REAL_WHICH = shutil.which
@@ -1716,3 +1717,48 @@ def test_an_unwrapped_call_argv_is_unchanged(monkeypatch):
     fake.answers = {"nmap.service_scan": lambda r: b"<nmaprun/>"}
     assert fake.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME).proc.stdout == b"<nmaprun/>"
     assert fake.runs[-1].header is None
+
+
+# --- The docker run a call waits on is named in flight ------------------------------
+# Each test below failed before its fix: Docker.run named nothing, so a call stuck in its tool showed no line.
+
+
+def _seen_at_the_run(monkeypatch):
+    """What the in-flight files say while the bounded reader runs, per docker run, with no guard and no Docker."""
+    seen = []
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    monkeypatch.setattr(guard, "start", lambda *a, **k: a[2])
+    monkeypatch.setattr(guard, "stop", lambda name, **_: None)
+
+    def capture(cmd, name, timeout, **_):
+        seen.append([(r["call_id"], r["stage"], r["label"]) for r in observe.read().records])
+        return subprocess.CompletedProcess(cmd, 0, b"<nmaprun/>", b"")
+
+    monkeypatch.setattr(container, "_capture", capture)
+    return seen
+
+
+def test_the_docker_run_is_named_in_flight_for_a_bound_thread_and_gone_after(monkeypatch):
+    # A tool's container is the call's start stage, with its docker run in flight; a name lookup's container is a
+    # docker run in flight and no stage, since the call has not committed yet. The file is gone once each returns.
+    seen = _seen_at_the_run(monkeypatch)
+    box = container.Docker(daemons.lanes())
+    lookup = container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed=guard.EMBEDDED_RESOLVER, guard_image="knight-guard:test", mode=container.RESOLVE)
+    observe.bind(CALL_ID, "lab-001")
+    try:
+        tool = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME)
+        assert observe.read() == observe.Found([], 0)
+        named = box.run(PROF, LOOKUP, "knight-nmap:test", lookup, name=NAME, timeout=60)
+        assert observe.read() == observe.Found([], 0)
+    finally:
+        observe.unbind()
+    assert tool.proc.returncode == 0 and named.proc.returncode == 0
+    assert seen == [[(CALL_ID, "start", "docker run")], [(CALL_ID, None, "docker run")]]
+
+
+def test_an_unbound_docker_run_writes_no_file(monkeypatch):
+    seen = _seen_at_the_run(monkeypatch)
+    writes = inflight_writes(monkeypatch)
+    outcome = container.Docker(daemons.lanes()).run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME)
+    assert outcome.proc.returncode == 0
+    assert seen == [[]] and writes == []

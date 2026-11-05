@@ -39,7 +39,8 @@ from test_binding import read_from, set_entry
 from test_images import as_subprocess_gives
 from flushes import Flushes
 from sandbox_fixtures import probes, reports
-from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox, wire
+from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox, wire
+from test_observe import inflight_writes
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -7235,3 +7236,74 @@ def test_a_hold_that_lands_while_the_commit_waits_for_the_chain_lock_hands_the_c
     _handed_back(result, fake)
     # The answer that handed the call back was asked under the chain lock, through run.ask_under_lock.
     assert contended.answers == [True]
+
+
+# --- The stages of a call and the waits it has in flight are named ---------------------
+# Each test below failed before its fix: run.execute named no stage and no wait of its own, so a call bound to
+# knightd's worker thread showed nothing in knight status outside an image inspect, a build or a DNS over HTTPS lookup.
+INFLIGHT_CALL = "0123456789abcdef" * 2
+
+
+@needs_opa
+def test_the_opa_eval_and_the_chain_lock_wait_are_named_in_flight_for_a_bound_thread_and_gone_after(verified, home, docker, monkeypatch):
+    # The gate's opa eval is the qualify stage's on the first ask; the second, the resolved address's, comes after the
+    # images and names no stage. The start entry's append waits on the chain's lock in the commit stage.
+    asked, appended = [], []
+    real_ask, real_append = run.gate.ask, run.audit.append
+
+    def ask(*a, **k):
+        asked.append([(r["stage"], r["label"]) for r in observe.read().records])
+        return real_ask(*a, **k)
+
+    def append(engagement, kind, *a, **k):
+        if kind == audit.CALL_STARTED:
+            appended.append([(r["stage"], r["label"]) for r in observe.read().records])
+        return real_append(engagement, kind, *a, **k)
+
+    monkeypatch.setattr(run.gate, "ask", ask)
+    monkeypatch.setattr(run.audit, "append", append)
+    observe.bind(INFLIGHT_CALL, "lab-001")
+    try:
+        result = run.execute(dict(SCAN), verified[0], verified[2])
+        assert observe.read() == observe.Found([], 0)
+    finally:
+        observe.unbind()
+    assert result.status == "done", result.reasons
+    assert asked == [[("qualify", "opa eval")], [(None, "opa eval")]]
+    assert appended == [[("commit", "chain lock wait")]]
+
+
+@needs_opa
+def test_the_five_stages_are_named_in_order_by_a_call_through_run_execute(verified, home, docker, monkeypatch):
+    # Every file the call wrote, in order: each stage as it opens, each command in flight inside it, and the stage
+    # put back after. The name lookup's container and the second gate ask fall between stages and name none, and so
+    # does the wait on the install lock (supply.call_hold), which comes before the call's first stage.
+    writes = inflight_writes(monkeypatch)
+    observe.bind(INFLIGHT_CALL, "lab-001")
+    try:
+        result = run.execute(dict(SCAN), verified[0], verified[2])
+    finally:
+        observe.unbind()
+    assert result.status == "done", result.reasons
+    stages = [stage for stage, _ in writes if stage is not None]
+    assert [stage for i, stage in enumerate(stages) if i == 0 or stages[i - 1] != stage] == list(observe.STAGES)
+    assert writes == [
+        (None, "waiting on the install lock"),
+        ("qualify", None), ("qualify", "opa eval"), ("qualify", None),
+        ("prepare", None),
+        (None, "docker run"),
+        (None, "opa eval"),
+        ("commit", None), ("commit", "chain lock wait"), ("commit", None),
+        ("start", None), ("start", "docker run"), ("start", None),
+        ("collect", None),
+    ]
+    assert observe.read() == observe.Found([], 0)
+
+
+@needs_opa
+def test_an_unbound_run_writes_no_file(verified, home, docker, monkeypatch):
+    # knight run --call without --detach runs the call on a thread with no call bound: nothing is named anywhere.
+    writes = inflight_writes(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert writes == [] and not (home / "run" / "inflight").exists()

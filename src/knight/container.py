@@ -86,6 +86,7 @@ audit chain.
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import re
@@ -98,7 +99,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import IO, Any, Protocol
 
-from knight import daemons, frames, guard, images, lab, parse, profile, wire
+from knight import daemons, frames, guard, images, lab, observe, parse, profile, wire
 
 MAX_OUTPUT = 64 * 1024 * 1024
 MAX_STDERR = 1024 * 1024
@@ -874,7 +875,10 @@ class Docker:
                 feed = control_feed(control_header(prof, argv, timeout, keep=keep)) if wrap else None
                 started = time.monotonic()
                 try:
-                    proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env(), cap=keep, feed=feed)
+                    # A call bound to this thread (observe.bind, knightd's pump) is named with its docker run in flight, in
+                    # its start stage unless this is a name lookup's container, which runs before the call commits.
+                    with observe.stage("start") if isolation.mode != RESOLVE else contextlib.nullcontext(), observe.in_flight("docker run"):
+                        proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env(), cap=keep, feed=feed)
                 finally:
                     if ran:
                         ran()

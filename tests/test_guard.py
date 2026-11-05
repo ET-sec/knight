@@ -15,7 +15,8 @@ import dockerargv
 import dockercli
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
-from knight import daemons, guard, images, profile
+from knight import daemons, guard, images, observe, profile
+from test_observe import inflight_writes
 
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -1510,3 +1511,60 @@ def test_a_resolve_guard_accepts_no_path_mtu_error(tmp_path):
     assert not [r for r in rules if "RELATED" in r]
     for t in ("iptables", "ip6tables"):
         assert _input(rules, t, THIRD[t], "RELATED", icmp=MTU_ERROR[t]) == "DROP"
+
+
+# --- A guard's start and drop are named in flight -----------------------------------
+# Each test below failed before its fix: a call waiting on its guard's docker run, ready probe or removal showed no line.
+CALL_ID = "0123456789abcdef" * 2
+
+
+def _seen_per_docker_command(monkeypatch):
+    """Each docker command a guard runs, with what the in-flight files say while it runs."""
+    seen = []
+    real = guard._docker
+
+    def spy(argv, env, what, command, *rest):
+        seen.append((command, [(r["call_id"], r["stage"], r["label"]) for r in observe.read().records]))
+        return real(argv, env, what, command, *rest)
+
+    monkeypatch.setattr(guard, "_docker", spy)
+    return seen
+
+
+def test_the_guard_start_and_drop_are_named_in_flight_for_a_bound_thread_and_gone_after(fake, monkeypatch):
+    fake()
+    seen = _seen_per_docker_command(monkeypatch)
+    observe.bind(CALL_ID, "lab-001")
+    try:
+        assert guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes()) == "g"
+        assert observe.read() == observe.Found([], 0)
+        guard.stop("g", daemon=daemons.lanes())
+        assert observe.read() == observe.Found([], 0)
+    finally:
+        observe.unbind()
+    started, dropped = [(CALL_ID, None, "guard start")], [(CALL_ID, None, "guard drop")]
+    assert seen == [("docker run", started), ("docker exec", started), ("docker rm", dropped)]
+
+
+def test_a_guard_that_never_reports_ready_is_named_starting_then_dropping_and_the_file_is_gone(fake, monkeypatch):
+    fake(ready=False)
+    seen = _seen_per_docker_command(monkeypatch)
+    observe.bind(CALL_ID, "lab-001")
+    try:
+        with pytest.raises(guard.GuardError, match="did not report ready"):
+            guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", daemon=daemons.lanes())
+        assert observe.read() == observe.Found([], 0)
+    finally:
+        observe.unbind()
+    *starting, removing = seen
+    assert starting[0][0] == "docker run" and {command for command, _ in starting} <= {"docker run", "docker exec", "docker inspect"}
+    assert {tuple(found) for _, found in starting} == {((CALL_ID, None, "guard start"),)}
+    assert removing == ("docker rm", [(CALL_ID, None, "guard drop")])
+
+
+def test_an_unbound_guard_start_and_drop_write_no_file(fake, monkeypatch):
+    fake()
+    writes = inflight_writes(monkeypatch)
+    guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes())
+    guard.stop("g", daemon=daemons.lanes())
+    assert writes == []

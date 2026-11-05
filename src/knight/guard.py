@@ -94,7 +94,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from knight import daemons, images, parse
+from knight import daemons, images, observe, parse
 
 LAB_NETWORK = "knight-lab"
 EGRESS_NETWORK = "knight-egress"
@@ -289,10 +289,12 @@ def start(
     )
     seconds = limit(START_SECONDS)
     try:
-        proc = _docker(argv, env, "egress guard did not start", "docker run", seconds)
-        if proc.returncode != 0:
-            raise GuardError(f"egress guard did not start: {proc.stderr.strip()}")
-        _ready(name, daemon=daemon, env=env, limit=limit)
+        # A call bound to this thread (observe.bind, knightd's pump) is named with its guard start in flight.
+        with observe.in_flight("guard start"):
+            proc = _docker(argv, env, "egress guard did not start", "docker run", seconds)
+            if proc.returncode != 0:
+                raise GuardError(f"egress guard did not start: {proc.stderr.strip()}")
+            _ready(name, daemon=daemon, env=env, limit=limit)
     except Exception:
         # A guard whose docker run timed out or failed may still have been created and started by the daemon, and
         # one that never said ready, or whose call's budget ran out while it came up, may still run: each stands open
@@ -373,7 +375,8 @@ def stop(name: str, *, daemon: daemons.Daemon) -> None:
     """
     what = f"egress guard {name} may not have been removed"
     try:
-        code = _docker(daemon.argv("rm", "-f", name), daemon.env(), what, "docker rm").returncode
+        with observe.in_flight("guard drop"):
+            code = _docker(daemon.argv("rm", "-f", name), daemon.env(), what, "docker rm").returncode
     except GuardError as exc:
         failed = exc
     else:
