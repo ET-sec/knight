@@ -860,7 +860,8 @@ def _personal_fields(fd: int | None) -> dict[str, Any]:
     """The phone callback's personal fields (callback.PERSONAL), never from the command line, where shell history and
     process listings would keep them: one JSON object holding exactly those keys read from file descriptor `fd`, which
     is then closed, or, with no descriptor and a terminal on standard input, asked for one by one. Refused otherwise.
-    Nothing here says a value back, so no refusal repeats one."""
+    The terminal reads each answer with getpass, echo off, so the question shows and no answer reaches standard output,
+    standard error, scrollback or a session log. Nothing here says a value back, so no refusal repeats one."""
     names = ", ".join(callback.PERSONAL)
     if fd is None:
         if not sys.stdin.isatty():
@@ -869,7 +870,7 @@ def _personal_fields(fd: int | None) -> dict[str, Any]:
                                          f"give them as one JSON object on --fields-fd N, holding exactly {names}, or run this command on a terminal, "
                                          "which asks for each")
         try:
-            return {name: input(question) for name, question in _PERSONAL_QUESTIONS}
+            return {name: getpass.getpass(question) for name, question in _PERSONAL_QUESTIONS}
         except EOFError:
             raise callback.CallbackError("the terminal closed before every personal field was given; nothing was recorded") from None
     try:

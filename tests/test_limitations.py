@@ -560,6 +560,20 @@ def test_a_re_signed_scope_leaves_no_running_proof_unchecked() -> None:
     assert "def test_a_re_signed_scope_whose_running_proof_still_holds_keeps_the_run_going(" in test
 
 
+def test_the_callback_row_says_the_terminal_never_echoes_the_personal_answers() -> None:
+    """The terminal echoed each personal answer, so it stood in scrollback and any
+    session log. The callback data row says each answer is now read with echo off, and the behavior is
+    tests/test_callback.py test_the_terminal_never_echoes_the_personal_answers. Failed before: the row said nothing
+    of what the terminal shows."""
+    gap, effect, closed = _row_with(_gap_rows(), "officer's name")
+    said = ("On a terminal it shows each question and reads the answer with echo off, so no answer reaches the screen, standard output, "
+            "standard error, scrollback or a session log")
+    assert said in effect, "the callback data row does not say the terminal never echoes an answer"
+    assert "the terminal keeps" not in effect
+    test = (ROOT / "tests" / "test_callback.py").read_text()
+    assert "def test_the_terminal_never_echoes_the_personal_answers(" in test
+
+
 def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
     """What exists today names knightd and its four commands, a section says how they behave,
     and a Known gaps row says each thing the pull request leaves open. The closed rows are gone,

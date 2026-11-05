@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import getpass
 import hashlib
 import io
 import json
@@ -759,6 +760,33 @@ class _Terminal(io.StringIO):
         return True
 
 
+class _EchoingTerminal(_Terminal):
+    """A terminal in its usual echo mode: each line read from it is shown on the screen, here standard output and
+    standard error, as scrollback and a session log keep it."""
+
+    def readline(self, size: int | None = -1) -> str:
+        line = super().readline(size)
+        sys.stdout.write(line)
+        sys.stderr.write(line)
+        return line
+
+
+def _typed(monkeypatch, answers: list[str]) -> list[str]:
+    """getpass.getpass as the terminal gives it, echo off: each question is taken, answered from `answers` in turn,
+    and EOFError when they run out, as getpass raises on a terminal closed early. Returns the questions asked."""
+    asked: list[str] = []
+    left = list(answers)
+
+    def ask(prompt: str = "Password: ", stream=None) -> str:
+        asked.append(prompt)
+        if not left:
+            raise EOFError
+        return left.pop(0)
+
+    monkeypatch.setattr(getpass, "getpass", ask)
+    return asked
+
+
 def test_the_personal_fields_are_asked_on_a_terminal(tmp_path, capsys, monkeypatch):
     path, key, pub = signed(tmp_path, letter())
     verified = scope.verify(path, pub)
@@ -766,19 +794,43 @@ def test_the_personal_fields_are_asked_on_a_terminal(tmp_path, capsys, monkeypat
     at = argv.index("--fields-fd")
     os.close(int(argv[at + 1]))
     del argv[at:at + 2]
-    monkeypatch.setattr(sys, "stdin", _Terminal("".join(f"{FIELDS[name]}\n" for name in PERSONAL)))
+    monkeypatch.setattr(sys, "stdin", _Terminal(""))
+    asked = _typed(monkeypatch, [FIELDS[name] for name in PERSONAL])
     assert cli.main(argv) == 0
-    out = capsys.readouterr().out
-    assert "Who confirmed it (the name of the person at the client who answered): " in out
+    capsys.readouterr()
+    assert asked[0] == "Who confirmed it (the name of the person at the client who answered): " and len(asked) == len(PERSONAL)
     (entry,) = _recorded()
     body = records.open("eng-1").callback_detail(entry["data"])
     assert {name: body[name] for name in PERSONAL} == {name: FIELDS[name] for name in PERSONAL}
     assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is True
     # A terminal that ends before every question is answered records nothing.
-    monkeypatch.setattr(sys, "stdin", _Terminal(f"{FIELDS['confirmed_by']}\n"))
+    _typed(monkeypatch, [FIELDS["confirmed_by"]])
     assert cli.main(argv) == 2
     assert "the terminal closed before every personal field was given; nothing was recorded" in capsys.readouterr().err
     assert len(_recorded()) == 1
+
+
+def test_the_terminal_never_echoes_the_personal_answers(tmp_path, capsys, monkeypatch):
+    # The terminal read each answer with input(), which a terminal echoes, so who
+    # confirmed, their title, who called and the number stood in scrollback and any session log. Each answer is now
+    # read with getpass.getpass, which shows the question and turns echo off. Failed before: getpass was never asked,
+    # and the echoing terminal below put every answer on standard output and standard error.
+    path, key, pub = signed(tmp_path, letter())
+    argv = _callback_argv(path, key, pub)
+    at = argv.index("--fields-fd")
+    os.close(int(argv[at + 1]))
+    del argv[at:at + 2]
+    monkeypatch.setattr(sys, "stdin", _EchoingTerminal("".join(f"{FIELDS[name]}\n" for name in PERSONAL)))
+    asked = _typed(monkeypatch, [FIELDS[name] for name in PERSONAL])
+    code = cli.main(argv)
+    out, err = capsys.readouterr()
+    for name in PERSONAL:
+        assert FIELDS[name] not in out and FIELDS[name] not in err, name
+    assert asked == [question for _, question in cli._PERSONAL_QUESTIONS]
+    assert code == 0
+    (entry,) = _recorded()
+    body = records.open("eng-1").callback_detail(entry["data"])
+    assert {name: body[name] for name in PERSONAL} == {name: FIELDS[name] for name in PERSONAL}
 
 
 def test_without_a_descriptor_or_a_terminal_the_callback_is_refused(tmp_path, capsys, monkeypatch):
