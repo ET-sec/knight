@@ -220,3 +220,23 @@ def test_the_local_command_stops_on_a_semgrepignore_as_ci_does():
     assert local != SEMGREPIGNORE_GUARD
     lines = [line for line in text.splitlines() if line.startswith("semgrep --test ")]
     assert len(lines) == 1 and f"&& {{ {local}; }} && semgrep scan " in lines[0], lines
+
+
+def test_the_local_command_runs_ci_s_semgrep_lines():
+    # Failed before its fix: only the guard was pinned, so a local line without --disable-nosem passed.
+    # The local command is the policy step's four lines joined by &&, with only the binaries and the JSON path swapped
+    # and the guard grouped, ending false for exit 1.
+    ci = [line.strip() for line in scan_step()]
+    assert len(ci) == 4 and ci[1] == SEMGREPIGNORE_GUARD, ci
+    swap = [(f"{SEMGREP_IN_CI} ", "semgrep "), ('"$RUNNER_TEMP/semgrep.json"', "/tmp/semgrep.json"),
+            ("python scripts/", "python3 scripts/")]
+    local = []
+    for line in ci:
+        for old, new in swap:
+            line = line.replace(old, new)
+        local.append(line)
+    local[1] = "{ " + local[1].replace("exit 1; }", "false; }") + "; }"
+    assert not any("RUNNER_TEMP" in line for line in local), local
+    lines = [line for line in (REPO / "CONTRIBUTING.md").read_text(encoding="utf-8").splitlines()
+             if line.startswith("semgrep --test ")]
+    assert lines == [" && ".join(local)]
