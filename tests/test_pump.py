@@ -2596,8 +2596,9 @@ def test_a_document_that_does_not_open_with_the_card_in_place_holds_the_engageme
 
 
 def approved(target: str, expires: datetime, nonce: str) -> dict[str, Any]:
-    """An unranked call carrying its own approval, unsigned, which expires at `expires`: admission reads only the
-    expiry, and the stubbed run.execute verifies nothing."""
+    """An unranked call carrying its own approval, unsigned, which expires at `expires`: admission reads the expiry,
+    the nonce of a call's own approval for its dedup key, and a batch's plan hash and ranks, and verifies none of them,
+    and the stubbed run.execute verifies nothing."""
     return {**call(target), "approval": {"nonce": nonce, "expires": expires.strftime(approval.STAMP)}}
 
 

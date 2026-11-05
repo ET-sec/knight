@@ -299,8 +299,9 @@ def test_admission_never_asks_the_gate(service, signed, monkeypatch, tmp_path):
     def never(*args, **kwargs):
         raise AssertionError("admission reached the gate, a call, the dispatcher, a signature check or the ledger")
 
-    # Admission reads an approval's expiry and nothing else of it, so it never
-    # verifies an approval, expands a batch or opens the nonce ledger.
+    # Admission reads the expiry, the nonce of a call's own approval for its dedup
+    # key, and a batch's plan hash and ranks, and verifies none of them, so it never verifies an approval, expands a
+    # batch or opens the nonce ledger.
     for module, name in ((gate, "ask"), (run, "execute"), (osint, "execute"), (dispatch, "execute_many"),
                          (approval, "verify"), (batch, "expand"), (approval, "Ledger")):
         monkeypatch.setattr(module, name, never)
