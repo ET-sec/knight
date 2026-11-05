@@ -1113,6 +1113,10 @@ def test_limitations_says_what_approval_feasibility_leaves_open() -> None:
     for phrase in ("P3 calls sent later", "9<!--fact:sched_p3_quantum--> of every 10 shares", "a waiting P4 call",
                    "deficit round robin (DRR)", "withdrawn `approval_expired`"):
         assert phrase in effect, phrase
+    # An earlier submission's smaller --per-target on the same target is named too.
+    for phrase in ("the new submission's own `--per-target`", "smallest `per_target` among its waiting and running calls",
+                   "an earlier submission with a smaller `--per-target` on the same target"):
+        assert phrase in effect, phrase
     assert "Slice 3.8" in closed and "forward simulation" in closed
     gap, effect, closed = _row_with(rows, "A call whose approval lapses after it is taken is refused at its commit and counted")
     for phrase in ("`approval.verify`", "class `policy`", "`failure.counted`", "60<!--fact:approval_margin_seconds-->"):
