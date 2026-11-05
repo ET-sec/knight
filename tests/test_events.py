@@ -316,3 +316,21 @@ def test_an_event_is_one_line_of_json_that_reads_back_the_same():
     # encode validates first, so a refused event never becomes a line.
     with pytest.raises(events.EventError):
         events.encode(_event(data={"host": CANARY}))
+
+
+def test_an_error_kind_refuses_a_null_reason_code_or_failure_class():
+    """Failed before its change: a registered kind's data key took null whatever the key, so an
+    error event could carry no reason code or no failure class and still validate. An error kind's data now holds
+    every key it names with a value; a null is refused for each key of each error kind, and a notice still takes
+    one."""
+    kinds = [row for row in events.KINDS.values() if row.category == "error"]
+    assert sorted(row.name for row in kinds) == ["engagement_held", "pump_stopped"]
+    for row in kinds:
+        assert set(row.data) == {"reason_code", "failure_class"}
+        good = {"reason_code": "sched_unwritten" if row.name == "engagement_held" else "os_error",
+                "failure_class": "infra_fatal"}
+        events.make(row.name, "error", row.severities[0], None, None, good)
+        for key in row.data:
+            with pytest.raises(events.EventError, match=key):
+                events.make(row.name, "error", row.severities[0], None, None, {**good, key: None})
+    events.make("run_started", "notice", events.INFORMATIONAL, "eng-1", None, {"calls": None})

@@ -22,8 +22,9 @@ not apply:
 - `knight_version`: the version of Knight that wrote it.
 - `data`: a flat object of at most `MAX_DATA_KEYS` keys, each a lowercase name, each value a bool, an integer no
   larger in size than 2**53, a finite float or null, or a string its kind allows: one of a closed list (`Enum`) or
-  one of the fixed forms of `PATTERNS`, a call id, a hash, a lowercase name or a tool's name. No free text is taken,
-  so no payload, target, tool argument, receiver address or secret can enter an event.
+  one of the fixed forms of `PATTERNS`, a call id, a hash, a lowercase name or a tool's name. An `error` event's
+  data holds no null. No free text is taken, so no payload, target, tool argument, receiver address or secret can
+  enter an event.
 
 Each kind is one row of `TABLE`, the one literal table of kinds, registered into `KINDS` as this module loads
 (`register`): its name, its one category, the severities it is emitted at (the first is its default) and its data
@@ -207,13 +208,14 @@ def _fits(value: object, spec: Spec) -> bool:
     return type(value) is str and type(spec) is Pattern and spec.form.fullmatch(value) is not None
 
 
-def _kind_data(data: object, spec: Mapping[str, Spec]) -> None:
+def _kind_data(data: object, spec: Mapping[str, Spec], nullable: bool = True) -> None:
+    """Hold `data` to its kind's keys; a value may be null only when `nullable`, which an error event never is."""
     if type(data) is not dict:
         raise EventError("the event's data is not an object")
     if set(data) != set(spec):
         raise EventError("the event's data does not hold exactly the keys its kind names")
     for key, value in data.items():
-        if value is not None and not _fits(value, spec[key]):
+        if (value is not None or not nullable) and not _fits(value, spec[key]):
             raise EventError(f"the event's data key {key} does not hold what its kind allows")
 
 
@@ -293,7 +295,8 @@ def validate(event: object, kinds: Mapping[str, Kind] | None = None) -> None:
             raise EventError("the event's category is not its kind's")
         if severity not in row.severities:
             raise EventError("the event's severity is not one its kind allows")
-        _kind_data(event["data"], row.data)
+        # An error event always carries its reason code and its failure class.
+        _kind_data(event["data"], row.data, nullable=category != "error")
     if len(_dumps(event)) + 1 > MAX_BYTES:
         raise EventError(f"the event is longer than {MAX_BYTES} bytes as a line")
 

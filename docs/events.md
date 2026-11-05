@@ -15,7 +15,7 @@ An event that does not fit the schema, or a write that fails, never stops what l
 
 Every line is one JSON object with the same nine fields, each always present and `null` where it does not apply: the schema's name and version, the time in Coordinated Universal Time (UTC) as RFC 3339 with six fractional digits, the category, the severity, the kind, the engagement id, the call id, the version of Knight that wrote it, and a flat `data` object. The schema is `knight.event/1`; its number rises only when a field is removed, renamed, retyped or changes meaning, or a category or a severity changes meaning, and a new key in `data` or a new kind never raises it.
 
-The category is one of six: `audit`, what Knight did, mirrored from the chain; `finding`; `error`, with the failure class and a reason code; `alert`; `health`, that `knightd` is alive and has room; and `notice`, routine operation. No kind of `finding` or `alert` exists yet. The severity is its own field, an integer on the syslog scale of RFC 5424, 0 the most urgent to 7 debug.
+The category is one of six: `audit`, what Knight did, mirrored from the chain; `finding`; `error`, always with the failure class and a reason code, never null; `alert`; `health`, that `knightd` is alive and has room; and `notice`, routine operation. No kind of `finding` or `alert` exists yet. The severity is its own field, an integer on the syslog scale of RFC 5424, 0 the most urgent to 7 debug.
 
 The values in `data` are booleans, numbers, or strings from a closed list or a fixed form, such as a call id or a hash. No free text is taken, so no target, address, tool argument, call document, error text or secret can enter an event.
 
