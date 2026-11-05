@@ -70,7 +70,22 @@ def test_it_runs_on_pull_request_target_and_again_when_the_pull_request_is_edite
     # A pull request moved to another base branch is an edited event, and the guard must judge it against main again.
     doc = _doc()
     assert doc[True] == {"pull_request_target": {"types": ["opened", "synchronize", "reopened", "edited"]}}
-    assert sorted(map(str, doc)) == ["True", "jobs", "name", "permissions"]
+    assert sorted(map(str, doc)) == ["True", "concurrency", "jobs", "name", "permissions"]
+
+
+def test_a_newer_event_of_the_pull_request_cancels_the_guard_still_running_on_it():
+    # A guard waiting on a collider that never runs would hold a runner 360 minutes for every push. A
+    # cancelled guard leaves the required check unsatisfied, since cancelled is never success, and the newer run decides.
+    assert _doc()["concurrency"] == {"group": "workflow-guard-${{ github.event.pull_request.number }}",
+                                     "cancel-in-progress": True}
+    header = GUARD.read_text(encoding="utf-8").split("\nname:", 1)[0].replace("\n# ", " ")
+    assert "a cancelled guard leaves the workflow-guard check unsatisfied, since cancelled is never success" in header
+
+
+def test_every_step_before_the_collision_step_has_its_own_time_limit():
+    # Only the collision step may wait out the job's 360 minutes.
+    steps = _job()["steps"]
+    assert [s.get("timeout-minutes") for s in steps] == [10] * (len(steps) - 1) + [None]
 
 
 def test_its_token_reads_contents_checks_runs_pull_requests_and_statuses_and_no_job_widens_it():
@@ -89,7 +104,7 @@ def test_no_action_runs_and_every_step_is_a_shell_step():
     assert not re.search(r"^[ -]*uses:", GUARD.read_text(encoding="utf-8"), re.M)
     steps = _job()["steps"]
     for step in steps:
-        assert set(step) <= {"name", "env", "run", "if"}, step
+        assert set(step) <= {"name", "env", "run", "if", "timeout-minutes"}, step
     # The collision step runs after a failed step too, so the guard's failure is still the last check it reports.
     assert [s.get("if") for s in steps] == [None] * 5 + ["${{ !cancelled() }}"]
 

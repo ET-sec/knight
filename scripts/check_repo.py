@@ -1408,7 +1408,10 @@ GUARD_WORKFLOW = r"""# workflow-guard: main's repository checks judge a pull req
 # names no pull request, and statuses: read, to list the commit's statuses; none of them can write. It waits for a
 # colliding run to complete before it fails, so its failure is the last workflow-guard check, and the job may run for
 # 360 minutes, the most GitHub allows. It runs after a failed step too (if: !cancelled()), and then fails at once
-# unless a collider is still running.
+# unless a collider is still running. Every step before it stops after 10 minutes. A newer event of the same pull
+# request cancels a guard still running on it (concurrency, cancel-in-progress), so a collider that never completes
+# holds one runner, never one for each push; a cancelled guard leaves the workflow-guard check unsatisfied, since
+# cancelled is never success, and the newer run decides.
 #
 # zizmor does not read this file. Its dangerous-triggers audit reports every pull_request_target workflow, since one
 # usually runs a pull request's code with a token that can write; this one runs none and can write nothing. The
@@ -1429,12 +1432,17 @@ permissions:
   pull-requests: read
   statuses: read
 
+concurrency:
+  group: workflow-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   workflow-guard:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
       - name: Fetch main and the pull request's merge commit with plain git, the token on the fetch command alone
+        timeout-minutes: 10
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -1454,6 +1462,7 @@ jobs:
           done
           git checkout -q --detach refs/guard/main
       - name: The runner's python3 is the Python scripts/requirements.txt is hashed for
+        timeout-minutes: 10
         run: |
           want="$(sed -n 's/^# Hashed for Python \([0-9]*\.[0-9]*\) .*/\1/p' scripts/requirements.txt)"
           have="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
@@ -1462,13 +1471,16 @@ jobs:
             exit 1
           fi
       - name: Install PyYAML and zizmor by hash in a venv of the runner's python3
+        timeout-minutes: 10
         run: |
           python3 -m venv "$RUNNER_TEMP/guard"
           "$RUNNER_TEMP/guard/bin/pip" install --require-hashes -r scripts/requirements.txt
       - name: Main's rules on every file of the merge commit, written out as data
+        timeout-minutes: 10
         run: |
           "$RUNNER_TEMP/guard/bin/python" scripts/audit_workflows.py --commit refs/guard/pr --into "$RUNNER_TEMP/pr"
       - name: Main's zizmor, offline, on the pull request's .github without this file
+        timeout-minutes: 10
         run: |
           mkdir "$RUNNER_TEMP/zizmor-input"
           cp -R "$RUNNER_TEMP/pr/.github" "$RUNNER_TEMP/zizmor-input/.github"
