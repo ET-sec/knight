@@ -37,7 +37,7 @@ from knight import (audit, authenticator, cli, control, deadman, intake, keystor
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 from realknight import real_knight_untouched  # noqa: F401 - a fixture
 
-pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
+pytestmark = pytest.mark.usefixtures("real_knight_untouched", "threads_end_with_their_test", "short_home")
 
 ENG = kf.ENGAGEMENT
 
@@ -217,7 +217,15 @@ def test_status_reads_the_queue_with_knightd_down(signed, tmp_path, monkeypatch,
     assert not lock_held()
 
 
-def test_status_opens_no_socket(real_knight_untouched, signed, tmp_path, monkeypatch, capsys):
+def test_the_tripwire_wraps_the_modules_other_fixtures(request):
+    # Listed first in pytestmark, the tripwire is set up before the thread check and the short home and torn down
+    # after them, so knightd's close at their teardown runs under it.
+    names = request.fixturenames
+    assert "real_knight_untouched" in names
+    assert names.index("real_knight_untouched") < min(names.index("threads_end_with_their_test"), names.index("short_home"))
+
+
+def test_status_opens_no_socket(signed, tmp_path, monkeypatch, capsys):
     with kf.running() as daemon:
         assert cli.main(["pause", ENG]) == 0
         wait_for(lambda: daemon.holds.held(ENG))
