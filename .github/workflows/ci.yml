@@ -66,7 +66,7 @@ jobs:
           KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
           KNIGHT_SHARD_COUNT: "1"
         run: >-
-          python -m pytest -q -n auto
+          python -m pytest -q -n auto --dist worksteal --durations=30
           tests/injection/test_pipeline.py
           tests/injection/test_required_checks.py
           tests/live/test_ipv6_live.py
@@ -152,7 +152,7 @@ jobs:
           KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
           KNIGHT_SHARD_COUNT: "1"
         run: >-
-          python -m pytest -q -n auto
+          python -m pytest -q -n auto --dist worksteal --durations=30
           tests/injection/test_advisor_attacks.py
           tests/injection/test_advisor_exit.py
           tests/injection/test_m2_exit.py
@@ -237,7 +237,7 @@ jobs:
           KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
           KNIGHT_SHARD_COUNT: "1"
         run: >-
-          python -m pytest -q -n auto
+          python -m pytest -q -n auto --dist worksteal --durations=30
           tests/injection/test_injection.py
           tests/live/test_halt_live.py
           tests/live/test_isolation_live.py

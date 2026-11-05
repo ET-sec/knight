@@ -22,6 +22,9 @@ import tracked  # noqa: E402
 
 CI = ".github/workflows/ci.yml"
 SHARDS = ("unit-1", "unit-2", "unit-3")
+# The one way a shard runs pytest: work stealing evens out the workers, and the 30 slowest tests' times are printed for
+# balancing the shards. No other option is accepted, so a shard cannot add -k, -m, --deselect and the like.
+RUN = "python -m pytest -q -n auto --dist worksteal --durations=30"
 
 
 def _module(root):
@@ -72,17 +75,24 @@ def shards(tmp_path):
 
 
 def _files(doc, shard):
-    return _shard_step(doc["jobs"][shard])["run"].split()[6:]
+    return _shard_step(doc["jobs"][shard])["run"].split()[len(RUN.split()):]
 
 
 def _set_files(doc, shard, files):
-    _shard_step(doc["jobs"][shard])["run"] = " ".join(["python -m pytest -q -n auto", *files])
+    _shard_step(doc["jobs"][shard])["run"] = " ".join([RUN, *files])
 
 
 def test_the_real_shards_pass():
     errors: list[str] = []
     _module(REPO).check_shards(errors)
     assert errors == []
+
+
+def test_each_shard_runs_pytest_with_work_stealing_and_the_slowest_tests_timed():
+    doc = yaml.safe_load((REPO / CI).read_text())
+    assert _module(REPO).SHARD_RUN == tuple(RUN.split())
+    for shard in SHARDS:
+        assert _shard_step(doc["jobs"][shard])["run"].split()[:len(RUN.split())] == RUN.split(), shard
 
 
 def test_the_shards_are_the_policy_jobs_needs_and_split_every_module():
@@ -124,25 +134,33 @@ def test_a_listed_module_that_is_gone_is_reported(shards):
 
 
 @pytest.mark.parametrize("prefix", [
-    "python -m pytest -q -n auto -k not_slow",
-    "python -m pytest -q -n auto --deselect tests/test_x.py::test_y",
+    RUN + " -k not_slow",
+    RUN + " --deselect tests/test_x.py::test_y",
+    RUN + " -m not_slow",
+    RUN + " --maxfail=1",
     "python -m pytest -q",
-    "python -m pytest -q -n auto tests",
+    "python -m pytest -q -n auto",
+    "python -m pytest -q -n auto --dist worksteal",
+    "python -m pytest -q -n auto --durations=30",
+    "python -m pytest -q -n auto --durations=30 --dist worksteal",
+    "python -m pytest -q -n auto --dist load --durations=30",
+    "python -m pytest -q -n auto --dist=worksteal --durations=30",
+    RUN + " tests",
 ])
 def test_a_shard_that_runs_pytest_any_other_way_is_reported(shards, prefix):
     # A filter, a folder or a missing worker count would change what the shard runs while the file list still matched.
     def other(doc):
         step = _shard_step(doc["jobs"]["unit-1"])
-        step["run"] = step["run"].replace("python -m pytest -q -n auto", prefix, 1)
+        step["run"] = step["run"].replace(RUN, prefix, 1)
 
     errors = shards(other)
-    assert f"{CI}: shard unit-1 runs pytest some other way; a shard runs `python -m pytest -q -n auto` followed only by test modules" in errors
+    assert f"{CI}: shard unit-1 runs pytest some other way; a shard runs `{RUN}` followed only by test modules" in errors
 
 
 def test_a_shard_that_runs_pytest_with_no_modules_is_reported(shards):
     # pytest with no paths collects from its rootdir, every module, so the shard would rerun the whole suite.
     errors = shards(lambda doc: _set_files(doc, "unit-2", []))
-    assert f"{CI}: shard unit-2 runs pytest some other way; a shard runs `python -m pytest -q -n auto` followed only by test modules" in errors
+    assert f"{CI}: shard unit-2 runs pytest some other way; a shard runs `{RUN}` followed only by test modules" in errors
 
 
 @pytest.mark.parametrize("name", ["'{}'", '"{}"', "{}''", "{};true", "{}$IFS", "tests/x;{}", "tests/gitrepo.py"])
@@ -152,7 +170,7 @@ def test_a_module_name_with_shell_syntax_is_reported(shards, name):
         files = _files(doc, "unit-3")
         _set_files(doc, "unit-3", [name.format(files[0]), *files[1:]])
 
-    assert shards(quoted)[:1] == [f"{CI}: shard unit-3 runs pytest some other way; a shard runs `python -m pytest -q -n auto`"
+    assert shards(quoted)[:1] == [f"{CI}: shard unit-3 runs pytest some other way; a shard runs `{RUN}`"
                                   " followed only by test modules"]
 
 
@@ -162,7 +180,7 @@ def test_a_test_module_outside_tests_is_no_shard_module(shards):
     gitrepo.stage(shards.root, "scripts/test_helper.py")
     assert shards() == []
     errors = shards(lambda doc: _set_files(doc, "unit-1", [*_files(doc, "unit-1"), "scripts/test_helper.py"]))
-    assert errors[:1] == [f"{CI}: shard unit-1 runs pytest some other way; a shard runs `python -m pytest -q -n auto` followed only by test modules"]
+    assert errors[:1] == [f"{CI}: shard unit-1 runs pytest some other way; a shard runs `{RUN}` followed only by test modules"]
 
 
 def test_a_new_module_named_the_other_pytest_way_is_reported(shards):
@@ -366,7 +384,7 @@ def test_a_fourth_shard_is_named_one_of_four(shards, rename):
         unit4 = copy.deepcopy(unit3)
         files = _files(doc, "unit-3")
         _set_files(doc, "unit-3", files[:20])
-        _shard_step(unit4)["run"] = " ".join(["python -m pytest -q -n auto", *files[20:]])
+        _shard_step(unit4)["run"] = " ".join([RUN, *files[20:]])
         _shard_step(unit4)["name"] = "Python unit tests, shard 4 of 4"
         jobs = doc["jobs"]
         doc["jobs"] = {**{k: v for k, v in jobs.items() if k != "policy"}, "unit-4": unit4, "policy": jobs["policy"]}

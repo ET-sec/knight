@@ -191,7 +191,8 @@ def _summary(stdout: str) -> dict[str, int]:
     return {word: int(n) for n, word in re.findall(r"(\d+) (passed|skipped|failed|xfailed|xpassed|errors?)", last)}
 
 
-@pytest.mark.parametrize("workers", [["-n", "2"], ["-n", "0"], []], ids=["xdist-2", "xdist-0", "no-xdist"])
+@pytest.mark.parametrize("workers", [["-n", "2"], ["-n", "2", "--dist", "worksteal", "--durations=30"], ["-n", "0"], []],
+                         ids=["xdist-2", "xdist-2-worksteal", "xdist-0", "no-xdist"])
 def test_the_count_is_every_test_whose_body_ran_once(tree, workers):
     proc, written = _pytest(tree, *workers, switch=True)
     assert proc.returncode == 1, proc.stdout + proc.stderr  # test_fails fails

@@ -1072,7 +1072,9 @@ def check_lab_list(errors: list[str]) -> None:
         errors.append(f"{CI}: the lab job's live test step names {n}, which is not a tracked test module with a {livemods.LAB} marker")
 
 
-SHARD_RUN = ("python", "-m", "pytest", "-q", "-n", "auto")
+# Work stealing evens the workers out when a module runs long, and --durations=30 prints the slowest tests from the
+# runner, a second source of times for balancing the shards next to tests/shardcount.py. No other option is accepted.
+SHARD_RUN = ("python", "-m", "pytest", "-q", "-n", "auto", "--dist", "worksteal", "--durations=30")
 # A shard's module list is read by the shell, so each name is a plain path: no quote, separator or expansion.
 SHARD_MODULE = re.compile(r"tests/[A-Za-z0-9_/]+\.py")
 # Each shard publishes the count of tests it ran as its `collected` output, which its pytest step (id `pytest`) writes
