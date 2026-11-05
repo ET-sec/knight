@@ -29,7 +29,9 @@ def rule_ids() -> list[str]:
 
 
 def scan(root: Path, tmp_path: Path) -> subprocess.CompletedProcess:
-    """The policy job's scan, run in `root`, with Semgrep's settings and log kept in the test's own folder."""
+    """The rule-matching part of the policy job's scan (its size flag and JSON check are pinned by
+    test_every_policy_scan_reads_files_of_any_size_and_its_json_is_checked), run in `root`, with Semgrep's settings and
+    log kept in the test's own folder."""
     if SEMGREP is None:
         pytest.fail("CI is set and Semgrep is missing, so the policy job's scan was never tested")
     env = {**os.environ, "SEMGREP_ENABLE_VERSION_CHECK": "0",
@@ -117,3 +119,15 @@ def test_a_nosem_comment_does_not_get_a_call_past_the_scan(tmp_path, comment):
     bad = scan(root, tmp_path)
     assert bad.returncode == 1, bad.stdout + bad.stderr
     assert "knight.subprocess-shell" in bad.stdout
+
+
+def test_every_policy_scan_reads_files_of_any_size_and_its_json_is_checked():
+    # Without --max-target-bytes=0 a file over a megabyte is skipped with no error
+    # in the JSON, so the step stays green; and the scan's JSON must go through scripts/semgrep_clean.py.
+    lines = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8").splitlines()
+    scans = [i for i, line in enumerate(lines) if "semgrep/bin/semgrep\" scan" in line]
+    assert scans, "no Semgrep scan line in ci.yml"
+    for i in scans:
+        assert "--max-target-bytes=0" in lines[i].split(), lines[i]
+        assert "--json-output" in lines[i].split(), lines[i]
+        assert lines[i + 1].strip().startswith("python scripts/semgrep_clean.py "), lines[i + 1]
