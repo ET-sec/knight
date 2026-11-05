@@ -172,6 +172,7 @@ jobs:
           tests/test_authenticator.py
           tests/test_check_repo_catalog.py
           tests/test_check_repo_evidence.py
+          tests/test_check_repo_go.py
           tests/test_check_repo_home.py
           tests/test_check_repo_lab_list.py
           tests/test_check_repo_opa.py
@@ -211,6 +212,9 @@ jobs:
           tests/test_supply_toolset.py
           tests/test_tool_freshness.py
           tests/test_verifier.py
+          tests/test_wire.py
+          tests/test_wrapper_live.py
+          tests/test_wrapper_vectors.py
 
   unit-3:
     runs-on: ubuntu-latest
