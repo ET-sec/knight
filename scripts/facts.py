@@ -466,8 +466,8 @@ def run(fix: bool = False, tag: bool = False) -> list[str]:
 # GitHub merge protection doesn't change").
 GATE = "policy"
 GATE_STEP_NAME = "Every unit test shard this job needs passed, and between them they ran at least the floor of tests"
-# The floor lives in its own file so raising it after adding tests is one edit; the check then prints the gate step
-# that carries the new value, to copy into ci.yml.
+# The floor lives in its own file, read by name, and the gate step's floor line must carry the same number; after adding
+# tests both change together, and the check prints the step it expects as the reference.
 FLOOR_FILE = "scripts/ci-floor.toml"
 # The names the jobs policy needs may take. result_variable maps unit-1, unit_1 and Unit-1 to one variable, so only
 # these names keep one variable per shard, and the gate step reads each shard's result.

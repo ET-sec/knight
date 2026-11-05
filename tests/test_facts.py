@@ -358,6 +358,28 @@ def test_a_missing_or_unreadable_floor_file_is_refused(repo):
     (repo / "scripts/ci-floor.toml").unlink()
     (error,) = facts.run()
     assert error.startswith("scripts/ci-floor.toml: missing or unreadable: ")
+    # A directory where the file belongs cannot be read either, and the check names the file rather than raising.
+    (repo / "scripts/ci-floor.toml").mkdir()
+    (error,) = facts.run()
+    assert error.startswith("scripts/ci-floor.toml: missing or unreadable: ")
+
+
+def test_a_floor_of_one_is_the_lowest_accepted(repo):
+    ci = repo / ".github/workflows/ci.yml"
+    ci.write_text(GATED.replace("-ge 10 ||", "-ge 1 ||").replace("floor of 10 in", "floor of 1 in"))
+    facts.run(fix=True)
+    (repo / "scripts/ci-floor.toml").write_text("collected = 1\n")
+    assert facts.run() == []
+
+
+def test_a_floor_file_that_holds_no_floor_leaves_the_other_gate_errors_reported(repo):
+    ci = repo / ".github/workflows/ci.yml"
+    ci.write_text(GATED)
+    facts.run(fix=True)
+    ci.write_text(GATED.replace("    if: always()\n", ""))
+    (repo / "scripts/ci-floor.toml").write_text("collected = 0\n")
+    errors = facts.gate_errors(facts.load_ci())
+    assert len(errors) == 2 and "if: always()" in errors[0] and errors[1] == FLOOR_REFUSED, errors
 
 
 def test_check_repo_runs_the_facts_check():
