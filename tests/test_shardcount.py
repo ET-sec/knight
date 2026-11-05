@@ -10,6 +10,7 @@ result. Most tests here run pytest in a child process over a small tree whose co
 tests/conftest.py, so the wiring is the one CI runs.
 """
 
+import argparse
 import importlib.util
 import os
 import re
@@ -365,6 +366,22 @@ def test_the_refused_hooks_are_listed_where_the_rule_is():
     assert set(check_repo.REPORT_HOOKS) == {"pytest_pyfunc_call", "pytest_runtest_call", "pytest_runtest_protocol",
                                             "pytest_runtest_makereport", "pytest_report_teststatus"}
     assert set(re.findall(r"\bpytest_\w+", check_repo.check_test_hooks.__doc__)) == set(check_repo.REPORT_HOOKS)
+
+
+def test_check_repo_runs_the_hook_check(tmp_path, monkeypatch, capsys):
+    check_repo = _check_repo()
+    # Every other check stands down, so the one error printed is this check's.
+    for name in [n for n in vars(check_repo) if n.startswith("check_") and n != "check_test_hooks"]:
+        monkeypatch.setattr(check_repo, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(check_repo, "ROOT", tmp_path)
+    gitrepo.init(tmp_path)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "conftest.py").write_text(HOLLOWING["tests/conftest.py"])
+    gitrepo.stage(tmp_path, "tests/conftest.py")
+    assert check_repo.run(argparse.Namespace(record_renders=False, strict_freshness=False)) == 1
+    out = capsys.readouterr().out
+    assert any(line.startswith("error: tests/conftest.py:1: defines pytest_runtest_makereport") for line in out.splitlines()), out
+    assert "1 errors, 0 warnings" in out
 
 
 def test_the_repository_defines_no_hook_that_can_rewrite_a_tests_result():
