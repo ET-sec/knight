@@ -1403,9 +1403,8 @@ def test_known_gaps_names_the_observability_limits() -> None:
         assert phrase in today, phrase
     rows = _gap_rows()
     for phrase, says, owed in (
-            ("The in-flight record names two commands", ("`docker image inspect`", "`waiting on the install lock`",
-                                                          "no stage", "shows no"),
-             "pull request 2"),
+            ("The in-flight record names only the waits Knight wraps",
+             ("`docker image inspect`", "only its stage", "shows no in-flight line"), "Not yet scheduled"),
             ("The in-flight record and status are the operator's own view",
              ("volatile", "unsigned", "same user", "only mislead `knight status`", "never a decision"), "Accepted"),
             ("The dead man's switch gives no reason when the pings stop",
@@ -1418,8 +1417,8 @@ def test_known_gaps_names_the_observability_limits() -> None:
              "Accepted"),
             ("The receiver address lives only in `alerts.toml`",
              ("environment variable", "`knight.toml`", "group or other bits", "turns the switch off"), "pull request 2"),
-            ("No log file, reason-coded alert, heartbeat file, `--json` or `--watch` yet",
-             ("JSON lines log", "reason code", "heartbeat file", "`--json`", "`--watch`"), "pull requests 2 and 3")):
+            ("No reason-coded alert, `--json` or `--watch` yet",
+             ("reason code", "`--json`", "`--watch`", "[docs/events.md](docs/events.md)"), "pull requests 2 and 3")):
         gap, effect, closed = _row_with(rows, phrase)
         for part in says:
             assert part in effect, (phrase, part)
@@ -1736,3 +1735,89 @@ def test_known_gaps_names_a_run_of_ci_by_hand_on_a_pull_requests_branch(monkeypa
     dispatched = {"id": 9001, "path": ".github/workflows/ci.yml", "event": "workflow_dispatch",
                   "pull_requests": [{"number": 7, "base": {"ref": "main"}}]}
     assert guard._legitimate("policy", dispatched, 5002, True), "the guard refuses this run now: close the row"
+
+
+def test_known_gaps_names_the_event_log_limits() -> None:
+    """A Known gaps row for each thing the event log, the audit export and the in-flight
+    sites leave open, each row held to the code it describes, and docs/events.md, which says what is built, points at
+    src/knight/events.py for the tables and copies none. Nothing names a collector product, claims an alert or states a
+    latency."""
+    from knight import events, observe
+
+    rows = _gap_rows()
+    for phrase, says, owed in (
+            ("Events are a log and never evidence",
+             ("unsigned", "same user", "write, edit or remove", "nothing decides from one"), "Accepted"),
+            ("The event logs keep real engagement ids",
+             ("engagement id", "identifies a client", "never holds a target"), "Accepted"),
+            ("No `finding` or `alert` event yet", ("no kind of either",), "pull request 3"),
+            ("The audit export may repeat or lag the chain",
+             ("`chain_entry`", "sequence number, hash, kind and time", "5<!--fact:event_export_seconds--> seconds",
+              "unfinished calls", "again from its start", "the chain stays the source"), "Accepted"),
+            ("An event log is cut by size and outlives its engagement",
+             ("8<!--fact:event_log_mib--> MiB", "`.1`", "no drive flush", "`knight engagement close`"),
+             "Not yet scheduled")):
+        gap, effect, closed = _row_with(rows, phrase)
+        for part in says:
+            assert part in effect, (phrase, part)
+        assert owed in closed, (phrase, closed)
+    assert not [k for k in events.KINDS.values() if k.category in ("finding", "alert")]
+    gap, effect, closed = _row_with(rows, "The in-flight record names only the waits Knight wraps")
+    for name in (*observe.STAGES, *observe.LABELS):
+        assert f"`{name}`" in effect, name
+    for part in ("system resolver", "without `--detach`"):
+        assert part in effect, part
+    text = (ROOT / "LIMITATIONS.md").read_text()
+    today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+    for phrase in ("[docs/events.md](docs/events.md)", "`run/heartbeat.json`",
+                   "every 5<!--fact:heartbeat_seconds--> seconds", "every 60<!--fact:heartbeat_event_seconds--> seconds",
+                   "or the stage it is in when no command is"):
+        assert phrase in today, phrase
+    assert "holds one command so far" not in today
+    doc = (ROOT / "docs" / "events.md").read_text()
+    for phrase in ("[src/knight/events.py](../src/knight/events.py)", "`$KNIGHT_HOME/events/knightd.jsonl`",
+                   "`$KNIGHT_HOME/events/engagements/<engagement>/events.jsonl`", "`knight.event/1`",
+                   "8<!--fact:event_log_mib--> MiB", "5<!--fact:event_export_seconds--> seconds",
+                   "every 5<!--fact:heartbeat_seconds--> seconds", "every 60<!--fact:heartbeat_event_seconds--> seconds",
+                   "never evidence", "[LIMITATIONS.md](../LIMITATIONS.md)"):
+        assert phrase in doc, phrase
+    # The tables live in events.py alone: the page holds no table, no OCSF class id and no data key of a kind.
+    assert not [line for line in doc.splitlines() if line.lstrip().startswith("|")]
+    for klass in events.OCSF_CLASS.values():
+        assert klass.name not in doc and not (klass.uid and re.search(rf"\b{klass.uid}\b", doc)), klass
+    for kind in events.KINDS.values():
+        for key in kind.data:
+            assert f"`{key}`" not in doc, (kind.name, key)
+    assert "[events.md](events.md)" in (ROOT / "docs" / "README.md").read_text()
+    logs = " ".join(" ".join(row) for row in rows if "event" in " ".join(row)) + " " + doc
+    for claim in ("Splunk", "Elastic", "Sentinel", "QRadar", "Datadog", "Sumo Logic", "Graylog", "milliseconds",
+                  "latency", "alerts you", "sends an alert"):
+        assert claim not in logs, claim
+
+
+def test_known_gaps_says_the_halt_and_an_injection_pause_log_no_error_event() -> None:
+    """The operator's halt is an operator action and an injection pause a safety stop,
+    neither an error, so neither has a row in pump.ERROR_CODES and the Known gaps row says neither logs an error
+    event."""
+    from knight import pump
+
+    gap, effect, closed = _row_with(_gap_rows(), "The operator's halt and an injection pause log no error event")
+    for part in ("`engagement_held`", "`halted`", "`injection_suspected`", "`run/knightd.log`"):
+        assert part in effect, part
+    assert "Not yet scheduled" in closed
+    assert "halted" not in pump.ERROR_CODES and "injection_suspected" not in pump.ERROR_CODES
+
+
+def test_known_gaps_says_nothing_logs_a_settings_change_yet() -> None:
+    """`settings_changed` is a registered kind that no code emits, and the Known gaps
+    row says so; the test fails once a site emits it, so the row goes with it."""
+    from knight import events
+
+    gap, effect, closed = _row_with(_gap_rows(), "Nothing logs a settings change yet")
+    for part in ("`settings_changed`", "no code emits it", "`policy` entries"):
+        assert part in effect, part
+    assert "Not yet scheduled" in closed
+    assert "settings_changed" in events.KINDS
+    emitting = [p.name for p in (ROOT / "src" / "knight").rglob("*.py")
+                if re.search(r"""emit\(\s*["']settings_changed""", p.read_text())]
+    assert emitting == []

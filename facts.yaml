@@ -287,6 +287,24 @@ facts:
     source: {python: src/knight/deadman.py, name: RETRY_SECONDS}
     untagged:
       - 'tried again (\d+) seconds after'
+  # knightd's heartbeat and event log: how often a healthy pass writes the heartbeat file and logs the
+  # heartbeat event, how often at the least the audit chains are exported, and the size at which a log file rotates.
+  heartbeat_seconds:
+    source: {python: src/knight/knightd.py, name: HEARTBEAT_SECONDS}
+    untagged:
+      - 'heartbeat\.json`?,? [^.|]{0,40}every (\d+) seconds'
+  heartbeat_event_seconds:
+    source: {python: src/knight/knightd.py, name: HEARTBEAT_EVENT_SECONDS}
+    untagged:
+      - '`heartbeat` (?:and `capacity` )?events? [^.|]{0,40}every (\d+) seconds'
+  event_export_seconds:
+    source: {python: src/knight/knightd.py, name: EXPORT_SECONDS}
+    untagged:
+      - 'exports? [^.|]{0,40}every (\d+) seconds'
+  event_log_mib:
+    source: {python: src/knight/eventlog.py, name: MAX_FILE_BYTES, divide_by: 1048576}
+    untagged:
+      - 'cut at (\d+) (?:mebibytes? \(MiB\)|MiB)'
 
   # Crawler
   crawler_output_cap_mb:

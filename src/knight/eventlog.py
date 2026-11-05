@@ -25,7 +25,8 @@ next pass. A line that is not an entry of the chain's form is skipped and counte
 chain again from its start, so the mirror may repeat or lag and is never evidence; the chain is. A chain that cannot
 be read warns once, as a write does. This module is one of knightd's own
 (scripts/check_repo.py `KNIGHTD_MODULES`): it never writes the chain or the queue, and it runs no command and opens no
-socket.
+socket. docs/events.md describes the logs for operators; LIMITATIONS.md, Known gaps, says what they leave open: a log
+keeps real engagement ids, and `knight engagement close` purges none.
 """
 
 from __future__ import annotations

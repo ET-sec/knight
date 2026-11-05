@@ -41,7 +41,7 @@ pass: one whose queue read answered and whose pump thread was alive. The loop al
 own thread, so a wedged loop leaves it old. It holds exactly `HEARTBEAT_KEYS`: `v` (1), the pid and start time of the
 knightd that wrote it, and the time by `clock`. It is written, removed (`clear_heartbeat`) and read
 (`read_heartbeat`) as the pump's record is, by the same checks, and status takes it as the running knightd's on the
-same terms.
+same terms. docs/events.md describes it beside the event logs.
 """
 
 from __future__ import annotations

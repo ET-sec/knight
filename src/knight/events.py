@@ -38,6 +38,9 @@ carries the same event; none has a shape of its own, and this module names none.
 `OCSF_SEVERITY` maps each severity to an OCSF `severity_id`; adapters read them here and keep no copy. The values
 were checked against the OCSF schema at release `OCSF_VERSION`.
 
+docs/events.md describes the logs for operators and points here for every table, copying none; LIMITATIONS.md, Known
+gaps, says what they leave open, such as `finding` and `alert` having no kind yet and no event being evidence.
+
 This module is one of knightd's own (scripts/check_repo.py `KNIGHTD_MODULES`): it imports only the standard
 library, `knight` for its version, `paths`, and `failure` for its class names, and it writes nothing.
 """

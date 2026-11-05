@@ -4,4 +4,4 @@
 # or a conftest.py that skips them cannot pass unseen. After adding tests, add the `knight-shard collected` lines of
 # the three shard logs, take about 1 percent off, and change the number here and on the floor line of the policy
 # step in .github/workflows/ci.yml, then run `python scripts/facts.py --check`.
-collected = 8080
+collected = 8083

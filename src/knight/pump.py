@@ -147,22 +147,23 @@ fails in `pick` ends the batch as a dispatcher failure does and holds the engage
 entry is written for it, so no run credential counts it at renewal (credential.refused_since). A call handed out
 with at least the margin left runs, and run.execute checks its approval as under knight run --calls.
 
-These holds live in memory and are named in run/knightd.log; knight status, which reads only files, does not show
-them. Continue lets them go as it lets a pause go. Each hold of a fault, and a `sched_unwritten` hold the pump
-places, is logged as an `engagement_held` error event in the engagement's event log (eventlog.py) with its reason code
-and the failure class `ERROR_CODES` maps it to, and never the fault's words or a target; the operator's halt and an
-injection pause have no row there and log none. A batch logs `run_started`, with its calls, as it is handed to the
-dispatcher, and `run_ended`, with the calls it answered, once it has ended, both notice events. An event that cannot be
-logged changes nothing of the batch or the hold.
+These holds live in memory and are named in run/knightd.log; knight status, which reads only files, does not show them.
+Continue lets them go as it lets a pause go. Each hold of a fault, and a `sched_unwritten` hold the pump places, is
+logged as an `engagement_held` error event in the engagement's event log (eventlog.py) with its reason code and the
+failure class `ERROR_CODES` maps it to, and never the fault's words or a target; the operator's halt and an injection
+pause have no row there and log none (LIMITATIONS.md, Known gaps). A batch logs `run_started`, with its calls, as it is
+handed to the dispatcher, and `run_ended`, with the calls it answered, once it has ended, both notice events. An event
+that cannot be logged changes nothing of the batch or the hold.
 
-Each call a worker takes is bound to that worker's thread (`observe.bind`, with its queue call id and its
-engagement) once its lease is in, and unbound (`observe.unbind`) once its result lands, whatever the result: a call
-refused for a held lane or a run's pause, and one handed back, included. The dispatcher runs `on_take`, the call and
-`on_result` on that one thread, so a command the call waits on in flight (`observe.in_flight`, the docker image
-inspect of images.py) names itself in `run/inflight/<call id>.json` for knight status, and a thread with no call
-bound writes nothing. When the batch ends, before anything else, the pump removes the in-flight file of every call of
-the submission (`observe.clear`), so none outlives its batch, a worker that died and a remove that failed included.
-knightd removes every file a knightd before it left when it starts (`observe.sweep`), once it holds the lock.
+Each call a worker takes is bound to that worker's thread (`observe.bind`, with its queue call id and its engagement)
+once its lease is in, and unbound (`observe.unbind`) once its result lands, whatever the result: a call refused for a
+held lane or a run's pause, and one handed back, included. The dispatcher runs `on_take`, the call and `on_result` on
+that one thread, so the stage the call is in and a command it waits on in flight (`observe.stage` and
+`observe.in_flight`, at the sites observe.py names) name themselves in `run/inflight/<call id>.json` for knight status,
+and a thread with no call bound writes nothing. When the batch ends, before anything else, the pump removes the
+in-flight file of every call of the submission (`observe.clear`), so none outlives its batch, a worker that died and a
+remove that failed included. knightd removes every file a knightd before it left when it starts (`observe.sweep`), once
+it holds the lock.
 
 `Pump.alive` is whether the pump thread runs. knightd's loop pings the dead man's switch (deadman.py) only while it
 does, so a knightd that lost its pump stops pinging and the receiver alerts. When the pump's loop leaves by an

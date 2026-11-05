@@ -80,7 +80,7 @@ What this module holds:
 - The heartbeat (`Daemon.beat`): on the same healthy passes, the loop writes `run/heartbeat.json` (observe.py) every
   `HEARTBEAT_SECONDS` and logs the `heartbeat` and `capacity` events to `events/knightd.jsonl` every
   `HEARTBEAT_EVENT_SECONDS`, so a wedged loop leaves the file old. The start and the close remove the file under the
-  lock.
+  lock. docs/events.md describes the heartbeat and the logs for operators.
 - The audit export (`Daemon.export`): every `EXPORT_SECONDS` at the least, each poll exports the new entries of the
   audit chains of the engagements it read with unfinished rows to their event logs, as `chain_entry` events
   (eventlog.export_chain). It reads each chain without its lock and never writes one.
