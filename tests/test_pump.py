@@ -3161,6 +3161,18 @@ def test_a_look_while_every_class_is_full_reads_no_queued_submission(tmp_path):
 # --- A pump that stops on an exception leaves a record for knight status -------------------------
 
 
+class Unreadable(Queued):
+    """A commit service whose list of queued submissions raises `raised`, with text the pump's record must not hold, so
+    the pump's loop stops through the read it makes on each poll."""
+
+    def __init__(self, raised: type[BaseException]) -> None:
+        super().__init__([])
+        self.raised = raised
+
+    def queued_submissions(self) -> list[str]:
+        raise self.raised("the queue named canary.lab.test")
+
+
 @pytest.mark.parametrize(("raised", "reason"), [(RuntimeError, "runtime_error"), (MemoryError, "memory_error"),
                                                 (OSError, "os_error"), (KeyError, "exception")])
 def test_a_pump_whose_loop_raises_writes_one_stopped_record_naming_its_reason_and_no_text_of_the_error(
@@ -3171,12 +3183,7 @@ def test_a_pump_whose_loop_raises_writes_one_stopped_record_naming_its_reason_an
     monkeypatch.setattr(observe, "STARTED", 1234.25)
     died: list[BaseException | None] = []
     monkeypatch.setattr(threading, "excepthook", lambda hooked: died.append(hooked.exc_value))
-    runner = pump.Pump(Queued([]), control.Holds(), sched.Scheduler(1))  # type: ignore[arg-type]
-
-    def broken() -> None:
-        raise raised("the queue named canary.lab.test")
-
-    monkeypatch.setattr(runner, "_next", broken)
+    runner = pump.Pump(Unreadable(raised), control.Holds(), sched.Scheduler(1))  # type: ignore[arg-type]
     path = paths.home() / "run" / "pump.json"
     runner.start()
     wait_for(lambda: not runner.alive, seconds=10, what="the pump's thread to end")

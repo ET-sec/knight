@@ -850,10 +850,11 @@ def test_status_names_the_stopped_pump_of_the_running_knightd_and_its_close_remo
         before = status(capsys)
         assert pump_lines(before) == []
 
-        def broken() -> None:
+        def broken() -> list[str]:
             raise RuntimeError("can't start new thread near canary.lab.test")
 
-        monkeypatch.setattr(daemon.pump, "_next", broken)
+        # The pump's loop stops through the read of the queue it makes on each poll.
+        monkeypatch.setattr(daemon.pump.commit, "queued_submissions", broken)
         wait_for(lambda: not daemon.pump.alive)
         shown = status(capsys)
         present: list[bool] = []
