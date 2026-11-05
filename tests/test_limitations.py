@@ -289,6 +289,13 @@ def test_threat_model_names_frames_at_b5_and_the_evidence_store() -> None:
     assert "as a stream" in evidence[0]
     # The in-image wrapper writes the frames for nmap and naabu, on pipes of its own.
     assert "in-image wrapper" in evidence[0] and "nmap" in evidence[0] and "naabu" in evidence[0] and "pipes of its own" in evidence[0]
+    # The one member body holds only while the tool stays behind the shared user id's defences, which
+    # LIMITATIONS names, and the wrapper's contract is decision 0041, outside decision 0022's parenthetical.
+    for phrase in ("under the tool's own user id", "`prctl`", "unless the tool gets past", "](../LIMITATIONS.md)",
+                   "](decisions/0041-framed-output-sha256-inputs-and-bake.md)"):
+        assert phrase in evidence[0], f"the evidence store row does not say {phrase!r}"
+    wrapper_clause = evidence[0].split("decisions/0022-evidence-sealed-per-engagement.md", 1)[1]
+    assert "in-image wrapper" in wrapper_clause, "the in-image wrapper still sits inside decision 0022's parenthetical"
     # A member cap the call cannot keep is cut to fit, and refused only under MIN_MEMBER or over wire.MAX_CAP.
     assert "an output member cap over the call's own output cap" not in b5[0]
     for phrase in ("`member_caps`", "`container.MIN_MEMBER`", "`wire.MAX_CAP`", "with no `member_caps` ran each member under the cap its profile declares"):
