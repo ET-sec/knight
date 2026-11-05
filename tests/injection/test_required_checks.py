@@ -37,6 +37,7 @@ import re
 from pathlib import Path
 from types import ModuleType
 
+import pytest
 import yaml
 
 import workflows
@@ -336,3 +337,47 @@ def test_a_key_given_twice_in_a_workflow_is_refused() -> None:
         raise AssertionError("a key given twice loaded")
     assert facts.load_yaml(text.replace("  policy:\n    steps: []\n", "", 1) + "on: [push]\n", "ci.yml") == {
         "jobs": {"policy": {"steps": []}}, True: ["push"]}
+
+
+GATE_KEYS = "it has only needs, if, runs-on, timeout-minutes and steps, so nothing around its gate step changes what it runs"
+BASH_ENV = {"BASH_ENV": '$(printf "exit 0\\n" > /tmp/g; echo /tmp/g)'}
+
+
+@pytest.mark.parametrize("key, value", [
+    ("container", "attacker/image:1"),
+    ("container", {"image": "ubuntu:24.04", "env": BASH_ENV}),
+    ("services", {"db": {"image": "postgres"}}),
+    ("strategy", {"matrix": {"n": [1]}}),
+], ids=["container-image", "container-env", "services", "strategy"])
+def test_a_policy_job_key_that_reaches_its_gate_step_fails_the_check(key: str, value: object) -> None:
+    """A container's env reaches every step: BASH_ENV can make the exact gate step exit 0 whatever the shards ended
+    in. A container image, services or a matrix change where and how the gate step runs."""
+    errors = facts_module().gate_errors(_policy(workflows.load(CI), **{key: value}))
+    assert errors == [f"ci.yml: the policy job sets {key}; {GATE_KEYS}"]
+
+
+def test_a_policy_job_off_ubuntu_latest_fails_the_check() -> None:
+    errors = facts_module().gate_errors(_policy(workflows.load(CI), **{"runs-on": "self-hosted"}))
+    assert errors == ["ci.yml: the policy job runs on self-hosted; it runs on ubuntu-latest, as the shards do"]
+
+
+@pytest.mark.parametrize("jid, value", [
+    ("policy", "write-all"), ("lab", "write-all"), ("policy", {"checks": "write"}), ("lab", {"checks": "write"}),
+], ids=["policy-write-all", "lab-write-all", "policy-checks-write", "lab-checks-write"])
+def test_job_permissions_fail_the_check(jid: str, value: object) -> None:
+    """Every job keeps the workflow's contents: read; a job's own permissions could hand its steps a write token, and
+    checks: write lets a step post a passing check under any name, policy's too."""
+    ci = workflows.load(CI)
+    job = {**ci["jobs"][jid], "permissions": value}
+    errors = facts_module().gate_errors({**ci, "jobs": {**ci["jobs"], jid: job}})
+    assert errors == [f"ci.yml: the {jid} job sets permissions; no job does, so each keeps the workflow's contents: read"]
+
+
+@pytest.mark.parametrize("value", ["write-all", {"contents": "write"}, {"contents": "read", "actions": "write"}, None],
+                         ids=["write-all", "contents-write", "actions-write", "none"])
+def test_workflow_permissions_other_than_contents_read_fail_the_check(value: object) -> None:
+    ci = workflows.load(CI)
+    assert ci["permissions"] == {"contents": "read"}
+    changed = {k: v for k, v in {**ci, "permissions": value}.items() if v is not None}
+    errors = facts_module().gate_errors(changed)
+    assert errors == [f"ci.yml: the workflow's permissions are {value}; they are exactly contents: read"]

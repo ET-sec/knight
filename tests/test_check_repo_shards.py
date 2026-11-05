@@ -411,3 +411,13 @@ def test_a_key_given_twice_in_ci_yml_is_reported(shards):
     line = text[:text.index("    timeout-minutes: 30\n")].count("\n") + 2
     assert shards() == [f"{CI}: line {line}: the key timeout-minutes is given twice in one mapping; GitHub and these"
                         " checks could read different values, so each key appears once"]
+
+
+def test_a_policy_container_that_could_pass_the_gate_step_is_reported(shards):
+    # BASH_ENV in a container's env runs before the gate step's script, so the exact step could exit 0 every time.
+    def container(doc):
+        doc["jobs"]["policy"]["container"] = {"image": "ubuntu:24.04",
+                                              "env": {"BASH_ENV": '$(printf "exit 0\\n" > /tmp/g; echo /tmp/g)'}}
+
+    assert shards(container) == ["ci.yml: the policy job sets container; it has only needs, if, runs-on, timeout-minutes"
+                                 " and steps, so nothing around its gate step changes what it runs"]

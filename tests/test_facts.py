@@ -239,12 +239,14 @@ def test_the_ruleset_compares_check_names(repo, monkeypatch):
 
 
 GATED = """\
+permissions: {contents: read}
 jobs:
   unit-1: {}
   unit-2: {}
   policy:
     needs: [unit-1, unit-2]
     if: always()
+    runs-on: ubuntu-latest
     steps:
       - name: Every unit test shard this job needs passed
         env:
@@ -438,7 +440,7 @@ def test_a_new_copy_of_the_resolver_floor_is_found_unmarked():
 def test_a_key_given_twice_in_ci_yml_is_refused(repo, monkeypatch):
     """yaml.safe_load keeps the last of two equal keys, so the count and the gate check could read another job."""
     (repo / ".github/workflows/ci.yml").write_text(GATED + "  lab: {}\n")
-    message = (".github/workflows/ci.yml: line 17: the key lab is given twice in one mapping; GitHub and these checks"
+    message = (".github/workflows/ci.yml: line 19: the key lab is given twice in one mapping; GitHub and these checks"
                " could read different values, so each key appears once")
     with pytest.raises(facts.FactError) as raised:
         facts.count("required_ci_jobs")

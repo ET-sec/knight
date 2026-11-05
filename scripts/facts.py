@@ -466,6 +466,14 @@ GATE_STEP_NAME = "Every unit test shard this job needs passed"
 # The names the jobs policy needs may take. result_variable maps unit-1, unit_1 and Unit-1 to one variable, so only
 # these names keep one variable per shard, and the gate step reads each shard's result.
 SHARD_NAME = re.compile(r"unit-[1-9][0-9]*")
+# The keys the policy job may set. A container's env reaches every step, so BASH_ENV there could make the exact gate
+# step exit 0; a container image, services or a matrix change where and how it runs. env, defaults and
+# continue-on-error have errors of their own, and permissions are refused on every job.
+GATE_KEYS = ("needs", "if", "runs-on", "timeout-minutes", "steps")
+GATE_RUNNER = "ubuntu-latest"
+# The workflow's token: read the repository, nothing more. A job's own permissions could widen it; checks: write
+# would let a step post a passing check under any name.
+WORKFLOW_PERMISSIONS = {"contents": "read"}
 
 
 def gate_needs(ci: dict) -> list[str]:
@@ -499,7 +507,9 @@ def gate_errors(ci: dict) -> list[str]:
 
     A job skipped because a job it needs failed reports a skipped check, and GitHub counts a skipped required check
     as passed, so without `if: always()` a failed shard would let a pull request through. The first step is held to
-    `gate_step` exactly, so no line can be dropped, softened or skipped.
+    `gate_step` exactly, so no line can be dropped, softened or skipped. The policy job sets only GATE_KEYS and runs on
+    ubuntu-latest, so no container, service or matrix runs the gate step another way, and the workflow's token stays
+    contents: read, with no job setting permissions of its own.
     """
     jobs = ci.get("jobs") or {}
     errors = check_name_errors(jobs)
@@ -507,6 +517,10 @@ def gate_errors(ci: dict) -> list[str]:
     if not needs:
         return errors
     job = jobs[GATE]
+    if ci.get("permissions") != WORKFLOW_PERMISSIONS:
+        errors.append(f"ci.yml: the workflow's permissions are {ci.get('permissions')}; they are exactly contents: read")
+    errors += [f"ci.yml: the {jid} job sets permissions; no job does, so each keeps the workflow's contents: read"
+               for jid, j in jobs.items() if isinstance(j, dict) and "permissions" in j]
     errors += [f"ci.yml: the {GATE} job needs {j}; the jobs it needs are the unit test shards, named unit-1, unit-2"
               " and so on, one result variable each" for j in needs if not SHARD_NAME.fullmatch(j)]
     twice = sorted({j for j in needs if needs.count(j) > 1})
@@ -531,6 +545,11 @@ def gate_errors(ci: dict) -> list[str]:
                       f" failed one skips {GATE}, and GitHub counts a skipped required check as passed")
     if "continue-on-error" in job:
         errors.append(f"ci.yml: the {GATE} job is a required check, so it has no continue-on-error")
+    errors += [f"ci.yml: the {GATE} job sets {key}; it has only {', '.join(GATE_KEYS[:-1])} and {GATE_KEYS[-1]}, so"
+               " nothing around its gate step changes what it runs" for key in job
+               if key not in (*GATE_KEYS, "env", "defaults", "continue-on-error", "permissions")]
+    if job.get("runs-on") != GATE_RUNNER:
+        errors.append(f"ci.yml: the {GATE} job runs on {job.get('runs-on')}; it runs on {GATE_RUNNER}, as the shards do")
     steps = job.get("steps") or []
     want = gate_step(needs)
     if not steps or steps[0] != want:
