@@ -787,6 +787,30 @@ def test_close_with_a_hung_knightd_fails_the_queue_row_and_a_second_close_finish
     assert not [r for r in made if (r.payload or b"") in queue_bytes()]
 
 
+def test_close_with_a_queue_file_that_is_not_a_database_fails_the_queue_row_alone(pair, keys):
+    """Failed before its change: SQLite's DatabaseError from a queue.db that is not a database escaped
+    the queue rows row, so the loot store, plaintext layout and knight-re rows after it never ran. Now that row alone
+    fails, naming the file, and every other row runs; the file is left as it was."""
+    path = queuestore.queue_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    garbage = b"this is not a sqlite database " * 256
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, garbage)
+    finally:
+        os.close(fd)
+    halted(ENGAGEMENT)
+    out = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
+    assert [name for name, _why in out.failed] == ["queue rows"]
+    assert str(path) in out.failed[0][1] and "run knight engagement close again" in out.failed[0][1]
+    assert out.purged == [name for name, _purge in close.PURGES if name != "queue rows"]
+    assert {"loot store", "plaintext layout", "knight-re"} <= set(out.purged)
+    assert path.read_bytes() == garbage
+    # The lock went with the purge.
+    knightd.lock(knightd.run_dir()).release()
+
+
 @pytest.mark.usefixtures("threads_end_with_their_test")
 def test_rows_knightd_held_under_the_halt_are_gone_after_close(pair, keys, tmp_path, monkeypatch):
     """The case the owner asked about. Failed before its change: a running knightd held the halted engagement's

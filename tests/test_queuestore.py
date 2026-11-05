@@ -438,6 +438,49 @@ def test_a_version_4_file_refuses_to_open() -> None:
     assert _schema_of(path) == before
 
 
+def test_a_queue_file_that_is_not_a_database_refuses_with_a_queue_error() -> None:
+    """Failed before its change: SQLite's DatabaseError from a queue.db that is not a database
+    escaped the writer's pragmas and the reader's schema read, past every caller that catches QueueError. Both now
+    refuse with a QueueError naming the file, and the file is left as it was."""
+    writer().close()
+    path = queuestore.queue_path()
+    for name in (path.name + "-wal", path.name + "-shm"):
+        (path.parent / name).unlink(missing_ok=True)
+    garbage = b"this is not a sqlite database " * 256
+    path.write_bytes(garbage)
+    for open_it in (writer, lambda: SqliteQueue(path)):
+        with pytest.raises(QueueError, match=str(path)):
+            open_it()
+    assert path.read_bytes() == garbage
+
+
+def test_a_purge_sqlite_fails_raises_a_queue_error_and_takes_nothing() -> None:
+    """Failed before its change: an SQLite error inside purge escaped as sqlite3.DatabaseError. It is
+    a QueueError now, and the transaction is rolled back, so every row stays."""
+    store = writer()
+    try:
+        sub = submission()
+        assert store.enqueue(sub, rows(sub, 2), cap=10) == 2
+        real = store._db
+
+        class Failing:
+            def execute(self, sql, *args):
+                if sql.startswith("DELETE"):
+                    raise sqlite3.DatabaseError("database disk image is malformed")
+                return real.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+        store._db = Failing()  # type: ignore[assignment]
+        with pytest.raises(QueueError, match="malformed"):
+            store.purge(ENGAGEMENT)
+        store._db = real
+        assert [r.state for r in store.rows()] == ["queued", "queued"]
+    finally:
+        store.close()
+
+
 def test_a_purged_row_leaves_no_byte_of_its_document_in_the_file_or_its_log() -> None:
     marker = b"purge-marker-" + os.urandom(8).hex().encode()
     store = writer()

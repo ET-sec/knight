@@ -488,6 +488,9 @@ class SqliteQueue:
                 if got is None or str(got[0]).lower() != expected:
                     raise QueueError(f"the queue file {self.path} kept {name} as {got[0] if got else None!r}, and it must "
                                      f"be {expected}; it is not opened")
+        except sqlite3.Error as exc:
+            db.close()
+            raise QueueError(f"cannot open the queue file {self.path}: {exc}; it is not opened") from exc
         except BaseException:
             db.close()
             raise
@@ -510,32 +513,43 @@ class SqliteQueue:
         version this code does not read."""
         db = self._db
         with self._lock:
-            if self.writer:
-                db.execute("BEGIN IMMEDIATE")
             try:
-                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-                if not tables and self.writer:
-                    for sql in _schema_sql():
-                        db.execute(sql)
-                elif "meta" not in tables:
-                    raise QueueError(f"{self.path} is not a Knight queue: it has no meta table")
-                else:
-                    found = db.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
-                    version = found[0] if found else None
-                    if version not in READS:
-                        named = [repr(v) for v in READS]
-                        raise QueueError(f"{self.path} has schema version {version!r}, and this Knight reads versions "
-                                         f"{', '.join(named[:-1])} and {named[-1]}; it is not opened")
-                    if version != SCHEMA and self.writer:
-                        self._upgrade(version)
-                    elif version != SCHEMA:
-                        self._reads = {**(V1_READS if version == "1" else {}), **V2_READS}
                 if self.writer:
-                    db.execute("COMMIT")
-            except BaseException:
-                if db.in_transaction:
-                    db.execute("ROLLBACK")
-                raise
+                    db.execute("BEGIN IMMEDIATE")
+                try:
+                    self._read_schema()
+                    if self.writer:
+                        db.execute("COMMIT")
+                except BaseException:
+                    if db.in_transaction:
+                        try:
+                            db.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass  # the error that ended the transaction is the one to name
+                    raise
+            except sqlite3.Error as exc:
+                raise QueueError(f"cannot read the queue file {self.path}: {exc}; it is not opened") from exc
+
+    def _read_schema(self) -> None:
+        """`_schema`'s body, inside the transaction it holds when it writes."""
+        db = self._db
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not tables and self.writer:
+            for sql in _schema_sql():
+                db.execute(sql)
+        elif "meta" not in tables:
+            raise QueueError(f"{self.path} is not a Knight queue: it has no meta table")
+        else:
+            found = db.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
+            version = found[0] if found else None
+            if version not in READS:
+                named = [repr(v) for v in READS]
+                raise QueueError(f"{self.path} has schema version {version!r}, and this Knight reads versions "
+                                 f"{', '.join(named[:-1])} and {named[-1]}; it is not opened")
+            if version != SCHEMA and self.writer:
+                self._upgrade(version)
+            elif version != SCHEMA:
+                self._reads = {**(V1_READS if version == "1" else {}), **V2_READS}
 
     def _upgrade(self, version: str) -> None:
         """Bring a version 1 or 2 file to this version inside the transaction `_schema` holds."""
@@ -733,18 +747,21 @@ class SqliteQueue:
     def purge(self, engagement: str, older_than: int | None = None) -> tuple[int, list[str]]:
         if older_than is not None and type(older_than) is not int:
             raise QueueError(f"the epoch {older_than!r} is not a whole number")
-        with self._write() as db:
-            # A leased or started row stays unless an epoch is given and the row's is older or unset.
-            kept = [r[0] for r in db.execute("SELECT c.call_id FROM calls c JOIN submissions s ON s.sub_id = c.sub_id "
-                                             "WHERE c.engagement = ? AND c.state IN ('leased', 'started') "
-                                             "AND (? IS NULL OR c.epoch >= ?) ORDER BY s.rowid, c.idx",
-                                             (engagement, older_than, older_than))]
-            done = db.execute(f"DELETE FROM calls WHERE engagement = ? AND (state IN ({_marks(len(PURGED))}) OR "
-                              "(state IN ('leased', 'started') AND ? IS NOT NULL AND (epoch IS NULL OR epoch < ?)))",
-                              (engagement, *PURGED, older_than, older_than))
-            db.execute("DELETE FROM submissions WHERE engagement = ? AND NOT EXISTS (SELECT 1 FROM calls c "
-                       "WHERE c.sub_id = submissions.sub_id)", (engagement,))
-            return done.rowcount, kept
+        try:
+            with self._write() as db:
+                # A leased or started row stays unless an epoch is given and the row's is older or unset.
+                kept = [r[0] for r in db.execute("SELECT c.call_id FROM calls c JOIN submissions s ON s.sub_id = "
+                                                 "c.sub_id WHERE c.engagement = ? AND c.state IN ('leased', 'started') "
+                                                 "AND (? IS NULL OR c.epoch >= ?) ORDER BY s.rowid, c.idx",
+                                                 (engagement, older_than, older_than))]
+                done = db.execute(f"DELETE FROM calls WHERE engagement = ? AND (state IN ({_marks(len(PURGED))}) OR "
+                                  "(state IN ('leased', 'started') AND ? IS NOT NULL AND (epoch IS NULL OR epoch < ?)))",
+                                  (engagement, *PURGED, older_than, older_than))
+                db.execute("DELETE FROM submissions WHERE engagement = ? AND NOT EXISTS (SELECT 1 FROM calls c "
+                           "WHERE c.sub_id = submissions.sub_id)", (engagement,))
+                return done.rowcount, kept
+        except sqlite3.Error as exc:
+            raise QueueError(f"the queue rows of {engagement} in {self.path} were not purged: {exc}") from exc
 
     def unfinished_costs(self) -> list[tuple[str, str | None, int]]:
         with self._lock:
