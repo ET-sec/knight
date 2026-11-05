@@ -198,14 +198,6 @@ def test_an_idle_knightd_exits_and_releases_its_lock(monkeypatch, capsys):
     assert not [t for t in threading.enumerate() if t.name == commitsvc.THREAD]
 
 
-def test_the_pump_bounds_its_batches_by_the_slots_knight_toml_names():
-    # Failed before its change, as the pump had no bound: the slots knightd reads once from
-    # knight.toml for its scheduler bound the batches the pump runs at once of each class too.
-    kf.scheduler_slots(3)
-    with kf.running() as daemon:
-        assert daemon.pump.sched.slots == daemon.pump.slots == 3
-
-
 def test_knightd_checks_the_edition_at_start(capsys):
     home = paths.home()
     home.mkdir(parents=True, exist_ok=True)

@@ -2908,7 +2908,10 @@ def test_the_pump_runs_at_most_slots_batches_at_once_and_every_row_runs_in_turn(
     are all answered counts in no class while it tears down, so the next submission may be taken up beside it; after
     the release the test asserts only the cap the pump keeps on one engagement's batches whatever they wait on. Before
     this, the test read the same exact count after the release, and it failed with `assert 5 == 2` once the batch's
-    teardown in `observe.clear` took 0.6 seconds."""
+    teardown in `observe.clear` took 0.6 seconds. knight.toml names the slots here, which
+    knightd reads once for its scheduler, and 2 is well under the 32 it takes when the file names none, so this test
+    shows the bound knight.toml sets; tests/test_knightd.py keeps no test of its own that the pump's `slots` equals
+    the scheduler's."""
     slots = 2
     kf.scheduler_slots(slots)
     targets = [f"h{n}.lab.test" for n in range(slots + 3)]
