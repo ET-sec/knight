@@ -41,8 +41,11 @@ verify` checks the same order before it appends (`reported_after`). A
 verdict that fails any other check stops the listing, as a record that no
 longer matches its hash does, so nothing built on `collect` shows a state
 the chain does not prove.
-A dropped finding a later scan reports again stays dropped and gains the
-source. `lifecycle` lists the entries that named each finding, from the
+A dropped finding a later scan reports again after its verdict returns to a
+candidate, as a stale replay leaves a verdict moving nothing, so the next
+`knight verify` replays it and a target cannot make a drop permanent; a scan
+no later than the verdict only adds the source and the finding stays dropped.
+`lifecycle` lists the entries that named each finding, from the
 same read. Both take `upto`, a chain sequence number: records and verdicts
 are then read only from entries up to and including it, so a finding's
 state at that head stays the same after later scans and verdicts.
@@ -454,7 +457,7 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
                         found[f["id"]]["sources"].append(source)
                     continue
                 found[f["id"]] = f
-        # Every source is merged in before a verdict is read, so a dropped finding seen again stays dropped with the source.
+        # Every source is merged in before a verdict is read, so a drop a later scan reports again can reopen on that source.
         life = _verdicts(reader, found, replays, _entries(engagement, head))
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
@@ -514,6 +517,11 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
         if row is not None and held is not None and data["by"]["kind"] == row[3]:
             f["status"] = row[2]
             f["reproduce"], f["verification"] = held
+            # findings-E row 5 (#124): a source reported after the drop verdict is a later scan seeing the finding again.
+            # It returns the drop to a candidate, as a stale replay (above) leaves a verdict moving nothing, so the next
+            # knight verify replays it and a target cannot make a drop permanent. A verified finding keeps its verdict.
+            if f["status"] == "dropped" and any(s["chain_seq"] > entry["seq"] for s in f["sources"]):
+                f["status"], f["reproduce"], f["verification"] = "candidate", {}, None
     return life
 
 

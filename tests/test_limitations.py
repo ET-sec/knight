@@ -1606,3 +1606,17 @@ def test_the_infrastructure_row_names_the_install_lock_held_past_its_bound():
     # infra_transient, which nothing counts, so the row listing the uncounted infrastructure causes names it.
     gap, effect, closed = _row_with(_gap_rows(), "Infrastructure refusals are not counted")
     assert "a call waited on the install lock past the same limit while `knight tools install` held it" in effect, effect
+
+
+def test_limitations_says_the_replay_user_agent_is_a_fixed_public_string() -> None:
+    """A Known gaps row says the replay User-Agent is a fixed public string a target can match to
+    steer a single drop, ties to `findings.REPLAY_USER_AGENT`, names the report's section 6 "Dropped:" line that lists a
+    dropped finding, and says a scan newer than the verdict reopens the finding so the drop is not permanent."""
+    from knight import findings
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "The replay User-Agent is a fixed public string")
+    assert findings.REPLAY_USER_AGENT in effect, "the row does not carry the fixed User-Agent string verbatim"
+    for phrase in ("`findings.REPLAY_USER_AGENT`", "replay/replay.py", "section 6", '"Dropped:"',
+                   "reopens the finding to a candidate", "`findings._verdicts`", "The drop is not permanent"):
+        assert phrase in effect, phrase
+    assert "D2" in closed and "not permanent" in closed

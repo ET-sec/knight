@@ -160,6 +160,36 @@ def test_a_replay_that_misses_the_criteria_drops_its_findings_with_the_reason(ve
 
 
 @needs_opa
+def test_a_drop_a_newer_scan_reopens_is_replayed_and_dropped_again(verified, home, docker, monkeypatch):
+    # A scan newer than the drop verdict reopens the finding to candidate, as a stale replay
+    # leaves a verdict moving nothing, so the next knight verify replays it and writes a second finding_dropped.
+    # Before the reopen the drop was permanent: the second scan left it dropped and no replay ran again.
+    found = scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, CLOSED)
+    assert verify(verified) == 0
+    dropped = {f["id"] for f in by_path(found, 10038).values()}
+    first = verdicts()
+    assert dropped <= {e["data"]["finding"] for e in first} and all(e["kind"] == "finding_dropped" for e in first)
+    # A second baseline, after the verdicts, reports the same findings again: each drop reopens as a candidate.
+    assert run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2]).status == "done"
+    after = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    for fid in dropped:
+        got = after[fid]
+        assert got["status"] == "candidate" and got["verification"] is None and got["reproduce"] == {} and len(got["sources"]) == 2
+        assert findings.problems(got) == []
+    groups, _skipped = verifier.plan(ENGAGEMENT)
+    assert dropped <= {g["id"] for group in groups for g in group.findings}
+    # The next knight verify replays the reopened findings and drops each again, a second finding_dropped per finding.
+    assert verify(verified, "--run-id", "v2") == 0
+    final = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    for fid in dropped:
+        got = final[fid]
+        assert got["status"] == "dropped" and findings.problems(got) == []
+        drops = [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[fid] if e["kind"] == "finding_dropped"]
+        assert len(drops) == 2 and got["verification"]["chain_seq"] == drops[-1]
+
+
+@needs_opa
 def test_a_failed_or_refused_replay_drops_nothing(verified, home, docker, idle_daemons, monkeypatch, capsys):
     # Exit criterion: a replay that fails for any reason but the target's answer moves no finding.
     found = scanned(verified, docker, monkeypatch)
@@ -301,6 +331,31 @@ def test_a_second_verdict_on_three_replays_for_a_moved_finding_is_never_written(
     assert verify(verified, "--finding", root["id"]) == 0
     (first,) = verdicts()
     assert first["data"]["finding"] == root["id"] and first["kind"] == "finding_replayed"
+    (again,) = seen
+    assert again.result == "unrecorded" and again.reason == f"finding {root['id']} was already moved by audit entry {first['seq']}, so no second verdict is written"
+    assert len(verdicts()) == 1
+
+
+@needs_opa
+def test_a_second_verdict_on_a_drop_no_newer_scan_reopened_is_never_written(verified, home, docker, monkeypatch):
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    answer(docker, monkeypatch, CLOSED)
+    # Only a drop a newer scan reported again takes a fresh verdict; a drop that still stands refuses the second shell's.
+    real = verifier._judge_group
+    seen = []
+
+    def twice(engagement, group, results, by_record, bodies):
+        first = real(engagement, group, results, by_record, bodies)
+        entries = in_chain_order(results, by_record)
+        replies = [bodies[e["data"]["record"]]["responses"] for e in entries]
+        seen.extend(verifier._append(engagement, f, entries[-1], web.judge_replays(f, replies), {}, entries) for f in group.findings)
+        return first
+
+    monkeypatch.setattr(verifier, "_judge_group", twice)
+    assert verify(verified, "--finding", root["id"]) == 0
+    (first,) = verdicts()
+    assert first["data"]["finding"] == root["id"] and first["kind"] == "finding_dropped"
     (again,) = seen
     assert again.result == "unrecorded" and again.reason == f"finding {root['id']} was already moved by audit entry {first['seq']}, so no second verdict is written"
     assert len(verdicts()) == 1

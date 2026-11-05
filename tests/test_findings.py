@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 import sealed
 
-from knight import audit, authenticator, cli, decision, findings, parse, records, run, sarif, scope
+from knight import audit, authenticator, cli, decision, findings, parse, records, run, sarif, scope, verifier
 from knight.verify import web
 from softauth import SoftAuthenticator
 from test_decision import keys, signed  # noqa: F401 - fixture
@@ -321,16 +321,53 @@ def test_a_verdict_after_the_head_moves_nothing_at_the_head(home, capsys):
     assert f["id"] in capsys.readouterr().out
 
 
-def test_a_dropped_finding_seen_again_stays_dropped_with_one_more_source(home):
+def test_a_dropped_finding_a_source_newer_than_its_verdict_reopens_as_a_candidate(home):
+    # A source newer than the verdict reopens the drop, as _judged_again reopens a replay a
+    # source made stale, so the next knight verify replays it again and a target cannot make a drop permanent.
     scan()
     f = csp_at_root()
     rep = replay(f, "10038-negative.jsonl")
     v = verdict("finding_dropped", f, rep)
+    assert by_id(f["id"])["status"] == "dropped"
     scan("z2")
     got = by_id(f["id"])
-    assert got["status"] == "dropped" and len(got["sources"]) == 2
+    assert got["status"] == "candidate" and len(got["sources"]) == 2
+    assert got["reproduce"] == {} and got["verification"] is None
+    assert findings.problems(got) == []
+    # The drop verdict still named the finding; a source after it reopened the finding to a candidate.
+    assert v["seq"] in [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]]
+    assert any(s["chain_seq"] > v["seq"] for s in got["sources"])
+    # knight verify now lists it among the candidates to replay again.
+    groups, _skipped = verifier.plan(ENGAGEMENT)
+    assert f["id"] in [g["id"] for group in groups for g in group.findings]
+
+
+def test_a_verified_finding_a_later_scan_reports_again_stays_verified(home):
+    # The reopen is the drop's alone: a verified finding a scan newer than its verdict reports again keeps its verdict
+    # and only gains the source. This holds the reopen to finding_dropped, not every move.
+    scan()
+    f = csp_at_root()
+    v = verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"))
+    assert by_id(f["id"])["status"] == "verified"
+    scan("z2")
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and len(got["sources"]) == 2
+    assert got["verification"] is not None and got["verification"]["chain_seq"] == v["seq"]
+    assert any(s["chain_seq"] > v["seq"] for s in got["sources"])
+    assert findings.problems(got) == []
+
+
+def test_a_dropped_finding_with_no_source_after_its_verdict_stays_dropped(home):
+    # Only a source strictly newer than the verdict reopens the drop; with none after it, the finding stays dropped.
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-negative.jsonl")
+    v = verdict("finding_dropped", f, rep)
+    got = by_id(f["id"])
+    assert got["status"] == "dropped" and len(got["sources"]) == 1
     assert got["verification"]["result"] == "not_reproduced" and got["verification"]["chain_seq"] == v["seq"]
     assert "content-security-policy" in got["verification"]["reason"]
+    assert all(s["chain_seq"] < v["seq"] for s in got["sources"])
     assert findings.problems(got) == []
 
 
