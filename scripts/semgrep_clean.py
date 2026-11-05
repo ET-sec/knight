@@ -3,10 +3,11 @@
 Semgrep skips a rule on a file when the rule runs past its time limit there, lists the timeout in the `errors` of
 its JavaScript Object Notation (JSON) output, prints a warning, and still exits 0 with `--error`, so the step passed
 with a rule that never ran on that file. Any other error it lists, a file it
-could not parse for one, also leaves rules unrun. A rule Semgrep cannot load, an invalid pattern for one, goes in
-`skipped_rules` and runs on no file at all, and the scan still exits 0 (CI follow-up, 2026-11-05). The step writes the
-scan's JSON with `--json-output`, and this script exits 1 when that file is missing or unreadable, or lists any result,
-any error or any skipped rule.
+could not parse for one, also leaves rules unrun. Semgrep 1.182.1 lists an invalid pattern, pattern-regex or
+metavariable-regex, and a rule whose min-version it does not meet, in `errors`; `skipped_rules` is checked as a
+backstop for whatever Semgrep lists there, a rule it did not run (CI follow-up, 2026-11-05). The step writes the scan's
+JSON with `--json-output`, and this script exits 1 when that file is missing or unreadable, or lists any result, any
+error or any skipped rule.
 
 Usage: python scripts/semgrep_clean.py <scan.json>
 

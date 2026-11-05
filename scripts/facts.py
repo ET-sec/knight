@@ -588,10 +588,11 @@ CHECK_SCOPES = ("checks", "statuses")
 
 def _write_grants(perms: object) -> list[str]:
     """What a `permissions:` value grants that could post a check: write-all, or checks or statuses at any level
-    but read or none. A string other than read-all is refused too, since only read-all and write-all are valid."""
+    but read or none. A string other than read-all is refused too, since only read-all and write-all are valid. A key
+    is matched without case, so `Checks: write` is refused like `checks: write`."""
     if isinstance(perms, dict):
-        return [f"{scope}: {perms[scope]}" for scope in CHECK_SCOPES
-                if scope in perms and str(perms[scope]) not in ("read", "none")]
+        return [f"{scope}: {level}" for scope, level in perms.items()
+                if str(scope).casefold() in CHECK_SCOPES and str(level) not in ("read", "none")]
     return [] if perms is None or perms == "read-all" else [str(perms)]
 
 

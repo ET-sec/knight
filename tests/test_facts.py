@@ -482,7 +482,8 @@ def _other(repo: Path, jobs: str, file: str = OTHER) -> None:
     ("fake: {name: Policy, runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "fake", "Policy"),
     ("LAB: {runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "LAB", "LAB"),
     ("fake: {name: \"${{ 'policy' }}\", runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "fake", "${{ 'policy' }}"),
-], ids=["id", "name", "name-case", "id-case", "expression"])
+    ("fake: {name: \"po${{ 'licy' }}\", runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "fake", "po${{ 'licy' }}"),
+], ids=["id", "name", "name-case", "id-case", "expression", "expression-inside"])
 def test_a_job_in_another_workflow_named_like_a_required_check_is_refused(repo, monkeypatch, jobs, jid, name):
     """A required check is matched by name across every workflow a pull request starts, so a job elsewhere called
     policy could post the check that stands for the unit test shards."""
@@ -568,8 +569,11 @@ WRITES = ("{file}: {where} grants {what}; outside ci.yml no workflow or job may 
     ("", "check: {permissions: {statuses: write}, steps: []}\n", "the check job", "statuses: write"),
     ("", "check: {permissions: {checks: Write}, steps: []}\n", "the check job", "checks: Write"),
     ("", "check: {permissions: odd, steps: []}\n", "the check job", "odd"),
+    ("permissions: {Checks: write}\n", "check: {steps: []}\n", "the workflow", "Checks: write"),
+    ("", "check: {permissions: {STATUSES: write}, steps: []}\n", "the check job", "STATUSES: write"),
 ], ids=["workflow-write-all", "workflow-checks", "workflow-statuses", "job-write-all", "job-checks", "job-statuses",
-        "job-checks-capital", "job-unknown-string"])
+        "job-checks-capital", "job-unknown-string", "workflow-checks-key-case",
+        "job-statuses-key-case"])
 def test_another_workflow_that_can_write_checks_or_statuses_is_refused(repo, monkeypatch, head, jobs, where, what):
     # A token with checks: write posts a check run under any name, policy too, and statuses: write a commit status.
     _other(repo, jobs)
