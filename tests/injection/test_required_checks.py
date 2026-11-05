@@ -24,7 +24,9 @@ above all, whether an expression or a step's shell reads it, apart from the
 one freshness flag that `repo-checks` passes to scripts/check_repo.py. A job
 with a `strategy` matrix would add one check per entry under the same count,
 so no ci.yml job has one; a job that calls a reusable workflow gets the
-checks of that workflow's jobs, so no ci.yml job calls one. A weekly workflow
+checks of that workflow's jobs, so no ci.yml job calls one. A required check
+is matched by name, so no two jobs report one check name, and a key given
+twice in ci.yml is refused rather than read by its last value. A weekly workflow
 for live attacks is held to the same triggers the day it lands.
 """
 
@@ -307,3 +309,30 @@ def test_the_injection_suite_runs_in_the_shards_the_policy_job_needs() -> None:
     suite = sorted(str(p.relative_to(REPO)) for p in (REPO / "tests" / "injection").glob("test_*.py"))
     assert suite and set(suite) <= set(listed)
     assert str(Path(__file__).resolve().relative_to(REPO)) in suite
+
+
+def test_a_second_check_with_a_required_checks_name_fails_the_check() -> None:
+    """A required check is matched by name, so a second job reporting the name `policy` could answer for it."""
+    ci = workflows.load(CI)
+    facts = facts_module()
+    for name in ("policy", "Policy", "repo-checks", "${{ 'policy' }}"):
+        lab = {**ci["jobs"]["lab"], "name": name}
+        errors = facts.gate_errors({**ci, "jobs": {**ci["jobs"], "lab": lab}})
+        assert errors == [f"ci.yml: the lab job reports its check as {name}; each job's check takes a name of its own,"
+                          " written out, so no second check can answer for a required one"], name
+    assert facts.gate_errors({**ci, "jobs": {**ci["jobs"], "lab": {**ci["jobs"]["lab"], "name": "lab tests"}}}) == []
+
+
+def test_a_key_given_twice_in_a_workflow_is_refused() -> None:
+    """PyYAML keeps the last of two equal keys, so the checks could read another job than the one GitHub runs."""
+    facts = facts_module()
+    text = "jobs:\n  policy:\n    steps: []\n  policy:\n    steps: []\n"
+    try:
+        facts.load_yaml(text, "ci.yml")
+    except facts.FactError as exc:
+        assert str(exc) == ("ci.yml: line 4: the key policy is given twice in one mapping; GitHub and these checks could"
+                            " read different values, so each key appears once")
+    else:
+        raise AssertionError("a key given twice loaded")
+    assert facts.load_yaml(text.replace("  policy:\n    steps: []\n", "", 1) + "on: [push]\n", "ci.yml") == {
+        "jobs": {"policy": {"steps": []}}, True: ["push"]}

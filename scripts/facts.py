@@ -71,6 +71,42 @@ class FactError(Exception):
     pass
 
 
+class _OneKeyLoader(yaml.SafeLoader):
+    """yaml.SafeLoader that refuses a key given twice in one mapping, where SafeLoader keeps the last value."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                twice = key in seen
+            except TypeError:  # an unhashable key; SafeLoader refuses it below
+                continue
+            if twice:
+                raise FactError(f"{self.name}: line {key_node.start_mark.line + 1}: the key {key} is given twice in one"
+                                " mapping; GitHub and these checks could read different values, so each key appears once")
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def load_yaml(text: str, name: str):
+    """yaml.safe_load, refusing a key given twice: a workflow read by the last value of a repeated key could hold
+    another job than the one GitHub runs. FactError names the file and line."""
+    loader = _OneKeyLoader(text)
+    loader.name = name
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
+
+
+CI_FILE = ".github/workflows/ci.yml"
+
+
+def load_ci() -> dict:
+    return load_yaml((ROOT / CI_FILE).read_text(encoding="utf-8"), CI_FILE)
+
+
 def prose_files() -> list[Path]:
     """Markdown files and diagram sources that git tracks; a new one is read once it is staged."""
     files = []
@@ -157,7 +193,7 @@ def count(what: str):
         return sum(len(re.findall(r"^test_", p.read_text(encoding="utf-8"), re.MULTILINE))
                    for p in (ROOT / n for n in tracked.matching(ROOT, "policy/*_test.rego")))
     if what == "required_ci_jobs":
-        return len(required_jobs(yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))))
+        return len(required_jobs(load_ci()))
     if what == "profiles":
         return len(tracked.matching(ROOT, "profiles/*/*.yaml"))
     if what == "trust_root_tools":
@@ -413,7 +449,10 @@ def run(fix: bool = False, tag: bool = False) -> list[str]:
     check_copies(facts, errors)
     ci = ROOT / ".github/workflows/ci.yml"
     if ci.is_file():  # the required_checks count holds only while the policy job stands for the jobs it needs
-        errors += gate_errors(yaml.safe_load(ci.read_text(encoding="utf-8")))
+        try:
+            errors += gate_errors(load_ci())
+        except FactError as exc:
+            errors.append(str(exc))
     if not errors or len(facts) == len(yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))["facts"]):
         check_index(facts, errors, fix)  # an index without the facts that failed to load would be wrong
     return errors
@@ -462,12 +501,13 @@ def gate_errors(ci: dict) -> list[str]:
     as passed, so without `if: always()` a failed shard would let a pull request through. The first step is held to
     `gate_step` exactly, so no line can be dropped, softened or skipped.
     """
+    jobs = ci.get("jobs") or {}
+    errors = check_name_errors(jobs)
     needs = gate_needs(ci)
     if not needs:
-        return []
-    jobs = ci.get("jobs") or {}
+        return errors
     job = jobs[GATE]
-    errors = [f"ci.yml: the {GATE} job needs {j}; the jobs it needs are the unit test shards, named unit-1, unit-2"
+    errors += [f"ci.yml: the {GATE} job needs {j}; the jobs it needs are the unit test shards, named unit-1, unit-2"
               " and so on, one result variable each" for j in needs if not SHARD_NAME.fullmatch(j)]
     twice = sorted({j for j in needs if needs.count(j) > 1})
     if twice:
@@ -499,6 +539,19 @@ def gate_errors(ci: dict) -> list[str]:
     return errors
 
 
+def check_name_errors(jobs: dict) -> list[str]:
+    """Each ci.yml job's check has a name no other job's check has, written out with no expression.
+
+    A required check is matched by its name, so a second job named `policy` could pass for the job that gates the
+    shards. Names are compared without case, and an expression could evaluate to any name, so neither is allowed.
+    """
+    names = {jid: str(job.get("name", jid)) if isinstance(job, dict) else str(jid) for jid, job in jobs.items()}
+    return [f"ci.yml: the {jid} job reports its check as {name}; each job's check takes a name of its own, written out,"
+            " so no second check can answer for a required one" for jid, name in names.items()
+            if isinstance(jobs[jid], dict) and "name" in jobs[jid]
+            and ("${{" in name or any(other != jid and o.casefold() == name.casefold() for other, o in names.items()))]
+
+
 def ci_check_names(ci: dict) -> set[str]:
     """The name GitHub gives each required job's check: its `name:`, else its id."""
     return {job.get("name", jid) if isinstance(job, dict) else jid for jid, job in required_jobs(ci).items()}
@@ -507,7 +560,10 @@ def ci_check_names(ci: dict) -> set[str]:
 def check_ruleset() -> list[str]:
     """The required_checks fact assumes every ci.yml job is either required on main or needed by the policy job,
     which passes only when each job it needs passed."""
-    ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    try:
+        ci = load_ci()
+    except FactError as exc:
+        return [str(exc)]
     jobs = ci_check_names(ci)
     needed = {job.get("name", jid) if isinstance(job, dict) else jid for jid, job in ci["jobs"].items()} - jobs
     out = subprocess.run(["gh", "api", "repos/{owner}/{repo}/rules/branches/main"],

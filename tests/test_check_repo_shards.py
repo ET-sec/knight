@@ -207,11 +207,11 @@ def test_a_shard_with_two_pytest_steps_is_reported(shards):
     ("container", "python:3.12"),
     ("services", {"db": {"image": "postgres"}}),
     ("strategy", {"matrix": {"python": ["3.12"]}}),
-    ("name", "policy"),
+    ("name", "Python unit tests"),
 ])
 def test_a_shard_job_key_that_could_change_what_it_runs_is_reported(shards, key, value):
-    # A job that may fail reports success to the policy job; job env and defaults reach the pytest step; a second
-    # check named policy would answer for the required one.
+    # A job that may fail reports success to the policy job; job env and defaults reach the pytest step. A shard named
+    # policy is refused by scripts/facts.py too (tests/injection/test_required_checks.py).
     def soften(doc):
         doc["jobs"]["unit-3"][key] = value
 
@@ -327,3 +327,87 @@ def test_a_fourth_shard_is_named_one_of_four(shards, rename):
     assert shards(four) == [] if rename else [
         f"{CI}: shard {s} differs from the shard template at step 7; only its module list may change"
         " (scripts/check_repo.py shard_job)" for s in SHARDS]
+
+
+OPA_CHECK = "Check the OPA binary against the SHA-256 src/knight/opa.py pins"
+SEMGREP_INSTALL = "Install Semgrep in an environment of its own (version and hashes pinned)"
+PIP_INSTALL = "pip install --require-hashes -r requirements-dev.txt"
+
+
+def _setup_step(job, key, value):
+    return next(s for s in job["steps"]
+                if (str(s.get(key, "")).startswith(value) if key == "uses" else s.get(key) == value))
+
+
+@pytest.mark.parametrize("key, value, change", [
+    ("name", SEMGREP_INSTALL, lambda s: {"run": s["run"] + 'echo "PYTEST_ADDOPTS=--collect-only" >> "$GITHUB_ENV"\n'}),
+    ("name", SEMGREP_INSTALL, lambda s: {"run": s["run"] + 'echo "$RUNNER_TEMP/fake" >> "$GITHUB_PATH"\n'}),
+    ("name", OPA_CHECK, lambda s: {"run": "true\n"}),
+    ("name", OPA_CHECK, lambda s: {"env": {"BASH_ENV": "/dev/null"}}),
+    ("uses", "actions/checkout@", lambda s: {"with": {**s["with"], "ref": "main"}}),
+    ("uses", "open-policy-agent/setup-opa@", lambda s: {"with": {"version": "latest"}}),
+    ("uses", "actions/setup-python@", lambda s: {"with": {"python-version": "3.13"}}),
+    ("run", PIP_INSTALL, lambda s: {"env": {"PIP_INDEX_URL": "https://example.invalid/simple"}}),
+], ids=["semgrep-github-env", "semgrep-github-path", "opa-run", "opa-env", "checkout-ref", "opa-version",
+        "python-version", "pip-env"])
+def test_a_setup_step_changed_in_policy_and_every_shard_alike_is_reported(shards, key, value, change):
+    # The shards copy policy's setup steps, so a change made to all of them alike would match the template; each setup
+    # step is held to the constants in scripts/check_repo.py instead, all but the pinned ref of its action.
+    def alike(doc):
+        for jid in ("policy", *SHARDS):
+            step = _setup_step(doc["jobs"][jid], key, value)
+            step.update(change(step))
+
+    assert shards(alike) == [f"{CI}: the policy job's setup step with {key} {value} differs from the setup each shard"
+                             " copies; only the pinned ref of its action may change (scripts/check_repo.py SHARD_SETUP)"]
+
+
+def test_an_action_pin_bumped_in_every_job_alike_passes(shards):
+    # Dependabot moves one action's pin in every job at once, which changes no step but the ref.
+    def bump(doc):
+        for job in doc["jobs"].values():
+            for step in job["steps"]:
+                if str(step.get("uses", "")).startswith("actions/checkout@"):
+                    step["uses"] = "actions/checkout@" + "0" * 40
+
+    assert shards(bump) == []
+
+
+@pytest.mark.parametrize("key, value", [("runs-on", "ubuntu-24.04"), ("timeout-minutes", 300)])
+def test_a_shard_job_key_off_the_template_is_reported(shards, key, value):
+    def other(doc):
+        doc["jobs"]["unit-2"][key] = value
+
+    assert shards(other) == [f"{CI}: shard unit-2 differs from the shard template at {key}; only its module list may"
+                             " change (scripts/check_repo.py shard_job)"]
+
+
+def test_a_need_outside_the_shard_names_is_left_to_the_gate_errors(shards):
+    def outside(doc):
+        jobs = doc["jobs"]
+        needs = [*SHARDS, "shard_1"]
+        doc["jobs"] = {**{k: v for k, v in jobs.items() if k != "policy"}, "shard_1": copy.deepcopy(jobs["unit-3"]),
+                       "policy": jobs["policy"]}
+        jobs["policy"]["needs"] = needs
+        jobs["policy"]["steps"][0] = check_repo_facts().gate_step(needs)
+        for n, shard in enumerate(SHARDS, 1):  # policy needs four jobs, so the shards are three of four
+            _shard_step(jobs[shard])["name"] = f"Python unit tests, shard {n} of 4"
+
+    assert shards(outside) == ["ci.yml: the policy job needs shard_1; the jobs it needs are the unit test shards, named"
+                               " unit-1, unit-2 and so on, one result variable each"]
+
+
+def test_a_tests_file_that_is_no_python_module_needs_no_shard(shards):
+    (shards.root / "tests/test_data.json").write_text("{}\n")
+    gitrepo.stage(shards.root, "tests/test_data.json")
+    assert shards() == []
+
+
+def test_a_key_given_twice_in_ci_yml_is_reported(shards):
+    # PyYAML keeps the last value of a key given twice, so this check could read another job than the one that runs.
+    path = shards.root / CI
+    text = path.read_text()
+    path.write_text(text.replace("    timeout-minutes: 30\n", "    timeout-minutes: 30\n    timeout-minutes: 1\n", 1))
+    line = text[:text.index("    timeout-minutes: 30\n")].count("\n") + 2
+    assert shards() == [f"{CI}: line {line}: the key timeout-minutes is given twice in one mapping; GitHub and these"
+                        " checks could read different values, so each key appears once"]

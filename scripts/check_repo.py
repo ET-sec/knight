@@ -1051,7 +1051,12 @@ def check_lab_list(errors: list[str]) -> None:
     if CI not in names:
         errors.append(f"{CI}: missing or not tracked; its lab job runs the live tests")
         return
-    lab = (yaml.safe_load((ROOT / CI).read_text(encoding="utf-8")).get("jobs") or {}).get("lab") or {}
+    try:
+        ci = facts.load_yaml((ROOT / CI).read_text(encoding="utf-8"), CI)
+    except facts.FactError as exc:
+        errors.append(str(exc))
+        return
+    lab = (ci.get("jobs") or {}).get("lab") or {}
     steps = [s for s in lab.get("steps") or [] if isinstance(s, dict) and (s.get("env") or {}).get(livemods.LAB) == "1"]
     if len(steps) != 1:
         errors.append(f"{CI}: the lab job needs exactly one step with {livemods.LAB}: \"1\" in its env, found {len(steps)}")
@@ -1070,16 +1075,33 @@ SHARD_RUN = ("python", "-m", "pytest", "-q", "-n", "auto")
 SHARD_MODULE = re.compile(r"tests/[A-Za-z0-9_/]+\.py")
 SHARD_JOB = {"runs-on": "ubuntu-latest", "timeout-minutes": 30}
 SHARD_ENV = {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep"}
-# The setup steps a shard copies from the policy job, each found there by one key: the action it uses, its name or
-# its run line. Copying them keeps one pin per action for Dependabot to bump, and the OPA check the same in both.
-SHARD_SETUP = (
-    ("uses", "actions/checkout@"),
-    ("uses", "open-policy-agent/setup-opa@"),
-    ("name", "Check the OPA binary against the SHA-256 src/knight/opa.py pins"),
-    ("uses", "actions/setup-python@"),
-    ("run", "pip install --require-hashes -r requirements-dev.txt"),
-    ("name", "Install Semgrep in an environment of its own (version and hashes pinned)"),
+# The setup steps of the policy job and of every shard, held whole: name, run, with and env. Only the ref after the
+# `@` of an action is taken from the policy job, so a Dependabot bump that moves one pin in every job alike passes.
+# Each is found in the policy job by its action, its name or, for the one without a name, its run line.
+OPA_CHECK_RUN = (
+    'want="$(grep -oE \'"opa_linux_amd64": "[0-9a-f]{64}"\' src/knight/opa.py | cut -d\'"\' -f4)"\n'
+    'test "$(printf \'%s\\n\' "$want" | grep -cE \'^[0-9a-f]{64}$\')" -eq 1\n'
+    'echo "$want  $(command -v opa)" | sha256sum --check --strict -\n'
 )
+SEMGREP_INSTALL_RUN = (
+    'python -m venv "$RUNNER_TEMP/semgrep"\n'
+    '"$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt\n'
+)
+SHARD_SETUP = (
+    {"uses": "actions/checkout", "with": {"persist-credentials": False}},
+    {"uses": "open-policy-agent/setup-opa", "with": {"version": "1.22.0"}},  # src/knight/opa.py VERSION
+    {"name": "Check the OPA binary against the SHA-256 src/knight/opa.py pins", "run": OPA_CHECK_RUN},
+    {"uses": "actions/setup-python", "with": {"python-version": "3.12"}},
+    {"run": "pip install --require-hashes -r requirements-dev.txt"},
+    {"name": "Install Semgrep in an environment of its own (version and hashes pinned)", "run": SEMGREP_INSTALL_RUN},
+)
+
+
+def _setup_key(step: dict) -> tuple[str, str]:
+    """How a SHARD_SETUP step is found in the policy job: by its action, else its name, else its run line."""
+    if "uses" in step:
+        return "uses", step["uses"] + "@"
+    return ("name", step["name"]) if "name" in step else ("run", step["run"])
 
 
 def is_test_module(name: str) -> bool:
@@ -1089,15 +1111,23 @@ def is_test_module(name: str) -> bool:
 
 
 def shard_job(policy: dict, number: int, count: int, modules: list[str]) -> dict | str:
-    """The one job unit test shard `number` of `count` may be: the policy job's setup steps, then one pytest step over
-    `modules`. Only the module list differs from shard to shard. A string names a setup step policy lacks."""
+    """The one job unit test shard `number` of `count` may be: the SHARD_SETUP steps, each action at the ref the
+    policy job pins, then one pytest step over `modules`. Only the module list differs from shard to shard. The policy
+    job's own setup steps must equal SHARD_SETUP too; a string names one it lacks, has twice, or has changed."""
     steps = []
-    for key, value in SHARD_SETUP:
+    for template in SHARD_SETUP:
+        key, value = _setup_key(template)
         found = [s for s in policy.get("steps") or [] if isinstance(s, dict)
                  and (str(s.get(key, "")).startswith(value) if key == "uses" else s.get(key) == value)]
         if len(found) != 1:
             return f"{CI}: the {facts.GATE} job needs exactly one step with {key} {value}, which each shard copies; found {len(found)}"
-        steps.append(found[0])
+        step = dict(template)
+        if key == "uses":
+            step["uses"] = value + str(found[0]["uses"])[len(value):]
+        if found[0] != step:
+            return (f"{CI}: the {facts.GATE} job's setup step with {key} {value} differs from the setup each shard copies;"
+                    " only the pinned ref of its action may change (scripts/check_repo.py SHARD_SETUP)")
+        steps.append(step)
     run = " ".join([*SHARD_RUN, *modules])
     steps.append({"name": f"Python unit tests, shard {number} of {count}", "env": dict(SHARD_ENV), "run": run})
     return {**SHARD_JOB, "steps": steps}
@@ -1125,7 +1155,11 @@ def check_shards(errors: list[str]) -> None:
     if CI not in tracked.files(ROOT):
         errors.append(f"{CI}: missing or not tracked; its shard jobs run the unit tests")
         return
-    ci = yaml.safe_load((ROOT / CI).read_text(encoding="utf-8"))
+    try:
+        ci = facts.load_yaml((ROOT / CI).read_text(encoding="utf-8"), CI)
+    except facts.FactError as exc:
+        errors.append(str(exc))
+        return
     errors.extend(facts.gate_errors(ci))
     shards = facts.gate_needs(ci)
     if not shards:
