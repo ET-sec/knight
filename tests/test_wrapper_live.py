@@ -1,0 +1,186 @@
+"""The in-image wrapper on a real Docker daemon, seen only from the harness.
+
+Each test runs with KNIGHT_LAB_TESTS=1 and Docker, in continuous integration's (CI's) `lab` job, and never on a
+workstation by an agent. Five of them run a wrapped call of a small test tool through the production path: container
+Docker.run with a `none` spec, so the call gets the hardening every call gets (a read-only root, user 65534, every
+capability dropped, no-new-privileges, no network at all, no host mount, no shared process or interprocess communication namespace) under the
+runtime its spec names, and its control stream goes through container.control_feed and daemons.bounded. The sixth runs
+a scout nmap call against the bundled lab through run.execute.
+
+The test tool's image is built here from tests/live/images/wrapper-probe/: the wrapper stage of nmap/Dockerfile, with
+wrapper/ staged into the context by images.stage_wrapper, beside a POSIX sh probe. The probe acts only inside its own
+container, on process 1 and on its own streams, and attempts exactly four things: it holds /proc/1/fd/0 open, writes
+bytes to /proc/1/fd/1 and to its own stdout, reads /proc/1/mem once, and outlives its deadline. Every assertion is on
+what the harness takes from the wrapper (the frames, the final frame, the exit code, the wrapper's own stderr line and
+the run record), never on what the probe says it did; the one exception is the process ids the `ids` mode writes,
+which the harness accepts as the member's bytes.
+
+1. The wrapper is process 1 and the tool is not: the member the harness accepts holds the tool's own process id,
+   which is not 1, and its parent's, which is.
+2. A tool cannot write a frame through /proc/1/fd/1: the probe writes a whole frame stream there and the same bytes
+   to its stdout, and the harness accepts one member whose body is those bytes, under the wrapper's framing. A write
+   that reached the container's stdout would put a second stream in front of the wrapper's, which the reader refuses.
+3. A tool cannot dump the wrapper: the wrapper makes itself undumpable before the tool starts, so the probe's read of
+   /proc/1/mem fails, and the member the harness accepts holds no byte of the wrapper's memory.
+4. A tool holding stdin open still loses to the heartbeat: the harness stops its heartbeats with the pipe still open
+   and the probe trying to hold the wrapper's stdin, and the wrapper kills the tool once its loss window passes, long
+   before the call's timeout, withholds the member and exits 137.
+5. The deadline kills the tool before the final frame: with the wrapper's deadline set before the harness's timeout,
+   the wrapper kills the probe at its deadline and the stream ends in a final frame of status 137 with the member
+   withheld; the wrapper reaps every process before it writes that frame (wrapper/supervise), and nothing follows it.
+6. A wrapped nmap scan of the bundled lab records `framed`, with its one member sealed as evidence.
+
+The tests run the probe under runc, the class its spec names (RUNTIME); each failure message names it, since a
+/proc refusal under another runtime can come from that runtime rather than from the wrapper.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import shutil
+from pathlib import Path
+from typing import Any
+
+import pytest
+from opabin import needs_opa
+
+import fakebackend
+import livelab
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
+import sealed
+from knight import container, daemons, frames, images, lab, profile, run, wire
+
+live = pytest.mark.skipif(
+    os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
+    reason="set KNIGHT_LAB_TESTS=1 with Docker running",
+)
+
+PROBE = "wrapper-probe"
+PROBE_FOLDER = livelab.ROOT / "tests" / "live" / "images" / PROBE
+TAG = "knight-wrapper-probe:lab"
+MEMBER = "probe.out"
+CAP = 64 * 1024
+# The isolation class every probe call names, which picks its runtime (container.Isolation).
+RUNTIME = "runc"
+# The harness's own timeout for one probe call; every kill these tests wait for lands well before it.
+TIMEOUT = 120
+# How long after the control header is built the wrapper's deadline falls, in the deadline test.
+DEADLINE = 5
+# A profile for the probe, as container.Docker.run reads one: the member it declares and the limits of its container.
+PROBE_PROFILE = profile.Profile({
+    "id": "wrapper.probe",
+    "binary": "/usr/local/bin/wrapper-probe",
+    "output": {MEMBER: {"max_bytes": CAP}},
+    "capabilities": [],
+    "memory": "128m",
+    "pids": 32,
+    "timeout_seconds": TIMEOUT,
+})
+# The scout call the sixth test makes, against the bundled lab only.
+SCAN: dict[str, Any] = {"run_id": "framed", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test",
+                        "inputs": {"port_profile": "top100"}}
+
+
+@pytest.fixture(scope="module")
+def probe_image(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """The test tool image, built on the lanes daemon from a copy of its folder with wrapper/ staged in, as Knight
+    stages it for nmap and naabu (images.stage_wrapper, which stages only for a folder in images.WRAPPED)."""
+    context = tmp_path_factory.mktemp("probe") / PROBE
+    shutil.copytree(PROBE_FOLDER, context)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(images, "WRAPPED", (*images.WRAPPED, PROBE))
+        images.stage_wrapper(PROBE, livelab.ROOT, context)
+    built = livelab.docker("build", "-q", "-t", TAG, str(context), timeout=images.BUILD_SECONDS)
+    assert built.returncode == 0, built.stderr[-2000:]
+    return TAG
+
+
+def probe(image: str, *args: str) -> tuple[container.Outcome, Any]:
+    """One wrapped call of the probe in mode `args`, through container.Docker.run on the lanes daemon, and its output."""
+    spec = container.Isolation(container.NONE, "probe", livelab.engagement("wrapper"), mode=container.NONE, isolation=RUNTIME)
+    assert container.wrapped(PROBE_PROFILE, spec)
+    outcome = container.Docker(daemons.lanes()).run(PROBE_PROFILE, [PROBE_PROFILE.binary, *args], image, spec, timeout=TIMEOUT)
+    assert outcome.proc is not None, (outcome.stopped, RUNTIME)
+    return outcome, outcome.proc
+
+
+def member(proc: Any) -> frames.Member:
+    """The one member the harness accepts from a call that exited 0, read as run.py reads it (run.read_members)."""
+    assert proc.returncode == 0, (proc.returncode, proc.stderr[-2000:], RUNTIME)
+    (only,) = run.read_members(PROBE_PROFILE, proc, container.MAX_OUTPUT)
+    assert only.name == MEMBER
+    return only
+
+
+def killed(proc: Any, cause: str) -> None:
+    """The call ended in a kill for `cause`: exit 137, the member declared and withheld, the final frame last, and the
+    wrapper's own line naming the cause on stderr. The reader refuses the stream for the missing member."""
+    assert proc.returncode == 137, (proc.returncode, proc.stderr[-2000:], RUNTIME)
+    assert proc.stdout == fakebackend.withheld(MEMBER, CAP, 137), (proc.stdout[-200:], RUNTIME)
+    with pytest.raises(frames.FrameError) as refused:
+        run.read_members(PROBE_PROFILE, proc, container.MAX_OUTPUT)
+    assert refused.value.reason == "count"
+    assert f"knight-wrapper: the tool's output is not sent: {cause}\n".encode() in proc.stderr, (proc.stderr[-2000:], RUNTIME)
+
+
+@live
+def test_the_wrapper_is_pid_1_and_the_tool_is_not(probe_image: str) -> None:
+    _, proc = probe(probe_image, "ids")
+    pid, parent = member(proc).data.decode("ascii").split()
+    assert int(pid) != 1 and int(parent) == 1, (pid, parent, RUNTIME)
+
+
+@live
+def test_a_tool_cannot_write_a_frame_through_proc_1(probe_image: str) -> None:
+    forged = io.BytesIO()
+    frames.write(forged, [(MEMBER, b"a member the tool framed itself")])
+    stream = forged.getvalue()
+    _, proc = probe(probe_image, "forge", "".join(f"\\{byte:03o}" for byte in stream))
+    # The forged stream is only the body of the wrapper's one member: nothing the probe wrote reached the stream itself.
+    assert member(proc).data == stream, RUNTIME
+
+
+@live
+def test_a_tool_cannot_dump_the_wrapper(probe_image: str) -> None:
+    _, proc = probe(probe_image, "mem")
+    assert member(proc).data == b"end", RUNTIME
+
+
+@live
+def test_a_tool_holding_stdin_open_still_loses_to_the_heartbeat(probe_image: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The feed sends the header, then waits an hour for its first heartbeat: the pipe stays open and silent.
+    monkeypatch.setattr(wire, "INTERVAL_SECONDS", 3600.0)
+    outcome, proc = probe(probe_image, "hold")
+    killed(proc, "heartbeat")
+    assert outcome.seconds is not None and wire.LOSS_WINDOW_SECONDS <= outcome.seconds < TIMEOUT / 2, (outcome.seconds, RUNTIME)
+
+
+@live
+def test_the_deadline_kills_the_tool_before_the_final_frame(probe_image: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The header's deadline is the timeout plus WRAPPER_GRACE_SECONDS from now, so a grace of DEADLINE less the
+    # timeout puts the wrapper's kill DEADLINE seconds out, with the harness's own kill still TIMEOUT seconds away.
+    monkeypatch.setattr(container, "WRAPPER_GRACE_SECONDS", DEADLINE - TIMEOUT)
+    outcome, proc = probe(probe_image, "outlive")
+    killed(proc, "deadline")
+    assert outcome.seconds is not None and DEADLINE - 1 <= outcome.seconds < wire.LOSS_WINDOW_SECONDS + DEADLINE, (outcome.seconds, RUNTIME)
+
+
+@live
+@needs_opa
+def test_a_wrapped_nmap_scan_of_the_lab_records_framed(tmp_path: Path) -> None:
+    lab.up()
+    eng = livelab.engagement("wrapper")
+    _, public, verified = livelab.signed(tmp_path, eng)
+    result = run.execute({"engagement": eng, **SCAN}, verified, public)
+    assert result.status == "done", (result.status, result.reasons)
+    assert result.record is not None
+    body = sealed.body(result.record)
+    assert body["output"] == "framed", body
+    (kept,) = body["members"]
+    assert kept["name"] == "scan.xml" and kept["sha256"] == result.evidence_sha256, kept
+    data = sealed.evidence_bytes(eng, kept["sha256"])
+    assert hashlib.sha256(data).hexdigest() == kept["sha256"] and len(data) == kept["bytes"]
+    assert data.lstrip().startswith(b"<?xml"), data[:200]
+    assert any(a["port"] == 3000 and a["state"] == "open" for a in run.assets(eng, "framed"))
