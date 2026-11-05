@@ -1107,6 +1107,10 @@ def test_limitations_says_what_approval_feasibility_leaves_open() -> None:
     assert "Not yet scheduled" in closed
     gap, effect, closed = _row_with(rows, "Admission checks only part of what a call needs")
     assert "`window_too_short`" in effect and "approval expiry" not in effect
+    # Admission reads more of an approval than its expiry, and verifies none of it.
+    for phrase in ("the nonce of a call's own approval for its dedup key", "plan hash and ranks", "verifies none of them"):
+        assert phrase in effect and phrase in today, phrase
+    assert "reads only the expiry" not in effect and "reads only the expiry" not in today
     for claim in ("window feasibility", "check 9"):
         assert claim not in today and claim not in effect, claim
 

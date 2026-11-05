@@ -64,8 +64,10 @@ call's tool profile, read as `estimate.py` reads it, or `profile.DEFAULT_TIMEOUT
 load; a lookup in the OSINT lane costs `OSINT_SECONDS`.
 
 Admission never asks the gate, spends a nonce, takes a claim or looks a name up: `run.execute` and `osint.execute`
-keep every check of their own for when the call runs. Of an approval it reads only the expiry the document states,
-and it never verifies one, expands a batch or opens the nonce ledger. It writes nothing itself. An admitted submission's rows and its
+keep every check of their own for when the call runs. Of an approval it reads three things: the expiry the document
+states; the nonce of a call's own approval, for the call's dedup key; and a batch approval's plan hash
+(`plan_sha256`) and the ranks it lists, to match calls to it. It verifies none of them, and it never expands a batch
+or opens the nonce ledger. It writes nothing itself. An admitted submission's rows and its
 `sched` admit entry go through the commit service, and so does the one `sched` refuse entry of a refused submission.
 A refusal is recorded only in a chain the submission's scope verified for, and never in a closed engagement's: a
 request whose scope does not verify could name any engagement. The answer is
