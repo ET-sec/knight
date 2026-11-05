@@ -7,8 +7,9 @@ unknown, since each epoch starts a new `Tokens`.
 
 `Tokens.check` reads a request in a fixed order, after the connection's peer has been checked (`peer`): the token
 (compared with `hmac.compare_digest`; `token_unknown`), the verb against the kind's set in `VERBS`
-(`verb_not_allowed`), presence for a verb in `PRESENCE`, which adds or repeats work (`presence_required`: only
-`"terminal"` is taken, and only an operator reaches it), and then whether the verb is built yet (`not_built`).
+(`verb_not_allowed`), presence for a verb in `PRESENCE`, which adds or repeats work (`presence_required`: `"terminal"`
+and `"signed"` are taken, and only an operator reaches either; what a signed one must carry is the verb's to check),
+and then whether the verb is built yet (`not_built`).
 
 `peer(sock)` asks the kernel who is at the other end of a Unix socket: `LOCAL_PEERCRED` and `LOCAL_PEERPID` on macOS,
 `SO_PEERCRED` on Linux. Any other system refuses, so knightd never takes a peer it could not check. Until the
@@ -38,8 +39,11 @@ VERBS: dict[str, set[str]] = {
 # from an engagement already closed, so it needs none.
 PRESENCE = {"continue", "escalate", "dlq_retry"}
 NOT_BUILT = {"cancel", "escalate", "dlq_retry", "plan"}
-# The one presence knightd takes in this release: a typed confirmation at the operator's terminal.
+# The presence knightd takes: a typed confirmation at the operator's terminal, or a statement the operator signed with
+# the key file, and a passkey when the scope asks for one, which a continue after a crash needs (control.py).
 TERMINAL = "terminal"
+SIGNED = "signed"
+PRESENCES = (TERMINAL, SIGNED)
 TOKEN_FILE = "operator.token"
 TOKEN_BYTES = 32
 
@@ -134,9 +138,9 @@ class Tokens:
         if not isinstance(verb, str) or verb not in VERBS[kind]:
             shown = verb if isinstance(verb, str) else type(verb).__name__
             raise Refused("verb_not_allowed", f"a {kind} client may ask {', '.join(sorted(VERBS[kind]))}, and not {shown!r}")
-        if verb in PRESENCE and not (kind == "operator" and presence == TERMINAL):
+        if verb in PRESENCE and not (kind == "operator" and isinstance(presence, str) and presence in PRESENCES):
             raise Refused("presence_required", f"{verb} adds or repeats work, so it needs the operator present at the "
-                          f"terminal (presence {TERMINAL!r})")
+                          f"terminal (presence {TERMINAL!r}, or {SIGNED!r} with a signed statement)")
         if verb in NOT_BUILT:
             raise Refused("not_built", f"{verb} is not built yet")
         return kind

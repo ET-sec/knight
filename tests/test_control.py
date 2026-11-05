@@ -26,8 +26,9 @@ from typing import Any
 
 import pytest
 
+import fakebackend
 import knightd_fixtures as kf
-from knight import audit, commitsvc, control, intake, knightd, paths
+from knight import audit, commitsvc, control, intake, knightd, paths, run, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -570,3 +571,112 @@ def test_purge_of_an_open_engagement_is_refused_not_closed(tmp_path):
         found = ask(operator("purge", engagement=ENG))
         assert codes(found) == ["chain_broken"] and "knight audit repair" in found["refused"][0]["reason"]
         assert [r.state for r in daemon.commit.rows(ENG)] == ["queued", "queued"]
+
+
+# --- A continue after a crash takes a signed statement ----------------------------
+# Each failed before its change: knightd wrote no crash entry and took the continue at the terminal.
+
+
+def crashes(engagement: str = ENG) -> list[dict[str, Any]]:
+    return [e for e in audit.entries(engagement) if e["kind"] == "sched" and e["data"]["op"] == "crash"]
+
+
+def nothing_runs(monkeypatch) -> None:
+    """The fake container backend for the reconcile a crash restart runs, and a run.execute that answers done."""
+    fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: run.Result("done", dict(c)))
+
+
+def still_held(daemon: knightd.Daemon) -> bool:
+    return control.paused(ENG) and daemon.holds.held(ENG) and [d for d in scheds() if d["op"] == "continue"] == []
+
+
+def test_a_signed_continue_for_another_engagement_crash_entry_or_epoch_is_refused(monkeypatch, tmp_path):
+    nothing_runs(monkeypatch)
+    signed = kf.signed_scope(tmp_path)
+    kf.died_holding(signed)
+    other = tmp_path / "other"
+    other.mkdir()
+    scope.generate_key(other / "op.key", other / "op.pub")
+    with kf.running() as daemon:
+        asked = ask(operator("continue", engagement=ENG, presence="terminal"))
+        (crash,) = crashes()
+        assert crash["data"] == {"op": "crash", "taken": 1, "client": {"kind": "knightd", "pid": os.getpid()}}
+        assert codes(asked) == ["passkey_required"]
+        assert asked["crash_entry"] == {"seq": crash["seq"], "hash": crash["hash"]} and asked["epoch"] == daemon.epoch == 2
+        named, now = asked["crash_entry"], kf.now_stamp()
+        who = scope.verify(signed[0], signed[1], read_only=True)["operator"]
+
+        def refused(request: dict[str, Any], why: str) -> None:
+            found = ask(request)
+            assert codes(found) == ["signature_refused"], (why, found)
+            assert still_held(daemon), why
+
+        for why, statement in [
+            ("another engagement", control.continue_statement("lab-002", who, named, 2, now)),
+            ("an older crash entry", control.continue_statement(ENG, who, {"seq": named["seq"] - 1, "hash": named["hash"]},
+                                                                2, now)),
+            ("another hash", control.continue_statement(ENG, who, {"seq": named["seq"], "hash": "0" * 64}, 2, now)),
+            ("another epoch", control.continue_statement(ENG, who, named, 1, now)),
+            ("another operator", control.continue_statement(ENG, "operator-2", named, 2, now)),
+            ("JSON that is not canonical", json.dumps(json.loads(control.continue_statement(ENG, who, named, 2, now)),
+                                                       indent=1).encode()),
+            ("a key too many", json.dumps({**json.loads(control.continue_statement(ENG, who, named, 2, now)),
+                                           "also": 1}, sort_keys=True, separators=(",", ":")).encode()),
+        ]:
+            refused(kf.continue_request(signed, statement), why)
+        good = control.continue_statement(ENG, who, named, 2, now)
+        refused(kf.continue_request(signed, good, key=other / "op.key"), "another key")
+        refused({**kf.continue_request(signed, good), "signature": "not base64!"}, "a signature that is not base64")
+        refused({**kf.continue_request(signed, good), "scope": "lab.yaml"}, "a relative scope path")
+        refused({**kf.continue_request(signed, good, key=other / "op.key"), "pub": str(other / "op.pub")},
+                "a public key the scope is not signed with")
+        refused({k: v for k, v in kf.continue_request(signed, good).items() if k != "statement"}, "no statement")
+        assert codes(ask(operator("continue", engagement=ENG, presence="terminal"))) == ["passkey_required"]
+        # The statement naming this crash entry and this epoch lets it go, and the entry names who signed.
+        found = ask(kf.continue_request(signed, good))
+        assert codes(found) == [] and found["paused"] is False
+        (entry,) = [d for d in scheds() if d["op"] == "continue"]
+        assert {k: entry[k] for k in ("presence", "signer", "crash_seq")} == {
+            "presence": "signed", "signer": "ed25519", "crash_seq": crash["seq"]}
+        assert "signer_name" not in entry and len(entry["signature_sha256"]) == 64
+        # Answered, the crash asks no more: the same statement cannot let a later pause go, and the terminal can.
+        assert codes(ask(operator("pause", engagement=ENG))) == []
+        wait_for(lambda: daemon.holds.held(ENG) and scheds()[-1]["op"] == "pause")
+        assert codes(ask(kf.continue_request(signed, good))) == ["signature_refused"]
+        assert codes(ask(operator("continue", engagement=ENG, presence="terminal"))) == []
+
+
+def test_a_scope_whose_signers_leave_out_the_key_file_refuses_a_key_file_continue_after_a_crash(monkeypatch, tmp_path):
+    from softauth import SoftAuthenticator
+
+    nothing_runs(monkeypatch)
+    auth = SoftAuthenticator()
+    signed = kf.passkey_scope(tmp_path, auth)
+    kf.died_holding(signed)
+    with kf.running() as daemon:
+        found = kf.signed_continue(signed)
+        assert codes(found) == ["signature_refused"]
+        assert "needs a passkey signature from a listed approver to continue after a crash" in found["refused"][0]["reason"]
+        assert still_held(daemon)
+        found = kf.signed_continue(signed, passkey_signer=auth.signer())
+        assert codes(found) == []
+        (entry,) = [d for d in scheds() if d["op"] == "continue"]
+        assert (entry["presence"], entry["signer"], entry["signer_name"]) == ("signed", "webauthn", "laptop")
+        assert entry["crash_seq"] == crashes()[0]["seq"]
+
+
+def test_a_scope_with_no_approver_continues_after_a_crash_on_the_key_file_signature(monkeypatch, tmp_path):
+    nothing_runs(monkeypatch)
+    signed = kf.signed_scope(tmp_path)
+    ids = kf.died_holding(signed, count=3, taken=2)
+    with kf.running() as daemon:
+        (crash,) = crashes()
+        assert crash["data"]["taken"] == 2
+        assert codes(ask(operator("continue", engagement=ENG, presence="terminal"))) == ["passkey_required"]
+        assert codes(kf.signed_continue(signed)) == []
+        (entry,) = [d for d in scheds() if d["op"] == "continue"]
+        assert (entry["presence"], entry["signer"], entry["crash_seq"]) == ("signed", "ed25519", crash["seq"])
+        assert not control.paused(ENG) and not daemon.holds.held(ENG)
+        wait_for(lambda: all(r.state == "done" for r in daemon.commit.rows(ENG)), seconds=60)
+        assert sorted(r.call_id for r in daemon.commit.rows(ENG)) == sorted(ids)

@@ -23,8 +23,10 @@ No `sched` entry names a target or holds a list of calls: it carries a submissio
 of what was sent and who sent it, so it stays under 16 KiB (kibibytes) however large the submission. Every entry is
 checked against that bound before it is written.
 
-When knightd starts again after it died (knightd.py, the restart), three more requests settle what the dead one left:
-`requeue` appends one `sched` requeue entry, then puts the named leased rows back to queued; `settle` moves a row to
+When knightd starts again after it died (knightd.py, the restart), more requests record and settle what the dead one
+left. `crashed` appends one `sched` `{"op": "crash", "taken", "client"}` entry, once per engagement in an epoch, when
+the restart finds calls the dead knightd had taken, before anything settles them; a continue past that entry takes a
+signed statement (control.py). `requeue` appends one `sched` requeue entry, then puts the named leased rows back to queued; `settle` moves a row to
 the final state its outcome in the chain names; `recover_admit` records the admit entry of a submission whose rows
 were written and whose `admit_seq` never was, writing that entry first, marked `"recovered": true`, when the chain
 holds none for it. `requeue` and `recover_admit` write their entry before they change a row, so a knightd that dies
@@ -228,6 +230,8 @@ class CommitService:
         self._store: QueueStore | None = None
         # Engagements that already hold this epoch's knightd_start entry.
         self._announced: set[str] = set()
+        # Engagements that already hold this epoch's sched crash entry.
+        self._crashed: set[str] = set()
         self.epoch = 0
         # What the store could not keep out of backups, one reason each (queuestore.py); knightd says so at start.
         self.not_excluded: list[str] = []
@@ -458,6 +462,24 @@ class CommitService:
             return entry, [i for i in moving if store.transition(i, "queued")]
 
         return self._call(requeue)
+
+    def crashed(self, engagement: str, taken: int) -> dict[str, Any] | None:
+        """Append one sched crash entry, `{"op": "crash", "taken", "client"}`: the restart found `taken` calls of the
+        engagement that the dead knightd had taken, so it died holding them. Return the entry. It is written once per
+        engagement in this epoch; asked again, as a continue that runs the restart again asks it, nothing is written
+        and the answer is None. The entry names no call, so its size does not grow with the count."""
+        if type(taken) is not int or taken < 1:
+            raise CommitError(f"a crash entry counts at least one call the dead knightd took, and this one counts "
+                              f"{taken!r}")
+
+        def crashed() -> dict[str, Any] | None:
+            if engagement in self._crashed:
+                return None
+            entry = self._append(engagement, {"op": "crash", "taken": taken, "client": self._me()})
+            self._crashed.add(engagement)
+            return entry
+
+        return self._call(crashed)
 
     def settle(self, call_id: str, state: str, outcome_seq: int | None) -> bool:
         """Move an unfinished row to the final `state` its outcome in the chain names (or `abandoned`, with none). A

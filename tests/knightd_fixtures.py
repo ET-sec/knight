@@ -15,19 +15,21 @@ A test module imports `short_home` and asks for it with `pytest.mark.usefixtures
 
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import socket
 import struct
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from knight import keystore, knightd, passkey, paths, queuestore, scope
+from knight import control, keystore, knightd, passkey, paths, queuestore, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -160,3 +162,76 @@ def submit(signed: tuple[Path, Path], batch: list[dict[str, Any]], token: str | 
     if token is not None:
         request["token"] = token
     return request
+
+
+def passkey_scope(folder: Path, auth: Any) -> tuple[Path, Path]:
+    """The lab scope with one passkey approver, `auth`'s "laptop", signed with the key file and the passkey, verified
+    once as a foreground command verifies it (so its approvers are pinned and its policy recorded), and the
+    engagement's evidence key made under it. Its `approval_signers` are the default, so the key file alone signs
+    nothing it covers."""
+    path = folder / "lab.yaml"
+    shutil.copy(EXAMPLE, path)
+    private, public = folder / "op.key", folder / "op.pub"
+    scope.generate_key(private, public)
+    scope.add_approver(path, auth.approver("laptop"))
+    scope.sign(path, private, auth.signer())
+    scope.verify(path, public)
+    evidence_key(path, public)
+    return path, public
+
+
+def died_holding(signed: tuple[Path, Path], count: int = 3, taken: int = 1,
+                 engagement: str = ENGAGEMENT) -> list[str]:
+    """Leave the queue as a knightd that died holding calls leaves it: `count` calls admitted through a knightd in this
+    process that runs none of them, that knightd stopped and its pause flag taken away, then the first `taken` of them
+    leased under its epoch. The next knightd settles those, so its restart is a crash. Return the call ids."""
+    with running() as daemon:
+        paused = ask({"verb": "pause", "token": operator_token(), "engagement": engagement}, control_path())
+        assert paused["refused"] == []
+        found = ask(submit(signed, calls(count, engagement), operator_token(), workers=1))
+        assert found["refused"] == [] and len(found["admitted"]) == count
+        epoch = daemon.epoch
+    assert control.clear_pause(engagement)
+    ids = list(found["admitted"])
+    store = queuestore.SqliteQueue(queuestore.queue_path(), writer=True)
+    try:
+        for call_id in ids[:taken]:
+            assert store.lease(call_id, epoch)
+    finally:
+        store.close()
+    return ids
+
+
+def now_stamp() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def continue_request(signed: tuple[Path, Path], statement: bytes, engagement: str = ENGAGEMENT,
+                     key: Path | None = None, passkey_signer: Callable[..., Any] | None = None) -> dict[str, Any]:
+    """A continue with presence `signed`: `statement` signed with the operator's key file (the scope's `op.key`
+    unless `key` names another), with an assertion from `passkey_signer` over the same bytes when one is given, and
+    the scope and public key it checks against."""
+    private = key or signed[1].with_name("op.key")
+    signature = scope._private_key(private).sign(statement)
+    request: dict[str, Any] = {"verb": "continue", "token": operator_token(), "engagement": engagement,
+                               "presence": "signed", "statement": statement.decode("utf-8"),
+                               "signature": base64.b64encode(signature).decode("ascii"), "scope": str(signed[0]),
+                               "pub": str(signed[1])}
+    if passkey_signer is not None:
+        verified = scope.verify(signed[0], signed[1], read_only=True)
+        request["passkey"] = passkey_signer(statement, passkey.approvers(verified),
+                                            f"continue {engagement} after a crash")
+    return request
+
+
+def signed_continue(signed: tuple[Path, Path], engagement: str = ENGAGEMENT, key: Path | None = None,
+                    passkey_signer: Callable[..., Any] | None = None) -> dict[str, Any]:
+    """Continue `engagement` after a crash as knight continue does: a continue at the terminal is refused
+    `passkey_required` naming the crash entry and knightd's epoch, the statement naming both is signed as knight
+    resume signs one (`continue_request`), and the signed continue is sent. Return knightd's answer to it."""
+    asked = ask({"verb": "continue", "token": operator_token(), "engagement": engagement, "presence": "terminal"},
+                control_path())
+    assert [r["reason_code"] for r in asked["refused"]] == ["passkey_required"], asked
+    operator = scope.verify(signed[0], signed[1], read_only=True).get("operator")
+    statement = control.continue_statement(engagement, operator, asked["crash_entry"], asked["epoch"], now_stamp())
+    return ask(continue_request(signed, statement, engagement, key, passkey_signer), control_path())

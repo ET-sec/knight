@@ -14,6 +14,7 @@ every test here points `queuestore.TMUTIL` at None, as tests/test_queuestore.py 
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import threading
 from dataclasses import replace
@@ -493,3 +494,33 @@ def test_purge_closed_takes_the_rows_and_leaves_no_document_in_the_log(service):
     assert not [m for m in (marks[0], marks[2], marks[3]) if m in on_disk(db)]
     # Purged again, nothing more goes; the leased row is named again.
     assert service.purge_closed(ENGAGEMENT) == (0, [new[1].call_id])
+
+
+def test_a_crash_entry_names_no_call_and_stays_under_16_kib(service):
+    """Failed before its change: the service had no crash request. The entry counts
+    the calls the dead knightd took and names none of them, once per engagement in an epoch."""
+    sub = submission()
+    new = rows(sub, 1_500)
+    assert service.admit(sub, new, cap=10_000, client=CLIENT).admitted
+    for row in new[:1_000]:
+        assert service.lease(row.call_id)
+    for taken in (0, -1, True, "3", None):
+        with pytest.raises(commitsvc.CommitError, match="at least one call"):
+            service.crashed(ENGAGEMENT, taken)  # type: ignore[arg-type]
+    assert [e["data"]["op"] for e in sched()] == ["admit"]
+    entry = service.crashed(ENGAGEMENT, 1_000)
+    assert entry is not None and entry["kind"] == commitsvc.SCHED
+    assert entry["data"] == {"op": "crash", "taken": 1_000, "client": {"kind": "knightd", "pid": os.getpid()}}
+    text = json.dumps(entry)
+    assert len(text.encode()) < 16 * 1024
+    assert not any(t in text for t in TARGETS) and not any(r.call_id in text for r in new)
+    # Asked again in this epoch, as a continue that runs the restart again asks it, nothing more is written.
+    assert service.crashed(ENGAGEMENT, 1_000) is None
+    assert [e["data"]["op"] for e in sched()] == ["admit", "crash"]
+    # A chain that holds engagement_closed takes no crash entry.
+    other = "eng-commit-2"
+    audit.append(other, audit.CLOSED, {"shred": {"status": "complete"}})
+    chain = audit.chain_path(other).read_bytes()
+    with pytest.raises(audit.AuditError, match="closed"):
+        service.crashed(other, 1)
+    assert audit.chain_path(other).read_bytes() == chain

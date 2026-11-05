@@ -84,14 +84,16 @@ def test_presence_is_accepted_only_from_an_operator_at_a_terminal():
     tok = tokens.Tokens(3)
     operator, loop = tok.operator, tok.issue("loop")
     for verb in sorted(tokens.PRESENCE):
-        for presence in (None, "", "passkey", "Terminal", 1):
+        for presence in (None, "", "passkey", "Terminal", "Signed", 1):
             assert refusal(tok, operator, verb, presence) == "presence_required", (verb, presence)  # type: ignore[arg-type]
-        # Presence comes before not_built, so escalate and dlq_retry ask for it first.
+        # Presence comes before not_built, so escalate and dlq_retry ask for it first. A signed statement is presence
+        # too, from the operator alone.
         expected = "not_built" if verb in tokens.NOT_BUILT else None
-        assert refusal(tok, operator, verb, "terminal") == expected
-        # The loop and a viewer never reach presence: their kind lacks the verb.
-        assert refusal(tok, loop, verb, "terminal") == "verb_not_allowed"
-        assert refusal(tok, None, verb, "terminal") == "verb_not_allowed"
+        for presence in ("terminal", "signed"):
+            assert refusal(tok, operator, verb, presence) == expected, (verb, presence)
+            # The loop and a viewer never reach presence: their kind lacks the verb.
+            assert refusal(tok, loop, verb, presence) == "verb_not_allowed"
+            assert refusal(tok, None, verb, presence) == "verb_not_allowed"
     # A verb that needs no presence ignores it.
     assert refusal(tok, loop, "submit", "terminal") is None
 

@@ -34,8 +34,18 @@ first, then the frame, then the token, the verb and presence (`Tokens.check`). T
 - `continue`, for the operator present at the terminal: refused while the engagement is halted (a halt is lifted by
   `knight resume` alone) or while its chain does not verify (`knight audit repair` mends it). An engagement whose
   restart could not settle what the last knightd left (`chain_broken`, `reconcile_failed`, knightd.py) has that
-  restart run again first, and the continue is refused with its reason while it still fails. Otherwise the
-  continue is recorded first, `sched` `{"op": "continue", "client", "presence"}`, with `lanes`, the held lanes it
+  restart run again first, and the continue is refused with its reason while it still fails. When the chain's
+  newest `sched` crash entry (a restart that settled calls the dead knightd had taken, knightd.py) has no later
+  signed continue naming it (`unanswered_crash`), the terminal is not enough: the continue is refused
+  `passkey_required`, the answer naming the entry (`crash_entry`, `{"seq", "hash"}`) and this knightd's `epoch`.
+  A continue with presence `signed` then carries `statement`, `signature`, an optional `passkey` assertion and the
+  absolute `scope` and `pub`. The scope verifies read only and names the engagement, the statement is
+  `continue_statement`'s canonical JSON naming that entry, this epoch and the scope's operator, the signature checks
+  with the public key, and `passkey.check_document` holds it to the scope's signer policy, as knight resume's
+  statement is held (`check_signed`); a scope with no approver takes the key file alone. Anything else is refused
+  `signature_refused`, naming why. knightd writes no policy record and no counter for it; knight continue does.
+  Otherwise the continue is recorded first, `sched` `{"op": "continue", "client", "presence"}`, a signed one with
+  `signer`, `signer_name` for a passkey, `crash_seq` and `signature_sha256`, and with `lanes`, the held lanes it
   reopens joined by commas, when there are any, then the flag is cleared, the lanes reopened and the hold released,
   so no call starts because of a continue the chain does not hold. An engagement with a held lane and no pause can
   be continued too. A pause that lands while the continue is being recorded keeps the engagement paused, and a lane
@@ -58,6 +68,7 @@ entries under the chain's lock, as `knight reconcile` does.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -68,10 +79,10 @@ import sys
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
-from knight import admission, audit, commitsvc, intake, osint, paths, queuestore, tokens
+from knight import admission, anchor, audit, commitsvc, intake, osint, passkey, paths, queuestore, scope, tokens
 from knight.output import terminal as t
 
 PAUSE_FOLDER = "pause"
@@ -93,6 +104,13 @@ LANE_FOLDER = "lanestop"
 DECOY_STOP = "decoy_stop"
 # A lane name a lane flag and a continue entry hold: a catalog folder name.
 LANE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+# The sched op a restart writes when the dead knightd died holding calls (commitsvc.CommitService.crashed), and what
+# a continue past it signs (`continue_statement`): canonical JSON holding exactly STATEMENT_KEYS, at most
+# STATEMENT_MAX bytes, and checked as knight resume's statement is, against the scope's signer policy.
+CRASH = "crash"
+AFTER_CRASH = "after_crash"
+STATEMENT_KEYS = frozenset({"engagement", "continue", "operator", "crash_entry", "epoch", "time"})
+STATEMENT_MAX = 4096
 
 
 class ControlError(Exception):
@@ -101,6 +119,35 @@ class ControlError(Exception):
 
 def refusal(code: str, reason: str, verb: str | None = None) -> dict[str, Any]:
     return {"verb": verb, "refused": [{"index": None, "reason_code": code, "reason": reason}]}
+
+
+def _canonical(body: Any) -> bytes:
+    """Canonical JSON, sorted keys and no spaces, as approval.canonical_bytes writes a signed document."""
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def continue_statement(engagement: str, operator: Any, crash_entry: dict[str, Any], epoch: int, time: str) -> bytes:
+    """What a continue after a crash signs, as knight resume signs its statement: canonical JSON naming the engagement,
+    the scope's operator, the crash entry it answers (`{"seq", "hash"}`) and the epoch of the knightd that asked, so
+    it answers that crash alone, on that knightd alone."""
+    return _canonical({"engagement": engagement, "continue": AFTER_CRASH, "operator": operator,
+                       "crash_entry": crash_entry, "epoch": epoch, "time": time})
+
+
+def unanswered_crash(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The newest `sched` crash entry of a verified chain, as `{"seq", "hash"}`, unless a later `sched` continue
+    answered it: one with presence `signed` whose `crash_seq` is its seq. None when no crash waits for an answer."""
+    sched = [e for e in entries if e.get("kind") == commitsvc.SCHED and isinstance(e.get("data"), dict)]
+    crashes = [e for e in sched if e["data"].get("op") == CRASH]
+    if not crashes:
+        return None
+    crash = crashes[-1]
+    for e in sched:
+        data = e["data"]
+        if (e["seq"] > crash["seq"] and data.get("op") == "continue" and data.get("presence") == tokens.SIGNED
+                and data.get("crash_seq") == crash["seq"]):
+            return None
+    return {"seq": crash["seq"], "hash": crash["hash"]}
 
 
 def pause_folder() -> Path:
@@ -510,9 +557,10 @@ class Control(intake.Intake):
         if verb == "pause":
             return self.pause(request, client)
         if verb == "continue":
-            if request.get("presence") != tokens.TERMINAL:
+            presence = request.get("presence")
+            if not (isinstance(presence, str) and presence in tokens.PRESENCES):
                 return refusal("presence_required", f"continue needs the operator at the terminal (presence "
-                               f"{tokens.TERMINAL!r})", verb), None
+                               f"{tokens.TERMINAL!r}, or {tokens.SIGNED!r} with a signed statement)", verb), None
             return self.proceed(request, client), None
         if verb == "purge":
             return self.purge(request), None
@@ -606,7 +654,32 @@ class Control(intake.Intake):
         unsettled = self.settle(engagement)
         if unsettled is not None:
             return unsettled
+        try:
+            crash = unanswered_crash(audit.entries(engagement))
+        except (audit.AuditError, ValueError) as exc:
+            return refusal("chain_broken", f"the audit chain of {engagement} does not verify ({exc}); mend it with knight "
+                           "audit repair, then continue", "continue")
         data: dict[str, Any] = {"op": "continue", "client": client, "presence": tokens.TERMINAL}
+        if request.get("presence") == tokens.SIGNED:
+            if crash is None:
+                return refusal("signature_refused", f"engagement {engagement} has no crash a signed statement could "
+                               "answer; continue it at the terminal", "continue")
+            try:
+                signer = self.check_signed(request, engagement, crash)
+            except ControlError as exc:
+                return refusal("signature_refused", f"the signed continue of {engagement} is refused, so it stays "
+                               f"paused: {exc}", "continue")
+            data.update({"presence": tokens.SIGNED, "signer": signer.get("kind"), "crash_seq": crash["seq"],
+                         "signature_sha256": signer.get("signature_sha256")})
+            if isinstance(signer.get("name"), str):
+                data["signer_name"] = signer["name"]
+        elif crash is not None:
+            asked = refusal("passkey_required", f"the restart of {engagement} settled calls the last knightd had taken "
+                            f"(sched crash entry {crash['seq']}), so continue needs a statement naming that entry and "
+                            f"epoch {self.tokens.epoch}, signed with the operator's key, and with a passkey when the "
+                            "scope lists approvers, as knight resume signs one", "continue")
+            asked.update({"crash_entry": crash, "epoch": self.tokens.epoch})
+            return asked
         if lanes:
             # The lanes this continue reopens, by name; a sched field holds no list.
             data["lanes"] = ",".join(sorted(lanes))
@@ -631,6 +704,71 @@ class Control(intake.Intake):
         if lanes:
             answer["lanes"] = sorted(lanes)
         return answer
+
+    def check_signed(self, request: dict[str, Any], engagement: str, crash: dict[str, Any]) -> dict[str, Any]:
+        """The signer of a signed continue, once its statement answers `crash` on this knightd and its signatures hold
+        to the scope's signer policy, as `audit.resume` checks a resume; else ControlError naming why. The scope is
+        verified read only, and nothing is written: knight continue records the passkey settings and the counter."""
+        statement, signature = request.get("statement"), request.get("signature")
+        if not isinstance(statement, str) or not statement:
+            raise ControlError("a signed continue carries its statement, as text")
+        try:
+            raw = statement.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ControlError("the statement is not UTF-8 text") from None
+        if len(raw) > STATEMENT_MAX:
+            raise ControlError(f"the statement takes {len(raw)} bytes, and one takes at most {STATEMENT_MAX}")
+        if not isinstance(signature, str) or not signature:
+            raise ControlError("a signed continue carries the operator's signature, in base64")
+        named: list[Path] = []
+        for key in ("scope", "pub"):
+            value = request.get(key)
+            if not (isinstance(value, str) and value and PurePath(value).is_absolute()):
+                raise ControlError(f"{key} is the absolute path of the file, as a string")
+            named.append(Path(value))
+        scope_path, pub_path = named
+        problem = admission.files_problem(scope_path, pub_path, None)
+        if problem is not None:
+            raise ControlError(problem)
+        try:
+            verified = scope.verify(scope_path, pub_path, read_only=True)
+        except (scope.ScopeError, anchor.AnchorError, OSError, ValueError) as exc:
+            raise ControlError(f"the scope does not verify: {exc}") from None
+        if verified.get("engagement") != engagement:
+            raise ControlError(f"the scope is for {verified.get('engagement')!r}, not {engagement!r}")
+        try:
+            body = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise ControlError("the statement is not JSON") from None
+        if not isinstance(body, dict) or set(body) != STATEMENT_KEYS:
+            raise ControlError(f"the statement holds exactly {', '.join(sorted(STATEMENT_KEYS))}")
+        if _canonical(body) != raw:
+            raise ControlError("the statement is not canonical JSON (sorted keys, no spaces)")
+        wanted = {"engagement": engagement, "continue": AFTER_CRASH, "operator": verified.get("operator"),
+                  "crash_entry": crash, "epoch": self.tokens.epoch}
+        for key, value in wanted.items():
+            # Compared as the canonical bytes, so true is never taken for 1.
+            if _canonical(body[key]) != _canonical(value):
+                raise ControlError(f"the statement's {key} is {body[key]!r}, and this continue needs {value!r}")
+        if not isinstance(body["time"], str) or not body["time"]:
+            raise ControlError("the statement's time is the time it was signed, as text")
+        try:
+            signed = base64.b64decode(signature, validate=True)
+        except ValueError:
+            raise ControlError("the signature is not base64") from None
+        try:
+            scope._public_key(pub_path).verify(signed, raw)
+        except anchor.AnchorError as exc:
+            raise ControlError(str(exc)) from None
+        except Exception:  # noqa: BLE001 - any failure means the signature does not check
+            raise ControlError("the signature does not check with the operator's public key") from None
+        doc: dict[str, Any] = {"signature": signature}
+        if request.get("passkey") is not None:
+            doc["passkey"] = request["passkey"]
+        try:
+            return passkey.check_document(doc, raw, verified, what="to continue after a crash")
+        except (passkey.PasskeyError, anchor.AnchorError) as exc:
+            raise ControlError(str(exc)) from None
 
     def settle(self, engagement: str) -> dict[str, Any] | None:
         """Run the restart again for an engagement knightd could not settle when it started; None once it is settled

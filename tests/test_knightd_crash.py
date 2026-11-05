@@ -228,7 +228,8 @@ def test_kill_9_knightd_restarts_paused_with_the_queue_intact(signed, tmp_path):
         # Paused: no call starts before continue.
         time.sleep(1.0)
         assert lines(done_log) == [] and counted("queued") == 50
-        assert proceed()["refused"] == []
+        # The restart settled two calls the dead knightd took, so the continue takes a signed statement.
+        assert kf.signed_continue(signed)["refused"] == []
         wait_for(lambda: counted("done") == 50, what="the 50 calls to run after continue")
         # Each call ran once, the two the dead knightd held included, since neither reached its commit.
         assert sorted(lines(done_log)) == sorted(ids)
@@ -260,7 +261,7 @@ def test_a_call_that_reached_its_commit_is_never_queued_again(monkeypatch, signe
         assert (rows[waiting].state, rows[waiting].lease_count) == ("queued", 0)
         assert [e["data"]["count"] for e in sched("requeue")] == [1]
         assert daemon.holds.reason(ENG) == "knightd_restart"
-        assert proceed()["refused"] == []
+        assert kf.signed_continue(signed)["refused"] == []
         wait_for(lambda: counted("done") == 3, what="the two queued calls to run")
     assert sorted(seen.ids) == sorted([leased, waiting])
     # Run again on what is now settled, a start changes nothing: the next knightd requeues nothing.
@@ -397,7 +398,10 @@ def test_continue_after_a_failed_reconcile_settles_what_the_dead_knightd_left(mo
         assert store.lease(ids[0], 1) and store.lease(ids[1], 1)
     with kf.running() as daemon:
         assert daemon.holds.reason(ENG) == "reconcile_failed"
-        assert proceed()["refused"] == []
+        # The first restart recorded the crash before its reconcile failed; continue runs the restart again, which
+        # records nothing more, and then asks for the signed statement.
+        assert kf.signed_continue(signed)["refused"] == []
+        assert len(sched("crash")) == 1
         # Continue ran the restart again: the two rows the dead knightd leased, with no start, went back to queued.
         assert len(tries) == 2
         assert [e["data"]["count"] for e in sched("requeue")] == [2]
@@ -718,3 +722,129 @@ def test_a_knightd_with_no_alerts_toml_sends_no_ping(signed, tmp_path):
     assert pings(log) == []
     assert not Path(f"{log}.pings").exists()
     assert "knightd: dead man's switch: off: no receiver set" in out.read_text(errors="replace")
+
+
+# A restart that settles a call the dead knightd took records the crash, and only a
+# statement signed as knight resume signs one continues past it. Each failed before its change, but the queued-only
+# one: knightd wrote no crash entry and took the continue at the terminal.
+
+
+def answered_by(crash: dict[str, Any]) -> list[dict[str, Any]]:
+    return [e["data"] for e in sched("continue") if e["seq"] > crash["seq"]]
+
+
+def test_continue_after_a_crash_needs_a_passkey(tmp_path):
+    """Map row 2.3/13."""
+    from softauth import SoftAuthenticator
+
+    auth = SoftAuthenticator()
+    folder = tmp_path / "scope"
+    folder.mkdir()
+    signed = kf.passkey_scope(folder, auth)
+    held_log, done_log = tmp_path / "held.log", tmp_path / "done.log"
+    first_out, second_out = tmp_path / "first.out", tmp_path / "second.out"
+    with knightd_child("hold", held_log, first_out) as first:
+        assert ready(first, first_out)["epoch"] == 1
+        found = kf.ask(kf.submit(signed, kf.calls(6), kf.operator_token(), workers=2), timeout=120)
+        assert found["refused"] == [] and len(found["admitted"]) == 6
+        ids = list(found["admitted"])
+        wait_for(lambda: len(lines(held_log)) == 2 and counted("leased") == 2, what="the stub to hold two calls open")
+        os.kill(first.pid, signal.SIGKILL)
+        assert first.wait(timeout=60) == -signal.SIGKILL
+    with knightd_child("done", done_log, second_out) as second:
+        status = ready(second, second_out)
+        assert status["epoch"] == 2 and status["paused"] == {ENG: "knightd_restart"}
+        (crash,) = sched("crash")
+        assert crash["data"] == {"op": "crash", "taken": 2, "client": {"kind": "knightd", "pid": second.pid}}
+        # The crash is recorded before anything settles what the dead knightd held.
+        (requeued,) = sched("requeue")
+        assert crash["seq"] < requeued["seq"]
+        # At the terminal, the continue is refused, naming the crash entry and this knightd's epoch, and no call starts.
+        found = proceed()
+        assert [r["reason_code"] for r in found["refused"]] == ["passkey_required"]
+        assert found["crash_entry"] == {"seq": crash["seq"], "hash": crash["hash"]} and found["epoch"] == 2
+        time.sleep(1.0)
+        assert lines(done_log) == [] and counted("queued") == 6 and sched("continue") == []
+        # The key file alone does not sign for a scope that lists an approver.
+        found = kf.signed_continue(signed)
+        assert [r["reason_code"] for r in found["refused"]] == ["signature_refused"]
+        assert lines(done_log) == [] and sched("continue") == []
+        # Signed with the key file and the passkey, it lets the engagement go, and the entry names who signed.
+        found = kf.signed_continue(signed, passkey_signer=auth.signer())
+        assert found["refused"] == [] and found["paused"] is False
+        (entry,) = answered_by(crash)
+        assert {k: entry[k] for k in ("presence", "signer", "signer_name", "crash_seq")} == {
+            "presence": "signed", "signer": "webauthn", "signer_name": "laptop", "crash_seq": crash["seq"]}
+        assert len(entry["signature_sha256"]) == 64 and "statement" not in entry
+        wait_for(lambda: counted("done") == 6, what="the six calls to run after the signed continue")
+        assert sorted(lines(done_log)) == sorted(ids)
+        second.terminate()
+        assert second.wait(timeout=60) == 0
+    assert "Traceback" not in first_out.read_text(errors="replace") + second_out.read_text(errors="replace")
+
+
+def test_a_restart_with_only_queued_calls_writes_no_crash_entry_and_continues_at_the_terminal(monkeypatch, signed):
+    """Owner question 3: a knightd that died holding no call leaves no crash. Passes before the change too; it keeps
+    the crash entry to restarts that settle a taken call."""
+    seen = Seen()
+    monkeypatch.setattr(run, "execute", seen)
+    ids = admitted(signed, kf.calls(3))
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) == "knightd_restart"
+        assert sched("crash") == []
+        assert proceed()["refused"] == []
+        wait_for(lambda: counted("done") == 3, what="the three calls to run")
+    assert sorted(seen.ids) == sorted(ids)
+    assert [e["data"]["presence"] for e in sched("continue")] == ["terminal"]
+
+
+def test_a_crash_under_an_operator_pause_still_needs_the_signed_continue(monkeypatch, signed):
+    """A pause flag of any reason never hides the crash: the operator's own flag, written while knightd was down,
+    holds the engagement under its reason, and the continue still needs the signed statement."""
+    fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address=ADDRESS))
+    seen = Seen()
+    monkeypatch.setattr(run, "execute", seen)
+    ids = admitted(signed, kf.calls(3))
+    with writer() as store:
+        assert store.lease(ids[0], 1)
+    flag = control.write_pause(ENG, control.DEFAULT_REASON, "operator", 4242)
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) == flag["reason"] != "knightd_restart"
+        (crash,) = sched("crash")
+        assert crash["data"]["taken"] == 1
+        found = proceed()
+        assert [r["reason_code"] for r in found["refused"]] == ["passkey_required"]
+        assert found["crash_entry"]["seq"] == crash["seq"]
+        assert seen.ids == [] and control.read_pause(ENG) == flag
+        assert kf.signed_continue(signed)["refused"] == []
+        assert [e["crash_seq"] for e in answered_by(crash)] == [crash["seq"]]
+        wait_for(lambda: counted("done") == 3, what="the three calls to run")
+    assert sorted(seen.ids) == sorted(ids)
+
+
+def test_a_crash_a_second_restart_leaves_unanswered_still_needs_the_signed_continue(monkeypatch, signed):
+    """The restart that settled the crash wrote its entry, and nobody continued; the next restart finds only queued
+    calls and writes none, and still asks for the statement, naming the first entry and its own epoch."""
+    fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address=ADDRESS))
+    seen = Seen()
+    monkeypatch.setattr(run, "execute", seen)
+    ids = admitted(signed, kf.calls(3))
+    with writer() as store:
+        assert store.lease(ids[0], 1)
+    with kf.running() as daemon:
+        assert daemon.epoch == 2
+        (crash,) = sched("crash")
+    assert [r.state for r in stored().values()] == ["queued"] * 3
+    with kf.running() as daemon:
+        assert daemon.epoch == 3 and daemon.holds.reason(ENG) == "knightd_restart"
+        assert sched("crash") == [crash]
+        found = proceed()
+        assert [r["reason_code"] for r in found["refused"]] == ["passkey_required"]
+        assert found["crash_entry"] == {"seq": crash["seq"], "hash": crash["hash"]} and found["epoch"] == 3
+        assert seen.ids == []
+        assert kf.signed_continue(signed)["refused"] == []
+        wait_for(lambda: counted("done") == 3, what="the three calls to run")
+    assert sorted(seen.ids) == sorted(ids)
+    # Answered, the crash asks no more: the next restart, with nothing unfinished, holds nothing.
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) is None

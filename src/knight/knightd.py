@@ -25,9 +25,12 @@ What this module holds:
     its marker alone, every row stays as it was.
   - Its chain is read, verified (`audit.entries`). One that does not verify keeps the engagement paused
     (`chain_broken`) with its rows untouched, and knightd names `knight audit repair`.
-  - When a row is leased or started under an older epoch, or a row's call reached its commit, `reconcile.reconcile`
-    runs first, so each open start whose call died with the old knightd gets its outcome. A reconcile that raises
-    keeps the engagement paused (`reconcile_failed`) with its rows untouched.
+  - When a row is leased or started under an older epoch, or a row's call reached its commit, the dead knightd
+    died holding calls: that is a crash. The chain gets one `sched` crash entry counting those rows
+    (`CommitService.crashed`), before anything settles them, and a continue past it takes a statement the operator
+    signed (control.py). A restart that finds only queued rows writes none. Then `reconcile.reconcile` runs, so
+    each open start whose call died with the old knightd gets its outcome. A reconcile that raises keeps the
+    engagement paused (`reconcile_failed`) with its rows untouched.
   - A call reached its commit when the chain holds a `call_started` entry whose `call_id` is the row's: the entry
     run.py and osint.py write before anything runs (commit.py). Such a row is never queued again. It takes the
     final state of its outcome, the last `call` or `osint_query` entry naming that start (`reconcile._outcome`), or
@@ -542,7 +545,12 @@ def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: 
         return failed(HALTED)
     rows = commit.rows(engagement, queuestore.UNFINISHED)
     starts = _starts(entries)
-    if any((r.state in TAKEN and (r.epoch is None or r.epoch < commit.epoch)) or r.call_id in starts for r in rows):
+    taken = sum(1 for r in rows if (r.state in TAKEN and (r.epoch is None or r.epoch < commit.epoch))
+                or r.call_id in starts)
+    if taken:
+        # The dead knightd died holding calls: the crash is recorded before anything settles them, so a continue past
+        # it takes a signed statement (control.py). Asked again on a continue, it writes nothing more.
+        commit.crashed(engagement, taken)
         try:
             report = reconcile.reconcile(engagement)
         except Exception as exc:  # noqa: BLE001 - whatever stops reconcile leaves every row as it was
