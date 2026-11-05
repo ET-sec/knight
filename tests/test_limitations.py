@@ -590,6 +590,30 @@ def test_the_domain_prefix_row_says_scope_sign_refuses_the_seven_key_file() -> N
     assert "def test_scope_sign_refuses_a_file_made_of_the_callback_statements_seven_keys(" in test
 
 
+def test_the_recheck_pages_name_every_summary_the_run_holds() -> None:
+    """The two pages that describe the renewal's recheck of the
+    owner's proof said it checks again any answer that is due, which read as the scope on disk alone, and the
+    `signature_verified` row said nothing of the schema check `knight scope sign` now makes before it signs. Each page
+    now names every summary the run's calls hold, each checked with its own summary's scope and interval, and the row
+    says the command refuses a file the schema refuses. The behavior is tests/test_authorize.py
+    test_a_re_signed_scope_still_rechecks_the_proofs_the_running_call_holds and tests/test_scope.py
+    test_scope_sign_refuses_a_file_made_of_the_callback_statements_seven_keys. Failed before: neither page said so."""
+    scope_md = (ROOT / "docs" / "scope.md").read_text()
+    bound = next(line for line in scope_md.splitlines() if line.startswith("The harness checks a target before the first call"))
+    for phrase in ("checks again any answer that is due under every summary the run's calls hold",
+                   "each with the scope and interval of its own summary",
+                   "a scope file signed again during the run leaves no running call's proof unchecked"):
+        assert phrase in bound, f"docs/scope.md's recheck paragraph does not say {phrase!r}"
+    architecture = (ROOT / "docs" / "architecture.md").read_text()
+    modes = next(line for line in architecture.splitlines() if line.startswith("In `letter` mode the scope is written by the operator"))
+    for phrase in ("a batch checks again through its run credential every minute, under every summary the run's calls hold",
+                   "a scope signed again during the run leaves no running call's proof unchecked"):
+        assert phrase in modes, f"docs/architecture.md's recheck sentence does not say {phrase!r}"
+    row = next(line for line in scope_md.splitlines() if line.startswith("| `signature_verified` |"))
+    assert ("`knight scope sign` first checks the file against the scope schema and refuses one the schema refuses, "
+            "with the schema's words, as `knight scope verify` does") in row
+
+
 def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
     """What exists today names knightd and its four commands, a section says how they behave,
     and a Known gaps row says each thing the pull request leaves open. The closed rows are gone,
