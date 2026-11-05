@@ -585,12 +585,16 @@ def test_the_domain_prefix_row_says_scope_sign_refuses_the_seven_key_file() -> N
     keys, which the schema refuses only at verify. The row now says the command checks the schema first and refuses
     such a file, it is closed for the command, and the behavior is tests/test_scope.py
     test_scope_sign_refuses_a_file_made_of_the_callback_statements_seven_keys. Failed before: the row said it took the
-    operator signing such a file and was not yet scheduled."""
+    operator signing such a file and was not yet scheduled. The row said none of the
+    seven keys is a scope field, which is false, since `engagement` and `operator` are; it now names those two and why
+    the schema still refuses the file. Failed before: the row said none was."""
     gap, effect, closed = _row_with(_gap_rows(), "no domain prefix")
     for phrase in ("`knight scope sign` refuses such a file", "checks the file against the scope schema before it shows or signs anything",
-                   "with the schema's words", "signs whatever it is given"):
+                   "with the schema's words", "signs whatever it is given",
+                   "Only two of the seven keys, `engagement` and `operator`, are scope fields"):
         assert phrase in effect, f"the domain prefix row does not say {phrase!r}"
     assert "That takes the operator signing such a file" not in effect
+    assert "none of the seven keys is a scope field" not in effect
     assert "not yet scheduled" not in closed and closed.startswith("Closed for `knight scope sign`")
     test = (ROOT / "tests" / "test_scope.py").read_text()
     assert "def test_scope_sign_refuses_a_file_made_of_the_callback_statements_seven_keys(" in test
