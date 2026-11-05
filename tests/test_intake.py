@@ -35,6 +35,13 @@ def refused(answer: dict) -> list[str]:
     return [r["reason_code"] for r in answer["refused"]]
 
 
+def wait_for(done, seconds: float = 10, what: str = "the condition") -> None:
+    deadline = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < deadline, f"waited {seconds} s for {what}"
+        time.sleep(0.01)
+
+
 @pytest.mark.usefixtures("short_home")
 def test_a_request_over_16_mib_is_refused_before_it_is_read(monkeypatch):
     read: list[int] = []
@@ -552,6 +559,7 @@ def test_a_connection_thread_that_cannot_start_releases_its_slot_and_the_next_co
         with kf.connected(path, timeout=5) as sock:
             sock.sendall(struct.pack(">I", 3) + b"{x}")
             assert refused(kf.answer(sock)) == ["bad_request"]
-        assert server.active == 0
+        # The connection thread gives its place back after it has answered, so the count is waited for.
+        wait_for(lambda: server.active == 0, what="the answered connection to give its place back")
     lines = [line for line in capsys.readouterr().err.splitlines() if "could not start a thread" in line]
     assert len(lines) == 1 and f"{server.thread_name} could not start" in lines[0]
