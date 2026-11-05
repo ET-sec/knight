@@ -787,6 +787,59 @@ def test_a_submitted_call_leaves_no_plaintext_under_the_home(tmp_path):
     assert opened(row) == doc
 
 
+def plaintext_under_the_home(canary: bytes) -> tuple[set[str], list[str]]:
+    """Every regular file under the home by its path from the home, and those of them whose bytes hold `canary`."""
+    home = paths.home()
+    files = [p for p in home.rglob("*") if p.is_file() and not p.is_symlink()]
+    return ({p.relative_to(home).as_posix() for p in files},
+            [p.relative_to(home).as_posix() for p in files if canary in p.read_bytes()])
+
+
+@pytest.mark.usefixtures("short_home")
+def test_a_call_the_pump_runs_leaves_no_plaintext_under_the_home(tmp_path, monkeypatch):
+    """The canary above sees the call only while it waits. Here the engagement is
+    continued, the pump opens the call document and hands it to the dispatcher, whose runner (`run.execute`, stubbed
+    so no Docker is reached) notes what it was handed and answers done. No file under the home holds a byte of the
+    call's target, inputs or subject, neither while knightd still runs with the queue's write-ahead log open nor once
+    it is stopped: queue.db and its log, the scheduler's journal, run/knightd.log, every chain and every run folder
+    file. It passed on the code it was written against: it guards the pump's path, which already wrote no plaintext."""
+    signed = kf.signed_scope(tmp_path)
+    doc = {**kf.calls(1)[0], "target": f"{CANARY}-target.lab.test", "inputs": {"note": f"{CANARY}-input"},
+           "subject": f"{CANARY}-subject"}
+    handed: list[tuple[dict[str, Any], Any]] = []
+
+    def runner(c: dict[str, Any], *args: Any, **kwargs: Any) -> run.Result:
+        handed.append((dict(c), kwargs.get("call_id")))
+        return run.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", runner)
+    with kf.running() as daemon:
+        assert kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": kf.ENGAGEMENT},
+                      kf.control_path())["refused"] == []
+        found = kf.ask(kf.submit(signed, [doc], kf.operator_token()))
+        assert found["refused"] == [] and len(found["admitted"]) == 1
+        assert kf.ask({"verb": "continue", "token": kf.operator_token(), "engagement": kf.ENGAGEMENT,
+                       "presence": "terminal"}, kf.control_path())["refused"] == []
+        deadline = time.monotonic() + 30
+        while daemon.commit.counts(kf.ENGAGEMENT)["done"] != 1:
+            assert time.monotonic() < deadline, "waited 30 seconds for the pump to run the call"
+            time.sleep(0.01)
+        names, held = plaintext_under_the_home(CANARY.encode())
+        assert "queue/queue.db" in names and "queue/queue.db-wal" in names, sorted(names)
+        assert held == [], f"plaintext of the call under the home while knightd runs: {held}"
+    # The dispatcher was handed the call document whole, under the call id admission minted.
+    assert [(c["target"], c["inputs"], c["subject"]) for c, _ in handed] == [(doc["target"], doc["inputs"],
+                                                                             doc["subject"])]
+    assert [call_id for _, call_id in handed] == found["admitted"]
+    names, held = plaintext_under_the_home(CANARY.encode())
+    # run/knightd.log is scanned when it exists; this run gives it nothing to say, so it may not.
+    assert "queue/queue.db" in names and "audit/lab-001.jsonl" in names, sorted(names)
+    assert any(n.startswith("queue/sched/") for n in names), sorted(names)
+    assert held == [], f"plaintext of the call under the home after knightd stopped: {held}"
+    (row,) = stored()
+    assert (row.call_id, row.state, row.payload) == (found["admitted"][0], "done", None)
+
+
 def test_an_admitted_row_holds_a_sealed_document_its_alias_and_its_dedup_key(service, signed):
     plan = "a" * 64
     planned = {**kf.calls(1)[0], "plan_sha256": plan, "rank": 3}

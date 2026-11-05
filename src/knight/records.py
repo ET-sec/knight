@@ -118,7 +118,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from knight import approval, audit, evidence, keystore, naming, paths
-from knight.queuestore import SEALED_PREFIX
+from knight.queuestore import CALL_ID, SEALED_PREFIX
 
 RECORD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\.json")
 # The name report.write gives a rendered report: the head it is pinned at, its tier and the start of its SHA-256.
@@ -445,8 +445,6 @@ def keep_sealed(engagement: str, digest: str, data: bytes) -> Path:
 # waiting in queue.db is sealed under.
 QUEUE_PAYLOAD = "queue-payload"
 KEY_LABELS = (QUEUE_PAYLOAD,)
-# A queue row's call id, as queuestore.CALL_ID reads it: 32 lowercase hexadecimal characters.
-_CALL_ID = re.compile(r"[0-9a-f]{32}")
 _QUEUE_NONCE, _QUEUE_TAG = 12, 16
 # The kinds of the keyed names a queue row carries (evidence.name): its target alias and its dedup key.
 ALIAS, DEDUP = "alias", "dedup"
@@ -482,7 +480,7 @@ def _queue_key(card: keystore.WriterCard, label: str) -> bytes:
 def _queue_aad(card: keystore.WriterCard, call_id: Any) -> bytes:
     """The associated data of one queued document: `knight/queue-payload`, the engagement and the call id, each ended
     by a zero byte, so a sealed document opens only as the call it was sealed for."""
-    if not isinstance(call_id, str) or not _CALL_ID.fullmatch(call_id):
+    if not isinstance(call_id, str) or not CALL_ID.fullmatch(call_id):
         raise RecordError(f"call id {call_id!r} of engagement {card.engagement!r} is not 32 lowercase hexadecimal "
                           "characters")
     parts = ("knight/" + QUEUE_PAYLOAD, card.engagement, call_id)

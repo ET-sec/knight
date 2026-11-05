@@ -668,6 +668,16 @@ def test_a_sealed_call_document_opens_only_for_its_engagement_and_call_id():
             records.open_payload(card, bad, blob)
 
 
+def test_the_call_id_pattern_a_sealed_document_is_bound_to_is_queuestores_own():
+    """records.py reads a queue row's call id with queuestore.CALL_ID itself, so the two
+    cannot drift apart. Failed before its change, as records.py compiled its
+    own copy, `_CALL_ID`."""
+    assert records.CALL_ID is queuestore.CALL_ID
+    copies = [name for name, value in vars(records).items()
+              if isinstance(value, re.Pattern) and value.pattern == queuestore.CALL_ID.pattern and name != "CALL_ID"]
+    assert copies == []
+
+
 def test_a_sealed_call_document_holds_none_of_its_plaintext():
     sealed.key(ENGAGEMENT)
     card = records.queue_card(ENGAGEMENT)
