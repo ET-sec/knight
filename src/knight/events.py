@@ -16,13 +16,20 @@ not apply:
   in the category's name. The constants avoid the scale's own words where a category shares them: RFC 5424 calls
   severity 1 "alert" and 5 "notice", here `IMMEDIATE` and `SIGNIFICANT`, so the word alert names only the category.
   Each category allows the severities `CATEGORY_SEVERITIES` lists: the `alert` category only 0 to 2.
-- `kind`: what happened, a lowercase name; each kind belongs to one category.
+- `kind`: what happened, a lowercase name; each kind belongs to one category (`KINDS`, below).
 - `engagement`: the engagement id, or null for an event of knightd's own; `call_id`: 32 lowercase hexadecimal
   characters, or null.
 - `knight_version`: the version of Knight that wrote it.
 - `data`: a flat object of at most `MAX_DATA_KEYS` keys, each a lowercase name, each value a bool, an integer no
-  larger in size than 2**53, a finite float or null. No string value is taken yet, so no free text, payload, target
-  argument, receiver address or secret can enter an event.
+  larger in size than 2**53, a finite float or null, or a string its kind allows: one of a closed list (`Enum`) or
+  one of the fixed forms of `PATTERNS`, a call id, a hash or a lowercase name. No free text is taken, so no payload,
+  target, tool argument, receiver address or secret can enter an event.
+
+Each kind is one row of `TABLE`, the one literal table of kinds, registered into `KINDS` as this module loads
+(`register`): its name, its one category, the severities it is emitted at (the first is its default) and its data
+keys, each with what it takes. `validate` holds an event of a registered kind to its row: its category, one of its
+severities and exactly its data keys. An event of a kind no row names is held to the shape alone and takes no string
+value; eventlog.py writes only registered kinds.
 
 An encoded event (`encode`) is one line of ASCII JSON of at most `MAX_BYTES` bytes, newline included. Every transport
 carries the same event; none has a shape of its own, and this module names none.
@@ -106,6 +113,7 @@ TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
 KIND = re.compile(r"[a-z][a-z0-9_]{0,63}")
 CALL_ID = re.compile(r"[0-9a-f]{32}")
+HASH = re.compile(r"[0-9a-f]{64}")
 MAX_DATA_KEYS = 8
 # The longest encoded event, in bytes, its newline included.
 MAX_BYTES = 4096
@@ -114,6 +122,39 @@ LARGEST_INT = 2**53
 
 class EventError(ValueError):
     """An event that does not fit the schema. The message names the field and never repeats the value it refused."""
+
+
+class Enum(NamedTuple):
+    """A data value that is one string of a closed list, each a lowercase name."""
+
+    values: tuple[str, ...]
+
+
+class Pattern(NamedTuple):
+    """A data value that is one string of a fixed form, which can hold no free text."""
+
+    name: str
+    form: re.Pattern[str]
+
+
+CALL_ID_PATTERN = Pattern("call id", CALL_ID)
+HASH_PATTERN = Pattern("hash", HASH)
+NAME_PATTERN = Pattern("lowercase name", KIND)
+# The only forms a string data value takes outside an Enum.
+PATTERNS = (CALL_ID_PATTERN, HASH_PATTERN, NAME_PATTERN)
+
+# What one data key of a kind takes: `bool`, `int` (up to 2**53 in size), `float` (finite), an Enum or a Pattern.
+Spec = type | Enum | Pattern
+
+
+class Kind(NamedTuple):
+    """One kind of event: its name, the one category it belongs to, the severities it is emitted at, the first its
+    default (none: the category's default, when it has one), and its data keys, each with its Spec."""
+
+    name: str
+    category: str
+    severities: tuple[int, ...]
+    data: Mapping[str, Spec]
 
 
 def _number(value: object) -> bool:
@@ -137,9 +178,74 @@ def _data(data: object) -> None:
                              "or null")
 
 
-def validate(event: object) -> None:
+def _spec(spec: object) -> bool:
+    if spec is bool or spec is int or spec is float:
+        return True
+    if type(spec) is Enum:
+        values = spec.values
+        return (type(values) is tuple and len(values) > 0 and len(set(values)) == len(values)
+                and all(type(v) is str and KIND.fullmatch(v) is not None for v in values))
+    return type(spec) is Pattern and spec in PATTERNS
+
+
+def _fits(value: object, spec: Spec) -> bool:
+    if spec is bool:
+        return type(value) is bool
+    if spec is int:
+        return type(value) is int and abs(value) <= LARGEST_INT
+    if spec is float:
+        return type(value) is float and math.isfinite(value)
+    if type(spec) is Enum:
+        return type(value) is str and value in spec.values
+    return type(value) is str and type(spec) is Pattern and spec.form.fullmatch(value) is not None
+
+
+def _kind_data(data: object, spec: Mapping[str, Spec]) -> None:
+    if type(data) is not dict:
+        raise EventError("the event's data is not an object")
+    if set(data) != set(spec):
+        raise EventError("the event's data does not hold exactly the keys its kind names")
+    for key, value in data.items():
+        if value is not None and not _fits(value, spec[key]):
+            raise EventError(f"the event's data key {key} does not hold what its kind allows")
+
+
+def register(kind: Kind, into: dict[str, Kind] | None = None) -> Kind:
+    """Add `kind` to `into` (KINDS by default) and return the row as registered, its severities filled in from the
+    category's default when it names none. EventError when it names no category of CATEGORIES, its name is not a
+    lowercase name, it has no severity or one its category does not allow, a data key is not a lowercase name or
+    takes no Spec, it has more than MAX_DATA_KEYS keys, or its name is registered already as another row, under
+    another category above all."""
+    table = KINDS if into is None else into
+    category = kind.category
+    if type(category) is not str or category not in CATEGORIES:
+        raise EventError("an event kind names no category of events.CATEGORIES")
+    if type(kind.name) is not str or KIND.fullmatch(kind.name) is None:
+        raise EventError("an event kind's name is not a lowercase name of at most 64 characters")
+    severities = tuple(kind.severities)
+    if not severities and category in CATEGORY_DEFAULT:
+        severities = (CATEGORY_DEFAULT[category],)
+    if not severities or any(type(s) is not int or s not in CATEGORY_SEVERITIES[category] for s in severities):
+        raise EventError(f"event kind {kind.name} names no severity, or one its category does not allow")
+    data = dict(kind.data)
+    if len(data) > MAX_DATA_KEYS or not all(type(key) is str and KIND.fullmatch(key) is not None and _spec(spec)
+                                            for key, spec in data.items()):
+        raise EventError(f"event kind {kind.name} has more than {MAX_DATA_KEYS} data keys, or one that is not a "
+                         "lowercase name taking a bool, a number, an Enum or one of events.PATTERNS")
+    row = Kind(kind.name, category, severities, data)
+    found = table.get(kind.name)
+    if found is not None and found.category != category:
+        raise EventError(f"event kind {kind.name} is registered already under another category")
+    if found is not None and found != row:
+        raise EventError(f"event kind {kind.name} is registered already with other severities or data")
+    table[kind.name] = row
+    return row
+
+
+def validate(event: object, kinds: Mapping[str, Kind] | None = None) -> None:
     """Raise EventError, naming the field, unless `event` is one event of the current schema; see the module docstring
-    for each field's rule. An encoded event over MAX_BYTES is refused too."""
+    for each field's rule. An event of a kind in `kinds` (KINDS by default) is held to its row. An encoded event over
+    MAX_BYTES is refused too."""
     if type(event) is not dict:
         raise EventError("an event is a JSON object")
     for field in FIELDS:
@@ -172,7 +278,15 @@ def validate(event: object) -> None:
         raise EventError("the event's call_id is not null or 32 lowercase hexadecimal characters")
     if type(event["knight_version"]) is not str or event["knight_version"] != knight.__version__:
         raise EventError("the event's knight_version is not this Knight's version")
-    _data(event["data"])
+    row = (KINDS if kinds is None else kinds).get(event["kind"])
+    if row is None:
+        _data(event["data"])
+    else:
+        if category != row.category:
+            raise EventError("the event's category is not its kind's")
+        if severity not in row.severities:
+            raise EventError("the event's severity is not one its kind allows")
+        _kind_data(event["data"], row.data)
     if len(_dumps(event)) + 1 > MAX_BYTES:
         raise EventError(f"the event is longer than {MAX_BYTES} bytes as a line")
 
@@ -208,3 +322,10 @@ def encode(event: Mapping[str, Any]) -> bytes:
     """`event`, validated, as one line of ASCII JSON with sorted keys and a newline; EventError when it does not fit."""
     validate(dict(event))
     return _dumps(event) + b"\n"
+
+
+# The one table of event kinds; each kind is a row once. Slice 2.5, PR2 adds its rows commit by commit.
+TABLE: tuple[Kind, ...] = ()
+KINDS: dict[str, Kind] = {}
+for _row in TABLE:
+    register(_row)
