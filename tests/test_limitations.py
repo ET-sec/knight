@@ -1680,3 +1680,27 @@ def test_known_gaps_says_ci_runs_no_unit_tests_on_a_pull_request_until_the_debut
         assert ci["jobs"][shard]["if"] == "github.event_name != 'pull_request'", shard
     for job in ("lab", "repo-checks", "secrets", "workflow-audit", "policy"):
         assert "if" not in ci["jobs"][job] or ci["jobs"][job]["if"] == "always()", job
+
+
+def test_the_pages_that_give_the_shard_rule_name_its_pull_request_exception() -> None:
+    """AGENTS.md, CONTRIBUTING.md, the facts.yaml required_checks comment
+    and the facts.py docstring said the policy job fails unless each shard passed, with no word of the pull request,
+    where until the debut it fails unless every shard was skipped. A reader who took a green policy check on a pull
+    request for a unit test run would skip the local full suite the Known gaps row counts on."""
+    agents = (ROOT / "AGENTS.md").read_text()
+    bullet = next(line for line in agents.splitlines() if line.startswith("- Pull requests need all"))
+    contributing = next(line for line in (ROOT / "CONTRIBUTING.md").read_text().splitlines()
+                        if line.startswith("Pull requests need"))
+    for page, text in (("AGENTS.md", bullet), ("CONTRIBUTING.md", contributing)):
+        for phrase in ("on a pull request each shard skips until the debut", "unless every shard was skipped",
+                       "only on the contributor's machine", "LIMITATIONS.md", "daily and by-hand runs",
+                       "unless each one passed"):
+            assert phrase in text, (page, phrase)
+    checks = agents.split("## Checks before every commit", 1)[1].split("```", 1)[0]
+    assert "except the unit test line" in checks and "before every push" in checks, checks
+    registry = (ROOT / "facts.yaml").read_text()
+    comment = registry.split("  required_checks:\n", 1)[1].split("    format: word", 1)[0]
+    assert "on a pull request" in comment and "unless every shard was skipped" in comment, comment
+    docstring = (ROOT / "scripts" / "facts.py").read_text().split('"""', 2)[1]
+    ruleset = " ".join(docstring.split("--ruleset", 1)[1].split("scripts/check_repo.py", 1)[0].split())
+    assert "on a pull request" in ruleset and "every one was skipped" in ruleset, ruleset

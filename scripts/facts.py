@@ -20,7 +20,9 @@ python scripts/facts.py --ruleset compare the ci.yml jobs with the required
                                   checks of the protect-main ruleset on GitHub
                                   (needs gh; the ruleset lives outside the repo);
                                   the jobs the policy job needs are not required
-                                  checks, since policy fails unless each passed
+                                  checks, since policy fails unless each passed,
+                                  or on a pull request, where each skips until
+                                  the debut, unless every one was skipped
 
 scripts/check_repo.py runs the check on every pull request and commit.
 """
