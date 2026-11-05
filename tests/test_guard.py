@@ -1,4 +1,5 @@
 import contextlib
+import ipaddress
 import json
 import os
 import re
@@ -1184,7 +1185,8 @@ MODE_IDS = ["ipv4", "ipv4-port", "ipv6", "ipv6-port", "resolve"]
 
 
 def _accepts(rules: list[str]) -> list[str]:
-    return [r for r in rules if " -A " in r and r.endswith(" -j ACCEPT")]
+    # An accept inserted or appended under any spelling counts, so no accept escapes a test by how it was written.
+    return [r for r in rules if any(f" {op} " in r for op in ("-A", "-I", "--append", "--insert")) and r.endswith(" -j ACCEPT")]
 
 
 @pytest.mark.parametrize("address", ["::ffff:192.0.2.7", "64:ff9b::192.0.2.7", "2001:db8::192.0.2.7", "::192.0.2.7"])
@@ -1374,9 +1376,15 @@ OTHER_ERRORS = {
 }
 
 
+# Every ICMP type name a guard rule may carry; the reader raises on any other name or a number.
+ICMP_NAMES = {*V4_ERRORS, *V6_ERRORS, "fragmentation-needed", "packet-too-big", "neighbour-solicitation", "neighbour-advertisement"}
+
+
 def _input(rules: list[str], t: str, src: str, state: str, proto: str = "icmp", icmp: tuple[str, str | None] | None = None, sport: int | None = None) -> str:
     """What `t`'s INPUT chain does with one packet arriving on eth0: the target of the first logged rule that matches,
-    else the chain's policy. A match the reader does not know raises, so it never reads a rule as wider than it is."""
+    else the chain's policy. Every INPUT line is read, and one the reader does not know raises: a command other than
+    -P or -A, a source that is not one host, a protocol or ICMP type it does not name, or a match it does not know. So
+    it never reads a rule as narrower or wider than it is, and never skips one."""
     if proto == "icmp" and t == "ip6tables":
         proto = "ipv6-icmp"
     verdict = None
@@ -1384,22 +1392,35 @@ def _input(rules: list[str], t: str, src: str, state: str, proto: str = "icmp", 
         if r.startswith(f"{t} -P INPUT "):
             verdict = r.split()[-1]
     assert verdict == "DROP", rules
+    first = None
     for r in rules:
         words = r.split()
-        if words[:3] != [t, "-A", "INPUT"]:
+        if words[0] != t or "INPUT" not in words or words[1:3] == ["-P", "INPUT"]:
             continue
+        if words[1:3] != ["-A", "INPUT"]:
+            raise AssertionError(f"the reader does not know how {r} changes INPUT")
         i, matched, target = 3, True, None
         while i < len(words):
             opt, val = words[i], words[i + 1] if i + 1 < len(words) else None
             if opt == "-i":
                 matched &= val == "eth0"
             elif opt == "-s":
+                try:
+                    one = "/" not in str(val) and ipaddress.ip_address(str(val)) is not None
+                except ValueError:
+                    one = False
+                if not one:
+                    raise AssertionError(f"the reader reads a source only as one host, not {val} in {r}")
                 matched &= val == src
             elif opt == "-p":
+                if val not in ("icmp", "ipv6-icmp", "tcp"):
+                    raise AssertionError(f"the reader does not know protocol {val} in {r}")
                 matched &= val == proto
             elif opt == "--sport":
                 matched &= sport == int(val)
             elif opt in ("--icmp-type", "--icmpv6-type"):
+                if val not in ICMP_NAMES:
+                    raise AssertionError(f"the reader does not know ICMP type {val} in {r}")
                 matched &= icmp is not None and val in icmp
             elif opt == "-m" and val == "conntrack":
                 assert words[i + 2] == "--ctstate", r
@@ -1413,10 +1434,10 @@ def _input(rules: list[str], t: str, src: str, state: str, proto: str = "icmp", 
             else:
                 raise AssertionError(f"the reader does not know {opt} {val} in {r}")
             i += 2
-        if matched:
-            assert target is not None, r
-            return target
-    return verdict
+        assert target is not None, r
+        if matched and first is None:
+            first = target
+    return first or verdict
 
 
 def _family(address: str) -> str:

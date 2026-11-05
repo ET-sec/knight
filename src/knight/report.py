@@ -839,6 +839,17 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
             cited = [last["seq"], *entries, *cited[1:]]
         if last["kind"] == "finding_replay_inconclusive":
             return [f"the verifier could not decide at audit chain entry {last['seq']}: ", _v(d.get("reason"), "text"), "."], cited
+        again = _reopened_by(f, last)
+        if again is not None:
+            # A drop a later scan reported again is a candidate once more (findings._verdicts): the drop moved it, and the scan reopened it.
+            said: list[Part] = [f"the verdict at audit chain entry {last['seq']} dropped it, result ", _v(d.get("result"), "name"), ": ",
+                                _v(d.get("reason"), "text"), f"; a scan at audit chain entry {again} reported it again, "]
+            since = [e for e in replays if e["seq"] > again]
+            if not since:
+                return [*said, "so it is a candidate for the next replay."], [*cited, again]
+            calls = [since[-1]["seq"]] if renderer == CITES_ONE_REPLAY else [e["seq"] for e in since]
+            return [*said, f"and it was replayed at audit chain entry {since[-1]['seq']} with no verdict recorded as of audit chain entry "
+                    f"{chain.head['seq']}."], [*cited, again, *calls]
         return [f"the verdict at audit chain entry {last['seq']} moved nothing, since its replay was older than a source the finding had."], cited
     if replays:
         last = replays[-1]
@@ -852,6 +863,23 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
     if why is None:
         return [f"not replayed by the verifier as of audit chain entry {chain.head['seq']}; criteria table ", _v(table, "hash"), " can judge it."], []
     return ["the verifier cannot replay it: ", _v(why, "text"), "; criteria table ", _v(table, "hash"), "."], []
+
+
+def _reopened_by(f: dict[str, Any], drop: dict[str, Any]) -> int | None:
+    """The scan entry that reopened a candidate whose last verdict is a drop, or None when that drop moved nothing.
+
+    The drop moved the finding unless its first replay entry is no later than a source the finding had before it
+    (findings._judged_again); a drop that moved it leaves a candidate only once a source newer than the drop arrives,
+    and the first such source is the scan that reopened it."""
+    if drop.get("kind") != "finding_dropped":
+        return None
+    d = drop.get("data") or {}
+    refs = d.get("replay_entries") if isinstance(d.get("replay_entries"), list) else [d.get("replay_entry")]
+    earlier: list[int] = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] < drop["seq"]]
+    later: list[int] = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] > drop["seq"]]
+    if not later or not refs or type(refs[0]) is not int or (earlier and refs[0] <= max(earlier)):
+        return None
+    return min(later)
 
 
 def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: list[Ran], notes: Notes) -> Section:

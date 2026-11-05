@@ -484,6 +484,12 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
     life: dict[str, list[dict[str, Any]]] = {fid: [] for fid in found}
     rows = {(row[0], row[1]): row for row in TRANSITIONS}
     by_seq = {e["seq"]: e for e in entries}
+    # The findings each scan call reported, by the call's sequence number, and the findings a verifier drop holds.
+    sourced: dict[int, list[str]] = {}
+    for f in found.values():
+        for s in f["sources"]:
+            sourced.setdefault(s["chain_seq"], []).append(f["id"])
+    reopenable: set[str] = set()
     for entry in entries:
         kind, data = entry.get("kind"), entry.get("data")
         if not isinstance(data, dict):
@@ -492,6 +498,14 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             named = data.get("replay_of")
             if isinstance(named, dict) and isinstance(named.get("finding"), str) and named["finding"] in life:
                 life[named["finding"]].append(entry)
+            # A scan that reports a dropped finding again after its drop verdict returns it to a
+            # candidate, as a stale replay (below) leaves a verdict moving nothing, so the next knight verify replays it
+            # and a target cannot make a drop permanent. It reopens here, at the scan's own entry, so an entry between
+            # the drop and the scan is read against the drop, as knight verify's append check read it.
+            for fid in sourced.get(entry["seq"], []):
+                if fid in reopenable:
+                    reopenable.discard(fid)
+                    found[fid]["status"], found[fid]["reproduce"], found[fid]["verification"] = "candidate", {}, None
             continue
         if kind == REJECTED:
             f = found.get(data.get("finding")) if isinstance(data.get("finding"), str) else None
@@ -517,11 +531,9 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
         if row is not None and held is not None and data["by"]["kind"] == row[3]:
             f["status"] = row[2]
             f["reproduce"], f["verification"] = held
-            # findings-E row 5 (#124): a source reported after the drop verdict is a later scan seeing the finding again.
-            # It returns the drop to a candidate, as a stale replay (above) leaves a verdict moving nothing, so the next
-            # knight verify replays it and a target cannot make a drop permanent. A verified finding keeps its verdict.
-            if f["status"] == "dropped" and any(s["chain_seq"] > entry["seq"] for s in f["sources"]):
-                f["status"], f["reproduce"], f["verification"] = "candidate", {}, None
+            # Only a verifier drop reopens on a later scan; a verified finding keeps its verdict.
+            if f["status"] == "dropped":
+                reopenable.add(f["id"])
     return life
 
 

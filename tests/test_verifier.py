@@ -180,13 +180,29 @@ def test_a_drop_a_newer_scan_reopens_is_replayed_and_dropped_again(verified, hom
     groups, _skipped = verifier.plan(ENGAGEMENT)
     assert dropped <= {g["id"] for group in groups for g in group.findings}
     # The next knight verify replays the reopened findings and drops each again, a second finding_dropped per finding.
+    # A second shell judging the same replays is refused on the re-drop, the move that stands, and not the first drop.
+    real, seen = verifier._judge_group, []
+
+    def twice(engagement, group, results, by_record, bodies):
+        first = real(engagement, group, results, by_record, bodies)
+        entries = in_chain_order(results, by_record)
+        replies = [bodies[e["data"]["record"]]["responses"] for e in entries]
+        seen.extend(verifier._append(engagement, f, entries[-1], web.judge_replays(f, replies), {}, entries) for f in group.findings)
+        return first
+
+    monkeypatch.setattr(verifier, "_judge_group", twice)
     assert verify(verified, "--run-id", "v2") == 0
     final = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    life = findings.lifecycle(ENGAGEMENT)
     for fid in dropped:
         got = final[fid]
         assert got["status"] == "dropped" and findings.problems(got) == []
-        drops = [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[fid] if e["kind"] == "finding_dropped"]
+        drops = [e["seq"] for e in life[fid] if e["kind"] == "finding_dropped"]
         assert len(drops) == 2 and got["verification"]["chain_seq"] == drops[-1]
+    assert dropped <= {o.finding for o in seen}
+    for o in seen:
+        drops = [e["seq"] for e in life[o.finding] if e["kind"] == "finding_dropped"]
+        assert o.result == "unrecorded" and o.reason == f"finding {o.finding} was already moved by audit entry {drops[-1]}, so no second verdict is written"
 
 
 @needs_opa
@@ -359,6 +375,79 @@ def test_a_second_verdict_on_a_drop_no_newer_scan_reopened_is_never_written(veri
     (again,) = seen
     assert again.result == "unrecorded" and again.reason == f"finding {root['id']} was already moved by audit entry {first['seq']}, so no second verdict is written"
     assert len(verdicts()) == 1
+
+
+@needs_opa
+def test_a_second_verdict_on_a_verified_finding_a_newer_scan_reported_again_is_never_written(verified, home, docker, monkeypatch):
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    answer(docker, monkeypatch, OPEN)
+    # The first shell verifies the finding and a baseline then reports it again. Only a drop reopens on a newer source,
+    # so the second shell's verdict, judged with the finding as the chain now reads it, is refused on the verdict.
+    real, seen = verifier._judge_group, []
+
+    def twice(engagement, group, results, by_record, bodies):
+        first = real(engagement, group, results, by_record, bodies)
+        assert run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2]).status == "done"
+        now = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+        entries = in_chain_order(results, by_record)
+        replies = [bodies[e["data"]["record"]]["responses"] for e in entries]
+        for f in group.findings:
+            assert now[f["id"]]["status"] == "verified" and len(now[f["id"]]["sources"]) == 2
+            seen.append(verifier._append(engagement, now[f["id"]], entries[-1], web.judge_replays(f, replies), {}, entries))
+        return first
+
+    monkeypatch.setattr(verifier, "_judge_group", twice)
+    assert verify(verified, "--finding", root["id"]) == 0
+    (first,) = verdicts()
+    assert first["data"]["finding"] == root["id"] and first["kind"] == "finding_replayed"
+    (again,) = seen
+    assert again.result == "unrecorded" and again.reason == f"finding {root['id']} was already moved by audit entry {first['seq']}, so no second verdict is written"
+    assert len(verdicts()) == 1
+
+
+@needs_opa
+def test_a_verdict_raced_past_a_drop_by_a_scan_that_does_not_report_the_finding_is_never_written(verified, home, docker, monkeypatch, capsys):
+    # Two knight verify runs plan the same two findings of one request. The first run, for one of them, drops
+    # it; a baseline on the same target that does not report it finishes; the second run's replays, which name the other
+    # finding, then find the target answering. Only a newer source of this finding reopens a drop, so the second verdict
+    # on the dropped one is refused on the drop, and a later scan that reports it again reopens it as a candidate. Before,
+    # that verdict was written, and the later scan made it verify the finding on replays older than the scan.
+    scanned(verified, docker, monkeypatch)
+    (group,) = [g for g in verifier.plan(ENGAGEMENT)[0] if g.key[3] == "/"]
+    named, dropped = group.findings
+    full = docker.stdout
+    other = json.loads(full)
+    other["site"][0]["alerts"] = [a for a in other["site"][0]["alerts"] if int(a["pluginid"]) != dropped["standards"]["zap_plugin_id"]]
+    answer(docker, monkeypatch, CLOSED)
+    real, raced = verifier.plan, []
+
+    def another_shell_first(engagement, only=None):
+        groups = real(engagement, only)
+        if not raced:
+            raced.append(True)
+            raced.append(verify(verified, "--finding", dropped["id"], "--run-id", "v2"))
+            docker.stdout = json.dumps(other).encode()
+            raced.append(run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2]).status)
+            answer(docker, monkeypatch, OPEN)
+        return groups
+
+    monkeypatch.setattr(verifier, "plan", another_shell_first)
+    capsys.readouterr()
+    assert verify(verified, "--finding", named["id"], "--finding", dropped["id"]) == 1
+    assert raced == [True, 0, "done"]
+    (drop,) = [e for e in verdicts() if e["data"]["finding"] == dropped["id"]]
+    assert drop["kind"] == "finding_dropped" and drop["data"]["run_id"] == "v2"
+    (replayed,) = [e for e in verdicts() if e["data"]["finding"] == named["id"]]
+    assert replayed["kind"] == "finding_replayed" and replayed["data"]["run_id"] == "v1" and replayed["data"]["replay_entries"][0] > drop["seq"]
+    assert f"finding {dropped['id']} was already moved by audit entry {drop['seq']}, so no second verdict is written" in capsys.readouterr().out
+    after = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    assert after[dropped["id"]]["status"] == "dropped" and len(after[dropped["id"]]["sources"]) == 1
+    # A baseline that reports the finding again reopens the drop.
+    docker.stdout = full
+    assert run.execute(dict(ZAP_SCAN, run_id="z3"), verified[0], verified[2]).status == "done"
+    got = {f["id"]: f for f in findings.collect(ENGAGEMENT)}[dropped["id"]]
+    assert got["status"] == "candidate" and got["verification"] is None and len(got["sources"]) == 2
 
 
 @needs_opa

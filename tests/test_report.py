@@ -794,6 +794,52 @@ def test_a_candidate_the_verifier_could_not_decide_is_listed_with_its_reason(hom
     assert "F-" not in section(raw, 4)
 
 
+@pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2"])
+@pytest.mark.parametrize("case", ["reopened", "reopened_then_replayed", "stale"])
+def test_a_drop_a_later_scan_reported_again_is_listed_with_the_drop_and_the_scan(home, signed, renderer, case):
+    # A drop that a later scan reports again is a candidate once more (findings-E row 5). Section 6 says the
+    # verdict that dropped it and the scan that reported it again, and cites both; with a replay since and no verdict
+    # yet, it says that too. Before, the line read that the drop moved nothing, since its replay was older than a
+    # source, and both halves were false. A drop judged on a replay older than a source still reads that way.
+    report = importlib.import_module("knight.report")
+    scan()
+    f = csp_at_root()
+    reps = three(f, "10038-negative.jsonl")
+    if case == "stale":
+        again = scan("z2")
+    drop = three_verdict("finding_dropped", f, reps)
+    if case != "stale":
+        again = scan("z2")
+    got = {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]
+    assert got["status"] == "candidate" and len(got["sources"]) == 2
+    one_entry = renderer == "knight.report/1"
+    cites = {reps[-1]["seq"]} if one_entry else {r["seq"] for r in reps}
+    head = f"Not verified: finding {f['id']}, {f['title']} at {f['location']['url']}: "
+    if case == "stale":
+        words = f"{head}the verdict at audit chain entry {drop['seq']} moved nothing, since its replay was older than a source the finding had."
+        want = {drop["seq"], *cites}
+    else:
+        words = (f"{head}the verdict at audit chain entry {drop['seq']} dropped it, result not_reproduced: {drop['data']['reason']}; "
+                 f"a scan at audit chain entry {again['seq']} reported it again, ")
+        want = {drop["seq"], again["seq"], *cites}
+    if case == "reopened":
+        words += "so it is a candidate for the next replay."
+    elif case == "reopened_then_replayed":
+        later = [replay_one(f, "10038-negative.jsonl", n, f"w{n + 1}", n + 1) for n in range(2)]
+        words += (f"and it was replayed at audit chain entry {later[-1]['seq']} with no verdict recorded as of audit chain entry "
+                  f"{audit.entries(ENGAGEMENT)[-1]['seq']}.")
+        want |= {later[-1]["seq"]} if one_entry else {r["seq"] for r in later}
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        # The sanitized tier gives the finding, host and path pseudonyms, so the line is found by what follows them.
+        (row,) = rows_with(raw, 6, words[len(head):])
+        assert row[0] == words if tier == "full" else row[0].endswith(": " + words[len(head):]), tier
+        assert want <= seqs_of(raw, row[1]), tier
+        kept, _entry = report.write(m, tier, raw)
+        assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+
+
 # --- the sanitized tier ------------------------------------------------------------------------------------
 
 

@@ -343,10 +343,11 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
     def check(entries: list[dict[str, Any]]) -> str | None:
         moved = [e for e in entries if e.get("kind") in MOVES and isinstance(e.get("data"), dict) and e["data"].get("finding") == fid]
         if moved:
-            # A drop a later scan reported again is a candidate once more (findings._verdicts), so a fresh verdict may
-            # move it; any other move stands, and only one verdict is ever written for it.
+            # A drop that a later scan reported again is a candidate once more (findings._verdicts), so a fresh verdict
+            # may move it; any other move stands, and only one verdict is ever written for it. The later scan is a
+            # source of this finding newer than the drop, as the reader reopens on, and not any scan of its target.
             last = moved[-1]
-            reopened = last.get("kind") == "finding_dropped" and findings.reported_after(f, last["seq"], entries) is not None
+            reopened = last.get("kind") == "finding_dropped" and any(s["chain_seq"] > last["seq"] for s in f["sources"])
             if not reopened:
                 return f"finding {fid} was already moved by audit entry {last['seq']}, so no second verdict is written"
         for cite in cited:
