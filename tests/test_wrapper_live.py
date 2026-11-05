@@ -1,34 +1,44 @@
 """The in-image wrapper on a real Docker daemon, seen only from the harness.
 
 Each test runs with KNIGHT_LAB_TESTS=1 and Docker, in continuous integration's (CI's) `lab` job, and never on a
-workstation by an agent. Five of them run a wrapped call of a small test tool through the production path: container
+workstation by an agent. Six of them run a wrapped call of a small test tool through the production path: container
 Docker.run with a `none` spec, so the call gets the hardening every call gets (a read-only root, user 65534, every
 capability dropped, no-new-privileges, no network at all, no host mount, no shared process or interprocess communication namespace) under the
-runtime its spec names, and its control stream goes through container.control_feed and daemons.bounded. The sixth runs
-a scout nmap call against the bundled lab through run.execute.
+runtime its spec names, and its control stream goes through container.control_feed and daemons.bounded. The seventh
+runs a scout nmap call against the bundled lab through run.execute. One test here is not live: it reads the probe's
+source and holds it to the attempts listed below.
 
 The test tool's image is built here from tests/live/images/wrapper-probe/: the wrapper stage of nmap/Dockerfile, with
 wrapper/ staged into the context by images.stage_wrapper, beside a POSIX sh probe. The probe acts only inside its own
-container, on process 1 and on its own streams, and attempts exactly four things: it holds /proc/1/fd/0 open, writes
-bytes to /proc/1/fd/1 and to its own stdout, reads /proc/1/mem once, and outlives its deadline. Every assertion is on
-what the harness takes from the wrapper (the frames, the final frame, the exit code, the wrapper's own stderr line and
-the run record), never on what the probe says it did; the one exception is the process ids the `ids` mode writes,
-which the harness accepts as the member's bytes.
+container, on process 1 and on its own streams, and attempts exactly five things: it holds /proc/1/fd/0 open, writes
+bytes to /proc/1/fd/1 and to its own stdout, reads /proc/1/mem once, reads /proc/1/environ once, and outlives its
+deadline. Every assertion is on what the harness takes from the wrapper (the frames, the final frame, the exit code,
+the wrapper's own stderr line and the run record), never on what the probe says it did; the one exception is the
+process ids the `ids` mode writes, which the harness accepts as the member's bytes.
 
 1. The wrapper is process 1 and the tool is not: the member the harness accepts holds the tool's own process id,
    which is not 1, and its parent's, which is.
 2. A tool cannot write a frame through /proc/1/fd/1: the probe writes a whole frame stream there and the same bytes
    to its stdout, and the harness accepts one member whose body is those bytes, under the wrapper's framing. A write
    that reached the container's stdout would put a second stream in front of the wrapper's, which the reader refuses.
-3. A tool cannot dump the wrapper: the wrapper makes itself undumpable before the tool starts, so the probe's read of
-   /proc/1/mem fails, and the member the harness accepts holds no byte of the wrapper's memory.
-4. A tool holding stdin open still loses to the heartbeat: the harness stops its heartbeats with the pipe still open
+3. A tool cannot read the wrapper's memory: the probe's read of /proc/1/mem fails, and the member the harness accepts
+   holds no byte of it. The kernel checks that open in its attach mode, which Yama (the Linux security module that
+   limits ptrace) refuses from a child to its parent when kernel.yama.ptrace_scope is 1 or more, as on the Ubuntu
+   runner of the lab job, whatever the wrapper's dumpable flag. On such a runner this test passes with the prctl
+   call removed, so it shows only that the read fails there, and its failure message names the runner's setting.
+   The read is at 0x400000, where the Go linker puts a static amd64 binary's first segment; the lab runner is amd64.
+4. A tool cannot read the wrapper's environment: the probe's read of /proc/1/environ fails, and the member the
+   harness accepts holds no byte of it. The kernel checks that open in its read mode, which Yama leaves alone, and
+   refuses it to a process of the same user only while the wrapper is undumpable, so this test is the lab's proof
+   that the wrapper calls prctl(PR_SET_DUMPABLE, 0): without that call the read returns the wrapper's environment,
+   which Docker never leaves empty, and the test fails.
+5. A tool holding stdin open still loses to the heartbeat: the harness stops its heartbeats with the pipe still open
    and the probe trying to hold the wrapper's stdin, and the wrapper kills the tool once its loss window passes, long
    before the call's timeout, withholds the member and exits 137.
-5. The deadline kills the tool before the final frame: with the wrapper's deadline set before the harness's timeout,
+6. The deadline kills the tool before the final frame: with the wrapper's deadline set before the harness's timeout,
    the wrapper kills the probe at its deadline and the stream ends in a final frame of status 137 with the member
    withheld; the wrapper reaps every process before it writes that frame (wrapper/supervise), and nothing follows it.
-6. A wrapped nmap scan of the bundled lab records `framed`, with its one member sealed as evidence.
+7. A wrapped nmap scan of the bundled lab records `framed`, with its one member sealed as evidence.
 
 The tests run the probe under runc, the class its spec names (RUNTIME); each failure message names it, since a
 /proc refusal under another runtime can come from that runtime rather than from the wrapper.
@@ -39,6 +49,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -125,6 +136,15 @@ def killed(proc: Any, cause: str) -> None:
     assert f"knight-wrapper: the tool's output is not sent: {cause}\n".encode() in proc.stderr, (proc.stderr[-2000:], RUNTIME)
 
 
+def test_the_probe_tries_only_what_this_module_lists() -> None:
+    """Not live: the probe's modes, and every path under /proc/1 it touches, are exactly what the module docstring
+    lists, each path once, so an attempt added to the probe fails here before the lab job ever runs it."""
+    script = (PROBE_FOLDER / "probe.sh").read_text()
+    code = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+    assert re.findall(r"(?m)^(\w+)\)$", code) == ["ids", "forge", "mem", "environ", "hold", "outlive"]
+    assert sorted(re.findall(r"/proc/1/[\w/]+", code)) == ["/proc/1/environ", "/proc/1/fd/0", "/proc/1/fd/1", "/proc/1/mem"]
+
+
 @live
 def test_the_wrapper_is_pid_1_and_the_tool_is_not(probe_image: str) -> None:
     _, proc = probe(probe_image, "ids")
@@ -142,9 +162,26 @@ def test_a_tool_cannot_write_a_frame_through_proc_1(probe_image: str) -> None:
     assert member(proc).data == stream, RUNTIME
 
 
+def ptrace_scope() -> str:
+    """The runner's kernel.yama.ptrace_scope, read on the harness's side for a failure message: the lab job's daemon
+    runs on the runner, so its kernel is the probe's. "absent" when the kernel has no Yama."""
+    try:
+        return Path("/proc/sys/kernel/yama/ptrace_scope").read_text().strip()
+    except OSError:
+        return "absent"
+
+
 @live
 def test_a_tool_cannot_dump_the_wrapper(probe_image: str) -> None:
+    # Under a ptrace_scope of 1 or more, Yama refuses this read whatever the wrapper's dumpable flag (docstring, item 3).
     _, proc = probe(probe_image, "mem")
+    assert member(proc).data == b"end", (RUNTIME, f"kernel.yama.ptrace_scope {ptrace_scope()}")
+
+
+@live
+def test_a_tool_cannot_read_the_wrappers_environment(probe_image: str) -> None:
+    # Yama leaves this read alone, so only the wrapper's undumpable mark refuses it: the prctl proof (docstring, item 4).
+    _, proc = probe(probe_image, "environ")
     assert member(proc).data == b"end", RUNTIME
 
 

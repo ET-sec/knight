@@ -218,6 +218,14 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
     gap, effect, closed = _row_with(rows, "The in-image wrapper shares its tool's user id")
     for phrase in ("process 1", "65534", "`prctl(PR_SET_DUMPABLE, 0)`", "`/proc/1/mem`", "pipes of its own", "kernel flaw"):
         assert phrase in effect, f"the user id row does not say {phrase!r}"
+    # Under Yama the memory read fails whatever prctl did, so the read of /proc/1/environ, which Yama
+    # leaves alone, is the proof of prctl, and both tests the row names are in the lab file.
+    for phrase in ("`test_a_tool_cannot_read_the_wrappers_environment` is the proof of the `prctl` call", "`/proc/1/environ`",
+                   "`kernel.yama.ptrace_scope`", "`test_a_tool_cannot_dump_the_wrapper` shows only that the read of `/proc/1/mem` fails"):
+        assert phrase in effect, f"the user id row does not say {phrase!r}"
+    lab_file = (ROOT / "tests" / "test_wrapper_live.py").read_text()
+    for name in re.findall(r"`(test_\w+)`", effect):
+        assert f"\ndef {name}(" in lab_file, f"the user id row names {name}, which tests/test_wrapper_live.py does not define"
     assert closed
     gap, effect, closed = _row_with(rows, "The heartbeat and its loss window are fixed")
     for phrase in ("`wire.INTERVAL_SECONDS`", "`wire.LOSS_WINDOW_SECONDS`", "`HeartbeatIntervalMS`", "`LossWindowMS`", "exit 137"):

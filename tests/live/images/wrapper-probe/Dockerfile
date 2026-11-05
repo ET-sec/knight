@@ -1,6 +1,6 @@
 # The test tool image for tests/test_wrapper_live.py: the in-image wrapper
 # (wrapper/) beside a small POSIX sh probe, so the lab job can run a wrapped
-# call whose tool tries the four things that test file names and nothing else.
+# call whose tool tries the things that test file names and nothing else.
 # It is built only there, on the lanes daemon through tests/livelab.py
 # `docker`, and never by Knight or for a call; no profile names it.
 #
