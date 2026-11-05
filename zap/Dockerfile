@@ -19,7 +19,7 @@
 # an active scan rule. The call home add-on stays because ZAP refuses to start
 # without it; `-silent` turns it off and the egress guard drops anything it
 # would send.
-FROM ghcr.io/zaproxy/zaproxy:2.17.0@sha256:030d3df57735dacbb83464854758e674dd9ad01d79d12a129a8e58b1fd384238
+FROM ghcr.io/zaproxy/zaproxy:2.17.0@sha256:9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af
 USER root
 COPY --chmod=0555 baseline.py harden.py /opt/knight/
 RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "strip"]
