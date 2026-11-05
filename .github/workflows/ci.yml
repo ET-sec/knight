@@ -287,6 +287,7 @@ jobs:
           tests/test_run.py
           tests/test_runsc.py
           tests/test_sarif.py
+          tests/test_semgrepignore.py
           tests/test_shardcount.py
           tests/test_tokens.py
           tests/test_tool_attach_edges.py
@@ -371,11 +372,14 @@ jobs:
       # --disable-nosem keeps an inline nosem comment from silencing a rule.
       # A rule that times out on a file is skipped there and the scan still exits 0, so scripts/semgrep_clean.py
       # fails the step on any error, result or skipped rule in the scan's JSON.
+      # A .semgrepignore file in any folder takes files out of the scan, which still exits 0, so the step fails before
+      # the scan when find sees one, tracked or not; scripts/check_repo.py check_semgrepignore refuses a tracked one.
       - name: Knight's Semgrep rules catch their planted cases, then find nothing in the tree
         env:
           SEMGREP_ENABLE_VERSION_CHECK: "0"
         run: |
           "$RUNNER_TEMP/semgrep/bin/semgrep" --test --metrics=off scripts/semgrep/
+          found="$(find . -iname .semgrepignore)" && test -z "$found" || { echo "semgrep: no scan runs while a .semgrepignore file is in the tree, since it takes files out of the scan: $found" >&2; exit 1; }
           "$RUNNER_TEMP/semgrep/bin/semgrep" scan --metrics=off --error --disable-nosem --max-target-bytes=0 --json-output "$RUNNER_TEMP/semgrep.json" --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
           python scripts/semgrep_clean.py "$RUNNER_TEMP/semgrep.json"
       # Step 3B/3 (decision B7): the one automated sudo, on a hosted runner, where sudo asks for no password. The runner

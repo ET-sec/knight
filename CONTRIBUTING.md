@@ -36,7 +36,7 @@ PYTHONPATH=src python -m pytest -q
 python3 scripts/check_repo.py
 ruff check .
 mypy
-semgrep --test --metrics=off scripts/semgrep/ && semgrep scan --metrics=off --error --disable-nosem --max-target-bytes=0 --json-output /tmp/semgrep.json --config scripts/semgrep/knight.yml --exclude scripts/semgrep . && python3 scripts/semgrep_clean.py /tmp/semgrep.json
+semgrep --test --metrics=off scripts/semgrep/ && test -z "$(find . -iname .semgrepignore)" && semgrep scan --metrics=off --error --disable-nosem --max-target-bytes=0 --json-output /tmp/semgrep.json --config scripts/semgrep/knight.yml --exclude scripts/semgrep . && python3 scripts/semgrep_clean.py /tmp/semgrep.json
 gitleaks git . --redact --no-banner --config .gitleaks.toml
 ```
 
@@ -46,7 +46,7 @@ The `opa` lines run the Open Policy Agent (OPA) on your path, release 1.22.0<!--
 
 `mypy` holds the modules `[tool.mypy] files` lists to strict typing. Each security module that `scripts/check_repo.py` `SECURITY_MODULES` names joins that list in the commit that adds it, and the repo check fails while one is left out.
 
-Semgrep checks the tree against Knight's own rules in `scripts/semgrep/knight.yml`, each with a planted case in `scripts/semgrep/knight.py`; a new rule needs a case it catches and one it leaves alone. Install it into an environment of its own with `pip install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt`, and set `KNIGHT_SEMGREP` to its `semgrep` so `tests/test_semgrep.py` runs its scan test instead of skipping it.
+Semgrep checks the tree against Knight's own rules in `scripts/semgrep/knight.yml`, each with a planted case in `scripts/semgrep/knight.py`; a new rule needs a case it catches and one it leaves alone. No `.semgrepignore` file is kept anywhere in the tree, since one takes files out of the scan while it still passes; the `find` before the scan stops it, as CI does. Install it into an environment of its own with `pip install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt`, and set `KNIGHT_SEMGREP` to its `semgrep` so `tests/test_semgrep.py` runs its scan test instead of skipping it.
 
 The repo checks read only the files git tracks, so a build copy or an editor's leftovers are never checked. `git add` a new doc or diagram source before you run `scripts/check_repo.py` or `scripts/check_repo.py --record-renders`; until then neither sees it.
 

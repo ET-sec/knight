@@ -1337,6 +1337,20 @@ def check_test_hooks(errors: list[str]) -> None:
                               " as one that passed (scripts/check_repo.py REPORT_HOOKS, GA-314)")
 
 
+# A .semgrepignore file in any folder takes the files it lists out of the policy job's Semgrep scan, which still exits
+# 0: one listing Semgrep's defaults took src/ from 88 files scanned to 0. The name is
+# matched without case, since Semgrep reads .SemgrepIgnore on a file system that ignores case. The policy job's
+# Semgrep step also fails before its scan when find sees one, tracked or not (tests/test_semgrepignore.py).
+SEMGREPIGNORE = re.compile(r"\.semgrepignore", re.IGNORECASE)
+
+
+def check_semgrepignore(errors: list[str]) -> None:
+    """No .semgrepignore file is tracked anywhere in the tree, so no change can narrow the Semgrep scan by adding one."""
+    errors += [f"{n}: a .semgrepignore file, which takes files out of the policy job's Semgrep scan while the scan still"
+               " exits 0; none is kept in the tree"
+               for n in tracked.files(ROOT) if SEMGREPIGNORE.fullmatch(PurePosixPath(n).name)]
+
+
 def check_docker_calls(errors: list[str]) -> None:
     """Every docker command under src/knight is built by daemons.py, so each names its daemon with --host (06-build-review).
 
@@ -1873,6 +1887,7 @@ def run(args: argparse.Namespace) -> int:
     check_shards(errors)
     check_test_hooks(errors)
     check_workflow_audit(errors)
+    check_semgrepignore(errors)
     check_docker_calls(errors)
     check_opa_calls(errors)
     check_opa_versions(errors)

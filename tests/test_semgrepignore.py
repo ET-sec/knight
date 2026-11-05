@@ -1,0 +1,152 @@
+"""A .semgrepignore file in any folder takes the files it lists out of the policy job's Semgrep scan, and the scan still
+exits 0: one listing Semgrep's defaults took src/ from 88 files scanned to 0.
+scripts/check_repo.py `check_semgrepignore` refuses a tracked one, matched by name without case, and the policy job's
+Semgrep step fails before its scan when find sees one at scan time, tracked or not, as the zizmor config file is
+refused in the workflow-audit job.
+
+The step tests run Semgrep, found as tests/test_semgrep.py finds it: they skip without it and fail under CI.
+"""
+
+import argparse
+import importlib.util
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import gitrepo
+import pytest
+from test_semgrep import REPO, RULES, SCAN_SECONDS, SEMGREP, needs_semgrep, scan
+from test_semgrep_timeout import SEMGREP_IN_CI, scan_step, semgrep_env
+
+REFUSED = ("{}: a .semgrepignore file, which takes files out of the policy job's Semgrep scan while the scan still"
+           " exits 0; none is kept in the tree")
+GUARD_SAYS = "no scan runs while a .semgrepignore file is in the tree"
+SHELL_CALL = 'import subprocess\n\nsubprocess.run("id", shell=True, timeout=5, check=False)\n'
+
+
+def _module(root: Path):
+    sys.path.insert(0, str(REPO / "scripts"))
+    spec = importlib.util.spec_from_file_location("check_repo_semgrepignore_under_test", REPO / "scripts" / "check_repo.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.ROOT = root
+    return mod
+
+
+def refused(root: Path) -> list[str]:
+    errors: list[str] = []
+    _module(root).check_semgrepignore(errors)
+    return errors
+
+
+def plant(root: Path, name: str, text: str = "src/\n", track: bool = True) -> None:
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    (root / name).write_text(text, encoding="utf-8")
+    if track:
+        gitrepo.stage(root, name)
+
+
+def test_the_real_tree_keeps_no_semgrepignore():
+    assert refused(REPO) == []
+
+
+@pytest.mark.parametrize("name", [".semgrepignore", "src/.semgrepignore", "src/knight/.semgrepignore",
+                                  ".SemgrepIgnore", "docs/.SEMGREPIGNORE"])
+def test_a_tracked_semgrepignore_anywhere_is_refused(tmp_path, name):
+    # Failed before its fix: check_repo had no such check, so a pull request could add one and empty the scan.
+    gitrepo.init(tmp_path)
+    plant(tmp_path, name)
+    assert refused(tmp_path) == [REFUSED.format(name)]
+
+
+def test_an_untracked_semgrepignore_is_left_to_the_step(tmp_path):
+    # check_repo reads only tracked files; the policy job's step finds one that is not tracked.
+    gitrepo.init(tmp_path)
+    plant(tmp_path, ".semgrepignore", track=False)
+    assert refused(tmp_path) == []
+
+
+@pytest.mark.parametrize("name", ["docs/semgrepignore.md", ".semgrepignore.bak", "semgrepignore", "x.semgrepignore"])
+def test_a_file_that_only_looks_like_a_semgrepignore_passes(tmp_path, name):
+    gitrepo.init(tmp_path)
+    plant(tmp_path, name)
+    assert refused(tmp_path) == []
+
+
+def test_check_repo_reports_a_tracked_semgrepignore(tmp_path, capsys):
+    # run() itself, with every other check stood down, so the one error printed is this check's.
+    gitrepo.init(tmp_path)
+    plant(tmp_path, ".semgrepignore")
+    mod = _module(tmp_path)
+    for name in [n for n in vars(mod) if n.startswith("check_") and n != "check_semgrepignore"]:
+        setattr(mod, name, lambda *args, **kwargs: None)
+    assert mod.run(argparse.Namespace(record_renders=False, strict_freshness=False)) == 1
+    out = capsys.readouterr().out
+    assert f"error: {REFUSED.format('.semgrepignore')}" in out.splitlines()
+    assert "1 errors, 0 warnings" in out
+
+
+def tree(tmp_path: Path, module: str) -> Path:
+    """A git tree with Knight's rules at scripts/semgrep/knight.yml, as the step names them, and one tracked module."""
+    root = gitrepo.init(tmp_path / "tree")
+    (root / "scripts" / "semgrep").mkdir(parents=True)
+    shutil.copy2(RULES, root / "scripts" / "semgrep" / "knight.yml")
+    (root / "src" / "knight").mkdir(parents=True)
+    (root / "src" / "knight" / "stray.py").write_text(module, encoding="utf-8")
+    gitrepo.stage(root, "scripts/semgrep/knight.yml", "src/knight/stray.py")
+    (tmp_path / "runner").mkdir()
+    return root
+
+
+def step(root: Path, tmp_path: Path) -> subprocess.CompletedProcess:
+    """The policy job's Semgrep step as CI runs it under bash -e, in `root`, with the planted case test left out, since
+    the tree has no planted cases."""
+    if SEMGREP is None:
+        pytest.fail("CI is set and Semgrep is missing, so the policy job's scan was never tested")
+    lines = [line for line in scan_step() if " --test " not in line]
+    script = "\n".join(lines).replace(SEMGREP_IN_CI, shlex.quote(SEMGREP)).replace(
+        "python scripts/", f"{shlex.quote(sys.executable)} {shlex.quote(str(REPO))}/scripts/")
+    return subprocess.run(["bash", "-e", "-c", script], cwd=root, env=semgrep_env(tmp_path), capture_output=True,
+                          text=True, timeout=SCAN_SECONDS, check=False)
+
+
+@needs_semgrep
+def test_the_step_passes_a_clean_tree(tmp_path):
+    root = tree(tmp_path, 'import subprocess\n\nsubprocess.run(["id"], timeout=5, check=False)\n')
+    run = step(root, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "0 results, 0 errors" in run.stdout
+
+
+@needs_semgrep
+@pytest.mark.parametrize("name, text, track", [
+    (".semgrepignore", "src/\n", True),
+    (".semgrepignore", "src/\n", False),
+    ("src/knight/.semgrepignore", "*\n", False),
+], ids=["tracked-at-the-root", "untracked-at-the-root", "untracked-in-a-subfolder"])
+def test_a_planted_semgrepignore_fails_the_step(tmp_path, name, text, track):
+    # Failed before its fix: Semgrep skipped the files the planted file lists, found nothing and exited 0, and the
+    # step passed with a shell=True call in src/.
+    root = tree(tmp_path, SHELL_CALL)
+    caught = step(root, tmp_path)
+    assert caught.returncode != 0 and "knight.subprocess-shell" in caught.stdout + caught.stderr, caught.stderr
+    plant(root, name, text, track)
+    # The scan alone, without the guard, finds nothing: the file still empties it in this Semgrep.
+    bare = scan(root, tmp_path)
+    assert bare.returncode == 0, bare.stdout + bare.stderr
+    run = step(root, tmp_path)
+    assert run.returncode != 0, run.stdout + run.stderr
+    assert GUARD_SAYS in run.stderr and f"./{name}" in run.stderr, run.stderr
+
+
+@needs_semgrep
+def test_a_semgrepignore_named_in_another_case_fails_the_step(tmp_path):
+    # A file system that ignores case, as a Mac's does, lets Semgrep read .SemgrepIgnore, so the step refuses every
+    # case of the name, as check_repo does.
+    root = tree(tmp_path, SHELL_CALL)
+    plant(root, ".SemgrepIgnore", track=False)
+    run = step(root, tmp_path)
+    assert run.returncode != 0, run.stdout + run.stderr
+    assert GUARD_SAYS in run.stderr and "./.SemgrepIgnore" in run.stderr, run.stderr

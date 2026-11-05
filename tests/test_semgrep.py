@@ -19,6 +19,11 @@ RULES = REPO / "scripts" / "semgrep" / "knight.yml"
 PLANTED = REPO / "scripts" / "semgrep" / "knight.py"
 SEMGREP = os.environ.get("KNIGHT_SEMGREP") or shutil.which("semgrep")
 SCAN_SECONDS = 300
+# The line before each policy scan, word for word: a .semgrepignore file in any folder, tracked or not, takes files out
+# of the scan and it still exits 0, so the step fails before the scan when find sees one.
+SEMGREPIGNORE_GUARD = ('found="$(find . -iname .semgrepignore)" && test -z "$found" || { echo "semgrep: no scan runs'
+                       ' while a .semgrepignore file is in the tree, since it takes files out of the scan: $found" >&2;'
+                       ' exit 1; }')
 
 needs_semgrep = pytest.mark.skipif(SEMGREP is None and "CI" not in os.environ,
                                    reason="semgrep not installed; set KNIGHT_SEMGREP or put it on the path")
@@ -123,11 +128,13 @@ def test_a_nosem_comment_does_not_get_a_call_past_the_scan(tmp_path, comment):
 
 def test_every_policy_scan_reads_files_of_any_size_and_its_json_is_checked():
     # Without --max-target-bytes=0 a file over a megabyte is skipped with no error
-    # in the JSON, so the step stays green; and the scan's JSON must go through scripts/semgrep_clean.py.
+    # in the JSON, so the step stays green; and the scan's JSON must go through scripts/semgrep_clean.py. The guard
+    # before each scan failed before its fix: there was none, so a .semgrepignore file emptied the scan.
     lines = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8").splitlines()
     scans = [i for i, line in enumerate(lines) if "semgrep/bin/semgrep\" scan" in line]
     assert scans, "no Semgrep scan line in ci.yml"
     for i in scans:
+        assert lines[i - 1].strip() == SEMGREPIGNORE_GUARD, lines[i - 1]
         assert "--max-target-bytes=0" in lines[i].split(), lines[i]
         assert "--json-output" in lines[i].split(), lines[i]
         assert lines[i + 1].strip().startswith("python scripts/semgrep_clean.py "), lines[i + 1]
