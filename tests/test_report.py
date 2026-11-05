@@ -18,12 +18,14 @@ import pytest
 import sealed
 import yaml
 from markdown_it import MarkdownIt
+import realknight
 from opabin import needs_opa
 
 from knight import audit, cli, credential, decision, findings, parse, passkey, records, run, scope
 from knight.verify import web as verify_web
 from test_findings import (APPROVED, ENGAGEMENT, REPLIES, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, replay_one, request_of, scan, three, three_verdict,
                            verdict)
+from realknight import real_knight_untouched  # noqa: F401 - a fixture
 from test_run import docker, home, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -974,7 +976,29 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
         assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "--signed"]) == 0
 
 
-def test_sign_refuses_when_the_pinned_entry_reads_with_another_hash_under_the_lock(home, tmp_path, keys, signed, monkeypatch):
+def test_the_tripwire_refuses_a_path_under_a_folder_it_watches(tmp_path):
+    # Pipeline rule 32: tests/realknight.py refuses an operation on a watched path before it happens, lets every other
+    # path through, and stands aside once its block ends. The real roots it watches are the anchor's and the real homes'.
+    watched, elsewhere, alike = tmp_path / "watched", tmp_path / "elsewhere", tmp_path / "watched-not"
+    for folder in (watched, elsewhere, alike):
+        folder.mkdir()
+        (folder / "f").write_text("kept\n")
+    with realknight.watching((str(watched),)) as hits:
+        assert (elsewhere / "f").read_text() == "kept\n" and (alike / "f").read_text() == "kept\n"
+        with pytest.raises(realknight.RealKnightTouched):
+            (watched / "f").read_text()
+        with pytest.raises(realknight.RealKnightTouched):
+            os.listdir(watched)
+        with pytest.raises(realknight.RealKnightTouched):
+            (watched / "f").unlink()
+    assert hits == [f"open {watched / 'f'}", f"os.listdir {watched}", f"os.remove {watched / 'f'}"]
+    assert (watched / "f").read_text() == "kept\n"
+    home_knight = os.path.join(os.path.expanduser("~"), ".knight")
+    assert {"/etc/knight", "/private/etc/knight", home_knight} <= set(realknight.REAL_ROOTS)
+    assert realknight.under("/etc/knight/anchor.toml", realknight.REAL_ROOTS) and not realknight.under("/etc/knightly", realknight.REAL_ROOTS)
+
+
+def test_sign_refuses_when_the_pinned_entry_reads_with_another_hash_under_the_lock(real_knight_untouched, home, tmp_path, keys, signed, monkeypatch):
     # The race the write lock closes: after lint passed and the statement was signed, the chain under the lock no
     # longer holds the entry the report is pinned at with the hash the report names. Nothing is written.
     report = importlib.import_module("knight.report")
@@ -987,14 +1011,17 @@ def test_sign_refuses_when_the_pinned_entry_reads_with_another_hash_under_the_lo
     def rewritten(text):
         return [{**e, "hash": "0" * 64} if e["seq"] == at["seq"] else e for e in read(text)]
 
-    def chain_moves_first(*args, **kwargs):
-        monkeypatch.setattr(audit, "verified_entries", rewritten)
-        return check(*args, **kwargs)
+    # The two patches are scoped to the sign: the home and anchor patches the fixtures made stand for the asserts.
+    with monkeypatch.context() as m:
 
-    monkeypatch.setattr(passkey, "check_document", chain_moves_first)
-    with pytest.raises(report.ReportError, match=f"no longer holds entry {at['seq']}, which the report is pinned at"):
-        report.sign(ENGAGEMENT, full, clean, notes=NOTES, scope=path, key=keys[0], pub=pub)
-    monkeypatch.undo()
+        def chain_moves_first(*args, **kwargs):
+            m.setattr(audit, "verified_entries", rewritten)
+            return check(*args, **kwargs)
+
+        m.setattr(passkey, "check_document", chain_moves_first)
+        with pytest.raises(report.ReportError, match=f"no longer holds entry {at['seq']}, which the report is pinned at"):
+            report.sign(ENGAGEMENT, full, clean, notes=NOTES, scope=path, key=keys[0], pub=pub)
+    assert (audit.verified_entries, passkey.check_document) == (read, check)
     assert signatures() == []
     assert not sig_of(full).exists() and not sig_of(clean).exists()
     assert list((tmp_path / "out").glob("*.sig.json")) == []
