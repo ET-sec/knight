@@ -974,3 +974,48 @@ def test_an_engagement_whose_chain_is_behind_is_exported_again_until_it_is_caugh
             counts.append(len(log.read_bytes().splitlines()))
     assert counts == [1000, 2000, 2500, 2500, 2500]
     assert not daemon.to_export
+
+
+
+
+def _long_chain(engagement: str, count: int) -> None:
+    chain = audit.chain_path(engagement)
+    paths.private_dir(chain.parent)
+    chain.write_bytes(b"".join((json.dumps({"seq": seq, "hash": f"{seq:064x}", "kind": "scope_approved",
+                                            "time": "2026-01-01T00:00:00.000000Z"}) + "\n").encode()
+                               for seq in range(count)))
+    chain.chmod(0o600)
+
+
+def test_an_export_pass_that_fails_partway_is_tried_again_until_the_chain_is_caught_up(monkeypatch):
+    """Failed before its change: a pass whose write failed partway said the chain had no more, so
+    an engagement with no unfinished row was dropped from the export with 399 of its 800 entries mirrored, and nothing
+    took it up again. A pass that fails once the chain is open now says it may have more, and the next export goes on
+    from the cursor."""
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(eventlog, "_warned", set())
+    log = paths.home() / "events" / "engagements" / "eng-1" / "events.jsonl"
+    real = eventlog._append
+    written: list[str] = []
+
+    def append(folder: int, name: str, line: bytes) -> None:
+        if name == log.name:
+            written.append(name)
+            if len(written) == 400:
+                raise OSError(28, "No space left on device")
+        real(folder, name, line)
+
+    monkeypatch.setattr(eventlog, "_append", append)
+    counts: list[int] = []
+    with kf.running() as daemon:
+        # The engagement's last row has finished by the second export, which is its once more; that pass fails at
+        # its 400th entry.
+        for now, unfinished in ((100.0, ["eng-1"]), (105.0, []), (110.0, []), (115.0, [])):
+            if now == 105.0:
+                _long_chain("eng-1", 800)
+            daemon.unfinished = unfinished
+            daemon.export(now)
+            counts.append(len(log.read_bytes().splitlines()) if log.exists() else 0)
+    assert counts == [0, 399, 800, 800]
+    assert [json.loads(line)["data"]["seq"] for line in log.read_bytes().splitlines()] == list(range(800))
+    assert not daemon.to_export

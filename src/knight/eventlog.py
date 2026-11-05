@@ -318,11 +318,12 @@ def export_chain(engagement: str) -> Export:
     it was read, as when audit.py cut back a line whose flush failed, restarts at the chain's first byte, and a lost
     one re-exports every entry: the events may repeat, and a reader keeps the last one exported per (engagement,
     seq). An engagement with no chain writes nothing. It never raises: a chain or log that cannot be read or written
-    exports what it could and warns once."""
+    exports what it could and warns once, and a pass that fails once it has read whole lines says the chain may have
+    more, so a later pass tries again."""
     if type(engagement) is not str or not paths.safe_id(engagement):
         return Export(0, 0)
     exported = skipped = 0
-    more = False
+    more = read = False
     opened: list[int] = []
     try:
         try:
@@ -338,6 +339,7 @@ def export_chain(engagement: str) -> Export:
         read, ended = _read_from(chain, at.offset)
         whole, _ = audit.whole_lines(read.decode("utf-8", "surrogateescape"))
         lines = whole.split("\n")[:-1]
+        read = bool(lines)
         more = len(lines) > EXPORT_LINES or not ended
         now = datetime.now(UTC)
         try:
@@ -361,6 +363,9 @@ def export_chain(engagement: str) -> Export:
         if isinstance(exc, _NotOurs):
             reason = str(exc)
         _warn("exported", f"an audit chain could not be exported to the event log ({reason})")
+        # A pass that failed once it had read whole lines left some of them, or the cursor past them, unwritten, so a
+        # later pass tries again from the cursor.
+        more = more or read
     finally:
         _close(opened)
     return Export(exported, skipped, more)

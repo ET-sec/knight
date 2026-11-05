@@ -739,7 +739,7 @@ def test_a_chain_cursor_or_cursor_temp_of_another_user_is_refused_and_warned_by_
     elif planted == "/audit.cursor":
         assert found == (0, 0, False) and _exported() == before
     else:
-        assert found == (1, 0, False)
+        assert found == (1, 0, True)
         assert sorted(p.name for p in _cursor_file().parent.iterdir()) == ["events.jsonl"]
 
 
@@ -757,7 +757,7 @@ def test_a_cursor_written_in_part_is_never_renamed_and_its_temp_is_removed(monke
 
     with monkeypatch.context() as patched:
         patched.setattr(eventlog.os, "write", write)
-        assert eventlog.export_chain(ENG) == (1, 0, False)
+        assert eventlog.export_chain(ENG) == (1, 0, True)
     err = capsys.readouterr().err
     assert err.count("knightd: warning:") == 1
     assert "an audit chain could not be exported to the event log (OSError)" in err
@@ -774,7 +774,7 @@ def test_an_export_that_fails_on_no_os_error_warns_by_class_and_never_raises(mon
         raise RuntimeError("canary.lab.test")
 
     monkeypatch.setattr(eventlog, "_append", broken)
-    assert eventlog.export_chain(ENG) == (0, 0, False)
+    assert eventlog.export_chain(ENG) == (0, 0, True)
     err = capsys.readouterr().err
     assert err.count("knightd: warning:") == 1 and "(RuntimeError)" in err and "canary" not in err
     assert not _cursor_file().exists()
