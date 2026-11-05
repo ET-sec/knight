@@ -649,6 +649,9 @@ class Prover:
         self.ended: Callable[[], bool] = lambda: False
         # (summary hash, entry) -> (checked at, proof)
         self._cache: dict[tuple[str, str], tuple[datetime, dict[str, Any]]] = {}
+        # summary hash -> the scope its first proof was cached for, so each recheck checks a proof with the scope of its
+        # own summary, whatever the scope file on disk says now: a call that started before a re-sign stands on these.
+        self._cache_scopes: dict[str, dict[str, Any]] = {}
         # (summary hash, entry) -> the latest unknown answer for a proof whose holding answer the cache keeps.
         self._unknown: dict[tuple[str, str], dict[str, Any]] = {}
         # Keys whose proof_unknown entry could not be written; the next check that finds them unknown writes it.
@@ -945,6 +948,8 @@ class Prover:
             if kept_at is None:
                 revoke = held and not holds(result)
                 self._cache[key] = (now, result)
+                if key[0] not in self._cache_scopes:
+                    self._cache_scopes[key[0]] = copy.deepcopy(scope)
                 self._unknown.pop(key, None)
                 self._owed.discard(key)
         if kept_at is not None:
@@ -993,7 +998,7 @@ class Prover:
                                                            **({"failure_class": failure.INFRA_FATAL} if result.get("failure_class") == failure.INFRA_FATAL else {})})
 
     def recheck(self, scope: dict[str, Any]) -> dict[str, Any]:
-        """For the run credential: check again every proof older than `after(scope)`. A proof that stopped holding stops the run.
+        """For the run credential: check again every proof older than `after` of its summary's scope. A proof that stopped holding stops the run.
 
         A validated negative (the record gone, for another scope or expired, as any resolver answers it) stops the run
         at once. A proof that held and cannot be checked now is unknown: it is asked again after each pause of
@@ -1005,22 +1010,28 @@ class Prover:
         cause proof_stale. When `wait` or `ended` says the run is over, the check ends without a verdict, and nothing is
         revoked or killed for it.
 
+        Every proof in this run's memory is checked when due, under whichever summary it was cached, not only under
+        `scope`'s: once the file is signed again with another summary, a call that started before still stands on the
+        proofs of its own, so each is checked with the scope its summary was cached for (_cache_scopes), and a proof of
+        `scope`'s summary with `scope`, as before.
+
         In letter mode the phone callback is read again first, for every summary this run's calls carried and for
         `scope`'s (_recheck_authority): a withdrawal, or `scope` signed with another summary than the run's, stops the run.
         """
         sha = summary_sha256(scope)
         self._recheck_authority(scope, sha)
         now = self._now()
-        window = self.after(scope)
         with self._lock:
-            due = [(k, v) for k, v in self._cache.items() if k[0] == sha and (now - v[0] >= window or _expired(v[1], now))]
-        for (_, entry), (checked, before) in due:
-            after: dict[str, Any] | None = self.proof(scope, entry, fresh=True)
+            kept = {s: scope if s == sha else self._cache_scopes.get(s, scope) for s, _ in self._cache}
+            due = [(k, v) for k, v in self._cache.items() if now - v[0] >= self.after(kept[k[0]]) or _expired(v[1], now)]
+        for (summary_hash, entry), (checked, before) in due:
+            held = kept[summary_hash]
+            after: dict[str, Any] | None = self.proof(held, entry, fresh=True)
             if self.ended():
                 # The run ended while this check ran: no verdict acts on it.
                 return scope
             if after is not None and holds(before) and after.get("unknown") is True:
-                after = self._retry(scope, entry, checked)
+                after = self._retry(held, entry, checked)
             if after is None:
                 return scope
             if holds(before) and not holds(after):

@@ -534,6 +534,32 @@ def test_the_callback_docs_say_what_a_letter_mode_run_holds_in_memory() -> None:
     assert acronyms.startswith("Acronyms:") and "JavaScript Object Notation (JSON)" in acronyms
 
 
+def test_a_re_signed_scope_leaves_no_running_proof_unchecked() -> None:
+    """Outside letter mode a scope signed again with another summary left the running
+    call's owner's proofs unchecked, since the recheck read only the summary on disk. The withdrawal row and the dated
+    notes on decisions 0014 and 0030 say the recheck now takes every summary the run's calls hold, and the behavior is
+    tests/test_authorize.py test_a_re_signed_scope_still_rechecks_the_proofs_the_running_call_holds. Failed before: no
+    page said so."""
+    gap, effect, closed = _row_with(_gap_rows(), "withdrawn phone callback")
+    for phrase in ("Outside `letter` mode a scope file signed again does not stop the run", "no longer leaves the running call's proofs unchecked",
+                   "under every summary the run's calls hold", "with the scope of its own summary", "decision 0014's bound holds across the re-sign"):
+        assert phrase in effect, f"the withdrawal row does not say {phrase!r}"
+    decisions = ROOT / "docs" / "decisions"
+    adr14 = (decisions / "0014-proof-of-authorization.md").read_text().split("## Notes", 1)[1].split("## As built", 1)[0]
+    adr30 = (decisions / "0030-authority-and-policy.md").read_text().split("## Notes", 1)[1]
+    note14 = next(line for line in adr14.splitlines() if line.startswith("- Note, 2026-11-05:"))
+    note30 = next(line for line in adr30.splitlines() if line.startswith("- Note, 2026-11-05:"))
+    assert "holds across a re-sign in every mode" in note14 and "under every summary in its memory" in note14
+    assert "in `letter` mode alone" in note30 and "under every summary the run's calls hold" in note30
+    index = (decisions / "README.md").read_text()
+    for number in ("0014", "0030"):
+        line = next(row for row in index.splitlines() if row.startswith(f"| [{number}]"))
+        assert "2026-11-05 (note of that date)" in line, number
+    test = (ROOT / "tests" / "test_authorize.py").read_text()
+    assert "def test_a_re_signed_scope_still_rechecks_the_proofs_the_running_call_holds(" in test
+    assert "def test_a_re_signed_scope_whose_running_proof_still_holds_keeps_the_run_going(" in test
+
+
 def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
     """What exists today names knightd and its four commands, a section says how they behave,
     and a Known gaps row says each thing the pull request leaves open. The closed rows are gone,

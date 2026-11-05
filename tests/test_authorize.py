@@ -839,6 +839,57 @@ def test_a_due_check_that_still_holds_keeps_the_run_going():
     assert prover.recheck(sc) is sc and world.queries() > asked
 
 
+def _resigned_run(monkeypatch, killed: list[str]) -> tuple[World, authorize.Prover, credential.RunCredential, dict, dict]:
+    """An internal mode call whose name's proof held under summary S1, then the scope file signed again as S2 with a
+    longer window, so the run credential's renewal verifies S2 from disk while the running call still stands on S1."""
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or ["c1"])
+    s1 = internal_scope(token=LABEL)
+    s2 = {**s1, "window": {**s1["window"], "end": "2026-10-21T00:00:00Z"}}
+    assert authorize.summary_sha256(s1) != authorize.summary_sha256(s2)
+    world = World({rec("app.example.test"): [value(s1)]})
+    prover = world.prover()
+    checked = prover.attach_address(prover.attach(s1, "app.example.test"), ADDR, host="app.example.test")["authorization"]
+    assert checked["domain_proofs"]["app.example.test"]["verified"] is True
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(s2))
+    prover.on_revoke = cred.revoke
+    return world, prover, cred, s1, s2
+
+
+def _asked_since(world: World, before: list[int]) -> set[str]:
+    return {name for r, start in zip(world.resolvers, before, strict=True) for name, _ in r.queries[start:]}
+
+
+def test_a_re_signed_scope_still_rechecks_the_proofs_the_running_call_holds(monkeypatch):
+    # The renewal took due proofs only from the summary of the scope on disk, so once the file
+    # was signed again with another summary, outside letter mode, the running call's proofs were never asked about again
+    # and a deleted owner's record let it run to its end. Failed before: recheck(S2) asked nothing and did not raise.
+    killed: list[str] = []
+    world, prover, cred, s1, s2 = _resigned_run(monkeypatch, killed)
+    world.records = {}
+    world.publish()
+    world.clock[0] += prover.after(s1)
+    before = [len(r.queries) for r in world.resolvers]
+    with pytest.raises(authorize.AuthorizationError, match="the owner's proof for app.example.test no longer holds: no owner's record"):
+        prover.recheck(s2)
+    assert rec("app.example.test") + "." in _asked_since(world, before)
+    assert cred.revoked_reason is not None and cred.revoked_reason.startswith("the owner's proof for app.example.test no longer holds")
+    assert killed == ["eng-1"]
+    assert [e["data"]["entry"] for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"] == ["app.example.test"]
+
+
+def test_a_re_signed_scope_whose_running_proof_still_holds_keeps_the_run_going(monkeypatch):
+    # The proof is checked with the scope it was cached for, S1, whose record the owner still publishes, never with S2,
+    # whose summary no record names. Failed before: recheck(S2) asked nothing about the S1 proof.
+    killed: list[str] = []
+    world, prover, cred, s1, s2 = _resigned_run(monkeypatch, killed)
+    world.clock[0] += prover.after(s1)
+    before = [len(r.queries) for r in world.resolvers]
+    assert prover.recheck(s2) is s2
+    assert rec("app.example.test") + "." in _asked_since(world, before)
+    assert cred.revoked_reason is None and killed == []
+    assert not [e for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"]
+
+
 # --- An owner's proof Knight could not check is unknown (decision 0014, NEW-1.6-2) ---
 # Each test below failed before its change, but the pin.
 
