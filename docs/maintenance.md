@@ -84,6 +84,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `release_margin_minutes` | five | `src/knight/reconcile.py` `RELEASE_MARGIN_SECONDS` |
 | `queue_cap_default` | 1000 | `src/knight/admission.py` `QUEUE_CAP` |
 | `queue_cap_max` | 10000 | `src/knight/admission.py` `QUEUE_CAP_MAX` |
+| `approval_margin_seconds` | 60 | `src/knight/admission.py` `APPROVAL_MARGIN_SECONDS` |
 | `sched_p3_quantum` | 9 | `src/knight/decide.py` `P3_QUANTUM` |
 | `sched_p4_quantum` | 1 | `src/knight/decide.py` `P4_QUANTUM` |
 | `deadman_ping_seconds` | 60 | `src/knight/deadman.py` `PING_SECONDS` |

@@ -37,3 +37,7 @@ Acronyms: architecture decision record (ADR), open source intelligence (OSINT), 
 - Close prints what it cannot reach, and the operator deletes those copies by hand.
 - A retention rule, the auditor's escrow key and a final anchored checkpoint can be added as new preconditions and rows without changing the order of the purge.
 - Slice 2.3 adds its rows (payload store, queue rows, logs) to the purge list.
+
+## Notes
+
+- Note, 2026-11-04: slice 2.3 pull request 2 adds the queue rows row to the purge list, right after the sealed store. It takes the engagement's queued and finished rows out of `knightd`'s `queue.db`, with the sealed call documents they hold. While a `knightd` runs, close asks it on its control socket with the operator's `purge` verb, so `knightd` stays the one writer of its queue; with none running, close takes `knightd`'s lock and removes the rows itself. Either way the purge is refused unless the verified chain holds `engagement_closed`, writes no chain entry, and leaves a row a worker holds, leased or started, named as a step by hand. A `knightd` that does not answer fails this row alone, and close run again finishes it, as for any row cut short; a `knightd` that starts on a closed engagement purges the same rows. The pause flag, the lane flag, the scheduler journal and `run/knightd.log` stay, and LIMITATIONS.md names them. The payload store of the consequence above is these rows, since the documents are sealed inside `queue.db` ([decision 0022](0022-evidence-sealed-per-engagement.md)).

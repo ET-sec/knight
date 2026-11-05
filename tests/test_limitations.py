@@ -150,7 +150,8 @@ def test_limitations_says_what_sealed_evidence_leaves_open():
         assert "slice 2.1 encrypts" not in closed.lower(), f"{gap!r} still waits for slice 2.1: {closed!r}"
     # The sealed store's own row: what the writer card allows, the passphrase on every read, keys in memory, and
     # the plaintext copies made before migration.
-    gap, effect, closed = _row_with(rows, "writer card")
+    gap, effect, closed = _row_with(rows, "Sealed evidence opens on this Mac for whoever holds the key")
+    assert "writer card" in effect, "the sealed store row does not name the writer card"
     for phrase in ("sealed", "passphrase", "knight evidence migrate", "memory", "confirm"):
         assert phrase in effect, f"the writer card row does not say {phrase!r}"
     # What close cannot reach: backups and snapshots made before the exclusion, and agent client transcripts.
@@ -535,7 +536,8 @@ def test_the_callback_docs_say_what_a_letter_mode_run_holds_in_memory() -> None:
 
 def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
     """What exists today names knightd and its four commands, a section says how they behave,
-    and a Known gaps row says each thing the pull request leaves open, the owner's queue at rest row among them."""
+    and a Known gaps row says each thing the pull request leaves open. The closed rows are gone,
+    and the queue at rest row that replaces the plaintext one keeps what still protects queue.db."""
     text = (ROOT / "LIMITATIONS.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
     for name in ("`knightd`", "`knight run --detach`", "`knight status`", "`knight pause`", "`knight continue`"):
@@ -558,16 +560,17 @@ def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
     assert "1,000<!--fact:queue_cap_default-->" in today and "10,000<!--fact:queue_cap_max-->" in today
     assert "60 seconds" in today and "opens no socket" in today and "SIGKILL" in today
     rows = _gap_rows()
-    gap, effect, closed = _row_with(rows, "Queued call documents are plaintext at rest")
-    for phrase in ("FileVault", "Time Machine", "`tmutil addexclusion`", "secure delete", "owner-only", "`run/knightd.log`"):
+    # Three gaps are closed: the plaintext queue, the typed continue after a crash and close's missing purge;
+    # their rows are gone (test_limitations_says_what_sealed_queue_documents_leave_open and the two after it).
+    for gone in ("Queued call documents are plaintext at rest", "Continue after a crash takes only a typed confirmation",
+                 "does not purge `queue.db`"):
+        assert not [row for row in rows if gone in row[0]], gone
+    gap, effect, closed = _row_with(rows, "Queued call documents open for whoever can read the writer card")
+    for phrase in ("Time Machine", "secure delete", "owner-only", "write-ahead log"):
         assert phrase in effect, phrase
-    assert "pull request 2" in closed and "sealed payload store" in closed
-    assert "write-ahead log" in effect
     for phrase, owed in (("can use the operator token", "`_knight`"),
                          ("not yet the only writer of call entries", "pull request 2"),
-                         ("Continue after a crash takes only a typed confirmation", "passkey"),
                          ("Submissions run side by side within the scheduler's slots", "pull request 2"),
-                         ("does not purge `queue.db`", "pull request 2"),
                          ("`knight status` reads only files", "pull request 2"),
                          ("Nothing starts `knightd` again by itself", "launchd"),
                          ("Admission checks only part of what a call needs", "pull request 2"),
@@ -587,8 +590,8 @@ MEASURED_ROW = "A batch sees a pause at its workers' next look"
 def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
     """What exists today names the scheduler, its classes, its shares, its records and its two
     commands, the knightd text no longer says one submission runs at a time, and a Known gaps row says each thing the
-    pull request leaves open, among them the head of P4's bound, the deferral window and an approval that expires
-    while its call waits."""
+    pull request leaves open, among them the head of P4's bound and the deferral window. The row for an approval that
+    expires while its call waits is gone."""
     text = (ROOT / "LIMITATIONS.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
     for phrase in ("`knight sched explain`", "`knight sched replay`", "`[scheduler] slots`", "side by side", "`--interactive`",
@@ -622,10 +625,6 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
             ("stay outside the scheduler", ("holds its worker", "does not see these calls"), "the owner decides"),
             ("Each scheduler record is its own append", ("has not been measured",), "slice 3.11"),
             ("leaves files beside `queue.db`", ("`queue.db-shm`", "`queue.db-wal`"), "Accepted"),
-            ("A call's approval can expire while it waits in the queue",
-             ("`approval_infeasible`", "`window_too_short`", "item 2.3/6", "`approval.verify`", "`run.execute`",
-              "30<!--fact:approval_ttl_max--> minutes", "class `policy`", "`failure.counted`",
-              "counted refusals the scheduler caused", "revoke a run"), "made uncounted"),
             ("A lane a decoy stopped reopens with the whole engagement",
              ("until the operator's `knight continue`", "across restarts", "every held lane of the engagement at once",
               "outside `knightd`", "`decoy_stop`"), "Slice 2.5"),
@@ -638,11 +637,16 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
               "is not in that list and is not killed", "sweeps once", "No live test"), "Accepted"),
             ("An injection pause is held in memory", ("every other batch of that engagement",), "pull request 2"),
             ("`knight status` reads only files", ("`sched_unwritten`",), "pull request 2"),
-            ("Admission checks only part of what a call needs", ("approval expiry",), "pull request 2")):
+            ("Admission checks only part of what a call needs", ("`window_too_short`",), "pull request 2")):
         gap, effect, closed = _row_with(rows, phrase)
         for part in says:
             assert part in effect, (phrase, part)
         assert owed in closed, (phrase, closed)
+    # The approval that expires while its call waits is a closed gap: admission refuses a submission
+    # that cannot start in time, and the pump withdraws a lapsed call uncounted
+    # (test_limitations_says_what_approval_feasibility_leaves_open).
+    assert not [row for row in rows if "A call's approval can expire while it waits in the queue" in row[0]]
+    assert "approval expiry" not in _row_with(rows, "Admission checks only part of what a call needs")[1]
     # No capacity or latency figure stands before it is measured, and nothing that is not built is claimed. One row is
     # the named exception, chosen by its whole gap column: the pump pause row gives the times two tests measured on
     # this machine with stub calls or a fake daemon, says so, and says they are not bounds Knight keeps. Its figures
@@ -1008,3 +1012,120 @@ def test_limitations_says_what_rule_sets_leave_open():
         for part in says:
             assert part in effect, (phrase, part)
         assert owed in closed, (phrase, closed)
+
+
+def _today() -> str:
+    text = (ROOT / "LIMITATIONS.md").read_text()
+    return text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+
+
+def test_limitations_says_what_sealed_queue_documents_leave_open() -> None:
+    """The knightd section says a queued call document is sealed under a key derived from the
+    writer card's name key, names the codes of a document that is not sealed or does not open, and the Known gaps row
+    that remains says whoever reads the card opens the documents, until the separate Knight user (owner answer 1)."""
+    today = _today()
+    for code in ("no_evidence_key", "payload_unreadable", "payload_unsealed"):
+        assert f"`{code}`" in today, code
+    for phrase in ("writer card's name key", "AES-GCM", "`knight evidence migrate`", "keyed target alias",
+                   "submit them again with `knight run --detach`"):
+        assert phrase in today, phrase
+    assert "verifies nothing itself before it submits" not in today
+    rows = _gap_rows()
+    assert not [row for row in rows if "Queued call documents are plaintext at rest" in row[0]]
+    gap, effect, closed = _row_with(rows, "Queued call documents open for whoever can read the writer card")
+    for phrase in ("`keys/writer.json`", "name key", "same user", "Close shreds the card", "`knight run --detach`"):
+        assert phrase in effect, phrase
+    assert "ES9" in closed and "separate Knight user" in closed
+    for claim in ("knightd alone holds", "only knightd can open"):
+        assert claim not in today and claim not in effect, claim
+
+
+def test_limitations_says_what_continue_after_a_crash_takes() -> None:
+    """A continue after a crash is signed with the operator's key, and a passkey when the
+    scope's signers ask for one, a crash is a restart that settles a taken call (owner answers 2 and 3), and the
+    operator token row says what the signed continue adds. docs/passkeys.md has a section for it."""
+    today = _today()
+    for code in ("passkey_required", "signature_refused"):
+        assert f"`{code}`" in today, code
+    for phrase in ("signed continue", "`--scope`", "`--pub`", "`--key`", "`--no-passkey`", "crash entry"):
+        assert phrase in today, phrase
+    rows = _gap_rows()
+    assert not [row for row in rows if "Continue after a crash takes only a typed confirmation" in row[0]]
+    gap, effect, closed = _row_with(rows, "can use the operator token")
+    assert "after a crash" in effect and "operator's key" in effect and "passkey" in effect
+    gap, effect, closed = _row_with(rows, "A crash is a restart that settles a taken call")
+    for phrase in ("clean stop", "only queued calls", "typed yes", "key file", "`sched` crash entry"):
+        assert phrase in effect, phrase
+    assert "owner questions 2 and 3" in closed
+    passkeys = (ROOT / "docs" / "passkeys.md").read_text()
+    section = passkeys.split("## Continue after a crash", 1)
+    assert len(section) == 2, "docs/passkeys.md has no Continue after a crash section"
+    body = section[1].split("\n## ", 1)[0]
+    for phrase in ("`passkey_required`", "`knight continue", "`--no-passkey`", "`approval_signers`", "`knight resume`"):
+        assert phrase in body, phrase
+    assert "`knight continue --no-passkey`" in passkeys.split("| `approval_signers` |", 1)[1].split("\n", 1)[0]
+
+
+def test_limitations_says_what_close_purges_from_the_queue() -> None:
+    """Close purges the engagement's queue rows through knightd's `purge` verb, or itself
+    when no knightd runs, a start purges what a close left, and the Known gaps row says what stays."""
+    today = _today()
+    for phrase in ("`purge`", "`not_closed`", "queue rows", "a close is never lifted"):
+        assert phrase.lower() in today.lower(), phrase
+    assert "a closed engagement's calls stay queued" not in today
+    assert "A closed engagement is held and paused as `halted` with its calls as they were" not in today
+    rows = _gap_rows()
+    assert not [row for row in rows if "does not purge `queue.db`" in row[0]]
+    gap, effect, closed = _row_with(rows, "Close purges the queue rows and leaves knightd's other files")
+    for phrase in ("pause flag", "lane flag", "scheduler journal", "`run/knightd.log`", "hung", "leased or started",
+                   "`knight engagement close` again"):
+        assert phrase in effect, phrase
+    assert closed
+
+
+def test_limitations_says_what_approval_feasibility_leaves_open() -> None:
+    """Admission refuses a submission whose approvals cannot all be met, the pump withdraws a
+    call whose approval lapsed uncounted, and the Known gaps rows say how conservative the bound is and that a lapse
+    after a call is taken is still counted. The admission row now names the window check alone as missing."""
+    today = _today()
+    for code in ("approval_infeasible", "approval_expired"):
+        assert f"`{code}`" in today, code
+    assert "60<!--fact:approval_margin_seconds--> seconds" in today
+    rows = _gap_rows()
+    assert not [row for row in rows if "A call's approval can expire while it waits in the queue" in row[0]]
+    gap, effect, closed = _row_with(rows, "Approval feasibility is a conservative bound")
+    for phrase in ("profile's timeout", "every unfinished call", "alias", "within the engagement", "interactive",
+                   "pause", "uncounted"):
+        assert phrase in effect, phrase
+    assert "Slice 3.8" in closed and "forward simulation" in closed
+    gap, effect, closed = _row_with(rows, "A call whose approval lapses after it is taken is refused at its commit and counted")
+    for phrase in ("`approval.verify`", "class `policy`", "`failure.counted`", "60<!--fact:approval_margin_seconds-->"):
+        assert phrase in effect, phrase
+    assert "Not yet scheduled" in closed
+    gap, effect, closed = _row_with(rows, "Admission checks only part of what a call needs")
+    assert "`window_too_short`" in effect and "approval expiry" not in effect
+    for claim in ("window feasibility", "check 9"):
+        assert claim not in today and claim not in effect, claim
+
+
+def test_decisions_0013_0022_and_0033_note_slice_2_3_pull_request_2() -> None:
+    """Decisions 0013, 0022 and 0033 each carry a dated note of 2026-11-04 for slice 2.3 pull request 2, and their
+    index lines name it. No new decision is written for it."""
+    decisions = ROOT / "docs" / "decisions"
+    notes = (decisions / "0013-passkey-approvals.md").read_text().split("## Notes", 1)[1].split("## Built", 1)[0]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-04:")]
+    for phrase in ("continue after a crash", "`knight resume`", "`approval_signers`", "crash entry"):
+        assert phrase in note, phrase
+    notes = (decisions / "0022-evidence-sealed-per-engagement.md").read_text().split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-04:")]
+    for phrase in ("name key", "`payload`", "`alias`", "unwrap", "close"):
+        assert phrase in note, phrase
+    adr33 = (decisions / "0033-legal-hold-close-and-backups.md").read_text()
+    assert "## Notes" in adr33, "decision 0033 has no Notes section"
+    [note] = [line for line in adr33.split("## Notes", 1)[1].splitlines() if line.startswith("- Note, 2026-11-04:")]
+    for phrase in ("queue rows", "`purge`", "control socket", "pause flag"):
+        assert phrase in note, phrase
+    index = (decisions / "README.md").read_text()
+    for number in ("0013", "0022", "0033"):
+        row = next(line for line in index.splitlines() if line.startswith(f"| [{number}]("))
+        assert "2026-11-04 for slice 2.3 pull request 2" in row, row

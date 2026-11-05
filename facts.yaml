@@ -261,6 +261,10 @@ facts:
   queue_cap_max:
     # The most knight.toml [queue] cap may raise it to.
     source: {python: src/knight/admission.py, name: QUEUE_CAP_MAX}
+  approval_margin_seconds:
+    # The least time a call's approval must have left when the call starts at the latest admission bounds; the pump
+    # withdraws a waiting call whose approval has less left.
+    source: {python: src/knight/admission.py, name: APPROVAL_MARGIN_SECONDS}
 
   # knightd's scheduler: P3 and P4 share by deficit round robin, 9 to 1 in quantum units per round.
   sched_p3_quantum:
