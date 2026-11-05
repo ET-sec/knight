@@ -537,12 +537,12 @@ def test_the_callback_docs_say_what_a_letter_mode_run_holds_in_memory() -> None:
 def test_a_re_signed_scope_leaves_no_running_proof_unchecked() -> None:
     """Outside letter mode a scope signed again with another summary left the running
     call's owner's proofs unchecked, since the recheck read only the summary on disk. The withdrawal row and the dated
-    notes on decisions 0014 and 0030 say the recheck now takes every summary the run's calls hold, and the behavior is
+    notes on decisions 0014 and 0030 say the recheck now takes every summary in the run's memory, and the behavior is
     tests/test_authorize.py test_a_re_signed_scope_still_rechecks_the_proofs_the_running_call_holds. Failed before: no
     page said so."""
     gap, effect, closed = _row_with(_gap_rows(), "withdrawn phone callback")
     for phrase in ("Outside `letter` mode a scope file signed again does not stop the run", "no longer leaves the running call's proofs unchecked",
-                   "under every summary the run's calls hold", "with the scope of its own summary", "decision 0014's bound holds across the re-sign"):
+                   "under every summary in the run's memory", "with the scope of its own summary", "decision 0014's bound holds across the re-sign"):
         assert phrase in effect, f"the withdrawal row does not say {phrase!r}"
     decisions = ROOT / "docs" / "decisions"
     adr14 = (decisions / "0014-proof-of-authorization.md").read_text().split("## Notes", 1)[1].split("## As built", 1)[0]
@@ -550,7 +550,7 @@ def test_a_re_signed_scope_leaves_no_running_proof_unchecked() -> None:
     note14 = next(line for line in adr14.splitlines() if line.startswith("- Note, 2026-11-05:"))
     note30 = next(line for line in adr30.splitlines() if line.startswith("- Note, 2026-11-05:"))
     assert "holds across a re-sign in every mode" in note14 and "under every summary in its memory" in note14
-    assert "in `letter` mode alone" in note30 and "under every summary the run's calls hold" in note30
+    assert "in `letter` mode alone" in note30 and "under every summary in the run's memory" in note30
     index = (decisions / "README.md").read_text()
     for number in ("0014", "0030"):
         line = next(row for row in index.splitlines() if row.startswith(f"| [{number}]"))
@@ -604,24 +604,42 @@ def test_the_recheck_pages_name_every_summary_the_run_holds() -> None:
     """The two pages that describe the renewal's recheck of the
     owner's proof said it checks again any answer that is due, which read as the scope on disk alone, and the
     `signature_verified` row said nothing of the schema check `knight scope sign` now makes before it signs. Each page
-    now names every summary the run's calls hold, each checked with its own summary's scope and interval, and the row
+    now names every summary in the run's memory, each checked with its own summary's scope and interval, and the row
     says the command refuses a file the schema refuses. The behavior is tests/test_authorize.py
     test_a_re_signed_scope_still_rechecks_the_proofs_the_running_call_holds and tests/test_scope.py
     test_scope_sign_refuses_a_file_made_of_the_callback_statements_seven_keys. Failed before: neither page said so."""
     scope_md = (ROOT / "docs" / "scope.md").read_text()
     bound = next(line for line in scope_md.splitlines() if line.startswith("The harness checks a target before the first call"))
-    for phrase in ("checks again any answer that is due under every summary the run's calls hold",
+    for phrase in ("checks again any answer that is due under every summary in the run's memory",
                    "each with the scope and interval of its own summary",
                    "a scope file signed again during the run leaves no running call's proof unchecked"):
         assert phrase in bound, f"docs/scope.md's recheck paragraph does not say {phrase!r}"
     architecture = (ROOT / "docs" / "architecture.md").read_text()
     modes = next(line for line in architecture.splitlines() if line.startswith("In `letter` mode the scope is written by the operator"))
-    for phrase in ("a batch checks again through its run credential every minute, under every summary the run's calls hold",
+    for phrase in ("a batch checks again through its run credential every minute, under every summary in the run's memory",
                    "a scope signed again during the run leaves no running call's proof unchecked"):
         assert phrase in modes, f"docs/architecture.md's recheck sentence does not say {phrase!r}"
     row = next(line for line in scope_md.splitlines() if line.startswith("| `signature_verified` |"))
     assert ("`knight scope sign` first checks the file against the scope schema and refuses one the schema refuses, "
             "with the schema's words, as `knight scope verify` does") in row
+
+
+def test_the_recheck_pages_say_the_old_summarys_record_stays_published_until_the_run_ends() -> None:
+    """After a re-sign the run still checks the proofs it holds for the old summary, so an
+    owner who replaces the old summary's record with the new one's stops the run, and neither page said so. The
+    withdrawal row and docs/scope.md's recheck paragraph now do, and the words for what the recheck takes read the
+    run's memory, which holds a summary after its call ends. The behavior is tests/test_authorize.py
+    test_a_re_signed_scope_still_rechecks_the_proofs_the_running_call_holds. Failed before: neither page said it."""
+    said = ("after a re-sign the owner keeps the record for the old summary published beside the new one until the run ends, "
+            "since the run still checks the old summary's proofs, and replacing it with the new summary's record alone stops the run")
+    gap, effect, closed = _row_with(_gap_rows(), "withdrawn phone callback")
+    assert said in effect.lower(), "the withdrawal row does not say the old summary's record stays published"
+    assert "the run's calls hold" not in effect
+    scope_md = (ROOT / "docs" / "scope.md").read_text()
+    bound = next(line for line in scope_md.splitlines() if line.startswith("The harness checks a target before the first call"))
+    assert said in bound.lower(), "docs/scope.md's recheck paragraph does not say the old summary's record stays published"
+    for page in ("docs/scope.md", "docs/architecture.md", "docs/decisions/0030-authority-and-policy.md", "LIMITATIONS.md"):
+        assert "the run's calls hold" not in (ROOT / page).read_text(), page
 
 
 def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
