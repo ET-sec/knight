@@ -850,6 +850,34 @@ def test_a_drop_a_later_scan_reported_again_is_listed_with_the_drop_and_the_scan
         assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
 
 
+@pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2"])
+@pytest.mark.parametrize("case", ["no_drop", "after_the_reopen"])
+def test_a_stale_verdict_with_no_drop_or_after_the_reopen_keeps_the_moved_nothing_line(home, signed, renderer, case):
+    # The look-back to a drop (R2) is only for a verdict read while that drop stood. A stale verdict on a
+    # finding no drop moved, or one written after the scan that reopened the drop, moved nothing because its replay
+    # was older than that scan, and its line says so.
+    report = importlib.import_module("knight.report")
+    scan()
+    f = csp_at_root()
+    if case == "after_the_reopen":
+        three_verdict("finding_dropped", f, three(f, "10038-negative.jsonl"))
+    reps = three(f, "10038-positive.jsonl", run="w")
+    scan("z2")
+    v = three_verdict("finding_replayed", f, reps)
+    got = {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]
+    assert got["status"] == "candidate" and len(got["sources"]) == 2
+    cites = {reps[-1]["seq"]} if renderer == "knight.report/1" else {r["seq"] for r in reps}
+    words = f"the verdict at audit chain entry {v['seq']} moved nothing, since its replay was older than a source the finding had."
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        (row,) = rows_with(raw, 6, words)
+        assert row[0].endswith(": " + words) and "dropped it" not in row[0], tier
+        assert {v["seq"], *cites} <= seqs_of(raw, row[1]), tier
+        kept, _entry = report.write(m, tier, raw)
+        assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+
+
 # --- the sanitized tier ------------------------------------------------------------------------------------
 
 
