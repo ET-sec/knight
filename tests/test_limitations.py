@@ -313,6 +313,29 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
     assert closed.startswith("Slice 3.6 pull request 3b")
 
 
+# The signals a tool can send the in-image wrapper that end it before its final frame.
+WRAPPER_FATAL_SIGNALS = ("SIGABRT", "SIGILL", "SIGTRAP", "SIGBUS", "SIGFPE", "SIGSEGV", "SIGSTKFLT", "SIGSYS")
+
+
+def test_limitations_names_the_signals_that_end_the_wrapper_before_its_final_frame() -> None:
+    """The wrapper forwards SIGTERM and drops five signals, and every other signal the
+    Go runtime treats as a crash still ends it with no final frame. The row names them until pull request 3b."""
+    gap, effect, closed = _row_with(_gap_rows(), "can end the in-image wrapper before its final frame")
+    for name in WRAPPER_FATAL_SIGNALS:
+        assert f"`{name}`" in effect, f"the wrapper signal row does not name {name}"
+    # What the row says the wrapper already takes is what wrapper/main.go takes, and none of the row's signals is
+    # among them, so the row goes stale, and this fails, once pull request 3b handles one in main.go.
+    main = (ROOT / "wrapper" / "main.go").read_text()
+    taken = re.findall(r"syscall\.(SIG[A-Z0-9]+)", main.split("var forwarded", 1)[1].split("func main()", 1)[0])
+    assert sorted(taken) == ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM", "SIGUSR1", "SIGUSR2"], taken
+    for name in taken:
+        assert f"`{name}`" in effect, f"the wrapper signal row does not say the wrapper takes {name}"
+    assert not set(taken) & set(WRAPPER_FATAL_SIGNALS)
+    for phrase in ("`wrapper/main.go`", "process 1", "65534", "no final frame", "`tool_exit`"):
+        assert phrase in effect, f"the wrapper signal row does not say {phrase!r}"
+    assert closed.startswith("Slice 3.6 pull request 3b"), closed
+
+
 def test_decision_0039_notes_output_manifest_as_a_tool_failure() -> None:
     """ADR 0039's Notes carry a dated note that a broken output manifest is class tool, beside slice 3.5's note."""
     adr = (ROOT / "docs" / "decisions" / "0039-failure-classes.md").read_text()
