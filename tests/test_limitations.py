@@ -802,6 +802,48 @@ def test_limitations_says_a_paused_call_whose_guard_may_still_stand_is_refused_a
     assert not re.findall(r"\d+\.\d+ seconds", effect)
 
 
+def test_limitations_says_the_pump_bounds_its_batches_and_status_names_a_stopped_pump() -> None:
+    """Sections 1 to 3 and 7: the knightd pages say the pump runs at most `slots` batches of each class at
+    once, a held engagement's batches outside the bound, that a thread that cannot start leaves the submission queued
+    and the intake taking connections, and that knight status names a stopped pump with a reason from the one list in
+    observe.py, read from there. The scheduler row and knightd's docstring no longer say every submission runs at
+    once, and the row on the operator's own view names the pump's record as one same-user code can forge. Failed
+    before: the pages said knightd runs every admitted submission at once and named no pump record."""
+    from knight import observe
+
+    text = (ROOT / "LIMITATIONS.md").read_text()
+    today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+    scheduler = today.split("### knightd's scheduler", 1)[1]
+    for phrase in ("runs at most `[scheduler] slots` batches of each class at once",
+                   "the best class among its queued calls when it is taken up",
+                   "A batch of a held engagement counts toward no bound",
+                   "taken up at the pump's first look after a batch of its class ends",
+                   "`run/knightd.log` names the submission, which stays queued and is taken up again at a later look",
+                   "it closes that connection unanswered"):
+        assert phrase in scheduler, phrase
+    assert "runs every admitted submission" not in text
+    status = next(p for p in today.split("\n\n") if p.startswith("`knight status [ENGAGEMENT]`"))
+    for phrase in ("`run/pump.json`", "When the pump of the running `knightd` has stopped on an error",
+                   "never its text", "takes up no more submissions until it is restarted",
+                   "`knightd` removes it as it starts and as it closes", "reads as stale",
+                   "not known whether the record is the running `knightd`'s"):
+        assert phrase in status, phrase
+    # One source for the reasons (pipeline row 22): the list the page gives is observe.PUMP_REASONS, in its order.
+    [listed] = re.findall(r"a fixed list \(([^)]*)\)", status)
+    assert re.findall(r"`([a-z_]+)`", listed) == list(observe.PUMP_REASONS)
+    # The words the page quotes are the ones knight status prints.
+    cli = " ".join((ROOT / "src" / "knight" / "cli.py").read_text().split())
+    assert "takes up no more submissions until it is restarted" in cli and "(stale)" in cli
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "Submissions run side by side within the scheduler's slots")
+    assert "at most `[scheduler] slots` batches of each class at once" in effect
+    gap, effect, closed = _row_with(rows, "The in-flight record and status are the operator's own view")
+    assert "the pump's record of a stop, `run/pump.json`" in effect and "only mislead `knight status`" in effect
+    knightd = " ".join((ROOT / "src" / "knight" / "knightd.py").read_text().split())
+    assert "at most `slots` batches of each class at once" in knightd
+    assert "takes up every admitted submission" not in knightd
+
+
 def test_the_callback_docs_say_the_personal_fields_are_sealed() -> None:
     """The pages say the callback's personal fields are sealed under the
     engagement key and erased at close while the record still decides, that `knight authorize check` says where they
