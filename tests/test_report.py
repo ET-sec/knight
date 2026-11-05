@@ -1052,6 +1052,8 @@ TRIPWIRE_CASES = {
                    lambda watched, other: sqlite3.connect(f"file:{urllib.parse.quote(str(watched / 'q.db'))}?mode=rwc", uri=True)),
     "unix-connect": ("socket.connect", "s.sock", lambda watched, other: _on_unix_socket("connect")),
     "unix-bind": ("socket.bind", "s.sock", lambda watched, other: _on_unix_socket("bind")),
+    # Only a database name is read as a URI: a file whose name starts "file:" is the file of that name.
+    "file-name": ("open", "file:q%41", lambda watched, other: open("file:q%41", "w")),
 }
 
 
@@ -1098,6 +1100,7 @@ def test_the_tripwire_matches_a_doubled_slash_and_on_macos_any_case(tmp_path):
 SEAMS_LOST = {
     "unset": ("KNIGHT_HOME is unset", lambda m, watched: m.delenv("KNIGHT_HOME")),
     "watched": ("KNIGHT_HOME names", lambda m, watched: m.setenv("KNIGHT_HOME", str(watched / "home"))),
+    "relative": ("KNIGHT_HOME names", lambda m, watched: (m.chdir(watched.parent), m.setenv("KNIGHT_HOME", f"{watched.name}/home"))),
     "anchor": ("anchor_path", lambda m, watched: m.setattr(anchor, "anchor_path", lambda: anchor.REAL_PATH)),
 }
 
