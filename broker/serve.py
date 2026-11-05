@@ -1,0 +1,679 @@
+#!/usr/local/bin/python
+"""Knight's credential broker, run in a container of its own inside one call's egress guard.
+
+The harness starts it with `docker run -i` and writes one frame to its standard input: a 4-byte big-endian length,
+then the source's application programming interface (API) key. The broker reads that frame once into a bytearray
+and keeps the pipe open as the call's live channel. Without `-d`, `docker run -i` sets StdinOnce, so when the docker
+command line ends, killed or not, the container's standard input closes, and end of file on it stops the broker as
+the harness's own close does.
+
+It serves on 127.0.0.1 port 9480, in the guard's network namespace, which the tool shares, one connection at a time
+and one request per connection, each with a 10 second read deadline and a 16 KiB head cap. It forwards a request
+only when the method is --method and the target is byte for byte one of the --path values, query included; it never
+takes a body. It builds every upstream request itself, from fixed parts: its own Host, the --accept media type, its
+own --header with the --scheme and the key, identity encoding and Connection: close. It connects only to --address on
+port 443, with Transport Layer Security (TLS) 1.2 or later, and checks the certificate against --host. It resolves no
+name and follows no redirect. It reads the whole reply, at most --max-reply bytes, scrubs the key from it raw,
+percent-encoded and in base64, and hands the tool only the status, the content type, a computed length and the body.
+
+Every refusal is answered HTTP 421 (502 when upstream failed) with header `X-Knight-Broker: <code>`, and a refusal
+sends nothing upstream. The codes: call_ended (standard input closed or --until passed), malformed, target (absolute,
+authority or asterisk form), method, path, body (a Content-Length other than 0, any Transfer-Encoding, or bytes after
+the head), rate_cap (past --max-requests) and upstream. The stop and the deadline are checked after a request is
+parsed, immediately before the upstream connection, and again before the request is sent. At the stop the listener
+is closed, the connection in hand and every connection queued on the listener are answered call_ended, and nothing
+more is dialled.
+
+Standard output carries one JSON line per event and nothing else: {"ready": true} once listening, {"request": n}
+before the nth request is sent, {"refused": "<code>"} for each refusal, {"done": true} at the stop, and
+{"error": "<code>"} when the broker ends early: arguments, undumpable_failed (core dumps or the dumpable flag could
+not be turned off, checked before the key is read), key_frame, key_rule, listen_failed, refusal_cap (more than 32
+refusals) or internal. No line, error or exception text holds the key or a request line. Standard library only:
+the image cannot import Knight, so the key rule of `knight.records.check_key` is written again here, and
+tests/test_broker.py holds the two to one table.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import http
+import http.client
+import ipaddress
+import json
+import math
+import re
+import resource
+import selectors
+import socket
+import ssl
+import sys
+import threading
+import time
+from collections.abc import Callable
+from typing import Any, BinaryIO, TextIO
+
+PORT = 9480  # the only port --listen-port accepts
+LOOPBACK = "127.0.0.1"
+BACKLOG = 8
+UPSTREAM_PORT = 443
+KEY_MIN, KEY_MAX = 16, 4096  # knight.records TOOL_KEY_MIN and TOOL_KEY_MAX
+HEAD_MAX = 16 * 1024  # bytes of a request line and its headers
+READ_SECONDS = 10.0  # for a request's head to arrive
+UPSTREAM_SECONDS = 30.0  # one socket operation upstream
+REPLY_SECONDS = 60.0  # for the whole reply
+POLL_SECONDS = 5.0  # longest wait before the deadline is read again
+LINGER_SECONDS = 1.0  # for the tool to close its side once answered
+LINGER_MAX = 64 * 1024  # bytes read and dropped while lingering
+MAX_PATHS = 16
+MAX_REQUESTS = 32
+MAX_REPLY = 16 * 1024 * 1024
+REFUSAL_CAP = 32
+PR_SET_DUMPABLE = 4
+WITHHELD = b"[withheld]"
+NAME = re.compile(
+    r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+"
+)
+MEDIA = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}"
+)
+CONTENT_TYPE = re.compile(rb"[\x20-\x7e]{1,256}")
+PATH = re.compile(r"/[\x21-\x7e]{0,2047}")
+# Any byte a request head may not hold: outside printable ASCII and tab, a carriage return followed by anything but a
+# line feed, and a line feed with no carriage return before it.
+BAD_HEAD = re.compile(rb"[^\t\r\n\x20-\x7e]|\r[^\n]|(?<!\r)\n")
+REQUEST_LINE = re.compile(rb"([A-Z]+) ([\x21-\x7e]+) HTTP/1\.[01]")
+HEADER_LINE = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(.*?)[ \t]*")
+UNRESERVED = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+)
+HEX = b"0123456789ABCDEF"
+B64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+Connect = Callable[[str, float], socket.socket]
+
+
+def now() -> float:
+    """The clock --until is read against, in seconds since the epoch."""
+    return time.time()
+
+
+class Fatal(Exception):
+    """Ends the broker with one fixed code."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class Refused(Exception):
+    """Refuses one request with one fixed code."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class _Parser(argparse.ArgumentParser):
+    # The message may repeat an argument, so it is dropped.
+    def error(self, message: str) -> Any:
+        raise Fatal("arguments")
+
+
+def _whole(low: int, high: int) -> Callable[[str], int]:
+    def parse(text: str) -> int:
+        if not re.fullmatch(r"[0-9]{1,9}", text) or not low <= int(text) <= high:
+            raise ValueError(text)
+        return int(text)
+
+    return parse
+
+
+def _address(text: str) -> str:
+    ip = ipaddress.ip_address(text)
+    mapped = isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None
+    if (
+        str(ip) != text
+        or mapped
+        or ip.is_loopback
+        or ip.is_unspecified
+        or ip.is_multicast
+    ):
+        raise ValueError(text)
+    return text
+
+
+def _matching(pattern: re.Pattern[str]) -> Callable[[str], str]:
+    def parse(text: str) -> str:
+        if not pattern.fullmatch(text):
+            raise ValueError(text)
+        return text
+
+    return parse
+
+
+def _host(text: str) -> str:
+    """A lower-case DNS name of two labels or more; an address written as a name is refused."""
+    if not NAME.fullmatch(text) or len(text) > 253 or text.rsplit(".", 1)[1].isdigit():
+        raise ValueError(text)
+    return text
+
+
+def _path(text: str) -> str:
+    if not PATH.fullmatch(text) or "#" in text or "\\" in text or "%00" in text:
+        raise ValueError(text)
+    return text
+
+
+def _until(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(text)
+    return value
+
+
+def arguments(argv: list[str]) -> argparse.Namespace:
+    ap = _Parser(prog="serve.py", add_help=False, allow_abbrev=False)
+    ap.add_argument("--listen-port", required=True, type=_whole(PORT, PORT))
+    ap.add_argument("--host", required=True, type=_host)
+    ap.add_argument("--address", required=True, type=_address)
+    ap.add_argument("--method", required=True, choices=("GET",))
+    ap.add_argument("--path", required=True, action="append", type=_path)
+    ap.add_argument("--header", required=True, choices=("Authorization",))
+    ap.add_argument("--scheme", required=True, choices=("Bearer",))
+    ap.add_argument("--accept", required=True, type=_matching(MEDIA))
+    ap.add_argument("--max-requests", required=True, type=_whole(1, MAX_REQUESTS))
+    ap.add_argument("--max-reply", required=True, type=_whole(1, MAX_REPLY))
+    ap.add_argument("--until", required=True, type=_until)
+    a = ap.parse_args(argv)
+    if not 1 <= len(a.path) <= MAX_PATHS:
+        raise Fatal("arguments")
+    return a
+
+
+def harden() -> None:
+    """No core dump, and no dumpable process another process of the same user could read through /proc."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    libc = ctypes.CDLL(None, use_errno=True)
+    prctl = getattr(libc, "prctl", None)
+    if prctl is None or prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise OSError("prctl(PR_SET_DUMPABLE) failed")
+
+
+def zero(buf: bytearray) -> None:
+    buf[:] = bytes(len(buf))
+
+
+def check_key(key: bytes | bytearray) -> None:
+    """The rule of knight.records.check_key: from KEY_MIN to KEY_MAX bytes, each printable ASCII 0x21 to 0x7E."""
+    if not KEY_MIN <= len(key) <= KEY_MAX or any(b < 0x21 or b > 0x7E for b in key):
+        raise Fatal("key_rule")
+
+
+def _fill(stdin: BinaryIO, buf: bytearray) -> None:
+    view = memoryview(buf)
+    try:
+        got = 0
+        while got < len(buf):
+            n = stdin.readinto(view[got:])
+            if not n:
+                raise Fatal("key_frame")
+            got += n
+    finally:
+        view.release()
+
+
+def read_key(stdin: BinaryIO) -> bytearray:
+    """Read the one frame: a 4-byte big-endian length, then that many bytes of key, straight into a bytearray."""
+    head = bytearray(4)
+    _fill(stdin, head)
+    length = int.from_bytes(head, "big")
+    if not KEY_MIN <= length <= KEY_MAX:
+        raise Fatal("key_frame")
+    key = bytearray(length)
+    try:
+        _fill(stdin, key)
+        check_key(key)
+    except Fatal:
+        zero(key)
+        raise
+    return key
+
+
+def listen() -> socket.socket:
+    return socket.create_server((LOOPBACK, PORT), backlog=BACKLOG)
+
+
+def dial(address: str, timeout: float) -> socket.socket:
+    return socket.create_connection((address, UPSTREAM_PORT), timeout)
+
+
+def tls_context() -> ssl.SSLContext:
+    """The default context: certificates checked against the system store and the host name, TLS 1.2 or later."""
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
+def percent(key: bytearray) -> bytearray:
+    out = bytearray()
+    for b in key:
+        if b in UNRESERVED:
+            out.append(b)
+        else:
+            out += b"%"
+            out.append(HEX[b >> 4])
+            out.append(HEX[b & 15])
+    return out
+
+
+def base64(key: bytearray) -> bytearray:
+    out = bytearray()
+    for i in range(0, len(key), 3):
+        part = key[i : i + 3]
+        n = int.from_bytes(part + bytes(3 - len(part)), "big")
+        for shift in (18, 12, 6, 0)[: len(part) + 1]:
+            out.append(B64[(n >> shift) & 63])
+        out += b"=" * (3 - len(part))
+        zero(part)
+    return out
+
+
+def scrub(body: bytearray, key: bytearray) -> bytearray:
+    """`body` with every occurrence of the key, raw, percent-encoded and in base64, replaced by WITHHELD."""
+    for form in (bytearray(key), percent(key), base64(key)):
+        if form in body:
+            scrubbed = body.replace(form, WITHHELD)
+            zero(body)
+            body = scrubbed
+        zero(form)
+    return body
+
+
+class _Out:
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+
+    def line(self, **fields: object) -> None:
+        self._stream.write(json.dumps(fields) + "\n")
+        self._stream.flush()
+
+
+def _watch(stdin: BinaryIO, stop: threading.Event, wake: socket.socket) -> None:
+    """Read standard input to end of file, dropping what comes after the frame, then stop the broker."""
+    buf = bytearray(4096)
+    try:
+        while stdin.readinto(buf):
+            zero(buf)
+    except (OSError, ValueError):
+        pass
+    finally:
+        stop.set()
+        try:
+            wake.send(b"\0")
+        except OSError:
+            pass
+        wake.close()
+
+
+class Broker:
+    def __init__(
+        self,
+        a: argparse.Namespace,
+        key: bytearray,
+        out: _Out,
+        listener: socket.socket,
+        connect: Connect,
+        context: ssl.SSLContext,
+        stop: threading.Event,
+        wake: socket.socket,
+    ) -> None:
+        self.a = a
+        self.key = key
+        self.out = out
+        self.listener = listener
+        self.connect = connect
+        self.context = context
+        self.stop = stop
+        self.wake = wake
+        self.paths = {p.encode("ascii") for p in a.path}
+        self.forwarded = 0
+        self.refusals = 0
+
+    def ended(self) -> bool:
+        return self.stop.is_set() or now() >= self.a.until
+
+    def serve(self) -> None:
+        self.listener.setblocking(False)
+        with selectors.DefaultSelector() as sel:
+            sel.register(self.listener, selectors.EVENT_READ)
+            sel.register(self.wake, selectors.EVENT_READ)
+            while not self.ended():
+                sel.select(min(POLL_SECONDS, max(0.0, self.a.until - now())))
+                if self.ended():
+                    break
+                try:
+                    conn, _ = self.listener.accept()
+                except (BlockingIOError, InterruptedError):
+                    continue
+                self.handle(conn)
+                if self.refusals > REFUSAL_CAP:
+                    raise Fatal("refusal_cap")
+        self.drain()
+
+    def drain(self) -> None:
+        """Answer call_ended to every connection queued on the listener, then close it."""
+        for _ in range(BACKLOG):
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                break
+            try:
+                conn.setblocking(False)
+                try:
+                    conn.recv(HEAD_MAX)
+                except OSError:
+                    pass
+                self.refuse(conn, "call_ended")
+            finally:
+                self.finish(conn)
+        self.listener.close()
+
+    def handle(self, conn: socket.socket) -> None:
+        try:
+            try:
+                target, headers, rest = self.read_request(conn)
+                self.check(target, headers, rest)
+                self.forward(conn, target)
+            except Refused as exc:
+                self.refuse(conn, exc.code)
+        finally:
+            self.finish(conn)
+
+    def read_request(
+        self, conn: socket.socket
+    ) -> tuple[bytes, list[tuple[bytes, bytes]], bytes]:
+        buf = bytearray()
+        deadline = time.monotonic() + READ_SECONDS
+        conn.setblocking(False)
+        with selectors.DefaultSelector() as sel:
+            sel.register(conn, selectors.EVENT_READ)
+            sel.register(self.wake, selectors.EVENT_READ)
+            while b"\r\n\r\n" not in buf:
+                if self.ended():
+                    raise Refused("call_ended")
+                wait = min(deadline - time.monotonic(), self.a.until - now())
+                if wait <= 0:
+                    raise Refused("malformed")
+                sel.select(wait)
+                if self.ended():
+                    raise Refused("call_ended")
+                try:
+                    chunk = conn.recv(HEAD_MAX + 1 - len(buf))
+                except (BlockingIOError, InterruptedError):
+                    continue
+                if not chunk:
+                    raise Refused("malformed")
+                buf += chunk
+                if len(buf) > HEAD_MAX or BAD_HEAD.search(buf):
+                    raise Refused("malformed")
+        head, _, rest = bytes(buf).partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        line = REQUEST_LINE.fullmatch(lines[0])
+        if line is None:
+            raise Refused("malformed")
+        method, target = line.group(1), line.group(2)
+        headers = []
+        for raw in lines[1:]:
+            header = HEADER_LINE.fullmatch(raw)
+            if header is None:
+                raise Refused("malformed")
+            headers.append((header.group(1).lower(), header.group(2)))
+        if self.ended():
+            raise Refused("call_ended")
+        if not target.startswith(b"/"):
+            raise Refused("target")
+        if method != self.a.method.encode("ascii"):
+            raise Refused("method")
+        return target, headers, rest
+
+    def check(
+        self, target: bytes, headers: list[tuple[bytes, bytes]], rest: bytes
+    ) -> None:
+        if target not in self.paths:
+            raise Refused("path")
+        lengths = [value for name, value in headers if name == b"content-length"]
+        if (
+            rest
+            or any(name == b"transfer-encoding" for name, _ in headers)
+            or len(lengths) > 1
+            or lengths not in ([], [b"0"])
+        ):
+            raise Refused("body")
+        if self.forwarded >= self.a.max_requests:
+            raise Refused("rate_cap")
+
+    def upstream_request(self, target: bytes) -> bytearray:
+        """The one request the broker sends, built from fixed parts; the key goes in as bytes, never through a str."""
+        req = bytearray()
+        req += self.a.method.encode("ascii") + b" " + target + b" HTTP/1.1\r\n"
+        req += b"Host: " + self.a.host.encode("ascii") + b"\r\n"
+        req += b"Accept: " + self.a.accept.encode("ascii") + b"\r\n"
+        req += (
+            self.a.header.encode("ascii") + b": " + self.a.scheme.encode("ascii") + b" "
+        )
+        req += self.key
+        req += b"\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        return req
+
+    def forward(self, conn: socket.socket, target: bytes) -> None:
+        if self.ended():
+            raise Refused("call_ended")
+        try:
+            raw = self.connect(self.a.address, UPSTREAM_SECONDS)
+        except OSError:
+            raise Refused("upstream") from None
+        try:
+            try:
+                up = self.context.wrap_socket(raw, server_hostname=self.a.host)
+            except (OSError, ValueError):
+                raise Refused("upstream") from None
+            try:
+                if self.ended():
+                    raise Refused("call_ended")
+                req = self.upstream_request(target)
+                self.forwarded += 1
+                self.out.line(request=self.forwarded)
+                try:
+                    _send(up, req)
+                    status, content_type, body = self.read_reply(up)
+                except (OSError, ValueError, http.client.HTTPException):
+                    raise Refused("upstream") from None
+                finally:
+                    zero(req)
+            finally:
+                up.close()
+        finally:
+            raw.close()
+        body = scrub(body, self.key)
+        try:
+            self.answer(conn, status, content_type, body)
+        finally:
+            zero(body)
+
+    def read_reply(self, up: ssl.SSLSocket) -> tuple[int, bytes | None, bytearray]:
+        resp = http.client.HTTPResponse(up, method="GET")  # type: ignore[arg-type]
+        try:
+            resp.begin()
+            encoding = resp.getheader("Transfer-Encoding")
+            coding = resp.getheader("Content-Encoding")
+            if encoding is not None and encoding.strip().lower() != "chunked":
+                raise Refused("upstream")
+            if coding is not None and coding.strip().lower() not in ("", "identity"):
+                raise Refused("upstream")
+            if not 200 <= resp.status <= 599:
+                raise Refused("upstream")
+            body = bytearray()
+            deadline = time.monotonic() + REPLY_SECONDS
+            while chunk := resp.read(65536):
+                body += chunk
+                if len(body) > self.a.max_reply or time.monotonic() > deadline:
+                    zero(body)
+                    raise Refused("upstream")
+            if resp.length:  # http.client returns short on a closed connection; what it still expected is left here
+                zero(body)
+                raise Refused("upstream")
+            content_type = resp.getheader("Content-Type")
+            kept = content_type.encode("latin-1") if content_type is not None else None
+            return resp.status, kept, body
+        finally:
+            resp.close()
+
+    def answer(
+        self,
+        conn: socket.socket,
+        status: int,
+        content_type: bytes | None,
+        body: bytearray,
+    ) -> None:
+        try:
+            reason = http.HTTPStatus(status).phrase.encode("ascii")
+        except ValueError:
+            reason = b"Unknown"
+        head = bytearray(b"HTTP/1.1 %d %s\r\n" % (status, reason))
+        if content_type is not None and CONTENT_TYPE.fullmatch(content_type):
+            kept = scrub(bytearray(content_type), self.key)
+            if kept == content_type:
+                head += b"Content-Type: " + kept + b"\r\n"
+        head += b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body)
+        conn.setblocking(True)
+        conn.settimeout(UPSTREAM_SECONDS)
+        try:
+            _send(conn, head)
+            _send(conn, body)
+        except OSError:
+            pass
+
+    def refuse(self, conn: socket.socket, code: str) -> None:
+        self.refusals += 1
+        self.out.line(refused=code)
+        status = (
+            b"502 Bad Gateway" if code == "upstream" else b"421 Misdirected Request"
+        )
+        reply = (
+            b"HTTP/1.1 %s\r\nX-Knight-Broker: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            % (status, code.encode("ascii"))
+        )
+        try:
+            conn.setblocking(True)
+            conn.settimeout(LINGER_SECONDS)
+            conn.sendall(reply)
+        except OSError:
+            pass
+
+    def finish(self, conn: socket.socket) -> None:
+        """Close our side, read and drop what the tool still sends for a moment so it gets the answer, then close."""
+        try:
+            conn.setblocking(True)
+            conn.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + LINGER_SECONDS
+            dropped = 0
+            while dropped < LINGER_MAX and (left := deadline - time.monotonic()) > 0:
+                conn.settimeout(left)
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                dropped += len(chunk)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+
+def _send(sock: socket.socket, data: bytearray) -> None:
+    view = memoryview(data)
+    try:
+        sent = 0
+        while sent < len(data):
+            sent += sock.send(view[sent:])
+    finally:
+        view.release()
+
+
+def main(
+    argv: list[str],
+    stdin: BinaryIO,
+    stdout: TextIO,
+    connect: Connect | None = None,
+    context: ssl.SSLContext | None = None,
+    listener: socket.socket | None = None,
+) -> int:
+    """Run the broker. `connect`, `context` and `listener` are seams for tests alone: the command line names none."""
+    out = _Out(stdout)
+    key: bytearray | None = None
+    sock = listener
+    wake_r: socket.socket | None = None
+    try:
+        a = arguments(argv)
+        try:
+            harden()
+        except OSError:
+            raise Fatal("undumpable_failed") from None
+        key = read_key(stdin)
+        if sock is None:
+            try:
+                sock = listen()
+            except OSError:
+                raise Fatal("listen_failed") from None
+        stop = threading.Event()
+        wake_r, wake_w = socket.socketpair()
+        threading.Thread(
+            target=_watch,
+            args=(stdin, stop, wake_w),
+            name="knight-broker-stdin",
+            daemon=True,
+        ).start()
+        out.line(ready=True)
+        Broker(
+            a, key, out, sock, connect or dial, context or tls_context(), stop, wake_r
+        ).serve()
+        out.line(done=True)
+        return 0
+    except Fatal as exc:
+        out.line(error=exc.code)
+        return 1
+    except Exception:
+        out.line(error="internal")
+        return 70
+    finally:
+        if key is not None:
+            zero(key)
+        if sock is not None:
+            sock.close()
+        if wake_r is not None:
+            wake_r.close()
+
+
+def excepthook(kind: type[BaseException], value: BaseException, tb: object) -> None:
+    """Print the fixed code alone: an exception's text could hold anything."""
+    try:
+        sys.stdout.write('{"error": "internal"}\n')
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def threading_excepthook(args: threading.ExceptHookArgs) -> None:
+    excepthook(args.exc_type, args.exc_value, args.exc_traceback)  # type: ignore[arg-type]
+
+
+def run() -> int:
+    sys.excepthook = excepthook
+    threading.excepthook = threading_excepthook
+    # Unbuffered, so the key goes from the pipe straight into its bytearray; held for the life of the process.
+    stdin = open(0, "rb", buffering=0, closefd=False)
+    return main(sys.argv[1:], stdin, sys.stdout)
+
+
+if __name__ == "__main__":
+    sys.exit(run())

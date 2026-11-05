@@ -5,8 +5,9 @@ its status, lanes, origin (third party or in house), upstream repository, any
 wrapper folder of Knight's own code, and which profiles have a profile file
 the harness can run. A grandfathered tool (catalog/tools.yaml) runs as nothing
 until the milestone its catalog entry names. `knight tools build` builds the
-egress guard and every image of Knight's own a profile builds from a folder in
-this repository (images.py), so the first call does not wait for a build; a
+egress guard, the credential broker and every image of Knight's own a profile
+builds from a folder in this repository (images.py), so the first call does
+not wait for a build; a
 third-party tool's folder, one with a tool.lock, is built only by `knight tools
 install` (supply.install), and a call only asks the daemon for its tag's id and
 holds it against the manifest (images.ready). `knight tools scan` scans Knight's
@@ -76,12 +77,12 @@ def rows(root: Path | None = None) -> list[dict[str, Any]]:
     return out
 
 
-# Built from this repository for every call, whatever the tool.
-HARNESS_IMAGES = ("guard",)
+# Built from this repository for every call, whatever the tool: the egress guard and the key broker.
+HARNESS_IMAGES = ("guard", "broker")
 
 
 def folders(root: Path | None = None) -> list[str]:
-    """The egress guard and every folder a runnable profile of a current tool names under `build`, sorted."""
+    """The egress guard, the broker and every folder a runnable profile of a current tool names under `build`, sorted."""
     return sorted({*HARNESS_IMAGES, *(f for r in rows(root) if r["status"] == "current" for f in r["builds"])})
 
 
@@ -93,7 +94,7 @@ def third_party(root: Path | None = None) -> list[str]:
 
 
 def build(root: Path | None = None, *, daemon: daemons.Daemon | None = None) -> list[tuple[str, str]]:
-    """Build the egress guard and every image of Knight's own a runnable profile names under `build`, on `daemon` or
+    """Build the egress guard, the broker and every image of Knight's own a runnable profile names under `build`, on `daemon` or
     the lanes daemon; returns (folder, tag) pairs. A third-party folder (`third_party`) is never built here.
 
     Images are made ready without the scan check (images.ready): building is how a flagged image is replaced,

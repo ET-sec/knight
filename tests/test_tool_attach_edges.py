@@ -143,9 +143,9 @@ def test_build_makes_the_guard_and_each_current_tool_folder_once(monkeypatch):
     ]
     monkeypatch.setattr(tools, "rows", lambda root=None: rows)
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or "t")
-    assert tools.build() == [("guard", "t"), ("osint", "t")] and built == ["guard", "osint"]
+    assert tools.build() == [("broker", "t"), ("guard", "t"), ("osint", "t")] and built == ["broker", "guard", "osint"]
     monkeypatch.setattr(tools, "rows", lambda root=None: [])
-    assert tools.build() == [("guard", "t")]
+    assert tools.build() == [("broker", "t"), ("guard", "t")]
 
 
 def test_runnable_looks_in_every_lane(monkeypatch):
