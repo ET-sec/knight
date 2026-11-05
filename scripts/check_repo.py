@@ -1388,14 +1388,15 @@ GUARD_WORKFLOW = r"""# workflow-guard: main's repository checks judge a pull req
 # job holds the pull request's files to main's rules: main's scripts/audit_workflows.py and main's pinned zizmor. It
 # runs again when the pull request is edited, since moving it to another base branch is an edited event.
 #
-# Nothing from the pull request runs. The job fetches main's commit and the pull request's merge commit with plain
-# git and checks out main. scripts/audit_workflows.py lists the merge commit's files with git ls-tree and writes each
-# one, read with git cat-file blob, into $RUNNER_TEMP/pr as data; a symbolic link or a submodule stops it. No step
-# runs, imports or sources a path there. No action runs, and the workflow's token can write nothing; it is in the env
-# of the fetch step and of the last step alone. The pull request's number and head commit reach the shell through
-# env, never written into a run line. GitHub makes the merge commit after the event and again after a push, so the
-# fetch tries six times, 10 seconds apart, until the merge commit exists and its second parent is the head commit
-# the event names; a pull request with conflicts has no merge commit and fails here.
+# Nothing from the pull request runs. The job fetches main's commit with plain git, checks it out and builds its
+# venv, and only then fetches the pull request's merge commit, so the last step has main's script and its Python even
+# when the merge commit cannot be fetched. scripts/audit_workflows.py lists the merge commit's files with git ls-tree
+# and writes each one, read with git cat-file blob, into $RUNNER_TEMP/pr as data; a symbolic link or a submodule stops
+# it. No step runs, imports or sources a path there. No action runs, and the workflow's token can write nothing; it
+# is in the env of the two fetch steps and of the last step alone. The pull request's number and head commit reach
+# the shell through env, never written into a run line. GitHub makes the merge commit after the event and again after
+# a push, so the merge fetch tries six times, 10 seconds apart, until the merge commit exists and its second parent is
+# the head commit the event names; a pull request with conflicts has no merge commit and fails there.
 #
 # The ruleset matches a required check by name, so a check of that name posted by another workflow or an app, or a
 # commit status of that name, could stand in for the real one. The last step, main's scripts/guard_checks.py,
@@ -1441,25 +1442,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
-      - name: Fetch main and the pull request's merge commit with plain git, the token on the fetch command alone
+      - name: Fetch main's commit with plain git and check it out, the token on the fetch command alone
         timeout-minutes: 10
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           git init -q
-          for try in 1 2 3 4 5 6; do
-            if git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY:?}" "+${GITHUB_SHA:?}:refs/guard/main" "+refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr"; then
-              head="$(git cat-file commit refs/guard/pr | sed -n '/^$/q;s/^parent //p' | sed -n 2p)"
-              if [ "$head" = "${PR_HEAD:?}" ]; then break; fi
-              echo "refs/pull/$PR_NUMBER/merge merges $head, not the head commit $PR_HEAD (try $try of 6)" >&2
-            else
-              echo "refs/pull/$PR_NUMBER/merge cannot be fetched (try $try of 6): GitHub may not have made it yet, and a pull request with conflicts has none" >&2
-            fi
-            if [ "$try" = 6 ]; then exit 1; fi
-            sleep 10
-          done
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY:?}" "+${GITHUB_SHA:?}:refs/guard/main"
           git checkout -q --detach refs/guard/main
       - name: The runner's python3 is the Python scripts/requirements.txt is hashed for
         timeout-minutes: 10
@@ -1475,6 +1464,24 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/guard"
           "$RUNNER_TEMP/guard/bin/pip" install --require-hashes -r scripts/requirements.txt
+      - name: Fetch the pull request's merge commit with plain git, the token on the fetch command alone
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for try in 1 2 3 4 5 6; do
+            if git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY:?}" "+refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr"; then
+              head="$(git cat-file commit refs/guard/pr | sed -n '/^$/q;s/^parent //p' | sed -n 2p)"
+              if [ "$head" = "${PR_HEAD:?}" ]; then break; fi
+              echo "refs/pull/$PR_NUMBER/merge merges $head, not the head commit $PR_HEAD (try $try of 6)" >&2
+            else
+              echo "refs/pull/$PR_NUMBER/merge cannot be fetched (try $try of 6): GitHub may not have made it yet, and a pull request with conflicts has none" >&2
+            fi
+            if [ "$try" = 6 ]; then exit 1; fi
+            sleep 10
+          done
       - name: Main's rules on every file of the merge commit, written out as data
         timeout-minutes: 10
         run: |

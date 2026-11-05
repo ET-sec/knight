@@ -106,18 +106,19 @@ def test_no_action_runs_and_every_step_is_a_shell_step():
     for step in steps:
         assert set(step) <= {"name", "env", "run", "if", "timeout-minutes"}, step
     # The collision step runs after a failed step too, so the guard's failure is still the last check it reports.
-    assert [s.get("if") for s in steps] == [None] * 5 + ["${{ !cancelled() }}"]
+    assert [s.get("if") for s in steps] == [None] * 6 + ["${{ !cancelled() }}"]
 
 
-def test_the_token_is_in_the_fetch_and_collision_steps_env_alone_and_no_secret_is_read():
+def test_the_token_is_in_the_two_fetch_steps_and_the_collision_steps_env_alone_and_no_secret_is_read():
     text = GUARD.read_text(encoding="utf-8")
     assert "secrets." not in text
     steps = _job()["steps"]
-    assert [i for i, s in enumerate(steps) if "github.token" in str(s)] == [0, 5]
-    assert steps[0]["env"] == {"GH_TOKEN": "${{ github.token }}",
+    assert [i for i, s in enumerate(steps) if "github.token" in str(s)] == [0, 3, 6]
+    assert steps[0]["env"] == {"GH_TOKEN": "${{ github.token }}"}
+    assert steps[3]["env"] == {"GH_TOKEN": "${{ github.token }}",
                                "PR_NUMBER": "${{ github.event.pull_request.number }}",
                                "PR_HEAD": "${{ github.event.pull_request.head.sha }}"}
-    assert steps[5]["env"] == {"GH_TOKEN": "${{ github.token }}",
+    assert steps[6]["env"] == {"GH_TOKEN": "${{ github.token }}",
                                "PR_HEAD": "${{ github.event.pull_request.head.sha }}",
                                "GUARD_STATUS": "${{ job.status }}"}
 
@@ -127,15 +128,40 @@ def test_no_run_line_holds_an_expression():
         assert "${{" not in run, run
 
 
-def test_the_fetch_takes_mains_commit_and_the_merge_commit_alone_then_checks_out_main():
+def test_the_first_step_fetches_mains_commit_alone_and_checks_it_out():
     fetch = _runs()[0]
-    assert re.findall(r'"\+([^"]+)"', fetch) == ["${GITHUB_SHA:?}:refs/guard/main",
-                                                 "refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr"]
+    assert re.findall(r'"\+([^"]+)"', fetch) == ["${GITHUB_SHA:?}:refs/guard/main"]
     assert fetch.count(" fetch ") == 1 and "http.extraheader" in fetch
-    assert "git config" not in fetch
+    assert "git config" not in fetch and "PR_" not in fetch
+    assert fetch.splitlines()[0] == "git init -q"
     assert fetch.rstrip().splitlines()[-1] == "git checkout -q --detach refs/guard/main"
+
+
+def test_the_merge_fetch_takes_the_merge_commit_alone_and_checks_nothing_out():
+    fetch = _runs()[3]
+    assert re.findall(r'"\+([^"]+)"', fetch) == ["refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr"]
+    assert fetch.count(" fetch ") == 1 and "http.extraheader" in fetch
+    assert "git config" not in fetch and "checkout" not in fetch and "git init" not in fetch
     # A stale merge commit, from before the last push, is never audited: its second parent is the event's head.
     assert '"$head" = "${PR_HEAD:?}"' in fetch
+
+
+def test_mains_checkout_and_the_venv_come_before_the_merge_fetch_so_the_collision_step_can_always_run():
+    # When the merge commit cannot be fetched, the collision step still has main's script and its Python, so it can
+    # wait for a collider still running before it fails.
+    runs = _runs()
+    checkout = next(i for i, r in enumerate(runs) if "git checkout" in r)
+    venv = next(i for i, r in enumerate(runs) if "python3 -m venv" in r)
+    merge = next(i for i, r in enumerate(runs) if "refs/pull/" in r)
+    assert checkout < venv < merge < len(runs) - 1
+    assert not any("refs/pull/" in r or "PR_NUMBER" in r for r in runs[:merge])
+
+
+def test_the_first_step_checks_out_main(tmp_path):
+    run, sleeps, checked_out = _fetch(tmp_path, ["ok"], step=0)
+    assert run.returncode == 0, run.stderr
+    assert sleeps == [] and checked_out
+    assert "not-a-token" not in run.stdout + run.stderr
 
 
 def test_the_header_says_why_the_token_reads_checks_runs_pull_requests_and_statuses():
@@ -165,7 +191,7 @@ exit 0
 """
 
 
-def _fetch(tmp_path, plan):
+def _fetch(tmp_path, plan, step=3):
     fake = tmp_path / "fake"
     (fake / "bin").mkdir(parents=True)
     for name, text in (("git", FAKE_GIT), ("sleep", '#!/bin/sh\necho "$1" >> "$FAKE/sleeps"\n')):
@@ -173,7 +199,7 @@ def _fetch(tmp_path, plan):
         (fake / "bin" / name).chmod(0o755)
     (fake / "fetches").write_text("0\n")
     (fake / "sleeps").write_text("")
-    (fake / "step.sh").write_text(_runs()[0])
+    (fake / "step.sh").write_text(_runs()[step])
     env = {"PATH": f"{fake / 'bin'}:/usr/bin:/bin", "FAKE": str(fake), "FAKE_PLAN": ",".join(plan),
            "GH_TOKEN": "not-a-token", "PR_NUMBER": "7", "PR_HEAD": "b" * 40, "GITHUB_SHA": "c" * 40,
            "GITHUB_REPOSITORY": "example/knight"}
@@ -192,7 +218,7 @@ def test_the_fetch_waits_for_the_merge_commit_of_the_events_head(tmp_path, plan,
     run, sleeps, checked_out = _fetch(tmp_path, plan)
     assert run.returncode == 0, run.stderr
     assert sleeps == ["10"] * (tries - 1)
-    assert checked_out
+    assert not checked_out
     assert "not-a-token" not in run.stdout + run.stderr
 
 
@@ -233,19 +259,19 @@ def test_no_step_runs_a_path_under_the_pull_requests_files():
 
 def test_the_audit_is_mains_script_on_the_merge_commits_files():
     runs = _runs()
-    assert runs[3] == ('"$RUNNER_TEMP/guard/bin/python" scripts/audit_workflows.py --commit refs/guard/pr'
+    assert runs[4] == ('"$RUNNER_TEMP/guard/bin/python" scripts/audit_workflows.py --commit refs/guard/pr'
                        ' --into "$RUNNER_TEMP/pr"\n')
-    assert [r for r in runs if "audit_workflows" in r] == [runs[3]]
+    assert [r for r in runs if "audit_workflows" in r] == [runs[4]]
 
 
 def test_the_last_step_is_mains_collision_script():
     runs = _runs()
-    assert runs[5] == '"$RUNNER_TEMP/guard/bin/python" scripts/guard_checks.py\n'
-    assert [r for r in runs if "bin/python" in r] == [runs[3], runs[5]]
+    assert runs[6] == '"$RUNNER_TEMP/guard/bin/python" scripts/guard_checks.py\n'
+    assert [r for r in runs if "bin/python" in r] == [runs[4], runs[6]]
 
 
 def test_zizmor_reads_the_pull_requests_github_folder_without_this_file_alone():
-    assert _runs()[4] == (
+    assert _runs()[5] == (
         'mkdir "$RUNNER_TEMP/zizmor-input"\n'
         'cp -R "$RUNNER_TEMP/pr/.github" "$RUNNER_TEMP/zizmor-input/.github"\n'
         'rm "$RUNNER_TEMP/zizmor-input/.github/workflows/workflow-guard.yml"\n'
