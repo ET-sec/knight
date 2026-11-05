@@ -114,13 +114,13 @@ Before every passkey touch for a scope, the summary names its targets, window an
 
 ## Continue after a crash
 
-When `knightd` restarts and finds a call the dead `knightd` had taken, leased or started, it writes a `sched` crash entry to the engagement's audit chain, and a `knight continue` typed at the terminal alone is refused `passkey_required`, naming that crash entry and `knightd`'s epoch. The command prints the refusal and the full command to run:
+When `knightd` restarts and finds a call the dead `knightd` had taken, leased or started, or one whose call has a `call_started` entry, it writes a `sched` crash entry to the engagement's audit chain, and a `knight continue` typed at the terminal alone is refused `passkey_required`, naming that crash entry and `knightd`'s epoch. The command prints the refusal and the full command to run:
 
 ```
 knight continue ENGAGEMENT --scope SCOPE --pub PUB --key KEY
 ```
 
-That command, after the typed yes, signs a statement naming the engagement, the operator, the crash entry and the epoch with the key file, and asks a passkey to sign the same bytes when the scope lists approvers, under the same `approval_signers` rule as `knight resume`. `--authenticator` picks how the passkey is reached, and `--no-passkey` signs with the key file alone where the scope's `approval_signers` include `ed25519`. A scope with no approvers takes the key file alone. The command records the passkey settings in force and notes the signature counter, as an approval spend does; `knightd` checks the signature and the passkey again before it writes the continue entry, which names the signer and the crash entry it answers. A restart that found only queued calls, after a clean stop or a kill, writes no crash entry, and its continue takes the typed yes alone.
+That command, after the typed yes, signs a statement naming the engagement, the operator, the crash entry and the epoch with the key file, and asks a passkey to sign the same bytes when the scope lists approvers, under the same `approval_signers` rule as `knight resume`. `--authenticator` picks how the passkey is reached, and `--no-passkey` signs with the key file alone where the scope's `approval_signers` include `ed25519`. A scope with no approvers takes the key file alone. The command records the passkey settings in force and notes the signature counter, as an approval spend does; `knightd` checks the signature and the passkey again before it writes the continue entry, which names the signer and the crash entry it answers. A restart that found only queued calls, after a clean stop or a kill, writes no crash entry, and its continue takes the typed yes alone, unless an earlier crash entry still has no signed continue after it; then the signed continue naming that entry is needed.
 
 ## The pin
 

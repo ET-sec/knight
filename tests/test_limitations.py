@@ -1067,6 +1067,14 @@ def test_limitations_says_what_continue_after_a_crash_takes() -> None:
     body = section[1].split("\n## ", 1)[0]
     for phrase in ("`passkey_required`", "`knight continue", "`--no-passkey`", "`approval_signers`", "`knight resume`"):
         assert phrase in body, phrase
+    # A restart with only queued calls still needs the signed continue while an earlier crash entry
+    # has none after it.
+    unless = "unless an earlier crash entry still has no signed continue after it"
+    decision = (ROOT / "docs" / "decisions" / "0013-passkey-approvals.md").read_text()
+    for where, text in (("knightd section", today), ("Known gaps row", effect), ("docs/passkeys.md", body),
+                        ("decision 0013", decision)):
+        assert unless in text, where
+    assert "`call_started` entry" in body
     assert "`knight continue --no-passkey`" in passkeys.split("| `approval_signers` |", 1)[1].split("\n", 1)[0]
 
 
