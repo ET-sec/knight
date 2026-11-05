@@ -15,6 +15,7 @@ in its test, which waits for the calls it was running; every client socket is cl
 from __future__ import annotations
 
 import dataclasses
+import fcntl
 import json
 import os
 import shutil
@@ -464,18 +465,100 @@ def test_a_call_beside_an_injection_pause_that_prepares_as_the_pause_lands_never
         wait_for(lambda: daemon.holds.reason(ENG) == pump.INJECTION_SUSPECTED, what="the hold")
 
 
+def test_the_hold_asked_under_the_chain_lock_never_waits_for_the_schedulers_lock(monkeypatch, signed):
+    """Section 4 (failed before its change, as run.ask_under_lock did not exist; with the pump's hold asked
+    as every other ask, a halt that ask found first told the scheduler under its lock, so the ask waited the holder's
+    whole 10 seconds). A lane asks the pump's hold once more under the engagement's chain lock, where a wait for the
+    scheduler's lock could deadlock against a tick that waits on the commit thread. Another thread holds the
+    scheduler's lock while the ask under the chain lock is the first to see a halt: it says stop at once and places no
+    hold, and the call handed back runs in the submission's next batch."""
+    real_halted = audit.halted
+    asking: list[threading.Thread] = []
+    said: list[tuple[bool, bool, str | None]] = []
+
+    def halted(engagement: str) -> bool:
+        return threading.current_thread() in asking or real_halted(engagement)
+
+    monkeypatch.setattr(audit, "halted", halted)
+
+    def execute(c: dict[str, Any], *args: Any, **kwargs: Any) -> run.Result:
+        if said:
+            return run.Result("done", dict(c))
+        locked, done, waited = threading.Event(), threading.Event(), []
+
+        def lock_scheduler() -> None:
+            with daemon.pump.sched._cond:
+                locked.set()
+                waited.append(not done.wait(10))
+
+        holder = threading.Thread(target=lock_scheduler)
+        holder.start()
+        try:
+            assert locked.wait(30), "the scheduler's lock was never taken"
+            asking.append(threading.current_thread())
+            try:
+                stop = run.ask_under_lock(kwargs["held"])
+            finally:
+                asking.clear()
+                done.set()
+        finally:
+            done.set()
+            holder.join()
+        said.append((stop, waited[0], daemon.holds.reason(ENG)))
+        return run.Result("refused", dict(c), reasons=[run.HELD_BEFORE_COMMIT], failure_class=failure.OPERATOR,
+                          held_back=True)
+
+    monkeypatch.setattr(run, "execute", execute)
+    with kf.running() as daemon:
+        (call_id,) = submitted(signed, [call("a.lab.test")], workers=1)["admitted"]
+        wait_for(lambda: bool(said), what="the ask under the chain lock")
+        # Said stop, before the holder of the scheduler's lock gave up, with no hold placed.
+        assert said == [(True, False, None)], said
+        wait_for(lambda: by_id(stored())[call_id].state == "done", what="the call handed back to run again")
+    assert by_id(stored())[call_id].lease_count == 2
+
+
 def test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured(monkeypatch, signed, record_property):
-    """The window LIMITATIONS.md names in Known gaps: once a call's lane has asked the hold for the last time, as its
-    commit begins (run.execute) or once its rate wait ends (osint.execute), a pause that lands lets its tool start.
-    Calls run through their real lanes on the fake daemon, so the window covers Knight's own work from that ask to the
-    tool's start (the commit's append to the chain and its spend, the stop asked once more) and not the time Docker
-    takes to start a container: the tool's for a call, and for a lookup its fetcher's guard and then its fetcher, with
-    the stop asked again between them. Each call's window runs from its last "go", stamped before its check, to its tool's
-    start, and the longest of each lane goes in the test's report properties, with the load average it ran under."""
+    """The window LIMITATIONS.md names in Known gaps: once a call's lane has asked the hold for the last time, under
+    the engagement's chain lock once the commit's check has passed (run.execute) or as its start is appended
+    (osint.execute), a pause that lands lets its tool start. Calls run through their real lanes on the fake daemon,
+    so the window covers Knight's own work from that ask to the tool's start (the rest of the commit's append and its
+    spend, the stop asked once more) and not the time Docker takes to start a container: the tool's for a call, and
+    for a lookup its fetcher's guard and then its fetcher, with the stop asked again between them. Another
+    thread takes the engagement's chain lock again and again while the calls run, so commits wait for it, and
+    that wait now comes before the last ask. Each call's window runs from its last "go", stamped before its check, to
+    its tool's start, and the longest of each lane goes in the test's report properties, with the load average it ran
+    under and the longest wait a commit or a start had for the chain lock."""
     fake = _real_lanes(monkeypatch)
     events: list[tuple[str, str, float]] = []
     noted = threading.Lock()
     tools: dict[str, float] = {}
+    contending = threading.Event()
+    holds: list[float] = []
+    waits: list[float] = []
+    wait_lock = audit.wait_lock
+
+    def timed(fd: int, operation: int, seconds: float, what: str) -> None:
+        began = time.monotonic()
+        wait_lock(fd, operation, seconds, what)
+        if operation == fcntl.LOCK_EX:
+            with noted:
+                waits.append(time.monotonic() - began)
+
+    def contend() -> None:
+        # Another writer of the chain: it holds the lock 20 milliseconds of every 50 while the calls run.
+        while not contending.is_set():
+            fd = os.open(audit.chain_path(ENG), os.O_RDWR | os.O_APPEND)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                holds.append(time.monotonic())
+                contending.wait(0.02)
+            finally:
+                os.close(fd)
+            contending.wait(0.03)
+
+    monkeypatch.setattr(audit, "wait_lock", timed)
+    contender = threading.Thread(target=contend)
 
     def note(kind: str, subject: str, at: float) -> None:
         with noted:
@@ -493,9 +576,16 @@ def test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured(monkeypa
     with kf.running() as daemon:
         daemon.pump.on_event = note
         ran = submitted(signed, scans, workers=2, per_target=1)["admitted"]
-        looked = submitted(signed, lookups, workers=1)["admitted"]
-        wait_for(lambda: all(by_id(stored())[i].state not in ("queued", "leased", "started") for i in ran + looked),
-                 seconds=120, what="every call to finish")
+        # The chain exists once the first submission's admit entry is written.
+        contender.start()
+        try:
+            looked = submitted(signed, lookups, workers=1)["admitted"]
+            wait_for(lambda: all(by_id(stored())[i].state not in ("queued", "leased", "started") for i in ran + looked),
+                     seconds=120, what="every call to finish")
+        finally:
+            contending.set()
+            contender.join()
+        assert holds, "the contender never held the chain lock"
         rows = by_id(stored())
         assert all(rows[i].state == "done" for i in ran + looked), [(n, rows[i].state) for n, i in enumerate(ran + looked)
                                                                      if rows[i].state != "done"]
@@ -511,6 +601,8 @@ def test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured(monkeypa
     record_property("load_average_1min", round(os.getloadavg()[0], 2))
     record_property("longest_run_last_ask_to_tool_seconds", round(max(windows[i] for i in ran), 6))
     record_property("longest_osint_last_ask_to_fetch_seconds", round(max(windows[i] for i in looked), 6))
+    with noted:
+        record_property("longest_chain_lock_wait_seconds", round(max(waits, default=0.0), 6))
 
 
 def test_knightd_runs_a_submission_in_rank_order_under_its_queue_ids(monkeypatch, signed):

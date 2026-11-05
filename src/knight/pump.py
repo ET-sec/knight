@@ -50,8 +50,11 @@ target slots stay as the backstop behind the scheduler's. It hands the dispatche
   engagement is held or knightd is stopping, and the dispatcher hands that call back not run, with nothing written
   for it. So a pause that lands while a worker leases its call, which goes through the commit thread and then the
   scheduler's tick, both slow on a loaded machine, or while the lane checks the call's image or waits for its
-  source's rate, still stops that call. A pause that lands after the last ask still lets the tool start: the window
-  from that ask to the tool process starting is in LIMITATIONS.md, Known gaps.
+  source's rate, or while its commit waits for the engagement's chain lock, still stops that call. The lane's last
+  ask comes under that lock, once a call's commit check has passed or as a lookup's start is appended
+  (run.ask_under_lock), and there the hold reads only what takes no lock the scheduler may hold (`held_unlocked`). A
+  pause that lands after the last ask still lets the tool start: the window from that ask to the tool process
+  starting is in LIMITATIONS.md, Known gaps.
 - `on_take`: leases the row through the commit service before the call's stops are read.
 - `on_result`: finishes the row in the state its result names (done, failed, halted or refused), which drops its
   call document. A call handed back (`dispatch.HeldBack`) is put back to queued instead, with its document, so a
@@ -570,6 +573,24 @@ class Pump:
                 return True
             return False
 
+        def held_unlocked() -> bool:
+            """`held` as the lane asks it under the engagement's chain lock (run.under_chain_lock): the holds in memory
+            (control.Holds, whose own lock waits on nothing), the halt and close files (audit.halted, which reads two
+            paths and takes no lock), and the batches pausing beside this one through the pump's own lock
+            (`_paused_beside`, never held across another lock). It places no hold and never tells the scheduler, as
+            `held` does on a halt it finds first (`self.held`, through `sync_held`): that takes the scheduler's lock,
+            which a tick may hold while it waits on the commit thread, which may wait on this chain lock. A halt found
+            here first is held, and the scheduler told, at the batch's next ask outside the lock, once the call is
+            handed back."""
+            try:
+                halted = audit.halted(sub.engagement)
+            except Exception:  # noqa: BLE001 - a halt that cannot be read holds the engagement, as in `self.held`
+                halted = True
+            if self.holds.held(sub.engagement) or halted or self._paused_beside(sub.engagement, sub.sub_id):
+                self._event("held", sub.engagement)
+                return True
+            return False
+
         def stopped() -> bool:
             return self._stop.is_set() or held()
 
@@ -591,9 +612,10 @@ class Pump:
                 n = taking.get(threading.get_ident())
             if n is not None:
                 # Asked again by a call holding its target's slot, and by its lane up to its first chain write: never
-                # waits, so a held call goes back to queued. The go carries the time read before the check.
+                # waits, so a held call goes back to queued. The go carries the time read before the check. The lane's
+                # last ask comes under the engagement's chain lock, and there no lock the scheduler holds is taken.
                 asked = time.monotonic()
-                if self._stop.is_set() or held():
+                if self._stop.is_set() or (held_unlocked() if run.under_chain_lock() else held()):
                     return False
                 self._event("go", ids[n], asked)
                 return True

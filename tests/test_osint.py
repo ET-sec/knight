@@ -2899,3 +2899,20 @@ def test_an_rdap_redirect_asks_the_callers_hold_again(signed, box, monkeypatch):
     assert len(started) == 1, "the held hop wrote a start of its own"
     assert queries and queries[-1]["data"]["sent"] is False, queries[-1:]
     assert run.HELD_BEFORE_COMMIT in json.dumps(queries[-1]["data"]), queries[-1]
+
+
+def test_a_hold_that_lands_while_the_start_waits_for_the_chain_lock_hands_the_lookup_back(signed, box, monkeypatch):
+    # Failed before its change: the lookup's last ask came after the rate wait and before its start
+    # entry waited for the chain's lock, so a pause that landed while another writer held the lock let the fetch start.
+    # The ask under the lock hands the lookup back with no call_started entry, and nothing is fetched.
+    from test_run import ContendedChain
+
+    allow_every_call(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    contended, results = ContendedChain("lab-001", monkeypatch), []
+    needed = osint.wait_needed
+    monkeypatch.setattr(osint, "wait_needed", lambda *a: [needed(*a), contended.reached()][0])
+    contended.run(lambda: results.append(go(box, call(), verified(signed), held=contended.paused.is_set)))
+    (result,) = results
+    _lookup_handed_back(result, box)
+    assert box.cmds == []

@@ -193,6 +193,7 @@ import secrets
 import stat
 import shlex
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -240,6 +241,25 @@ OUTPUT_MANIFEST = "output_manifest"
 # Why a call the caller's `held` callback stopped before its commit did not run (execute). Never written anywhere: the
 # dispatcher hands the call back to its caller (dispatch.HeldBack).
 HELD_BEFORE_COMMIT = "not run: the caller held the batch before this call's commit"
+# Set for a thread while it asks the caller's hold under an engagement's chain lock (ask_under_lock).
+_under_lock = threading.local()
+
+
+def ask_under_lock(held: Callable[[], bool]) -> bool:
+    """Ask the caller's hold `held` while this thread holds an engagement's chain lock: a call's commit check
+    (execute's `checked`) and a lookup's start (osint.py) ask it there once their checks have passed. Until it returns,
+    `under_chain_lock` says True in this thread, so a hold that could otherwise wait for a lock a commit may wait on
+    asks only what needs no such lock (pump.py `hold`)."""
+    _under_lock.asking = True
+    try:
+        return held()
+    finally:
+        _under_lock.asking = False
+
+
+def under_chain_lock() -> bool:
+    """Whether this thread is asking the caller's hold under an engagement's chain lock (ask_under_lock)."""
+    return bool(getattr(_under_lock, "asking", False))
 
 
 class NotResolvedError(RunError):
@@ -988,8 +1008,10 @@ def execute(
     `held`, when given, is the caller's hold, asked without waiting (knightd's pump through dispatch.execute_many): True
     when the caller has held the batch since it let this call go. It is asked at every check before the commit, after
     the halt and the run and lane stops wherever that check asks them: after the pause check, before the tool set, at
-    the check before the claim, at every stop asked before a guard starts and once it is up, and last as the commit
-    begins, before the call's first chain write. A True answer ends the call there, with no record and no chain entry,
+    the check before the claim, at every stop asked before a guard starts and once it is up, as the commit begins,
+    before the call's first chain write, and last under the chain's lock once the commit's check has passed, through
+    `ask_under_lock`, so a hold that lands while the commit waits for that lock still stops the call. A True answer
+    ends the call there, with no record and no chain entry of its own,
     in a Result marked `held_back`, which the dispatcher hands back, unless the tool's guard was up and its removal is
     not confirmed: that call is refused and recorded, class infra_transient. It is never asked once the commit is written: a hold that lands after it lets the tool
     start (LIMITATIONS.md, Known gaps).
@@ -1262,8 +1284,8 @@ def _execute(
     # once the commit is written, which sets start_entry: from there the call's outcome must close its start.
     held_said: list[str] = []
 
-    def holding() -> bool:
-        if held is None or "start_entry" in extra or not held():
+    def holding(under_lock: bool = False) -> bool:
+        if held is None or "start_entry" in extra or not (ask_under_lock(held) if under_lock else held()):
             return False
         held_said.append(HELD_BEFORE_COMMIT)
         return True
@@ -1674,7 +1696,8 @@ def _execute(
         def commit_call() -> str | None:
             # The call's one chain entry, its claim, spend and start (commit.py), called by box.run once the tool's guard
             # is up and the stop asked again, just before the tool. It returns why the call may not start, or None.
-            # The caller's hold is asked here last, before the passkey settings and the start, the call's first writes.
+            # The caller's hold is asked here, before the passkey settings and the start, the call's first writes, and
+            # last under the chain's lock once the commit's check has passed (`checked`).
             if holding():
                 return HELD_BEFORE_COMMIT
             data: dict[str, Any] = {}
@@ -1712,6 +1735,10 @@ def _execute(
                         # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.
                         extra["claim_refused"] = True
                     return verdict.reason
+                # The caller's hold, asked once more now the check has passed and before the start is built: a pause
+                # that landed while this append waited for the lock hands the call back, with nothing written for it.
+                if holding(under_lock=True):
+                    return HELD_BEFORE_COMMIT
                 # The plan record the claim was checked against, so the attempt log ties the call to it.
                 plan = {**ref, "entry": verdict.claim["plan_entry"]} if ref is not None and verdict.claim is not None else None
                 data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard, anchor_admin=anchor_admin,

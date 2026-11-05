@@ -661,7 +661,9 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
     for claim in ("calls a second", "calls per second", "289 seconds", "0.58"):
         assert claim not in rows_text and claim not in today and claim not in effect, claim
     assert not re.findall(r"\d+\.\d+ seconds", rows_text), re.findall(r"\d+\.\d+ seconds", rows_text)
-    assert sorted(re.findall(r"\d+\.\d+ seconds", effect)) == ["0.09 seconds", "0.1 seconds", "0.40 seconds", "3.13 seconds"]
+    # The window was measured again with the chain lock contended, with the longest lock wait.
+    assert sorted(re.findall(r"\d+\.\d+ seconds", effect)) == ["0.02 seconds", "0.03 seconds", "0.1 seconds", "0.56 seconds",
+                                                               "3.13 seconds"]
     for part in ("measured on this machine with stub calls", "not bounds Knight keeps"):
         assert part in effect, part
     gap, effect, closed = _row_with(rows, "Each scheduler record is its own append")
@@ -752,15 +754,27 @@ def test_limitations_says_how_late_a_batch_may_see_a_pause_and_that_no_start_wai
                  "`test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission` allows 10 seconds",
                  "the slowest measured", "in 20 runs at one-minute load averages of 10 to 45, was 3.13 seconds",
                  "its lane asks again at each of its checks up to the call's first chain write",
-                 "the credential check", "a lookup's rate wait", "The last ask comes as the commit begins",
+                 "the credential check", "a lookup's rate wait",
+                 # The last ask is under the chain lock, after the commit's check, and the window
+                 # was measured again with that lock contended.
+                 "The last ask comes under the engagement's chain lock, once the commit's check has passed, or for a "
+                 "lookup as its start entry is appended",
+                 "a hold that lands while the commit waits for that lock behind another writer still stops the call",
+                 "that ask takes no lock the scheduler may hold", "the rest of the commit",
                  "Docker starting the container", "`test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured`",
                  "seconds for a call and", "seconds for a lookup",
                  "Docker starting its guard, the stop asked again once the guard is up, and Docker starting the fetcher",
-                 "the engagement's `tool_set` entry", "may already be written when a later ask hands the call back",
+                 "the engagement's `tool_set` entry", "the passkey settings entry a commit writes before its start",
+                 "may already be written when a later ask hands the call back",
                  "An RDAP lookup that the registry redirects asks the hold again for its second fetch",
                  "the second fetch is refused and recorded, class `operator`, and the lookup ends refused",
-                 "and for a lookup its guard as well", "in 54 runs at one-minute load averages of 3.8 to 10.8"):
+                 "and for a lookup its guard as well",
+                 "another thread holds the engagement's chain lock 20 milliseconds of every 50",
+                 "in 21 runs at one-minute load averages of 2.6 to 4.4, was 0.03 seconds for a call and 0.02 seconds for "
+                 "a lookup", "the longest wait for the lock, which now comes before the last ask, was 0.56 seconds"):
         assert part in effect, part
+    for stale in ("The last ask comes as the commit begins", "in 54 runs", "0.40 seconds", "Both times below"):
+        assert stale not in effect, stale
     assert "Accepted" in closed
     text = (ROOT / "LIMITATIONS.md").read_text()
     assert ("a call already taken goes back to queued without running when it asks the hold again, once it holds its "

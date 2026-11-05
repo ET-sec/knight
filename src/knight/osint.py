@@ -731,8 +731,9 @@ def execute(
     entry or lease. The call document never names it.
     `held`, when given, is the caller's hold, asked without waiting, as run.execute asks it: after the run and lane
     stops once the gate passes the destination's name, again once the images are ready, before the writer card and
-    the tool set, and again once the rate wait ends, just before the lookup's start entry, its first chain write of
-    its own. A True answer ends the lookup there, with no query entry and no start, in a Result marked `held_back`,
+    the tool set, again once the rate wait ends, just before the lookup's start entry, its first chain write of its
+    own, and last under the chain's lock as that entry is appended (run.py `ask_under_lock`). A True answer ends the
+    lookup there, with no query entry and no start, in a Result marked `held_back`,
     which the dispatcher hands back. It is never asked once the start is written: a hold that lands after it lets the
     fetch start (LIMITATIONS.md, Known gaps). An RDAP redirect's second fetch asks it again as a lookup of its own; a
     stop there cannot hand the lookup back, since its first fetch started, so that fetch is refused and recorded.
@@ -980,8 +981,9 @@ def _execute(
         stop = run_or_lane()
         if stop:
             return refuse([stop[0]], cls=failure.MARKS[stop[1]], **{stop[1]: True})
-        # The last ask of the caller's hold, just before the start entry: a hold that landed during the wait hands the
-        # lookup back with nothing sent and nothing written, and the lock stamps no send.
+        # The caller's hold, asked just before the start entry and once more under the chain's lock as it is appended:
+        # a hold that landed during the wait hands the lookup back with nothing sent and nothing written, and the lock
+        # stamps no send.
         if held is not None and held():
             return held_back()
         # The start is this lookup's commit: no claim, no spend and no address slot in this lane, whose slot is the
@@ -994,12 +996,29 @@ def _execute(
         # Before the fetcher's guard, under the lock: a halt reads the open starts to find every daemon that may run
         # this engagement's work, the fetcher's included, even when the process running this lookup dies, and
         # knight reconcile finds the call's containers by the call id it records.
-        started = audit.append(call["engagement"], audit.CALL_STARTED, {
-            "call_id": call_id, "run_id": call["run_id"], "lane": LANE, "tool": call["tool"], "plan": None, "daemon": call["daemon"],
-            "address": call["destination_address"], "deadline": hard.strftime(commit.DEADLINE_FORMAT),
-            # Only under admin mode, so every other start keeps its shape (commit.py entry_data).
-            **({"anchor_admin": True, "anchor_sha256": pinned.sha256} if pinned is not None and pinned.admin else {}),
-        })
+        held_under_lock: list[bool] = []
+
+        def unheld(_: list[dict[str, Any]]) -> str | None:
+            # The caller's hold, asked once more under the chain's lock: a hold that landed while this append waited
+            # for the lock hands the lookup back too, with nothing sent and nothing written (run.py `ask_under_lock`).
+            if held is not None and run.ask_under_lock(held):
+                held_under_lock.append(True)
+                return run.HELD_BEFORE_COMMIT
+            return None
+
+        try:
+            # Without a caller's hold the start is appended as before, with no check, so `knight osint run` reads the
+            # chain under the lock no more than it did.
+            started = audit.append(call["engagement"], audit.CALL_STARTED, {
+                "call_id": call_id, "run_id": call["run_id"], "lane": LANE, "tool": call["tool"], "plan": None, "daemon": call["daemon"],
+                "address": call["destination_address"], "deadline": hard.strftime(commit.DEADLINE_FORMAT),
+                # Only under admin mode, so every other start keeps its shape (commit.py entry_data).
+                **({"anchor_admin": True, "anchor_sha256": pinned.sha256} if pinned is not None and pinned.admin else {}),
+            }, check=unheld if held is not None else None)
+        except audit.AuditError:
+            if held_under_lock:
+                return held_back()
+            raise
         call["start_entry"] = started["seq"]
         # One construction site for every source and every redirect hop, so each guard opens 443 and nothing else. The
         # guard drops all traffic and exits commit.GUARD_GRACE_SECONDS after the hard deadline, never past the window end.

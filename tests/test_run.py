@@ -1,5 +1,6 @@
 import copy
 import dataclasses
+import fcntl
 import functools
 import hashlib
 import importlib.util
@@ -6761,9 +6762,10 @@ def test_a_hold_that_lands_once_the_name_is_looked_up_hands_the_call_back_before
     assert [r.guard_box for r in fake.runs if not r.resolving] in ([], [None])
 
 
-@pytest.mark.parametrize("skip", [0, 1], ids=["guard up", "commit"])
+@pytest.mark.parametrize("skip", [0, 1, 2], ids=["guard up", "commit", "under the chain lock"])
 def test_a_hold_that_lands_once_the_tools_guard_is_up_hands_the_call_back_before_its_commit(verified, home, monkeypatch, skip):
-    # Asked once the guard is up, then once more as the commit begins: skip 1 lets the first of the two pass.
+    # Asked once the guard is up, once more as the commit begins, and last under the chain lock once the commit's check
+    # has passed: skip 1 lets the first pass, and skip 2 the first two.
     fake = _held_scan(monkeypatch)
     hold = Hold(skip=skip)
     fake.on_guard_start = lambda r: None if r.resolving else hold.arm()
@@ -6773,13 +6775,13 @@ def test_a_hold_that_lands_once_the_tools_guard_is_up_hands_the_call_back_before
 
 def test_a_hold_that_lands_after_the_commit_lets_the_tool_start(verified, home, monkeypatch):
     # The window LIMITATIONS.md names: once the commit is written the call's start must close, so the hold is no
-    # longer asked and the tool runs.
+    # longer asked and the tool runs. Its last ask is the one under the chain lock, the third once the guard is up.
     fake = _held_scan(monkeypatch)
-    hold = Hold(skip=2)
+    hold = Hold(skip=3)
     fake.on_guard_start = lambda r: None if r.resolving else hold.arm()
     result = run.execute(dict(SCAN), verified[0], verified[2], held=hold)
     assert result.status == "done" and not result.held_back, result.reasons
-    assert hold.after == 2 and len(fake.tools) == 1
+    assert hold.after == 3 and len(fake.tools) == 1
 
 
 @needs_opa
@@ -6821,3 +6823,59 @@ def test_a_held_stop_whose_tool_guard_may_still_stand_is_recorded_unstopped(veri
     assert not result.held_back, "handed back with no record while its guard may still stand"
     assert result.record is not None and "may not have been removed" in result.reasons[0], result.reasons
     assert result.failure_class == failure.INFRA_TRANSIENT, result.failure_class
+
+
+
+class ContendedChain:
+    """Holds an engagement's chain lock from the test's thread while a worker commits. The worker calls `reached` at
+    the step before its commit and waits there until the lock is held; once the worker waits for the lock in
+    audit.wait_lock to append, `paused` is set and the lock let go. The worker cannot take the lock before the pause
+    lands, so its only ask after the pause is the one under the chain lock."""
+
+    def __init__(self, engagement: str, monkeypatch) -> None:
+        self.engagement = engagement
+        self.paused, self.locked, self.waiting, self.arrived = (threading.Event() for _ in range(4))
+        self.worker: threading.Thread | None = None
+        wait_lock = audit.wait_lock
+
+        def waits(fd: int, operation: int, seconds: float, what: str) -> None:
+            if operation == fcntl.LOCK_EX and self.locked.is_set() and threading.current_thread() is self.worker:
+                self.waiting.set()
+            wait_lock(fd, operation, seconds, what)
+
+        monkeypatch.setattr(audit, "wait_lock", waits)
+
+    def reached(self) -> None:
+        if threading.current_thread() is self.worker and not self.arrived.is_set():
+            self.arrived.set()
+            assert self.locked.wait(60), "the test never took the chain lock"
+
+    def run(self, work) -> None:
+        self.worker = threading.Thread(target=work)
+        self.worker.start()
+        try:
+            assert self.arrived.wait(60), "the worker never reached the step before its commit"
+            fd = os.open(audit.chain_path(self.engagement), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                self.locked.set()
+                assert self.waiting.wait(60), "the worker's commit never waited for the chain lock"
+                self.paused.set()
+            finally:
+                os.close(fd)
+        finally:
+            self.locked.set()
+            self.worker.join(60)
+        assert not self.worker.is_alive()
+
+
+def test_a_hold_that_lands_while_the_commit_waits_for_the_chain_lock_hands_the_call_back(verified, home, monkeypatch):
+    # Failed before its change: the last ask came before the append waited for the chain's lock,
+    # so a pause that landed while another writer held the lock let the tool start. The ask under the lock, after the
+    # commit's check, hands the call back with no call_started entry.
+    fake = _held_scan(monkeypatch)
+    contended, results = ContendedChain("lab-001", monkeypatch), []
+    fake.on_guard_start = lambda r: None if r.resolving else contended.reached()
+    contended.run(lambda: results.append(run.execute(dict(SCAN), verified[0], verified[2], held=contended.paused.is_set)))
+    (result,) = results
+    _handed_back(result, fake)
