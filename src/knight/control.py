@@ -51,8 +51,8 @@ first, then the frame, then the token, the verb and presence (`Tokens.check`). T
   be continued too. A pause that lands while the continue is being recorded keeps the engagement paused, and a lane
   held after the continue read the lanes stays held.
 - `purge`, for the operator, with no presence, since it only takes work away: refused `not_closed` unless the
-  engagement's chain holds `engagement_closed`, and `chain_broken` when the chain does not verify. Otherwise the
-  commit service removes the engagement's queued and finished rows, and the leased and started ones of an older
+  engagement's chain holds `engagement_closed`, `chain_broken` when the chain does not verify, and `purge_failed`
+  when the commit service could not remove the rows, every row left in place. Otherwise the commit service removes the engagement's queued and finished rows, and the leased and started ones of an older
   epoch, which a knightd that is gone took (`CommitService.purge_closed`), and writes no entry, and the answer names
   how many went (`purged`) and the call ids of this knightd's leased and started rows, which stay
   (`kept`). The engagement stays held. knight close asks it through `knightd.purge_closed_engagement`.
@@ -569,7 +569,8 @@ class Control(intake.Intake):
 
     def purge(self, request: dict[str, Any]) -> dict[str, Any]:
         """Purge: a closed engagement's queued and finished rows go through the commit service, which writes no entry;
-        its hold stays."""
+        its hold stays. Refused `not_closed`, `chain_broken`, or `purge_failed` when the commit service could not
+        remove them, and a refusal writes nothing."""
         engagement = request.get("engagement")
         try:
             pause_path(engagement)

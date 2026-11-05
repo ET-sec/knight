@@ -1082,8 +1082,14 @@ def test_limitations_says_what_close_purges_from_the_queue() -> None:
     """Close purges the engagement's queue rows through knightd's `purge` verb, or itself
     when no knightd runs, a start purges what a close left, and the Known gaps row says what stays."""
     today = _today()
-    for phrase in ("`purge`", "`not_closed`", "queue rows", "a close is never lifted"):
+    for phrase in ("`purge`", "`not_closed`", "queue rows", "a close is never lifted", "`purge_failed`"):
         assert phrase.lower() in today.lower(), phrase
+    # The row on refused requests names a refused purge and a refused signed continue.
+    gap, effect, closed = _row_with(_gap_rows(), "A refused knightd request is not recorded")
+    for phrase in ("a purge it refuses (`not_closed`, `chain_broken`, `purge_failed`)",
+                   "refused `passkey_required` or `signature_refused` with nothing left to settle",
+                   "may already have written the `sched` crash entry"):
+        assert phrase in effect, phrase
     assert "a closed engagement's calls stay queued" not in today
     assert "A closed engagement is held and paused as `halted` with its calls as they were" not in today
     rows = _gap_rows()
