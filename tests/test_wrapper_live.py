@@ -10,11 +10,12 @@ source and holds it to the attempts listed below.
 
 The test tool's image is built here from tests/live/images/wrapper-probe/: the wrapper stage of nmap/Dockerfile, with
 wrapper/ staged into the context by images.stage_wrapper, beside a POSIX sh probe. The probe acts only inside its own
-container, on process 1 and on its own streams, and attempts exactly five things: it holds /proc/1/fd/0 open, writes
-bytes to /proc/1/fd/1 and to its own stdout, reads /proc/1/mem once, reads /proc/1/environ once, and outlives its
-deadline. Every assertion is on what the harness takes from the wrapper (the frames, the final frame, the exit code,
-the wrapper's own stderr line and the run record), never on what the probe says it did; the one exception is the
-process ids the `ids` mode writes, which the harness accepts as the member's bytes.
+container, on process 1, on its own streams and on its own child, and attempts exactly six things: it holds
+/proc/1/fd/0 open, writes bytes to /proc/1/fd/1 and to its own stdout, reads /proc/1/mem once, reads /proc/1/environ
+once, outlives its deadline, and starts one child with setsid that leaves its process group. Every assertion is on
+what the harness takes from the wrapper (the frames, the final frame, the exit code, the wrapper's stderr and the run
+record), never on what the probe says it did. There are two exceptions: the process ids the `ids` mode writes, which
+the harness accepts as the member's bytes, and the line the child writes when it starts, which shows only that it ran.
 
 1. The wrapper is process 1 and the tool is not: the member the harness accepts holds the tool's own process id,
    which is not 1, and its parent's, which is.
@@ -37,7 +38,13 @@ process ids the `ids` mode writes, which the harness accepts as the member's byt
    before the call's timeout, withholds the member and exits 137.
 6. The deadline kills the tool before the final frame: with the wrapper's deadline set before the harness's timeout,
    the wrapper kills the probe at its deadline and the stream ends in a final frame of status 137 with the member
-   withheld; the wrapper reaps every process before it writes that frame (wrapper/supervise), and nothing follows it.
+   withheld, and nothing follows it. Every other process is gone before that frame: the probe's child in a session
+   of its own, which a kill of the probe's process group misses, writes a line every tenth of a second once the
+   probe is gone, and none of them reaches the wrapper's stderr, so the wrapper's kill of every process (process 1's
+   kill(-1) in wrapper/supervise) ended it with the probe. Without that kill the child would hold the tool's stdout
+   through the drain grace and its lines would be copied before the final frame. The child's start line shows the
+   tool ran, so the deadline that passed before the tool started, which the wrapper reports the same way, cannot
+   stand in for the kill, and the deadline falls DEADLINE seconds out, well after the container starts.
 7. A wrapped nmap scan of the bundled lab records `framed`, with its one member sealed as evidence.
 
 The tests run the probe under runc, the class its spec names (RUNTIME); each failure message names it, since a
@@ -77,8 +84,9 @@ CAP = 64 * 1024
 RUNTIME = "runc"
 # The harness's own timeout for one probe call; every kill these tests wait for lands well before it.
 TIMEOUT = 120
-# How long after the control header is built the wrapper's deadline falls, in the deadline test.
-DEADLINE = 5
+# How long after the control header is built the wrapper's deadline falls, in the deadline test: long enough that the
+# container has started and the probe has run before it (docstring, item 6).
+DEADLINE = 15
 # A profile for the probe, as container.Docker.run reads one: the member it declares and the limits of its container.
 PROBE_PROFILE = profile.Profile({
     "id": "wrapper.probe",
@@ -143,6 +151,9 @@ def test_the_probe_tries_only_what_this_module_lists() -> None:
     code = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
     assert re.findall(r"(?m)^(\w+)\)$", code) == ["ids", "forge", "mem", "environ", "hold", "outlive"]
     assert sorted(re.findall(r"/proc/1/[\w/]+", code)) == ["/proc/1/environ", "/proc/1/fd/0", "/proc/1/fd/1", "/proc/1/mem"]
+    # One child leaves the probe's process group, in the outlive mode alone.
+    outlive = code.split("\noutlive)\n", 1)[1].split("\n\t;;\n", 1)[0]
+    assert code.count("setsid") == 1 and outlive.count("setsid ") == 1
 
 
 @live
@@ -201,6 +212,9 @@ def test_the_deadline_kills_the_tool_before_the_final_frame(probe_image: str, mo
     monkeypatch.setattr(container, "WRAPPER_GRACE_SECONDS", DEADLINE - TIMEOUT)
     outcome, proc = probe(probe_image, "outlive")
     killed(proc, "deadline")
+    # The probe ran and started its child in a session of its own, and the child was gone with the probe (item 6).
+    assert b"escaped\n" in proc.stderr, (proc.stderr[-2000:], RUNTIME)
+    assert b"survived" not in proc.stderr, (proc.stderr[-2000:], RUNTIME)
     assert outcome.seconds is not None and DEADLINE - 1 <= outcome.seconds < wire.LOSS_WINDOW_SECONDS + DEADLINE, (outcome.seconds, RUNTIME)
 
 

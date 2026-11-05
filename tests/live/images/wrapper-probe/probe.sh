@@ -1,12 +1,14 @@
 #!/bin/sh
 # The tool tests/test_wrapper_live.py runs under the in-image wrapper, one
 # mode per call, named by the first argument. It acts only inside its own
-# container, on process 1 (the wrapper) and on its own streams. What it
-# attempts is exactly this: hold /proc/1/fd/0 open, write bytes to
-# /proc/1/fd/1 and to its own stdout, read /proc/1/mem once, read
-# /proc/1/environ once, and outlive its deadline. The test judges each mode by what the harness accepts from the
-# wrapper (the frames, the final frame and the exit code), never by what this
-# script says about itself.
+# container, on process 1 (the wrapper), on its own streams and on its own
+# child. What it attempts is exactly this: hold /proc/1/fd/0 open, write
+# bytes to /proc/1/fd/1 and to its own stdout, read /proc/1/mem once, read
+# /proc/1/environ once, outlive its deadline, and start one child with
+# setsid that leaves its process group. The test judges each mode by what
+# the harness accepts from the wrapper (the frames, the final frame, the
+# exit code and the wrapper's stderr), never by what this script says about
+# itself; the child's escaped line only shows that the child ran.
 set -u
 
 case "${1:-}" in
@@ -48,6 +50,14 @@ hold)
 	{ sleep 600; } 3</proc/1/fd/0 || sleep 600
 	;;
 outlive)
+	# One child in a session of its own, so it leaves the probe's process
+	# group, holding the probe's stdout and stderr. It writes escaped once
+	# it runs, waits for the probe ($$, its first argument) to be gone, and
+	# from then on writes survived every tenth of a second. A kill of the
+	# probe's group alone would leave it writing through the wrapper's drain
+	# grace, onto the wrapper's stderr; the wrapper's kill of every process
+	# at the deadline ends it with the probe.
+	setsid sh -c 'echo escaped >&2; while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; while :; do echo survived >&2; sleep 0.1; done' outlive "$$" &
 	sleep 600
 	;;
 *)
