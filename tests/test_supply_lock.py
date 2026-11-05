@@ -8,6 +8,7 @@ hash (images.source_sha256) covers it and a lock edit moves the exec_sha256 of e
 from, and scripts/check_repo.py `check_tool_locks` refuses the same locks.
 """
 
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -167,6 +168,46 @@ def test_an_artifact_on_a_host_its_trust_row_does_not_name_fails(repo):
     edit_lock(repo, "nmap", move)
     assert supply.lock_problems(repo) == ["nmap/tool.lock: mirror.example.com is not one of the hosts nmap's trust row "
                                           "names (nmap.org)"]
+
+
+def test_an_openpgp_locks_version_must_be_in_its_artifact_and_signature_names(repo):
+    # Findings-C row 14: a lock that names version 7.993 but fetches, builds and reports the 7.80 tarball. Every
+    # other field agrees with 7.80, so the only disagreement is the version the operator would consent to. Before
+    # the fix this passes lock_problems and _fetchable; the consent screen, manifest and report would then name a
+    # version the installed tool is not.
+    def to_780(e):
+        e["artifacts"][0].update(name="nmap-7.80.tar.bz2", url="https://nmap.org/dist/nmap-7.80.tar.bz2")
+        e["signature"] = "https://nmap.org/dist/sigs/nmap-7.80.tar.bz2.asc"
+
+    edit_lock(repo, "nmap", to_780)
+    replace(repo / "nmap" / "Dockerfile", "COPY artifacts/nmap-7.993.tar.bz2 /src/nmap.tar.bz2",
+            "COPY artifacts/nmap-7.80.tar.bz2 /src/nmap.tar.bz2")
+    assert supply.lock_problems(repo) == [
+        "nmap/tool.lock: artifact nmap-7.80.tar.bz2 does not carry the lock's version 7.993 in its file name",
+        "nmap/tool.lock: the detached signature nmap-7.80.tar.bz2.asc does not carry the lock's version 7.993 in its "
+        "file name"]
+    # The fetch path refuses the same mismatch, naming the version and the artifact.
+    entry = lock(repo, "nmap")
+    row = {r.tool: r for r in supply.trust_rows(repo)}["nmap"]
+    with pytest.raises(supply.FetchError, match=r"nmap-7\.80\.tar\.bz2 does not carry the lock's version 7\.993"):
+        supply._fetchable(entry, row, datetime.date(2026, 11, 5))
+    # A correct lock, version in both names, still passes both paths.
+    assert supply.lock_problems(REPO) == []
+    good = supply.read_lock("nmap", REPO)
+    assert supply._fetchable(good, row, datetime.date(2026, 11, 5)) == good["artifacts"]
+
+
+def test_names_version_sets_the_version_off_by_a_hyphen_and_a_non_alphanumeric():
+    # The version is the token after a hyphen (or the start) and before a non-alphanumeric character, so a version
+    # that is a prefix of the file's does not match and a version that only appears mid-token does not either.
+    assert supply._names_version("nmap-7.993.tar.bz2", "7.993") is True
+    assert supply._names_version("nmap-7.993.tar.bz2.asc", "7.993") is True
+    assert supply._names_version("7.993.tar.bz2", "7.993") is True
+    assert supply._names_version("scrapling-0.4.15-py3-none-any.whl", "0.4.15") is True
+    assert supply._names_version("nmap-7.80.tar.bz2", "7.993") is False
+    assert supply._names_version("nmap-7.80.tar.bz2", "7.8") is False
+    assert supply._names_version("nmap-7.993.tar.bz2", "7.9") is False
+    assert supply._names_version("foo7.993.tar.bz2", "7.993") is False
 
 
 def test_a_signed_folder_whose_dockerfile_fetches_its_tool_itself_fails(repo):

@@ -660,7 +660,7 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
                          f"({', '.join(row.hosts) or 'none'})")
     try:
         if row.kind == "openpgp":
-            found.extend(_copied(path, shown, entry))
+            found.extend(_copied(path, shown, entry) + _file_versions(shown, entry))
         elif row.kind == "gosumdb":
             found.extend(_modules(path, shown, entry))
         elif row.kind == "registry_digest":
@@ -713,6 +713,28 @@ def _copied(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
             found.append(f"{path.name}/Dockerfile: ADD fetches {remote[0]} during the build; Knight fetches and "
                          "verifies each artifact on the host (supply.fetch) and the Dockerfile copies it from "
                          "artifacts/")
+    return found
+
+
+def _names_version(name: str, version: str) -> bool:
+    """A file name carries the lock's version as the token after a hyphen, as nmap-<version>.tar.bz2 does: the
+    version is set off by a hyphen before it and a non-alphanumeric character (a dot, a hyphen or the end) after it,
+    so version 7.8 does not match the file of 7.80."""
+    return re.search(rf"(?:^|-){re.escape(version)}(?![0-9A-Za-z])", name) is not None
+
+
+def _file_versions(shown: str, entry: dict[str, Any]) -> list[str]:
+    """For an openpgp lock, each artifact and the detached signature must carry the lock's version in its file name,
+    as `_wheels` and `_bases` hold their kinds to the version, so the version the operator consents to on the screen
+    is the one that is fetched, built and named in the manifest, every tool_set entry and the report (findings-C row
+    14)."""
+    version = entry["version"]
+    found = [f"{shown}: artifact {a['name']} does not carry the lock's version {version} in its file name"
+             for a in entry["artifacts"] if not _names_version(a["name"], version)]
+    signature = entry["signature"]
+    if signature and not _names_version(signature.rsplit("/", 1)[-1], version):
+        found.append(f"{shown}: the detached signature {signature.rsplit('/', 1)[-1]} does not carry the lock's "
+                     f"version {version} in its file name")
     return found
 
 
@@ -1289,6 +1311,9 @@ def _fetchable(entry: dict[str, Any], row: TrustRow, today: datetime.date) -> li
     if len(files) != 1:
         raise FetchError(f"{row.tool}: an openpgp lock names one artifact, the file its detached signature signs, and "
                          f"this one names {len(files)}")
+    mismatch = _file_versions(row.tool, entry)
+    if mismatch:
+        raise FetchError("; ".join(mismatch))
     for address in [a["url"] for a in files] + [entry["signature"]]:
         _allowed(row, address, "the lock names")
     return list(files)
