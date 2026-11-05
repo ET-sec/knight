@@ -1799,11 +1799,16 @@ def test_known_gaps_says_the_halt_and_an_injection_pause_log_no_error_event() ->
     """The operator's halt is an operator action and an injection pause a safety stop,
     neither an error, so neither has a row in pump.ERROR_CODES and the Known gaps row says neither logs an error
     event."""
-    from knight import pump
+    from knight import events, pump
 
     gap, effect, closed = _row_with(_gap_rows(), "The operator's halt and an injection pause log no error event")
-    for part in ("`engagement_held`", "`halted`", "`injection_suspected`", "`run/knightd.log`"):
+    for part in ("`engagement_held`", "`halted`", "`injection_suspected`", "`run/knightd.log`",
+                 # The pump's holds alone log one, and knightd's own holds none.
+                 "An engagement the pump holds for a fault", "`knightd_restart`", "`chain_broken`",
+                 "`reconcile_failed`", "`flag_unreadable`", "a lane hold log none"):
         assert part in effect, part
+    for code in events.HOLD_REASONS:
+        assert f"`{code}`" in effect, code
     assert "Not yet scheduled" in closed
     assert "halted" not in pump.ERROR_CODES and "injection_suspected" not in pump.ERROR_CODES
 
@@ -1814,7 +1819,8 @@ def test_known_gaps_says_nothing_logs_a_settings_change_yet() -> None:
     from knight import events
 
     gap, effect, closed = _row_with(_gap_rows(), "Nothing logs a settings change yet")
-    for part in ("`settings_changed`", "no code emits it", "`policy` entries"):
+    # The chain's entries are named as passkey.record_policy writes them.
+    for part in ("`settings_changed`", "no code emits it", "`passkey_policy_changed`", "`passkey.record_policy`"):
         assert part in effect, part
     assert "Not yet scheduled" in closed
     assert "settings_changed" in events.KINDS
