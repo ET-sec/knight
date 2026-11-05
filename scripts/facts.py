@@ -452,7 +452,7 @@ def run(fix: bool = False, tag: bool = False) -> list[str]:
         try:
             ci_doc = load_ci()
             errors += gate_errors(ci_doc)
-            errors += other_workflow_name_errors(ci_doc)
+            errors += other_workflow_errors(ci_doc)
         except FactError as exc:
             errors.append(str(exc))
     if not errors or len(facts) == len(yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))["facts"]):
@@ -565,7 +565,7 @@ def check_name_errors(jobs: dict) -> list[str]:
 
     A required check is matched by its name, so a second job named `policy` could pass for the job that gates the
     shards. Names are compared without case, and an expression could evaluate to any name, so neither is allowed.
-    other_workflow_name_errors holds the jobs of every other workflow to the same rule against the required names.
+    other_workflow_errors holds the jobs of every other workflow to the same rule against the required names.
     """
     names = {jid: str(job.get("name", jid)) if isinstance(job, dict) else str(jid) for jid, job in jobs.items()}
     return [f"ci.yml: the {jid} job reports its check as {name}; each job's check takes a name of its own, written out,"
@@ -582,13 +582,29 @@ def ci_check_names(ci: dict) -> set[str]:
 WORKFLOWS = ".github/workflows/*.y*ml"
 
 
-def other_workflow_name_errors(ci: dict) -> list[str]:
+# The scopes whose write access lets a token post a check run (checks) or a commit status (statuses) under any name.
+CHECK_SCOPES = ("checks", "statuses")
+
+
+def _write_grants(perms: object) -> list[str]:
+    """What a `permissions:` value grants that could post a check: write-all, or checks or statuses at any level
+    but read or none. A string other than read-all is refused too, since only read-all and write-all are valid."""
+    if isinstance(perms, dict):
+        return [f"{scope}: {perms[scope]}" for scope in CHECK_SCOPES
+                if scope in perms and str(perms[scope]) not in ("read", "none")]
+    return [] if perms is None or perms == "read-all" else [str(perms)]
+
+
+def other_workflow_errors(ci: dict) -> list[str]:
     """No job in a workflow other than ci.yml has a required check's name as its id or its name, compared without
-    case, and none writes its name as an expression.
+    case, none writes its name as an expression, and no such workflow or job can write checks or statuses.
 
     A required check is matched by name across every workflow a pull request starts, so a job elsewhere called policy
     could post the check that stands for the unit test shards.
-    Both the id and the name count, since the id is the check's name when the name is dropped.
+    Both the id and the name count, since the id is the check's name when the name is dropped. A
+    token with checks: write, statuses: write or write-all can post a check run or status under any name through the
+    API, whatever its jobs are called. ci.yml's own permissions are held by
+    gate_errors.
     """
     required = {str(n).casefold() for n in ci_check_names(ci)}
     errors: list[str] = []
@@ -603,12 +619,19 @@ def other_workflow_name_errors(ci: dict) -> list[str]:
         except yaml.YAMLError as exc:
             errors.append(f"{file}: not a workflow these checks can read: {exc}")
             continue
-        jobs = doc.get("jobs") if isinstance(doc, dict) else None
+        if not isinstance(doc, dict):
+            continue
+        writes = [("the workflow", what) for what in _write_grants(doc.get("permissions"))]
+        jobs = doc.get("jobs")
         for jid, job in jobs.items() if isinstance(jobs, dict) else ():
             names = [str(jid)] + ([str(job["name"])] if isinstance(job, dict) and "name" in job else [])
             errors += [f"{file}: the {jid} job could report its check as {name}, the name of a required check in"
                        f" {CI_FILE}; outside ci.yml a job's id and name are written out and name no required check"
                        for name in names if "${{" in name or name.casefold() in required]
+            if isinstance(job, dict):
+                writes += [(f"the {jid} job", what) for what in _write_grants(job.get("permissions"))]
+        errors += [f"{file}: {where} grants {what}; outside ci.yml no workflow or job may write checks or statuses,"
+                   " since a token that can could post a check under a required check's name" for where, what in writes]
     return errors
 
 
@@ -627,7 +650,7 @@ def check_ruleset() -> list[str]:
         return [f"gh api failed: {out.stderr.strip()}"]
     required = {c["context"] for r in json.loads(out.stdout) if r["type"] == "required_status_checks"
                 for c in r["parameters"]["required_status_checks"]}
-    errors = gate_errors(ci) + other_workflow_name_errors(ci)
+    errors = gate_errors(ci) + other_workflow_errors(ci)
     errors += [f"ci.yml job {j} is neither a required check on main nor in the {GATE} job's needs" for j in sorted(jobs - required)]
     errors += [f"required check {c} is a job the {GATE} job needs, which the required_checks fact leaves out"
                for c in sorted(required & needed)]

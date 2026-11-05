@@ -518,7 +518,7 @@ def test_a_key_given_twice_in_another_workflow_is_refused(repo):
 
 def test_the_real_workflows_name_no_required_check_outside_ci_yml():
     ci = facts.load_ci()
-    assert facts.other_workflow_name_errors(ci) == []
+    assert facts.other_workflow_errors(ci) == []
     assert facts.ci_check_names(ci) == {"policy", "lab", "repo-checks", "secrets", "workflow-audit"}
 
 
@@ -527,3 +527,70 @@ def test_another_workflow_these_checks_cannot_read_is_refused(repo):
     (repo / OTHER).write_text("on: [workflow_dispatch]\njobs: [\n")
     errors = facts.run()
     assert len(errors) == 1 and errors[0].startswith(f"{OTHER}: not a workflow these checks can read: ")
+
+
+def test_a_required_name_written_with_capitals_in_ci_yml_is_matched_without_case(repo):
+    # The required name is compared casefolded too, so `name: Lab` in ci.yml still keeps a job called lab out.
+    _other(repo, "lab: {runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n")
+    (repo / ".github/workflows/ci.yml").write_text(GATED.replace("  lab: {}\n", "  lab: {name: Lab}\n"))
+    gitrepo.stage(repo, ".")
+    assert facts.run() == [FAKE.format(jid="lab", file=OTHER, name="lab")]
+
+
+def test_a_workflow_whose_name_ends_like_ci_yml_is_read(repo):
+    # Only ci.yml itself is skipped, not any file whose name ends in ci.yml.
+    _other(repo, "policy: {runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", file=".github/workflows/other-ci.yml")
+    assert facts.run() == [FAKE.format(jid="policy", file=".github/workflows/other-ci.yml", name="policy")]
+
+
+@pytest.mark.parametrize("text", ["", "[]\n", "on: push\n", "on: push\njobs: [a]\n"])
+def test_another_workflow_with_no_jobs_mapping_passes(repo, text):
+    _other(repo, "check: {steps: []}\n")
+    (repo / OTHER).write_text(text)
+    assert facts.run() == []
+
+
+def test_a_job_that_is_not_a_mapping_is_named_by_its_id(repo):
+    _other(repo, "policy: x\ncheck: [y]\n")
+    assert facts.run() == [FAKE.format(jid="policy", file=OTHER, name="policy")]
+
+
+WRITES = ("{file}: {where} grants {what}; outside ci.yml no workflow or job may write checks or statuses, since a"
+          " token that can could post a check under a required check's name")
+
+
+@pytest.mark.parametrize("head, jobs, where, what", [
+    ("permissions: write-all\n", "check: {steps: []}\n", "the workflow", "write-all"),
+    ("permissions: {checks: write}\n", "check: {steps: []}\n", "the workflow", "checks: write"),
+    ("permissions: {statuses: write}\n", "check: {steps: []}\n", "the workflow", "statuses: write"),
+    ("", "check: {permissions: write-all, steps: []}\n", "the check job", "write-all"),
+    ("", "check: {permissions: {contents: read, checks: write}, steps: []}\n", "the check job", "checks: write"),
+    ("", "check: {permissions: {statuses: write}, steps: []}\n", "the check job", "statuses: write"),
+    ("", "check: {permissions: {checks: Write}, steps: []}\n", "the check job", "checks: Write"),
+    ("", "check: {permissions: odd, steps: []}\n", "the check job", "odd"),
+], ids=["workflow-write-all", "workflow-checks", "workflow-statuses", "job-write-all", "job-checks", "job-statuses",
+        "job-checks-capital", "job-unknown-string"])
+def test_another_workflow_that_can_write_checks_or_statuses_is_refused(repo, monkeypatch, head, jobs, where, what):
+    # A token with checks: write posts a check run under any name, policy too, and statuses: write a commit status.
+    _other(repo, jobs)
+    text = (repo / OTHER).read_text()
+    (repo / OTHER).write_text(head + text)
+    gitrepo.stage(repo, ".")
+    message = WRITES.format(file=OTHER, where=where, what=what)
+    assert facts.run() == [message]
+    _ruleset(monkeypatch, "policy", "lab")
+    assert facts.check_ruleset() == [message]
+
+
+@pytest.mark.parametrize("head, jobs", [
+    ("permissions: {}\n", "check: {steps: []}\n"),
+    ("permissions: read-all\n", "check: {steps: []}\n"),
+    ("permissions: {checks: read, statuses: none, contents: write, issues: write}\n", "check: {steps: []}\n"),
+    ("", "check: {permissions: {checks: read, statuses: read, pull-requests: write}, steps: []}\n"),
+    ("", "check: {permissions: {}, steps: []}\n"),
+])
+def test_another_workflow_that_only_reads_checks_and_statuses_passes(repo, head, jobs):
+    _other(repo, jobs)
+    (repo / OTHER).write_text(head + (repo / OTHER).read_text())
+    gitrepo.stage(repo, ".")
+    assert facts.run() == []
