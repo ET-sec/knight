@@ -68,9 +68,10 @@ What this module holds:
   submissions, which admission.py admits or refuses whole.
 - The scheduler (sched.py), built before any thread with `[scheduler] slots` from knight.toml; a value it refuses
   stops the start, naming the file.
-- The pump (pump.py), started last: one thread that takes up admitted submissions, at most `slots` batches of each
-  class at once that hold a slot or may take one, beside those of held engagements, and runs each beside the others
-  through `dispatch.execute_many`, under the one scheduler, leasing and finishing its rows through the commit service.
+- The pump (pump.py), started last: one thread that takes up admitted submissions, each while fewer than `slots`
+  batches of its class hold a slot or may take one and fewer than four times that many of its engagement are under
+  way, and runs each beside the others through `dispatch.execute_many`, under the one scheduler, leasing and
+  finishing its rows through the commit service.
 - The dead man's switch (deadman.py), set up from `$KNIGHT_HOME/alerts.toml` and the pinned certificate bundle
   before any socket or thread; once the pump runs knightd prints its state, never the address, and records it in
   `run/deadman.json` for knight status. `Daemon.serve` ticks it after each poll, so it pings only from a loop whose
