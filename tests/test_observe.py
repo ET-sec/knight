@@ -10,12 +10,15 @@ from __future__ import annotations
 import ast
 import json
 import os
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
 import pytest
+from childenv import child_env
 
-from knight import observe, paths
+from knight import anchor, observe, paths
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -548,3 +551,60 @@ def test_a_forged_oversized_or_wrong_key_heartbeat_is_not_read(tmp_path, monkeyp
     other = os.geteuid() + 1
     monkeypatch.setattr(observe.os, "geteuid", lambda: other)
     assert observe.read_heartbeat() is None
+
+
+# A fresh process: every test above sets the warned flags first, so only a child that imports observe anew shows
+# what they start as.
+FRESH = """import sys
+from knight import observe, paths
+
+
+def refused(path, data):
+    raise PermissionError(13, "Permission denied")
+
+
+paths.replace_volatile = refused
+observe.bind(sys.argv[1], "eng-1")
+with observe.in_flight(observe.LABELS[0]):
+    pass
+observe.heartbeat()
+observe.heartbeat()
+"""
+
+
+def test_a_fresh_process_warns_once_on_its_first_failed_in_flight_and_heartbeat_write(tmp_path):
+    """A knightd that has written nothing yet says the first failed in-flight write and the first failed heartbeat
+    write, one line each: both warned-once flags start unset in a process that has just imported observe."""
+    done = subprocess.run([sys.executable, "-c", FRESH, CALL], env=child_env(paths.home()), cwd=tmp_path,
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=False)
+    err = done.stderr.decode()
+    assert done.returncode == 0, err
+    lines = [line for line in err.splitlines() if line.startswith("knightd: warning:")]
+    assert len(lines) == 2, err
+    assert "an in-flight file could not be written (Permission denied)" in lines[0]
+    assert "the heartbeat could not be written (Permission denied)" in lines[1]
+
+
+@pytest.mark.parametrize("fault", [anchor.AnchorError(f"{CANARY} is not trusted"), OSError(), OSError(f"{CANARY}")])
+def test_a_failed_write_with_no_system_words_is_warned_by_its_class_and_never_raises(monkeypatch, capsys, fault):
+    """An in-flight write, the pump's record and the heartbeat each warn with the system's words for the error when
+    an OSError has them, and otherwise with the exception's class: an anchor fault, and an OSError with no strerror,
+    name only their class and never the text they carry."""
+    monkeypatch.setattr(observe, "_heartbeat_warned", False)
+
+    def refused(path, data):
+        raise fault
+
+    monkeypatch.setattr(paths, "replace_volatile", refused)
+    observe.bind(CALL, "eng-1")
+    with observe.in_flight(LABEL):
+        pass
+    observe.unbind()
+    observe.pump_stopped(observe.PUMP_REASONS[0])
+    observe.heartbeat()
+    err = capsys.readouterr().err
+    name = type(fault).__name__
+    assert f"an in-flight file could not be written ({name})" in err
+    assert f"the record that the pump stopped could not be written ({name})" in err
+    assert f"the heartbeat could not be written ({name})" in err
+    assert err.count("knightd: warning:") == 3 and CANARY not in err and "None" not in err
