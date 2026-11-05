@@ -190,6 +190,7 @@ jobs:
           tests/test_control.py
           tests/test_decide.py
           tests/test_decision.py
+          tests/test_events.py
           tests/test_evidence.py
           tests/test_facts.py
           tests/test_guard_checks.py
@@ -348,7 +349,7 @@ jobs:
           [[ "$COLLECTED_UNIT_2" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-2 published no count of the tests it ran"; exit 1; }
           [[ "$COLLECTED_UNIT_3" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-3 published no count of the tests it ran"; exit 1; }
           total=$((COLLECTED_UNIT_1 + COLLECTED_UNIT_2 + COLLECTED_UNIT_3))
-          test "$total" -ge 7967 || { echo "the shards ran $total tests between them, fewer than the floor of 7967 in scripts/ci-floor.toml"; exit 1; }
+          test "$total" -ge 7980 || { echo "the shards ran $total tests between them, fewer than the floor of 7980 in scripts/ci-floor.toml"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

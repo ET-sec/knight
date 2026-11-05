@@ -1954,7 +1954,7 @@ def check_anchor_enforce(errors: list[str]) -> None:
 
 
 KNIGHTD_MODULES = ("knightd.py", "intake.py", "control.py", "admission.py", "tokens.py", "pump.py", "sched.py",
-                   "schedjournal.py", "observe.py", "deadman.py")
+                   "schedjournal.py", "observe.py", "deadman.py", "events.py")
 COMMIT_SERVICE = "src/knight/commitsvc.py"
 QUEUE_CLASS = "knight.queuestore.SqliteQueue"
 KNIGHTD_WRITES = ("knight.audit.append", "knight.audit.halt", "sqlite3.connect", "sqlite3.dbapi2.connect")
@@ -2081,6 +2081,7 @@ SECURITY_MODULES = (
     "src/knight/observe.py",
     "src/knight/deadman.py",
     "src/knight/wire.py",
+    "src/knight/events.py",
 )
 
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.
