@@ -1134,8 +1134,8 @@ def shard_job(policy: dict, number: int, count: int, modules: list[str]) -> dict
 
 
 def _first_difference(job: dict, want: dict) -> str:
-    for key in SHARD_JOB:
-        if job.get(key) != want[key]:
+    for key in want:
+        if key != "steps" and job.get(key) != want[key]:
             return key
     have, steps = job.get("steps") or [], want["steps"]
     for i, step in enumerate(steps):
@@ -1206,6 +1206,64 @@ def check_shards(errors: list[str]) -> None:
             errors.append(f"{CI}: shard {where[0]} names {name}, which is not a tracked test module")
         elif len(where) > 1:
             errors.append(f"{name}: runs in {len(where)} unit test shards in {CI} ({', '.join(where)}); list it in one")
+
+
+AUDIT = "workflow-audit"
+# The workflow-audit job, held whole. Offline, zizmor skips its online audits, impostor-commit among them, so an action
+# pinned to a commit that exists only in a fork of its repository passes, since GitHub serves every commit of a fork
+# network under the parent's name. Online, with the workflow's read-only token in the one step that reads it, zizmor
+# asks GitHub whether the commit is on a branch or tag of that repository. zizmor
+# with no token runs offline and exits 0, so the token is part of the template; with a token and no route to GitHub's
+# API it exits 1, so the job fails closed, and no step or flag falls back to --offline. zizmor is the version
+# scripts/requirements.txt pins by hash. Only the ref after an action's `@` may change; check_workflows holds it to a
+# full commit SHA.
+AUDIT_JOB = {
+    "runs-on": "ubuntu-latest",
+    "timeout-minutes": 10,
+    "steps": [
+        {"uses": "actions/checkout", "with": {"persist-credentials": False}},
+        {"uses": "actions/setup-python", "with": {"python-version": "3.12"}},
+        {"run": "pip install --require-hashes -r scripts/requirements.txt"},
+        {"name": "Audit this repository's own workflows", "env": {"GH_TOKEN": "${{ github.token }}"},
+         "run": "zizmor .github/workflows"},
+    ],
+}
+
+
+def _without_ref(step: object) -> object:
+    """A step with the ref after its action's `@` cut off, so a Dependabot bump compares equal."""
+    if isinstance(step, dict) and isinstance(step.get("uses"), str):
+        return {**step, "uses": step["uses"].split("@", 1)[0]}
+    return step
+
+
+def check_workflow_audit(errors: list[str]) -> None:
+    """The workflow-audit job equals AUDIT_JOB, so zizmor runs online and fails closed."""
+    if CI not in tracked.files(ROOT):
+        errors.append(f"{CI}: missing or not tracked; its {AUDIT} job audits the workflows")
+        return
+    try:
+        ci = facts.load_yaml((ROOT / CI).read_text(encoding="utf-8"), CI)
+    except facts.FactError as exc:
+        errors.append(str(exc))
+        return
+    job = (ci.get("jobs") or {}).get(AUDIT)
+    if not isinstance(job, dict):
+        errors.append(f"{CI}: no {AUDIT} job; it audits the workflows with zizmor, online")
+        return
+    # Job keys reach every step: permissions or env would hand the token to the install steps too, env or defaults
+    # could set ZIZMOR_OFFLINE or skip the commands, and continue-on-error or an if would let a finding through.
+    extra = sorted(set(job) - set(AUDIT_JOB))
+    if extra:
+        errors.append(f"{CI}: the {AUDIT} job sets {', '.join(extra)}; it has only runs-on, timeout-minutes and steps,"
+                      " so nothing around its steps changes what zizmor runs")
+        return
+    steps = job.get("steps")
+    have = {**job, "steps": [_without_ref(s) for s in steps] if isinstance(steps, list) else steps}
+    if have != AUDIT_JOB:
+        errors.append(f"{CI}: the {AUDIT} job differs from its template at {_first_difference(have, AUDIT_JOB)}; zizmor"
+                      " runs online with the workflow's token at step level and no fallback to --offline"
+                      " (scripts/check_repo.py AUDIT_JOB)")
 
 
 def check_docker_calls(errors: list[str]) -> None:
@@ -1742,6 +1800,7 @@ def run(args: argparse.Namespace) -> int:
     check_workflows(errors)
     check_lab_list(errors)
     check_shards(errors)
+    check_workflow_audit(errors)
     check_docker_calls(errors)
     check_opa_calls(errors)
     check_opa_versions(errors)

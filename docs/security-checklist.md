@@ -107,10 +107,10 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 
 | Check | Status | How verified |
 |-------|--------|--------------|
-| GitHub Actions are pinned by commit SHA | auto | `repo-checks` job (every `uses:` must end in a 40 character SHA) and `workflow-audit` job |
+| GitHub Actions are pinned by commit SHA | auto | `repo-checks` job (every `uses:` must end in a 40 character SHA) and `workflow-audit` job, where zizmor runs online and fails a pinned commit that no branch or tag of the action's repository holds |
 | Workflows run with read-only permissions and no persisted credentials | auto | `workflow-audit` job (zizmor) |
 | Python tools used by CI are pinned by version and hash | auto | `pip install --require-hashes` in `repo-checks` and `workflow-audit` |
-| Scanners used in CI are verified before use and run without secrets | auto | gitleaks by SHA-256 checksum in `secrets`, zizmor by pip hash in `workflow-audit` |
+| Scanners used in CI are verified before use and run without secrets | auto | gitleaks by SHA-256 checksum in `secrets`, zizmor by pip hash in `workflow-audit`, which holds only the workflow's read-only token, in the zizmor step alone |
 | Node dependencies and the Knight package's own dependencies are pinned by version and hash | auto (Python) | CI installs `requirements-dev.txt`, which pins the package's dependencies by version and hash, with `--require-hashes`; `package-lock.json` records a hash per Node package, which no CI job checks yet |
 | Container images are pinned by digest and their signatures verified | auto (digest) | `test_unsafe_profiles_are_refused`: `src/knight/profile.py` refuses a profile image without a `sha256` digest, and build folders pin their base by digest; signature verification has no milestone set |
 | Releases are signed, with an SBOM and build provenance | planned | No milestone set ([team-mode.md](team-mode.md)) |
