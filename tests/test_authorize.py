@@ -839,15 +839,19 @@ def test_a_due_check_that_still_holds_keeps_the_run_going():
     assert prover.recheck(sc) is sc and world.queries() > asked
 
 
-def _resigned_run(monkeypatch, killed: list[str]) -> tuple[World, authorize.Prover, credential.RunCredential, dict, dict]:
+def _resigned_run(monkeypatch, killed: list[str], down: set[str] | None = None) -> tuple[World, authorize.Prover, credential.RunCredential, dict, dict]:
     """An internal mode call whose name's proof held under summary S1, then the scope file signed again as S2 with a
-    longer window, so the run credential's renewal verifies S2 from disk while the running call still stands on S1."""
+    longer window and the default recheck interval, so the run credential's renewal verifies S2 from disk while the
+    running call still stands on S1. S1 signs a recheck interval shorter than S2's, so a proof of S1 is due before a
+    proof of S2 would be. With `down`, the prover cannot reach a resolver whose address is in it."""
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or ["c1"])
-    s1 = internal_scope(token=LABEL)
-    s2 = {**s1, "window": {**s1["window"], "end": "2026-10-21T00:00:00Z"}}
+    s1 = internal_scope(token=LABEL, recheck_minutes=2)
+    s2 = {**s1, "window": {**s1["window"], "end": "2026-10-21T00:00:00Z"},
+          "authorization": {k: v for k, v in s1["authorization"].items() if k != "recheck_minutes"}}
     assert authorize.summary_sha256(s1) != authorize.summary_sha256(s2)
     world = World({rec("app.example.test"): [value(s1)]})
-    prover = world.prover()
+    prover = world.prover() if down is None else _outage_prover(world, down)
+    assert prover.after(s1) < prover.after(s2)
     checked = prover.attach_address(prover.attach(s1, "app.example.test"), ADDR, host="app.example.test")["authorization"]
     assert checked["domain_proofs"]["app.example.test"]["verified"] is True
     cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(s2))
@@ -888,6 +892,38 @@ def test_a_re_signed_scope_whose_running_proof_still_holds_keeps_the_run_going(m
     assert rec("app.example.test") + "." in _asked_since(world, before)
     assert cred.revoked_reason is None and killed == []
     assert not [e for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"]
+
+
+# A proof of S1 that goes unknown at a renewal verifying S2 is asked again with S1, the
+# scope its summary was cached for. These pass on the branch and fail on the mutant that retries with S2: there the
+# owner's S1 record reads as a record for another scope, so a run whose proof still holds is revoked, and a proof that
+# stays unknown ends in "no answer is remembered" where it goes stale.
+def test_a_re_signed_scope_retries_an_unknown_running_proof_with_its_own_scope(monkeypatch):
+    killed: list[str] = []
+    down: set[str] = set()
+    world, prover, cred, s1, s2 = _resigned_run(monkeypatch, killed, down)
+    waited: list[float] = []
+    _fake_waits(world, prover, waited, after=down.clear)
+    down.update({R1, R2})
+    world.clock[0] += prover.after(s1)
+    assert prover.recheck(s2) is s2
+    assert waited == [authorize.RETRY_SECONDS[0]]
+    assert cred.revoked_reason is None and killed == []
+    assert not _kinds("authorization_revoked")
+
+
+def test_a_re_signed_scope_stops_a_running_proof_still_unknown_at_the_bound_as_stale(monkeypatch):
+    killed: list[str] = []
+    down: set[str] = set()
+    world, prover, cred, s1, s2 = _resigned_run(monkeypatch, killed, down)
+    _fake_waits(world, prover, [])
+    down.update({R1, R2})
+    world.clock[0] += prover.after(s1)
+    with pytest.raises(authorize.AuthorizationError, match="proof_stale"):
+        prover.recheck(s2)
+    assert cred.revoked_reason is not None and "proof_stale" in cred.revoked_reason and killed == ["eng-1"]
+    (revoked,) = _kinds("authorization_revoked")
+    assert revoked["cause"] == "proof_stale" and revoked["entry"] == "app.example.test"
 
 
 # Each summary is rechecked with the latest scope signed for it. Failed before: the
