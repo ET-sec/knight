@@ -85,7 +85,7 @@ What this module holds:
 
 `main` checks the edition first, as `knight` does, then the home (strictly, against the anchor), then the run
 folder, the lock and the sockets, and only then opens the queue. Every refusal prints one `refuse:` line and exits 2.
-knightd never forks; the runners of pull request 2 are spawned as new programs.
+knightd never forks; the runners that are planned will be spawned as new programs.
 """
 
 from __future__ import annotations

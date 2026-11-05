@@ -4,7 +4,7 @@
 request and waits on that request's future for the answer, so the queue file and knightd's own chain entries
 (`sched` and `knightd_start`) are written from that thread alone. The store is opened on it too. The calls the pump
 runs still write their own entries through `audit.append` under the chain's lock, as `knight run --calls` does, and
-`knight halt` stays a second writer by design; moving those behind the service is pull request 2's runner seam. The
+`knight halt` stays a second writer by design; moving those behind the service is planned, with runners of knightd's own. The
 reconcile knightd runs at its restart and on a continue (`knightd.recover_engagement`) writes its entries outside the
 service too, under the chain's lock, as `knight reconcile` does.
 scripts/check_repo.py `check_knightd_writers` keeps every other knightd module from appending to the chain, halting
