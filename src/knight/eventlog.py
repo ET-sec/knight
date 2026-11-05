@@ -10,8 +10,10 @@ regular file of this user, a FIFO included, is refused without waiting on it.
 One event is one `os.write` of one line on an `O_APPEND` descriptor, so lines from two writers never interleave. A
 file that would grow past `MAX_FILE_BYTES` with the next line is renamed to `<name>.1` first, which replaces the copy
 there, so a log keeps at most two files; a lock of this process holds the rotation and the write together. Two
-processes that write one file at its cap may each rename it, and then one `.1` copy is lost. Nothing is flushed to
-the drive: the log is a record for people and adapters, and nothing decides from it.
+processes that write one file at its cap may each rename it, and then one `.1` copy is lost; a rename that finds the
+file gone counts as done. A file whose last line is torn has it ended with a newline in the event's own write, so the
+torn line is one a reader skips, as it does not parse, and the event stays whole. Nothing is flushed to the drive:
+the log is a record for people and adapters, and nothing decides from it.
 
 An event that does not fit (`events.EventError`, a kind no row names included) and a write that fails never reach the
 caller: `emit` returns False, and the first time each of the two causes comes, one `knightd: warning:` line on
@@ -71,7 +73,7 @@ EXPORT_BYTES = 1024 * 1024
 # writes a line before it flushes it, and cuts it back when the flush fails.
 SETTLE_SECONDS = 2
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-FILE_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 
 # Held around a file's rotation and its write, never while standard error is written.
@@ -121,10 +123,15 @@ def _append(folder: int, name: str, line: bytes) -> None:
         except FileNotFoundError:
             size = None
         if size is not None and stat.S_ISREG(size.st_mode) and size.st_size + len(line) > MAX_FILE_BYTES:
-            os.rename(name, name + ROTATED, src_dir_fd=folder, dst_dir_fd=folder)
+            # A file gone by the rename was rotated by another process already.
+            with contextlib.suppress(FileNotFoundError):
+                os.rename(name, name + ROTATED, src_dir_fd=folder, dst_dir_fd=folder)
         fd = os.open(name, FILE_FLAGS, 0o600, dir_fd=folder)
         try:
             _own(fd, stat.S_IFREG)
+            end = os.fstat(fd).st_size
+            if end and os.pread(fd, 1, end - 1) != b"\n":
+                line = b"\n" + line
             if os.write(fd, line) != len(line):
                 raise OSError("the event's line was written in part")
         finally:

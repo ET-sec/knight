@@ -909,3 +909,44 @@ def test_the_newest_entry_waits_until_its_time_is_settle_seconds_old(monkeypatch
     monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
     assert eventlog.export_chain(ENG) == (1, 0, False)
     assert [e["data"]["hash"] for e in _exported()] == [old["hash"], new["hash"], newest["hash"]]
+
+
+def test_a_torn_last_line_of_a_log_is_ended_before_the_next_event(probe):
+    """Failed before its change: a log whose last line was torn, by a write cut short or a crash,
+    took the next event on the end of that line, so a reader lost both. The write now ends a torn last line with a
+    newline in the same write as the event, and a file that ends whole, or is empty, gets no blank line."""
+    _daemon_file().parent.mkdir(parents=True)
+    _daemon_file().write_bytes(b"")
+    assert _emit(count=1) is True
+    with _daemon_file().open("ab") as log:
+        log.write(b'{"torn')
+    assert _emit(count=2) is True
+    assert _emit(count=3) is True
+    raw = _daemon_file().read_bytes()
+    assert b"\n\n" not in raw and not raw.startswith(b"\n")
+    lines = raw.split(b"\n")
+    assert lines[1] == b'{"torn' and lines[-1] == b""
+    assert [json.loads(line)["data"]["count"] for line in (lines[0], lines[2], lines[3])] == [1, 2, 3]
+
+
+def test_a_log_another_process_rotated_first_is_written_and_spends_no_warning(probe, monkeypatch, capsys):
+    """Failed before its change: when two processes found one log at its cap, the second one's
+    rename raised FileNotFoundError, as the first had moved the file already, and its event was lost with the one
+    warning of a failed write spent. A rename that finds no file now counts as the rotation done, and the event is
+    written to the new file."""
+    line = len(events.encode(events.make("probe_notice", "notice", events.INFORMATIONAL, None, None,
+                                         {"count": 10, "ready": True, "ratio": 0.5, "state": "on", "call": CALL})))
+    monkeypatch.setattr(eventlog, "MAX_FILE_BYTES", line)
+    assert _emit(count=10) is True
+    real = os.rename
+
+    def rotated_first(src, dst, **kwargs):
+        real(src, dst, **kwargs)
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(eventlog.os, "rename", rotated_first)
+    assert _emit(count=11) is True
+    assert [e["data"]["count"] for e in _lines(_events_dir() / "knightd.jsonl.1")] == [10]
+    assert [e["data"]["count"] for e in _lines(_daemon_file())] == [11]
+    assert capsys.readouterr().err == ""
+    assert eventlog._warned == set()
