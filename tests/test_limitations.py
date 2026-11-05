@@ -323,8 +323,14 @@ def test_decision_0041_records_frames_inputs_and_the_bake() -> None:
     assert "Open question" not in adr and "NNNN" not in adr
     index = (decisions / "README.md").read_text()
     row = next(line for line in index.splitlines() if line.startswith(f"| [0041]({name}) |"))
-    assert row.endswith("| Proposed, slice 3.6 pull requests 1 and 2 built |")
+    # The index row names the dated notes, as the rows of 0023 and 0030 do.
+    assert row.endswith("| Proposed, slice 3.6 pull requests 1 and 2 built; notes of 2026-11-04 and 2026-11-05 |")
     assert index.index("[0039]") < index.index("[0041]") < index.index("## Format")
+    # The dated notes are bullets under one Notes heading, as in every other decision.
+    assert "\n## Note," not in adr, "ADR 0041 still gives a dated note a heading of its own"
+    bullets = [line for line in adr.split("\n## Notes\n", 1)[-1].splitlines() if line.startswith("- Note, ")]
+    assert [line[:len("- Note, 2026-11-04:")] for line in bullets] == ["- Note, 2026-11-04:", "- Note, 2026-11-05:"]
+    assert bullets[0].startswith("- Note, 2026-11-04: format version 2 and the measured empty member.")
     for other, says in (("0021-approval-2.md", "`max_output_mb`"), ("0022-evidence-sealed-per-engagement.md", "`evidence.Writer`")):
         notes = (decisions / other).read_text().split("## Notes", 1)[1]
         note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-01:") and f"]({name})" in line]
@@ -366,7 +372,7 @@ def test_decision_0041_notes_that_a_member_cap_the_call_cannot_keep_is_cut_to_fi
     call's cap is cut to fit and refused only under MIN_MEMBER or over wire.MAX_CAP, and what an absent member_caps means."""
     adr = (ROOT / "docs" / "decisions" / "0041-framed-output-sha256-inputs-and-bake.md").read_text()
     assert "A call whose profile names a member cap over the call's cap, or whose largest stream is over it, fails before the tool starts" in adr
-    notes = [part for part in adr.split("\n## ")[1:] if part.startswith("Note, 2026-11-05:")]
+    notes = [line for line in adr.split("\n## Notes\n", 1)[-1].splitlines() if line.startswith("- Note, 2026-11-05:")]
     assert len(notes) == 1, "ADR 0041 holds no one note of 2026-11-05"
     for phrase in ("item 3", "`container.member_caps`", "`member_caps`", "`container.MIN_MEMBER`", "`wire.MAX_CAP`", "`run.check_output_manifest`",
                    "with no `member_caps` ran each member under the cap its profile declares", "`tool_exit`", "body of item 3 is not changed"):
