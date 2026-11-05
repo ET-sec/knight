@@ -274,8 +274,8 @@ def test_the_ocsf_table_is_in_events_py_only():
                                ("src/knight/events.py", "OCSF_VERSION")]
 
 
-def test_events_py_imports_only_the_standard_library_knight_and_paths():
-    tree = ast.parse((REPO / "src" / "knight" / "events.py").read_text(encoding="utf-8"))
+def _imports(name: str) -> set[str]:
+    tree = ast.parse((REPO / "src" / "knight" / name).read_text(encoding="utf-8"))
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -283,8 +283,16 @@ def test_events_py_imports_only_the_standard_library_knight_and_paths():
         elif isinstance(node, ast.ImportFrom):
             imported.update(f"{node.module}.{alias.name}" if node.module == "knight" else str(node.module)
                             for alias in node.names)
-    outside = {n for n in imported if n.split(".")[0] not in sys.stdlib_module_names and n not in ("knight", "knight.paths")}
+    return imported
+
+
+def test_events_py_imports_only_the_standard_library_knight_paths_and_failure():
+    imported = _imports("events.py")
+    outside = {n for n in imported if n.split(".")[0] not in sys.stdlib_module_names
+               and n not in ("knight", "knight.paths", "knight.failure")}
     assert outside == set()
+    # failure.py, which gives the failure classes, imports the standard library alone.
+    assert {n for n in _imports("failure.py") if n.split(".")[0] not in sys.stdlib_module_names} == set()
     assert not imported & {"sqlite3", "subprocess", "socket", "knight.audit"}
     assert not [n for n in imported if n.startswith(("sqlite3", "subprocess", "socket", "urllib", "http", "ssl"))]
 

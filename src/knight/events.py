@@ -39,7 +39,7 @@ carries the same event; none has a shape of its own, and this module names none.
 were checked against the OCSF schema at release `OCSF_VERSION`.
 
 This module is one of knightd's own (scripts/check_repo.py `KNIGHTD_MODULES`): it imports only the standard
-library, `knight` for its version and `paths`, and it writes nothing.
+library, `knight` for its version, `paths`, and `failure` for its class names, and it writes nothing.
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
 import knight
-from knight import paths
+from knight import failure, paths
 
 SCHEMA = "knight.event/1"
 FIELDS = ("schema", "time", "category", "severity", "kind", "engagement", "call_id", "knight_version", "data")
@@ -332,6 +332,13 @@ TABLE: tuple[Kind, ...] = (
     Kind("deadman_state", "health", (INFORMATIONAL, WARNING),
          {"state": Enum(("on", "off_no_receiver", "off_fault", "stopping"))}),
     Kind("capacity", "health", (INFORMATIONAL,), {"slots": int, "engagements": int}),
+    # The pump (pump.py): a batch's run as it is handed to the dispatcher, with its calls, and once it has ended, with
+    # the calls it answered; a pump loop that stopped, and an engagement the pump held for a fault, each with a reason
+    # code of pump.ERROR_CODES and the failure class it maps to.
+    Kind("run_started", "notice", (INFORMATIONAL,), {"calls": int}),
+    Kind("run_ended", "notice", (INFORMATIONAL,), {"calls": int}),
+    Kind("pump_stopped", "error", (CRITICAL,), {"reason_code": NAME_PATTERN, "failure_class": Enum(failure.NAMES)}),
+    Kind("engagement_held", "error", (FAILURE,), {"reason_code": NAME_PATTERN, "failure_class": Enum(failure.NAMES)}),
 )
 KINDS: dict[str, Kind] = {}
 for _row in TABLE:

@@ -31,7 +31,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import admission, approval, audit, commitsvc, control, credential, dispatch, failure, keystore, knightd, observe, osint, passkey, paths, pump, queuestore, run, sched, scope
+from knight import admission, approval, audit, commitsvc, control, credential, dispatch, eventlog, events, failure, keystore, knightd, observe, osint, passkey, paths, pump, queuestore, run, sched, scope
 from knight import records as knight_records
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
@@ -3269,3 +3269,200 @@ def test_a_pump_that_is_stopped_writes_no_stopped_record():
         runner.stop()
     assert not runner.alive
     assert not (paths.home() / "run" / "pump.json").exists()
+
+
+# --- The pump's notice and error events ---------------------------------------------------
+
+
+# The lab's target names, none of which an event may hold.
+LAB_NAMES = ("juice-shop.lab.test", "lure.lab.test", "decoy.lab.test", "offscope.lab.test", "excluded.lab.test",
+             "flip.lab.test", "counter.lab.test")
+
+
+def _events_of(path: Path) -> list[dict[str, Any]]:
+    """The events in the log file at `path`, each checked against the schema and its kind's row."""
+    found = [json.loads(line) for line in path.read_bytes().splitlines()] if path.exists() else []
+    for event in found:
+        events.validate(event)
+    return found
+
+
+def engagement_events(engagement: str = ENG) -> list[dict[str, Any]]:
+    return _events_of(paths.home() / "events" / "engagements" / engagement / "events.jsonl")
+
+
+def daemon_events() -> list[dict[str, Any]]:
+    return _events_of(paths.home() / "events" / "knightd.jsonl")
+
+
+def logged_bytes() -> bytes:
+    """Every byte of every file of the event log."""
+    folder = paths.home() / "events"
+    return b"".join(path.read_bytes() for path in sorted(folder.rglob("*")) if path.is_file()) if folder.exists() else b""
+
+
+def ended(engagement: str = ENG) -> Callable[[], bool]:
+    return lambda: any(e["kind"] == "run_ended" for e in engagement_events(engagement))
+
+
+def test_a_submission_logs_run_started_and_run_ended_to_its_engagement_file(monkeypatch, signed):
+    """Failed before its change: the pump logged no event. A batch now logs `run_started` with the calls it runs as it
+    hands them to the dispatcher, and `run_ended` with the calls it answered once it has ended, both notice events in
+    the engagement's own file with no call id, and nothing of either in knightd's own file."""
+    stub(monkeypatch, Starts())
+    with kf.running() as daemon:
+        submitted(signed, kf.calls(3), workers=1)
+        wait_for(finished(daemon, 3), what="the submission to finish")
+        wait_for(ended(), what="the run_ended event")
+    found = engagement_events()
+    assert [(e["kind"], e["category"], e["severity"], e["engagement"], e["call_id"], e["data"]) for e in found] == [
+        ("run_started", "notice", events.INFORMATIONAL, ENG, None, {"calls": 3}),
+        ("run_ended", "notice", events.INFORMATIONAL, ENG, None, {"calls": 3}),
+    ]
+    assert not [e for e in daemon_events() if e["kind"] in ("run_started", "run_ended")]
+
+
+def test_a_live_engagements_event_log_names_no_lab_target(monkeypatch, signed):
+    """An event carries ids, kinds, classes and counts, and never a target. A run over every
+    lab name, a decoy and two gate refusals among them, leaves no lab name and no `.lab.test` in any file of the event
+    log, while its events are there."""
+    stub(monkeypatch, Starts(decoys=("decoy.lab.test",), refused=("offscope.lab.test", "excluded.lab.test")))
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: ["c1"])
+    batch = [call(name, rank=n + 1, lane="web" if name == "decoy.lab.test" else "scout")
+             for n, name in enumerate(LAB_NAMES)]
+    with kf.running() as daemon:
+        submitted(signed, batch, workers=1)
+        wait_for(finished(daemon, len(batch)), what="the submission to finish")
+        wait_for(ended(), what="the run_ended event")
+    assert [e["kind"] for e in engagement_events()] == ["run_started", "run_ended"]
+    assert any(e["kind"] == "lane_stopped" for e in audit.entries(ENG))
+    raw = logged_bytes()
+    assert raw
+    for name in LAB_NAMES:
+        assert name.encode() not in raw
+    assert b".lab.test" not in raw
+
+
+def _held_events(engagement: str = ENG) -> list[tuple[str, int, Any]]:
+    return [(e["category"], e["severity"], e["data"]) for e in engagement_events(engagement)
+            if e["kind"] == "engagement_held"]
+
+
+def test_a_hold_logs_an_error_event_with_the_failure_class_and_reason_code(tmp_path, capsys):
+    """Failed before its change: a hold of the pump's own was named in run/knightd.log alone. Each hold the pump places
+    now logs one `engagement_held` error event to the engagement's file, with the hold's reason code and its failure
+    class from pump.ERROR_CODES: a scope that needs a write, and a decision the scheduler could not record. A hold the
+    scheduler's report finds in place already logs nothing more."""
+    signed = kf.unpinned_passkey_scope(tmp_path)
+    holds = control.Holds()
+    runner = pump.Pump(None, holds)  # type: ignore[arg-type]  # _setup never asks the commit service
+    assert runner._setup(_submission(signed)) is None
+    assert holds.reason(ENG) == pump.SCOPE_UNRECORDED
+    assert _held_events() == [("error", events.FAILURE, {"reason_code": "scope_unrecorded", "failure_class": "operator"})]
+    runner._unwritten(ENG, "the drill's record was not written")
+    assert len(_held_events()) == 1
+    holds.release(ENG)
+    runner._unwritten(ENG, "the drill's record was not written")
+    assert holds.reason(ENG) == pump.SCHED_UNWRITTEN
+    assert _held_events()[1:] == [("error", events.FAILURE,
+                                   {"reason_code": "sched_unwritten", "failure_class": "infra_transient"})]
+    assert not [e for e in daemon_events() if e["kind"] == "engagement_held"]
+
+
+def test_an_error_event_carries_the_failure_class_and_reason_code():
+    """pump.ERROR_CODES is the one map from an error event's reason code to its failure class,
+    built from the pump's and observe's constants, each class one of failure.NAMES. Every row logs as its kind:
+    a hold reason as `engagement_held` in the engagement's file, a reason of observe.PUMP_REASONS as `pump_stopped` in
+    knightd's own."""
+    assert pump.ERROR_CODES == {
+        pump.SCOPE_INVALID: failure.POLICY, pump.SCOPE_UNRECORDED: failure.OPERATOR, pump.FILE_REFUSED: failure.POLICY,
+        pump.SETUP_FAILED: failure.INFRA_FATAL, pump.DISPATCH_FAILED: failure.INFRA_FATAL,
+        pump.PAYLOAD_UNREADABLE: failure.INFRA_FATAL, pump.SCHED_UNWRITTEN: failure.INFRA_TRANSIENT,
+        **{reason: failure.INFRA_FATAL for reason in observe.PUMP_REASONS}}
+    assert len(pump.ERROR_CODES) == 7 + len(observe.PUMP_REASONS)
+    for code, klass in pump.ERROR_CODES.items():
+        assert klass in failure.NAMES
+        if code in observe.PUMP_REASONS:
+            assert pump.log_error(code) is True
+            assert daemon_events()[-1]["data"] == {"reason_code": code, "failure_class": klass}
+        else:
+            assert pump.log_error(code, ENG) is True
+            assert engagement_events()[-1]["data"] == {"reason_code": code, "failure_class": klass}
+    assert len(daemon_events()) == len(observe.PUMP_REASONS) and len(engagement_events()) == 7
+    # A hold of no fault of the pump's, the operator's halt and an injection pause among them, logs no error event.
+    for code in (pump.HALTED, pump.INJECTION_SUSPECTED, "no_such_reason"):
+        assert pump.log_error(code, ENG) is False
+    assert len(engagement_events()) == 7
+
+
+@pytest.mark.parametrize(("raised", "reason"), [(RuntimeError, "runtime_error"), (MemoryError, "memory_error"),
+                                                (OSError, "os_error"), (KeyError, "exception")])
+def test_a_stopped_pump_logs_pump_stopped_with_a_vocabulary_reason(monkeypatch, raised, reason):
+    """Failed before its change: a pump whose loop stopped wrote run/pump.json and logged no event. It now logs one
+    `pump_stopped` error event to knightd's own file, critical, with the reason of observe.PUMP_REASONS as its code and
+    the class pump.ERROR_CODES gives it, and never the error's text."""
+    monkeypatch.setattr(threading, "excepthook", lambda hooked: None)
+    runner = pump.Pump(Unreadable(raised), control.Holds(), sched.Scheduler(1))  # type: ignore[arg-type]
+    runner.start()
+    wait_for(lambda: not runner.alive, seconds=10, what="the pump's thread to end")
+    runner.stop()
+    found = [e for e in daemon_events() if e["kind"] == "pump_stopped"]
+    assert [(e["category"], e["severity"], e["engagement"], e["call_id"], e["data"]) for e in found] == [
+        ("error", events.CRITICAL, None, None, {"reason_code": reason, "failure_class": "infra_fatal"})]
+    assert b"canary" not in logged_bytes() and b"queue" not in logged_bytes()
+
+
+def test_the_error_events_hold_no_exception_text_or_target(monkeypatch, signed):
+    """A dispatcher that raises with a target and a canary in its text holds the engagement `dispatch_failed`, and the
+    error event says the code and class alone: no word of the exception, its type or any target is in the log."""
+
+    def failing(*args: Any, **kwargs: Any) -> dispatch.Results:
+        raise RuntimeError("canary-7f3a: juice-shop.lab.test answered lure.lab.test")
+
+    monkeypatch.setattr(dispatch, "execute_many", failing)
+    with kf.running() as daemon:
+        submitted(signed, [call("juice-shop.lab.test"), call("lure.lab.test")], workers=1)
+        wait_for(lambda: daemon.holds.reason(ENG) == pump.DISPATCH_FAILED, what="the pump to hold the engagement")
+        wait_for(ended(), what="the run_ended event")
+    found = engagement_events()
+    assert [e["kind"] for e in found] == ["run_started", "engagement_held", "run_ended"]
+    assert found[1]["data"] == {"reason_code": "dispatch_failed", "failure_class": "infra_fatal"}
+    assert found[2]["data"] == {"calls": 0}
+    raw = logged_bytes()
+    for word in (b"canary", b"7f3a", b"RuntimeError", b"answered", b".lab.test"):
+        assert word not in raw
+
+
+def test_a_failed_log_write_does_not_change_a_batch_result(monkeypatch, signed, capsys):
+    """A log that cannot be written, here a file where its folder goes, leaves every call to run and land as it
+    would, and a hold to be placed as it would, while the run's and the hold's events each fail to be written; knightd
+    says once that events could not be written."""
+    monkeypatch.setattr(eventlog, "_warned", set())
+    tried: list[tuple[str, bool]] = []
+    real = eventlog.emit
+
+    def emit(kind: str, *args: Any, **kwargs: Any) -> bool:
+        written = real(kind, *args, **kwargs)
+        tried.append((kind, written))
+        return written
+
+    monkeypatch.setattr(eventlog, "emit", emit)
+    starts = stub(monkeypatch, Starts())
+    (paths.home() / "events").write_bytes(b"")
+    with kf.running() as daemon:
+        admitted = submitted(signed, kf.calls(3), workers=1)["admitted"]
+        wait_for(finished(daemon, 3), what="the submission to finish")
+        wait_for(settled(daemon), what="every call to land")
+        wait_for(lambda: ("run_ended", False) in tried, what="the batch to end")
+        rows = by_id(stored())
+        assert [rows[i].state for i in admitted] == ["done", "done", "done"]
+        holds = daemon.holds
+        runner = daemon.pump
+        runner._hold(_submission(signed), pump.SETUP_FAILED, "the drill holds it")
+        assert holds.reason(ENG) == pump.SETUP_FAILED
+    assert sorted(starts.ids()) == sorted(admitted)
+    assert (paths.home() / "events").read_bytes() == b""
+    pumped = [pair for pair in tried if pair[0] in ("run_started", "run_ended", "engagement_held")]
+    assert pumped == [("run_started", False), ("run_ended", False), ("engagement_held", False)], tried
+    warned = [line for line in capsys.readouterr().err.splitlines() if "event log" in line]
+    assert len(warned) == 1 and warned[0].startswith("knightd: warning: an event could not be written"), warned

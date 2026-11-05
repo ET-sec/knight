@@ -148,7 +148,12 @@ entry is written for it, so no run credential counts it at renewal (credential.r
 with at least the margin left runs, and run.execute checks its approval as under knight run --calls.
 
 These holds live in memory and are named in run/knightd.log; knight status, which reads only files, does not show
-them. Continue lets them go as it lets a pause go.
+them. Continue lets them go as it lets a pause go. Each hold of a fault, and a `sched_unwritten` hold the pump
+places, is logged as an `engagement_held` error event in the engagement's event log (eventlog.py) with its reason code
+and the failure class `ERROR_CODES` maps it to, and never the fault's words or a target; the operator's halt and an
+injection pause have no row there and log none. A batch logs `run_started`, with its calls, as it is handed to the
+dispatcher, and `run_ended`, with the calls it answered, once it has ended, both notice events. An event that cannot be
+logged changes nothing of the batch or the hold.
 
 Each call a worker takes is bound to that worker's thread (`observe.bind`, with its queue call id and its
 engagement) once its lease is in, and unbound (`observe.unbind`) once its result lands, whatever the result: a call
@@ -164,7 +169,8 @@ does, so a knightd that lost its pump stops pinging and the receiver alerts. Whe
 exception rather than the stop, the pump writes `run/pump.json` (observe.pump_stopped), with a reason from
 observe.PUMP_REASONS that names the kind of exception (`stop_reason`) and never its text, and names the stop in
 run/knightd.log, before it waits for the batches under way. knight status then says the pump stopped and that knightd
-must be restarted; knightd removes the record as it starts and as it closes.
+must be restarted; knightd removes the record as it starts and as it closes. The stop is logged as a `pump_stopped`
+error event in knightd's own event log, with the same reason as its code.
 
 The pump never writes queue.db or the chain itself: every row change goes through the commit service, and the
 calls write their own entries as they do under `knight run --calls`. It passes neither `allow_rootful` nor a reader,
@@ -184,8 +190,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import (admission, approval, audit, authorize, batch, commitsvc, control, decide, dispatch, failure, observe,
-                    osint, queuestore, records, run, sched, scope)
+from knight import (admission, approval, audit, authorize, batch, commitsvc, control, decide, dispatch, eventlog, failure,
+                    observe, osint, queuestore, records, run, sched, scope)
 from knight.output import terminal as t
 from knight.queuestore import Row, Submission
 
@@ -211,6 +217,19 @@ PAYLOAD_UNREADABLE = "payload_unreadable"
 # Why a call whose approval lapsed while it waited is withdrawn (`lapsed`): its row's wait_reason, and the reason of
 # the one sched withdraw entry.
 APPROVAL_EXPIRED = "approval_expired"
+# The one map from the reason code of an error event (`log_error`) to its failure class (failure.py): each hold the
+# pump places for a fault, and each reason of observe.PUMP_REASONS a stopped loop names. A hold of no fault, the
+# operator's halt and an injection pause, has no row and logs no error event.
+ERROR_CODES: dict[str, str] = {
+    SCOPE_INVALID: failure.POLICY,
+    SCOPE_UNRECORDED: failure.OPERATOR,
+    FILE_REFUSED: failure.POLICY,
+    SETUP_FAILED: failure.INFRA_FATAL,
+    DISPATCH_FAILED: failure.INFRA_FATAL,
+    PAYLOAD_UNREADABLE: failure.INFRA_FATAL,
+    SCHED_UNWRITTEN: failure.INFRA_TRANSIENT,
+    **{reason: failure.INFRA_FATAL for reason in observe.PUMP_REASONS},
+}
 
 
 def lapsed(row: Row, now: datetime) -> bool:
@@ -304,10 +323,13 @@ class Pump:
     def _unwritten(self, engagement: str, why: str) -> None:
         """The scheduler could not record a decision of `engagement`'s: hold it and say so. Called under the
         scheduler's lock, which already holds the engagement, so this never calls the scheduler."""
-        if self.holds.reason(engagement) is None:
+        placed = self.holds.reason(engagement) is None
+        if placed:
             self.holds.hold(engagement, SCHED_UNWRITTEN)
         self._warn(f"{why}; engagement {engagement} is held ({SCHED_UNWRITTEN}), its calls stay queued, and knight "
                    "continue takes it up again")
+        if placed:
+            log_error(SCHED_UNWRITTEN, engagement)
 
     def sync_held(self) -> None:
         """Tell the scheduler which engagements are held now, so it assigns no call of one, and which batches are
@@ -384,6 +406,7 @@ class Pump:
             observe.pump_stopped(reason)
             self._warn(f"the pump stopped ({reason}); knightd takes up no more submissions until it is restarted, and "
                        "knight status says so")
+            log_error(reason)
             raise
         finally:
             # Each batch takes no more calls once the stop is set, and ends once its running calls are recorded.
@@ -578,6 +601,7 @@ class Pump:
         self.sync_held()
         self._warn(f"{why}; engagement {sub.engagement} is held, its calls stay queued, and knight continue takes it "
                    "up again")
+        log_error(reason, sub.engagement)
 
     def _open(self, sub: Submission, rows: list[Row]) -> list[tuple[bytes, dict[str, Any]]] | None:
         """Each row's call document, opened in memory with the engagement's card (records.queue_card), read once for
@@ -838,6 +862,7 @@ class Pump:
 
         with self._lock:
             self._live[sub.sub_id] = sub.engagement
+        eventlog.emit("run_started", engagement=sub.engagement, calls=len(ids))
         results: dispatch.Results | None = None
         try:
             try:
@@ -882,6 +907,9 @@ class Pump:
                 with self._lock:
                     self._pausing.discard((sub.engagement, sub.sub_id))
                     self._live.pop(sub.sub_id, None)
+                with lock:
+                    count = len(answered)
+                eventlog.emit("run_ended", engagement=sub.engagement, calls=count)
 
     def _stop_lane(self, engagement: str, lane: str, why: str) -> None:
         """A decoy stopped `lane` in a batch of `engagement`: the lane is held, in memory at once and then in its lane
@@ -958,6 +986,18 @@ def stop_reason(exc: BaseException) -> str:
         if isinstance(exc, kind):
             return reason
     return "exception"
+
+
+def log_error(code: str, engagement: str | None = None) -> bool:
+    """Log an error event with `code` and its failure class from ERROR_CODES, and nothing else of the fault:
+    `engagement_held` in `engagement`'s log, or `pump_stopped` in knightd's own with no engagement. False, with
+    nothing logged, for a code with no row; it never raises (eventlog.emit)."""
+    klass = ERROR_CODES.get(code)
+    if klass is None:
+        return False
+    if engagement is None:
+        return eventlog.emit("pump_stopped", reason_code=code, failure_class=klass)
+    return eventlog.emit("engagement_held", engagement=engagement, reason_code=code, failure_class=klass)
 
 
 def _may_pause(result: run.Result | osint.Result) -> bool:
