@@ -23,8 +23,9 @@ not apply:
 - `data`: a flat object of at most `MAX_DATA_KEYS` keys, each a lowercase name, each value a bool, an integer no
   larger in size than 2**53, a finite float or null, or a string its kind allows: one of a closed list (`Enum`) or
   one of the fixed forms of `PATTERNS`, a call id, a hash, a lowercase name or a tool's name. An `error` event's
-  data holds no null. No free text is taken, so no payload, target, tool argument, receiver address or secret can
-  enter an event.
+  data holds no null. A fixed form bounds a string's length and alphabet, so no payload, target, tool argument,
+  receiver address or secret fits one; that a lowercase name or a tool's name is one of Knight's own words, a chain
+  entry's kind or a tools lock's tool, rests on the code that emits it, which passes nothing else.
 
 Each kind is one row of `TABLE`, the one literal table of kinds, registered into `KINDS` as this module loads
 (`register`): its name, its one category, the severities it is emitted at (the first is its default) and its data
@@ -138,7 +139,7 @@ class Enum(NamedTuple):
 
 
 class Pattern(NamedTuple):
-    """A data value that is one string of a fixed form, which can hold no free text."""
+    """A data value that is one string of a fixed form, bounded in length and alphabet."""
 
     name: str
     form: re.Pattern[str]
@@ -150,6 +151,13 @@ NAME_PATTERN = Pattern("lowercase name", KIND)
 TOOL_PATTERN = Pattern("tool name", TOOL)
 # The only forms a string data value takes outside an Enum.
 PATTERNS = (CALL_ID_PATTERN, HASH_PATTERN, NAME_PATTERN, TOOL_PATTERN)
+
+# The reason codes of the error kinds, closed lists: each hold the pump places for a fault (engagement_held), and
+# each reason a stopped pump loop names (pump_stopped, observe.PUMP_REASONS). Together they are the keys of
+# pump.ERROR_CODES, which maps each to its failure class; this module imports neither, and a test holds them equal.
+HOLD_REASONS = ("scope_invalid", "scope_unrecorded", "file_refused", "setup_failed", "dispatch_failed",
+                "payload_unreadable", "sched_unwritten")
+STOP_REASONS = ("runtime_error", "memory_error", "os_error", "exception")
 
 # What one data key of a kind takes: `bool`, `int` (up to 2**53 in size), `float` (finite), an Enum or a Pattern.
 Spec = type | Enum | Pattern
@@ -347,8 +355,10 @@ TABLE: tuple[Kind, ...] = (
     # code of pump.ERROR_CODES and the failure class it maps to.
     Kind("run_started", "notice", (INFORMATIONAL,), {"calls": int}),
     Kind("run_ended", "notice", (INFORMATIONAL,), {"calls": int}),
-    Kind("pump_stopped", "error", (CRITICAL,), {"reason_code": NAME_PATTERN, "failure_class": Enum(failure.NAMES)}),
-    Kind("engagement_held", "error", (FAILURE,), {"reason_code": NAME_PATTERN, "failure_class": Enum(failure.NAMES)}),
+    Kind("pump_stopped", "error", (CRITICAL,),
+         {"reason_code": Enum(STOP_REASONS), "failure_class": Enum(failure.NAMES)}),
+    Kind("engagement_held", "error", (FAILURE,),
+         {"reason_code": Enum(HOLD_REASONS), "failure_class": Enum(failure.NAMES)}),
     # The command line (cli.py): a tool knight tools install reports installed, by its name alone, once the install has
     # returned; and a setting of those a passkey policy record holds (passkey.Settings.summary), which no path emits yet.
     Kind("tool_installed", "notice", (SIGNIFICANT,), {"tool": TOOL_PATTERN}),

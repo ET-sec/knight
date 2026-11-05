@@ -17,7 +17,7 @@ Every line is one JSON object with the same nine fields, each always present and
 
 The category is one of six: `audit`, what Knight did, mirrored from the chain; `finding`; `error`, always with the failure class and a reason code, never null; `alert`; `health`, that `knightd` is alive and has room; and `notice`, routine operation. No kind of `finding` or `alert` exists yet. The severity is its own field, an integer on the syslog scale of RFC 5424, 0 the most urgent to 7 debug.
 
-The values in `data` are booleans, numbers, or strings from a closed list or a fixed form, such as a call id or a hash. No free text is taken, so no target, address, tool argument, call document, error text or secret can enter an event.
+The values in `data` are booleans, numbers, or strings from a closed list, such as an error's reason code, or a fixed form, such as a call id or a hash. A fixed form bounds a string's length and alphabet, so no target, address, tool argument, call document, error text or secret fits one. A string of the lowercase name or tool name form is one of Knight's own words, a chain entry's kind or an installed tool's name, because the code that logs it passes nothing else; the schema checks the form alone.
 
 The fields, the categories and the severities each allows, every kind with its data keys, and the map to the Open Cybersecurity Schema Framework (OCSF) are in one place, [src/knight/events.py](../src/knight/events.py). This page copies none of them; read them there.
 

@@ -3405,6 +3405,29 @@ def test_a_hold_for_a_decision_the_scheduler_could_not_record_is_logged_outside_
     assert len(locked) == 1
 
 
+def test_an_error_events_reason_code_is_one_of_the_closed_lists_of_pump_error_codes():
+    """Failed before its change: an error event's reason_code took any lowercase name, so the rule
+    that it is one of pump.ERROR_CODES rested on the emitter alone. events.HOLD_REASONS and events.STOP_REASONS are
+    the closed lists engagement_held and pump_stopped take, together the keys of pump.ERROR_CODES, the stop reasons
+    observe.PUMP_REASONS; a code of the other kind's list, or of neither, is refused."""
+    assert set(pump.ERROR_CODES) == set(events.HOLD_REASONS) | set(events.STOP_REASONS)
+    assert not set(events.HOLD_REASONS) & set(events.STOP_REASONS)
+    assert tuple(observe.PUMP_REASONS) == events.STOP_REASONS
+    assert events.KINDS["engagement_held"].data["reason_code"] == events.Enum(events.HOLD_REASONS)
+    assert events.KINDS["pump_stopped"].data["reason_code"] == events.Enum(events.STOP_REASONS)
+    for code in events.HOLD_REASONS:
+        events.make("engagement_held", "error", events.FAILURE, ENG, None,
+                    {"reason_code": code, "failure_class": pump.ERROR_CODES[code]})
+    for code in (*events.STOP_REASONS, "made_up_reason"):
+        with pytest.raises(events.EventError, match="reason_code"):
+            events.make("engagement_held", "error", events.FAILURE, ENG, None,
+                        {"reason_code": code, "failure_class": "infra_fatal"})
+    for code in (*events.HOLD_REASONS, "made_up_reason"):
+        with pytest.raises(events.EventError, match="reason_code"):
+            events.make("pump_stopped", "error", events.CRITICAL, None, None,
+                        {"reason_code": code, "failure_class": "infra_fatal"})
+
+
 def test_an_error_event_carries_the_failure_class_and_reason_code():
     """pump.ERROR_CODES is the one map from an error event's reason code to its failure class,
     built from the pump's and observe's constants, each class one of failure.NAMES. Every row logs as its kind:
