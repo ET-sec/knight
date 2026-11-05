@@ -6830,11 +6830,15 @@ class ContendedChain:
     """Holds an engagement's chain lock from the test's thread while a worker commits. The worker calls `reached` at
     the step before its commit and waits there until the lock is held; once the worker waits for the lock in
     audit.wait_lock to append, `paused` is set and the lock let go. The worker cannot take the lock before the pause
-    lands, so its only ask after the pause is the one under the chain lock."""
+    lands, so its only ask after the pause is the one under the chain lock. `held` is the hold to hand the worker: it
+    notes, for each answer it gives as held, whether the worker asked it through run.ask_under_lock, so a test can
+    show the answer that handed the work back was asked under the chain lock and not before it."""
 
     def __init__(self, engagement: str, monkeypatch) -> None:
         self.engagement = engagement
         self.paused, self.locked, self.waiting, self.arrived = (threading.Event() for _ in range(4))
+        # Whether each answer the hold gave as held was asked under the chain lock (run.under_chain_lock).
+        self.answers: list[bool] = []
         self.worker: threading.Thread | None = None
         wait_lock = audit.wait_lock
 
@@ -6849,6 +6853,12 @@ class ContendedChain:
         if threading.current_thread() is self.worker and not self.arrived.is_set():
             self.arrived.set()
             assert self.locked.wait(60), "the test never took the chain lock"
+
+    def held(self) -> bool:
+        if not self.paused.is_set():
+            return False
+        self.answers.append(run.under_chain_lock())
+        return True
 
     def run(self, work) -> None:
         self.worker = threading.Thread(target=work)
@@ -6876,6 +6886,8 @@ def test_a_hold_that_lands_while_the_commit_waits_for_the_chain_lock_hands_the_c
     fake = _held_scan(monkeypatch)
     contended, results = ContendedChain("lab-001", monkeypatch), []
     fake.on_guard_start = lambda r: None if r.resolving else contended.reached()
-    contended.run(lambda: results.append(run.execute(dict(SCAN), verified[0], verified[2], held=contended.paused.is_set)))
+    contended.run(lambda: results.append(run.execute(dict(SCAN), verified[0], verified[2], held=contended.held)))
     (result,) = results
     _handed_back(result, fake)
+    # The answer that handed the call back was asked under the chain lock, through run.ask_under_lock.
+    assert contended.answers == [True]

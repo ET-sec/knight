@@ -2912,7 +2912,10 @@ def test_a_hold_that_lands_while_the_start_waits_for_the_chain_lock_hands_the_lo
     contended, results = ContendedChain("lab-001", monkeypatch), []
     needed = osint.wait_needed
     monkeypatch.setattr(osint, "wait_needed", lambda *a: [needed(*a), contended.reached()][0])
-    contended.run(lambda: results.append(go(box, call(), verified(signed), held=contended.paused.is_set)))
+    contended.run(lambda: results.append(go(box, call(), verified(signed), held=contended.held)))
     (result,) = results
     _lookup_handed_back(result, box)
     assert box.cmds == []
+    # The answer that handed the lookup back was asked under the chain lock, through
+    # run.ask_under_lock.
+    assert contended.answers == [True]
