@@ -488,6 +488,28 @@ class QueueContract:
         assert store.purge(ENGAGEMENT) == (1, held[1:])
         assert [r.call_id for r in store.rows()] == held[1:]
 
+    def test_purge_older_than_an_epoch_takes_the_leased_and_started_rows_a_dead_knightd_left(self) -> None:
+        """Failed before its change: purge took no epoch, so a leased or started row a dead knightd
+        left in a closed engagement stayed for good and its close never finished. Given an epoch, purge also takes
+        the engagement's leased and started rows of every older one, and names only the rows of that epoch or later."""
+        store = self.make()
+        sub, a = self.admitted(store, 5)
+        other, o = self.admitted(store, 1, engagement=OTHER)
+        self.to_state(store, a[0].call_id, "leased", epoch=1)
+        self.to_state(store, a[1].call_id, "started", epoch=2)
+        self.to_state(store, a[2].call_id, "leased", epoch=3)
+        self.to_state(store, a[3].call_id, "started", epoch=3)
+        self.to_state(store, o[0].call_id, "leased", epoch=1)
+        # The two older rows go with the queued one; the two of epoch 3 stay and are named.
+        assert store.purge(ENGAGEMENT, older_than=3) == (3, [a[2].call_id, a[3].call_id])
+        assert [r.call_id for r in store.rows(engagement=ENGAGEMENT)] == [a[2].call_id, a[3].call_id]
+        assert [(r.call_id, r.state) for r in store.rows(engagement=OTHER)] == [(o[0].call_id, "leased")]
+        # Past every epoch taken, nothing is kept and the submission goes with its last row.
+        assert store.purge(ENGAGEMENT, older_than=4) == (2, [])
+        assert store.rows(engagement=ENGAGEMENT) == []
+        assert store.submission(sub.sub_id) is None
+        assert store.submission(other.sub_id) == other
+
     def test_purge_takes_a_submission_left_with_no_row_and_leaves_other_engagements_alone(self) -> None:
         store = self.make()
         gone, _ = self.admitted(store, 3)

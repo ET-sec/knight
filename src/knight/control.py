@@ -52,8 +52,9 @@ first, then the frame, then the token, the verb and presence (`Tokens.check`). T
   held after the continue read the lanes stays held.
 - `purge`, for the operator, with no presence, since it only takes work away: refused `not_closed` unless the
   engagement's chain holds `engagement_closed`, and `chain_broken` when the chain does not verify. Otherwise the
-  commit service removes the engagement's queued and finished rows (`CommitService.purge_closed`) and writes no
-  entry, and the answer names how many went (`purged`) and the call ids of the leased and started rows that stay
+  commit service removes the engagement's queued and finished rows, and the leased and started ones of an older
+  epoch, which a knightd that is gone took (`CommitService.purge_closed`), and writes no entry, and the answer names
+  how many went (`purged`) and the call ids of this knightd's leased and started rows, which stay
   (`kept`). The engagement stays held. knight close asks it through `knightd.purge_closed_engagement`.
 - `submit` is refused `wrong_socket`, since it belongs to the intake. A loop or a viewer can neither pause, continue
   nor purge, and `escalate`, `dlq_retry` and `cancel` are only answered: `Tokens.check` refuses them before anything

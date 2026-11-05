@@ -646,7 +646,7 @@ def left_queued(engagement: str, states: tuple[str, ...]) -> list[queuestore.Row
         for row, state in zip(made, states, strict=True):
             if state != "queued":
                 assert store.lease(row.call_id, epoch)
-            if state in queuestore.FINAL:
+            if state in queuestore.FINAL or state == "started":
                 assert store.transition(row.call_id, state)
         assert store.admit_seq(sub.sub_id, 1) is not False
     finally:
@@ -690,21 +690,42 @@ def admitted(tmp_path, keys, engagement: str, count: int) -> list[str]:
 
 def test_close_purges_the_queue_rows_with_knightd_down(pair, keys):
     """Failed before its change: close reached none of knightd's files, so the rows and their documents stayed. With
-    no knightd, close takes the daemon lock and purges the closed engagement's queued and finished rows; the leased
-    one stays and is named as a step by hand, and the other engagement's rows stay."""
+    no knightd, close takes the daemon lock and purges every row of the closed engagement, the one a dead knightd
+    leased as well, since under the lock no knightd holds it; no step is left by hand, and the other
+    engagement's rows stay."""
     made = left_queued(ENGAGEMENT, ("queued", "done", "leased"))
     other = left_queued(OTHER, ("queued",))
     halted(ENGAGEMENT)
     out = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
     assert out.failed == [] and "queue rows" in out.purged
-    assert stored(ENGAGEMENT) == [(made[2].call_id, "leased")]
+    assert stored(ENGAGEMENT) == []
     assert stored(OTHER) == [(other[0].call_id, "queued")]
     held = queue_bytes()
-    assert (made[0].payload or b"") not in held and (other[0].payload or b"") in held
-    assert [step for step in out.manual if made[2].call_id in step
-            and "run knight engagement close again once knightd has settled them" in step]
+    assert not [r for r in made if (r.payload or b"") in held] and (other[0].payload or b"") in held
+    assert not [step for step in out.manual if "settled" in step or made[2].call_id in step]
     # The lock went with the purge.
     knightd.lock(knightd.run_dir()).release()
+
+
+@pytest.mark.usefixtures("threads_end_with_their_test")
+def test_a_close_after_a_killed_knightd_converges_across_a_restart_and_a_second_close(pair, keys):
+    """Failed before its change: the rows a killed knightd had leased and started stayed through the
+    close with knightd down, through the restart's purge of the closed engagement and through a second close, so the
+    close never finished. Now the first close takes them under the lock, and the restart and the second close, asked
+    of the running knightd, find nothing left."""
+    made = left_queued(ENGAGEMENT, ("leased", "started", "queued"))
+    halted(ENGAGEMENT)
+    first = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
+    assert first.failed == [] and "queue rows" in first.purged
+    assert stored(ENGAGEMENT) == []
+    with kf.running() as daemon:
+        assert daemon.commit.rows(ENGAGEMENT) == []
+        again = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
+        assert again.again and again.failed == [] and "queue rows" in again.purged
+        assert not [step for step in again.manual if "settled" in step]
+        assert daemon.commit.rows(ENGAGEMENT) == []
+    assert stored(ENGAGEMENT) == []
+    assert not [r for r in made if (r.payload or b"") in queue_bytes()]
 
 
 @pytest.mark.usefixtures("threads_end_with_their_test")

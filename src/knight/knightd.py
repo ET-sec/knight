@@ -20,9 +20,9 @@ What this module holds:
 - The restart (`recover`), once the epoch is taken and before any token is written, so before any client is
   answered and before the pump takes a call. Each engagement with unfinished rows is settled from its own chain:
   - A closed engagement (its marker, or `engagement_closed` in its chain) is held and paused as `halted`, and
-    nothing is written to its chain. When its chain verifies and holds `engagement_closed`, its queued and finished
-    rows are purged first (`CommitService.purge_closed`), and its leased and started rows stay as they were; with
-    its marker alone, every row stays as it was.
+    nothing is written to its chain. When its chain verifies and holds `engagement_closed`, every row of it is purged
+    first (`CommitService.purge_closed`): its queued and finished rows, and its leased and started rows, which only
+    a knightd that is gone can hold at the restart; with its marker alone, every row stays as it was.
   - Its chain is read, verified (`audit.entries`). One that does not verify keeps the engagement paused
     (`chain_broken`) with its rows untouched, and knightd names `knight audit repair`.
   - When a row is leased or started under an older epoch, or a row's call reached its commit, the dead knightd
@@ -54,8 +54,9 @@ What this module holds:
 - The epoch's tokens (tokens.py): the operator's is written to `run/operator.token` once the epoch is known.
 - The purge knight close asks for (`purge_closed_engagement`): while a knightd holds the lock it is asked on
   control.sock with the operator's token; while none does, the lock is taken for the purge alone and the rows go
-  through `commitsvc.purge_offline`, so no knightd can start beside it. A knightd that took the lock in between is
-  asked once. A knightd that does not answer, or any other failure, is named, with the step to finish it.
+  through `commitsvc.purge_offline`, so no knightd can start beside it; there every row of the engagement goes, the
+  leased and started ones a dead knightd left as well. A knightd that took the lock in between is asked once, and
+  keeps only the rows its own epoch leased. A knightd that does not answer, or any other failure, is named, with the step to finish it.
 - The pauses (control.py): before either socket is served, every pause flag in `$KNIGHT_HOME/pause` holds its
   engagement and is recorded once; `Daemon.serve` reads the folder again every `POLL_SECONDS`, so a flag written
   beside a running knightd holds within that. Then the control socket and the intake start, and the intake takes
@@ -503,8 +504,9 @@ def _admits(entries: list[dict[str, Any]]) -> dict[str, int]:
 
 
 def _purge_closed(commit: commitsvc.CommitService, engagement: str) -> None:
-    """At the restart, purge a closed engagement's queued and finished rows once its verified chain holds
-    `engagement_closed`. One whose chain does not verify, or holds only the marker, keeps every row, as before."""
+    """At the restart, purge a closed engagement's rows once its verified chain holds `engagement_closed`: the
+    leased and started ones as well, since a knightd that is gone took them. One whose chain does not verify, or
+    holds only the marker, keeps every row, as before."""
     try:
         entries = audit.entries(engagement)
     except (audit.AuditError, UnicodeDecodeError, ValueError):
@@ -655,10 +657,11 @@ def _purge_asked(client: intake.Client, engagement: str, pid: int | None) -> str
 
 
 def purge_closed_engagement(engagement: str) -> str | None:
-    """Purge a closed engagement's queued and finished rows, for knight close. While a knightd holds the lock it is
-    asked on control.sock; while none does, the lock is taken for the purge alone (`commitsvc.purge_offline`), and a
-    knightd that took it in between is asked once. Return None when every row went, else the step by hand naming the
-    leased and started calls that stay. Raise KnightdError naming why when the rows were not purged."""
+    """Purge a closed engagement's rows, for knight close. While a knightd holds the lock it is asked on control.sock
+    and keeps the rows its own epoch leased or started; while none does, the lock is taken for the purge alone
+    (`commitsvc.purge_offline`) and every row goes, and a knightd that took it in between is asked once. Return None
+    when every row went, else the step by hand naming the leased and started calls that stay. Raise KnightdError
+    naming why when the rows were not purged."""
     folder = run_dir()
     client = intake.Client(folder)
     try:

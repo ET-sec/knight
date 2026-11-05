@@ -20,9 +20,10 @@ engagement deletes it later (migrate.py).
 
 The queue rows row takes the engagement's queued and finished rows out of knightd's queue.db, and the sealed call
 documents with them (knightd.purge_closed_engagement): a running knightd is asked on its control socket, so it stays
-the one writer of its queue, and with none running close writes queue.db under the daemon lock. A row a worker holds,
-leased or started, stays and is named as a step by hand; a knightd that does not answer fails this row alone, and
-close run again finishes it.
+the one writer of its queue, and with none running close writes queue.db under the daemon lock. A row a running
+knightd's worker holds, leased or started, stays and is named as a step by hand; one a dead knightd left goes with the
+rest, and with no knightd running every row goes. A knightd that does not answer fails this row alone, and close run
+again finishes it.
 
 What close cannot reach is said, never claimed: UNREACHED, the rendered reports, which are the operator's deliverable
 and stay where they are, and the plans an older Knight wrote, which hold the graph a plan read in plaintext
@@ -107,8 +108,9 @@ def _store(engagement: str) -> str | None:
 def _queue_rows(engagement: str) -> str | None:
     """Purge the engagement's rows in queue.db, with the sealed call documents they hold, through knightd's one entry
     point for close (knightd.purge_closed_engagement): a running knightd is asked on its control socket, and with none
-    running the rows go under the daemon lock. Imported here, so no other command loads knightd. A leased or started
-    row stays and is named in the step returned; a knightd that cannot be reached raises KnightdError."""
+    running the rows go under the daemon lock. Imported here, so no other command loads knightd. A row the running
+    knightd leased or started stays and is named in the step returned; a knightd that cannot be reached raises
+    KnightdError."""
     from knight import knightd
 
     return knightd.purge_closed_engagement(engagement)

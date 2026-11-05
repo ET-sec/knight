@@ -46,10 +46,12 @@ thread, and is its only writer; what Time Machine could not be told to leave out
 
 A closed engagement's rows are taken out of the queue by two more requests, neither of which writes an entry, since a
 chain that holds `engagement_closed` takes none. `purge_closed` refuses (`NotClosed`, code `not_closed`) unless the
-engagement's chain verifies and holds `engagement_closed`, then removes its queued and finished rows and each of its
-submissions left with none (`QueueStore.purge`), and cuts the log to nothing. Its leased and started rows stay, and
-their call ids come back with the count. `purge_offline` does the same on a writer it opens and closes itself, for a
-caller holding knightd's lock while no knightd runs (`knightd.purge_closed_engagement`).
+engagement's chain verifies and holds `engagement_closed`, then removes its queued and finished rows, its leased and
+started rows of an older epoch than the service's own, which a knightd that is gone took, and each of its
+submissions left with none (`QueueStore.purge`), and cuts the log to nothing. The leased and started rows of the
+service's epoch stay, and their call ids come back with the count. `purge_offline` does the same on a writer it opens
+and closes itself, for a caller holding knightd's lock while no knightd runs (`knightd.purge_closed_engagement`);
+there no knightd holds any row, so every row of the engagement goes.
 """
 
 from __future__ import annotations
@@ -140,13 +142,16 @@ def closed_or_refuse(engagement: str) -> None:
 
 def purge_offline(engagement: str) -> tuple[int, list[str]]:
     """`CommitService.purge_closed` with no knightd running, for a caller holding knightd's lock: on a writer opened
-    for it alone, then closed. With no queue file there is nothing to purge, and none is made."""
+    for it alone, then closed. No knightd holds any row while the lock is held, so the leased and started rows go as
+    well: every row is older than the epoch after the last one taken. With no queue file there is nothing to purge,
+    and none is made."""
     closed_or_refuse(engagement)
     if not queuestore.queue_path().exists():
         return 0, []
     store = open_queue()
     try:
-        found = store.purge(engagement)
+        last = getattr(store, "epoch", None)
+        found = store.purge(engagement, older_than=(last() if callable(last) else 0) + 1)
         checkpoint = getattr(store, "checkpoint", None)
         if checkpoint is not None:
             checkpoint()
@@ -566,12 +571,14 @@ class CommitService:
 
     def purge_closed(self, engagement: str) -> tuple[int, list[str]]:
         """Refuse unless the engagement's chain verifies and holds `engagement_closed` (`closed_or_refuse`), then
-        remove its queued and finished rows and each of its submissions left with none, and cut the log to nothing.
-        Return how many rows went and the call ids of its leased and started rows, which stay. No entry is written."""
+        remove its queued and finished rows, its leased and started rows of an older epoch than this service's (a
+        knightd that is gone took them), and each of its submissions left with none, and cut the log to nothing.
+        Return how many rows went and the call ids of this epoch's leased and started rows, which stay. No entry is
+        written."""
 
         def purge() -> tuple[int, list[str]]:
             closed_or_refuse(engagement)
-            found = self._held().purge(engagement)
+            found = self._held().purge(engagement, older_than=self.epoch)
             self._dropped(True)
             return found
 

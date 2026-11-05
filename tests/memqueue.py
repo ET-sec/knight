@@ -144,11 +144,18 @@ class MemQueue:
             waiting = {r.sub_id for r in self._calls.values() if r.state == "queued"}
             return [sub_id for sub_id in self._subs if sub_id in waiting]
 
-    def purge(self, engagement: str) -> tuple[int, list[str]]:
+    def purge(self, engagement: str, older_than: int | None = None) -> tuple[int, list[str]]:
+        if older_than is not None and type(older_than) is not int:
+            raise QueueError(f"the epoch {older_than!r} is not a whole number")
+
+        def held(row: Row) -> bool:
+            return row.state in ("leased", "started") and (
+                older_than is None or (row.epoch is not None and row.epoch >= older_than))
+
         with self._lock:
             mine = [r for r in self._ordered() if r.engagement == engagement]
-            kept = [r.call_id for r in mine if r.state in ("leased", "started")]
-            gone = [r for r in mine if r.state == "queued" or r.state in FINAL]
+            kept = [r.call_id for r in mine if held(r)]
+            gone = [r for r in mine if not held(r)]
             for row in gone:
                 del self._calls[row.call_id]
             left = {r.sub_id for r in self._calls.values()}

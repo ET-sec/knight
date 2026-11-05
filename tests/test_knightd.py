@@ -479,7 +479,7 @@ def dead_queue(engagement: str, states: tuple[str, ...]) -> list[queuestore.Row]
         for row, state in zip(made, states, strict=True):
             if state != "queued":
                 assert store.lease(row.call_id, epoch)
-            if state in queuestore.FINAL:
+            if state in queuestore.FINAL or state == "started":
                 assert store.transition(row.call_id, state)
         assert store.admit_seq(sub.sub_id, 1) is not False
     finally:
@@ -528,14 +528,38 @@ def test_a_restart_purges_a_closed_engagements_rows_and_then_exits_idle(monkeypa
     assert not [r.call_id for r in made[:2] if (r.payload or b"") in held]
 
 
+
+def test_a_restart_purges_the_rows_a_dead_knightd_leased_or_started_in_a_closed_engagement(monkeypatch, capsys):
+    """Failed before its change: the restart's purge kept a closed engagement's leased and started
+    rows though the knightd that took them was dead, so they stayed for good and knightd never went idle. Rows of an
+    epoch older than the restart's are no worker's, so every row goes, nothing is named as kept, the chain takes
+    nothing, and knightd exits idle."""
+    made = dead_queue(SHUT, ("queued", "leased", "started", "done"))
+    chain = shut(SHUT)
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 0.3)
+    monkeypatch.setattr(knightd, "POLL_SECONDS", 0.05)
+    daemon = knightd.start()
+    try:
+        assert daemon.commit.rows(SHUT) == []
+        assert daemon.holds.reason(SHUT) == "halted"
+        assert daemon.serve() == 0
+    finally:
+        daemon.close()
+    err = capsys.readouterr().err
+    assert [line for line in err.splitlines() if SHUT in line and "purged" in line and "4 queue rows" in line]
+    assert not [line for line in err.splitlines() if SHUT in line and "stay" in line]
+    assert audit.chain_path(SHUT).read_bytes() == chain
+    assert not [r for r in made if (r.payload or b"") in queue_bytes()]
+
 def test_purge_closed_engagement_takes_the_lock_when_knightd_is_down(monkeypatch):
-    """With no knightd, the rows are purged under the daemon lock, taken for the purge alone: the queued and finished
-    ones go, the leased one is named in the step left, another engagement's rows stay. An engagement whose chain holds
-    no engagement_closed keeps its rows, and with no queue file there is nothing to purge and none is made."""
+    """With no knightd, the rows are purged under the daemon lock, taken for the purge alone: every row of the
+    engagement goes, the ones a dead knightd leased and started as well, since under the lock no knightd holds
+    them, so no step is left; another engagement's rows stay. An engagement whose chain holds no
+    engagement_closed keeps its rows, and with no queue file there is nothing to purge and none is made."""
     shut("eng-none")
     assert knightd.purge_closed_engagement("eng-none") is None
     assert not queuestore.queue_path().exists()
-    made = dead_queue(SHUT, ("queued", "leased", "done"))
+    made = dead_queue(SHUT, ("queued", "leased", "done", "started"))
     other = dead_queue("eng-open", ("queued",))
     shut(SHUT)
     real = commitsvc.purge_offline
@@ -550,17 +574,16 @@ def test_purge_closed_engagement_takes_the_lock_when_knightd_is_down(monkeypatch
     monkeypatch.setattr(commitsvc, "purge_offline", under_the_lock)
     step = knightd.purge_closed_engagement(SHUT)
     assert seen == [SHUT]
-    assert step is not None and made[1].call_id in step
-    assert "run knight engagement close again once knightd has settled them" in step
+    assert step is None
     reader = queuestore.SqliteQueue(queuestore.queue_path())
     try:
-        assert [(r.call_id, r.state) for r in reader.rows(SHUT)] == [(made[1].call_id, "leased")]
+        assert reader.rows(SHUT) == []
         assert [r.call_id for r in reader.rows("eng-open")] == [other[0].call_id]
     finally:
         reader.close()
     # The lock went with the purge.
     knightd.lock(knightd.run_dir()).release()
-    assert (made[0].payload or b"") not in queue_bytes()
+    assert not [r for r in made if (r.payload or b"") in queue_bytes()]
     with pytest.raises(knightd.KnightdError, match="not_closed"):
         knightd.purge_closed_engagement("eng-open")
     knightd.lock(knightd.run_dir()).release()

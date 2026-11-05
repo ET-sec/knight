@@ -26,9 +26,10 @@ What every store keeps:
   expiry its approval states (`YYYY-MM-DDTHH:MM:SSZ`), each None where there is none; each submission carries how
   many ranks admission ignored. Admission sets them, no move or method changes them, and `check_new` refuses one out
   of form.
-- `purge(engagement)` takes away, in one transaction, every queued or final row of the engagement and then each of
-  its submissions left with no row. A leased or started row is a worker's and stays; their call ids come back in
-  queue order. `unfinished_costs()` names the engagement, target alias and cost of each unfinished row.
+- `purge(engagement, older_than)` takes away, in one transaction, every queued or final row of the engagement and
+  then each of its submissions left with no row. A leased or started row is a worker's and stays, unless
+  `older_than` names an epoch and the row's epoch is unset or older: a knightd that is gone took it, and it goes too.
+  The call ids of the rows that stay come back in queue order. `unfinished_costs()` names the engagement, target alias and cost of each unfinished row.
 - `checkpoint()`, on the file store only, copies the write-ahead log into the file and cuts the log to nothing. The
   commit service runs it after each write that drops call documents, so no copy of a finished one stays in the log.
 
@@ -278,9 +279,10 @@ class QueueStore(Protocol):
         """The submissions that hold a queued row, oldest admitted first."""
         ...
 
-    def purge(self, engagement: str) -> tuple[int, list[str]]:
-        """In one step, remove every queued or final row of the engagement, then each of its submissions left with no
-        row; return how many rows went and the call ids of its leased and started rows, which stay, in queue order."""
+    def purge(self, engagement: str, older_than: int | None = None) -> tuple[int, list[str]]:
+        """In one step, remove every queued or final row of the engagement, and, given `older_than`, each of its leased
+        and started rows whose epoch is unset or older, then each of its submissions left with no row; return how many
+        rows went and the call ids of the leased and started rows that stay, in queue order."""
         ...
 
     def unfinished_costs(self) -> list[tuple[str, str | None, int]]:
@@ -728,13 +730,18 @@ class SqliteQueue:
                                      "c.sub_id = s.sub_id AND c.state = 'queued') ORDER BY s.rowid")
             return [r[0] for r in found]
 
-    def purge(self, engagement: str) -> tuple[int, list[str]]:
+    def purge(self, engagement: str, older_than: int | None = None) -> tuple[int, list[str]]:
+        if older_than is not None and type(older_than) is not int:
+            raise QueueError(f"the epoch {older_than!r} is not a whole number")
         with self._write() as db:
+            # A leased or started row stays unless an epoch is given and the row's is older or unset.
             kept = [r[0] for r in db.execute("SELECT c.call_id FROM calls c JOIN submissions s ON s.sub_id = c.sub_id "
                                              "WHERE c.engagement = ? AND c.state IN ('leased', 'started') "
-                                             "ORDER BY s.rowid, c.idx", (engagement,))]
-            done = db.execute(f"DELETE FROM calls WHERE engagement = ? AND state IN ({_marks(len(PURGED))})",
-                              (engagement, *PURGED))
+                                             "AND (? IS NULL OR c.epoch >= ?) ORDER BY s.rowid, c.idx",
+                                             (engagement, older_than, older_than))]
+            done = db.execute(f"DELETE FROM calls WHERE engagement = ? AND (state IN ({_marks(len(PURGED))}) OR "
+                              "(state IN ('leased', 'started') AND ? IS NOT NULL AND (epoch IS NULL OR epoch < ?)))",
+                              (engagement, *PURGED, older_than, older_than))
             db.execute("DELETE FROM submissions WHERE engagement = ? AND NOT EXISTS (SELECT 1 FROM calls c "
                        "WHERE c.sub_id = submissions.sub_id)", (engagement,))
             return done.rowcount, kept
