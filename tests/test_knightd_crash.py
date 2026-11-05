@@ -337,6 +337,39 @@ def test_a_recovered_admit_entry_counts_the_ranks_a_loop_submission_sent_and_adm
         assert "ranks_ignored" not in admits[mine.sub_id]
 
 
+def test_a_recovered_admit_entry_counts_the_ranks_of_a_loop_submission_an_older_knightd_queued_in_plaintext(signed):
+    """The test above sets the count on the submission and reads it back. Here a version 2 queue, as
+    an older knightd left it and written by hand as tests/test_knightd.py `older_queue` writes one, holds a loop
+    submission with no admit entry recorded and no count of its own, and its documents in plaintext with ranks 1, 0
+    and "2": the recovered entry counts the one rank admission reads, from the documents themselves."""
+    from test_queuestore import V2_COLUMNS, VERSION_2
+
+    path = queuestore.queue_path()
+    paths.private_dir(path.parent)
+    sub_id = secrets.token_hex(8)
+    raw = sqlite3.connect(path)
+    raw.execute("PRAGMA journal_mode = WAL")
+    with raw:
+        for sql in VERSION_2:
+            raw.execute(sql)
+        raw.execute("UPDATE meta SET value = '1' WHERE key = 'epoch'")
+        raw.execute("INSERT INTO submissions VALUES (?, ?, '[\"r1\"]', ?, ?, NULL, 1, 1, 'loop', ?, "
+                    "'2026-11-01T00:00:00+00:00', NULL)", (sub_id, ENG, str(signed[0]), str(signed[1]), "0" * 64))
+        for n, rank in enumerate((1, 0, "2")):
+            doc = json.dumps({**kf.calls(1)[0], "rank": rank}, sort_keys=True).encode()
+            raw.execute(f"INSERT INTO calls ({', '.join(V2_COLUMNS)}) VALUES ({', '.join('?' * len(V2_COLUMNS))})",
+                        (secrets.token_hex(16), sub_id, n, ENG, "r1", "scout", "nmap", None, doc, "queued",
+                         "behind_submission", None, 0, None, "2026-11-01T00:00:00+00:00", "P3", 300))
+    raw.close()
+    path.chmod(0o600)
+    with kf.running() as daemon:
+        assert daemon.commit.submission(sub_id).ranks_ignored == 0
+        (admit,) = sched("admit")
+        assert admit["data"]["sub_id"] == sub_id and admit["data"]["submitted_by"] == "loop"
+        assert (admit["data"]["ranks_ignored"], admit["data"]["recovered"]) == (1, True)
+        assert daemon.commit.submission(sub_id).admit_seq == admit["seq"]
+
+
 def test_a_chain_that_does_not_verify_keeps_its_engagement_paused_and_names_knight_audit_repair(monkeypatch, signed, capsys):
     monkeypatch.setattr(reconcile, "reconcile", lambda *a, **k: pytest.fail("reconcile ran on a chain that does not verify"))
     ids = admitted(signed, kf.calls(3))
