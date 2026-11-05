@@ -1552,3 +1552,27 @@ def test_the_inspect_file_holds_no_argument_of_the_command(tmp_path, monkeypatch
     assert "--format" in words and any("knight-canarybox:" in w for w in words)
     for word in words:
         assert word.encode() not in raw, word
+
+
+def _wrapper_stage_and_base(dockerfile: Path) -> tuple[str, str]:
+    """A Dockerfile's `wrapper` stage, from its FROM line to the blank line after it, and its last FROM line."""
+    text = dockerfile.read_text()
+    stages = re.findall(r"(?m)^FROM [^\n]* AS wrapper\n(?:[^\n]+\n)*", text)
+    assert len(stages) == 1, f"{dockerfile} has {len(stages)} wrapper stages"
+    return stages[0], re.findall(r"(?m)^FROM [^\n]*$", text)[-1]
+
+
+def test_the_wrapper_probe_builds_the_wrapper_as_nmap_and_naabu_do_and_the_raise_steps_name_it():
+    # tests/live/images/wrapper-probe/Dockerfile carries a copy of nmap's wrapper stage and of the
+    # Alpine base, which Dependabot does not watch, so the lab job proves the wrapper the images ship only while the
+    # copies match, and the raise steps in docs/tools/scout.md name the probe beside the two Dockerfiles.
+    probe = REPO / "tests" / "live" / "images" / "wrapper-probe" / "Dockerfile"
+    stage, base = _wrapper_stage_and_base(probe)
+    for folder in ("nmap", "naabu"):
+        assert (stage, base) == _wrapper_stage_and_base(REPO / folder / "Dockerfile"), f"the wrapper probe's builder or base differs from {folder}/Dockerfile's"
+    scout = (REPO / "docs" / "tools" / "scout.md").read_text()
+    builder = next(line for line in scout.splitlines() if line.startswith("- **The wrapper's Go builder.**"))
+    alpine = next(line for line in scout.splitlines() if line.startswith("- **Alpine packages.**"))
+    for bullet in (builder, alpine):
+        assert "`tests/live/images/wrapper-probe/Dockerfile`" in bullet, f"the raise step {bullet[:40]!r} does not name the wrapper probe's Dockerfile"
+    assert "the four `FROM` lines name one image" in builder
