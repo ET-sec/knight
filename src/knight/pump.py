@@ -4,16 +4,23 @@
 admit entry is in the chain and whose batch is not already running, the oldest first, as the bound below allows, and
 runs each on a thread of its own, so the submissions knightd has admitted run side by side.
 
-The pump runs at most `slots` batches of each class at once, `slots` being the scheduler's, which knightd reads once
-from knight.toml (sched.configured_slots). So a long queue of small submissions never has a batch, with its threads,
-under way for every one of them. A submission's class is the best class among its queued rows when it is taken up,
-so batches of a worse class never keep a call of a better one out of the scheduler, and P3 and P4 still share the
-slots (decide.py). A batch of a held engagement counts toward no bound, since it runs no call until continue, so a
-pause never keeps another engagement's submission waiting; once continue lets it go, more than `slots` batches of a
-class may run until enough of them end. A submission the bound keeps waiting is taken up on the pump's first poll
-after a batch of its class ends. When the process can start no thread for a batch (thread.start() raises
-RuntimeError at its thread limit), run/knightd.log names the submission, which stays queued, and the pump goes on and
-takes it up again on a later poll.
+The pump runs at most `slots` batches of each class at once that hold a slot or may take one, `slots` being the
+scheduler's, which knightd reads once from knight.toml (sched.configured_slots). A batch counts so while it starts up,
+before the scheduler holds its calls, and then while the scheduler runs one of its calls or would start one were a
+slot free (`_competing`, which asks decide() of the scheduler's snapshot). A batch whose calls all wait on their
+target's slot, on their submission's workers or on a hold, or that is parked beside a pausing batch, counts toward no
+class, so it never keeps another submission out of a slot it cannot use; while one of an engagement waits so, a
+submission of another engagement in its class is taken up before that engagement's next one. Whatever they wait on,
+at most `slots` times the four classes batches of engagements not held are under way at once, so a long queue of
+small submissions, one on a single busy target included, never has a batch, with its threads, under way for every
+one of them. A submission's class is the best class among its queued rows when it is taken up, so batches of a worse
+class never keep a call of a better one out of the scheduler, and P3 and P4 still share the slots (decide.py). A
+batch of a held engagement counts toward no bound, since it runs no call until continue, so a pause never keeps
+another engagement's submission waiting; once continue lets it go, more than `slots` batches of a class may run until
+enough of them end. A submission the bound keeps waiting is taken up on the pump's first poll after a batch of its
+class ends or stops competing. When the process can start no thread for a batch (thread.start() raises RuntimeError
+at its thread limit), run/knightd.log names the submission, which stays queued, and the pump goes on and takes it up
+again on a later poll.
 
 Every new row is admitted waiting
 `behind_submission` (queuestore.BEHIND_SUBMISSION); the pump clears that on a submission's rows as its thread hands
@@ -171,8 +178,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import (admission, approval, audit, authorize, batch, commitsvc, control, dispatch, failure, observe, osint,
-                    queuestore, records, run, sched, scope)
+from knight import (admission, approval, audit, authorize, batch, commitsvc, control, decide, dispatch, failure, observe,
+                    osint, queuestore, records, run, sched, scope)
 from knight.output import terminal as t
 from knight.queuestore import Row, Submission
 
@@ -232,6 +239,9 @@ class Pump:
         self._batches: dict[str, threading.Thread] = {}
         # The engagement and the class of each batch in `_batches`, which `next` counts against `slots`.
         self._kinds: dict[str, tuple[str, str]] = {}
+        # The class of each call a batch handed the scheduler, by submission, noted once `sched.add` holds them.
+        # `next` asks the scheduler which of them it still holds and whether any holds or may take a slot.
+        self._calls: dict[str, dict[str, str]] = {}
         # The best class of each submission waiting to be taken up, by submission, kept by the pump's thread alone.
         self._classes: dict[str, str] = {}
         self._lock = threading.Lock()
@@ -354,6 +364,7 @@ class Pump:
                     with self._lock:
                         self._batches.pop(sub.sub_id, None)
                         self._kinds.pop(sub.sub_id, None)
+                        self._calls.pop(sub.sub_id, None)
                     self._warn(f"submission {sub.sub_id} could not be taken up, as no thread could be started for "
                                f"its batch ({exc}); it stays queued and is taken up again")
                     self._stop.wait(POLL_SECONDS)
@@ -374,25 +385,53 @@ class Pump:
 
     def next(self) -> Submission | None:
         """The oldest submission with a queued row, an admit entry in the chain, an engagement not held and no batch
-        running, whose class has fewer than `slots` batches of engagements not held running now. A submission's class
-        is the best class among its queued rows."""
+        running, whose class has room (`_next`). A submission's class is the best class among its queued rows."""
         found = self._next()
         return None if found is None else found[0]
 
     def _next(self) -> tuple[Submission, str] | None:
         """`next`'s submission and the class it is counted in while its batch runs, or None. Asked by one thread at a
-        time, in knightd the pump's own, which is the only one that reads or writes `_classes`."""
+        time, in knightd the pump's own, which is the only one that reads or writes `_classes`.
+
+        At most `slots` times the number of classes batches of engagements not held run at once, whatever they wait
+        on, and a class has room while fewer than `slots` of its batches compete for a slot. A batch competes while it
+        starts up, before the scheduler holds its calls, and then while the scheduler runs one of its calls or would
+        start one were a slot free (`_competing`). A batch whose calls all wait on their target, on their
+        submission's workers or on a hold, or that is parked beside a pausing batch, takes no place, so it never keeps
+        another submission out of a slot it cannot use. While a batch of an engagement waits so, a submission of
+        another engagement in its class is taken up before that engagement's next one."""
         with self._lock:
             running = set(self._batches)
-            kinds = list(self._kinds.values())
-        # A batch of a held engagement runs no call until continue, so it takes the place of no other batch.
-        busy = Counter(klass for engagement, klass in kinds if not self.holds.held(engagement))
+            kinds = dict(self._kinds)
+            calls = {s: dict(c) for s, c in self._calls.items()}
+            pausing = set(self._pausing)
+        competing = self._competing(calls)
+        busy: Counter[str] = Counter()
+        # The (engagement, class) of each batch the scheduler holds that takes no place, its calls all waiting.
+        stalled: set[tuple[str, str]] = set()
+        live = 0
+        for sub_id, (engagement, klass) in kinds.items():
+            # A batch of a held engagement runs no call until continue, so it takes the place of no other batch.
+            if self.holds.held(engagement):
+                continue
+            live += 1
+            if (engagement, sub_id) not in pausing and any(e == engagement and s != sub_id for e, s in pausing):
+                # Parked beside a pausing batch: the scheduler starts nothing of it before that batch ends.
+                continue
+            if sub_id not in calls or sub_id in competing:
+                busy[klass] += 1
+            else:
+                stalled.add((engagement, klass))
         queued = self.commit.queued_submissions()
         # The scheduler places each submission by admission order, so one taken up again keeps its place.
         self.sched.seen(queued)
         waiting = set(queued)
         for sub_id in [s for s in self._classes if s not in waiting]:
             del self._classes[sub_id]
+        if live >= self.slots * len(queuestore.PRIORITY_CLASSES):
+            # Each batch holds threads of its own, so a long queue waiting on one target never starts one per row.
+            return None
+        later: tuple[Submission, str] | None = None
         for sub_id in queued:
             if sub_id in running:
                 continue
@@ -403,8 +442,26 @@ class Pump:
             klass = self._class_of(sub_id)
             if busy[klass] >= self.slots:
                 continue
+            if (sub.engagement, klass) in stalled:
+                # Its engagement already has a batch of the class waiting in the scheduler, which this one would
+                # likely join, so another engagement's submission goes first.
+                if later is None:
+                    later = (sub, klass)
+                continue
             return sub, klass
-        return None
+        return later
+
+    def _competing(self, calls: dict[str, dict[str, str]]) -> set[str]:
+        """The batches in `calls` that hold a slot or may take one: the scheduler runs one of their calls, or decide(),
+        asked of the scheduler's snapshot, starts one or defers it for `capacity` alone. The snapshot is read under
+        the scheduler's lock, which the pump's thread takes here beside no other lock."""
+        if not calls:
+            return set()
+        snapshot = self.sched.snapshot()
+        decision = decide.decide(snapshot, self.sched.clock())
+        open_calls = ({r.call_id for r in snapshot.running} | {s.call_id for s in decision.starts}
+                      | {d.call_id for d in decision.defers if d.reason == decide.CAPACITY})
+        return {sub_id for sub_id, ids in calls.items() if not open_calls.isdisjoint(ids)}
 
     def _class_of(self, sub_id: str) -> str:
         """The best class among the submission's queued rows, P1 first, read from the queue once while it waits to be
@@ -434,6 +491,7 @@ class Pump:
             with self._lock:
                 self._batches.pop(sub.sub_id, None)
                 self._kinds.pop(sub.sub_id, None)
+                self._calls.pop(sub.sub_id, None)
 
     def _setup(self, sub: Submission) -> tuple[dict[str, Any], dict[str, Any] | None, authorize.Prover] | None:
         """The verified scope, the batch approval and the prover for `sub`; None, holding its engagement, when one
@@ -562,6 +620,9 @@ class Pump:
         except sched.SchedError as exc:
             self._hold(sub, SETUP_FAILED, f"submission {sub.sub_id} cannot start: {exc}")
             return
+        # From here `next` counts this batch by what the scheduler holds of it, no longer as a batch starting up.
+        with self._lock:
+            self._calls[sub.sub_id] = {r.call_id: r.priority_class for r in rows}
 
         # Why this batch's own result paused its run, once the chain names the pause: the other batches of the
         # engagement wait from then on, and the engagement is held when this batch ends.

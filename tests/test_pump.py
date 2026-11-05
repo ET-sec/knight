@@ -3007,6 +3007,89 @@ def test_batches_of_a_held_engagement_keep_no_other_engagements_submission_waiti
     assert runner.next() == other
 
 
+# --- A batch counts toward the bound only while it holds or may take a slot ----------------------
+# Each failed before its change: a batch counted while it lived, whatever it waited on.
+
+
+def _scheduled(runner: pump.Pump, sub: queuestore.Submission, rows: list[tuple[str, str]]) -> list[str]:
+    """Note `sub` in `runner` as a batch it took up, then hand the scheduler one call of `sub` for each (target, class)
+    in `rows` and note them as `run_submission` notes a batch's calls once the scheduler holds them. Return the call
+    ids. The rows go to the scheduler alone, so each holds its document in plaintext, as the pump hands it."""
+    ids = [sub.sub_id[:8] + f"{n:024d}" for n in range(len(rows))]
+    built = [queuestore.Row(call_id=i, sub_id=sub.sub_id, idx=n, engagement=sub.engagement, run_id="r1", lane="scout",
+                            tool="nmap", rank=None, payload=json.dumps(_other(sub.engagement, target, n + 1)).encode(),
+                            priority_class=klass, cost=0)
+             for n, (i, (target, klass)) in enumerate(zip(ids, rows, strict=True))]
+    with runner._lock:
+        runner._batches[sub.sub_id] = threading.Thread()
+        runner._kinds[sub.sub_id] = (sub.engagement, min(klass for _, klass in rows))
+    runner.sched.add(sub, built)
+    with runner._lock:
+        vars(runner).setdefault("_calls", {})[sub.sub_id] = {r.call_id: r.priority_class for r in built}
+    return ids
+
+
+def test_batches_waiting_on_one_target_keep_no_other_engagements_submission_out_of_a_free_slot(monkeypatch, signed,
+                                                                                              tmp_path):
+    """Three one-call submissions of one engagement on one target with
+    `--per-target` 1, then one of another engagement on another target, under 2 slots. The first runs and the second
+    waits on the target in the scheduler; that wait takes no place, so the other engagement's submission is taken up
+    before the third and runs in the free slot while the first still holds the target. Before the change the two
+    batches filled the class's 2 places and it waited behind every call on the target, one at a time."""
+    kf.scheduler_slots(2)
+    starts = stub(monkeypatch, Gated(gated=("t.lab.test",)))
+    other = _signed_for(tmp_path / "other", "lab-002")
+    with kf.running() as daemon:
+        first = submitted(signed, [call("t.lab.test")], workers=1, per_target=1)["admitted"]
+        wait_for(lambda: starts.in_flight() == first, what="the first call to hold the target")
+        second = submitted(signed, [call("t.lab.test")], workers=1, per_target=1)["admitted"]
+        wait_for(deferred(second), seconds=10, what="the second submission to wait on the target")
+        third = submitted(signed, [call("t.lab.test")], workers=1, per_target=1)["admitted"]
+        found = kf.ask(kf.submit(other, [_other("lab-002", "u.lab.test", 1)], kf.operator_token(), workers=1))
+        assert found["refused"] == []
+        wait_for(lambda: daemon.commit.counts("lab-002")["done"] == 1, seconds=10,
+                 what="the other engagement's call to run in the free slot")
+        assert starts.in_flight() == first
+        starts.open()
+        wait_for(finished(daemon, 3), what="every call on the target")
+    assert starts.ids() == [*first, *found["admitted"], *second, *third]
+    assert starts.peak <= 2
+
+
+def test_a_batch_parked_beside_a_pausing_batch_keeps_no_other_engagements_submission_out(tmp_path):
+    """A batch parked beside one whose run is pausing starts nothing until that
+    batch ends, so it takes no place, and another engagement's submission is taken up beside it."""
+    base = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), admit_seq=1)
+    parked = dataclasses.replace(base, sub_id="k" * 32)
+    other = dataclasses.replace(base, sub_id="o" * 32, engagement="lab-002")
+    runner = pump.Pump(Admitted([other]), control.Holds(), sched.Scheduler(1))  # type: ignore[arg-type]
+    with runner._lock:
+        runner._pausing.add((ENG, "z" * 32))
+        runner._live[parked.sub_id] = ENG
+    runner.sync_held()
+    _scheduled(runner, parked, [("a.lab.test", "P3")])
+    assert runner.sched.snapshot().running == ()
+    assert runner.next() == other
+
+
+def test_batches_waiting_on_a_busy_target_are_taken_up_to_slots_times_the_classes_at_most(tmp_path):
+    """Under 2 slots, one batch runs on a target and six more wait on
+    it; those six take no place, so a submission is taken up into the free slot, and one of another engagement goes
+    before the older one of the engagement whose batches wait. Once the batches number the slots times the four
+    classes, none more is, so a long queue on one target never starts a batch, with its threads, for every row."""
+    base = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), admit_seq=1)
+    older = dataclasses.replace(base, sub_id="a" * 32)
+    other = dataclasses.replace(base, sub_id="o" * 32, engagement="lab-002")
+    runner = pump.Pump(Admitted([older, other]), control.Holds(), sched.Scheduler(2))  # type: ignore[arg-type]
+    for n in range(7):
+        _scheduled(runner, dataclasses.replace(base, sub_id=f"{n}" * 32), [("t.lab.test", "P3")])
+    assert len(runner.sched.snapshot().running) == 1
+    assert runner.next() == other
+    _scheduled(runner, dataclasses.replace(base, sub_id="7" * 32), [("t.lab.test", "P3")])
+    assert len(runner._batches) == runner.slots * len(queuestore.PRIORITY_CLASSES)
+    assert runner.next() is None
+
+
 # --- A pump that stops on an exception leaves a record for knight status -------------------------
 
 

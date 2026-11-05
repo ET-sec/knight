@@ -30,6 +30,7 @@ SCHEDULER_TESTS = {
     "test_pump.py": frozenset({
         "test_a_hold_the_scheduler_places_while_the_holds_are_read_is_not_undone_by_that_read",
         "test_the_pump_shows_the_scheduler_the_admission_order_of_the_queued_submissions",
+        "_scheduled",
     }),
 }
 
