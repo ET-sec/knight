@@ -5,6 +5,8 @@ The scan test needs Semgrep, found through KNIGHT_SEMGREP or on the path. It ski
 under CI, where the unit test shards install it from scripts/requirements-semgrep.txt.
 """
 
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -30,19 +32,26 @@ needs_semgrep = pytest.mark.skipif(SEMGREP is None and "CI" not in os.environ,
                                    reason="semgrep not installed; set KNIGHT_SEMGREP or put it on the path")
 
 
-# Each rule by id, with the `paths` it carries, word for word: an exclude, or a narrower include, would take files out of
-# one rule while the scan still passes, so a change to a rule's files moves this table in the same pull request.
-RULE_PATHS = {
-    "knight.subprocess-shell": None,
-    "knight.os-shell": None,
-    "knight.eval-exec": None,
-    "knight.unsafe-load": None,
-    "knight.archive-extract": None,
-    "knight.tls-unverified": {"include": ["/src/", "/scripts/"]},
-    "knight.tempfile-mktemp": None,
-    "knight.subprocess-timeout": {"include": ["/src/knight/"]},
-    "knight.no-container-logs": {"include": ["/src/knight/"]},
+# Each rule by id, in order, with the sha256 of everything it does: the canonical JSON (sorted keys) of the whole rule
+# but its message and metadata. A pattern-not-inside, a languages or paths edit or any other change to what a rule
+# matches moves its digest; `rule_digest` gives the new value.
+RULE_DIGESTS = {
+    "knight.subprocess-shell": "54627aff60b8276e2037a52bbe037b67895c9157369551bfbadd64e9c35c1d06",
+    "knight.os-shell": "e7e88013e138ce87a5f200734bcb508b9346082ab3b400147c42a8dea8ddcb82",
+    "knight.eval-exec": "5b3dfc4fe5cd69d2fff91837051468d6f15ebeb5e425f09d19d0a7bb2c82fad8",
+    "knight.unsafe-load": "aba3a7e50dddbc3f47e271c32ce3cc6a5dab0e2921745df5064060d6629b1a88",
+    "knight.archive-extract": "1f9478dde6f93a475d2755393f920a03ee3a7a876fcb7095b18ea443359d840f",
+    "knight.tls-unverified": "8f8f9f79ef7f81101ba59f21a47a637adb011a48ec89a5a00e30f4a8e2608c96",
+    "knight.tempfile-mktemp": "dc4886daa505393db8e648086d6993a91e36f0bd18cd1a6ec67fce58142bc918",
+    "knight.subprocess-timeout": "3183884e5ccf82398dc6dcb76e4bc14be573b07e1cf6c71c460f71f658886d3c",
+    "knight.no-container-logs": "226bd40b12a8da6ca4ca56a8dc5b5c19f05c554df043806c73cef57c13ed8652",
 }
+
+
+def rule_digest(rule: dict) -> str:
+    """The sha256 of the canonical JSON of `rule` without its message and metadata, which change no match."""
+    logic = {k: v for k, v in rule.items() if k not in ("message", "metadata")}
+    return hashlib.sha256(json.dumps(logic, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def rule_ids() -> list[str]:
@@ -73,12 +82,18 @@ def test_every_knight_semgrep_rule_has_a_planted_case():
         assert re.search(rf"#\s*ok:\s*{re.escape(rid)}\s*$", text, re.M), f"{rid} has no # ok: case"
 
 
-def test_each_rule_keeps_its_id_and_the_files_it_reads():
-    # Failed before its fix, in a copy whose eval-exec rule gained `paths: exclude: [src/]`: no test read a rule's
-    # paths, so the rule stopped reading src/ and every test passed.
+def test_each_rule_keeps_its_id_and_what_it_matches():
+    """Each rule's id, the count and the digest of its logic are pinned, so a change to what a rule matches is loud in
+    two places, the rule and RULE_DIGESTS, in the same pull request. Review is the control: a pull request can move
+    both, and the pin only makes sure the second place shows in the diff.
+
+    Failed before its fix, in a copy whose eval-exec rule gained a `pattern-not-inside: from __future__ import
+    annotations ...` that skips 87 of the 88 files in src/: the old pin read only each rule's paths, so every test
+    passed.
+    """
     rules = yaml.safe_load(RULES.read_text(encoding="utf-8"))["rules"]
-    assert [r["id"] for r in rules] == list(RULE_PATHS)
-    assert {r["id"]: r.get("paths") for r in rules} == RULE_PATHS
+    assert [r["id"] for r in rules] == list(RULE_DIGESTS) and len(rules) == 9
+    assert {r["id"]: rule_digest(r) for r in rules} == RULE_DIGESTS
 
 
 @needs_semgrep
