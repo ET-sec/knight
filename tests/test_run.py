@@ -6570,6 +6570,41 @@ def test_a_lab_name_lookup_checks_the_resolver_image_against_the_manifest(verifi
 
 
 @needs_opa
+def test_a_pinned_resolver_image_the_backend_gives_another_name_refuses_and_its_own_runs(verified, home, monkeypatch):
+    # A resolver profile that pins its image instead of naming a build folder is held to the
+    # image string the call's exec_sha256 holds: the backend naming another image refuses image moved, before any
+    # container, and naming that one runs. The bundled resolver, scout/nmap, is built (`build: nmap`), so no test
+    # reached this check before, and turning its `!=` into `==` passed every test; this closes the same gap on main.
+    real = binding._read_resolver
+    pinned = "registry.lab.test/knight-resolver@sha256:" + "c" * 64
+
+    def read_resolver(root):
+        prof, raw = real(root)
+        data = {key: value for key, value in prof.data.items() if key != "build"}
+        return profile.Profile({**data, "image": pinned}), raw
+
+    monkeypatch.setattr(binding, "_read_resolver", read_resolver)
+    fake = _naabu_on_fake(monkeypatch)
+    given = fake.image
+
+    def image(prof, engagement=None, *, bound=None):
+        found = given(prof, engagement, bound=bound)
+        return pinned.replace("c" * 64, "d" * 64) if found == pinned and moved_to else found
+
+    monkeypatch.setattr(fake, "image", image)
+    moved_to = True
+    moved = run.execute(dict(SCAN, tool="naabu", run_id="p1"), verified[0], verified[2])
+    assert moved.status == "refused" and moved.failure_class == failure.POLICY, (moved.status, moved.reasons)
+    (why,) = moved.reasons
+    assert "the resolver image" in why and pinned in why and "nothing was run" in why, why
+    assert fake.runs == [] and fake.events == [] and _claims() == []
+    moved_to = False
+    ran = run.execute(dict(SCAN, tool="naabu", run_id="p2"), verified[0], verified[2])
+    assert ran.status == "done", ran.reasons
+    assert json.loads(sealed.text(ran.record))["resolve_image"] == pinned
+
+
+@needs_opa
 def test_an_uninstalled_tool_refuses_as_operator_and_no_run_credential_counts_it(verified, home, docker):
     # Owner answers of 2026-11-03, third set: a third-party tool not installed is the operator's install state, never
     # the target's doing, so its refusal is class operator (decision 0039, note of 2026-11-03), which failure.counted
