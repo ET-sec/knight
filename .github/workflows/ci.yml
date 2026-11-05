@@ -8,10 +8,11 @@ name: ci
 # code with the base repository's token and secrets.
 on:
   pull_request:
-  push:
-    branches: [main]
+  # A merge to main starts no run. The daily run is the one that runs every unit shard on main, and it still
+  # catches tools past their review date and expired example and injection scopes. A run by hand starts one at once.
+  workflow_dispatch:
   schedule:
-    - cron: "17 9 * * 1" # weekly: catches tools past their review date and expired example and injection scopes
+    - cron: "17 9 * * *" # daily
 
 # Read-only by default. No job receives a write token or a secret.
 permissions:
@@ -661,9 +662,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      # The commit CI runs on, by SHA: on pull_request the merge commit under refs/pull/<n>/merge, on a push the
-      # pushed one. The repository is private, so the fetch needs the token; it goes on this one command line, never
-      # into git config or the clone, and nothing here traces commands. Once the repository is public the token goes.
+      # The commit CI runs on, by SHA: on pull_request the merge commit under refs/pull/<n>/merge, on the daily or a
+      # by-hand run main's head. The repository is private, so the fetch needs the token; it goes on this one command
+      # line, never into git config or the clone, and nothing here traces commands. Once the repository is public the
+      # token goes.
       - name: Fetch this commit with plain git, the token on the fetch command alone
         env:
           GH_TOKEN: ${{ github.token }}

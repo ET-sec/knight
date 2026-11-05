@@ -13,8 +13,8 @@ A workflow zizmor cannot parse is skipped with a warning, so --strict-collection
 No action runs before zizmor (M1, 2026-11-05): an action pinned to an impostor commit could plant a zizmor of its
 own, so the job fetches the commit with plain git, the token on that one command line, checks the runner's python3
 is the Python scripts/requirements.txt is hashed for, and installs zizmor by hash in a venv of it. The step tests run
-the fetch as CI does, for the merge commit a pull request runs on and for a push to main; the real proof is this pull
-request's own CI run.
+the fetch as CI does, for the merge commit a pull request runs on and for main's head in a daily or by-hand run; the
+real proof is this pull request's own CI run.
 """
 
 import argparse
@@ -322,10 +322,10 @@ def _run_step(script: str, cwd: Path, env: dict[str, str]) -> subprocess.Complet
                           capture_output=True, text=True, timeout=STEP_SECONDS, check=False)
 
 
-@pytest.mark.parametrize("event, sha", [("pull_request", "merge"), ("push", "main")])
+@pytest.mark.parametrize("event, sha", [("pull_request", "merge"), ("schedule", "main"), ("workflow_dispatch", "main")])
 def test_the_fetch_step_checks_out_the_commit_ci_runs_on(origin, event, sha):
-    # On pull_request GITHUB_SHA is the merge commit GitHub keeps under refs/pull/<n>/merge, on no branch; on a push to
-    # main it is the pushed commit. Either is fetched alone, by its SHA, and checked out detached.
+    # On pull_request GITHUB_SHA is the merge commit GitHub keeps under refs/pull/<n>/merge, on no branch; in the daily
+    # run and a run by hand it is main's head. Either is fetched alone, by its SHA, and checked out detached.
     job = yaml.safe_load((REPO / CI).read_text())["jobs"][AUDIT]
     step = job["steps"][0]
     want = origin[sha]

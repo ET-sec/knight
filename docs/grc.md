@@ -222,7 +222,7 @@ The "Supports" column uses NIST SP 800-53 Revision 5 control identifiers, sectio
 | Pinned dependencies and images by digest | A changed upstream package or image running in CI or the lab | CI Python tools by hash and the lab image by digest: built and tested. Knight package dependencies by hash in `requirements-dev.txt` and tool images by digest (`src/knight/profile.py` refuses an unpinned image): built. Node dependencies in CI and signature checks: Designed, no milestone set | `pip install --require-hashes` in CI; `test_compose_file_ships_with_the_repo` checks the digest | SR-3, SI-7 |
 | Gate test coverage floor and required checks on `main` | A pull request that weakens a rule or drops its test | Built and tested; locked tests and required reviewers Designed, M4 | `policy` job with `--coverage --threshold 100`; ruleset `protect-main` | CM-3, SA-11 |
 | Repository checks | Compliance claims, broken links, catalog errors, an example scope claiming a verified signature | Built and tested | `repo-checks` job ([scripts/check_repo.py](../scripts/check_repo.py)) | SA-11 |
-| Tool review cycle | A tool left in the catalog after it stops being maintained or its license changes | Built and tested | Weekly `repo-checks` run with `--strict-freshness` | SA-22 |
+| Tool review cycle | A tool left in the catalog after it stops being maintained or its license changes | Built and tested | Daily `repo-checks` run with `--strict-freshness` | SA-22 |
 | Hash-chained audit log | An audit entry altered, deleted, reordered or forged unnoticed | Built and tested; outside anchor Open | `test_an_edited_entry_breaks_the_chain`, `test_a_rehashed_forgery_still_breaks_the_link`, `test_concurrent_writers_never_fork_the_chain`; `knight audit verify` | AU-9, AU-12 |
 | Plans recorded in the audit chain and planned calls claimed once | A job run twice, from a stale plan, or in a form other than planned; a deleted plan hiding why a job ran | Built and tested | `tests/test_decision.py`; `knight audit decisions`, `knight audit attempts` | AU-3, AU-10, AU-12 |
 | Attack graph from chain-verified records only | A fact planted by editing a run record, or by a record the chain does not name; target text becoming a reference | Built and tested | `tests/test_graph.py` (record, chain entry, evidence and shape checks, canonical IDs, pinned hash), including a live lab scan in the `lab` job | SI-7, SI-10 |
@@ -297,7 +297,8 @@ The [templates index](../templates/README.md) gives their order of use and maps 
 | When | What is reviewed | Where |
 |------|------------------|-------|
 | Every pull request | The five<!--fact:required_checks--> required checks | [maintenance.md](maintenance.md), "What runs automatically" |
-| Weekly | Tools past their review date and example scopes whose window has ended fail the build; Dependabot proposes dependency updates | [maintenance.md](maintenance.md) |
+| Daily | Tools past their review date and example scopes whose window has ended fail the build | [maintenance.md](maintenance.md) |
+| Weekly | Dependabot proposes dependency updates | [maintenance.md](maintenance.md) |
 | At least every 180<!--fact:review_every_days--> days per tool | Is it maintained, still in use, superseded, or under changed license terms | [maintenance.md](maintenance.md), "Reviewing a tool" |
 | Every milestone close | Planned: a review of policy bypass, the evidence chain, documentation claims, an attack on Knight, a clean install and writing quality | [roadmap.md](roadmap.md), "Quality system" |
 | Every release, and after any change to the gate, harness, a lane or a deployment file | The security checklist | [security-checklist.md](security-checklist.md) |

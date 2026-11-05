@@ -21,7 +21,7 @@ every other workflow to the triggers `schedule` and `workflow_dispatch`, as
 .github/workflows/tool-freshness.yml has, apart from the one file
 .github/workflows/workflow-guard.yml, which GitHub runs from main on
 pull_request_target and scripts/check_repo.py holds byte for byte, and keep ci.yml's jobs from being
-switched on or off by the event that started the run, the weekly schedule
+switched on or off by the event that started the run, the daily schedule
 above all, whether an expression or a step's shell reads it, apart from the
 one freshness flag that `repo-checks` passes to scripts/check_repo.py. A job
 with a `strategy` matrix would add one check per entry under the same count,
@@ -330,9 +330,16 @@ def test_env_or_defaults_on_the_workflow_fail_the_check() -> None:
 
 def test_an_unquoted_on_key_is_read_as_the_triggers() -> None:
     assert workflows.triggers(workflows.load(NEGATIVE)) == {"pull_request", "schedule", "workflow_dispatch"}
-    assert workflows.triggers(workflows.load(CI)) == {"pull_request", "push", "schedule"}
+    assert workflows.triggers(workflows.load(CI)) == {"pull_request", "schedule", "workflow_dispatch"}
     assert workflows.triggers({"on": "push"}) == {"push"}
     assert workflows.triggers({True: ["push", "schedule"]}) == {"push", "schedule"}
+
+
+def test_ci_runs_on_pull_requests_once_a_day_and_by_hand_and_never_on_a_push() -> None:
+    # The Actions minutes trim (2026-11-05): a merge to main starts no run, so the daily schedule is the run that
+    # tests main, and a person can start one by hand. The trigger mapping is read as written, its values included.
+    on = workflows.load(CI)["on"]
+    assert on == {"pull_request": None, "workflow_dispatch": None, "schedule": [{"cron": "17 9 * * *"}]}
 
 
 def check_repo_module() -> ModuleType:

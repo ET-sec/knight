@@ -6,7 +6,7 @@ Acronyms used in this file: Domain Name System (DNS), DNS Security Extensions (D
 
 Status key:
 
-- **auto**: a test or CI check that exists today runs on every pull request, or on the weekly schedule where the row says so. The "How verified" column names it.
+- **auto**: a test or CI check that exists today runs on every pull request, or on the daily schedule where the row says so. The "How verified" column names it.
 - **manual**: a person reviews it each release.
 - **planned**: no check exists yet. The column names the milestone that adds it, or says none is set.
 
@@ -115,7 +115,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Node dependencies and the Knight package's own dependencies are pinned by version and hash | auto (Python) | CI installs `requirements-dev.txt`, which pins the package's dependencies by version and hash, with `--require-hashes`; `package-lock.json` records a hash per Node package, which no CI job checks yet |
 | Container images are pinned by digest and their signatures verified | auto (digest) | `test_unsafe_profiles_are_refused`: `src/knight/profile.py` refuses a profile image without a `sha256` digest, and build folders pin their base by digest; signature verification has no milestone set |
 | Releases are signed, with an SBOM and build provenance | planned | No milestone set ([team-mode.md](team-mode.md)) |
-| Every tool in the catalog has been reviewed within its review period | auto | Weekly scheduled `repo-checks` run with `--strict-freshness` |
+| Every tool in the catalog has been reviewed within its review period | auto | Daily scheduled `repo-checks` run with `--strict-freshness` |
 
 ## 8. Repository
 

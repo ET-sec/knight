@@ -2,7 +2,7 @@
 #
 # The policy gate reads lanes, risk class and status from this file, and
 # scripts/check_repo.py checks the fields, the lane names in docs/tools/README.md
-# and the review dates against it. A weekly CI run fails for any tool whose
+# and the review dates against it. The daily CI run fails for any tool whose
 # review date has passed. To swap a tool, change it here, add its profile and
 # policy test, and the rest follows. See docs/maintenance.md.
 #

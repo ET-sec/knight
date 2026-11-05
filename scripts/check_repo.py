@@ -1284,14 +1284,14 @@ AUDIT = "workflow-audit"
 #
 # No action runs before zizmor (M1, ruled 2026-11-05): an action pinned to an impostor commit runs before the audit
 # that would catch it and could put a zizmor of its own on the path. So the job fetches the commit CI runs on with
-# plain git, by its SHA (on pull_request the merge commit under refs/pull/<n>/merge, on a push the pushed commit),
-# depth 1, checked out detached; `:?` stops the step when GITHUB_SHA or GITHUB_REPOSITORY is unset or empty, since a
-# bare `+` refspec would fetch the remote's HEAD and audit main in place of the commit. The repository is private,
-# so the fetch needs the token; it goes only on that one command line as an http.extraheader, never into git config or
-# the clone, and no step traces its commands. Then the runner's own python3, on the named ubuntu-24.04 image, must be
-# the Python scripts/requirements.txt says it is hashed for, and zizmor is installed by hash into a venv of it.
-# GH_TOKEN is in the fetch and zizmor steps alone. Once the repository is public the fetch needs no token and loses it
-# (docs/security-checklist.md).
+# plain git, by its SHA (on pull_request the merge commit under refs/pull/<n>/merge, on the daily or a by-hand run
+# main's head), depth 1, checked out detached; `:?` stops the step when GITHUB_SHA or GITHUB_REPOSITORY is unset or
+# empty, since a bare `+` refspec would fetch the remote's HEAD and audit main in place of the commit. The repository
+# is private, so the fetch needs the token; it goes only on that one command line as an http.extraheader, never into
+# git config or the clone, and no step traces its commands. Then the runner's own python3, on the named ubuntu-24.04
+# image, must be the Python scripts/requirements.txt says it is hashed for, and zizmor is installed by hash into a
+# venv of it. GH_TOKEN is in the fetch and zizmor steps alone. Once the repository is public the fetch needs no token
+# and loses it (docs/security-checklist.md).
 #
 # zizmor reads a copy of .github without .github/workflows/workflow-guard.yml, removed by that exact name, and nothing
 # else (ruled 2026-11-05). zizmor's dangerous-triggers audit reports every pull_request_target workflow, and the guard
