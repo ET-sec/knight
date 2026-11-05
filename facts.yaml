@@ -404,6 +404,18 @@ facts:
     source: {yaml: profiles/scout/naabu.yaml, path: version}
     copies:
       - {file: naabu/go.mod, regex: 'github\.com/projectdiscovery/naabu/v2 v(\S+) '}
+  scout_nmap_member_mib:
+    # The cap of the one member nmap's profile declares, in mebibytes; the in-image wrapper kills the tool past it.
+    source: {yaml: profiles/scout/nmap.yaml, path: output.*.max_bytes, divide_by: 1048576}
+  scout_naabu_member_mib:
+    # The cap of the one member naabu's profile declares, in mebibytes.
+    source: {yaml: profiles/scout/naabu.yaml, path: output.*.max_bytes, divide_by: 1048576}
+  heartbeat_interval_seconds:
+    # How often the harness sends the in-image wrapper a heartbeat (wrapper/control holds it as HeartbeatIntervalMS).
+    source: {python: src/knight/wire.py, name: INTERVAL_SECONDS}
+  loss_window_seconds:
+    # How long the in-image wrapper waits for a heartbeat before it kills the tool (wrapper/control: LossWindowMS).
+    source: {python: src/knight/wire.py, name: LOSS_WINDOW_SECONDS}
   zap_addons:
     # The add-on files zap/harden.py keeps, each pinned by SHA-256.
     format: word

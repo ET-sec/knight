@@ -111,6 +111,10 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `ci_fail_on_default` | high | `src/knight/ci.py` `DEFAULT_FAIL_ON` |
 | `nmap_version` | 7.993 | `profiles/scout/nmap.yaml` `version` |
 | `naabu_version` | 2.7.0 | `profiles/scout/naabu.yaml` `version` |
+| `scout_nmap_member_mib` | 16 | `profiles/scout/nmap.yaml` `output.*.max_bytes` |
+| `scout_naabu_member_mib` | 1 | `profiles/scout/naabu.yaml` `output.*.max_bytes` |
+| `heartbeat_interval_seconds` | 1 | `src/knight/wire.py` `INTERVAL_SECONDS` |
+| `loss_window_seconds` | 10 | `src/knight/wire.py` `LOSS_WINDOW_SECONDS` |
 | `zap_addons` | eleven | `zap/harden.py` `ADDONS` |
 | `juice_shop_version` | 20.3.0 | `lab/compose.yaml` |
 | `opa_version` | 1.22.0 | `src/knight/opa.py` `VERSION` |
