@@ -13,8 +13,11 @@ every test. `monkeypatch.undo()` restores every patch the test's one
 monkeypatch made, tests/conftest.py's private home and anchor seams and the
 fixtures' patches with the test's own, so the code after it read the
 operator's ~/.knight and /etc/knight/anchor.toml (tests/test_report.py and
-tests/test_cli_knightd.py did). The check refuses `monkeypatch.undo` in every
-tracked Python file under tests/; a test scopes its own patches in
+tests/test_cli_knightd.py did). The check refuses, in every tracked Python
+file under tests/, an `undo` attribute on anything but a name that
+`with <x>.context() as <name>:` bound in the same function, and
+`getattr(<x>, "undo")`, so an alias, a helper's argument or the fixture
+fetched by name is refused too; a test scopes its own patches in
 `with monkeypatch.context() as m:` or sets a value back with setattr.
 """
 
@@ -24,9 +27,9 @@ from pathlib import Path
 import gitrepo
 
 REPO = Path(__file__).resolve().parents[1]
-UNDO = ("names monkeypatch.undo, which also undoes tests/conftest.py's private home and anchor seams and every"
-        " fixture's patches; scope the test's own patches in `with monkeypatch.context() as m:` or set each back"
-        " with monkeypatch.setattr")
+UNDO = ("names undo on an object no `with <x>.context() as <name>:` in the same function bound, and a test's monkeypatch"
+        " undone that way also undoes tests/conftest.py's private home and anchor seams and every fixture's patches;"
+        " scope the test's own patches in `with monkeypatch.context() as m:` or set each back with monkeypatch.setattr")
 WHY = "reads KNIGHT_HOME outside src/knight/paths.py; take the Knight home from paths.home so it is resolved in one place"
 
 
@@ -95,22 +98,55 @@ def test_monkeypatch_undo_under_tests_is_an_error(tmp_path):
         "def test_three(monkeypatch):\n"
         "    with monkeypatch.context() as m:\n"
         "        m.setattr(x, 'y', 1)\n"
+        "        m.undo()\n"
         "    m.undo()\n"
-        "    history.undo()\n"
         "    monkeypatch.setattr(x, 'y', 0)\n"
         '    text = "monkeypatch.undo()"\n'
+    )
+    # The same monkeypatch reached under another name: each is refused (lines 5, 9 to 12, 16, 17, 20, 24, 28).
+    aliases = (
+        "import pytest\n"
+        "\n"
+        "\n"
+        "def reset(mp):\n"
+        "    mp.undo()\n"
+        "\n"
+        "\n"
+        "def test_aliases(monkeypatch, request):\n"
+        '    getattr(monkeypatch, "undo")()\n'
+        "    pytest.MonkeyPatch.undo(monkeypatch)\n"
+        '    request.getfixturevalue("monkeypatch").undo()\n'
+        "    history.undo()\n"
+        "    with monkeypatch.context() as m, open(f) as n:\n"
+        "        def inner():\n"
+        "            pass\n"
+        "        n.undo()\n"
+        "        (lambda: m.undo())()\n"
+        "\n"
+        "    def nested():\n"
+        "        m.undo()\n"
+        "\n"
+        "\n"
+        "def test_other(monkeypatch):\n"
+        "    m.undo()\n"
+        "\n"
+        "\n"
+        "with pytest.MonkeyPatch.context() as m:\n"
+        "    m.undo()\n"
     )
     mod = load()
     gitrepo.init(tmp_path)
     files = {"tests/test_one.py": body, "tests/helpers/stand_in.py": body, "tests/test_fine.py": fine, "src/knight/stray.py": body,
-             "scripts/tool.py": body}
+             "scripts/tool.py": body, "tests/test_aliases.py": aliases}
     for name, text in {**files, "tests/test_untracked.py": body}.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(text)
     gitrepo.stage(tmp_path, *files)
     errors: list[str] = []
     mod.check_monkeypatch_undo(errors, mod.facts.Tree(tmp_path))
-    assert errors == [f"{name}:{line}: {UNDO}" for name in ("tests/helpers/stand_in.py", "tests/test_one.py") for line in (4, 11)]
+    assert errors == ([f"tests/helpers/stand_in.py:{line}: {UNDO}" for line in (4, 11)]
+                      + [f"tests/test_aliases.py:{line}: {UNDO}" for line in (5, 9, 10, 11, 12, 16, 17, 20, 24, 28)]
+                      + [f"tests/test_one.py:{line}: {UNDO}" for line in (4, 11)])
 
 
 def test_the_repository_never_undoes_a_tests_whole_monkeypatch():
