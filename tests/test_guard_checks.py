@@ -55,8 +55,9 @@ def _pull(number, base, state="open", head=HEAD):
 INTO_MAIN = [_pull(7, "main")]
 
 
-def _judge(gc, checks, runs, failing=False, pulls=None):
-    return gc.decide(checks, runs, REQUIRED, failing, own=GUARD_RUN, pulls=INTO_MAIN if pulls is None else pulls)
+def _judge(gc, checks, runs, failing=False, pulls=None, statuses=()):
+    return gc.decide(checks, runs, REQUIRED, failing, own=GUARD_RUN, pulls=INTO_MAIN if pulls is None else pulls,
+                     statuses=list(statuses))
 
 
 def _decide(gc, name, failing=False):
@@ -203,6 +204,9 @@ class _Api:
 
     def pulls(self):
         return self.pulled[min(self.calls, len(self.pulled)) - 1]
+
+    def statuses(self):
+        return []
 
 
 def _watch(gc, names, start=T0, failing=False, run_id=GUARD_RUN):
@@ -407,6 +411,8 @@ def _scripted(gc, script):
         checks, runs = _fixture(entry)
         if "/pulls?" in request.full_url:
             return _Response(_data(entry)["commit_pulls"])
+        if "/status?" in request.full_url:
+            return _Response({"state": "pending", "total_count": 0, "statuses": []})
         key, items = ("check_runs", checks) if "/check-runs" in request.full_url else ("workflow_runs", runs)
         return _Response({"total_count": len(items), key: items})
 
@@ -428,8 +434,9 @@ def _watch_api(gc, script, start=T0):
     return code, slept, said, clock[0]
 
 
-# The requests one look makes: one page each of the check runs, the workflow runs and the pull requests of the head.
-LOOK = 3
+# The requests one look makes: one page each of the check runs, the workflow runs, the pull requests of the head and
+# its commit statuses.
+LOOK = 4
 
 
 def _look(name):
@@ -614,7 +621,7 @@ def test_the_guards_own_run_is_its_own_whatever_pull_requests_it_lists(gc):
     runs = [dict(run, pull_requests=[]) if run["id"] == GUARD_RUN else run for run in runs]
     assert _judge(gc, checks, runs, pulls=[])[0] == "pass"
     # The same run, were it another guard run, would be a collider (still running, so waited for).
-    state, lines = gc.decide(checks, runs, REQUIRED, False, own=GUARD_RUN + 1, pulls=[])
+    state, lines = gc.decide(checks, runs, REQUIRED, False, own=GUARD_RUN + 1, pulls=[], statuses=[])
     assert state == "wait", lines
     assert any(line.startswith("check run 7010 workflow-guard comes from") for line in lines), lines
 
@@ -647,3 +654,59 @@ def test_an_answer_for_pull_requests_that_is_no_list_stops_the_look(gc):
 
     with pytest.raises(gc.GuardError, match="no list of pull requests"):
         gc.Api("ET-sec/knight", HEAD, "tok", opener=opener).pulls()
+
+
+# The ruleset takes a commit status of a required check's name as that check.
+
+
+def _status(id_, context, state="success"):
+    return {"id": id_, "context": context, "state": state, "description": None, "target_url": None,
+            "created_at": "2026-11-05T09:00:30Z"}
+
+
+@pytest.mark.parametrize("context, state", [("policy", "success"), ("Workflow-Guard", "pending"),
+                                            ("repo-checks", "failure")])
+def test_a_commit_status_of_a_required_name_is_a_collision(gc, context, state):
+    # A token or app with statuses write sets it through the API; it has no run to wait for, so the guard fails.
+    checks, runs = _fixture("others-done")
+    checks = [dict(c, status="completed") for c in checks]
+    state_, lines = _judge(gc, checks, runs, statuses=[_status(8001, "ci/other"), _status(8002, context, state)])
+    assert state_ == "fail", lines
+    assert lines == [f"commit status 8002 {context} is {state} on this commit; a required check comes only from a"
+                     " check run of its own workflow, and the ruleset takes a commit status of that name for it"]
+
+
+def test_a_commit_status_of_another_name_passes(gc):
+    assert _judge(gc, *_fixture("clean"), statuses=[_status(8001, "ci/other"), _status(8002, "policy-docs")])[0] == "pass"
+
+
+def test_a_colliding_status_does_not_end_the_wait_for_a_colliding_run(gc):
+    state, lines = _judge(gc, *_fixture("collider-running"), statuses=[_status(8002, "lab")])
+    assert state == "wait", lines
+    assert any(line.startswith("commit status 8002 lab is success") for line in lines), lines
+
+
+def test_the_commit_statuses_are_the_latest_of_each_context_every_page(gc):
+    statuses = [_status(8000 + n, f"ctx-{n}") for n in range(130)]
+    seen = []
+
+    def opener(request, timeout):
+        seen.append(request.full_url)
+        page = int(request.full_url.rsplit("page=", 1)[1])
+        return _Response({"state": "success", "total_count": 130, "statuses": statuses[(page - 1) * 100:page * 100]})
+
+    assert gc.Api("ET-sec/knight", HEAD, "tok", opener=opener).statuses() == statuses
+    assert seen[0] == f"https://api.github.com/repos/ET-sec/knight/commits/{HEAD}/status?per_page=100&page=1"
+    assert len(seen) == 2
+
+
+def test_a_watch_that_finds_a_colliding_status_fails(gc):
+    class Api(_Api):
+        def statuses(self):
+            return [_status(8002, "secrets")]
+
+    said: list[str] = []
+    code = gc.watch(Api(["clean"]), REQUIRED, GUARD_RUN, False, now=lambda: T0 + 600, sleep=lambda s: None,
+                    say=said.append)
+    assert code == 1
+    assert any(line.startswith("commit status 8002 secrets is success") for line in said), said

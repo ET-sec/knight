@@ -18,9 +18,12 @@ a run's pull requests in its pull_requests field, every base of which must be ma
 empty, and the run is judged by the open pull requests whose head is this commit (commits/{sha}/pulls,
 pull-requests: read): it stands only when there is one and each targets main. The guard's own run stands for its own
 check whatever it lists. An open pull request of the head commit into another branch fails the guard by itself. A
-check run of a suite with no workflow run on the commit comes from an app and collides too. On a collision the step waits until every colliding
-check and run has completed, so the guard's failure is the latest workflow-guard check, then fails. It waits for
-colliding runs alone, never for every run (ruled 2026-11-05, (i)). With no collision it passes, or fails at once when
+check run of a suite with no workflow run on the commit comes from an app and collides too. The ruleset also takes a
+commit status of a required check's name for that check, so a commit status on the head commit whose context is a
+required name collides as well (statuses: read). It has no run to wait for, so it fails the guard once no
+colliding run is still running. On a collision the step waits until every colliding check and run has completed, so
+the guard's failure is the latest workflow-guard check, then fails. It waits for colliding runs alone, never for every
+run (ruled 2026-11-05, (i)). With no collision it passes, or fails at once when
 an earlier step of the job failed (GUARD_STATUS is the job's status, and the step runs with if: !cancelled()). A
 look that fails while the step waits (a rate limit, a 5xx answer, a timeout) is said and tried again after the time the
 answer asks for, or POLL_SECONDS, so an error never ends the wait while a collider runs; the job's 360 minutes bound
@@ -52,7 +55,7 @@ GRACE_SECONDS = 120
 # How often it looks again while a colliding check or run has not completed. A look makes one request for each list it
 # reads, and the workflow's token shares the repository's 1000 requests an hour with every other job, so the wait may
 # spend at most 300 an hour (tests/test_guard_checks.py holds the bound).
-POLL_SECONDS = 45
+POLL_SECONDS = 60
 REQUEST_SECONDS = 30
 API = "https://api.github.com"
 PER_PAGE = 100
@@ -142,10 +145,10 @@ def _where(run: Mapping[str, Any]) -> str:
 
 
 def decide(checks: list[Mapping[str, Any]], runs: list[Mapping[str, Any]], required: set[str], failing: bool, *,
-           own: int, pulls: list[Mapping[str, Any]]) -> tuple[str, list[str]]:
+           own: int, pulls: list[Mapping[str, Any]], statuses: list[Mapping[str, Any]]) -> tuple[str, list[str]]:
     """"pass", "wait" or "fail", and the lines that say why, for one look at the head commit's check runs, workflow
-    runs and open pull requests (`pulls`, Api.pulls). `failing` is true when an earlier step of the guard's job failed;
-    `own` is the id of the guard's own run."""
+    runs, open pull requests (`pulls`, Api.pulls) and commit statuses (Api.statuses). `failing` is true when an
+    earlier step of the guard's job failed; `own` is the id of the guard's own run."""
     by_suite = {run.get("check_suite_id"): run for run in runs}
     into_main = bool(pulls) and all(_base(pull) == BASE for pull in pulls)
     lines: list[str] = []
@@ -172,6 +175,9 @@ def decide(checks: list[Mapping[str, Any]], runs: list[Mapping[str, Any]], requi
     lines += [f"pull request #{pull.get('number')} of this head commit targets {_base(pull)}, not {BASE}: GitHub runs"
               f" its workflows on this commit with {_base(pull)}'s files, which {BASE}'s rules never judged"
               for pull in pulls if _base(pull) != BASE]
+    lines += [f"commit status {status.get('id')} {status.get('context')} is {status.get('state')} on this commit; a"
+              " required check comes only from a check run of its own workflow, and the ruleset takes a commit status"
+              " of that name for it" for status in statuses if str(status.get("context", "")).casefold() in required]
     if waiting:
         return "wait", lines
     if failing:
@@ -180,8 +186,8 @@ def decide(checks: list[Mapping[str, Any]], runs: list[Mapping[str, Any]], requi
 
 
 class Api:
-    """GitHub's REST answers for one commit: its check runs, its workflow runs and its open pull requests, every
-    page."""
+    """GitHub's REST answers for one commit: its check runs, its workflow runs, its open pull requests and its commit
+    statuses, every page."""
 
     def __init__(self, repo: str, sha: str, token: str,
                  opener: Callable[..., Any] = urllib.request.urlopen) -> None:
@@ -225,6 +231,10 @@ class Api:
     def workflow_runs(self) -> list[dict[str, Any]]:
         return self._list(f"actions/runs?head_sha={self.sha}", "workflow_runs")
 
+    def statuses(self) -> list[dict[str, Any]]:
+        """The latest commit status of each context on this commit (the combined status)."""
+        return self._list(f"commits/{self.sha}/status", "statuses")
+
     def pulls(self) -> list[dict[str, Any]]:
         """The open pull requests whose head is this commit. GitHub's answer also holds closed ones and those that
         hold the commit below their head; neither runs a workflow on it now."""
@@ -266,12 +276,13 @@ def watch(api: Any, required: set[str], run_id: int, failing: bool, now: Callabl
             checks = api.check_runs()
             runs = api.workflow_runs()
             pulls = api.pulls()
+            statuses = api.statuses()
         except GuardError as exc:
             pause = _pause(exc, now())
             say(f"{exc}; the guard looks again in {pause:.0f} seconds")
             sleep(pause)
             continue
-        state, lines = decide(checks, runs, required, failing, own=run_id, pulls=pulls)
+        state, lines = decide(checks, runs, required, failing, own=run_id, pulls=pulls, statuses=statuses)
         for line in lines:
             say(line)
         if state != "wait":
