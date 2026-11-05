@@ -2862,6 +2862,22 @@ def test_a_member_cap_the_call_can_keep_is_not_cut_and_the_record_says_nothing_o
     assert "member_caps" not in sealed.body(result.record)
 
 
+@pytest.mark.parametrize(("cap", "cut"), [(CUT + 1, True), (CUT, False)], ids=["cut", "not-cut"])
+def test_a_cut_call_records_member_caps_and_an_uncut_call_does_not(verified, home, monkeypatch, cap, cut):
+    # A record holds member_caps only when the call's cap cut a member's, so an absent member_caps
+    # means each member ran under the cap its profile declares, as LIMITATIONS.md, the threat model's row B5 and
+    # decision 0041's note of 2026-11-05 say. One byte of cap is the whole difference between the two calls.
+    fake = _framed_nmap(monkeypatch, cap=cap)
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    _catalog_max_output_mb(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    body = sealed.body(result.record)
+    assert ("member_caps" in body) is cut
+    if cut:
+        assert body["member_caps"] == {"scan.xml": CUT}
+
+
 @pytest.mark.parametrize("over", [1, binding.MIB], ids=["one-byte-over", "far-over"])
 def test_a_scan_between_the_catalogs_cap_and_its_member_cap_fails_and_names_the_catalog_cap(verified, home, monkeypatch, over):
     # nmap's 16 MiB member under a 1 MiB catalog cap: a scan over the cut cap and under the profile's is killed by the

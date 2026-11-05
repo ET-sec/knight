@@ -177,28 +177,61 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
     gap, effect, closed = _row_with(rows, "slice 2.1's engagement key")
     assert "decision 0022" in effect and "stores nothing" in effect
     # The guard for a framed halt and the streamed store are built, so the row names neither as
-    # open; the capture that streams, and the wrapper, are pull request 3.
+    # open; the capture that streams is pull request 3b.
     assert "halted framed call keeps nothing" in effect and "as a stream" in effect
     assert "is the exception" not in effect and "as one blob" not in effect and "no member is sealed as it arrives" not in effect
-    assert "pull request 3" in closed and "pull request 2" not in closed
+    assert "still holds the whole stream in memory" in effect
+    assert "pull request 3b" in closed and "pull request 2" not in closed
     for _gap, row_effect, row_closed in rows:
         assert "until 2.1" not in row_effect + row_closed and "today's store" not in row_effect, _gap
+        # The capture holds the whole stream until pull request 3b, so no row says it streams.
+        assert not re.search(r"(?i)capture (that )?streams|streaming capture|capture hands", _gap + " " + row_effect), _gap
     # A bake fetches nothing, so its base must already be on the daemon.
     gap, effect, closed = _row_with(rows, "must already be on")
     for phrase in ("`images.bake`", "knight-re", "`RUN`", "`--pull=false`", "fetches nothing"):
         assert phrase in effect, f"the bake row does not say {phrase!r}"
-    assert "pull request 3" in closed and "pull request 2" not in closed
-    # The wrapper that kills a tool whose harness died is pull request 3 too.
+    assert "pull request 3b" in closed and "pull request 2" not in closed
+    # The in-image wrapper is built into nmap's and naabu's images only: their tools stop with
+    # the harness, and every other tool still outlives one.
     gap, effect, closed = _row_with(rows, "keeps running and keeps its one approved address")
-    assert "pull request 3" in closed and "wrapper" in closed
-    # Only nmap's and naabu's images emit frames until the wrapper lands in the others, which holds while only their
-    # profiles declare an output manifest.
-    gap, effect, closed = _row_with(rows, "until the wrapper lands")
-    assert "`output`" in effect and "`unwrapped`" in effect and "pull request 3" in closed and "pull request 2" not in closed
+    assert gap == "A tool other than nmap or naabu outlives a harness that died"
+    for phrase in ("`wire.LOSS_WINDOW_SECONDS`", "`container.WRAPPER_GRACE_SECONDS`", "nmap's lab name lookup"):
+        assert phrase in effect, f"the harness that died row does not say {phrase!r}"
+    assert "no image carries it" not in effect and "no control stream" not in effect and "pull request 3" not in closed
+    gap, effect, closed = _row_with(rows, "A slot whose kill no daemon confirmed stays held")
+    assert "no image carries it yet" not in effect and "`container.WRAPPER_GRACE_SECONDS`" in effect and "slice 3.6" not in closed
+    # Only nmap and naabu run under the wrapper, which holds while only their profiles declare an output manifest.
+    gap, effect, closed = _row_with(rows, "Only nmap and naabu run under the in-image wrapper")
+    for phrase in ("`output`", "`unwrapped`", "`image:`", "ZAP", "lab name lookup"):
+        assert phrase in effect, f"the wrapped tools row does not say {phrase!r}"
+    assert "until the wrapper lands" not in gap and "pull request" not in closed
     declaring = sorted(
         str(path.relative_to(ROOT)) for path in (ROOT / "profiles").rglob("*.yaml") if "output" in (yaml.safe_load(path.read_text()) or {})
     )
-    assert declaring == ["profiles/scout/naabu.yaml", "profiles/scout/nmap.yaml"], f"{declaring} declare output, so the row that says only nmap and naabu emit frames is stale"
+    assert declaring == ["profiles/scout/naabu.yaml", "profiles/scout/nmap.yaml"], f"{declaring} declare output, so the row that says only nmap and naabu run under the wrapper is stale"
+
+
+def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
+    """The wrapper shares its tool's user id, its heartbeat constants are fixed, a call's cap
+    cuts a member's cap, and a wrapper change means installing and scanning nmap and naabu again."""
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "The in-image wrapper shares its tool's user id")
+    for phrase in ("process 1", "65534", "`prctl(PR_SET_DUMPABLE, 0)`", "`/proc/1/mem`", "pipes of its own", "kernel flaw"):
+        assert phrase in effect, f"the user id row does not say {phrase!r}"
+    assert closed
+    gap, effect, closed = _row_with(rows, "The heartbeat and its loss window are fixed")
+    for phrase in ("`wire.INTERVAL_SECONDS`", "`wire.LOSS_WINDOW_SECONDS`", "`HeartbeatIntervalMS`", "`LossWindowMS`", "exit 137"):
+        assert phrase in effect, f"the heartbeat row does not say {phrase!r}"
+    gap, effect, closed = _row_with(rows, "A call's cap cuts a member's cap")
+    for phrase in ("`member_caps`", "`container.MIN_MEMBER`", "`wire.MAX_CAP`", "`max_output_mb`", "`tool_exit`", "memory limit"):
+        assert phrase in effect, f"the cut cap row does not say {phrase!r}"
+    # A record holds member_caps only when a cap was cut, and the docs say what its absence means.
+    assert "with no `member_caps` ran each member under the cap its profile declares" in effect
+    assert "pull request 3b" in closed
+    gap, effect, closed = _row_with(rows, "A change to the wrapper means installing and scanning nmap and naabu again")
+    for phrase in ("`wrapper/`", "`exec_sha256`", "`tool_not_installed`", "`knight tools install`", "`knight tools scan`", "waivers"):
+        assert phrase in effect, f"the reinstall row does not say {phrase!r}"
+    assert closed.startswith("By design")
 
 
 def test_decision_0039_notes_output_manifest_as_a_tool_failure() -> None:
@@ -246,6 +279,24 @@ def test_threat_model_names_frames_at_b5_and_the_evidence_store() -> None:
     # A halted framed call keeps nothing, and members are sealed as a stream.
     assert "as one blob" not in evidence[0] and "halted framed call keeps nothing" in evidence[0]
     assert "as a stream" in evidence[0]
+    # The in-image wrapper writes the frames for nmap and naabu, on pipes of its own.
+    assert "in-image wrapper" in evidence[0] and "nmap" in evidence[0] and "naabu" in evidence[0] and "pipes of its own" in evidence[0]
+    # A member cap the call cannot keep is cut to fit, and refused only under MIN_MEMBER or over wire.MAX_CAP.
+    assert "an output member cap over the call's own output cap" not in b5[0]
+    for phrase in ("`member_caps`", "`container.MIN_MEMBER`", "`wire.MAX_CAP`", "with no `member_caps` ran each member under the cap its profile declares"):
+        assert phrase in b5[0], f"row B5 does not say {phrase!r}"
+
+
+def test_decision_0041_notes_that_a_member_cap_the_call_cannot_keep_is_cut_to_fit() -> None:
+    """ADR 0041 carries a dated note on item 3, its body untouched, that a member cap over the
+    call's cap is cut to fit and refused only under MIN_MEMBER or over wire.MAX_CAP, and what an absent member_caps means."""
+    adr = (ROOT / "docs" / "decisions" / "0041-framed-output-sha256-inputs-and-bake.md").read_text()
+    assert "A call whose profile names a member cap over the call's cap, or whose largest stream is over it, fails before the tool starts" in adr
+    notes = [part for part in adr.split("\n## ")[1:] if part.startswith("Note, 2026-11-05:")]
+    assert len(notes) == 1, "ADR 0041 holds no one note of 2026-11-05"
+    for phrase in ("item 3", "`container.member_caps`", "`member_caps`", "`container.MIN_MEMBER`", "`wire.MAX_CAP`", "`run.check_output_manifest`",
+                   "with no `member_caps` ran each member under the cap its profile declares", "`tool_exit`", "body of item 3 is not changed"):
+        assert phrase in notes[0], f"ADR 0041's note of 2026-11-05 does not say {phrase!r}"
 
 
 def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_they_leave_open() -> None:
