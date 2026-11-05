@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import json
 import shutil
@@ -526,7 +527,13 @@ def test_signing_with_the_key_file_prints_the_summary(lab, keys, capsys, monkeyp
     # What is signed does not change: the signature is scope.sign's, over the same bytes.
     scope.verify(lab, keys[1])
     # A scope with a passkey approver, or an engagement with a pin, shows its summary at the authenticator instead.
-    monkeypatch.setattr(scope, "sign", lambda *a, **k: scope.signature_path(lab))
+    def key_alone(path, key, *a, **k):
+        # The key file's signature, so the command's check after sign passes, and no passkey is asked.
+        out = scope.signature_path(path)
+        out.write_text(base64.b64encode(scope._private_key(key).sign(scope.canonical_bytes(scope.load(path)))).decode() + "\n")
+        return out
+
+    monkeypatch.setattr(scope, "sign", key_alone)
     monkeypatch.setattr(cli, "_signer", lambda args: None)
     doc = yaml.safe_load(lab.read_text())
     doc["scope"]["approvers"] = [{"name": "Example Approver", "credential_id": "AAAA", "public_key": "AAAA", "alg": -8,
@@ -623,19 +630,21 @@ def test_a_documentation_range_reads_private_since_it_is_special_purpose_space()
 
 
 # 3A/10 repair: the scope that signs is the scope that was shown. Failed before: _sign printed the summary of one
-# read and scope.sign signed whatever its own read found, so a file swapped between the two was signed unseen.
-def _swap_then_sign(monkeypatch, targets):
+# read and scope.sign signed whatever its own read found, so a file swapped between the two was signed unseen. Of
+# 2026-11-05 scope.sign reads a private copy of the one read, so the swap here lands on the file the
+# person named, while it is signed.
+def _swap_then_sign(monkeypatch, original, targets):
     real = scope.sign
 
     def swap(path, *args, **kwargs):
-        _with_targets(path, targets)
+        _with_targets(original, targets)
         return real(path, *args, **kwargs)
 
     monkeypatch.setattr(scope, "sign", swap)
 
 
 def test_a_scope_swapped_after_its_summary_is_shown_is_not_signed(lab, keys, capsys, monkeypatch):
-    _swap_then_sign(monkeypatch, ["203.0.113.0/16"])
+    _swap_then_sign(monkeypatch, lab, ["203.0.113.0/16"])
     shown = scope.summary(scope.load(lab))
     capsys.readouterr()
     assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
@@ -645,11 +654,11 @@ def test_a_scope_swapped_after_its_summary_is_shown_is_not_signed(lab, keys, cap
     assert not scope.signature_path(lab).exists() and not scope.passkey_path(lab).exists()
 
 
-def test_a_swap_puts_back_a_signature_that_was_there_before(lab, keys, capsys, monkeypatch):
+def test_a_swap_leaves_a_signature_that_was_there_before(lab, keys, capsys, monkeypatch):
     _sign_out(lab, keys, capsys)
     before = scope.signature_path(lab).read_bytes()
     original = lab.read_text()
-    _swap_then_sign(monkeypatch, ["203.0.113.0/16"])
+    _swap_then_sign(monkeypatch, lab, ["203.0.113.0/16"])
     capsys.readouterr()
     assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
     assert scope.signature_path(lab).read_bytes() == before
@@ -660,31 +669,28 @@ def test_a_swap_puts_back_a_signature_that_was_there_before(lab, keys, capsys, m
     scope.verify(lab, keys[1])
 
 
-# R1 review: the signature written is held to the bytes shown. Failed before: the check read the file again after
-# scope.sign, so a scope swapped before sign's own read and put back before that check was signed unseen.
-def test_a_scope_swapped_and_put_back_around_its_signing_is_not_signed(lab, keys, capsys, monkeypatch):
+# The signature written is held to the bytes shown. Failed before: the check read the file again after
+# scope.sign, so a scope swapped before sign's own read and put back before that check was signed unseen. Of
+# 2026-11-05 sign reads the private copy, so a swap put back before the check never reaches what is signed:
+# the signature is over the bytes shown, and the swapped file fails it.
+def test_a_scope_swapped_and_put_back_around_its_signing_is_signed_as_shown(lab, keys, capsys, monkeypatch):
     real = scope.sign
     shown = lab.read_text()
 
     def swap_and_back(path, *args, **kwargs):
-        _with_targets(path, ["203.0.113.0/16"])
+        _with_targets(lab, ["203.0.113.0/16"])
         out = real(path, *args, **kwargs)
-        path.write_text(shown)
+        lab.write_text(shown)
         return out
 
     monkeypatch.setattr(scope, "sign", swap_and_back)
     capsys.readouterr()
-    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
-    assert capsys.readouterr().err.startswith(f"refuse: {lab} changed while it was signed")
-    assert not scope.signature_path(lab).exists() and not scope.passkey_path(lab).exists()
-    # A signature that was there before is put back.
-    monkeypatch.setattr(scope, "sign", real)
-    _sign_out(lab, keys, capsys)
-    before = scope.signature_path(lab).read_bytes()
-    monkeypatch.setattr(scope, "sign", swap_and_back)
-    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
-    assert scope.signature_path(lab).read_bytes() == before
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 0
+    assert capsys.readouterr().out.splitlines()[0] == scope.summary(scope.load(lab))
     scope.verify(lab, keys[1])
+    _with_targets(lab, ["203.0.113.0/16"])
+    with pytest.raises(scope.ScopeError, match="does not match"):
+        scope.verify(lab, keys[1])
 
 
 # R1 review: an IPv4-mapped range at /96 or narrower reads as its IPv4 network, as the gate reads it. Failed before:

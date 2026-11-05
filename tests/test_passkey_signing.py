@@ -1,11 +1,13 @@
 """Passkeys on scopes, approvals, batches and the run loop (decision 0013)."""
 
+import base64
 import json
 import shutil
 from pathlib import Path
 
 import pytest
 import yaml
+from cryptography.exceptions import InvalidSignature
 from opabin import needs_opa
 
 from knight import approval, audit, authenticator, batch, cli, decision, doctor, passkey, records, run, schema, scope
@@ -458,6 +460,102 @@ def test_scope_sign_from_the_command_line(tmp_path, keys, soft, capsys):
     assert "--change-approvers" in capsys.readouterr().err
     assert cli.main(["scope", "sign", str(plain), "--key", str(keys[0]), "--change-approvers"]) == 0
     assert "passkey signature in" in capsys.readouterr().out
+
+
+def _callback_statement_text() -> str:
+    """A scope file made of exactly a phone callback statement's seven keys, for an engagement with no passkey."""
+    from knight import callback
+
+    statement = {
+        "kind": callback.STATEMENT, "engagement": "probe-forge", "summary_sha256": "a" * 64, "letter_sha256": "b" * 64,
+        "authority_check": {"when": "2026-11-05T12:00:00Z", "channel": "voice", "outcome": "confirmed", "personal_sha256": "c" * 64},
+        "operator": "operator", "time": "2026-11-05T12:00:00Z",
+    }
+    assert set(statement) == callback.STATEMENT_KEYS
+    return yaml.safe_dump({"scope": statement})
+
+
+def _signed_over(path, public) -> bool:
+    """Whether the signature beside `path` verifies over the file's canonical bytes now."""
+    try:
+        scope._public_key(public).verify(base64.b64decode(scope.signature_path(path).read_text().strip()), scope.canonical_bytes(scope.load(path)))
+    except (OSError, InvalidSignature):
+        return False
+    return True
+
+
+# knight scope sign signs the bytes it checked. Failed before: the schema check read the
+# file once and scope.sign read it again, so on a scope listing a passkey for an engagement not pinned yet, a file
+# swapped in between for the seven-key callback statement was signed with the key alone and the command said signed.
+def test_scope_sign_never_signs_a_file_swapped_in_after_its_check(tmp_path, keys, soft, monkeypatch, capsys):
+    path = tmp_path / "scope.yaml"
+    shutil.copy(EXAMPLE, path)
+    scope.add_approver(path, soft.approver())
+    assert passkey.pinned("lab-001") is None
+    forged, real = _callback_statement_text(), cli._signer
+
+    def swap(args):
+        path.write_text(forged)
+        return real(args)
+
+    monkeypatch.setattr(cli, "_signer", swap)
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(path), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert "signed" not in out.out and out.err.startswith(f"refuse: {path} changed while it was signed")
+    assert not scope.signature_path(path).exists() and not scope.passkey_path(path).exists()
+    assert path.read_text() == forged and not _signed_over(path, keys[1])
+    # The pin sign wrote for the bytes it signed goes back to none, since no file holds them.
+    assert passkey.pinned("lab-001") is None
+
+
+# knight approver add signs the bytes it checked too. Failed before: it called scope.sign
+# with no schema check, which read the file again after add_approver wrote it, so the swapped statement was signed.
+def test_approver_add_never_signs_a_file_swapped_in_after_its_check(tmp_path, keys, soft, monkeypatch, capsys):
+    path = tmp_path / "scope.yaml"
+    shutil.copy(EXAMPLE, path)
+    scope.sign(path, keys[0])
+    before = path.read_text()
+    forged = _callback_statement_text()
+
+    def swap(method):
+        path.write_text(forged)
+        return soft.signer()
+
+    monkeypatch.setattr(authenticator, "signer", swap)
+    capsys.readouterr()
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "laptop", "--yes"]) == 2
+    assert capsys.readouterr().err.startswith(f"refuse: {path} changed while it was signed")
+    # The file goes back to what it was, and its old signature still matches it.
+    assert path.read_text() == before and not scope.passkey_path(path).exists()
+    assert passkey.pinned("lab-001") is None
+    scope.verify(path, keys[1])
+    assert not [e for e in audit.read("lab-001") if e["kind"] == "approver_added"]
+
+
+# A file swapped in before knight approver add reads it to sign must list the passkey it
+# just added. Failed before: a scope that lists no approver was signed with the key alone, and no passkey was asked.
+def test_approver_add_never_signs_a_file_without_the_passkey_it_added(tmp_path, keys, soft, monkeypatch, capsys):
+    path = tmp_path / "scope.yaml"
+    shutil.copy(EXAMPLE, path)
+    scope.sign(path, keys[0])
+    before = path.read_text()
+    real = scope.add_approver
+
+    def add_then_swap(scope_path, entry):
+        old = real(scope_path, entry)
+        scope_path.write_text(before)
+        return old
+
+    monkeypatch.setattr(scope, "add_approver", add_then_swap)
+    asked = []
+    monkeypatch.setattr(authenticator, "signer", lambda method: asked.append(method) or soft.signer())
+    capsys.readouterr()
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "laptop", "--yes"]) == 2
+    assert capsys.readouterr().err.startswith(f"refuse: {path} does not list the passkey laptop that was just added")
+    assert asked == [] and path.read_text() == before
+    scope.verify(path, keys[1])
+    assert passkey.pinned("lab-001") is None
 
 
 def file_call(path, keys):

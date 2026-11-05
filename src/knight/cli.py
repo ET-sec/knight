@@ -40,10 +40,12 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -241,60 +243,93 @@ def _signer(args: argparse.Namespace):
     return authenticator.signer(args.authenticator)
 
 
-def _sign(args: argparse.Namespace) -> int:
-    # With no passkey listed or pinned, no authenticator shows the summary, so it is printed here first, with a line
-    # for each address target. It asks nothing and leaves what is signed to scope.sign.
-    path = Path(args.scope)
-    doc = scope.load(path)
-    # A file the scope schema refuses is not signed, so the command never signs what verify would refuse, such as a
-    # file made of exactly a callback statement's seven keys, which the same key signs with no domain prefix
-    # (LIMITATIONS.md). scope.sign itself still signs what it is given. The canonical bytes come first, as in verify:
-    # a value that is not plain JSON, such as an unquoted date, is refused with their words, and the schema check
-    # never meets one.
+def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_approvers: bool,
+                  before: Callable[[dict[str, Any]], None] | None = None) -> Path:
+    """Sign the scope at `path` as one read of it found it, and write the signatures beside it only while it still holds that.
+
+    The file is read once into a copy in an owner-only temporary folder, and every step runs on the copy, which no
+    other process can swap: the canonical bytes, which refuse a value that is not plain JSON with verify's words; the
+    schema check, so the command never signs what verify would refuse, such as a file made of exactly a callback
+    statement's seven keys, which the same key signs with no domain prefix (LIMITATIONS.md); `before`, which may print
+    the summary or refuse; and scope.sign, which reads the copy again and is called as it is for any file. `signer` is
+    asked for the passkey signer only then. After sign returns, the file at `path` is read again: its canonical bytes
+    must be the ones checked, and the signature sign wrote must verify over them with the public half of `key`. Only
+    then are the copy's signature, and its passkey signature or the lack of one, written beside `path`, so a file
+    swapped at any point never gets a signature beside it, and a pin sign wrote for the copy goes back to what it was.
+    """
     from knight.schema import check_scope
 
-    checked = scope.canonical_bytes(doc)
-    problems = check_scope({"scope": scope.unverified(doc)})
-    if problems:
-        listed = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
-        raise scope.ScopeError(f"{path} does not match the scope schema: {listed}")
     try:
-        alone = not passkey.approvers(doc) and passkey.pinned(str(doc.get("engagement"))) is None
-    except passkey.PasskeyError:
-        alone = False  # scope.sign refuses an unreadable pin with its own message
-    shown = None
-    if alone:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise scope.ScopeError(f"cannot read scope {path}: {exc}") from exc
+    held = Path(tempfile.mkdtemp(prefix="knight-sign-"))
+    try:
+        copy = held / path.name
+        copy.write_bytes(raw)
         try:
-            lines = [scope.summary(doc), *scope.target_lines(doc)]
-            shown = checked
-        except (TypeError, AttributeError, ValueError, scope.ScopeError):
-            # A field the summary cannot read shows nothing, and scope.sign gets the file as it is. The schema check
-            # above refuses the malformed fields known, such as targets that are not a list.
-            shown = None
-        else:
-            print("\n".join(t(line) for line in lines))
-    # scope.sign reads the file again, so what it signed is held to what was shown: the signature it wrote must verify
-    # over the bytes shown, with the public half of the key that signed, and the file read once more after sign returns
-    # must still be them. A file swapped before sign's read and put back after it fails the first. On either, what sign
-    # wrote is undone, a file it made removed and a file it replaced put back.
-    written = (scope.signature_path(path), scope.passkey_path(path)) if shown is not None else ()
-    before = {p: p.read_bytes() if p.exists() else None for p in written}
-    out = scope.sign(path, Path(args.key), _signer(args), change_approvers=args.change_approvers)
-    if shown is not None:
+            doc = scope.load(copy)
+            checked = scope.canonical_bytes(doc)
+            problems = check_scope({"scope": scope.unverified(doc)})
+            if problems:
+                listed = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
+                raise scope.ScopeError(f"{copy} does not match the scope schema: {listed}")
+            if before is not None:
+                before(doc)
+            engagement = str(doc.get("engagement"))
+            try:
+                pin = passkey.pinned(engagement)
+            except passkey.PasskeyError:
+                pin = None  # scope.sign refuses an unreadable pin with its own message
+            scope.sign(copy, key, signer(), change_approvers=change_approvers)
+        except scope.ScopeError as exc:
+            # The words name the file the person gave, never the copy.
+            raise scope.ScopeError(str(exc).replace(str(copy), str(path))) from exc
         try:
-            same = scope.canonical_bytes(scope.load(path)) == shown
-            signature = base64.b64decode(scope.signature_path(path).read_text(encoding="ascii").strip(), validate=True)
-            scope._private_key(Path(args.key)).public_key().verify(signature, shown)
+            same = scope.canonical_bytes(scope.load(path)) == checked
+            signature = scope.signature_path(copy).read_bytes()
+            scope._private_key(key).public_key().verify(base64.b64decode(signature.strip(), validate=True), checked)
         except (scope.ScopeError, OSError, ValueError, InvalidSignature):
             same = False
         if not same:
-            for p, old in before.items():
-                if old is None:
-                    p.unlink(missing_ok=True)
-                else:
-                    p.write_bytes(old)
-            raise scope.ScopeError(f"{path} changed while it was signed, so what was signed may not be the scope shown above; "
-                                   "its signature is withdrawn, check the file and sign it again")
+            if passkey.pinned(engagement) != pin:
+                # The pin sign wrote names bytes no file holds now, so it goes back to what it was, a change the chain records.
+                passkey.write_pin(engagement, pin["approvers"] if pin is not None else [], pin["scope_sha256"] if pin is not None else "")
+            raise scope.ScopeError(f"{path} changed while it was signed, so what was signed is not the file there now; "
+                                   "no signature was written beside it, check the file and sign it again")
+        out = scope.signature_path(path)
+        out.write_bytes(signature)
+        made, extra = scope.passkey_path(copy), scope.passkey_path(path)
+        if made.exists():
+            extra.write_bytes(made.read_bytes())
+        else:
+            extra.unlink(missing_ok=True)
+        return out
+    finally:
+        shutil.rmtree(held, ignore_errors=True)
+
+
+def _sign(args: argparse.Namespace) -> int:
+    # With no passkey listed or pinned, no authenticator shows the summary, so it is printed here first, with a line
+    # for each address target. It asks nothing; _sign_checked signs the bytes it was printed from.
+    path = Path(args.scope)
+
+    def show(doc: dict[str, Any]) -> None:
+        try:
+            alone = not passkey.approvers(doc) and passkey.pinned(str(doc.get("engagement"))) is None
+        except passkey.PasskeyError:
+            return  # scope.sign refuses an unreadable pin with its own message
+        if not alone:
+            return
+        try:
+            lines = [scope.summary(doc), *scope.target_lines(doc)]
+        except (TypeError, AttributeError, ValueError):
+            # A field the summary cannot read shows nothing. The schema check before this refuses every malformed
+            # field known, such as targets that are not a list, so this guards a field the schema lets through later.
+            return
+        print("\n".join(t(line) for line in lines))
+
+    out = _sign_checked(path, Path(args.key), lambda: _signer(args), args.change_approvers, show)
     extra = scope.passkey_path(path)
     print(f"signed {args.scope}; signature in {out}" + (f", passkey signature in {extra}" if extra.exists() else ""))
     return 0
@@ -369,8 +404,15 @@ def _approver_add(args: argparse.Namespace) -> int:
             f"knight scope sign {path} --key {args.key}{change}"
         )
         return 0
+    def lists_it(signed: dict[str, Any]) -> None:
+        # The file read to sign must be the one add_approver wrote, so the passkey just added is asked to sign it.
+        if not any(isinstance(a, dict) and a.get("credential_id") == entry["credential_id"] for a in passkey.approvers(signed)):
+            raise scope.ScopeError(f"{path} does not list the passkey {t(args.name)} that was just added, so it changed "
+                                   "after the passkey was added; check the file and add the passkey again")
+
     try:
-        scope.sign(path, Path(args.key), authenticator.signer(args.authenticator), change_approvers=True)
+        # Signed as knight scope sign signs, from one read of the file (_sign_checked).
+        _sign_checked(path, Path(args.key), lambda: authenticator.signer(args.authenticator), True, lists_it)
     except BaseException:
         # Nothing half done, even on Ctrl-C: the file goes back to what it was, and the old signature still matches it.
         path.write_text(old, encoding="utf-8")
