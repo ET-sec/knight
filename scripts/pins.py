@@ -44,6 +44,7 @@ import shlex
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Protocol
 
 import yaml
 
@@ -145,18 +146,45 @@ def image_pin(name: str, file: str, line: int, ref: str) -> Pin:
     return pin
 
 
+class Source(Protocol):
+    """The files a pin is read from: the names taken as tracked, and where each one lies."""
+
+    def names(self) -> tuple[str, ...]: ...
+
+    def path(self, name: str) -> Path: ...
+
+
+class Repo:
+    """The files git tracks under a repository's root (scripts/tracked.py), listed again on each call."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+
+    def names(self) -> tuple[str, ...]:
+        return tracked.files(self.root)
+
+    def path(self, name: str) -> Path:
+        return self.root / name
+
+
+def source(root: Path | Source) -> Source:
+    """A repository root as the files git tracks there; anything else with names and path, such as scripts/facts.py
+    Tree, the folder scripts/audit_workflows.py reads a pull request's files from, as it is."""
+    return Repo(root) if isinstance(root, (str, os.PathLike)) else root
+
+
 def _skipped(folder: str) -> bool:
     return folder in SKIP_DIRS or folder.startswith(".venv") or (folder.startswith(".") and folder != ".github")
 
 
-def _files(root: Path, match) -> list[Path]:
-    """The tracked files under `root` whose name `match` accepts, outside the skipped folders."""
+def _files(src: Source, match) -> list[str]:
+    """The names in `src` whose file name `match` accepts, outside the skipped folders, in path order."""
     found = []
-    for name in tracked.files(root):
+    for name in src.names():
         parts = PurePosixPath(name).parts
         if match(parts[-1]) and not any(_skipped(f) for f in parts[:-1]):
-            found.append(root / name)
-    return sorted(found)
+            found.append(name)
+    return sorted(found, key=PurePosixPath)
 
 
 def _line_of(text: str, needle: str, after: int = 0) -> int:
@@ -167,16 +195,16 @@ def _line_of(text: str, needle: str, after: int = 0) -> int:
     return max(after, 1)
 
 
-def profile_pins(root: Path) -> list[Pin]:
+def profile_pins(root: Path | Source) -> list[Pin]:
+    src = source(root)
     pins = []
-    for path in [root / n for n in tracked.matching(root, "profiles/*/*.yaml")]:
-        text = path.read_text(encoding="utf-8")
+    for rel in tracked.match(src.names(), "profiles/*/*.yaml"):
+        text = src.path(rel).read_text(encoding="utf-8")
         doc = yaml.safe_load(text) or {}
         if not isinstance(doc, dict) or "image" not in doc:
             continue
         ref = str(doc["image"])
-        rel = str(path.relative_to(root))
-        pins.append(image_pin(str(doc.get("tool") or path.stem), rel, _line_of(text, ref), ref))
+        pins.append(image_pin(str(doc.get("tool") or PurePosixPath(rel).stem), rel, _line_of(text, ref), ref))
     return pins
 
 
@@ -202,9 +230,9 @@ def is_build_file(name: str) -> bool:
     return any(name == b or name.startswith(b + ".") or name.endswith("." + b) for b in ("Dockerfile", "Containerfile"))
 
 
-def build_files(root: Path = ROOT) -> list[tuple[str, str]]:
+def build_files(root: Path | Source = ROOT) -> list[tuple[str, str]]:
     """(folder, file) for every Dockerfile and Containerfile, both from the repository root."""
-    return [(str(p.parent.relative_to(root)) or ".", str(p.relative_to(root))) for p in _files(root, is_build_file)]
+    return [(str(PurePosixPath(n).parent), n) for n in _files(source(root), is_build_file)]
 
 
 def _arg_defaults(words: list[str], args: dict[str, str | None], inherit: dict[str, str | None]) -> None:
@@ -240,13 +268,14 @@ def _from_option(words: list[str]) -> list[str]:
     return out
 
 
-def dockerfile_pins(root: Path) -> list[Pin]:
+def dockerfile_pins(root: Path | Source) -> list[Pin]:
+    src = source(root)
     pins = []
-    for folder, rel in build_files(root):
+    for folder, rel in build_files(src):
         stages: set[str] = set()
         global_args: dict[str, str | None] = {}  # declared before the first FROM: the only ones FROM can use
         stage_args: dict[str, str | None] | None = None  # None until the first FROM
-        for n, inst in _instructions((root / rel).read_text(encoding="utf-8")):
+        for n, inst in _instructions(src.path(rel).read_text(encoding="utf-8")):
             words = inst.split()
             if not words:
                 continue
@@ -277,12 +306,12 @@ def dockerfile_pins(root: Path) -> list[Pin]:
     return pins
 
 
-def compose_pins(root: Path) -> list[Pin]:
+def compose_pins(root: Path | Source) -> list[Pin]:
+    src = source(root)
     pins = []
-    for path in _files(root, lambda n: bool(COMPOSE_NAME.match(n))):
-        text = path.read_text(encoding="utf-8")
+    for rel in _files(src, lambda n: bool(COMPOSE_NAME.match(n))):
+        text = src.path(rel).read_text(encoding="utf-8")
         doc = yaml.safe_load(text) or {}
-        rel = str(path.relative_to(root))
         for service, spec in (doc.get("services") or {}).items():
             if not isinstance(spec, dict) or "image" not in spec:
                 continue
@@ -405,12 +434,12 @@ def download_pins(rel: str, text: str, at: int, run: str, env: dict) -> tuple[li
     return pins, at
 
 
-def workflow_pins(root: Path) -> list[Pin]:
+def workflow_pins(root: Path | Source) -> list[Pin]:
+    src = source(root)
     pins = []
-    for path in [root / n for n in tracked.matching(root, ".github/workflows/*.y*ml")]:
-        text = path.read_text(encoding="utf-8")
+    for rel in tracked.match(src.names(), ".github/workflows/*.y*ml"):
+        text = src.path(rel).read_text(encoding="utf-8")
         doc = yaml.safe_load(text) or {}
-        rel = str(path.relative_to(root))
         at = 0  # jobs and steps come in file order, so each one is found below the one before
         for job_id, job in (doc.get("jobs") or {}).items():
             job = job or {}
@@ -534,14 +563,14 @@ def _unhashed(path: Path) -> tuple[int, str] | None:
     return None
 
 
-def _pip_install(root: Path, rel: str, line: int, command: str, args: list[str], locate) -> PipInstall:
+def _pip_install(src: Source, rel: str, line: int, command: str, args: list[str], locate) -> PipInstall:
     """`locate(FILE)` gives the tracked path FILE is read from, or the reason there is none."""
     reqs = _requirement_files(args)
     found = PipInstall(rel, line, command, reqs)
     if "--require-hashes" not in args or not reqs:
         found.problem = NO_HASHES
         return found
-    tracked_files = set(tracked.files(root))
+    tracked_files = set(src.names())
     for req in reqs:
         if "$" in req:
             found.problem = f"reads {req}, set by a variable, so nothing can check its hashes"
@@ -553,7 +582,7 @@ def _pip_install(root: Path, rel: str, line: int, command: str, args: list[str],
         if where not in tracked_files:
             found.problem = f"reads {req}, which git does not track, so nothing can check its hashes"
             return found
-        bad = _unhashed(root / where)
+        bad = _unhashed(src.path(where))
         if bad:
             found.problem = f"reads {req}, whose line {bad[0]} ({bad[1]}) has no --hash=sha256:"
             return found
@@ -597,13 +626,13 @@ def _copied_from(rel: str, folder: str, insts: list[tuple[int, str]], dest: str,
     return placed.get(posixpath.normpath(posixpath.join(workdir, dest)), f"!which no COPY in {rel} puts there")
 
 
-def pip_installs(root: Path = ROOT) -> list[PipInstall]:
+def pip_installs(root: Path | Source = ROOT) -> list[PipInstall]:
     """Every pip install in a workflow run and a Dockerfile RUN, with why it is not a hashed install."""
+    src = source(root)
     out = []
-    for path in [root / n for n in tracked.matching(root, ".github/workflows/*.y*ml")]:
-        text = path.read_text(encoding="utf-8")
+    for rel in tracked.match(src.names(), ".github/workflows/*.y*ml"):
+        text = src.path(rel).read_text(encoding="utf-8")
         doc = yaml.safe_load(text) or {}
-        rel = str(path.relative_to(root))
         at = 0
         for job in (doc.get("jobs") or {}).values():
             job = job or {}
@@ -616,10 +645,10 @@ def pip_installs(root: Path = ROOT) -> list[PipInstall]:
                         if args is None:
                             continue
                         at = _line_of(text, needle, at)
-                        out.append(_pip_install(root, rel, at, command, args,
+                        out.append(_pip_install(src, rel, at, command, args,
                                                 lambda req, wd=wd: _normal(os.path.join(wd, req))))
-    for folder, rel in build_files(root):
-        insts = list(_instructions((root / rel).read_text(encoding="utf-8")))
+    for folder, rel in build_files(src):
+        insts = list(_instructions(src.path(rel).read_text(encoding="utf-8")))
         for n, inst in insts:
             words = inst.split(None, 1)
             if len(words) < 2 or words[0].upper() != "RUN":
@@ -628,7 +657,7 @@ def pip_installs(root: Path = ROOT) -> list[PipInstall]:
                 for argv in _commands(_words(command)):
                     args = _pip_args(argv)
                     if args is not None:
-                        out.append(_pip_install(root, rel, n, command, args,
+                        out.append(_pip_install(src, rel, n, command, args,
                                                 lambda req, rel=rel, folder=folder, insts=insts, n=n: _copied_from(rel, folder, insts, req, n)))
     return out
 
@@ -702,15 +731,16 @@ def _apk_added(words: list[str]) -> list[str]:
     return out
 
 
-def apk_pins(root: Path = ROOT) -> list[ApkPin]:
+def apk_pins(root: Path | Source = ROOT) -> list[ApkPin]:
     """Every package an apk add in a Dockerfile RUN installs, with its revision and the Alpine branch it comes from."""
+    src = source(root)
     out = []
-    for _, rel in build_files(root):
+    for _, rel in build_files(src):
         global_args: dict[str, str | None] = {}
         stage_args: dict[str, str | None] | None = None
         stages: dict[str, str] = {}  # stage name or number to its Alpine branch
         branch, count = "", 0
-        for n, inst in _instructions((root / rel).read_text(encoding="utf-8")):
+        for n, inst in _instructions(src.path(rel).read_text(encoding="utf-8")):
             words = inst.split()
             verb = words[0].upper() if words else ""
             if verb == "ARG":
@@ -740,9 +770,10 @@ def apk_pins(root: Path = ROOT) -> list[ApkPin]:
     return out
 
 
-def discover(root: Path = ROOT) -> list[Pin]:
-    """Every pin in the tree, one entry per place it is written."""
-    return profile_pins(root) + dockerfile_pins(root) + compose_pins(root) + workflow_pins(root)
+def discover(root: Path | Source = ROOT) -> list[Pin]:
+    """Every pin in the tree, one entry per place it is written. `root` is a repository root, or a Source."""
+    src = source(root)
+    return profile_pins(src) + dockerfile_pins(src) + compose_pins(src) + workflow_pins(src)
 
 
 def grouped(pins: list[Pin]) -> list[Pin]:
@@ -765,10 +796,11 @@ def unpinned(pins: list[Pin]) -> list[Pin]:
     return [p for p in pins if not p.pinned]
 
 
-def dependabot_gaps(root: Path = ROOT) -> list[str]:
+def dependabot_gaps(root: Path | Source = ROOT) -> list[str]:
     """Each build folder that the docker entry of .github/dependabot.yml does not list."""
-    path = root / ".github" / "dependabot.yml"
-    builds = build_files(root)
+    src = source(root)
+    path = src.path(".github/dependabot.yml")
+    builds = build_files(src)
     if not path.is_file():
         return [".github/dependabot.yml: missing, so no build folder gets base image bumps"] if builds else []
     doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}

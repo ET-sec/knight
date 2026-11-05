@@ -14,12 +14,18 @@ the repository's own .github, called here as they are, so they have one source:
 - check_semgrepignore: no .semgrepignore file is kept;
 - scripts/facts.py other_workflow_errors: no other workflow takes a required check's name, writes checks or
   statuses, or leaves its permissions unset;
-- check_workflows: every action is pinned to a commit.
+- check_workflows: every action is pinned to a commit;
+- check_lab_list: the lab job's live test step names every test module with a KNIGHT_LAB_TESTS marker, and no other;
+- check_test_hooks: no Python file under tests/ or src/ defines a pytest hook that can rewrite a test's result;
+- check_opa_versions: every setup-opa step installs the OPA version src/knight/opa.py pins;
+- check_pins: every image and release binary a workflow, profile, Dockerfile or compose file names is pinned, every
+  pip install is hashed, and Dependabot watches every build folder (scripts/pins.py).
 
 The folder is read as data: nothing in it is run, imported or sourced, and a symbolic link in it stops the audit. A
-rule that reads a file outside .github, the tracked test modules for the shard lists and scripts/ci-floor.toml for
-the floor, reads it from --repo-root, a git repository, as git tracks it there, else from this repository. Exit code
-is non-zero on any finding.
+rule that reads a file outside .github (the test modules, their live markers and hooks, scripts/ci-floor.toml,
+src/knight/opa.py, the requirement files a pip install reads, the profiles and the build files) reads it from
+--repo-root, a git repository, as git tracks it there, else from this repository. Exit code is non-zero on any
+finding.
 """
 from __future__ import annotations
 
@@ -40,9 +46,13 @@ def audit(github: Path, repo_root: Path | None = None) -> list[str]:
     names = tree.names()  # a symbolic link in the folder, or a root git cannot list, stops the audit here
     errors: list[str] = []
     check_repo.check_workflows(errors, tree)
+    check_repo.check_lab_list(errors, tree)
     check_repo.check_shards(errors, tree)
+    check_repo.check_test_hooks(errors, tree)
     check_repo.check_workflow_audit(errors, tree)
     check_repo.check_semgrepignore(errors, tree)
+    check_repo.check_opa_versions(errors, tree)
+    check_repo.check_pins(errors, tree)
     if check_repo.CI in names:
         try:
             ci = facts.load_yaml(tree.read(check_repo.CI), check_repo.CI)

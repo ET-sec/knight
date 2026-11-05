@@ -1028,9 +1028,10 @@ def check_files(errors: list[str], at: str, files: object) -> str | None:
     return kind
 
 
-# The workflow rules below (check_workflows, check_shards, check_workflow_audit, check_semgrepignore) read the files of
-# `tree`, by default this repository. scripts/audit_workflows.py calls the same functions on a .github folder kept
-# apart, such as a pull request's, so the rules have one source.
+# The workflow rules below (check_workflows, check_lab_list, check_shards, check_workflow_audit, check_test_hooks,
+# check_semgrepignore, check_opa_versions and check_pins) read the files of `tree`, by default this repository.
+# scripts/audit_workflows.py calls the same functions on a tree kept apart, such as a pull request's, so the rules
+# have one source.
 
 
 def check_workflows(errors: list[str], tree: facts.Tree | None = None) -> None:
@@ -1050,17 +1051,18 @@ def check_workflows(errors: list[str], tree: facts.Tree | None = None) -> None:
 CI = ".github/workflows/ci.yml"
 
 
-def check_lab_list(errors: list[str]) -> None:
+def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
     """The CI lab job's live test step names every tracked test module with a KNIGHT_LAB_TESTS marker, and no other.
 
     A live module left off the list never runs in CI, so its tests would pass review without ever reaching the lab.
     """
-    names = tracked.files(ROOT)
+    source = tree or facts.Tree(ROOT)
+    names = source.names()
     if CI not in names:
         errors.append(f"{CI}: missing or not tracked; its lab job runs the live tests")
         return
     try:
-        ci = facts.load_yaml((ROOT / CI).read_text(encoding="utf-8"), CI)
+        ci = facts.load_yaml(source.read(CI), CI)
     except facts.FactError as exc:
         errors.append(str(exc))
         return
@@ -1071,7 +1073,7 @@ def check_lab_list(errors: list[str]) -> None:
         return
     listed = {w for w in shlex.split(str(steps[0].get("run", ""))) if w.endswith(".py")}
     live = {n for n in names if n.startswith("tests/") and PurePosixPath(n).name.startswith("test_") and n.endswith(".py")
-            and livemods.live_markers(ast.parse((ROOT / n).read_text(encoding="utf-8"), filename=n))}
+            and livemods.live_markers(ast.parse(source.read(n), filename=n))}
     for n in sorted(live - listed):
         errors.append(f"{n}: holds a {livemods.LAB} marker but the lab job's live test step in {CI} does not run it; add it to that list")
     for n in sorted(listed - live):
@@ -1325,7 +1327,7 @@ REPORT_HOOKS = ("pytest_pyfunc_call", "pytest_runtest_call", "pytest_runtest_pro
                 "pytest_report_teststatus")
 
 
-def check_test_hooks(errors: list[str]) -> None:
+def check_test_hooks(errors: list[str], tree: facts.Tree | None = None) -> None:
     """No tracked Python file under tests/ or src/ defines a pytest hook that can rewrite a test's result (GA-314).
 
     Each shard's count (tests/shardcount.py) is read from the reports pytest makes, so a hook that wraps a test's call
@@ -1336,11 +1338,12 @@ def check_test_hooks(errors: list[str]) -> None:
     registered under another name, through hookimpl's specname or an assignment, is left to review.
     """
     names = set(REPORT_HOOKS)
-    for path in [ROOT / n for n in tracked.files(ROOT) if n.startswith(("tests/", "src/")) and n.endswith(".py")]:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
+    source = tree or facts.Tree(ROOT)
+    for name in [n for n in source.names() if n.startswith(("tests/", "src/")) and n.endswith(".py")]:
+        module = ast.parse(source.read(name), filename=str(source.path(name)))
+        for node in ast.walk(module):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
-                errors.append(f"{rel(path)}:{node.lineno}: defines {node.name}, a pytest hook that can rewrite a test's"
+                errors.append(f"{name}:{node.lineno}: defines {node.name}, a pytest hook that can rewrite a test's"
                               " result, so a shard's count (tests/shardcount.py) could take a failing or skipped test"
                               " as one that passed (scripts/check_repo.py REPORT_HOOKS, GA-314)")
 
@@ -1415,28 +1418,29 @@ def _runs_opa(node: ast.AST) -> bool:
 SETUP_OPA = "open-policy-agent/setup-opa@"
 
 
-def check_opa_versions(errors: list[str]) -> None:
+def check_opa_versions(errors: list[str], tree: facts.Tree | None = None) -> None:
     """Every setup-opa step in a workflow installs the OPA version src/knight/opa.py pins (plan 1.2/3).
 
     CI's tests run the OPA a workflow installs, so another version there tests a gate Knight never runs. VERSION is
     read with facts.py's AST reader, since this job installs neither cryptography nor Knight, which opa.py imports.
     """
+    source = tree or facts.Tree(ROOT)
     try:
-        want = str(facts.python_constant(OPA_MODULE, "VERSION", ROOT))
+        want = str(facts.python_constant(OPA_MODULE, "VERSION", tree=source))
     except (OSError, facts.FactError) as exc:
         errors.append(f"{OPA_MODULE}: cannot read VERSION: {exc}")
         return
-    for path in under(ROOT / ".github/workflows", "*.y*ml"):
-        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    for name in tracked.match(source.names(), facts.WORKFLOWS):
+        doc = yaml.safe_load(source.read(name)) or {}
         for job_name, job in (doc.get("jobs") or {}).items():
             for step in (job or {}).get("steps") or []:
                 if not (isinstance(step, dict) and str(step.get("uses", "")).startswith(SETUP_OPA)):
                     continue
                 got = (step.get("with") or {}).get("version")
                 if got is None:
-                    errors.append(f"{rel(path)}: job {job_name} installs OPA with setup-opa and no version, and {OPA_MODULE} VERSION is {want}")
+                    errors.append(f"{name}: job {job_name} installs OPA with setup-opa and no version, and {OPA_MODULE} VERSION is {want}")
                 elif str(got) != want:
-                    errors.append(f"{rel(path)}: job {job_name} installs OPA {got} with setup-opa, and {OPA_MODULE} VERSION is {want}")
+                    errors.append(f"{name}: job {job_name} installs OPA {got} with setup-opa, and {OPA_MODULE} VERSION is {want}")
 
 
 def check_container_logs(errors: list[str]) -> None:
@@ -1840,16 +1844,17 @@ def _mypy_loosened(mypy: dict, errors: list[str]) -> None:
                           "it is held to the strict settings as they stand (docs/research/06-build-review.md)")
 
 
-def check_pins(errors: list[str]) -> None:
+def check_pins(errors: list[str], tree: facts.Tree | None = None) -> None:
     """Every image a profile, a Dockerfile, a compose file or a workflow names is pinned by tag and digest,
     every release binary a workflow downloads is checked by SHA-256, every pip install in a workflow or a
     Dockerfile is hashed, and every build folder is one Dependabot watches (scripts/pins.py finds them all)."""
-    for pin in pins.unpinned(pins.discover(ROOT)):
+    source = tree or facts.Tree(ROOT)
+    for pin in pins.unpinned(pins.discover(source)):
         errors.append(f"{pin.file}:{pin.line}: {pin.ref} is {pin.problem}; pin it so the tool freshness check and the lab test what runs")
-    for install in pins.pip_installs(ROOT):
+    for install in pins.pip_installs(source):
         if install.problem:
             errors.append(f"{install.file}:{install.line}: {install.command} {install.problem}")
-    errors.extend(pins.dependabot_gaps(ROOT))
+    errors.extend(pins.dependabot_gaps(source))
 
 
 def main() -> int:

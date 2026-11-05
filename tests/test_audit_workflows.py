@@ -186,16 +186,20 @@ def test_a_missing_github_folder_exits_1(tmp_path):
     assert run.returncode == 1 and "is not a folder" in run.stdout, run.stdout + run.stderr
 
 
-@pytest.fixture
-def root(tmp_path):
-    """A git repository holding the files outside .github the rules read: the tracked test modules, by name only, and
-    scripts/ci-floor.toml. No .github folder, so every workflow comes from the folder given by --workflows."""
-    at = gitrepo.init(tmp_path / "root")
-    for name in [n for n in tracked.files(REPO) if n.startswith("tests/")] + ["scripts/ci-floor.toml"]:
+def _copy_tracked(at: Path, where=lambda name: True) -> Path:
+    """The tracked files of this repository that `where` accepts, copied under the git repository `at` and staged."""
+    for name in [n for n in tracked.files(REPO) if where(n)]:
         (at / name).parent.mkdir(parents=True, exist_ok=True)
-        (at / name).write_bytes((REPO / name).read_bytes() if name == "scripts/ci-floor.toml" else b"")
+        (at / name).write_bytes((REPO / name).read_bytes())
     gitrepo.stage(at, ".")
     return at
+
+
+@pytest.fixture
+def root(tmp_path):
+    """A git repository holding every tracked file of this one outside .github, the files the rules read beside the
+    workflows. No .github folder, so every workflow comes from the folder given by --workflows."""
+    return _copy_tracked(gitrepo.init(tmp_path / "root"), lambda n: not n.startswith(".github/"))
 
 
 def test_the_test_modules_come_from_the_repo_root_given(pr, root):
@@ -220,18 +224,13 @@ def test_a_workflow_the_folder_lacks_is_not_read_from_the_repository(pr):
     (pr.github / "workflows/tool-freshness.yml").unlink()
     assert pr() == []
     (pr.github / "workflows/ci.yml").unlink()
-    assert pr()[:1] == [f"{CI}: missing or not tracked; its shard jobs run the unit tests"]
+    assert f"{CI}: missing or not tracked; its shard jobs run the unit tests" in pr()
 
 
 def test_the_repositorys_own_github_folder_is_read_as_git_tracks_it(tmp_path):
     # Given the .github of the repo root itself, the audit reads it as check_repo does, so an untracked draft beside
     # the tracked workflows is never read.
-    at = gitrepo.init(tmp_path / "repo")
-    _copy_github(at)
-    for name in [n for n in tracked.files(REPO) if n.startswith("tests/")] + ["scripts/ci-floor.toml"]:
-        (at / name).parent.mkdir(parents=True, exist_ok=True)
-        (at / name).write_bytes((REPO / name).read_bytes())
-    gitrepo.stage(at, ".")
+    at = _copy_tracked(gitrepo.init(tmp_path / "repo"))
     (at / ".github/zizmor.yml").write_text("rules: {}\n")
     assert _module().audit(at / ".github", at) == []
     gitrepo.stage(at, ".github/zizmor.yml")
@@ -246,24 +245,113 @@ def test_a_repo_root_that_is_no_git_repository_stops_the_audit(pr, tmp_path):
 
 
 def test_check_repo_reports_the_same_findings_on_the_same_tree(tmp_path):
-    """One source: check_repo's own functions, on a git repository holding the edited ci.yml, find what the audit
-    finds on that .github folder."""
+    """One source: check_repo's own functions, on a git repository holding the edited tree, find what the audit
+    finds on it."""
     spec = importlib.util.spec_from_file_location("check_repo_beside_audit", REPO / "scripts" / "check_repo.py")
     check_repo = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(check_repo)
-    at = gitrepo.init(tmp_path / "repo")
-    for name in _github_names() + [n for n in tracked.files(REPO) if n.startswith("tests/")]:
-        (at / name).parent.mkdir(parents=True, exist_ok=True)
-        (at / name).write_bytes((REPO / name).read_bytes())
+    at = _copy_tracked(gitrepo.init(tmp_path / "repo"))
     doc = yaml.safe_load((at / CI).read_text())
     doc["jobs"]["lab"]["permissions"] = {"contents": "read"}
     del doc["jobs"]["unit-1"]
+    lab = next(s for s in doc["jobs"]["lab"]["steps"] if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
+    lab["run"] = lab["run"].replace(" tests/test_zap.py", "")
     (at / CI).write_text(yaml.safe_dump(doc, sort_keys=False))
+    _plant_hook(at)
     gitrepo.stage(at, ".")
     check_repo.ROOT = at
     found: list[str] = []
     for check in (check_repo.check_workflows, check_repo.check_shards, check_repo.check_workflow_audit,
-                  check_repo.check_semgrepignore):
+                  check_repo.check_semgrepignore, check_repo.check_lab_list, check_repo.check_test_hooks,
+                  check_repo.check_opa_versions, check_repo.check_pins):
         check(found)
-    assert found
-    assert sorted(_module().audit(at / ".github")) == sorted(found)
+    assert any("tests/test_zap.py" in e for e in found) and any("pytest_runtest_call" in e for e in found), found
+    assert sorted(_module().audit(at / ".github", at)) == sorted(found)
+
+
+# The rules that read files outside .github too (CI from main): each finds a violation planted in
+# a copy, read from the copy it is handed, while the same rule on this repository finds nothing.
+
+
+def _real(check_name):
+    spec = importlib.util.spec_from_file_location(f"check_repo_real_{check_name}", REPO / "scripts" / "check_repo.py")
+    check_repo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_repo)
+    errors: list[str] = []
+    getattr(check_repo, check_name)(errors)
+    return errors
+
+
+def _plant_hook(at: Path) -> str:
+    (at / "tests/hook_helper.py").write_text("def pytest_runtest_call(item):\n    return None\n")
+    return "tests/hook_helper.py:1: defines pytest_runtest_call"
+
+
+def _lab_step(doc):
+    return next(s for s in doc["jobs"]["lab"]["steps"] if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
+
+
+def test_a_live_module_the_lab_job_drops_is_reported(pr):
+    assert _real("check_lab_list") == []
+
+    def drop(doc):
+        _lab_step(doc)["run"] = _lab_step(doc)["run"].replace(" tests/test_zap.py", "")
+
+    assert any(e.startswith("tests/test_zap.py: holds a KNIGHT_LAB_TESTS marker but the lab job's live test step")
+               for e in pr(drop)), pr(drop)
+
+
+def test_the_live_markers_come_from_the_repo_root_given(pr, root):
+    (root / "tests/test_zap.py").write_text("def test_nothing_live():\n    pass\n")
+    gitrepo.stage(root, "tests/test_zap.py")
+    assert (f"{CI}: the lab job's live test step names tests/test_zap.py, which is not a tracked test module with a"
+            " KNIGHT_LAB_TESTS marker") in pr(repo_root=root)
+
+
+def test_a_pytest_report_hook_in_the_repo_root_given_is_reported(pr, root):
+    assert _real("check_test_hooks") == []
+    assert pr(repo_root=root) == []
+    says = _plant_hook(root)
+    gitrepo.stage(root, "tests/hook_helper.py")
+    assert any(e.startswith(says) for e in pr(repo_root=root)), pr(repo_root=root)
+    assert pr() == []  # without --repo-root the tests are this repository's
+
+
+def test_another_opa_version_in_any_workflow_is_reported(pr):
+    assert _real("check_opa_versions") == []
+    sha = (pr.github / "workflows/ci.yml").read_text().split("uses: open-policy-agent/setup-opa@")[1].split()[0]
+    (pr.github / "workflows/other.yml").write_text(
+        "name: other\non: push\npermissions:\n  contents: read\njobs:\n  opa:\n    runs-on: ubuntu-latest\n"
+        f"    steps:\n      - uses: open-policy-agent/setup-opa@{sha}\n        with:\n          version: 1.21.0\n")
+    assert (".github/workflows/other.yml: job opa installs OPA 1.21.0 with setup-opa, and src/knight/opa.py VERSION"
+            " is 1.22.0") in pr()
+
+
+def test_the_opa_version_comes_from_the_repo_root_given(pr, root):
+    opa = root / "src/knight/opa.py"
+    opa.write_text(opa.read_text().replace('\nVERSION = "1.22.0"\n', '\nVERSION = "1.23.0"\n', 1))
+    gitrepo.stage(root, "src/knight/opa.py")
+    assert any(e.endswith("installs OPA 1.22.0 with setup-opa, and src/knight/opa.py VERSION is 1.23.0")
+               for e in pr(repo_root=root)), pr(repo_root=root)
+
+
+def test_an_unhashed_pip_install_in_any_workflow_is_reported(pr):
+    assert _real("check_pins") == []
+    (pr.github / "workflows/other.yml").write_text(
+        "name: other\non: push\npermissions:\n  contents: read\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
+        "    steps:\n      - run: pip install requests\n")
+    assert (".github/workflows/other.yml:9: pip install requests does not install with --require-hashes -r FILE, so"
+            " pip takes whatever the package index serves") in pr()
+
+
+def test_the_requirement_files_and_build_files_come_from_the_repo_root_given(pr, root):
+    req = root / "requirements-dev.txt"
+    req.write_text(req.read_text() + "planted==1.0\n")
+    (root / "planted").mkdir()
+    (root / "planted/Dockerfile").write_text("FROM example/planted:1.0\n")
+    gitrepo.stage(root, "requirements-dev.txt", "planted/Dockerfile")
+    errors = pr(repo_root=root)
+    assert any("pip install --require-hashes -r requirements-dev.txt reads requirements-dev.txt, whose line" in e
+               and "(planted==1.0) has no --hash=sha256:" in e for e in errors), errors
+    assert any(e.startswith("planted/Dockerfile:1: example/planted:1.0 is not pinned by digest") for e in errors), errors
+    assert any(e.startswith("planted/Dockerfile: the folder /planted is not under the docker entry") for e in errors)
