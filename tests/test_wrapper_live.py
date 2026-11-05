@@ -47,6 +47,12 @@ the harness accepts as the member's bytes, and the line the child writes when it
    stand in for the kill, and the deadline falls DEADLINE seconds out, well after the container starts.
 7. A wrapped nmap scan of the bundled lab records `framed`, with its one member sealed as evidence.
 
+Item 6 proves the kill(-1) the wrapper sends when it kills the tool (`signalEvery` in wrapper/supervise), which ends
+the child before the probe exits. The sweep the wrapper makes as process 1 once the tool has exited and its stdout
+has drained (`killAndReapAll`), which ends what a tool that exits on its own leaves running, is checked only by the
+wrapper's Go tests, which replace it with a stand in and see that it is called; no test here runs a tool that leaves
+a process behind and exits, so nothing yet shows the sweep ends such a process on a real daemon.
+
 The tests run the probe under runc, the class its spec names (RUNTIME); each failure message names it, since a
 /proc refusal under another runtime can come from that runtime rather than from the wrapper.
 """
@@ -97,7 +103,7 @@ PROBE_PROFILE = profile.Profile({
     "pids": 32,
     "timeout_seconds": TIMEOUT,
 })
-# The scout call the sixth test makes, against the bundled lab only.
+# The scout call test_a_wrapped_nmap_scan_of_the_lab_records_framed makes (item 7), against the bundled lab only.
 SCAN: dict[str, Any] = {"run_id": "framed", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test",
                         "inputs": {"port_profile": "top100"}}
 
