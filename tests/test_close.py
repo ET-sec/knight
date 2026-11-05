@@ -9,6 +9,7 @@ import contextlib
 import json
 import os
 import secrets
+import threading
 import time
 import warnings
 from datetime import UTC, datetime
@@ -814,31 +815,48 @@ def test_close_with_a_queue_file_that_is_not_a_database_fails_the_queue_row_alon
 @pytest.mark.usefixtures("threads_end_with_their_test")
 def test_rows_knightd_held_under_the_halt_are_gone_after_close(pair, keys, tmp_path, monkeypatch):
     """The case the owner asked about. Failed before its change: a running knightd held the halted engagement's
-    queued calls, and after close they stayed queued for good, so knightd never went idle. After close none of them
-    is left, and another engagement's calls run on; no call of the closed engagement ever ran."""
+    queued calls, and after close they stayed queued for good, so knightd never went idle. No pause.
+    The first of three calls runs, held in run.execute, when the halt lands; once knightd holds the engagement halted
+    the call is let go and finishes. After close no row of the engagement is left, the finished one as well, no
+    further call of it ran, and another engagement's calls run on."""
     ran: list[dict] = []
+    release = threading.Event()
 
     def execute(c, *args, **kwargs):
         ran.append(dict(c))
+        if c["engagement"] == ENGAGEMENT:
+            # The batch's one worker is here, so nothing else reads the halt: the stub asks the batch's hold as it
+            # waits, as a call holding its target's slot asks again, and the pump holds the engagement halted.
+            held = kwargs["held"]
+            deadline = time.monotonic() + 30
+            while not release.wait(0.01):
+                assert time.monotonic() < deadline, "the test never let the call go"
+                held()
         return run.Result("done", dict(c))
+
+    def wait(done, what: str, seconds: float = 30) -> None:
+        deadline = time.monotonic() + seconds
+        while not done():
+            assert time.monotonic() < deadline, f"waited {seconds} seconds for {what}"
+            time.sleep(0.01)
 
     monkeypatch.setattr(run, "execute", execute)
     with kf.running() as daemon:
-        paused(ENGAGEMENT)
-        admitted(tmp_path, keys, ENGAGEMENT, 3)
+        found = kf.ask(kf.submit((tmp_path / f"{ENGAGEMENT}.yaml", keys[1]), kf.calls(3, ENGAGEMENT),
+                                 kf.operator_token(), workers=1))
+        assert found["refused"] == [] and len(found["admitted"]) == 3, found["refused"]
+        wait(lambda: len(ran) == 1, "the first call to start")
         halted(ENGAGEMENT)
-        deadline = time.monotonic() + 10
-        while daemon.holds.reason(ENGAGEMENT) is None:
-            assert time.monotonic() < deadline, "knightd never held the engagement"
-            time.sleep(0.01)
-        assert [r.state for r in daemon.commit.rows(ENGAGEMENT)] == ["queued"] * 3
+        wait(lambda: daemon.holds.reason(ENGAGEMENT) == "halted", "knightd to hold the engagement halted")
+        release.set()
+        wait(lambda: daemon.commit.counts(ENGAGEMENT)["done"] == 1 and daemon.pump.running is None,
+             "the running call to finish and its batch to end")
+        assert sorted(r.state for r in daemon.commit.rows(ENGAGEMENT)) == ["done", "queued", "queued"]
         out = closed(ENGAGEMENT, keys, pair[ENGAGEMENT])
         assert out.failed == [] and "queue rows" in out.purged
         assert daemon.commit.rows(ENGAGEMENT) == []
         assert ENGAGEMENT not in daemon.commit.unfinished_engagements()
         theirs = admitted(tmp_path, keys, OTHER, 2)
-        deadline = time.monotonic() + 30
-        while daemon.commit.counts(OTHER)["done"] < len(theirs):
-            assert time.monotonic() < deadline, "the other engagement's calls never ran"
-            time.sleep(0.01)
-    assert {c["engagement"] for c in ran} == {OTHER} and len(ran) == len(theirs)
+        wait(lambda: daemon.commit.counts(OTHER)["done"] == len(theirs), "the other engagement's calls to run")
+        assert daemon.commit.rows(ENGAGEMENT) == []
+    assert [c["engagement"] for c in ran] == [ENGAGEMENT, OTHER, OTHER]
