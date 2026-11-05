@@ -188,7 +188,7 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 | Tampering | Compromised tool image | Images pinned by digest, signatures verified, scanned | Built for digests (`src/knight/profile.py` refuses an image without one); signatures and scanning designed, no milestone set | `test_unsafe_profiles_are_refused` |
 | Information disclosure | Secret committed to the repository | gitleaks over the full history on every pull request | Built and tested | CI workflow |
 | Repudiation | Users cannot tell a real release from a forged one | Signed releases with SBOM and SLSA provenance | Planned, no milestone set ([team-mode.md](team-mode.md)) | None yet |
-| Elevation of privilege | Catalog gains a tool that crosses a hard line | Reviewer refuses command and control frameworks, profiling of named people and telemetry tampering tools; `scripts/check_repo.py` checks catalog fields | Partly built (field checks); review is manual | `scripts/check_repo.py` |
+| Elevation of privilege | Catalog gains a tool that crosses a hard line | A tool for profiling named people or for tampering with telemetry is turned down by hand; `scripts/check_repo.py` checks catalog fields | Partly built (field checks); review is manual | `scripts/check_repo.py` |
 
 ## 5. Misuse cases
 

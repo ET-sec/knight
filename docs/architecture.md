@@ -277,7 +277,7 @@ CI tests the Linux platform today. Multi-architecture images and CI on all three
 
 ## 16. Explicit non-goals
 
-C2 frameworks and implants; automated social engineering or profiling of named people; tampering with the defender's telemetry or logs; attacks on cloud provider infrastructure; denial of service; any target without a signed scope. The roadmap's "Out of scope, on purpose" section is the full list.
+Automated social engineering or profiling of named people; tampering with the defender's telemetry or logs; attacks on cloud provider infrastructure; denial of service; any target without a signed scope. The roadmap's "Out of scope, on purpose" section is the full list.
 
 ## 17. Zero trust and single sign-on
 

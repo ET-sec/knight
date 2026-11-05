@@ -11,7 +11,7 @@ The ground rules of [CONTRIBUTING.md](CONTRIBUTING.md#ground-rules-for-changes),
 1. **No override.** Never add a way to skip the policy gate, the scope, the approval or the kill switch ([decision 0008](docs/decisions/0008-no-master-override.md)).
 2. **Every gate rule has a test**, including one that checks its refusal reason. Continuous integration (CI) fails if any line of the gate is not covered by a test.
 3. **Tools are defined only in the catalog**, [catalog/tools.yaml](catalog/tools.yaml). Add or swap one only as [docs/maintenance.md](docs/maintenance.md#swapping-or-adding-a-tool) describes; a new tool starts as `status: proposed`, which the gate refuses.
-4. **Out of scope on purpose:** command and control frameworks, implants, persistence without a logged cleanup, automated social engineering or profiling of named people, anything that disables or floods the defender's telemetry, denial of service, and attacks on cloud provider infrastructure.
+4. **Out of scope on purpose:** persistence without a logged cleanup, automated social engineering or profiling of named people, anything that disables or floods the defender's telemetry, denial of service, and attacks on cloud provider infrastructure.
 5. **The README claims only what runs.** A capability is described as present only when its test passes in CI.
 6. **No compliance claims.** Never write that Knight makes anyone compliant, certified or approved.
 

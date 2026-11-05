@@ -23,7 +23,7 @@ These hold in every release because strangers will run this code.
 2. **Exploit-class tools are off by default** and need a signed approval for each exact command.
 3. **A named tester owns the results.** A named human tester validates findings and signs every report.
 4. **No dependency on any one company's stack.** The core runs on Docker Compose and the model of the user's choice.
-5. **Hard lines are enforced in code wherever code can enforce them.** Decoys, exclusions, the kill switch and exploit approvals are gate rules with tests today. The catalog carries no command and control framework, no profiling tool for named people and no tool that touches the defender's telemetry, and any pull request that adds one is turned down ([decision 0008](decisions/0008-no-master-override.md)).
+5. **Hard lines are enforced in code wherever code can enforce them.** Decoys, exclusions, the kill switch and exploit approvals are gate rules with tests today. The catalog carries no profiling tool for named people and no tool that touches the defender's telemetry, and any pull request that adds one is turned down ([decision 0008](decisions/0008-no-master-override.md)).
 6. **The README claims only what runs.** A capability is listed when its exit test passes.
 
 ## Milestones
@@ -84,7 +84,7 @@ Repository files: LICENSE (Apache 2.0) with NOTICE, DISCLAIMER.md, LIMITATIONS.m
 
 ## Out of scope, on purpose
 
-- Command and control frameworks, implants, and anything that persists without a logged cleanup
+- Anything that persists without a logged cleanup
 - Automated social engineering and profiling of named people
 - Disabling, tampering with or flooding the defender's telemetry
 - Attacks on cloud provider infrastructure (read-only configuration audits only)

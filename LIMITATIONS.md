@@ -228,7 +228,7 @@ Before a call is handed to a worker, the scheduler writes a `sched` dispatch ent
 
 ## What Knight will not do
 
-These are out of scope on purpose and will not be added: command and control frameworks, implants, persistence without a logged cleanup, automated social engineering or profiling of named people, disabling or flooding the defender's telemetry, denial of service, attacks on cloud provider infrastructure, and any override of the gate ([decision 0008](docs/decisions/0008-no-master-override.md)).
+These are out of scope on purpose and will not be added: persistence without a logged cleanup, automated social engineering or profiling of named people, disabling or flooding the defender's telemetry, denial of service, attacks on cloud provider infrastructure, and any override of the gate ([decision 0008](docs/decisions/0008-no-master-override.md)).
 
 Knight never publishes a prebuilt image that contains nmap; the user always builds it from nmap.org source through the verified fetch, because the NPSL restricts redistribution.
 
