@@ -349,6 +349,9 @@ TABLE: tuple[Kind, ...] = (
     Kind("settings_changed", "notice", (INFORMATIONAL,), {"setting": Enum((
         "mode", "required", "device_bound", "allow_synced", "allow_key_file", "from_admin_file", "admin_approvers",
         "anchored", "anchor_admin", "anchor_approvers", "anchor_sha256"))}),
+    # The audit chain (eventlog.export_chain): each entry's seq, hash and kind, at the entry's own time, and nothing
+    # else of the entry: no body, no target, no argument and no key id.
+    Kind("chain_entry", "audit", (INFORMATIONAL,), {"seq": int, "hash": HASH_PATTERN, "entry_kind": NAME_PATTERN}),
 )
 KINDS: dict[str, Kind] = {}
 for _row in TABLE:

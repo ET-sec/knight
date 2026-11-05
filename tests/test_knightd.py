@@ -900,3 +900,53 @@ def test_the_heartbeat_file_is_removed_at_start_and_close(monkeypatch):
 
         monkeypatch.setattr(daemon.held, "release", release)
     assert present == [False] and not path.exists()
+
+
+# --- The loop exports the chains of the engagements it read -------------------------------
+
+
+def test_poll_exports_the_chains_of_the_engagements_it_read_at_most_every_export_seconds(monkeypatch):
+    """Failed before its change: knightd exported no chain entry. Each poll that comes EXPORT_SECONDS (5) or more
+    after the last export exports the chain of each engagement it read with unfinished rows and of each read since
+    the last export, so an engagement whose last call just ended is exported once more; the rest export nothing."""
+    assert knightd.EXPORT_SECONDS == 5
+    exported: list[list[str]] = []
+
+    def export_chain(engagement: str) -> eventlog.Export:
+        exported[-1].append(engagement)
+        return eventlog.Export(0, 0)
+
+    monkeypatch.setattr(eventlog, "export_chain", export_chain)
+    with kf.running() as daemon:
+        for now, unfinished in ((100.0, ["eng-b", "eng-a"]), (102.0, ["eng-c"]), (104.9, []), (105.0, []),
+                                (109.9, ["eng-d"]), (110.0, []), (115.0, []), (120.0, [])):
+            exported.append([])
+            daemon.unfinished = unfinished
+            daemon.export(now)
+    assert exported == [["eng-a", "eng-b"], [], [], ["eng-a", "eng-b", "eng-c"], [], ["eng-d"], [], []]
+
+
+def test_the_loop_exports_an_engagements_chain_on_its_own_thread_and_never_writes_the_chain(monkeypatch):
+    """On the loop's own pass, the chain of an engagement with unfinished rows reaches its event log as chain_entry
+    events, from the loop's thread alone, and the chain's bytes are left as they were."""
+    fast(monkeypatch)
+    entry = audit.append("eng-1", "scope_approved", {"scope": "lab"})
+    chain = audit.chain_path("eng-1").read_bytes()
+    threads: list[str] = []
+    real = eventlog.export_chain
+
+    def export_chain(engagement: str) -> eventlog.Export:
+        threads.append(threading.current_thread().name)
+        return real(engagement)
+
+    monkeypatch.setattr(eventlog, "export_chain", export_chain)
+    log = paths.home() / "events" / "engagements" / "eng-1" / "events.jsonl"
+    with kf.running() as daemon:
+        monkeypatch.setattr(daemon.commit, "unfinished_engagements", lambda: ["eng-1"])
+        with serving(daemon):
+            wait_for(lambda: log.exists())
+    found = [json.loads(line) for line in log.read_bytes().splitlines()]
+    assert [(e["kind"], e["category"], e["data"]) for e in found] == [
+        ("chain_entry", "audit", {"seq": 0, "hash": entry["hash"], "entry_kind": "scope_approved"})]
+    assert threads and set(threads) == {"test-serve"}
+    assert audit.chain_path("eng-1").read_bytes() == chain

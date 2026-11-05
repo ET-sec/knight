@@ -81,6 +81,9 @@ What this module holds:
   `HEARTBEAT_SECONDS` and logs the `heartbeat` and `capacity` events to `events/knightd.jsonl` every
   `HEARTBEAT_EVENT_SECONDS`, so a wedged loop leaves the file old. The start and the close remove the file under the
   lock.
+- The audit export (`Daemon.export`): every `EXPORT_SECONDS` at the least, each poll exports the new entries of the
+  audit chains of the engagements it read with unfinished rows to their event logs, as `chain_entry` events
+  (eventlog.export_chain). It reads each chain without its lock and never writes one.
 - The environment a knightd is started with (`clean_env`): built from nothing in the caller's environment, so a
   variable an agent planted there never reaches it (decision B10). Its PATH is the fixed `SAFE_PATH` and the folder
   of this Python, so a docker installed elsewhere is not found. The knight command starts it as
@@ -128,6 +131,9 @@ POLL_SECONDS: float = 0.25
 # events, in seconds.
 HEARTBEAT_SECONDS: float = 5
 HEARTBEAT_EVENT_SECONDS: float = 60
+# How often, in seconds at the least, the loop exports the new entries of the audit chains of the engagements it read
+# to their event logs (eventlog.export_chain).
+EXPORT_SECONDS: float = 5
 PID_FILE = "knightd.pid"
 # A fixed list, taken from nothing the caller set: Docker Desktop's and Homebrew's folders, then the system's.
 SAFE_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -350,6 +356,9 @@ class Daemon:
         # When by time.monotonic the loop last wrote the heartbeat and last logged its health events; None before.
         self.beat_at: float | None = None
         self.logged_at: float | None = None
+        # When by time.monotonic the loop last exported the chains, None before; and the engagements read since.
+        self.exported_at: float | None = None
+        self.to_export: set[str] = set()
 
     @property
     def holds(self) -> control.Holds:
@@ -365,8 +374,9 @@ class Daemon:
         """Hold each engagement a pause flag names and record each flag's pause once (control.py), then hold as
         `halted` each engagement with unfinished rows whose halt or close is on disk and that has no hold yet, so a
         halt lifted before the pump looks at its engagement still needs knight continue. Then tell the scheduler
-        which engagements are held (`Scheduler.set_held`), a continue's release included. Return whether the queue
-        read answered, and keep what it read in `unfinished`; a failed read is taken as no engagement."""
+        which engagements are held (`Scheduler.set_held`), a continue's release included, and export the chains of
+        the engagements read (`export`). Return whether the queue read answered, and keep what it read in
+        `unfinished`; a failed read is taken as no engagement."""
         self.control.poll()
         answered = True
         try:
@@ -379,7 +389,21 @@ class Daemon:
         for engagement in engagements:
             self.pump.held(engagement)
         self.pump.sync_held()
+        self.export(time.monotonic())
         return answered
+
+    def export(self, now: float) -> None:
+        """`now` by time.monotonic: when EXPORT_SECONDS have passed since the last export, export the new entries
+        of the audit chain of each engagement read with unfinished rows since then (eventlog.export_chain), so an
+        engagement whose last call has just ended is exported once more. The export reads each chain and never
+        writes it or takes its lock, and it never raises into the loop."""
+        self.to_export.update(self.unfinished)
+        if self.exported_at is not None and now - self.exported_at < EXPORT_SECONDS:
+            return
+        self.exported_at = now
+        for engagement in sorted(self.to_export):
+            eventlog.export_chain(engagement)
+        self.to_export = set(self.unfinished)
 
     def beat(self, healthy: bool, now: float) -> None:
         """On a healthy pass of the loop, `now` by time.monotonic: write the heartbeat file (observe.heartbeat) when

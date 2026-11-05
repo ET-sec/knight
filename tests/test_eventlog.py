@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import collections
+import fcntl
 import importlib.util
 import json
 import os
@@ -22,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import anchor, eventlog, events, paths
+from knight import anchor, audit, eventlog, events, paths
 
 REPO = Path(__file__).resolve().parents[1]
 CALL = "0123456789abcdef0123456789abcdef"
@@ -360,8 +361,10 @@ def test_eventlog_py_imports_only_the_standard_library_and_knights_own_modules()
             found |= {alias.name for alias in node.names}
         elif isinstance(node, ast.ImportFrom):
             found |= {f"{node.module}.{alias.name}" for alias in node.names}
-    assert found <= {"__future__.annotations", "os", "stat", "sys", "threading", "typing.Any", "knight.anchor",
-                     "knight.events", "knight.paths", "knight.output.terminal"}, found
+    # The audit export reads the chain through knight.audit, which it only reads.
+    assert found <= {"__future__.annotations", "contextlib", "json", "os", "re", "stat", "sys", "threading",
+                     "datetime.UTC", "datetime.datetime", "typing.Any", "typing.NamedTuple", "knight.anchor",
+                     "knight.audit", "knight.events", "knight.paths", "knight.output.terminal"}, found
 
 
 def test_check_repo_holds_eventlog_py_as_a_knightd_module_and_a_security_module():
@@ -452,3 +455,200 @@ def test_an_unregistered_kind_a_pattern_of_its_own_or_data_that_is_no_plain_obje
                  ["count", "ready", "ratio", "state", "call"]):
         with pytest.raises(events.EventError, match="data is not an object"):
             events.validate(dict(made, data=data))
+
+
+# --- The audit category exports chain entries, read only -----------------------------------
+
+ENG = "eng-1"
+EXPORTED = ("audit", events.INFORMATIONAL, "chain_entry", ENG, None)
+
+
+def _exported(engagement: str = ENG) -> list[dict]:
+    """The chain_entry events in `engagement`'s event log, each checked against the schema and its kind's row."""
+    path = _engagement_file(engagement)
+    found = _lines(path) if path.exists() else []
+    for event in found:
+        events.validate(event)
+    return [event for event in found if event["kind"] == "chain_entry"]
+
+
+def _cursor_file(engagement: str = ENG) -> Path:
+    return _events_dir() / "engagements" / engagement / "audit.cursor"
+
+
+def _chain_file(engagement: str = ENG) -> Path:
+    return audit.chain_path(engagement)
+
+
+def _raw_chain(*lines: bytes, engagement: str = ENG) -> None:
+    """Write `lines` as the chain's bytes, as written: a forged or torn chain no append would make."""
+    path = _chain_file(engagement)
+    paths.private_dir(path.parent)
+    path.write_bytes(b"".join(lines))
+    path.chmod(0o600)
+
+
+def _line(seq: int = 0, digest: str = "a" * 64, kind: str = "scope_approved",
+          when: str = "2026-11-05T12:00:00.123456Z", **more) -> bytes:
+    return (json.dumps({"seq": seq, "hash": digest, "kind": kind, "time": when, **more}, sort_keys=True)
+            + "\n").encode()
+
+
+def _summary(event: dict) -> tuple:
+    return (event["category"], event["severity"], event["kind"], event["engagement"], event["call_id"])
+
+
+def test_a_chain_entry_is_exported_with_seq_hash_kind_and_time_only():
+    """Failed before its change: no chain entry reached the event log. Each entry of an engagement's chain is one
+    `chain_entry` audit event in that engagement's log, at severity 6, whose time is the entry's own and whose data
+    is its seq, its hash and its kind, and nothing else; the next pass exports only the entries written since."""
+    first = audit.append(ENG, "scope_approved", {"scope": "lab"})
+    second = audit.append(ENG, "call_committed", {"n": 1})
+    assert eventlog.export_chain(ENG) == (2, 0)
+    found = _exported()
+    assert [_summary(event) for event in found] == [EXPORTED] * 2
+    assert [(event["time"], event["data"]) for event in found] == [
+        (first["time"], {"seq": 0, "hash": first["hash"], "entry_kind": "scope_approved"}),
+        (second["time"], {"seq": 1, "hash": second["hash"], "entry_kind": "call_committed"})]
+    assert eventlog.export_chain(ENG) == (0, 0)
+    third = audit.append(ENG, "engagement_closed", {})
+    assert eventlog.export_chain(ENG) == (1, 0)
+    assert [event["data"]["seq"] for event in _exported()] == [0, 1, 2]
+    assert _exported()[-1]["data"]["hash"] == third["hash"]
+    assert _cursor_file().read_bytes() == str(_chain_file().stat().st_size).encode()
+    assert _cursor_file().stat().st_mode & 0o777 == 0o600
+    # An engagement with no chain exports nothing and writes nothing.
+    assert eventlog.export_chain("eng-2") == (0, 0)
+    assert not (_events_dir() / "engagements" / "eng-2").exists()
+
+
+def test_the_export_never_opens_the_chain_for_writing_and_takes_no_lock(monkeypatch):
+    """The export reads the chain's bytes as they are: no lock of the chain's, no append, no halt and no open that
+    could write, so the chain and its time stamps are left exactly as they were."""
+    audit.append(ENG, "scope_approved", {"scope": "lab"})
+    audit.append(ENG, "call_committed", {"n": 1})
+    path = _chain_file()
+    before = (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_mode)
+    reached: list[str] = []
+    for name in ("wait_lock", "append", "halt", "read_text", "entries", "verified_entries"):
+        monkeypatch.setattr(audit, name, lambda *a, _name=name, **k: reached.append(_name))
+    for name in ("flock", "lockf"):
+        monkeypatch.setattr(fcntl, name, lambda *a, _name=name, **k: reached.append(_name))
+    opened: list[int] = []
+    real_open = os.open
+
+    def spy(file, flags, *args, **kwargs):
+        if Path(os.fsdecode(file)) == path:
+            opened.append(flags)
+        return real_open(file, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    assert eventlog.export_chain(ENG) == (2, 0)
+    assert reached == []
+    writes = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+    assert opened and all(flags & writes == 0 and flags & os.O_NOFOLLOW for flags in opened)
+    assert (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_mode) == before
+
+
+def test_a_torn_last_line_is_not_exported():
+    """A last line with no newline yet, a write still under way or one cut short, is left for a later pass: the
+    cursor stops before it, and once the line is whole it is exported once."""
+    whole = _line(0)
+    torn = _line(1, "b" * 64, "call_committed")
+    _raw_chain(whole, torn[:20])
+    assert eventlog.export_chain(ENG) == (1, 0)
+    assert _cursor_file().read_bytes() == str(len(whole)).encode()
+    _raw_chain(whole, torn)
+    assert eventlog.export_chain(ENG) == (1, 0)
+    assert [event["data"]["seq"] for event in _exported()] == [0, 1]
+    assert eventlog.export_chain(ENG) == (0, 0)
+
+
+@pytest.mark.parametrize("cursor", [None, b"999999999", b"abc", b"", b"-1", b"1" * 40])
+def test_a_cursor_past_the_file_restarts_and_a_lost_cursor_reexports(cursor):
+    """The cursor is the byte offset the next pass reads from. One past the chain's size, as a repair that cut the
+    chain leaves, restarts at the first byte; one that is gone or holds anything but a number re-exports from the
+    start. The events then repeat, so a reader keeps one per (engagement, seq, hash)."""
+    audit.append(ENG, "scope_approved", {"scope": "lab"})
+    audit.append(ENG, "call_committed", {"n": 1})
+    assert eventlog.export_chain(ENG) == (2, 0)
+    if cursor is None:
+        _cursor_file().unlink()
+    else:
+        _cursor_file().write_bytes(cursor)
+    assert eventlog.export_chain(ENG) == (2, 0)
+    found = _exported()
+    assert len(found) == 4
+    assert len({(e["engagement"], e["data"]["seq"], e["data"]["hash"]) for e in found}) == 2
+    assert _cursor_file().read_bytes() == str(_chain_file().stat().st_size).encode()
+
+
+def test_a_forged_chain_line_with_a_bad_hash_or_kind_is_skipped_and_counted():
+    """A line that does not parse as an entry, or whose seq is no whole number, whose hash is not 64 lowercase hex,
+    whose kind is not a lowercase name or whose time is not in the chain's form, is skipped and counted, and the
+    lines around it are exported. The export verifies nothing: a well formed line is mirrored as it is."""
+    forged = [
+        _line(1, "B" * 64), _line(2, "a" * 63), _line(3, kind="Scope Approved"), _line(4, kind="x" * 65),
+        _line(5, when="2026-11-05 12:00:00"), _line(6, when="2026-13-05T12:00:00.123456Z"),
+        _line("7"), _line(True), _line(-1), _line(2**53 + 1), _line(8, digest=None), _line(9, kind=None),
+        b"not json\n", b"[1, 2]\n", b"\n", b"{\"seq\": 10}\n", ("\u2028" + "x" * 10 + "\n").encode(),
+    ]
+    _raw_chain(_line(0), *forged, _line(11, "c" * 64, "call_committed"))
+    assert eventlog.export_chain(ENG) == (2, len(forged))
+    assert [(e["data"]["seq"], e["data"]["entry_kind"]) for e in _exported()] == [(0, "scope_approved"),
+                                                                                  (11, "call_committed")]
+    assert _cursor_file().read_bytes() == str(_chain_file().stat().st_size).encode()
+
+
+def test_the_exported_event_holds_no_entry_data():
+    """A canary through an entry's data, as a target, an argument list and a nested object, reaches no event and no
+    file of the event log."""
+    for canary in CANARIES:
+        audit.append(ENG, "scope_approved", {"target": canary, "argv": [canary], "note": {"deep": canary}})
+    assert eventlog.export_chain(ENG) == (len(CANARIES), 0)
+    written = _all_bytes(_events_dir())
+    for canary in CANARIES:
+        assert canary.encode() not in written
+    assert b"scope_approved" in written
+
+
+def test_no_export_record_carries_an_entry_body_a_target_an_argument_or_a_key_id():
+    """An exported event holds the nine fields of the schema, and its data exactly the entry's seq, hash
+    and kind; nothing of an entry's body, `prev`, `sync`, signer, statement, target, argument or key id, even on a
+    line that holds them beside a well formed seq, hash, kind and time."""
+    body = {"data": {"target": "canary.lab.test", "argv": ["-sV", "canary.lab.test"]},
+            "prev": "d" * 64, "sync": "full", "engagement": "canary-engagement", "signer": "canary-signer",
+            "statement": "canary statement", "key_id": "canary-key-0123", "target": "canary.lab.test",
+            "argv": ["canary-argument"], "call_id": CALL}
+    _raw_chain(_line(0, **body))
+    audit.append("eng-2", "scope_approved", {"key_id": "canary-key-4567", "target": "canary.lab.test"})
+    assert eventlog.export_chain(ENG) == (1, 0)
+    assert eventlog.export_chain("eng-2") == (1, 0)
+    for engagement in (ENG, "eng-2"):
+        for event in _exported(engagement):
+            assert sorted(event) == sorted(events.FIELDS)
+            assert set(event["data"]) == {"seq", "hash", "entry_kind"}
+            assert event["call_id"] is None and event["engagement"] == engagement
+    written = _all_bytes(_events_dir())
+    assert b"canary" not in written
+    assert b"d" * 64 not in written and b"full" not in written
+
+
+def test_a_chain_the_export_cannot_read_warns_once_and_never_raises(capsys, monkeypatch):
+    """A first-in, first-out pipe or a link planted at the chain is refused without a wait, and an engagement id
+    that names no file is refused before anything is read: each exports nothing, raises nothing and warns once."""
+    monkeypatch.setattr(eventlog, "_warned", set())
+    path = _chain_file()
+    paths.private_dir(path.parent)
+    os.mkfifo(path, 0o600)
+    assert eventlog.export_chain(ENG) == (0, 0)
+    path.unlink()
+    target = path.parent / "elsewhere.jsonl"
+    target.write_bytes(_line(0))
+    path.symlink_to(target)
+    assert eventlog.export_chain(ENG) == (0, 0)
+    assert eventlog.export_chain("../escape") == (0, 0)
+    assert eventlog.export_chain(None) == (0, 0)  # type: ignore[arg-type]
+    err = capsys.readouterr().err
+    assert err.count("knightd: warning:") == 1 and "audit chain" in err
+    assert _exported() == []

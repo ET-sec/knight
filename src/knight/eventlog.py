@@ -15,20 +15,32 @@ the drive: the log is a record for people and adapters, and nothing decides from
 
 An event that does not fit (`events.EventError`, a kind no row names included) and a write that fails never reach the
 caller: `emit` returns False, and the first time each of the two causes comes, one `knightd: warning:` line on
-standard error says so, naming neither the value nor the path. This module is one of knightd's own
+standard error says so, naming neither the value nor the path.
+
+`export_chain(engagement)` mirrors the audit chain into the engagement's log: each whole entry past the cursor
+(`audit.cursor` in the engagement's folder of the log, the byte offset read to) becomes one `chain_entry` event that
+carries the entry's seq, hash and kind at the entry's time, and nothing else of it. The chain is opened read-only with
+`O_NOFOLLOW`, before any folder of the log is made, and its lock is never taken, so a torn last line waits for the
+next pass. A line that is not an entry of the chain's form is skipped and counted. A lost or bad cursor exports the
+chain again from its start, so the mirror may repeat or lag and is never evidence; the chain is. A chain that cannot
+be read warns once, as a write does. This module is one of knightd's own
 (scripts/check_repo.py `KNIGHTD_MODULES`): it never writes the chain or the queue, and it runs no command and opens no
 socket.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
+import re
 import stat
 import sys
 import threading
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, NamedTuple
 
-from knight import events, paths
+from knight import audit, events, paths
 from knight.output import terminal as t
 
 FOLDER = "events"
@@ -38,12 +50,18 @@ ENGAGEMENT_FILE = "events.jsonl"
 ROTATED = ".1"
 # The size past which a log file is renamed to its one `.1` copy.
 MAX_FILE_BYTES = 8 * 1024 * 1024
+# The audit export's cursor, in an engagement's folder of the log: the byte offset of its chain the last pass read to.
+CURSOR_FILE = "audit.cursor"
+CURSOR_BYTES = 20
+CURSOR = re.compile(rb"[0-9]{1,20}")
+READ_BYTES = 1024 * 1024
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 
 # Held around a file's rotation and its write, never while standard error is written.
 _lock = threading.Lock()
-# The causes said once already: "refused" and "written".
+# The causes said once already: "refused", "written" and "exported".
 _warned: set[str] = set()
 _warning = threading.Lock()
 
@@ -60,10 +78,10 @@ def _warn(cause: str, why: str) -> None:
     print(f"knightd: warning: {t(why)}; this warning is not repeated", file=sys.stderr)
 
 
-def _own(fd: int, kind: int) -> None:
+def _own(fd: int, kind: int, what: str = "a part of the event log") -> None:
     found = os.fstat(fd)
     if stat.S_IFMT(found.st_mode) != kind or found.st_uid != os.geteuid():
-        raise _NotOurs("a part of the event log is not this user's own")
+        raise _NotOurs(f"{what} is not this user's own")
 
 
 def _folder(parent: int, name: str) -> int:
@@ -98,20 +116,33 @@ def _append(folder: int, name: str, line: bytes) -> None:
             os.close(fd)
 
 
-def _write(engagement: str | None, line: bytes) -> None:
+def _close(opened: list[int]) -> None:
+    for fd in reversed(opened):
+        os.close(fd)
+
+
+def _folders(engagement: str | None) -> list[int]:
+    """The Knight home, the log's folder and, for an engagement, its folders, opened one level at a time; the last
+    is the folder its file lives in. The caller closes them (`_close`)."""
     opened: list[int] = []
     try:
         opened.append(os.open(paths.home(), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
         opened.append(_folder(opened[-1], FOLDER))
-        name = DAEMON_FILE
         if engagement is not None:
             opened.append(_folder(opened[-1], ENGAGEMENTS))
             opened.append(_folder(opened[-1], engagement))
-            name = ENGAGEMENT_FILE
-        _append(opened[-1], name, line)
+    except BaseException:
+        _close(opened)
+        raise
+    return opened
+
+
+def _write(engagement: str | None, line: bytes) -> None:
+    opened = _folders(engagement)
+    try:
+        _append(opened[-1], DAEMON_FILE if engagement is None else ENGAGEMENT_FILE, line)
     finally:
-        for fd in reversed(opened):
-            os.close(fd)
+        _close(opened)
 
 
 def emit(kind: str, severity: int | None = None, engagement: str | None = None, call_id: str | None = None,
@@ -138,3 +169,120 @@ def emit(kind: str, severity: int | None = None, engagement: str | None = None, 
         _warn("written", f"an event could not be written to the event log ({reason}); later events may be lost too")
         return False
     return True
+
+
+class Export(NamedTuple):
+    """What one pass of `export_chain` did: the entries it logged and the lines it skipped."""
+
+    exported: int
+    skipped: int
+
+
+def _cursor(folder: int) -> int:
+    """The byte offset of the chain the last pass read to, or 0 when there is none or it holds anything but one."""
+    try:
+        fd = os.open(CURSOR_FILE, READ_FLAGS, dir_fd=folder)
+    except FileNotFoundError:
+        return 0
+    try:
+        _own(fd, stat.S_IFREG, "the audit export's cursor")
+        text = os.read(fd, CURSOR_BYTES + 1)
+    finally:
+        os.close(fd)
+    return int(text) if CURSOR.fullmatch(text) else 0
+
+
+def _set_cursor(folder: int, offset: int) -> None:
+    """Replace the cursor with `offset`, through a file of this process's that is renamed over it."""
+    temp = f"{CURSOR_FILE}.{os.getpid()}.tmp"
+    line = str(offset).encode("ascii")
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | READ_FLAGS, 0o600, dir_fd=folder)
+        try:
+            _own(fd, stat.S_IFREG, "the audit export's cursor")
+            if os.write(fd, line) != len(line):
+                raise OSError("the cursor was written in part")
+        finally:
+            os.close(fd)
+        os.replace(temp, CURSOR_FILE, src_dir_fd=folder, dst_dir_fd=folder)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp, dir_fd=folder)
+        raise
+
+
+def _read_from(fd: int, offset: int) -> bytes:
+    os.lseek(fd, offset, os.SEEK_SET)
+    chunks = []
+    while chunk := os.read(fd, READ_BYTES):
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _entry_event(engagement: str, line: str) -> dict[str, Any] | None:
+    """The chain_entry event of one whole chain line, or None when the line is no entry with an int seq, a 64 hex
+    hash, a lowercase kind and a time in the chain's form. Only those four are read, and nothing is verified."""
+    try:
+        entry = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(entry, dict):
+        return None
+    seq, digest, kind, when = (entry.get(key) for key in ("seq", "hash", "kind", "time"))
+    if (type(seq) is not int or seq < 0 or type(digest) is not str or events.HASH.fullmatch(digest) is None
+            or type(kind) is not str or events.KIND.fullmatch(kind) is None
+            or type(when) is not str or events.TIME.fullmatch(when) is None):
+        return None
+    try:
+        now = datetime.strptime(when, events.TIME_FORMAT).replace(tzinfo=UTC)
+        return events.make("chain_entry", "audit", events.INFORMATIONAL, engagement, None,
+                           {"seq": seq, "hash": digest, "entry_kind": kind}, now=now)
+    except (ValueError, events.EventError):
+        return None
+
+
+def export_chain(engagement: str) -> Export:
+    """Log each whole line of `engagement`'s chain written since the last pass as one `chain_entry` audit event in
+    its event log, with the entry's time and its seq, hash and kind alone, and move the cursor past it; a line that
+    is no such entry is skipped and counted. The chain is read as it is, opened to read with no link followed and no
+    wait on a first-in, first-out pipe, and never verified, locked or written, so a torn last line waits for a later
+    pass. A cursor past the chain's end restarts at its first byte, and a lost one re-exports every entry: the events
+    may repeat, and a reader keeps one per (engagement, seq, hash). An engagement with no chain writes nothing. It
+    never raises: a chain or log that cannot be read or written exports what it could and warns once."""
+    if type(engagement) is not str or not paths.safe_id(engagement):
+        return Export(0, 0)
+    exported = skipped = 0
+    opened: list[int] = []
+    try:
+        try:
+            opened.append(os.open(audit.chain_path(engagement), READ_FLAGS))
+        except FileNotFoundError:
+            return Export(0, 0)
+        chain = opened[0]
+        _own(chain, stat.S_IFREG, "the audit chain")
+        opened.extend(_folders(engagement))
+        folder = opened[-1]
+        cursor = offset = _cursor(folder)
+        if offset > os.fstat(chain).st_size:
+            offset = 0
+        whole, _ = audit.whole_lines(_read_from(chain, offset).decode("utf-8", "surrogateescape"))
+        try:
+            for line in whole.split("\n")[:-1]:
+                event = _entry_event(engagement, line)
+                if event is None:
+                    skipped += 1
+                else:
+                    _append(folder, ENGAGEMENT_FILE, events.encode(event))
+                    exported += 1
+                offset += len(line.encode("utf-8", "surrogateescape")) + 1
+        finally:
+            if offset != cursor:
+                _set_cursor(folder, offset)
+    except Exception as exc:  # noqa: BLE001 - an export that fails never fails knightd's loop
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
+        if isinstance(exc, _NotOurs):
+            reason = str(exc)
+        _warn("exported", f"an audit chain could not be exported to the event log ({reason})")
+    finally:
+        _close(opened)
+    return Export(exported, skipped)
