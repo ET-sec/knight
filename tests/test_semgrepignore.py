@@ -12,6 +12,7 @@ The step tests run Semgrep, found as tests/test_semgrep.py finds it: they skip w
 import argparse
 import importlib.util
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -20,14 +21,15 @@ from pathlib import Path
 
 import gitrepo
 import pytest
-from test_semgrep import REPO, RULES, SCAN_SECONDS, SEMGREP, needs_semgrep, scan
+from test_semgrep import REPO, RULES, SCAN_SECONDS, SEMGREP, SEMGREPIGNORE_GUARD, needs_semgrep, scan
 from test_semgrep_timeout import SEMGREP_IN_CI, scan_step, semgrep_env
 
 REFUSED = ("{}: a .semgrepignore file, which takes files out of the policy job's Semgrep scan while the scan still"
            " exits 0; none is kept in the tree")
 GUARD_SAYS = "no scan runs while a .semgrepignore file is in the tree"
 SHELL_CALL = 'import subprocess\n\nsubprocess.run("id", shell=True, timeout=5, check=False)\n'
-# The top folders and files the policy scan reads, as the Semgrep bullet in docs/maintenance.md names them.
+# The top folders and files the policy scan reads. test_the_docs_name_the_folders_the_scan_reads holds the Semgrep
+# bullet in docs/maintenance.md to the same list.
 SCANNED_TOP = {"crawler", "evals", "lab", "osint", "replay", "scripts", "setup.py", "src", "zap"}
 
 
@@ -148,10 +150,10 @@ def test_a_planted_semgrepignore_fails_the_step(tmp_path, name, text, track):
 
 @needs_semgrep
 def test_the_step_scans_every_python_file_but_the_tests_and_the_planted_cases(tmp_path):
-    # docs/maintenance.md names what the scan reads: every tracked Python file but tests/, which Semgrep's built-in
-    # ignore list leaves out, and the planted cases the step excludes, so today the folders in SCANNED_TOP. The step
-    # itself runs on the real tree, so a flag added to its scan line that drops a folder fails here, as does a
-    # Semgrep that stops leaving tests/ out or a new folder of Python the docs do not name.
+    # The scan reads every tracked Python file but tests/, which Semgrep's built-in ignore list leaves out, and the
+    # planted cases the step excludes, so today the folders in SCANNED_TOP. The step itself runs on the real tree, so
+    # a flag added to its scan line that drops a folder fails here, as does a Semgrep that stops leaving tests/ out or
+    # a new folder of Python that SCANNED_TOP, and so the docs, do not name.
     (tmp_path / "runner").mkdir()
     run = step(REPO, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -200,3 +202,21 @@ def test_a_semgrepignore_beside_git_still_fails_the_step(tmp_path, name):
     run = step(root, tmp_path)
     assert run.returncode != 0, run.stdout + run.stderr
     assert GUARD_SAYS in run.stderr and f"./{name}" in run.stderr, run.stderr
+
+
+def test_the_docs_name_the_folders_the_scan_reads():
+    # Failed before its fix: no test read the list, so a folder dropped from it passed.
+    text = (REPO / "docs" / "maintenance.md").read_text(encoding="utf-8")
+    found = re.findall(r"Today that is the Python files under (.+?)\. ", text)
+    assert len(found) == 1, found
+    assert {name.rstrip("/") for name in re.findall(r"`([^`]+)`", found[0])} == SCANNED_TOP
+
+
+def test_the_local_command_stops_on_a_semgrepignore_as_ci_does():
+    # Failed before its fix: the local command's bare test -z stopped the chain with no
+    # word of why. It runs CI's guard, with false for exit 1, so a pasted command does not close the shell.
+    text = (REPO / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    local = SEMGREPIGNORE_GUARD.replace("exit 1; }", "false; }")
+    assert local != SEMGREPIGNORE_GUARD
+    lines = [line for line in text.splitlines() if line.startswith("semgrep --test ")]
+    assert len(lines) == 1 and f"&& {{ {local}; }} && semgrep scan " in lines[0], lines
