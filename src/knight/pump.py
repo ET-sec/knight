@@ -279,6 +279,11 @@ class Pump:
         self._pausing: set[tuple[str, str]] = set()
         # The engagement of each submission whose batch is under way in `run_submission`.
         self._live: dict[str, str] = {}
+        # The engagements held sched_unwritten whose engagement_held event is not yet logged: noted under the
+        # scheduler's lock (`_unwritten`) and logged once its call returns (`_log_unwritten`). `_logging` is taken
+        # around the list alone.
+        self._unlogged: list[str] = []
+        self._logging = threading.Lock()
         # Told, when set, of what the batches saw, each with time.monotonic() read once they saw it: ("held",
         # engagement) each time a batch's check finds its engagement held, ("taken", call id) once a call's row is
         # leased and the scheduler counts it taken, and ("go", call id) each time the hold, asked again by a taken
@@ -323,13 +328,23 @@ class Pump:
 
     def _unwritten(self, engagement: str, why: str) -> None:
         """The scheduler could not record a decision of `engagement`'s: hold it and say so. Called under the
-        scheduler's lock, which already holds the engagement, so this never calls the scheduler."""
+        scheduler's lock, which already holds the engagement, so this never calls the scheduler; a hold it places is
+        noted, and its event logged once the scheduler's call has returned (`_log_unwritten`)."""
         placed = self.holds.reason(engagement) is None
         if placed:
             self.holds.hold(engagement, SCHED_UNWRITTEN)
         self._warn(f"{why}; engagement {engagement} is held ({SCHED_UNWRITTEN}), its calls stay queued, and knight "
                    "continue takes it up again")
         if placed:
+            with self._logging:
+                self._unlogged.append(engagement)
+
+    def _log_unwritten(self) -> None:
+        """Log the engagement_held event of each sched_unwritten hold `_unwritten` noted, outside the scheduler's
+        lock: the batch threads call it after their scheduler calls, and the pump's loop on each pass."""
+        with self._logging:
+            noted, self._unlogged = self._unlogged, []
+        for engagement in noted:
             log_error(SCHED_UNWRITTEN, engagement)
 
     def sync_held(self) -> None:
@@ -379,6 +394,7 @@ class Pump:
     def _serve(self) -> None:
         try:
             while not self._stop.is_set():
+                self._log_unwritten()
                 try:
                     found = self._next()
                 except (commitsvc.CommitError, queuestore.QueueError) as exc:
@@ -415,6 +431,7 @@ class Pump:
                 batches = list(self._batches.values())
             for thread in batches:
                 thread.join()
+            self._log_unwritten()
 
     def next(self) -> Submission | None:
         """The oldest submission with a queued row, an admit entry in the chain, an engagement not held and no batch
@@ -687,6 +704,8 @@ class Pump:
         except sched.SchedError as exc:
             self._hold(sub, SETUP_FAILED, f"submission {sub.sub_id} cannot start: {exc}")
             return
+        finally:
+            self._log_unwritten()
         # From here `next` counts this batch by what the scheduler holds of it, no longer as a batch starting up.
         with self._lock:
             self._calls[sub.sub_id] = {r.call_id: r.priority_class for r in rows}
@@ -788,6 +807,7 @@ class Pump:
             while True:
                 self.sync_held()
                 n = self.sched.pick_for(sub.sub_id, give_up)
+                self._log_unwritten()
                 if n is None and not stopped():
                     # The submission has no call left for the scheduler to start, or a worker of the batch died.
                     return None
@@ -832,6 +852,7 @@ class Pump:
             # The call is this thread's until its result lands, so a command it waits on names itself in flight.
             observe.bind(ids[n], sub.engagement)
             self.sched.took(ids[n])
+            self._log_unwritten()
             self._event("taken", ids[n])
 
         def on_result(n: int, result: run.Result | osint.Result) -> None:
@@ -858,6 +879,7 @@ class Pump:
                     freed.add(n)
                 observe.unbind()
                 self.sched.finished(ids[n])
+                self._log_unwritten()
             with lock:
                 answered.add(n)
 
@@ -910,6 +932,7 @@ class Pump:
                     self._live.pop(sub.sub_id, None)
                 with lock:
                     count = len(answered)
+                self._log_unwritten()
                 eventlog.emit("run_ended", engagement=sub.engagement, calls=count)
 
     def _stop_lane(self, engagement: str, lane: str, why: str) -> None:

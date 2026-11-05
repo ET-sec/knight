@@ -31,6 +31,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
+import queue_rows
 from knight import admission, approval, audit, commitsvc, control, credential, dispatch, eventlog, events, failure, keystore, knightd, observe, osint, passkey, paths, pump, queuestore, run, sched, scope
 from knight import records as knight_records
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
@@ -3360,13 +3361,48 @@ def test_a_hold_logs_an_error_event_with_the_failure_class_and_reason_code(tmp_p
     assert holds.reason(ENG) == pump.SCOPE_UNRECORDED
     assert _held_events() == [("error", events.FAILURE, {"reason_code": "scope_unrecorded", "failure_class": "operator"})]
     runner._unwritten(ENG, "the drill's record was not written")
+    runner._log_unwritten()
     assert len(_held_events()) == 1
     holds.release(ENG)
     runner._unwritten(ENG, "the drill's record was not written")
     assert holds.reason(ENG) == pump.SCHED_UNWRITTEN
+    runner._log_unwritten()
     assert _held_events()[1:] == [("error", events.FAILURE,
                                    {"reason_code": "sched_unwritten", "failure_class": "infra_transient"})]
     assert not [e for e in daemon_events() if e["kind"] == "engagement_held"]
+
+
+def test_a_hold_for_a_decision_the_scheduler_could_not_record_is_logged_outside_its_lock(monkeypatch, tmp_path):
+    """Failed before its change: the scheduler calls the pump's hook for a decision it could not
+    record under its own lock, and the hook wrote the engagement_held event there, a file write that held up every
+    thread waiting on the scheduler. The hook now notes the engagement, and the event is written once the scheduler's
+    call has returned: by the batch's thread after it, or by the pump's loop on its next pass."""
+    holds = control.Holds()
+    runner = pump.Pump(RecordsAfterOneFailure(), holds, sched.Scheduler(1))  # type: ignore[arg-type]
+    sub = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), sub_id="a" * 32)
+    # The row is built sealed, as admission stores it, and opened as the pump hands the scheduler its rows.
+    rows = queue_rows.in_memory([queuestore.Row(
+        call_id="c" * 32, sub_id=sub.sub_id, idx=0, engagement=ENG, run_id="r1", lane="scout", tool="nmap", rank=None,
+        payload=queue_rows.document(ENG, "c" * 32, call("a.lab.test")), priority_class="P3", cost=0)])
+    locked: list[tuple[str, bool]] = []
+    real = pump.eventlog.emit
+
+    def emit(kind: str, *args: Any, **kwargs: Any) -> bool:
+        locked.append((kind, runner.sched._lock.locked()))
+        return real(kind, *args, **kwargs)
+
+    monkeypatch.setattr(pump.eventlog, "emit", emit)
+    runner.sched.add(sub, rows)
+    assert holds.reason(ENG) == pump.SCHED_UNWRITTEN
+    assert locked == []
+    monkeypatch.setattr(runner, "_next", lambda: None)
+    monkeypatch.setattr(runner._stop, "wait", lambda seconds: runner._stop.set())
+    runner._serve()
+    assert locked == [("engagement_held", False)]
+    assert _held_events() == [("error", events.FAILURE,
+                               {"reason_code": "sched_unwritten", "failure_class": "infra_transient"})]
+    runner._log_unwritten()
+    assert len(locked) == 1
 
 
 def test_an_error_event_carries_the_failure_class_and_reason_code():
