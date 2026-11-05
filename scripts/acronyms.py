@@ -7,8 +7,9 @@ HEAD: Markdown prose, outside fenced code, inline code, HTML comments, tags
 and link targets, and Python comments and docstrings. A word of capitals with
 at least two letters, an `s` plural taken off, fails unless the same file at
 HEAD spells it out on or before its line, as `Words (TOKEN)` or
-`TOKEN (Words`, docs/glossary.md spells it out or lists it in its first
-column, or ALLOWED holds it. A word with a digit, one written as part of a
+`TOKEN (Words`, with words that can stand for it (explained() says which),
+docs/glossary.md spells it out or lists it in its first column, or ALLOWED
+holds it. A word with a digit, one written as part of a
 path, an attribute or an id such as GA-305, one right after inline code or a
 Python file name, and in a Python file a name its code uses, are code and
 pass. The tool warns, and still exits 0, on a "not X, Y" or "Not X. Y." shape
@@ -34,14 +35,18 @@ GIT_SECONDS = 60
 CLEARED = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 GLOSSARY = "docs/glossary.md"
 # Widely known acronyms, and capitalized words the docs use that are no acronym: file names, environment variables,
-# signal names, and the keywords of HTTP, SQL and Dockerfiles.
+# signal and errno names, and the keywords of HTTP, SQL and Dockerfiles. Each is a word tokens() reads whole.
 ALLOWED = frozenset({
-    "API", "ASCII", "CI", "CLI", "CPU", "CSS", "CSV", "DNS", "GPU", "HTML", "HTTP", "HTTPS", "ID", "IP", "IPv4",
-    "IPv6", "JSON", "OK", "OPA", "OS", "PDF", "PNG", "PR", "RAM", "SHA", "SQL", "SSH", "TCP", "TLS", "UDP", "UI",
+    "API", "ASCII", "CI", "CLI", "CPU", "CSS", "CSV", "DNS", "GPU", "HTML", "HTTP", "HTTPS", "ID", "IP",
+    "JSON", "OK", "OPA", "OS", "PDF", "PNG", "PR", "RAM", "SHA", "SQL", "SSH", "TCP", "TLS", "UDP", "UI",
     "URL", "USB", "UTC", "UTF", "VM", "XML", "YAML", "AES", "GNU", "HMAC", "NUL", "POSIX", "URI", "UUID",
     "AGENTS", "CONTRIBUTING", "DISCLAIMER", "GOVERNANCE", "LICENSE", "LIMITATIONS", "MANIFEST", "NOTICE", "README",
-    "SECURITY", "STATE", "TODO", "CODEOWNERS", "HOME", "PATH", "SIGHUP", "SIGINT", "SIGKILL", "SIGQUIT", "SIGTERM",
-    "GET", "HEAD", "POST", "PUT", "DELETE", "SELECT", "INSERT", "UPDATE", "FROM", "COPY", "RUN",
+    "SECURITY", "STATE", "TODO", "CODEOWNERS", "UNVERIFIED", "HOME", "PATH",
+    "SIGHUP", "SIGINT", "SIGKILL", "SIGQUIT", "SIGTERM",
+    "EACCES", "EAGAIN", "EBADF", "EEXIST", "EINTR", "EINVAL", "EISDIR", "ELOOP", "ENAMETOOLONG", "ENOENT", "ENOSPC",
+    "ENOTDIR", "ENOTEMPTY", "EPERM", "EPIPE", "EROFS", "ESRCH", "ETIMEDOUT", "EXDEV", "ECONNREFUSED",
+    "GET", "HEAD", "POST", "PUT", "DELETE", "SELECT", "INSERT", "UPDATE", "FROM",
+    "ADD", "CMD", "COPY", "ENTRYPOINT", "ENV", "RUN", "WORKDIR",
 })
 WORD = re.compile(r"\w+")
 CAPS = re.compile(r"[A-Z][A-Z0-9]*s?")
@@ -54,7 +59,9 @@ CODE_MARK = "\x00"
 NAMED_IN = re.compile(rf"(?:\.py|{CODE_MARK}) $")
 PAREN = re.compile(r"\(([^()]*)\)")
 ABBREVIATION = re.compile(r"[A-Z][\w&-]*")
-TOKEN_FIRST = re.compile(r"\b([A-Z][A-Z0-9]*[A-Z][A-Z0-9]*)s?\s+\(\s*[A-Za-z]")
+TOKEN_FIRST = re.compile(r"\b([A-Z][A-Z0-9]*[A-Z][A-Z0-9]*)s?\s+\(\s*([A-Za-z])")
+# Words before "(" that can spell its acronym out stop at the end of a sentence, a clause, a table cell or a paragraph.
+CLAUSE_END = re.compile(r"[.!?;|](?:\s|$)|\(|\n\s*\n")
 FENCE = re.compile(r"^\s*(```|~~~)")
 INLINE_CODE = re.compile(r"`[^`]*`")
 COMMENT = re.compile(r"<!--.*?-->")
@@ -82,17 +89,36 @@ def tokens(text: str) -> Iterator[tuple[int, str]]:
         yield m.start(), base
 
 
+def _initial(words: list[str], base: str) -> bool:
+    """Whether one of `words` starts with the first letter of the acronym `base`."""
+    return any(w[0].lower() == base[0].lower() for w in words)
+
+
+def _spelled(words: list[str], base: str) -> bool:
+    """Whether `words` can spell the acronym `base` out: as many words as it has letters, or one with its initial."""
+    return len(words) >= len(base) or _initial(words, base)
+
+
 def explained(text: str) -> dict[str, int]:
-    """Each acronym `text` spells out, and the offset of its first spelling out."""
+    """Each acronym `text` spells out, and the offset of its first spelling out.
+
+    `Words (TOKEN)` counts when the words before the token, in the same clause and inside the parentheses, are as
+    many as its letters or one starts with its first letter, and `TOKEN (Words` when the first word in the
+    parentheses starts with that letter.
+    """
     first: dict[str, int] = {}
     for m in PAREN.finditer(text):
         parts = re.split(r"[\s/,]+", m.group(1).strip())
         if not parts or not all(ABBREVIATION.fullmatch(p) for p in parts):
             continue
+        before = WORD.findall(CLAUSE_END.split(text[max(0, m.start() - 200):m.start()])[-1])
         for offset, base in tokens(m.group(1)):
-            first.setdefault(base, m.start(1) + offset)
+            if _spelled(before + WORD.findall(m.group(1)[:offset]), base):
+                first.setdefault(base, m.start(1) + offset)
     for m in TOKEN_FIRST.finditer(text):
-        first.setdefault(_base(m.group(1)), m.start(1))
+        base = _base(m.group(1))
+        if _initial([m.group(2)], base):
+            first.setdefault(base, m.start(1))
     return first
 
 
@@ -187,23 +213,43 @@ def scan(name: str, text: str, added: set[int], known: set[str]) -> tuple[list[s
 
 def _git(*args: str) -> str:
     env = {k: v for k, v in os.environ.items() if k not in CLEARED}
-    return subprocess.run(["git", *args], env=env, capture_output=True, text=True, timeout=GIT_SECONDS,
-                          check=True).stdout
+    # A file that is not UTF-8 is read with its bad bytes replaced, so it is still checked.
+    return subprocess.run(["git", *args], env=env, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=GIT_SECONDS, check=True).stdout
 
 
-HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _new_path(header: str) -> str | None:
+    """The path a `+++ ` header names, or None for /dev/null. git ends a name that holds a space with a tab, and
+    quotes one that holds a tab, a quote, a backslash or a control character, with C escapes."""
+    header = header.removesuffix("\t")
+    if len(header) > 1 and header.startswith('"') and header.endswith('"'):
+        header = header[1:-1].encode("utf-8").decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
+    return header[2:] if header.startswith("b/") else None
 
 
 def added_lines(diff: str) -> dict[str, set[int]]:
-    """Each file a `git diff -U0` adds lines to, with the numbers of those lines at the new side."""
+    """Each file a `git diff -U0` adds lines to, with the numbers of those lines at the new side.
+
+    A header is read only between hunks: the lines a hunk header counts are skipped, so an added line that reads as
+    `+++ b/x` is a line, not a file.
+    """
     added: dict[str, set[int]] = {}
     name = None
+    old = new = 0
     for line in diff.splitlines():
-        if line.startswith("+++ "):
-            name = line[6:] if line.startswith("+++ b/") else None
+        if line.startswith("-") and old:
+            old -= 1
+        elif line.startswith("+") and new:
+            new -= 1
+        elif line.startswith("+++ "):
+            name = _new_path(line[4:])
         elif name is not None and (m := HUNK.match(line)):
-            start, count = int(m.group(1)), int(m.group(2) or 1)
-            added.setdefault(name, set()).update(range(start, start + count))
+            old, start, new = int(m.group(1) or 1), int(m.group(2)), int(m.group(3) or 1)
+            if new:
+                added.setdefault(name, set()).update(range(start, start + new))
     return added
 
 
@@ -216,14 +262,15 @@ def main(argv: list[str] | None = None) -> int:
         diff = _git("-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "-U0", "-M",
                     "--diff-filter=AMR", "--src-prefix=a/", "--dst-prefix=b/", base, "HEAD", "--", "*.md", "*.py")
         glossary = _git("show", f"HEAD:{GLOSSARY}") if _git("ls-tree", "HEAD", "--", GLOSSARY).strip() else ""
+        texts = {name: (_git("show", f"HEAD:{name}"), lines) for name, lines in sorted(added_lines(diff).items())}
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as err:
         print(f"acronyms: git could not give the diff against {a.since}: {err}", file=sys.stderr)
         return 2
     known = set(ALLOWED) | glossary_terms(glossary)
     errors: list[str] = []
     warnings: list[str] = []
-    for name, lines in sorted(added_lines(diff).items()):
-        found = scan(name, _git("show", f"HEAD:{name}"), lines, known)
+    for name, (text, lines) in texts.items():
+        found = scan(name, text, lines, known)
         errors += found[0]
         warnings += found[1]
     for w in warnings:

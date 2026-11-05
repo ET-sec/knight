@@ -386,7 +386,10 @@ def test_an_added_acronym_nobody_spells_out_fails():
     "RDAP (Registration Data Access Protocol) servers.\n\nThe gate asks each RDAP server.\n",
     "Acronyms used here: open source intelligence (OSINT), Registration Data Access Protocol (RDAP).\n\nRDAP servers.\n",
     "Each Registration Data Access Protocol server (RDAP).\n\nThe gate asks two RDAPs.\n",
-], ids=["words-first", "acronym-first", "acronyms-line", "plural"])
+    "A text message (Short Message Service, SMS) code.\n\nAn SMS code.\n",
+    "A cross-site scripting (XSS) bug.\n\nAn XSS bug.\n",
+    "Hypertext Transfer Protocol (HTTP) Archive (HAR) files.\n\nHAR files.\n",
+], ids=["words-first", "acronym-first", "acronyms-line", "plural", "words-inside", "as-many-words", "after-another"])
 def test_an_acronym_spelled_out_on_or_before_its_line_passes(text):
     assert scan("docs/x.md", text, {1, 2, 3}) == ([], [])
 
@@ -451,6 +454,56 @@ def test_a_not_x_y_shape_in_a_doc_warns_and_never_fails(text, warned):
     assert scan("src/x.py", f"# {text}", {1}) == ([], [])
 
 
+# Parentheses explain an acronym only when they hold or follow words that start with its letter.
+@pytest.mark.parametrize("text, lines", [
+    ("Lone (MNOP) mark.\n\nThe MNOP lane.\n", [1, 3]),
+    ("The WXYZ (see below) lane.\n\nThe WXYZ lane.\n", [1, 3]),
+    ("The RDAP (see below) server.\n", [1]),
+], ids=["no-words-before", "no-words-inside", "rdap-see-below"])
+def test_parentheses_that_do_not_spell_the_acronym_explain_nothing(text, lines):
+    errors, _ = scan("docs/x.md", text, {1, 2, 3})
+    assert [int(e.split(":")[1]) for e in errors] == lines, errors
+
+
+def test_dockerfile_keywords_and_errno_names_pass_and_every_allowed_word_is_a_token():
+    # ADD and ELOOP failed on real commits, and IPv4 and IPv6 could never be read as tokens.
+    assert scan("src/x.py", "# ADD, ENV, CMD, WORKDIR and ENTRYPOINT lines; ELOOP, ENOENT and EACCES.\n", {1}) == (
+        [], [])
+    mod = acronyms()
+    assert sorted(word for word in mod.ALLOWED if list(mod.tokens(word)) != [(0, word)]) == []
+
+
+def test_a_closing_fence_with_text_after_it_still_closes_the_block():
+    # The fence line is skipped whole, the text after it included.
+    assert scan("docs/x.md", "~~~\ncode\n~~~ OSINT notes end\nThe ADR.\n", {1, 2, 3, 4})[0] == [
+        "docs/x.md:4: ADR is not spelled out at or before this line, in docs/glossary.md or in scripts/acronyms.py "
+        "ALLOWED; write the words first with the acronym after them in parentheses, as Open Policy Agent (OPA)"]
+
+
+# A name with a space, a quoted name and an added line that reads as a file header each sent the
+# diff reader to a file that does not exist.
+def test_the_diff_reader_takes_names_from_headers_only_and_unquotes_them():
+    mod = acronyms()
+    diff = ("diff --git a/docs/a b.md b/docs/a b.md\n--- a/docs/a b.md\t\n+++ b/docs/a b.md\t\n@@ -1 +1,2 @@\n-old\n"
+            "+++ b/nowhere.md\n+-- a/x\n\\ No newline at end of file\n@@ -5,0 +7 @@\n+more\n"
+            "diff --git \"a/docs/t\\tb.md\" \"b/docs/t\\tb.md\"\n--- /dev/null\n+++ \"b/docs/t\\tb\\303\\251.md\"\n@@ -0,0 +1 @@\n+x\n"
+            "diff --git a/docs/gone.md b/docs/gone.md\n--- a/docs/gone.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n")
+    assert mod.added_lines(diff) == {"docs/a b.md": {1, 2, 7}, "docs/t\tb\u00e9.md": {1}}
+
+
+def test_a_file_git_cannot_show_exits_2(monkeypatch, capsys):
+    mod = acronyms()
+    diff = "--- a/docs/x.md\n+++ b/docs/x.md\n@@ -0,0 +1 @@\n+The RDAP server.\n"
+
+    def fake(*args):
+        if args[0] == "show":
+            raise subprocess.CalledProcessError(128, ["git", *args])
+        return {"merge-base": "abc\n", "ls-tree": ""}.get(args[0], diff)
+    monkeypatch.setattr(mod, "_git", fake)
+    assert mod.main(["--since", "base"]) == 2
+    assert "acronyms: git could not give" in capsys.readouterr().err
+
+
 def _commit(root: Path, message: str) -> None:
     env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
     subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.test", "-c",
@@ -489,3 +542,17 @@ def test_the_since_mode_reads_only_what_the_branch_adds(tmp_path):
     res = subprocess.run([sys.executable, str(REPO / "scripts" / "acronyms.py")], cwd=root, env=env,
                          capture_output=True, text=True, timeout=60, check=False)
     assert res.returncode == 2 and "--since" in res.stderr
+
+
+def test_the_since_mode_reads_a_file_that_is_not_utf_8_and_a_name_with_a_space(tmp_path):
+    # Each was a traceback.
+    root = planted(tmp_path, {"docs/old.md": "Old.\n"})
+    _commit(root, "base")
+    subprocess.run(["git", "-C", str(root), "branch", "base"], check=True, timeout=60)
+    (root / "docs" / "latin.md").write_bytes(b"Caf\xe9 and the RDAP server.\n")
+    (root / "docs" / "a b.md").write_text("The OSINT lane.\n")
+    gitrepo.stage(root, "docs/latin.md", "docs/a b.md")
+    _commit(root, "branch")
+    res = _since(root, "base")
+    assert (res.returncode, [line.split(" is ")[0] for line in res.stdout.splitlines()], res.stderr) == (
+        1, ["error: docs/a b.md:1: OSINT", "error: docs/latin.md:1: RDAP", "acronyms: 2 errors, 0 warnings"], "")
