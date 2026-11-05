@@ -564,14 +564,20 @@ def test_the_callback_row_says_the_terminal_never_echoes_the_personal_answers() 
     """The terminal echoed each personal answer, so it stood in scrollback and any
     session log. The callback data row says each answer is now read with echo off, and the behavior is
     tests/test_callback.py test_the_terminal_never_echoes_the_personal_answers. Failed before: the row said nothing
-    of what the terminal shows."""
+    of what the terminal shows. The row said no answer reached a session log, which echo
+    off cannot give, since a session recorder that logs keyboard input still keeps it; the row now says so, and that a
+    terminal getpass cannot turn echo off on is refused (tests/test_callback.py
+    test_a_terminal_that_cannot_turn_echo_off_is_refused_before_any_answer). Failed before: the row named the session
+    log."""
     gap, effect, closed = _row_with(_gap_rows(), "officer's name")
-    said = ("On a terminal it shows each question and reads the answer with echo off, so no answer reaches the screen, standard output, "
-            "standard error, scrollback or a session log")
-    assert said in effect, "the callback data row does not say the terminal never echoes an answer"
-    assert "the terminal keeps" not in effect
+    said = ("On a terminal it shows each question and reads the answer with echo off, so no answer is shown on the screen or reaches "
+            "standard output, standard error or scrollback, but a session recorder that logs keyboard input still keeps it")
+    assert said in effect, "the callback data row does not say what echo off gives"
+    assert "a terminal that cannot turn echo off is refused before the first answer" in effect
+    assert "session log" not in effect and "the terminal keeps" not in effect
     test = (ROOT / "tests" / "test_callback.py").read_text()
     assert "def test_the_terminal_never_echoes_the_personal_answers(" in test
+    assert "def test_a_terminal_that_cannot_turn_echo_off_is_refused_before_any_answer(" in test
 
 
 def test_the_domain_prefix_row_says_scope_sign_refuses_the_seven_key_file() -> None:

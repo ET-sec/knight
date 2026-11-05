@@ -833,6 +833,27 @@ def test_the_terminal_never_echoes_the_personal_answers(tmp_path, capsys, monkey
     assert {name: body[name] for name in PERSONAL} == {name: FIELDS[name] for name in PERSONAL}
 
 
+def test_a_terminal_that_cannot_turn_echo_off_is_refused_before_any_answer(tmp_path, capsys, monkeypatch):
+    # When getpass cannot turn echo off it warns with GetPassWarning and reads the answer
+    # with echo on, so the answer shows on the screen and stands in scrollback. Failed before: the warning was only
+    # a warning, every answer was echoed on standard output and standard error, and the call was recorded.
+    path, key, pub = signed(tmp_path, letter())
+    argv = _callback_argv(path, key, pub)
+    at = argv.index("--fields-fd")
+    os.close(int(argv[at + 1]))
+    del argv[at:at + 2]
+    monkeypatch.setattr(sys, "stdin", _EchoingTerminal("".join(f"{FIELDS[name]}\n" for name in PERSONAL)))
+    monkeypatch.setattr(getpass, "getpass", getpass.fallback_getpass)
+    before = len(_recorded())
+    code = cli.main(argv)
+    out, err = capsys.readouterr()
+    for name in PERSONAL:
+        assert FIELDS[name] not in out and FIELDS[name] not in err, name
+    assert code == 2
+    assert "this terminal cannot turn echo off, so an answer would show on the screen; nothing was recorded" in err
+    assert len(_recorded()) == before
+
+
 def test_without_a_descriptor_or_a_terminal_the_callback_is_refused(tmp_path, capsys, monkeypatch):
     path, key, pub = signed(tmp_path, letter())
     argv = _callback_argv(path, key, pub)
