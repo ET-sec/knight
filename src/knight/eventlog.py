@@ -362,7 +362,7 @@ def export_chain(engagement: str) -> Export:
     if type(engagement) is not str or not paths.safe_id(engagement):
         return Export(0, 0)
     exported = skipped = 0
-    more = read = False
+    more = took = False
     opened: list[int] = []
     try:
         try:
@@ -378,7 +378,7 @@ def export_chain(engagement: str) -> Export:
         read, ended = _read_from(chain, at.offset)
         whole, _ = audit.whole_lines(read.decode("utf-8", "surrogateescape"))
         lines = whole.split("\n")[:-1]
-        read = bool(lines)
+        took = bool(lines)
         more = len(lines) > EXPORT_LINES or not ended
         now = datetime.now(UTC)
         try:
@@ -404,7 +404,7 @@ def export_chain(engagement: str) -> Export:
         _warn("exported", f"an audit chain could not be exported to the event log ({reason})")
         # A pass that failed once it had read whole lines left some of them, or the cursor past them, unwritten, so a
         # later pass tries again from the cursor.
-        more = more or read
+        more = more or took
     finally:
         _close(opened)
     return Export(exported, skipped, more)
