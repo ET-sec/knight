@@ -151,8 +151,8 @@ _JSON_STRUCTURE = re.compile(r'["\\\[\]{}]')
 def _loads(raw: bytes | str) -> Any:
     """json.loads, but a document nested deeper than MAX_JSON_DEPTH is refused with a ValueError before parsing,
     so over-deep records are refused the same way on every interpreter. Every caller already catches ValueError:
-    the record, query detail and loot readers report it as 'not a JSON document', read_plan as 'cannot read plan',
-    and the stderr lookup returns None, so the cap needs no new handling at the call sites.
+    the record, query detail, callback detail and loot readers report it as 'not a JSON document', read_plan as
+    'cannot read plan', and the stderr lookup returns None, so the cap needs no new handling at the call sites.
 
     Knight writes every record as UTF-8, so the bytes are decoded as UTF-8 (one leading byte order mark dropped,
     as parse.utf8 allows) and both the scan and the parser read that one text. json.loads of bytes would instead
@@ -1192,7 +1192,7 @@ class Reader:
         except OSError as exc:
             raise RecordError(f"the sealed details {digest} of the phone callback are missing") from exc
         try:
-            body = json.loads(self._open(blob, EVIDENCE, digest))
+            body = _loads(self._open(blob, EVIDENCE, digest))
         except evidence.EvidenceError as exc:
             raise RecordError(f"the sealed details {digest} do not match their hash, or were not sealed for this engagement ({exc})") from exc
         except (ValueError, RecursionError) as exc:

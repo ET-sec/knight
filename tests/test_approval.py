@@ -38,6 +38,28 @@ def signed(keys):
     return approval.sign(dict(CALL), "operator-1", keys[0])
 
 
+
+def test_an_over_deep_approval_file_is_an_approval_error(tmp_path):
+    # On CPython 3.12 json.loads raises RecursionError on very deep nesting, which load_json let
+    # escape; on 3.14 the parser reads it and the list is refused as no JSON object. Either way it is an ApprovalError.
+    path = tmp_path / "approval.json"
+    path.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+    with pytest.raises(approval.ApprovalError, match=f"{path}"):
+        approval.load_json(path, "approval")
+
+
+def test_a_parser_that_recurses_too_deep_is_an_approval_error(tmp_path, monkeypatch):
+    # The same refusal whichever interpreter runs the suite: a RecursionError from the parser is refused as unreadable.
+    path = tmp_path / "approval.json"
+    path.write_text("{}", encoding="utf-8")
+
+    def recurse(text):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(approval.json, "loads", recurse)
+    with pytest.raises(approval.ApprovalError, match=f"cannot read approval {path}: maximum recursion depth exceeded"):
+        approval.load_json(path, "approval")
+
 def test_sign_then_verify_sets_the_flag(signed, keys):
     verified = approval.verify(signed, CALL, "operator-1", keys[1])
     assert verified["signature_verified"] is True

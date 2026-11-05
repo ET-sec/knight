@@ -100,9 +100,12 @@ def canonical_bytes(approval: dict[str, Any]) -> bytes:
 
 
 def load_json(path: Path, what: str) -> dict[str, Any]:
+    """The JSON object in `path`, or an ApprovalError. records._loads holds the depth cap, but records imports
+    approval, so approval cannot import records: this reader keeps json.loads and refuses a RecursionError as
+    unreadable, since CPython 3.12's parser raises one on very deep nesting."""
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ApprovalError(f"cannot read {what} {path}: {exc}") from exc
     if not isinstance(doc, dict):
         raise ApprovalError(f"{path} is not a JSON object")

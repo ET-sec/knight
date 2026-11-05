@@ -621,6 +621,24 @@ def test_nesting_past_the_cap_after_a_string_with_an_escape_is_still_refused(as_
         records._loads(text.encode() if as_bytes else text)
 
 
+
+@pytest.mark.parametrize("depth", [records.MAX_JSON_DEPTH, 100_000], ids=["one-past-the-cap", "past-the-recursion-limit"])
+def test_over_deep_sealed_callback_details_are_refused_as_not_a_json_document(depth):
+    # callback_detail parsed the opened blob with json.loads, so the depth cap did not hold there.
+    # One level past the cap was returned as the details, and a blob past the recursion limit was refused only because
+    # CPython 3.12's parser happens to raise RecursionError, which 3.14's does not. Both are now the cap's ValueError.
+    from knight import callback
+
+    sealed.key(ENGAGEMENT)
+    personal = ", ".join(f'"{name}": "x"' for name in callback.PERSONAL)
+    raw = f'{{"engagement": "{ENGAGEMENT}", "salt": {"[" * depth + "]" * depth}, {personal}}}'.encode()
+    digest = records.store_evidence(ENGAGEMENT, raw)
+    with pytest.raises(records.RecordError, match="are not a JSON document") as caught:
+        records.open(ENGAGEMENT).callback_detail({"fields": {callback.SEALED: digest}})
+    cause = caught.value.__cause__
+    assert not isinstance(cause, RecursionError)
+    assert f"nests deeper than {records.MAX_JSON_DEPTH} levels" in str(cause)
+
 # A queued call document is sealed under a payload key the writer card derives.
 # Each test below failed before it: records.py had no seal_payload, open_payload, queue_card, queue_alias or queue_dedup.
 
