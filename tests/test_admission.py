@@ -311,6 +311,11 @@ def test_admission_never_asks_the_gate(service, signed, monkeypatch, tmp_path):
     found = admission.submit(request(signed, planned(2, plan), batch=str(path)), CLIENT, service)
     assert found["refused"] == [] and len(found["admitted"]) == 2
     assert [r.approval_expires for r in stored()] == [expires, expires]
+    # So is a call carrying its own approval, its expiry stored with its row.
+    own = stamp(datetime.now(UTC), 1800)
+    found = admission.submit(request(signed, [approved("h5.lab.test", own, "n-own")]), CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 1
+    assert [r.approval_expires for r in stored() if r.call_id in found["admitted"]] == [own]
     found = admission.submit(request(signed, kf.calls(5)), CLIENT, service)
     assert found["refused"] == [] and len(found["admitted"]) == 5
     # A call the gate would refuse (a target outside the scope) is still admitted: run.execute keeps that check.
