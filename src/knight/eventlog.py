@@ -263,7 +263,8 @@ def _set_cursor(folder: int, cursor: Cursor) -> None:
 
 def _read_from(fd: int, offset: int) -> tuple[bytes, bool]:
     """The chain's bytes from `offset`, READ_BYTES at a time, until EXPORT_BYTES are read with a newline among them
-    or the chain ends, so a line longer than the bound is still read whole; and whether the chain's end was reached."""
+    or the chain ends, so a line longer than the bound is still read whole; and whether the read reached the chain's
+    size, which a read that stops at the bound may do too."""
     chunks: list[bytes] = []
     size, whole = 0, False
     while chunk := os.pread(fd, READ_BYTES, offset + size):
@@ -271,7 +272,7 @@ def _read_from(fd: int, offset: int) -> tuple[bytes, bool]:
         size += len(chunk)
         whole = whole or b"\n" in chunk
         if size >= EXPORT_BYTES and whole:
-            return b"".join(chunks), False
+            return b"".join(chunks), offset + size >= os.fstat(fd).st_size
     return b"".join(chunks), True
 
 

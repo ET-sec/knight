@@ -20,6 +20,7 @@ import stat
 import sys
 import threading
 import tomllib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -960,3 +961,35 @@ def test_a_log_another_process_rotated_first_is_written_and_spends_no_warning(pr
     assert [e["data"]["count"] for e in _lines(_daemon_file())] == [11]
     assert capsys.readouterr().err == ""
     assert eventlog._warned == set()
+
+
+
+OLD = "2026-01-01T00:00:00.000000Z"
+
+
+def _now_stamp(seconds: float = 0) -> str:
+    return (datetime.now(UTC) + timedelta(seconds=seconds)).strftime(events.TIME_FORMAT)
+
+
+@pytest.mark.parametrize("shape", ["longer-than-the-bound", "exactly-the-bound"])
+def test_the_newest_entry_waits_when_a_pass_reads_to_the_bound_and_the_chains_end_together(monkeypatch, shape):
+    """Failed before its change: a pass whose read reached EXPORT_BYTES with a newline among the
+    bytes said the chain had not ended, even when those bytes were the chain's last, so its newest entry was exported
+    at once, inside audit._write_entry's window. A pass now takes the chain's end from its size, so the newest entry
+    waits here too: after an entry 10 bytes longer than the bound, and when two entries fill the bound exactly."""
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 3600)
+    newest = _line(1, "b" * 64, "call_committed", when=_now_stamp())
+    if shape == "longer-than-the-bound":
+        first = _line(0, when=OLD, pad="")
+        first = _line(0, when=OLD, pad="x" * (eventlog.EXPORT_BYTES + 10 - len(first)))
+        assert len(first) == eventlog.EXPORT_BYTES + 10
+    else:
+        first = _line(0, when=OLD, pad="")
+        first = _line(0, when=OLD, pad="x" * (eventlog.EXPORT_BYTES - len(newest) - len(first)))
+        assert len(first) + len(newest) == eventlog.EXPORT_BYTES
+    _raw_chain(first, newest)
+    assert eventlog.export_chain(ENG) == (1, 0, True)
+    assert [e["data"]["seq"] for e in _exported()] == [0]
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
+    assert eventlog.export_chain(ENG) == (1, 0, False)
+    assert [e["data"]["seq"] for e in _exported()] == [0, 1]
