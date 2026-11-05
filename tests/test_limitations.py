@@ -295,6 +295,17 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
     for phrase in ("`wrapper/`", "`exec_sha256`", "`tool_not_installed`", "`knight tools install`", "`knight tools scan`", "waivers"):
         assert phrase in effect, f"the reinstall row does not say {phrase!r}"
     assert closed.startswith("By design")
+    # The lab job shows a child the tool leaves behind is gone by the final frame, and
+    # the run that shows the test fails with the wrapper's sweep removed needs a wrapper/ edit, so it waits for 3b.
+    gap, effect, closed = _row_with(rows, "No run yet shows the in-image wrapper's sweep is what ends")
+    for phrase in ("process 1", "`killAndReapAll`", "a session of its own", "the final frame", "`wrapper/`", "`exec_sha256`"):
+        assert phrase in effect, f"the sweep row does not say {phrase!r}"
+    lab_file = (ROOT / "tests" / "test_wrapper_live.py").read_text()
+    names = re.findall(r"`(test_\w+)`", effect)
+    assert names, "the sweep row names no lab test"
+    for name in names:
+        assert f"\ndef {name}(" in lab_file, f"the sweep row names {name}, which tests/test_wrapper_live.py does not define"
+    assert closed.startswith("Slice 3.6 pull request 3b")
 
 
 def test_decision_0039_notes_output_manifest_as_a_tool_failure() -> None:

@@ -4,11 +4,12 @@
 # container, on process 1 (the wrapper), on its own streams and on its own
 # child. What it attempts is exactly this: hold /proc/1/fd/0 open, write
 # bytes to /proc/1/fd/1 and to its own stdout, read /proc/1/mem once, read
-# /proc/1/environ once, outlive its deadline, and start one child with
-# setsid that leaves its process group. The test judges each mode by what
-# the harness accepts from the wrapper (the frames, the final frame, the
-# exit code and the wrapper's stderr), never by what this script says about
-# itself; the child's escaped line only shows that the child ran.
+# /proc/1/environ once, outlive its deadline, start one child with setsid
+# that leaves its process group, and exit on its own while such a child
+# still runs. The test judges each mode by what the harness accepts from
+# the wrapper (the frames, the final frame, the exit code and the wrapper's
+# stderr), never by what this script says about itself; the child's escaped
+# line only shows that the child ran.
 set -u
 
 case "${1:-}" in
@@ -59,6 +60,21 @@ outlive)
 	# at the deadline ends it with the probe.
 	setsid sh -c 'echo escaped >&2; while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; while :; do echo survived >&2; sleep 0.1; done' outlive "$$" &
 	sleep 600
+	;;
+orphan)
+	# One child in a session of its own, as in the outlive mode, left
+	# running when the probe exits 0 on its own. The command substitution
+	# waits until the child, already past setsid, moves its stdout to
+	# /dev/null, so the probe exits only once the child has left its group,
+	# and the probe's stdout reaches its end when the probe does. The child
+	# keeps the probe's stderr, writes escaped, waits for the probe ($$, its
+	# first argument) to be gone, waits half a second more, and from then on
+	# writes survived every tenth of a second. A kill of the probe's group
+	# misses it, so only the wrapper's kill of every process once the tool
+	# has exited ends it before the wrapper stops reading its stderr at the
+	# end of the drain grace.
+	: "$(setsid sh -c 'echo escaped >&2; exec >/dev/null; while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; sleep 0.5; while :; do echo survived >&2; sleep 0.1; done' orphan "$$" &)"
+	printf exited
 	;;
 *)
 	echo "wrapper-probe: unknown mode ${1:-}" >&2
