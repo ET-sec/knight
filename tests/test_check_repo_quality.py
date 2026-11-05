@@ -371,7 +371,7 @@ def test_prose_after_a_comment_or_beside_one_is_read():
 
 
 def test_a_python_name_and_a_string_are_code_and_a_docstring_is_read_whole():
-    python = ("import numpy as NP\nx = os.SEP\n\n\ndef RDAP(TLD):\n    pass\n\n\nclass ADR:\n    pass\n\n\n"
+    python = ("import numpy as NP\nx = os.SEP\n\n\ndef RDAP(x, TLD=1):\n    pass\n\n\nclass ADR:\n    pass\n\n\n"
               "# NP, SEP, RDAP, TLD and ADR are names here.\n")
     assert scan("src/x.py", python, set(range(1, 14))) == ([], [])
     assert scan("src/x.py", 'x = "The OSINT lane."\n', {1}) == ([], [])
