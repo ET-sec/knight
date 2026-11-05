@@ -1961,7 +1961,9 @@ def test_a_doh_lookup_is_named_in_flight_for_a_bound_thread_and_the_file_is_gone
     """Failed before its change: no file was written while a lookup ran. The thread that waits on a request
     (`_bounded`, under https and https_at) names `doh lookup` while it waits, when a call is bound to it, and the file
     is gone after an answer, after a failure and after the deadline, whose DnsTransportError text is unchanged. The
-    request runs on a worker of its own, so only the waiting thread's binding counts."""
+    request runs on a worker of its own, so only the waiting thread's binding counts. The answer
+    and the failure wait under a deadline of 30 seconds, so a loaded runner never times them out, and only the hung
+    request waits under 0.2."""
     from knight import observe
 
     seen = []
@@ -1981,7 +1983,7 @@ def test_a_doh_lookup_is_named_in_flight_for_a_bound_thread_and_the_file_is_gone
         release.wait(10)
         return 200, {}, b"late"
 
-    monkeypatch.setattr(doh, "DEADLINE_SECONDS", 0.2)
+    monkeypatch.setattr(doh, "DEADLINE_SECONDS", 30)
     observe.bind(CALL_ID, "eng-1")
     try:
         assert doh._bounded("https://resolver.example.com/dns-query", answered) == (200, {}, b"ok")
@@ -1989,6 +1991,7 @@ def test_a_doh_lookup_is_named_in_flight_for_a_bound_thread_and_the_file_is_gone
         with pytest.raises(doh.DnsError, match="canary.lab.test refused"):
             doh._bounded("https://resolver.example.com/dns-query", failed)
         assert _inflight() == []
+        monkeypatch.setattr(doh, "DEADLINE_SECONDS", 0.2)
         with pytest.raises(doh.DnsTransportError) as caught:
             doh._bounded("https://resolver.example.com/dns-query", hung)
         assert str(caught.value) == "https://resolver.example.com/dns-query did not answer within 0.2 seconds"

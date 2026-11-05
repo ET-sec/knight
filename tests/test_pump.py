@@ -3326,17 +3326,26 @@ def test_a_submission_logs_run_started_and_run_ended_to_its_engagement_file(monk
 def test_a_live_engagements_event_log_names_no_lab_target(monkeypatch, signed):
     """An event carries ids, kinds, classes and counts, and never a target. A run over every
     lab name, a decoy and two gate refusals among them, leaves no lab name and no `.lab.test` in any file of the event
-    log, while its events are there."""
+    log, while its events are there. The engagement's chain is exported before the scan, so the
+    chain_entry events of its entries, which name each target, are among what is scanned."""
     stub(monkeypatch, Starts(decoys=("decoy.lab.test",), refused=("offscope.lab.test", "excluded.lab.test")))
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: ["c1"])
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
     batch = [call(name, rank=n + 1, lane="web" if name == "decoy.lab.test" else "scout")
              for n, name in enumerate(LAB_NAMES)]
     with kf.running() as daemon:
         submitted(signed, batch, workers=1)
         wait_for(finished(daemon, len(batch)), what="the submission to finish")
         wait_for(ended(), what="the run_ended event")
-    assert [e["kind"] for e in engagement_events()] == ["run_started", "run_ended"]
-    assert any(e["kind"] == "lane_stopped" for e in audit.entries(ENG))
+        chain = audit.entries(ENG)
+        while eventlog.export_chain(ENG).more:
+            pass
+    kinds = [e["kind"] for e in engagement_events()]
+    assert set(kinds) == {"run_started", "run_ended", "chain_entry"}
+    assert kinds.count("run_started") == kinds.count("run_ended") == 1
+    assert {e["seq"] for e in chain} <= {e["data"]["seq"] for e in engagement_events() if e["kind"] == "chain_entry"}
+    assert any(e["kind"] == "lane_stopped" for e in chain)
+    assert any(name in json.dumps(chain) for name in LAB_NAMES)
     raw = logged_bytes()
     assert raw
     for name in LAB_NAMES:

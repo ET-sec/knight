@@ -210,24 +210,32 @@ def test_every_emit_call_in_src_names_a_registered_kind():
     assert "not_a_registered_kind" not in events.KINDS
 
 
-def test_no_event_carries_a_payload_a_target_argument_a_receiver_address_or_a_secret(probe, capsys):
+def test_no_event_carries_a_payload_a_target_argument_a_receiver_address_or_a_secret(probe, monkeypatch, capsys):
+    """Every field and data key of every kind refuses each canary, and its warning names none. The
+    warnings given are forgotten before each emit and read after it, so each refusal's own warning is checked,
+    and an error kind's other keys hold good values, so each key is the one refused."""
     rows = list(events.KINDS.values())
+
+    def refused(kind: str, severity: object = None, **fields: object) -> None:
+        monkeypatch.setattr(eventlog, "_warned", set())
+        assert eventlog.emit(kind, severity, **fields) is False  # type: ignore[arg-type]
+        err = capsys.readouterr().err
+        assert err.count("knightd: warning:") == 1 and "canary" not in err.lower(), err
+
     for canary in CANARIES:
         for kind in rows:
-            base = {key: None for key in kind.data}
-            assert eventlog.emit(kind.name, engagement=canary, **base) is False
-            assert eventlog.emit(kind.name, call_id=canary, **base) is False
-            assert eventlog.emit(kind.name, severity=canary, **base) is False  # type: ignore[arg-type]
-            assert eventlog.emit(kind.name, target=canary, **base) is False
+            base = ({key: spec.values[0] for key, spec in kind.data.items()} if kind.category == "error"
+                    else {key: None for key in kind.data})
+            refused(kind.name, engagement=canary, **base)
+            refused(kind.name, call_id=canary, **base)
+            refused(kind.name, severity=canary, **base)
+            refused(kind.name, target=canary, **base)
             for key in kind.data:
-                assert eventlog.emit(kind.name, **{**base, key: canary}) is False
-        assert eventlog.emit(canary) is False
+                refused(kind.name, **{**base, key: canary})
+        refused(canary)
     written = _all_bytes(paths.home())
-    err = capsys.readouterr().err
     for canary in CANARIES:
         assert canary.encode() not in written
-        assert "canary" not in err.lower()
-    assert err.count("knightd: warning:") == 1
 
 
 def test_one_event_is_one_line_and_files_are_owner_only(probe):
@@ -636,6 +644,8 @@ def test_no_export_record_carries_an_entry_body_a_target_an_argument_or_a_key_id
     assert eventlog.export_chain(ENG) == (1, 0, False)
     assert eventlog.export_chain("eng-2") == (1, 0, False)
     for engagement in (ENG, "eng-2"):
+        # Each engagement's one entry is there, so the checks below are never of no event.
+        assert len(_exported(engagement)) == 1
         for event in _exported(engagement):
             assert sorted(event) == sorted(events.FIELDS)
             assert set(event["data"]) == {"seq", "hash", "entry_kind"}

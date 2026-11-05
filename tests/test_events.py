@@ -220,6 +220,9 @@ def test_an_unknown_field_a_missing_field_or_a_wrong_type_fails():
     _refused(_event(call_id=7), "call_id")
     _refused(_event(knight_version="9.9.9"), "knight_version")
     events.validate(_event(engagement=None, call_id=None))
+    # No refusal names the value it refused.
+    for field in ("schema", "time", "category", "severity", "kind", "call_id", "knight_version"):
+        assert CANARY not in _refused(_event(**{field: CANARY}), field), field
 
 
 def test_the_word_alert_is_only_the_category_in_events_py():
@@ -256,7 +259,12 @@ def test_the_schema_version_is_read_from_one_constant(monkeypatch):
         events.validate(_event(schema="knight.event/1"))
 
 
+# The OCSF class uids of events.OCSF_CLASS but Base Event's 0, which any literal may hold.
+OCSF_UIDS = frozenset({6003, 2002, 6008, 2004, 6002})
+
+
 def test_the_ocsf_table_is_in_events_py_only():
+    assert {k.uid for k in events.OCSF_CLASS.values()} - {0} == OCSF_UIDS
     holders = []
     for path in _python_files():
         text = path.read_text(encoding="utf-8")
@@ -270,6 +278,15 @@ def test_the_ocsf_table_is_in_events_py_only():
                         "Application Lifecycle"):
             if caption in text and path.name != "events.py":
                 holders.append((path.relative_to(REPO).as_posix(), caption))
+        # A copy of the table under another name, a literal that holds two or more of its class
+        # uids, is a holder too.
+        if path.name != "events.py":
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Dict, ast.Tuple, ast.List, ast.Set)):
+                    uids = {inner.value for inner in ast.walk(node) if isinstance(inner, ast.Constant)
+                            and type(inner.value) is int and inner.value in OCSF_UIDS}
+                    if len(uids) >= 2:
+                        holders.append((path.relative_to(REPO).as_posix(), f"line {node.lineno}"))
     assert sorted(holders) == [("src/knight/events.py", "OCSF_CLASS"), ("src/knight/events.py", "OCSF_SEVERITY"),
                                ("src/knight/events.py", "OCSF_VERSION")]
 
