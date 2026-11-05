@@ -308,7 +308,9 @@ def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons
         if artifacts:
             _place_artifacts(name, copy, artifacts)
         try:
-            built = subprocess.run(daemon.argv("build", "-q", "--label", f"knight.src={copied}", "-t", wanted, str(copy)), capture_output=True, text=True, timeout=BUILD_SECONDS, check=False, env=env)
+            # A call bound to this thread (observe.bind, knightd's pump) is named as waiting on the build while it runs.
+            with observe.in_flight("docker build"):
+                built = subprocess.run(daemon.argv("build", "-q", "--label", f"knight.src={copied}", "-t", wanted, str(copy)), capture_output=True, text=True, timeout=BUILD_SECONDS, check=False, env=env)
         except subprocess.TimeoutExpired as exc:
             raise ImageError(f"building {name} took longer than {BUILD_SECONDS} seconds; check network access to the base image registry, then run knight tools build") from exc
     if built.returncode != 0:
@@ -533,11 +535,13 @@ def image_id(wanted: str, *, daemon: daemons.Daemon) -> str | None:
     a daemon that did not answer has not said it lacks the image. An id that is not sha256:<64 hex> raises ImageError.
     """
     try:
-        # Replacement, never a UnicodeDecodeError: a daemon's stderr is not checked to be UTF-8.
-        have = subprocess.run(
-            daemon.argv("image", "inspect", "--format", "{{.Id}}", wanted),
-            capture_output=True, text=True, errors="replace", timeout=daemons.INSPECT_SECONDS, check=False, env=daemon.env(),
-        )
+        # Replacement, never a UnicodeDecodeError: a daemon's stderr is not checked to be UTF-8. A call bound to this
+        # thread is named as waiting on the inspect while it runs, as in _labelled.
+        with observe.in_flight("docker image inspect"):
+            have = subprocess.run(
+                daemon.argv("image", "inspect", "--format", "{{.Id}}", wanted),
+                capture_output=True, text=True, errors="replace", timeout=daemons.INSPECT_SECONDS, check=False, env=daemon.env(),
+            )
     except subprocess.TimeoutExpired as exc:
         raise daemons.DaemonTimeout(
             f"the Docker daemon {daemon.name} at {daemon.host} did not give the id of {wanted} in {daemons.INSPECT_SECONDS} seconds;"

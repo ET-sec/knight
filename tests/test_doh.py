@@ -1942,3 +1942,69 @@ def test_a_unit_test_that_reaches_a_real_served_file_fails(monkeypatch):
     monkeypatch.setattr(doh, "_request", cut)
     with pytest.raises(pytest.fail.Exception, match="served file"):
         doh.https_at("192.0.2.1", SERVED_NAME, "/.well-known/knight-authorization.txt")
+
+
+# --- A DNS over HTTPS lookup a call waits on is named in flight ---------------------------
+
+
+CALL_ID = "0123456789abcdef0123456789abcdef"
+
+
+def _inflight():
+    from knight import observe
+
+    return [(r["call_id"], r["engagement"], r["label"]) for r in observe.read().records]
+
+
+@pytest.mark.usefixtures("threads_end_with_their_test")
+def test_a_doh_lookup_is_named_in_flight_for_a_bound_thread_and_the_file_is_gone_after_the_deadline(monkeypatch):
+    """Failed before its change: no file was written while a lookup ran. The thread that waits on a request
+    (`_bounded`, under https and https_at) names `doh lookup` while it waits, when a call is bound to it, and the file
+    is gone after an answer, after a failure and after the deadline, whose DnsTransportError text is unchanged. The
+    request runs on a worker of its own, so only the waiting thread's binding counts."""
+    from knight import observe
+
+    seen = []
+
+    def answered(holder):
+        seen.append(_inflight())
+        return 200, {}, b"ok"
+
+    def failed(holder):
+        seen.append(_inflight())
+        raise doh.DnsError("canary.lab.test refused")
+
+    release = threading.Event()
+
+    def hung(holder):
+        seen.append(_inflight())
+        release.wait(10)
+        return 200, {}, b"late"
+
+    monkeypatch.setattr(doh, "DEADLINE_SECONDS", 0.2)
+    observe.bind(CALL_ID, "eng-1")
+    try:
+        assert doh._bounded("https://resolver.example.com/dns-query", answered) == (200, {}, b"ok")
+        assert _inflight() == []
+        with pytest.raises(doh.DnsError, match="canary.lab.test refused"):
+            doh._bounded("https://resolver.example.com/dns-query", failed)
+        assert _inflight() == []
+        with pytest.raises(doh.DnsTransportError) as caught:
+            doh._bounded("https://resolver.example.com/dns-query", hung)
+        assert str(caught.value) == "https://resolver.example.com/dns-query did not answer within 0.2 seconds"
+        assert _inflight() == []
+    finally:
+        observe.unbind()
+        release.set()
+    assert seen == [[(CALL_ID, "eng-1", "doh lookup")]] * 3
+
+
+def test_an_unbound_doh_lookup_writes_no_file(monkeypatch):
+    """A lookup on a thread with no call bound (the gate in knight run, knight doctor, a renewal's recheck) writes
+    nothing under run/inflight."""
+    from knight import observe, paths
+
+    observe.unbind()
+    monkeypatch.setattr(paths, "replace_volatile", lambda *a: pytest.fail("an unbound lookup wrote an in-flight file"))
+    assert doh._bounded("https://resolver.example.com/dns-query", lambda holder: (200, {}, b"ok")) == (200, {}, b"ok")
+    assert not (paths.home() / "run").exists()

@@ -1576,3 +1576,133 @@ def test_the_wrapper_probe_builds_the_wrapper_as_nmap_and_naabu_do_and_the_raise
     for bullet in (builder, alpine):
         assert "`tests/live/images/wrapper-probe/Dockerfile`" in bullet, f"the raise step {bullet[:40]!r} does not name the wrapper probe's Dockerfile"
     assert "the four `FROM` lines name one image" in builder
+
+
+# --- The docker build and the third-party image id inspect are named in flight -----------
+
+
+def _unlabelled_then(build):
+    """A docker stub: the label inspect finds no image, so the folder is built, and the build is `build(cmd, kw)`."""
+
+    def run(cmd, **kw):
+        if dockerargv.sub(cmd) == "image":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Error: No such image\n")
+        assert dockerargv.sub(cmd) == "build"
+        return build(cmd, kw)
+
+    return run
+
+
+@pytest.mark.usefixtures("threads_end_with_their_test")
+def test_docker_build_is_named_in_flight_for_a_bound_thread_and_the_file_is_gone_after_a_timeout(tmp_path, monkeypatch):
+    """Failed before its change: no file was written while docker build ran. On a bound thread the build is named
+    `docker build` while it runs, beside the call's id and engagement; the file is gone once it returns, and gone
+    after a build that timed out, whose ImageError text is unchanged."""
+    _canary_box(tmp_path)
+    full = images.source_sha256("canarybox", tmp_path)
+    seen = []
+
+    def built(cmd, kw):
+        seen.append([(r["call_id"], r["engagement"], r["label"]) for r in observe.read().records])
+        assert kw["timeout"] == images.BUILD_SECONDS
+        return subprocess.CompletedProcess(cmd, 0, stdout="sha256:" + "c" * 64 + "\n", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", _unlabelled_then(built))
+    with _bound():
+        assert images.ready("canarybox", tmp_path, daemon=daemons.lanes()) == f"knight-canarybox:{full[:16]}"
+    assert seen == [[(CALL_ID, "eng-1", "docker build")]]
+    assert observe.read() == observe.Found([], 0)
+
+    def hung(cmd, kw):
+        seen.append([r["label"] for r in observe.read().records])
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+    monkeypatch.setattr(images.subprocess, "run", _unlabelled_then(hung))
+    with _bound(), pytest.raises(images.ImageError) as caught:
+        images.ready("canarybox", tmp_path, daemon=daemons.lanes())
+    assert str(caught.value) == (f"building canarybox took longer than {images.BUILD_SECONDS} seconds; check network "
+                                 "access to the base image registry, then run knight tools build")
+    assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)
+    assert seen[-1] == ["docker build"]
+    assert observe.read() == observe.Found([], 0)
+    assert list((paths.home() / "run" / "inflight").iterdir()) == []
+
+
+def test_the_third_party_image_id_inspect_is_named_in_flight(monkeypatch):
+    """Failed before its change: images.image_id, which a third-party tool's call and a call's image ids wait on, wrote
+    no file. On a bound thread its inspect is named `docker image inspect` while it runs, and the file is gone after
+    an answer, a daemon that has no such image, and a daemon that timed out, whose DaemonTimeout text is unchanged."""
+    seen = []
+    answers = iter([subprocess.CompletedProcess([], 0, stdout=IMAGE_ID + "\n", stderr=""),
+                    subprocess.CompletedProcess([], 1, stdout="", stderr="Error: No such image: knight-x:1\n"),
+                    None])
+
+    def inspect(cmd, **kw):
+        assert dockerargv.args(cmd)[:4] == ["image", "inspect", "--format", "{{.Id}}"]
+        seen.append([(r["call_id"], r["label"]) for r in observe.read().records])
+        answer = next(answers)
+        if answer is None:
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        return answer
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", inspect)
+    daemon = daemons.lanes()
+    with _bound():
+        assert images.image_id("knight-x:1", daemon=daemon) == IMAGE_ID
+        assert observe.read() == observe.Found([], 0)
+        assert images.image_id("knight-x:1", daemon=daemon) is None
+        assert observe.read() == observe.Found([], 0)
+        with pytest.raises(daemons.DaemonTimeout) as caught:
+            images.image_id("knight-x:1", daemon=daemon)
+    assert str(caught.value) == (f"the Docker daemon {daemon.name} at {daemon.host} did not give the id of knight-x:1 in "
+                                 f"{daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run "
+                                 "knight doctor")
+    assert seen == [[(CALL_ID, "docker image inspect")]] * 3
+    assert observe.read() == observe.Found([], 0)
+
+
+def test_an_unbound_thread_writes_no_file_for_the_build(tmp_path, monkeypatch):
+    """A build and an image id asked on a thread with no call bound (knight tools build, knight tools install, knight
+    doctor) write nothing under run/inflight and make no run folder."""
+    _canary_box(tmp_path)
+    full = images.source_sha256("canarybox", tmp_path)
+    built = []
+
+    def build(cmd, kw):
+        built.append(dockerargv.sub(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", _unlabelled_then(build))
+    monkeypatch.setattr(paths, "replace_volatile", lambda *a: pytest.fail("an unbound build wrote an in-flight file"))
+    assert images.ready("canarybox", tmp_path, daemon=daemons.lanes()) == f"knight-canarybox:{full[:16]}"
+    assert built == ["build"]
+    assert images.image_id("knight-x:1", daemon=daemons.lanes()) is None
+    assert not (paths.home() / "run").exists()
+
+
+def test_the_build_file_holds_no_argument_target_or_path(tmp_path, monkeypatch):
+    """The file a build names holds the seven keys of observe.KEYS and nothing of the build: no argument, tag, label,
+    folder name, copy path, hash or daemon address."""
+    _canary_box(tmp_path)
+    full = images.source_sha256("canarybox", tmp_path)
+    raw = []
+
+    def build(cmd, kw):
+        raw.append(((paths.home() / "run" / "inflight" / f"{CALL_ID}.json").read_bytes(), list(cmd)))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", _unlabelled_then(build))
+    with _bound("canary-engagement"):
+        images.ready("canarybox", tmp_path, daemon=daemons.lanes())
+    [(written, argv)] = raw
+    record = json.loads(written)
+    assert set(record) == set(observe.KEYS) and record["label"] == "docker build"
+    assert record["engagement"] == "canary-engagement"
+    words = {"canarybox", full, full[:16], "knight.src", "-q", "build-", str(tmp_path), daemons.lanes().host}
+    words |= {part for part in argv if part not in ("build", "docker")}
+    for word in words:
+        assert word.encode() not in written, word

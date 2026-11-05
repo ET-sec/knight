@@ -99,7 +99,7 @@ import dns.rdataset
 import dns.rdatatype
 import dns.rrset
 
-from knight import trust
+from knight import observe, trust
 
 # Fetch(url, body, headers) -> (HTTP status, response headers, body). The default sends HTTPS only.
 Fetch = Callable[[str, bytes | None, dict[str, str]], tuple[int, dict[str, str], bytes]]
@@ -266,8 +266,11 @@ def _bounded(shown: str, send: Callable[[dict[str, Any]], tuple[int, dict[str, s
             holder["error"] = DnsError(f"{shown}: {type(exc).__name__}: {exc}")
 
     worker = threading.Thread(target=work, daemon=True)
-    worker.start()
-    worker.join(DEADLINE_SECONDS)
+    # The request runs on its own worker, so the wait is named on the caller's thread: a call bound to it
+    # (observe.bind, knightd's pump) shows the lookup in flight while it waits.
+    with observe.in_flight("doh lookup"):
+        worker.start()
+        worker.join(DEADLINE_SECONDS)
     if worker.is_alive():
         sock = holder.get("sock")
         if sock is not None:

@@ -18,8 +18,9 @@ The files are volatile (`paths.replace_volatile`, no drive flush): a crash may l
 status, and nothing decides from them. A write or a remove that fails is reported once as a `knightd: warning:`
 line on standard error and never reaches the caller, so observing a call never fails it. This module is one of
 knightd's own (scripts/check_repo.py `KNIGHTD_MODULES`): it never writes the chain or the queue, and it runs no
-command and opens no socket. LIMITATIONS.md says what the record leaves open: two labels so far, no stage, and
-files any same-user code can forge, which can only mislead knight status.
+command and opens no socket. LIMITATIONS.md says what the record leaves open: four labels so far (an image inspect,
+the wait on the install lock, a build and a DNS over HTTPS lookup), no stage, and files any same-user code can forge,
+which can only mislead knight status.
 
 The pump's record, `$KNIGHT_HOME/run/pump.json` (`PUMP_FILE`), says that knightd's pump thread stopped on an
 exception, so knight status does not read a knightd that takes up no more submissions as one that runs them. The pump
@@ -58,7 +59,7 @@ from knight import anchor, paths
 from knight.output import terminal as t
 
 # The fixed vocabulary of commands a file may name. A label joins only with the site that uses it.
-LABELS = ("docker image inspect", "waiting on the install lock")
+LABELS = ("docker image inspect", "waiting on the install lock", "docker build", "doh lookup")
 VERSION = 1
 # The largest file `read` takes, in bytes.
 MAX_BYTES = 4096

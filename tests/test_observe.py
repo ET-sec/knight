@@ -167,7 +167,8 @@ def test_the_file_holds_only_the_seven_keys_and_no_target_argument_or_call_docum
     assert record["label"] in observe.LABELS
     for word in (CANARY, "nmap", "-sV", "target", "args", "tool"):
         assert word.encode() not in raw
-    assert observe.LABELS == (LABEL, "waiting on the install lock")
+    # The build and the DNS over HTTPS lookup a call waits on joined with their sites.
+    assert observe.LABELS == (LABEL, "waiting on the install lock", "docker build", "doh lookup")
 
 
 def _write(name, body, folder):
@@ -608,3 +609,18 @@ def test_a_failed_write_with_no_system_words_is_warned_by_its_class_and_never_ra
     assert f"the record that the pump stopped could not be written ({name})" in err
     assert f"the heartbeat could not be written ({name})" in err
     assert err.count("knightd: warning:") == 3 and CANARY not in err and "None" not in err
+
+
+def test_a_label_outside_the_vocabulary_is_still_refused(monkeypatch):
+    """The vocabulary is the four labels whose sites name them, and a near miss of any of
+    them, or a label padded with an argument or a target, is refused before a write as before."""
+    assert observe.LABELS == ("docker image inspect", "waiting on the install lock", "docker build", "doh lookup")
+    monkeypatch.setattr(paths, "replace_volatile", lambda *a: pytest.fail("a label outside the vocabulary was written"))
+    observe.bind(CALL, "eng-1")
+    for label in ("docker build -q", f"docker build {CANARY}", "docker", "build", "Docker Build", "docker  build",
+                  "doh", f"doh lookup {CANARY}", "doh lookup ", "dns lookup", "docker run", "opa eval"):
+        with pytest.raises(observe.ObserveError) as caught:
+            with observe.in_flight(label):
+                pytest.fail("the body ran under a label outside the vocabulary")
+        assert CANARY not in str(caught.value)
+    assert _files() == []
