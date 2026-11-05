@@ -1,18 +1,21 @@
 """The count of tests a unit test shard ran, and the seconds each module took, for CI (GA-314).
 
 CI's policy job fails when the shards between them ran fewer tests than the floor in scripts/ci-floor.toml, so a
-module dropped from every shard, a filter added to pytest's options or a conftest.py that deselects tests cannot pass
-unseen. Each shard's pytest step sets KNIGHT_SHARD_COUNT=1 (scripts/check_repo.py SHARD_ENV). With it set, the
-process that sees every report writes `collected=<n>` to the file GITHUB_OUTPUT names, which the shard job publishes
-as its `collected` output, and prints the count and the seconds of each module in one block of lines, each starting
-with `knight-shard`, for balancing the shards by time. Without it nothing is registered, so a local run is unchanged.
+module dropped from every shard, a filter added to pytest's options or a conftest.py that deselects or skips tests
+cannot pass unseen. Each shard's pytest step sets KNIGHT_SHARD_COUNT=1 (scripts/check_repo.py SHARD_ENV). With it set,
+the process that sees every report takes the path GITHUB_OUTPUT names out of the environment, so no test and no
+pytest-xdist worker it starts can write to that file, and at the end writes `collected=<n>` there, which the shard job
+publishes as its `collected` output. It also prints the count and the seconds of each module in one block of lines,
+each starting with `knight-shard`, for balancing the shards by time. Without the switch nothing is registered and the
+environment is left alone, so a local run is unchanged.
 
-The count is what pytest's own summary counts as passed, skipped, failed, xfailed and xpassed, each test once: a
-test's call report, or its setup report when it was skipped before its body ran, and a module skipped as a whole,
-whose skip pytest reports once from collection. A test whose setup errors is not counted, and the error fails the
-shard anyway. Under pytest-xdist the controller receives every worker's reports and a worker sees only its own, so
-only the controller counts; without xdist the one process is the controller. A module's seconds add up every phase
-of every test in it, which is the time it holds a worker.
+The count is the tests whose body ran, each once: passed, failed, xfailed and xpassed, read from each test's call
+report. A test skipped in any way, by a marker, a module's pytestmark, a fixture, an autouse fixture, its own body or
+a module skipped whole, and an xfail with run=False, runs no body or none to its end, so it is left out, and a
+conftest.py that skips every test brings the count to 0. A test whose setup errors is left out too, and the error fails
+the shard anyway. Under pytest-xdist the controller receives every worker's reports and a worker sees only its own, so
+only the controller counts; without xdist the one process is the controller. A module's seconds add up every phase of
+every test in it, which is the time it holds a worker.
 """
 
 from __future__ import annotations
@@ -26,27 +29,24 @@ PREFIX = "knight-shard"
 
 
 class Counter:
-    """Counts each test pytest reports once, and adds up each module's seconds."""
+    """Counts each test whose body ran once, adds up each module's seconds, and writes the count to `output`."""
 
-    def __init__(self) -> None:
+    def __init__(self, output: str | None) -> None:
+        self.output = output
         self.ran: set[str] = set()
         self.seconds: dict[str, float] = {}
-
-    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
-        if report.skipped:
-            self.ran.add(report.nodeid)
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         module = report.nodeid.split("::", 1)[0]
         self.seconds[module] = self.seconds.get(module, 0.0) + report.duration
-        if report.when == "call" or (report.when == "setup" and report.skipped):
+        # A call report that skipped is a body that called pytest.skip; one with wasxfail is an xfail whose body ran.
+        if report.when == "call" and (not report.skipped or hasattr(report, "wasxfail")):
             self.ran.add(report.nodeid)
 
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self) -> None:
-        output = os.environ.get("GITHUB_OUTPUT")
-        if output:
-            with open(output, "a", encoding="utf-8") as f:
+        if self.output:
+            with open(self.output, "a", encoding="utf-8") as f:
                 f.write(f"collected={len(self.ran)}\n")
 
     def pytest_terminal_summary(self, terminalreporter) -> None:
@@ -56,6 +56,7 @@ class Counter:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Register the counter in the controller, only when the shard's switch is on; tests/conftest.py calls this."""
+    """Register the counter in the controller, only when the shard's switch is on, and take GITHUB_OUTPUT from the
+    environment before any test or worker starts; tests/conftest.py calls this."""
     if os.environ.get(SWITCH) == "1" and not hasattr(config, "workerinput"):
-        config.pluginmanager.register(Counter(), "knight-shard-count")
+        config.pluginmanager.register(Counter(os.environ.pop("GITHUB_OUTPUT", None)), "knight-shard-count")

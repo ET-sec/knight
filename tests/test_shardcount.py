@@ -1,9 +1,10 @@
 """tests/shardcount.py: each unit test shard counts the tests it ran and times each module, for CI alone.
 
 The policy job fails when the shards between them ran fewer tests than the floor (GA-314), so the count has to be
-the one pytest itself reports: passed, skipped, failed, xfailed and xpassed, each test once, whether pytest-xdist
-spreads the tests over workers or not. Under xdist only the controller sees every worker's reports, so only it
-writes. Each test here runs pytest in a child process over a small tree whose conftest.py is a copy of the real
+the tests whose body ran, each once: passed, failed, xfailed and xpassed, whether pytest-xdist spreads the tests over
+workers or not. A skipped test runs no body, so a conftest.py or a marker that skips tests cannot keep the count up.
+Under xdist only the controller sees every worker's reports, so only it writes, and no test or worker can see the
+file GITHUB_OUTPUT names to add a count of its own. Each test here runs pytest in a child process over a small tree whose conftest.py is a copy of the real
 tests/conftest.py, so the wiring is the one CI runs.
 """
 
@@ -52,6 +53,11 @@ def test_xpasses():
     pass
 
 
+@pytest.mark.xfail(run=False, reason="never run")
+def test_xfails_without_running():
+    assert False
+
+
 @pytest.fixture
 def skipping():
     pytest.skip("in a fixture")
@@ -97,11 +103,51 @@ def test_never():
     pass
 """
 
-# What pytest's own summary says of the tree: 5 + 1 + 2 passed, 3 skipped in tests and 1 module, 1 failed, 1 xfailed,
-# 1 xpassed and 1 error. The count is all of them but the error: a test whose setup errors never ran, and the error
-# fails the shard anyway.
-SUMMARY = {"passed": 8, "skipped": 4, "failed": 1, "xfailed": 1, "xpassed": 1, "error": 1}
-COUNT = sum(SUMMARY.values()) - SUMMARY["error"]
+SKIPPED_BY_PYTESTMARK = """\
+import pytest
+
+pytestmark = pytest.mark.skip(reason="every test in the module")
+
+
+def test_marked_off():
+    pass
+"""
+
+SKIPPED_BY_AUTOUSE = """\
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def off():
+    pytest.skip("an autouse fixture")
+
+
+def test_fixtured_off():
+    pass
+"""
+
+# A test that appends a count of its own to the file GITHUB_OUTPUT names, when it can see one.
+TAMPER = """\
+import os
+
+
+def test_writes_a_count_of_its_own():
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("collected=99999\\n")
+"""
+
+# What pytest's own summary says of the tree: 5 + 1 + 2 passed; 6 skipped, by a marker, in a body, by a fixture, by a
+# module's pytestmark, by an autouse fixture and by a module skipped whole; 1 failed; 2 xfailed, one of them never run;
+# 1 xpassed and 1 error.
+SUMMARY = {"passed": 8, "skipped": 6, "failed": 1, "xfailed": 2, "xpassed": 1, "error": 1}
+# The count is the tests whose body ran: passed, failed, the xfailed one that ran, and xpassed. A skip, however it is
+# made, and an xfail with run=False run no body, so a conftest.py that skips every test cannot keep the count up; a
+# test whose setup errors never ran, and the error fails the shard anyway.
+COUNT = 8 + 1 + 1 + 1
+MODULES = ("test_mixed.py", "test_slow.py", "test_skipped_module.py", "test_skipped_by_pytestmark.py",
+           "test_skipped_by_autouse.py")
 
 
 @pytest.fixture
@@ -112,10 +158,12 @@ def tree(tmp_path):
     (root / "test_mixed.py").write_text(MIXED)
     (root / "test_slow.py").write_text(SLOW)
     (root / "test_skipped_module.py").write_text(SKIPPED_MODULE)
+    (root / "test_skipped_by_pytestmark.py").write_text(SKIPPED_BY_PYTESTMARK)
+    (root / "test_skipped_by_autouse.py").write_text(SKIPPED_BY_AUTOUSE)
     return root
 
 
-def _pytest(root: Path, *args: str, switch: bool, github_output: bool = True) -> tuple[subprocess.CompletedProcess, str]:
+def _pytest(root: Path, *args: str, switch: bool | str, github_output: bool = True, modules: tuple[str, ...] = MODULES) -> tuple[subprocess.CompletedProcess, str]:
     """pytest over `root` in a child with Knight and the test helpers importable, and what it wrote to GITHUB_OUTPUT."""
     output = root.parent / "github-output"
     output.write_text("")
@@ -127,11 +175,13 @@ def _pytest(root: Path, *args: str, switch: bool, github_output: bool = True) ->
     }
     if github_output:
         env["GITHUB_OUTPUT"] = str(output)
-    if switch:
+    if switch is True:
         env[shardcount.SWITCH] = "1"
+    elif isinstance(switch, str):
+        env[shardcount.SWITCH] = switch
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--rootdir={root}",
-         f"--basetemp={root.parent / 'basetemp'}", *args, "test_mixed.py", "test_slow.py", "test_skipped_module.py"],
+         f"--basetemp={root.parent / 'basetemp'}", *args, *modules],
         cwd=root, env=env, capture_output=True, text=True, timeout=300, check=False)
     return proc, output.read_text()
 
@@ -142,7 +192,7 @@ def _summary(stdout: str) -> dict[str, int]:
 
 
 @pytest.mark.parametrize("workers", [["-n", "2"], ["-n", "0"], []], ids=["xdist-2", "xdist-0", "no-xdist"])
-def test_the_count_is_every_test_pytest_reports_once(tree, workers):
+def test_the_count_is_every_test_whose_body_ran_once(tree, workers):
     proc, written = _pytest(tree, *workers, switch=True)
     assert proc.returncode == 1, proc.stdout + proc.stderr  # test_fails fails
     assert _summary(proc.stdout) == SUMMARY, proc.stdout
@@ -160,13 +210,16 @@ def test_each_module_is_timed_in_one_block_ci_logs_keep(tree):
         prefix, what, value, module = line.split(" ")
         assert (prefix, what) == (shardcount.PREFIX, "seconds"), line
         seconds[module] = float(value)
-    assert sorted(seconds) == ["test_mixed.py", "test_slow.py"]
+    assert sorted(seconds) == ["test_mixed.py", "test_skipped_by_autouse.py", "test_skipped_by_pytestmark.py",
+                               "test_slow.py"]
     # Every phase of every test in the module adds up, both sleeps included.
     assert seconds["test_slow.py"] >= 0.4
 
 
-def test_without_the_switch_nothing_is_counted_or_written(tree):
-    proc, written = _pytest(tree, "-n", "2", switch=False)
+@pytest.mark.parametrize("switch", [False, "0", "", "true"], ids=["unset", "zero", "empty", "true"])
+def test_without_the_switch_nothing_is_counted_or_written(tree, switch):
+    # Only KNIGHT_SHARD_COUNT=1 turns the count on, as SHARD_ENV sets it.
+    proc, written = _pytest(tree, "-n", "2", switch=switch)
     assert _summary(proc.stdout) == SUMMARY, proc.stdout
     assert written == ""
     assert shardcount.PREFIX not in proc.stdout
@@ -184,3 +237,45 @@ def test_the_shards_turn_the_count_on():
     check_repo = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(check_repo)
     assert check_repo.SHARD_ENV[shardcount.SWITCH] == "1"
+
+
+SKIP_EVERY_TEST = """
+
+def pytest_itemcollected(item):
+    item.add_marker(pytest.mark.skip(reason="a conftest.py that turns every test off"))
+"""
+
+
+def test_a_conftest_that_skips_every_test_counts_none(tree):
+    with (tree / "conftest.py").open("a", encoding="utf-8") as f:
+        f.write(SKIP_EVERY_TEST)
+    proc, written = _pytest(tree, "-n", "2", switch=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert set(_summary(proc.stdout)) == {"skipped"}, proc.stdout
+    assert written == "collected=0\n"
+
+
+@pytest.mark.parametrize("workers", [["-n", "2"], []], ids=["xdist-2", "no-xdist"])
+def test_no_test_can_add_a_count_of_its_own(tree, workers):
+    (tree / "test_tamper.py").write_text(TAMPER)
+    proc, written = _pytest(tree, *workers, switch=True, modules=("test_tamper.py",))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _summary(proc.stdout) == {"passed": 1}, proc.stdout
+    # The test ran in a worker, or in the controller itself, and saw no GITHUB_OUTPUT: the one line is the count.
+    assert written == "collected=1\n"
+
+
+def test_without_the_switch_github_output_is_left_alone(tree):
+    (tree / "test_tamper.py").write_text(TAMPER)
+    _, written = _pytest(tree, "-n", "2", switch=False, modules=("test_tamper.py",))
+    assert written == "collected=99999\n"
+
+
+def test_a_test_reported_twice_is_counted_once():
+    # A plugin that reruns a test reports its call again under the same id; the count is of tests, not of reports.
+    counter = shardcount.Counter(None)
+    for _ in range(2):
+        counter.pytest_runtest_logreport(pytest.TestReport(
+            "test_x.py::test_rerun", ("test_x.py", 0, "test_rerun"), {}, "passed", None, "call", duration=0.1))
+    assert counter.ran == {"test_x.py::test_rerun"}
+    assert counter.seconds == {"test_x.py": pytest.approx(0.2)}
