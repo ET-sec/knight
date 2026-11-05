@@ -550,6 +550,10 @@ def test_a_re_signed_scope_leaves_no_running_proof_unchecked() -> None:
     note14 = next(line for line in adr14.splitlines() if line.startswith("- Note, 2026-11-05:"))
     note30 = next(line for line in adr30.splitlines() if line.startswith("- Note, 2026-11-05:"))
     assert "holds across a re-sign in every mode" in note14 and "under every summary in its memory" in note14
+    # The recheck reads the latest scope a renewal verified for a summary, which the
+    # note named as the first. Failed before: the note said the scope its first proof was cached for.
+    assert "the scope its first proof was cached for" not in note14
+    assert "the latest scope a renewal verified for it" in note14 and "a call's own check never replaces it" in note14
     assert "in `letter` mode alone" in note30 and "under every summary in the run's memory" in note30
     index = (decisions / "README.md").read_text()
     for number in ("0014", "0030"):
