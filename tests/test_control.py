@@ -503,3 +503,70 @@ def test_a_flag_that_is_a_fifo_holds_its_engagement_and_poll_continue_and_pause_
         finally:
             if os.path.lexists(fifo) and stat.S_ISFIFO(os.lstat(fifo).st_mode):
                 _unblock(fifo)
+
+
+# --- The operator purges a closed engagement's queue rows -----------------------
+
+
+def queued_then_closed(daemon: knightd.Daemon, tmp_path, count: int = 3) -> tuple[list[str], bytes]:
+    """Pause ENG, admit `count` calls of it, lease the first through the commit service as a worker would, then close
+    ENG as knight close leaves it; return the call ids and the chain's bytes."""
+    paused_by_operator()
+    found = kf.ask(kf.submit(kf.signed_scope(tmp_path), kf.calls(count), kf.operator_token()))
+    assert found["refused"] == [] and len(found["admitted"]) == count
+    ids = list(found["admitted"])
+    assert daemon.commit.lease(ids[0])
+    return ids, closed()
+
+
+def test_the_operator_purges_a_closed_engagements_rows_over_the_control_socket(tmp_path):
+    """Failed before its change: purge was no verb of the operator's. The queued rows go and the leased one is named,
+    the chain takes nothing, the engagement stays held, and knightd's own client (purge_closed_engagement) asks the
+    socket while knightd holds the lock. A loop and a viewer may not purge."""
+    with kf.running() as daemon:
+        ids, chain = queued_then_closed(daemon, tmp_path)
+        loop = daemon.tokens.issue("loop")
+        for token in (loop, None):
+            found = ask({"verb": "purge", "engagement": ENG, **({"token": token} if token else {})})
+            assert codes(found) == ["verb_not_allowed"]
+        assert len(daemon.commit.rows(ENG)) == 3
+        found = ask(operator("purge", engagement=ENG))
+        assert found == {"verb": "purge", "engagement": ENG, "purged": 2, "kept": [ids[0]], "refused": []}
+        assert [(r.call_id, r.state) for r in daemon.commit.rows(ENG)] == [(ids[0], "leased")]
+        assert daemon.holds.held(ENG) and control.paused(ENG)
+        step = knightd.purge_closed_engagement(ENG)
+        assert step is not None and ids[0] in step and "knight engagement close again" in step
+        assert daemon.commit.finish(ids[0], type("Halted", (), {"status": "halted"})())
+        assert knightd.purge_closed_engagement(ENG) is None
+        assert daemon.commit.rows(ENG) == [] and daemon.holds.held(ENG)
+        assert audit.chain_path(ENG).read_bytes() == chain
+
+
+def test_purge_of_an_open_engagement_is_refused_not_closed(tmp_path):
+    with kf.running() as daemon:
+        paused_by_operator()
+        found = kf.ask(kf.submit(kf.signed_scope(tmp_path), kf.calls(2), kf.operator_token()))
+        assert found["refused"] == []
+        chain = audit.chain_path(ENG).read_bytes()
+        found = ask(operator("purge", engagement=ENG))
+        assert codes(found) == ["not_closed"] and found["verb"] == "purge"
+        with pytest.raises(knightd.KnightdError, match="not_closed"):
+            knightd.purge_closed_engagement(ENG)
+        # The marker alone is not a close the chain holds.
+        marker = audit.closed_path(ENG)
+        paths.private_dir(marker.parent)
+        marker.write_text("", encoding="utf-8")
+        assert codes(ask(operator("purge", engagement=ENG))) == ["not_closed"]
+        assert codes(ask(operator("purge", engagement="../x"))) == ["bad_request"]
+        assert [r.state for r in daemon.commit.rows(ENG)] == ["queued", "queued"]
+        assert audit.chain_path(ENG).read_bytes() == chain
+        # A closed chain that does not verify is refused chain_broken, its rows kept.
+        audit.append(ENG, audit.CLOSED, {"shred": {"status": "complete"}})
+        path = audit.chain_path(ENG)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        first = json.loads(lines[0])
+        first["data"]["tampered"] = True
+        path.write_text("\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8")
+        found = ask(operator("purge", engagement=ENG))
+        assert codes(found) == ["chain_broken"] and "knight audit repair" in found["refused"][0]["reason"]
+        assert [r.state for r in daemon.commit.rows(ENG)] == ["queued", "queued"]

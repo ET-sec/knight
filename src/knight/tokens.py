@@ -30,11 +30,12 @@ from knight import paths
 
 KINDS = ("operator", "loop", "viewer")
 VERBS: dict[str, set[str]] = {
-    "operator": {"submit", "status", "pause", "continue", "cancel", "escalate", "dlq_retry"},
+    "operator": {"submit", "status", "pause", "continue", "purge", "cancel", "escalate", "dlq_retry"},
     "loop": {"submit", "status", "plan"},
     "viewer": {"status"},
 }
-# Verbs that add or repeat work, which need the operator at the terminal (design rule 5).
+# Verbs that add or repeat work, which need the operator at the terminal (design rule 5). purge only takes work away,
+# from an engagement already closed, so it needs none.
 PRESENCE = {"continue", "escalate", "dlq_retry"}
 NOT_BUILT = {"cancel", "escalate", "dlq_retry", "plan"}
 # The one presence knightd takes in this release: a typed confirmation at the operator's terminal.

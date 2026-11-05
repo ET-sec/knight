@@ -11,7 +11,7 @@ What this module holds:
   is removed (`observe.sweep`), and `observe.STARTED` takes this process's start time, which each record the pump's
   workers write names beside the pid.
 - Its sockets (intake.py): `run/knightd.sock`, where calls are submitted, and `run/control.sock`, where an
-  engagement is paused and continued (control.py). Both are bound owner-only on the main thread once the lock is held
+  engagement is paused and continued, and a closed one's queue rows are purged (control.py). Both are bound owner-only on the main thread once the lock is held
   and before any thread starts, and each is served on threads of its own.
 - The commit service (commitsvc.py), started once the sockets are bound. It opens the queue, takes a new epoch and is
   the only writer of queue.db and of knightd's own `sched` and `knightd_start` entries. It writes nothing to a chain
@@ -19,8 +19,10 @@ What this module holds:
   to nothing. The reconcile the restart runs writes its own entries outside it, as `knight reconcile` does.
 - The restart (`recover`), once the epoch is taken and before any token is written, so before any client is
   answered and before the pump takes a call. Each engagement with unfinished rows is settled from its own chain:
-  - A closed engagement (its marker, or `engagement_closed` in its chain) is held and paused as `halted`, its rows
-    as they were, and nothing is written to its chain.
+  - A closed engagement (its marker, or `engagement_closed` in its chain) is held and paused as `halted`, and
+    nothing is written to its chain. When its chain verifies and holds `engagement_closed`, its queued and finished
+    rows are purged first (`CommitService.purge_closed`), and its leased and started rows stay as they were; with
+    its marker alone, every row stays as it was.
   - Its chain is read, verified (`audit.entries`). One that does not verify keeps the engagement paused
     (`chain_broken`) with its rows untouched, and knightd names `knight audit repair`.
   - When a row is leased or started under an older epoch, or a row's call reached its commit, `reconcile.reconcile`
@@ -47,6 +49,10 @@ What this module holds:
   flag and each chain's `lane_stopped` entries with no operator continue after them, so neither a restart nor a crash
   reopens a lane.
 - The epoch's tokens (tokens.py): the operator's is written to `run/operator.token` once the epoch is known.
+- The purge knight close asks for (`purge_closed_engagement`): while a knightd holds the lock it is asked on
+  control.sock with the operator's token; while none does, the lock is taken for the purge alone and the rows go
+  through `commitsvc.purge_offline`, so no knightd can start beside it. A knightd that took the lock in between is
+  asked once. A knightd that does not answer, or any other failure, is named, with the step to finish it.
 - The pauses (control.py): before either socket is served, every pause flag in `$KNIGHT_HOME/pause` holds its
   engagement and is recorded once; `Daemon.serve` reads the folder again every `POLL_SECONDS`, so a flag written
   beside a running knightd holds within that. Then the control socket and the intake start, and the intake takes
@@ -120,6 +126,10 @@ PAYLOAD_UNSEALED = "payload_unsealed"
 HALTED = pump.HALTED
 # The states a dead knightd may have left a row in with its call possibly taken.
 TAKEN = ("leased", "started")
+# How long knight close waits for a running knightd's answer to a purge (`purge_closed_engagement`).
+PURGE_SECONDS: float = 10
+# What finishes a purge that failed, and one that left leased or started rows.
+CLOSE_AGAIN = "run knight engagement close again"
 # macOS's confstr name for the user's own temporary folder (_CS_DARWIN_USER_TEMP_DIR), which Python does not name.
 DARWIN_USER_TEMP_DIR = 65537
 # sysctl's name for one process's kinfo_proc on macOS: CTL_KERN, KERN_PROC, KERN_PROC_PID.
@@ -489,6 +499,26 @@ def _admits(entries: list[dict[str, Any]]) -> dict[str, int]:
     return found
 
 
+def _purge_closed(commit: commitsvc.CommitService, engagement: str) -> None:
+    """At the restart, purge a closed engagement's queued and finished rows once its verified chain holds
+    `engagement_closed`. One whose chain does not verify, or holds only the marker, keeps every row, as before."""
+    try:
+        entries = audit.entries(engagement)
+    except (audit.AuditError, UnicodeDecodeError, ValueError):
+        return
+    if audit.closed_entry(entries) is None:
+        return
+    try:
+        purged, kept = commit.purge_closed(engagement)
+    except (commitsvc.CommitError, audit.AuditError, queuestore.QueueError, OSError) as exc:
+        _warn(f"the queue rows of {engagement}, which is closed, could not be purged ({exc}); they stay as they were "
+              f"and it stays held; {CLOSE_AGAIN} {engagement}")
+        return
+    count = f"{purged} queue row{'' if purged == 1 else 's'}"
+    left = f"; {len(kept)} leased or started stay as they were: {', '.join(kept)}" if kept else ""
+    print(f"knightd: {t(engagement)} is closed, so {count} of it were purged{t(left)}", file=sys.stderr)
+
+
 def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: control.Holds,
                        pause: bool = True) -> str | None:
     """Settle what a dead knightd left of one engagement (module docstring, the restart), then pause it. Return None
@@ -502,11 +532,13 @@ def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: 
         return reason
 
     if audit.closed_path(engagement).exists():
+        _purge_closed(commit, engagement)
         return failed(HALTED)
     entries = _chain(engagement)
     if entries is None:
         return failed(CHAIN_BROKEN)
     if audit.closed_entry(entries) is not None:
+        _purge_closed(commit, engagement)
         return failed(HALTED)
     rows = commit.rows(engagement, queuestore.UNFINISHED)
     starts = _starts(entries)
@@ -582,6 +614,65 @@ def withdraw_unsealed(commit: commitsvc.CommitService) -> None:
             count = f"{len(moved)} call{'' if len(moved) == 1 else 's'}"
             _warn(f"{count} of {engagement} that an older knightd queued with their documents in plaintext were "
                   f"withdrawn ({PAYLOAD_UNSEALED}) and never ran; submit them again with knight run --detach")
+
+
+def _left(engagement: str, kept: list[str]) -> str | None:
+    """None when a purge took every row of the engagement, else the step by hand that finishes it."""
+    if not kept:
+        return None
+    return (f"{len(kept)} call{'' if len(kept) == 1 else 's'} of {engagement} were leased or started, so their queue "
+            f"rows stay: {', '.join(kept)}; {CLOSE_AGAIN} once knightd has settled them")
+
+
+def _purge_asked(client: intake.Client, engagement: str, pid: int | None) -> str | None:
+    """Ask the knightd that holds the lock to purge the engagement on its control socket, as the operator."""
+    named = f"knightd (pid {pid})" if pid is not None else "knightd (its pid file does not name it yet)"
+    again = f"stop it, then {CLOSE_AGAIN} {engagement}"
+    try:
+        answer = client.ask(intake.CONTROL_SOCKET, {"verb": "purge", "engagement": engagement}, operator=True,
+                            seconds=PURGE_SECONDS)
+    except intake.ClientError as exc:
+        raise KnightdError(f"{named} did not purge the queue rows of {engagement} ({exc}); {again}") from exc
+    refused = answer.get("refused")
+    kept = answer.get("kept")
+    if isinstance(refused, list) and refused:
+        why = "; ".join(f"{r.get('reason_code')}: {r.get('reason')}" if isinstance(r, dict) else str(r)
+                        for r in refused)
+        raise KnightdError(f"{named} refused the purge of {engagement} ({why}); {again}")
+    if (refused != [] or answer.get("verb") != "purge" or type(answer.get("purged")) is not int
+            or not isinstance(kept, list) or not all(isinstance(i, str) for i in kept)):
+        raise KnightdError(f"{named} answered the purge of {engagement} with something other than a purge's answer; "
+                           f"{again}")
+    return _left(engagement, kept)
+
+
+def purge_closed_engagement(engagement: str) -> str | None:
+    """Purge a closed engagement's queued and finished rows, for knight close. While a knightd holds the lock it is
+    asked on control.sock; while none does, the lock is taken for the purge alone (`commitsvc.purge_offline`), and a
+    knightd that took it in between is asked once. Return None when every row went, else the step by hand naming the
+    leased and started calls that stay. Raise KnightdError naming why when the rows were not purged."""
+    folder = run_dir()
+    client = intake.Client(folder)
+    try:
+        pid = client.holder()
+    except intake.ClientError as exc:
+        raise KnightdError(f"whether knightd runs on this Knight home cannot be told ({exc}), so the queue rows of "
+                           f"{engagement} were not purged; {CLOSE_AGAIN} {engagement}") from exc
+    if pid is not None:
+        return _purge_asked(client, engagement, pid)
+    try:
+        held = lock(folder)
+    except Locked as exc:
+        return _purge_asked(client, engagement, exc.pid)
+    try:
+        purged = commitsvc.purge_offline(engagement)
+    except (commitsvc.CommitError, audit.AuditError, queuestore.QueueError, OSError) as exc:
+        code = f"{exc.code}: " if isinstance(exc, commitsvc.NotClosed) else ""
+        raise KnightdError(f"the queue rows of {engagement} were not purged ({code}{exc}); {CLOSE_AGAIN} "
+                           f"{engagement}") from exc
+    finally:
+        held.release()
+    return _left(engagement, purged[1])
 
 
 def rebuild_lanes(commit: commitsvc.CommitService, lanes: control.LaneHolds) -> None:

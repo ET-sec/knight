@@ -40,8 +40,13 @@ first, then the frame, then the token, the verb and presence (`Tokens.check`). T
   so no call starts because of a continue the chain does not hold. An engagement with a held lane and no pause can
   be continued too. A pause that lands while the continue is being recorded keeps the engagement paused, and a lane
   held after the continue read the lanes stays held.
-- `submit` is refused `wrong_socket`, since it belongs to the intake. A loop or a viewer can neither pause nor
-  continue, and `escalate`, `dlq_retry` and `cancel` are only answered: `Tokens.check` refuses them before anything
+- `purge`, for the operator, with no presence, since it only takes work away: refused `not_closed` unless the
+  engagement's chain holds `engagement_closed`, and `chain_broken` when the chain does not verify. Otherwise the
+  commit service removes the engagement's queued and finished rows (`CommitService.purge_closed`) and writes no
+  entry, and the answer names how many went (`purged`) and the call ids of the leased and started rows that stay
+  (`kept`). The engagement stays held. knight close asks it through `knightd.purge_closed_engagement`.
+- `submit` is refused `wrong_socket`, since it belongs to the intake. A loop or a viewer can neither pause, continue
+  nor purge, and `escalate`, `dlq_retry` and `cancel` are only answered: `Tokens.check` refuses them before anything
   here runs.
 
 Every answer carries `refused`, a list of `{"index", "reason_code", "reason"}`, empty when the request was done. The
@@ -381,7 +386,8 @@ class Holds:
 
 
 class Control(intake.Intake):
-    """The control socket's server. It reads requests as the intake does and answers status, pause and continue."""
+    """The control socket's server. It reads requests as the intake does and answers status, pause, continue and
+    purge."""
 
     thread_name = THREAD
 
@@ -497,7 +503,7 @@ class Control(intake.Intake):
                     "refused": []}, None
         if verb == "submit":
             return refusal("wrong_socket", f"submit is asked on {intake.INTAKE_SOCKET}; {intake.CONTROL_SOCKET} takes "
-                           "status, pause and continue", verb), None
+                           "status, pause, continue and purge", verb), None
         # Tokens.check already holds these to the operator; asked again here, so no other kind writes or clears a flag.
         if kind != "operator":
             return refusal("verb_not_allowed", f"a {kind} client may not {verb}", verb), None
@@ -508,7 +514,35 @@ class Control(intake.Intake):
                 return refusal("presence_required", f"continue needs the operator at the terminal (presence "
                                f"{tokens.TERMINAL!r})", verb), None
             return self.proceed(request, client), None
+        if verb == "purge":
+            return self.purge(request), None
         return refusal("not_built", f"{verb} is not built yet", verb), None
+
+    def purge(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Purge: a closed engagement's queued and finished rows go through the commit service, which writes no entry;
+        its hold stays."""
+        engagement = request.get("engagement")
+        try:
+            pause_path(engagement)
+        except ControlError as exc:
+            return refusal("bad_request", str(exc), "purge")
+        assert isinstance(engagement, str)
+        try:
+            entries = audit.entries(engagement)
+        except (audit.AuditError, ValueError) as exc:
+            # A byte in the chain that is not UTF-8 raises a ValueError; that chain does not verify either.
+            return refusal("chain_broken", f"the audit chain of {engagement} does not verify ({exc}), so its queue "
+                           f"rows are not purged; mend it with knight audit repair {engagement}", "purge")
+        if audit.closed_entry(entries) is None:
+            return refusal(commitsvc.NotClosed.code, f"{engagement} is not closed: its audit chain holds no "
+                           f"{audit.CLOSED} entry, so its queue rows are not purged", "purge")
+        try:
+            purged, kept = self.commit.purge_closed(engagement)
+        except commitsvc.NotClosed as exc:
+            return refusal(exc.code, str(exc), "purge")
+        except (commitsvc.CommitError, audit.AuditError, queuestore.QueueError, OSError) as exc:
+            return refusal("purge_failed", f"the queue rows of {engagement} could not be purged: {exc}", "purge")
+        return {"verb": "purge", "engagement": engagement, "purged": purged, "kept": kept, "refused": []}
 
     def pause(self, request: dict[str, Any], client: dict[str, Any]) -> tuple[dict[str, Any], Callable[[], None] | None]:
         engagement = request.get("engagement")

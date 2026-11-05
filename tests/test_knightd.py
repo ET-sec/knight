@@ -452,3 +452,150 @@ def test_queued_calls_an_older_knightd_left_in_plaintext_are_withdrawn_at_start_
     assert canary["eng-old-a"].encode() not in held and canary["eng-old-b"].encode() not in held
     # The closed engagement's rows are left where they are: the engagement stays held as halted.
     assert canary["eng-old-shut"].encode() in held
+
+
+# --- knightd purges a closed engagement's queue rows ----------------------------
+
+SHUT = "eng-shut"
+
+
+def dead_queue(engagement: str, states: tuple[str, ...]) -> list[queuestore.Row]:
+    """One submission of `engagement` with a row in each of `states`, as a knightd of epoch 1 that died left it,
+    written by the test with no knightd running. Return the rows as admitted, each with its sealed document."""
+    store = queuestore.SqliteQueue(queuestore.queue_path(), writer=True)
+    try:
+        epoch = store.bump_epoch()
+        sub = queuestore.Submission(sub_id=f"sub-{engagement}", engagement=engagement, run_ids=("r1",),
+                                    scope_path="/s.yaml", pub_path="/s.pub", batch_path=None, workers=1, per_target=1,
+                                    client_kind="operator", payload_sha256="0" * 64,
+                                    admitted_at="2026-11-03T00:00:00+00:00")
+        made = []
+        for n in range(len(states)):
+            call_id = os.urandom(16).hex()
+            made.append(queuestore.Row(call_id=call_id, sub_id=sub.sub_id, idx=n, engagement=engagement, run_id="r1",
+                                       lane="recon", tool="nmap", rank=n + 1,
+                                       payload=queue_rows.document(engagement, call_id, {"target": f"h{n}.lab.test"})))
+        assert store.enqueue(sub, made, cap=100) == len(made)
+        for row, state in zip(made, states, strict=True):
+            if state != "queued":
+                assert store.lease(row.call_id, epoch)
+            if state in queuestore.FINAL:
+                assert store.transition(row.call_id, state)
+        assert store.admit_seq(sub.sub_id, 1) is not False
+    finally:
+        store.close()
+    return made
+
+
+def shut(engagement: str, layers: tuple[str, ...] = ("marker", "entry")) -> bytes:
+    """Close `engagement` as knight close leaves it, or with only the layers named; return its chain's bytes."""
+    if "entry" in layers:
+        audit.append(engagement, audit.CLOSED, {"shred": {"status": "complete"}})
+    if "marker" in layers:
+        marker = audit.closed_path(engagement)
+        paths.private_dir(marker.parent)
+        marker.write_text("", encoding="utf-8")
+    return audit.chain_path(engagement).read_bytes()
+
+
+def queue_bytes() -> bytes:
+    path = queuestore.queue_path()
+    return b"".join((path.parent / n).read_bytes() for n in (path.name, path.name + "-wal", path.name + "-shm")
+                    if (path.parent / n).exists())
+
+
+@pytest.mark.parametrize("layers", [("entry",), ("marker", "entry")])
+def test_a_restart_purges_a_closed_engagements_rows_and_then_exits_idle(monkeypatch, capsys, layers):
+    """Failed before its change: the restart held the closed engagement with its rows as they were, so knightd never
+    went idle. Its verified chain holds engagement_closed, so its rows go, it stays held as halted, its chain takes
+    nothing, and with no unfinished call left knightd exits idle."""
+    made = dead_queue(SHUT, ("queued", "queued", "done"))
+    chain = shut(SHUT, layers)
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 0.3)
+    monkeypatch.setattr(knightd, "POLL_SECONDS", 0.05)
+    daemon = knightd.start()
+    try:
+        assert daemon.commit.rows(SHUT) == []
+        assert daemon.holds.reason(SHUT) == "halted"
+        assert daemon.serve() == 0
+    finally:
+        daemon.close()
+    err = capsys.readouterr().err
+    assert "idle" in err
+    assert [line for line in err.splitlines() if SHUT in line and "purged" in line and "3 queue rows" in line]
+    assert audit.chain_path(SHUT).read_bytes() == chain
+    held = queue_bytes()
+    assert not [r.call_id for r in made[:2] if (r.payload or b"") in held]
+
+
+def test_purge_closed_engagement_takes_the_lock_when_knightd_is_down(monkeypatch):
+    """With no knightd, the rows are purged under the daemon lock, taken for the purge alone: the queued and finished
+    ones go, the leased one is named in the step left, another engagement's rows stay. An engagement whose chain holds
+    no engagement_closed keeps its rows, and with no queue file there is nothing to purge and none is made."""
+    shut("eng-none")
+    assert knightd.purge_closed_engagement("eng-none") is None
+    assert not queuestore.queue_path().exists()
+    made = dead_queue(SHUT, ("queued", "leased", "done"))
+    other = dead_queue("eng-open", ("queued",))
+    shut(SHUT)
+    real = commitsvc.purge_offline
+    seen: list[str] = []
+
+    def under_the_lock(engagement: str) -> tuple[int, list[str]]:
+        with pytest.raises(knightd.Locked, match=f"pid {os.getpid()}"):
+            knightd.lock(knightd.run_dir())
+        seen.append(engagement)
+        return real(engagement)
+
+    monkeypatch.setattr(commitsvc, "purge_offline", under_the_lock)
+    step = knightd.purge_closed_engagement(SHUT)
+    assert seen == [SHUT]
+    assert step is not None and made[1].call_id in step
+    assert "run knight engagement close again once knightd has settled them" in step
+    reader = queuestore.SqliteQueue(queuestore.queue_path())
+    try:
+        assert [(r.call_id, r.state) for r in reader.rows(SHUT)] == [(made[1].call_id, "leased")]
+        assert [r.call_id for r in reader.rows("eng-open")] == [other[0].call_id]
+    finally:
+        reader.close()
+    # The lock went with the purge.
+    knightd.lock(knightd.run_dir()).release()
+    assert (made[0].payload or b"") not in queue_bytes()
+    with pytest.raises(knightd.KnightdError, match="not_closed"):
+        knightd.purge_closed_engagement("eng-open")
+    knightd.lock(knightd.run_dir()).release()
+    # A knightd that took the lock between the two reads is asked once, and one that cannot be reached is named.
+    monkeypatch.setattr(knightd, "lock", lambda folder: (_ for _ in ()).throw(knightd.Locked(4242)))
+    with pytest.raises(knightd.KnightdError, match="pid 4242"):
+        knightd.purge_closed_engagement(SHUT)
+
+
+def test_purge_closed_engagement_names_a_hung_knightd(monkeypatch):
+    """A knightd that holds its lock and never answers on its control socket fails the purge, naming its pid and what
+    to do; every row stays."""
+    from knight import intake, tokens
+
+    made = dead_queue(SHUT, ("queued", "queued"))
+    shut(SHUT)
+    monkeypatch.setattr(knightd, "PURGE_SECONDS", 0.5)
+    folder = knightd.run_dir()
+    held = knightd.lock(folder)
+    places = [folder / intake.INTAKE_SOCKET, folder / intake.CONTROL_SOCKET]
+    # Listening and never accepting, with this epoch's operator token written: a knightd that hung.
+    bound = list(zip(intake.bind_sockets(places), places, strict=True))
+    tokens.Tokens(1, folder)
+    try:
+        began = time.monotonic()
+        with pytest.raises(knightd.KnightdError) as found:
+            knightd.purge_closed_engagement(SHUT)
+        assert time.monotonic() - began < 10
+    finally:
+        intake.close_sockets(bound)
+        held.release()
+    why = str(found.value)
+    assert f"pid {os.getpid()}" in why and "stop it, then run knight engagement close again" in why
+    reader = queuestore.SqliteQueue(queuestore.queue_path())
+    try:
+        assert [r.call_id for r in reader.rows(SHUT, ("queued",))] == [r.call_id for r in made]
+    finally:
+        reader.close()

@@ -31,7 +31,7 @@ def refusal(tok: tokens.Tokens, token: str | None, verb: str, presence: str | No
 
 def test_each_client_kind_has_exactly_its_verbs():
     assert tokens.VERBS == {
-        "operator": {"submit", "status", "pause", "continue", "cancel", "escalate", "dlq_retry"},
+        "operator": {"submit", "status", "pause", "continue", "purge", "cancel", "escalate", "dlq_retry"},
         "loop": {"submit", "status", "plan"},
         "viewer": {"status"},
     }
@@ -94,3 +94,16 @@ def test_presence_is_accepted_only_from_an_operator_at_a_terminal():
         assert refusal(tok, None, verb, "terminal") == "verb_not_allowed"
     # A verb that needs no presence ignores it.
     assert refusal(tok, loop, "submit", "terminal") is None
+
+
+def test_purge_is_the_operators_alone_and_needs_no_presence():
+    """Failed before its change: no kind could ask purge. It only takes work away,
+    from an engagement already closed, so it needs no presence; a loop and a viewer may not ask it."""
+    assert "purge" in tokens.VERBS["operator"]
+    assert "purge" not in tokens.PRESENCE and "purge" not in tokens.NOT_BUILT
+    tok = tokens.Tokens(4)
+    for presence in (None, "terminal"):
+        assert refusal(tok, tok.operator, "purge", presence) is None
+    assert tok.check(tok.operator, "purge") == "operator"
+    for token in (tok.issue("loop"), None):
+        assert refusal(tok, token, "purge") == "verb_not_allowed"

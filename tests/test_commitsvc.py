@@ -440,3 +440,56 @@ def test_withdraw_writes_nothing_when_no_named_row_is_queued(service):
     assert (len(audit.entries(ENGAGEMENT)), len(audit.entries("eng-other"))) == (mine, elsewhere)
     assert [r.state for r in service.rows(ENGAGEMENT)] == ["leased", "done"]
     assert [r.state for r in service.rows("eng-other")] == ["queued"]
+
+
+# --- A closed engagement's queue rows are purged ---------------------------------
+
+
+def test_purge_closed_refuses_an_engagement_that_is_not_closed(service):
+    """Failed before its change: the service had no `purge_closed`. An engagement whose chain holds no
+    `engagement_closed` keeps every row, and so does one whose chain does not verify; neither takes an entry."""
+    sub = submission()
+    new = rows(sub, 3)
+    assert service.admit(sub, new, cap=1_000, client=CLIENT).admitted
+    chain = audit.chain_path(ENGAGEMENT).read_bytes()
+    with pytest.raises(commitsvc.NotClosed, match="not closed") as refused:
+        service.purge_closed(ENGAGEMENT)
+    assert refused.value.code == "not_closed"
+    with pytest.raises(commitsvc.NotClosed):
+        commitsvc.purge_offline(ENGAGEMENT)
+    assert [r.state for r in service.rows(ENGAGEMENT)] == ["queued"] * 3
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == chain
+    # A closed chain that no longer verifies is refused as well, naming why.
+    audit.append(ENGAGEMENT, audit.CLOSED, {"shred": {"status": "complete"}})
+    path = audit.chain_path(ENGAGEMENT)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0])
+    first["data"]["tampered"] = True
+    path.write_text("\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8")
+    with pytest.raises(commitsvc.CommitError, match="does not verify"):
+        service.purge_closed(ENGAGEMENT)
+    assert [r.state for r in service.rows(ENGAGEMENT)] == ["queued"] * 3
+
+
+def test_purge_closed_takes_the_rows_and_leaves_no_document_in_the_log(service):
+    """The engagement's queued and finished rows go with their submission's last row, its leased one stays and is
+    named, another engagement's rows are left alone, no entry is written, and the log is cut to nothing."""
+    sub, other = submission(), submission("eng-other")
+    new, marks = marked(sub, 4)
+    theirs = rows(other, 2)
+    assert service.admit(sub, new, cap=1_000, client=CLIENT).admitted
+    assert service.admit(other, theirs, cap=1_000, client=CLIENT).admitted
+    assert service.lease(new[1].call_id)
+    assert service.lease(new[2].call_id) and service.finish(new[2].call_id, Done())
+    audit.append(ENGAGEMENT, audit.CLOSED, {"shred": {"status": "complete"}})
+    chain = audit.chain_path(ENGAGEMENT).read_bytes()
+    assert service.purge_closed(ENGAGEMENT) == (3, [new[1].call_id])
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == chain
+    assert [(r.call_id, r.state) for r in service.rows(ENGAGEMENT)] == [(new[1].call_id, "leased")]
+    assert service.submission(sub.sub_id) is not None
+    assert [r.state for r in service.rows("eng-other")] == ["queued", "queued"]
+    db = queuestore.queue_path()
+    assert on_disk(db.with_name(db.name + "-wal")) == b""
+    assert not [m for m in (marks[0], marks[2], marks[3]) if m in on_disk(db)]
+    # Purged again, nothing more goes; the leased row is named again.
+    assert service.purge_closed(ENGAGEMENT) == (0, [new[1].call_id])

@@ -40,6 +40,13 @@ started call, its class, the rule that chose it, the runner-up, the frame's hash
 frame, then sets the row's `wait_reason` to that reason (`set_wait`). Either raises when the frame or the entry cannot
 be written, and the scheduler then starts nothing of that engagement. The service opens the journal at start, on its
 thread, and is its only writer; what Time Machine could not be told to leave out of it joins `not_excluded`.
+
+A closed engagement's rows are taken out of the queue by two more requests, neither of which writes an entry, since a
+chain that holds `engagement_closed` takes none. `purge_closed` refuses (`NotClosed`, code `not_closed`) unless the
+engagement's chain verifies and holds `engagement_closed`, then removes its queued and finished rows and each of its
+submissions left with none (`QueueStore.purge`), and cuts the log to nothing. Its leased and started rows stay, and
+their call ids come back with the count. `purge_offline` does the same on a writer it opens and closes itself, for a
+caller holding knightd's lock while no knightd runs (`knightd.purge_closed_engagement`).
 """
 
 from __future__ import annotations
@@ -86,6 +93,12 @@ class CommitError(Exception):
     pass
 
 
+class NotClosed(CommitError):
+    """A purge of an engagement whose verified chain holds no `engagement_closed`."""
+
+    code = "not_closed"
+
+
 @dataclass(frozen=True)
 class Answer:
     """What an admission came to. A refusal carries its reason code and, when the fault was Knight's, its failure class."""
@@ -101,8 +114,44 @@ class Answer:
 
 
 def open_queue() -> QueueStore:
-    """The Knight home's queue, opened to write. Only the commit service calls it, on its own thread."""
+    """The Knight home's queue, opened to write. Only the commit service calls it, on its own thread, and
+    `purge_offline` under knightd's lock."""
     return queuestore.SqliteQueue(queuestore.queue_path(), writer=True)
+
+
+def closed_or_refuse(engagement: str) -> None:
+    """Raise NotClosed unless the engagement's chain holds `engagement_closed`, and CommitError when it does not
+    verify. Its marker alone is no close: the entry is what knight close writes to the chain (audit.closed_entry)."""
+    if not (isinstance(engagement, str) and paths.safe_id(engagement)):
+        raise CommitError(f"engagement {engagement!r} cannot name an engagement")
+    try:
+        entries = audit.entries(engagement)
+    except (audit.AuditError, ValueError) as exc:
+        # A byte in the chain that is not UTF-8 raises a ValueError; that chain does not verify either.
+        raise CommitError(f"the audit chain of {engagement} does not verify ({exc}), so its queue rows are not "
+                          f"purged; mend it with knight audit repair {engagement}") from exc
+    if audit.closed_entry(entries) is None:
+        raise NotClosed(f"{engagement} is not closed: its audit chain holds no {audit.CLOSED} entry, so its queue "
+                        "rows are not purged")
+
+
+def purge_offline(engagement: str) -> tuple[int, list[str]]:
+    """`CommitService.purge_closed` with no knightd running, for a caller holding knightd's lock: on a writer opened
+    for it alone, then closed. With no queue file there is nothing to purge, and none is made."""
+    closed_or_refuse(engagement)
+    if not queuestore.queue_path().exists():
+        return 0, []
+    store = open_queue()
+    try:
+        found = store.purge(engagement)
+        checkpoint = getattr(store, "checkpoint", None)
+        if checkpoint is not None:
+            checkpoint()
+        return found
+    finally:
+        close = getattr(store, "close", None)
+        if close is not None:
+            close()
 
 
 def check_client(client: Any) -> dict[str, Any]:
@@ -489,6 +538,21 @@ class CommitService:
             return found
 
         return self._call(read)
+
+    # What a purge asks (control.py, and knightd.py at its restart), once an engagement is closed.
+
+    def purge_closed(self, engagement: str) -> tuple[int, list[str]]:
+        """Refuse unless the engagement's chain verifies and holds `engagement_closed` (`closed_or_refuse`), then
+        remove its queued and finished rows and each of its submissions left with none, and cut the log to nothing.
+        Return how many rows went and the call ids of its leased and started rows, which stay. No entry is written."""
+
+        def purge() -> tuple[int, list[str]]:
+            closed_or_refuse(engagement)
+            found = self._held().purge(engagement)
+            self._dropped(True)
+            return found
+
+        return self._call(purge)
 
     def wait(self, sub_id: str, reason: str | None) -> int:
         """Name why the submission's queued rows wait, or clear it with None (pump.py)."""
