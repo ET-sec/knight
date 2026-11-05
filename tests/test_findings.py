@@ -342,6 +342,29 @@ def test_a_dropped_finding_a_source_newer_than_its_verdict_reopens_as_a_candidat
     assert f["id"] in [g["id"] for group in groups for g in group.findings]
 
 
+def test_collect_with_reopen_off_keeps_a_drop_a_later_scan_reported_again_final(home):
+    # A report rendered as knight.report/1 or knight.report/2 reads the chain as it was read when a drop was
+    # final. With reopen off the drop keeps its verdict and gains the later source, and a verdict on later replays moves
+    # nothing; the default read reopens it and that verdict moves it. The entries each finding names are the same.
+    scan()
+    f = csp_at_root()
+    drop = verdict("finding_dropped", f, replay(f, "10038-negative.jsonl"))
+    scan("z2")
+
+    def read(**how):
+        (got,) = [g for g in findings.collect(ENGAGEMENT, **how) if g["id"] == f["id"]]
+        return got
+
+    final = read(reopen=False)
+    assert final["status"] == "dropped" and len(final["sources"]) == 2
+    assert final["verification"]["chain_seq"] == drop["seq"] and final["reproduce"]["chain_seq"] == drop["data"]["replay_entry"]
+    assert read()["status"] == read(reopen=True)["status"] == "candidate"
+    later = verdict("finding_replayed", f, replay(f, "10038-positive.jsonl", run_id="v2"))
+    assert read(reopen=False)["status"] == "dropped" and read(reopen=False)["verification"]["chain_seq"] == drop["seq"]
+    assert read()["status"] == "verified" and read()["verification"]["chain_seq"] == later["seq"]
+    assert [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]][-1] == later["seq"]
+
+
 def test_a_verified_finding_a_later_scan_reports_again_stays_verified(home):
     # The reopen is the drop's alone: a verified finding a scan newer than its verdict reports again keeps its verdict
     # and only gains the source. This holds the reopen to finding_dropped, not every move.
