@@ -571,8 +571,9 @@ jobs:
       # action's repository; a commit only a fork holds passes offline. The token is the workflow's contents: read
       # one. GH_TOKEN is set in this step alone, and no job-level env or permissions widen it. With no route to
       # GitHub's API zizmor fails, and nothing falls back to --offline. It reads no config file, honours no ignore
-      # comment or .gitignore, and audits all of .github (scripts/check_repo.py AUDIT_JOB).
+      # comment or .gitignore, audits all of .github, and fails on a file it cannot parse (--strict-collection), which
+      # it would otherwise skip with a warning (scripts/check_repo.py AUDIT_JOB).
       - name: Audit this repository's own workflows
         env:
           GH_TOKEN: ${{ github.token }}
-        run: zizmor --no-config --no-ignores --collect=all .github
+        run: zizmor --no-config --no-ignores --collect=all --strict-collection .github

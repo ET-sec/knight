@@ -1221,9 +1221,11 @@ AUDIT = "workflow-audit"
 # ways, each closed by a flag: a zizmor.yml or .github/zizmor.yml found by itself can
 # switch an audit off (--no-config, and check_workflow_audit refuses the file), a `# zizmor: ignore[...]` comment on
 # the line hides it (--no-ignores), and a .gitignore hides a tracked workflow from collection (--collect=all). It audits
-# all of .github, so composite actions there too. zizmor is the version scripts/requirements.txt pins by hash. Only
-# the ref after an action's `@` may change; check_workflows holds it to a full commit SHA.
-AUDIT_RUN = "zizmor --no-config --no-ignores --collect=all .github"
+# all of .github, so composite actions there too. A file zizmor cannot parse as a workflow or action is only warned
+# about and skipped with exit 0, so --strict-collection makes it fail the job (CI follow-up, 2026-11-05). zizmor is
+# the version scripts/requirements.txt pins by hash. Only the ref after an action's `@` may change; check_workflows
+# holds it to a full commit SHA.
+AUDIT_RUN = "zizmor --no-config --no-ignores --collect=all --strict-collection .github"
 AUDIT_JOB = {
     "runs-on": "ubuntu-latest",
     "timeout-minutes": 10,
@@ -1277,7 +1279,7 @@ def check_workflow_audit(errors: list[str]) -> None:
     if have != AUDIT_JOB:
         errors.append(f"{CI}: the {AUDIT} job differs from its template at {_first_difference(have, AUDIT_JOB)}; zizmor"
                       " runs online with the workflow's token at step level, reads no config file, ignore comment or"
-                      " .gitignore, audits all of .github and has no fallback to --offline"
+                      " .gitignore, audits all of .github, fails on a file it cannot parse and has no fallback to --offline"
                       " (scripts/check_repo.py AUDIT_JOB)")
 
 

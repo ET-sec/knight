@@ -47,7 +47,7 @@ KNIGHT_TEST_OPA=<a release binary> PYTHONPATH=src python -m pytest -q -n auto
 python scripts/check_repo.py
 python scripts/facts.py --check
 gitleaks git . --redact --no-banner --config .gitleaks.toml
-zizmor --offline --no-config --no-ignores --collect=all .github   # when a workflow changes; CI runs it online
+zizmor --offline --no-config --no-ignores --collect=all --strict-collection .github   # when a workflow changes; CI runs it online
 ```
 
 The first line fails when any line of the gate is not covered by a test. The second proves that the example scope loads at `data.scope` and allows a lab call once its signature is marked verified.

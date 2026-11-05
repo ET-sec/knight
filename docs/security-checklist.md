@@ -107,7 +107,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 
 | Check | Status | How verified |
 |-------|--------|--------------|
-| GitHub Actions are pinned by commit SHA | auto | `repo-checks` job (every `uses:` must end in a 40 character SHA) and `workflow-audit` job, where zizmor runs online over all of `.github`, reading no config file, ignore comment or `.gitignore`, and fails a pinned commit that no branch or tag of the action's repository holds |
+| GitHub Actions are pinned by commit SHA | auto | `repo-checks` job (every `uses:` must end in a 40 character SHA) and `workflow-audit` job, where zizmor runs online over all of `.github`, reading no config file, ignore comment or `.gitignore`, failing on any file it cannot parse, and fails a pinned commit that no branch or tag of the action's repository holds |
 | Workflows run with read-only permissions and no persisted credentials | auto | `workflow-audit` job (zizmor) |
 | Python tools used by CI are pinned by version and hash | auto | `pip install --require-hashes` in `repo-checks` and `workflow-audit` |
 | Scanners used in CI are verified before use and run without secrets | auto | gitleaks by SHA-256 checksum in `secrets`, zizmor by pip hash in `workflow-audit`, whose token is the workflow's read-only one; `GH_TOKEN` is set in the zizmor step alone, and no job-level env or permissions widen it |

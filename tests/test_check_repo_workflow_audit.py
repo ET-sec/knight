@@ -8,6 +8,7 @@ template; with a token and no route to GitHub's API it fails, so the job fails c
 key, an extra step or a softened step could put it back offline. A finding can also be hidden: a zizmor.yml found
 by itself can switch the audit off, an ignore comment on the uses line hides it, and a .gitignore hides a tracked
 workflow from collection. --no-config, --no-ignores and --collect=all close those, and no zizmor config file is kept.
+A workflow zizmor cannot parse is skipped with a warning, so --strict-collection makes it fail the job instead.
 """
 
 import argparse
@@ -25,10 +26,10 @@ sys.path.insert(0, str(REPO / "scripts"))
 
 CI = ".github/workflows/ci.yml"
 AUDIT = "workflow-audit"
-RUN = "zizmor --no-config --no-ignores --collect=all .github"
+RUN = "zizmor --no-config --no-ignores --collect=all --strict-collection .github"
 TEMPLATE = (f"{CI}: the {AUDIT} job differs from its template at {{}}; zizmor runs online with the workflow's token"
-            " at step level, reads no config file, ignore comment or .gitignore, audits all of .github and has no"
-            " fallback to --offline (scripts/check_repo.py AUDIT_JOB)")
+            " at step level, reads no config file, ignore comment or .gitignore, audits all of .github, fails on a"
+            " file it cannot parse and has no fallback to --offline (scripts/check_repo.py AUDIT_JOB)")
 CONFIG = ("{}: a zizmor config file, which could switch an audit off; the {} job runs zizmor with --no-config, and"
           " no config file is kept in the tree")
 
@@ -88,10 +89,11 @@ def test_zizmor_runs_online_with_the_workflow_token_at_step_level():
     {"run": "zizmor -o .github/workflows"},
     {"run": "zizmor .github/workflows || zizmor --offline .github/workflows"},
     {"run": "zizmor --no-online-audits .github/workflows"},
-    {"run": "zizmor --no-ignores --collect=all .github"},
-    {"run": "zizmor --no-config --collect=all .github"},
-    {"run": "zizmor --no-config --no-ignores .github"},
-    {"run": "zizmor --no-config --no-ignores --collect=all .github/workflows"},
+    {"run": "zizmor --no-ignores --collect=all --strict-collection .github"},
+    {"run": "zizmor --no-config --collect=all --strict-collection .github"},
+    {"run": "zizmor --no-config --no-ignores --strict-collection .github"},
+    {"run": "zizmor --no-config --no-ignores --collect=all --strict-collection .github/workflows"},
+    {"run": "zizmor --no-config --no-ignores --collect=all .github"},
     {"env": {}},
     {"env": {"GH_TOKEN": "${{ github.token }}", "ZIZMOR_OFFLINE": "true"}},
     {"env": {"GH_TOKEN": "${{ github.token }}", "ZIZMOR_NO_ONLINE_AUDITS": "true"}},
@@ -99,7 +101,7 @@ def test_zizmor_runs_online_with_the_workflow_token_at_step_level():
     {"continue-on-error": True},
     {"if": "false"},
 ], ids=["offline", "offline-short", "fallback", "no-online-audits", "config-read", "ignores-honoured",
-        "gitignore-honoured", "workflows-only", "no-token", "zizmor-offline-env",
+        "gitignore-honoured", "workflows-only", "unparsable-skipped", "no-token", "zizmor-offline-env",
         "no-online-audits-env", "another-token", "may-fail", "switched-off"])
 def test_an_audit_step_that_could_run_offline_or_pass_failing_is_reported(audit, change):
     # With no token zizmor runs offline and exits 0, so dropping the env is as good as --offline.
