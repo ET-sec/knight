@@ -112,7 +112,9 @@ to the commit service (`withdraw`, reason `approval_expired`), which writes one 
 row to `refused` waiting `approval_expired`, dropping its document, and leaves them out of the batch. `pick` does the
 same for an assignment whose approval lapsed in the scheduler: it withdraws that call and every other call of the
 batch no worker was handed whose approval has lapsed, in one request, frees the assignment's slot (`finished`) and
-picks again; a call withdrawn so and assigned later is only freed. A withdrawn call is never leased and no `call`
+picks again; a call withdrawn so and assigned later is only freed. A withdraw that fails before the batch starts
+holds the engagement `setup_failed`, nothing of the batch started and its rows left as the queue holds them; one that
+fails in `pick` ends the batch as a dispatcher failure does and holds the engagement `dispatch_failed`. A withdrawn call is never leased and no `call`
 entry is written for it, so no run credential counts it at renewal (credential.refused_since). A call handed out
 with at least the margin left runs, and run.execute checks its approval as under knight run --calls.
 
