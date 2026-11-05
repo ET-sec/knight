@@ -344,3 +344,104 @@ def test_the_command_refuses_a_missing_variable(gc, capsys, drop):
     del env[drop]
     assert gc.main(env) == 2
     assert drop in capsys.readouterr().err
+
+
+def _headers(**fields):
+    from email.message import Message
+
+    headers = Message()
+    for key, value in fields.items():
+        headers[key.replace("_", "-")] = value
+    return headers
+
+
+def _scripted(gc, script):
+    """An opener that answers each request with the next entry of `script`: a fixture name, whose list of the kind
+    asked for it serves, or an HTTP status and headers, which it raises as an HTTPError."""
+    import urllib.error
+
+    asked = []
+
+    def opener(request, timeout):
+        asked.append(request.full_url)
+        entry = script.pop(0)
+        if isinstance(entry, tuple):
+            code, headers = entry
+            raise urllib.error.HTTPError(request.full_url, code, "error", headers, None)
+        checks, runs = _fixture(entry)
+        key, items = ("check_runs", checks) if "/check-runs" in request.full_url else ("workflow_runs", runs)
+        return _Response({"total_count": len(items), key: items})
+
+    return opener, asked
+
+
+def _watch_api(gc, script, start=T0):
+    opener, asked = _scripted(gc, list(script))
+    clock = [start]
+    slept: list[float] = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+
+    said: list[str] = []
+    api = gc.Api("ET-sec/knight", HEAD, "s3cr3t-token", opener=opener)
+    code = gc.watch(api, REQUIRED, GUARD_RUN, False, now=lambda: clock[0], sleep=sleep, say=said.append)
+    return code, slept, said, clock[0]
+
+
+@pytest.mark.parametrize("script", [
+    # The own-run lookup, one look at a running collider, then a failed look (its first or its second request), then
+    # the collider has completed.
+    ["clean", "collider-running", "collider-running", (502, _headers()), "collider-done", "collider-done"],
+    ["clean", "collider-running", "collider-running", "collider-running", (502, _headers()),
+     "collider-done", "collider-done"],
+])
+def test_a_failed_look_while_waiting_is_said_and_the_guard_looks_again(gc, script):
+    # A failed look must not end the wait, or the collider's later success is the latest check on the commit.
+    code, slept, said, _ = _watch_api(gc, script)
+    assert code == 1
+    assert slept == [gc.GRACE_SECONDS, gc.POLL_SECONDS, gc.POLL_SECONDS]
+    errors = [line for line in said if "HTTP 502" in line]
+    assert len(errors) == 1 and "looks again" in errors[0], said
+    assert any(line.startswith("check run 7030 Workflow-Guard ") and "has not completed" not in line
+               for line in said), said
+    assert not any("s3cr3t-token" in line for line in said)
+
+
+def test_a_failed_look_with_no_collider_waits_for_the_next_look_to_pass(gc):
+    code, slept, said, _ = _watch_api(gc, ["clean", (500, _headers()), "clean", "clean"])
+    assert (code, slept) == (0, [gc.GRACE_SECONDS, gc.POLL_SECONDS])
+    assert said[-1].startswith("no check with a required check's name")
+
+
+def test_a_rate_limited_look_waits_for_the_reset_time_the_answer_gives(gc):
+    reset = int(T0) + gc.GRACE_SECONDS + 900
+    limited = (403, _headers(x_ratelimit_remaining="0", x_ratelimit_reset=str(reset)))
+    code, slept, _, end = _watch_api(gc, ["clean", limited, "clean", "clean"])
+    assert (code, slept) == (0, [gc.GRACE_SECONDS, 900])
+    assert end == reset
+
+
+def test_a_look_answered_with_retry_after_waits_that_long(gc):
+    code, slept, _, _ = _watch_api(gc, ["clean", (429, _headers(retry_after="75")), "clean", "clean"])
+    assert (code, slept) == (0, [gc.GRACE_SECONDS, 75])
+
+
+@pytest.mark.parametrize("headers", [
+    _headers(retry_after="0"), _headers(retry_after="Wed, 05 Nov 2026 09:10:00 GMT"),
+    _headers(x_ratelimit_remaining="12", x_ratelimit_reset=str(int(T0) + 3000)),
+    _headers(x_ratelimit_remaining="0", x_ratelimit_reset=str(int(T0))),
+])
+def test_a_hint_that_is_unreadable_too_short_or_not_a_limit_waits_the_poll_time(gc, headers):
+    # A short or past hint would spend the shared request budget faster than POLL_SECONDS allows, and a reset time
+    # with requests left says nothing about this error.
+    code, slept, _, _ = _watch_api(gc, ["clean", (403, headers), "clean", "clean"])
+    assert (code, slept) == (0, [gc.GRACE_SECONDS, gc.POLL_SECONDS])
+
+
+def test_a_failed_own_run_lookup_still_ends_the_step(gc):
+    # Before the wait begins the guard has not looked at all, so an error there fails the step at once.
+    with pytest.raises(gc.GuardError, match="HTTP 502"):
+        _watch_api(gc, [(502, _headers())])
+

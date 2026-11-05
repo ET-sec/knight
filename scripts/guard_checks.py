@@ -15,7 +15,10 @@ a run of workflow-guard.yml on pull_request_target, the one event that runs main
 workflow run on the commit comes from an app and collides too. On a collision the step waits until every colliding
 check and run has completed, so the guard's failure is the latest workflow-guard check, then fails. It waits for
 colliding runs alone, never for every run (ruled 2026-11-05, (i)). With no collision it passes, or fails at once when
-an earlier step of the job failed (GUARD_STATUS is the job's status, and the step runs with if: !cancelled()).
+an earlier step of the job failed (GUARD_STATUS is the job's status, and the step runs with if: !cancelled()). A
+look that fails while the step waits (a rate limit, a 5xx answer, a timeout) is said and tried again after the time the
+answer asks for, or POLL_SECONDS, so an error never ends the wait while a collider runs; the job's 360 minutes bound
+it. An error before the wait begins, while the step finds its own run, fails the step.
 
 Nothing from the pull request runs here: the script and the required names come from main's checkout, and the API
 answers are read as data. The token goes only in the Authorization header, and nothing prints it.
@@ -52,7 +55,34 @@ GUARD_EVENT = "pull_request_target"
 
 
 class GuardError(Exception):
-    """The step cannot list the head commit's checks or runs, or was given no valid commit, repository or token."""
+    """The step cannot list the head commit's checks or runs, or was given no valid commit, repository or token.
+
+    `retry_after` is the number of seconds an HTTP answer's Retry-After header asks for, and `reset_at` the time, in
+    seconds since the epoch, an exhausted rate limit resets at (x-ratelimit-reset when x-ratelimit-remaining is 0);
+    each is None when the answer gave none."""
+
+    def __init__(self, message: str, retry_after: float | None = None, reset_at: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after, self.reset_at = retry_after, reset_at
+
+
+def _seconds(value: Any) -> float | None:
+    """A header value that is a whole number of seconds, else None (Retry-After may also be a date; it is not read)."""
+    text = str(value).strip() if value is not None else ""
+    return float(text) if text.isdigit() else None
+
+
+def _http_error(url: str, exc: urllib.error.HTTPError) -> GuardError:
+    headers = exc.headers if exc.headers is not None else {}
+    reset = _seconds(headers.get("x-ratelimit-reset")) if headers.get("x-ratelimit-remaining") == "0" else None
+    return GuardError(f"GET {url}: HTTP {exc.code} {exc.reason}", retry_after=_seconds(headers.get("Retry-After")),
+                      reset_at=reset)
+
+
+def _pause(error: GuardError, now: float) -> float:
+    """How long to wait after a failed look: what the answer asked for, never less than POLL_SECONDS."""
+    hinted = [error.retry_after or 0.0, (error.reset_at - now) if error.reset_at is not None else 0.0]
+    return max([POLL_SECONDS, *hinted])
 
 
 def required_names() -> set[str]:
@@ -129,7 +159,7 @@ class Api:
                 with self._opener(request, timeout=REQUEST_SECONDS) as answer:
                     body = json.loads(answer.read())
             except urllib.error.HTTPError as exc:
-                raise GuardError(f"GET {url}: HTTP {exc.code} {exc.reason}") from None
+                raise _http_error(url, exc) from None
             except (OSError, ValueError) as exc:
                 raise GuardError(f"GET {url}: {type(exc).__name__}: {exc}") from None
             items = body.get(key) if isinstance(body, dict) else None
@@ -151,7 +181,7 @@ class Api:
 def watch(api: Any, required: set[str], run_id: int, failing: bool, now: Callable[[], float] = time.time,
           sleep: Callable[[float], None] = time.sleep, say: Callable[[str], None] = print) -> int:
     """Wait out the grace window from the creation of the run `run_id`, then look until no collider is unfinished;
-    0 when the guard passes, 1 when it fails."""
+    0 when the guard passes, 1 when it fails. A look that fails is said and tried again; finding its own run is not."""
     own = next((run for run in api.workflow_runs() if run.get("id") == run_id), None)
     if own is None:
         say(f"run {run_id} is not among the workflow runs on {getattr(api, 'sha', 'the head commit')}; the guard"
@@ -168,8 +198,15 @@ def watch(api: Any, required: set[str], run_id: int, failing: bool, now: Callabl
     while True:
         # Check runs first, then workflow runs: a workflow run is made before its check runs, so each check run listed
         # has its workflow run in the second list.
-        checks = api.check_runs()
-        state, lines = decide(checks, api.workflow_runs(), required, failing)
+        try:
+            checks = api.check_runs()
+            runs = api.workflow_runs()
+        except GuardError as exc:
+            pause = _pause(exc, now())
+            say(f"{exc}; the guard looks again in {pause:.0f} seconds")
+            sleep(pause)
+            continue
+        state, lines = decide(checks, runs, required, failing)
         for line in lines:
             say(line)
         if state != "wait":
