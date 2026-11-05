@@ -953,6 +953,36 @@ def test_a_same_summary_re_sign_is_what_the_later_recheck_of_that_summary_reads(
     assert [e["entry"] for e in _kinds("authorization_revoked")] == [f"address:{ADDR}|{HOST}"]
 
 
+# A call's own check never replaces the scope a renewal kept for its summary. Passes on
+# the branch and fails on the mutant that lets _settle store any call's scope: a call that started before the
+# same-summary re-sign still carries S1, checks its due proofs with S1, and the kept scope goes back to S1, so the
+# recheck under S2 lets the served file keep proving the host S1' dropped from well_known.
+def test_a_call_still_carrying_the_old_scope_never_replaces_the_one_a_renewal_kept(monkeypatch):
+    killed: list[str] = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or ["c1"])
+    s1 = internal_scope(token=LABEL, well_known=[HOST])
+    narrowed = {**s1, "authorization": {k: v for k, v in s1["authorization"].items() if k != "well_known"}}
+    s2 = {**narrowed, "window": {**narrowed["window"], "end": "2026-10-21T00:00:00Z"}}
+    assert authorize.summary_sha256(narrowed) == authorize.summary_sha256(s1) != authorize.summary_sha256(s2)
+    world = reverse_world({rec(HOST): [value(s1)]}, served=served(s1))
+    prover = world.prover()
+    prover.attach_address(prover.attach(s1, HOST), ADDR, host=HOST)
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(s2))
+    prover.on_revoke = cred.revoke
+    world.clock[0] += prover.after(s1) / 2
+    assert prover.recheck(narrowed) is narrowed
+    # Once its proofs are due, the call that still carries S1 checks them again with S1, for which the file still holds.
+    world.clock[0] += prover.after(s1)
+    asked = world.queries()
+    again = prover.attach_address(prover.attach(s1, HOST), ADDR, host=HOST)["authorization"]["address_proofs"][ADDR]
+    assert world.queries() > asked and again["verified"] is True and again["method"] == "served" and killed == []
+    world.clock[0] += prover.after(s1)
+    with pytest.raises(authorize.AuthorizationError, match="is not listed under authorization.well_known"):
+        prover.recheck(s2)
+    assert cred.revoked_reason is not None and killed == ["eng-1"]
+    assert [e["entry"] for e in _kinds("authorization_revoked")] == [f"address:{ADDR}|{HOST}"]
+
+
 # --- An owner's proof Knight could not check is unknown (decision 0014, NEW-1.6-2) ---
 # Each test below failed before its change, but the pin.
 
