@@ -1550,6 +1550,26 @@ def check_test_hooks(errors: list[str], tree: facts.Tree | None = None) -> None:
                               " as one that passed (scripts/check_repo.py REPORT_HOOKS, GA-314)")
 
 
+def check_monkeypatch_undo(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """No tracked Python file under tests/ names `monkeypatch.undo`, called or not (tests/realknight.py).
+
+    A test has one monkeypatch, shared with every fixture it uses, so undo() restores all of their patches with the
+    test's own: tests/conftest.py's private KNIGHT_HOME, its anchor seams and its daemon, model and sandbox stand-ins.
+    The code after it then ran against the operator's ~/.knight and /etc/knight/anchor.toml, as tests/test_report.py
+    and tests/test_cli_knightd.py did until 2026-11-05. A test scopes its own patches in
+    `with monkeypatch.context() as m:` or sets each value back with setattr. The attribute is found on the name
+    `monkeypatch` only; the same object reached under another name is left to review.
+    """
+    source = tree or facts.Tree(ROOT)
+    for name in [n for n in source.names() if n.startswith("tests/") and n.endswith(".py")]:
+        module = ast.parse(source.read(name), filename=str(source.path(name)))
+        lines = {node.lineno for node in ast.walk(module) if isinstance(node, ast.Attribute) and node.attr == "undo"
+                 and isinstance(node.value, ast.Name) and node.value.id == "monkeypatch"}
+        errors += [f"{name}:{line}: names monkeypatch.undo, which also undoes tests/conftest.py's private home and anchor"
+                   " seams and every fixture's patches; scope the test's own patches in `with monkeypatch.context() as"
+                   " m:` or set each back with monkeypatch.setattr" for line in sorted(lines)]
+
+
 # A .semgrepignore file in any folder takes the files it lists out of the policy job's Semgrep scan, which still exits
 # 0: one listing Semgrep's defaults took src/ from 88 files scanned to 0. The name is
 # matched without case, since Semgrep reads .SemgrepIgnore on a file system that ignores case. The policy job's
@@ -2188,6 +2208,7 @@ def run(args: argparse.Namespace) -> int:
     check_lab_list(errors)
     check_shards(errors)
     check_test_hooks(errors)
+    check_monkeypatch_undo(errors)
     check_workflow_audit(errors)
     check_workflow_guard(errors)
     check_semgrepignore(errors)
