@@ -348,8 +348,8 @@ TABLE: tuple[Kind, ...] = (
     Kind("engagement_held", "error", (FAILURE,), {"reason_code": NAME_PATTERN, "failure_class": Enum(failure.NAMES)}),
     # The command line (cli.py): a tool knight tools install reports installed, by its name alone, once the install has
     # returned; and a setting of those a passkey policy record holds (passkey.Settings.summary), which no path emits yet.
-    Kind("tool_installed", "notice", (INFORMATIONAL,), {"tool": TOOL_PATTERN}),
-    Kind("settings_changed", "notice", (INFORMATIONAL,), {"setting": Enum((
+    Kind("tool_installed", "notice", (SIGNIFICANT,), {"tool": TOOL_PATTERN}),
+    Kind("settings_changed", "notice", (SIGNIFICANT,), {"setting": Enum((
         "mode", "required", "device_bound", "allow_synced", "allow_key_file", "from_admin_file", "admin_approvers",
         "anchored", "anchor_admin", "anchor_approvers", "anchor_sha256"))}),
     # The audit chain (eventlog.export_chain): each entry's seq, hash and kind, at the entry's own time, and nothing

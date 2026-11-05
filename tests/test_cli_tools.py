@@ -340,7 +340,8 @@ def test_tools_install_logs_a_tool_installed_notice_after_success_only(monkeypat
     """Failed before its change: an install logged no event. Each tool the install reports installed is now logged
     as one `tool_installed` notice, with the tool's name alone, once supply.install has returned; a tool the screen
     named as not installable yet, beside it, logs nothing. The name is held to supply.TOOL, the pattern the lock's
-    tool names meet."""
+    tool names meet. Failed before its change: the notice was INFORMATIONAL (6), where it should be SIGNIFICANT
+    (5)."""
     assert events.TOOL_PATTERN.form.pattern == supply.TOOL.pattern
     answer(monkeypatch, "yes")
     given = stand_in_install(monkeypatch, INSTALLED, NOT_YET)
@@ -356,13 +357,13 @@ def test_tools_install_logs_a_tool_installed_notice_after_success_only(monkeypat
     assert seen == [("tool_installed", 1)]
     found = logged("tool_installed")
     assert [(e["category"], e["severity"], e["engagement"], e["call_id"], e["data"]) for e in found] == [
-        ("notice", events.INFORMATIONAL, None, None, {"tool": "nmap"})]
+        ("notice", events.SIGNIFICANT, None, None, {"tool": "nmap"})]
     raw = (paths.home() / "events" / "knightd.jsonl").read_bytes()
     for word in (b"7.993", b"knight-nmap", b"sha256:", b"zap"):
         assert word not in raw
     # A name outside the pattern is no event at all.
     with pytest.raises(events.EventError):
-        events.make("tool_installed", "notice", events.INFORMATIONAL, None, None, {"tool": "Nmap 7"})
+        events.make("tool_installed", "notice", events.SIGNIFICANT, None, None, {"tool": "Nmap 7"})
 
 
 def test_a_failed_install_logs_no_tool_installed_event(monkeypatch, capsys, terminal, no_install):
@@ -385,10 +386,11 @@ def test_a_failed_install_logs_no_tool_installed_event(monkeypatch, capsys, term
 def test_a_settings_change_names_one_of_the_settings_the_chain_records():
     """`settings_changed` is registered, a notice whose `setting` is one of the names a passkey policy record holds
     (passkey.Settings.summary, with the anchor's fields). No path of cli.py records a settings change itself, as
-    passkey.record_policy decides whether one is written and says nothing back, so nothing emits it yet."""
+    passkey.record_policy decides whether one is written and says nothing back, so nothing emits it yet.
+    Failed before its change: the notice was INFORMATIONAL (6), where it should be SIGNIFICANT (5)."""
     kind = events.KINDS["settings_changed"]
-    assert (kind.category, kind.severities) == ("notice", (events.INFORMATIONAL,))
+    assert (kind.category, kind.severities) == ("notice", (events.SIGNIFICANT,))
     assert kind.data["setting"].values == tuple(passkey.Settings(anchored=True).summary())
-    events.make("settings_changed", "notice", events.INFORMATIONAL, None, None, {"setting": "allow_key_file"})
+    events.make("settings_changed", "notice", events.SIGNIFICANT, None, None, {"setting": "allow_key_file"})
     with pytest.raises(events.EventError):
-        events.make("settings_changed", "notice", events.INFORMATIONAL, None, None, {"setting": "colour"})
+        events.make("settings_changed", "notice", events.SIGNIFICANT, None, None, {"setting": "colour"})
