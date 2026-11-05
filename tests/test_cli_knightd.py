@@ -566,8 +566,8 @@ STALE = "in flight record is not the running knightd's (stale)"
 def place(call_id: str, *, raw: bytes | None = None, **over: Any) -> None:
     """Write the in-flight record of `call_id` as the knightd in this process would, with `over` in place of its
     fields, or `raw` as the whole file."""
-    record = {"v": 1, "call_id": call_id, "engagement": ENG, "label": INSPECT, "since": 1000.0, "pid": os.getpid(),
-              "started": knightd.process_started(os.getpid()), **over}
+    record = {"v": 2, "call_id": call_id, "engagement": ENG, "stage": None, "label": INSPECT, "since": 1000.0,
+              "pid": os.getpid(), "started": knightd.process_started(os.getpid()), **over}
     path = observe.folder() / f"{call_id}.json"
     path.write_bytes(json.dumps(record).encode("utf-8") if raw is None else raw)
     os.chmod(path, 0o600)
@@ -736,8 +736,9 @@ def test_status_skips_a_record_with_a_label_outside_the_vocabulary_or_over_4_kib
     with kf.running() as daemon:
         ids = queued(signed, tmp_path, daemon, 4, capsys)
         place(ids[0], label="curl -s http://canary.lab.test")
-        good = json.dumps({"v": 1, "call_id": ids[1], "engagement": ENG, "label": INSPECT, "since": 1000.0,
-                           "pid": os.getpid(), "started": knightd.process_started(os.getpid())}).encode("ascii")
+        good = json.dumps({"v": 2, "call_id": ids[1], "engagement": ENG, "stage": None, "label": INSPECT,
+                           "since": 1000.0, "pid": os.getpid(),
+                           "started": knightd.process_started(os.getpid())}).encode("ascii")
         place(ids[1], raw=good + b" " * (observe.MAX_BYTES + 1 - len(good)))
         place(ids[2], label=INSPECT + "\x1b[2J")
         place(ids[3], since=observe.clock() - 5)
@@ -935,8 +936,8 @@ def test_status_reads_a_pump_or_in_flight_record_with_a_time_too_large_for_a_flo
         before = status(capsys)
         place_pump(started=10**400)
         call_id = "0123456789abcdef0123456789abcdef"
-        record = {"v": 1, "call_id": call_id, "engagement": ENG, "label": "docker image inspect", "since": 5.0,
-                  "pid": os.getpid(), "started": 10**400}
+        record = {"v": 2, "call_id": call_id, "engagement": ENG, "stage": None, "label": "docker image inspect",
+                  "since": 5.0, "pid": os.getpid(), "started": 10**400}
         (observe.folder() / f"{call_id}.json").write_bytes(json.dumps(record).encode("ascii"))
         shown = status(capsys)
     assert pump_lines(shown) == [] and any(line.startswith("dead man's switch: ") for line in shown.splitlines())

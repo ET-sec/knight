@@ -2363,8 +2363,8 @@ def test_a_call_a_worker_takes_is_bound_to_its_in_flight_file_until_its_result_l
         [only] = submitted(signed, [call("a.lab.test", rank=1)], workers=1)["admitted"]
         wait_for(lambda: bool(records()), seconds=10, what="the in-flight record")
         [record] = records()
-        assert record == {"v": 1, "call_id": only, "engagement": ENG, "label": INSPECT, "since": record["since"],
-                          "pid": os.getpid(), "started": knightd.process_started(os.getpid())}
+        assert record == {"v": 2, "call_id": only, "engagement": ENG, "stage": None, "label": INSPECT,
+                          "since": record["since"], "pid": os.getpid(), "started": knightd.process_started(os.getpid())}
         assert abs(record["since"] - time.time()) < 60
         assert inflight() == [f"{only}.json"]
         starts.open()

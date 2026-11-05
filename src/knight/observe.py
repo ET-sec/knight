@@ -1,26 +1,30 @@
-"""The command a call has in flight, named in a small file for as long as it runs.
+"""The stage a call is in and the command it has in flight, named in a small file for as long as they last.
 
 A call is bound to the worker thread that runs it (`bind`) and unbound when its result lands (`unbind`); knightd's
 pump is the one place meant to bind. A site that may wait a long time on something outside Knight runs inside
-`in_flight(label)`: on a bound thread that writes `$KNIGHT_HOME/run/inflight/<call id>.json` and removes it again
-when the command returns, or puts back the enclosing command's file when one was in flight. On a thread with no call
-bound, such as `knight run --call` without `--detach`, it does nothing at all. `read` gives the files back, checked,
-to a reader such as `knight status`, which can then name the command a call has in flight and how long it has run.
+`in_flight(label)`, and a stretch of the call runs inside `stage(name)`: on a bound thread each writes
+`$KNIGHT_HOME/run/inflight/<call id>.json` and, when its block ends, puts back what the call had before, the
+enclosing command or stage, or removes the file when there was neither. On a thread with no call bound, such as
+`knight run --call` without `--detach`, they do nothing at all. `read` gives the files back, checked, to a reader
+such as `knight status`, which can then name the command a call has in flight, or the stage it is in when no command
+is, and how long it has been there.
 
-The file holds exactly seven keys: `v` (1), the call id, the engagement id, the label, `since` (wall-clock seconds
-from `clock`), and the pid and start time of the process that wrote it, so status can tell a record of the running
-knightd from one a dead knightd left. The label comes from the fixed vocabulary `LABELS`, the call id is 32
-lowercase hexadecimal characters and the engagement id passes `paths.safe_id`, so the file never holds an argument,
-a target, a call document or an error text. A label outside `LABELS` raises ObserveError before anything is
-written.
+The file holds exactly eight keys: `v` (`INFLIGHT_VERSION`, 2), the call id, the engagement id, the stage, the label,
+`since` (wall-clock seconds from `clock`), and the pid and start time of the process that wrote it, so status can
+tell a record of the running knightd from one a dead knightd left. The stage is one of the fixed `STAGES` or null,
+the label one of the fixed `LABELS` or null, and never both null; `since` is the label's start when one is set and
+else the stage's. The call id is 32 lowercase hexadecimal characters and the engagement id passes `paths.safe_id`,
+so the file never holds an argument, a target, a call document or an error text. A label outside `LABELS` or a stage
+outside `STAGES` raises ObserveError before anything is written. A version 1 file, which a knightd before stages
+wrote, is skipped and counted; knightd sweeps the folder as it starts.
 
 The files are volatile (`paths.replace_volatile`, no drive flush): a crash may lose one, which costs only a line of
 status, and nothing decides from them. A write or a remove that fails is reported once as a `knightd: warning:`
 line on standard error and never reaches the caller, so observing a call never fails it. This module is one of
 knightd's own (scripts/check_repo.py `KNIGHTD_MODULES`): it never writes the chain or the queue, and it runs no
 command and opens no socket. LIMITATIONS.md says what the record leaves open: four labels so far (an image inspect,
-the wait on the install lock, a build and a DNS over HTTPS lookup), no stage, and files any same-user code can forge,
-which can only mislead knight status.
+the wait on the install lock, a build and a DNS over HTTPS lookup), no site that names a stage yet, and files any
+same-user code can forge, which can only mislead knight status.
 
 The pump's record, `$KNIGHT_HOME/run/pump.json` (`PUMP_FILE`), says that knightd's pump thread stopped on an
 exception, so knight status does not read a knightd that takes up no more submissions as one that runs them. The pump
@@ -60,12 +64,16 @@ from knight.output import terminal as t
 
 # The fixed vocabulary of commands a file may name. A label joins only with the site that uses it.
 LABELS = ("docker image inspect", "waiting on the install lock", "docker build", "doh lookup")
+# The fixed stages a call passes through, in order; a file names the one the bound call is in.
+STAGES = ("qualify", "prepare", "commit", "start", "collect")
+# The version of the pump's record and the heartbeat, and of an in-flight file, which gained its stage in version 2.
 VERSION = 1
+INFLIGHT_VERSION = 2
 # The largest file `read` takes, in bytes.
 MAX_BYTES = 4096
 CALL_ID = re.compile(r"[0-9a-f]{32}")
 OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
-KEYS = ("v", "call_id", "engagement", "label", "since", "pid", "started")
+KEYS = ("v", "call_id", "engagement", "stage", "label", "since", "pid", "started")
 # The record the pump leaves in the run folder when its loop stops on an exception, and why it may say it stopped:
 # the kind of exception, by its class, never its text.
 PUMP_FILE = "pump.json"
@@ -83,7 +91,8 @@ STARTED: float | None = None
 
 
 class ObserveError(ValueError):
-    """A label outside LABELS, or an id that is not one. The message never repeats the value it refused."""
+    """A label outside LABELS, a stage outside STAGES, or an id that is not one. The message never repeats the value
+    it refused."""
 
 
 class Found(NamedTuple):
@@ -98,6 +107,8 @@ class _Binding(threading.local):
         self.call: tuple[str, str] | None = None
         # The commands in flight on this thread, outermost first, each with its start time.
         self.stack: list[tuple[str, float]] = []
+        # The stage the call is in, with its start time; None before the first.
+        self.stage: tuple[str, float] | None = None
 
 
 _bound = _Binding()
@@ -141,12 +152,14 @@ def bind(call_id: str, engagement: str) -> None:
         raise ObserveError("an engagement id is 1 to 128 letters, digits, dots, dashes or underscores")
     _bound.call = (call_id, engagement)
     _bound.stack = []
+    _bound.stage = None
 
 
 def unbind() -> None:
     """Detach the calling thread's call, if any. Its file, if one is left, is `clear`'s to remove."""
     _bound.call = None
     _bound.stack = []
+    _bound.stage = None
 
 
 @contextlib.contextmanager
@@ -162,22 +175,63 @@ def in_flight(label: str) -> Iterator[None]:
         yield
         return
     stack = _bound.stack
-    since = clock()
-    stack.append((label, since))
-    _write(call, label, since)
+    stack.append((label, clock()))
+    _show(call)
     try:
         yield
     finally:
         stack.pop()
-        if stack and _bound.call == call and _bound.stack is stack:
-            _write(call, *stack[-1])
+        if _bound.call == call and _bound.stack is stack:
+            _show(call)
         else:
             _remove(call[0])
 
 
-def _write(call: tuple[str, str], label: str, since: float) -> None:
-    record = {"v": VERSION, "call_id": call[0], "engagement": call[1], "label": label, "since": since,
-              "pid": os.getpid(), "started": STARTED}
+@contextlib.contextmanager
+def stage(name: str) -> Iterator[None]:
+    """Name `name` as the stage the bound call is in while the block runs, and put back the stage it was in before;
+    do nothing on an unbound thread. A command in flight inside the stage is named beside it.
+
+    ObserveError, before anything is written, when `name` is not in STAGES.
+    """
+    if type(name) is not str or name not in STAGES:
+        raise ObserveError("the stage is not in observe.STAGES, the fixed stages a call passes through")
+    call = _bound.call
+    if call is None:
+        yield
+        return
+    stack = _bound.stack
+    outer = _bound.stage
+    _bound.stage = (name, clock())
+    _show(call)
+    try:
+        yield
+    finally:
+        if _bound.call == call and _bound.stack is stack:
+            _bound.stage = outer
+            _show(call)
+        else:
+            _remove(call[0])
+
+
+def _show(call: tuple[str, str]) -> None:
+    """Write the bound call's file with its stage and its innermost command, `since` the command's start when one
+    is in flight and else the stage's; remove the file when the call has neither."""
+    named = _bound.stage
+    label: str | None
+    if _bound.stack:
+        label, since = _bound.stack[-1]
+    elif named is not None:
+        label, since = None, named[1]
+    else:
+        _remove(call[0])
+        return
+    _write(call, None if named is None else named[0], label, since)
+
+
+def _write(call: tuple[str, str], named: str | None, label: str | None, since: float) -> None:
+    record = {"v": INFLIGHT_VERSION, "call_id": call[0], "engagement": call[1], "stage": named, "label": label,
+              "since": since, "pid": os.getpid(), "started": STARTED}
     try:
         paths.replace_volatile(folder() / f"{call[0]}.json", json.dumps(record, sort_keys=True).encode("ascii"))
     except (OSError, anchor.AnchorError) as exc:
@@ -229,7 +283,8 @@ def read() -> Found:
 
     A file is read only when its name is a call id with `.json`, it opens with O_NOFOLLOW and O_NONBLOCK, it is a
     regular file of this user of at most MAX_BYTES, and it holds a JSON object with exactly KEYS, each of its type,
-    `v` 1, a label in LABELS, its own call id and a safe engagement id. Anything else is counted and passed over;
+    `v` INFLIGHT_VERSION, a stage in STAGES or null, a label in LABELS or null and not both null, its own call id and
+    a safe engagement id. Anything else is counted and passed over;
     nothing here raises on a bad file. A temp file a write leaves for an instant (its name starts with a dot) is
     neither read nor counted. A missing folder is nothing in flight, and is not made; a folder that cannot be opened
     counts as one skipped.
@@ -299,10 +354,12 @@ def _valid(record: object, call_id: str) -> bool:
         return False
     engagement = record["engagement"]
     started = record["started"]
-    return (type(record["v"]) is int and record["v"] == VERSION
+    return (type(record["v"]) is int and record["v"] == INFLIGHT_VERSION
             and record["call_id"] == call_id
             and type(engagement) is str and paths.safe_id(engagement)
-            and record["label"] in LABELS and type(record["label"]) is str
+            and (record["stage"] is None or (type(record["stage"]) is str and record["stage"] in STAGES))
+            and (record["label"] is None or (type(record["label"]) is str and record["label"] in LABELS))
+            and (record["stage"] is not None or record["label"] is not None)
             and _number(record["since"])
             and type(record["pid"]) is int and record["pid"] > 0
             and (started is None or _number(started)))

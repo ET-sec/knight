@@ -1546,7 +1546,7 @@ def test_the_inspect_file_holds_no_argument_of_the_command(tmp_path, monkeypatch
     with _bound():
         images.ready("canarybox", tmp_path, daemon=daemons.lanes())
     [raw], [argv] = raws, argvs
-    assert set(json.loads(raw)) == {"v", "call_id", "engagement", "label", "since", "pid", "started"}
+    assert set(json.loads(raw)) == {"v", "call_id", "engagement", "stage", "label", "since", "pid", "started"}
     # Every word of the command but the two its label names, the folder, its path and the hash among them.
     words = [w for w in argv if w not in ("image", "inspect")] + [full, full[:16], "canarybox", str(tmp_path)]
     assert "--format" in words and any("knight-canarybox:" in w for w in words)
@@ -1684,7 +1684,7 @@ def test_an_unbound_thread_writes_no_file_for_the_build(tmp_path, monkeypatch):
 
 
 def test_the_build_file_holds_no_argument_target_or_path(tmp_path, monkeypatch):
-    """The file a build names holds the seven keys of observe.KEYS and nothing of the build: no argument, tag, label,
+    """The file a build names holds the keys of observe.KEYS and nothing of the build: no argument, tag, label,
     folder name, copy path, hash or daemon address."""
     _canary_box(tmp_path)
     full = images.source_sha256("canarybox", tmp_path)

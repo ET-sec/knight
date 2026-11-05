@@ -26,7 +26,7 @@ REPO = Path(__file__).resolve().parents[1]
 CALL = "0123456789abcdef0123456789abcdef"
 OTHER = "fedcba9876543210fedcba9876543210"
 CANARY = "canary.lab.test"
-KEYS = {"v", "call_id", "engagement", "label", "since", "pid", "started"}
+KEYS = {"v", "call_id", "engagement", "stage", "label", "since", "pid", "started"}
 LABEL = "docker image inspect"
 
 
@@ -54,8 +54,8 @@ def test_a_bound_thread_writes_its_label_and_since_and_removes_the_file_when_the
     observe.bind(CALL, "eng-1")
     with observe.in_flight(LABEL):
         assert _files() == [f"{CALL}.json"]
-        assert _record() == {"v": 1, "call_id": CALL, "engagement": "eng-1", "label": LABEL, "since": 1000.5,
-                             "pid": os.getpid(), "started": 1234.25}
+        assert _record() == {"v": 2, "call_id": CALL, "engagement": "eng-1", "stage": None, "label": LABEL,
+                             "since": 1000.5, "pid": os.getpid(), "started": 1234.25}
         assert observe.read().records == [_record()]
     assert _files() == []
     assert observe.read() == observe.Found([], 0)
@@ -157,7 +157,7 @@ def test_nested_commands_restore_the_outer_label(monkeypatch):
     assert _files() == []
 
 
-def test_the_file_holds_only_the_seven_keys_and_no_target_argument_or_call_document():
+def test_the_file_holds_only_the_eight_keys_and_no_target_argument_or_call_document():
     document = {"tool": "nmap", "target": CANARY, "args": ["-sV", CANARY], "engagement": "eng-1"}
     observe.bind(CALL, document["engagement"])
     with observe.in_flight(LABEL):
@@ -178,7 +178,8 @@ def _write(name, body, folder):
 def test_a_file_over_4_kib_a_link_a_wrong_key_or_a_label_outside_the_vocabulary_is_skipped_and_counted(tmp_path):
     elsewhere = tmp_path / "elsewhere.json"
     folder = observe.folder()
-    good = {"v": 1, "call_id": CALL, "engagement": "eng-1", "label": LABEL, "since": 5.0, "pid": 42, "started": None}
+    good = {"v": 2, "call_id": CALL, "engagement": "eng-1", "stage": None, "label": LABEL, "since": 5.0, "pid": 42,
+            "started": None}
     _write(f"{CALL}.json", good, folder)
     bad = {
         "a" * 32: dict(good, call_id="a" * 32, engagement="x" * 128) | {"pad": " " * 4096},
@@ -189,7 +190,7 @@ def test_a_file_over_4_kib_a_link_a_wrong_key_or_a_label_outside_the_vocabulary_
         "f" * 32: dict(good, call_id="f" * 32, since=True),
         "1" * 32: dict(good, call_id="2" * 32),
         "3" * 32: dict(good, call_id="3" * 32, engagement=f"{CANARY}/x"),
-        "4" * 32: dict(good, call_id="4" * 32, v=2),
+        "4" * 32: dict(good, call_id="4" * 32, v=1),
         "5" * 32: dict(good, call_id="5" * 32, started="soon"),
     }
     for name, body in bad.items():
@@ -225,7 +226,8 @@ def test_a_file_over_4_kib_a_link_a_wrong_key_or_a_label_outside_the_vocabulary_
 
 
 def test_a_record_of_another_user_is_skipped(monkeypatch):
-    good = {"v": 1, "call_id": CALL, "engagement": "eng-1", "label": LABEL, "since": 5.0, "pid": 42, "started": None}
+    good = {"v": 2, "call_id": CALL, "engagement": "eng-1", "stage": None, "label": LABEL, "since": 5.0, "pid": 42,
+            "started": None}
     _write(f"{CALL}.json", good, observe.folder())
     assert observe.read() == observe.Found([good], 0)
     other = os.geteuid() + 1
@@ -253,7 +255,8 @@ def nested_fails(monkeypatch):
 def test_a_record_nested_past_the_recursion_limit_is_skipped_and_counted(monkeypatch):
     """A file of 2000 open and 2000 close brackets, 4000 bytes and under MAX_BYTES,
     stops 3.11's JSON scanner with RecursionError; read() counts it skipped and still returns the good record."""
-    good = {"v": 1, "call_id": CALL, "engagement": "eng-1", "label": LABEL, "since": 5.0, "pid": 42, "started": None}
+    good = {"v": 2, "call_id": CALL, "engagement": "eng-1", "stage": None, "label": LABEL, "since": 5.0, "pid": 42,
+            "started": None}
     _write(f"{CALL}.json", good, observe.folder())
     _write(f"{OTHER}.json", NESTED, observe.folder())
     assert len(NESTED) <= observe.MAX_BYTES
@@ -451,7 +454,8 @@ def test_a_record_whose_time_is_an_integer_too_large_for_a_float_reads_as_none_a
         assert observe.read_pump() is None, started
     (run / "pump.json").write_bytes(json.dumps(dict(good, started=2**53)).encode())
     assert observe.read_pump() == dict(good, started=2**53)
-    record = {"v": 1, "call_id": CALL, "engagement": "eng-1", "label": LABEL, "since": 5.0, "pid": 42, "started": None}
+    record = {"v": 2, "call_id": CALL, "engagement": "eng-1", "stage": None, "label": LABEL, "since": 5.0, "pid": 42,
+              "started": None}
     _write(f"{CALL}.json", record, observe.folder())
     _write(f"{OTHER}.json", dict(record, call_id=OTHER, started=huge), observe.folder())
     _write(f"{'a' * 32}.json", dict(record, call_id="a" * 32, since=huge), observe.folder())
@@ -624,3 +628,107 @@ def test_a_label_outside_the_vocabulary_is_still_refused(monkeypatch):
                 pytest.fail("the body ran under a label outside the vocabulary")
         assert CANARY not in str(caught.value)
     assert _files() == []
+
+
+# --- The record names one of five stages ------------------------------------------------
+
+
+def test_a_bound_thread_writes_its_stage_and_the_file_holds_only_the_eight_keys(monkeypatch):
+    """Failed before its change: observe had no stage. A bound thread inside a stage writes a version 2 file of the
+    eight keys, with the stage, no label and the stage's start as `since`, and nothing of the call; the file is gone
+    once the stage ends, and the stages are the five, in order."""
+    assert observe.STAGES == ("qualify", "prepare", "commit", "start", "collect")
+    assert observe.INFLIGHT_VERSION == 2 and observe.KEYS == ("v", "call_id", "engagement", "stage", "label", "since",
+                                                              "pid", "started")
+    # The pump's record and the heartbeat keep their own version, 1.
+    assert observe.VERSION == 1
+    monkeypatch.setattr(observe, "STARTED", 1234.25)
+    observe.bind(CALL, "eng-1")
+    for name in observe.STAGES:
+        with observe.stage(name):
+            raw = (paths.home() / "run" / "inflight" / f"{CALL}.json").read_bytes()
+            assert json.loads(raw) == {"v": 2, "call_id": CALL, "engagement": "eng-1", "stage": name, "label": None,
+                                       "since": 1000.5, "pid": os.getpid(), "started": 1234.25}
+            assert observe.read().records == [json.loads(raw)]
+            for word in (CANARY, "nmap", "-sV", "target", "args"):
+                assert word.encode() not in raw
+        assert _files() == []
+    assert observe.read() == observe.Found([], 0)
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_a_stage_outside_the_five_is_refused_before_a_write(monkeypatch, bound):
+    monkeypatch.setattr(paths, "replace_volatile", lambda *a: pytest.fail("a stage outside the five was written"))
+    if bound:
+        observe.bind(CALL, "eng-1")
+    for name in ("check", "Qualify", "qualify ", f"start {CANARY}", CANARY, LABEL, "", None, 1):
+        with pytest.raises(observe.ObserveError) as caught:
+            with observe.stage(name):
+                pytest.fail("the body ran under a stage outside the five")
+        assert CANARY not in str(caught.value)
+    assert _files() == []
+
+
+def test_a_label_inside_a_stage_shows_the_label_and_restores_the_stage(monkeypatch):
+    """A command in flight inside a stage is named beside it, `since` the command's start; once it returns the file
+    names the stage alone again, `since` the stage's start; a stage inside a stage puts the outer one back; a command
+    with no stage around it names no stage."""
+    times = iter([10.0, 20.0, 30.0, 40.0])
+    monkeypatch.setattr(observe, "clock", lambda: next(times))
+    observe.bind(CALL, "eng-1")
+    with observe.stage("prepare"):
+        assert (_record()["stage"], _record()["label"], _record()["since"]) == ("prepare", None, 10.0)
+        with observe.in_flight(LABEL):
+            assert (_record()["stage"], _record()["label"], _record()["since"]) == ("prepare", LABEL, 20.0)
+        assert (_record()["stage"], _record()["label"], _record()["since"]) == ("prepare", None, 10.0)
+        with observe.stage("commit"):
+            assert (_record()["stage"], _record()["label"], _record()["since"]) == ("commit", None, 30.0)
+        assert (_record()["stage"], _record()["label"], _record()["since"]) == ("prepare", None, 10.0)
+    assert _files() == []
+    with observe.in_flight(LABEL):
+        assert (_record()["stage"], _record()["label"], _record()["since"]) == (None, LABEL, 40.0)
+    assert _files() == []
+
+
+def test_a_stage_whose_call_is_rebound_inside_it_removes_the_old_file(monkeypatch):
+    """A thread rebound to another call inside a stage leaves no file of the first call, and the second's binding
+    starts with no stage."""
+    observe.bind(CALL, "eng-1")
+    with observe.stage("start"):
+        observe.bind(OTHER, "eng-2")
+        assert _files() == [f"{CALL}.json"]
+    assert _files() == []
+    with observe.in_flight(LABEL):
+        assert (_record(OTHER)["stage"], _record(OTHER)["label"]) == (None, LABEL)
+    assert _files() == []
+
+
+def test_a_version_1_file_is_skipped_and_counted():
+    """A file a knightd before this one left in version 1, with the seven keys, is passed over and counted, as is a
+    version 2 file with neither a stage nor a label, a stage outside the five or a stage of the wrong type."""
+    folder = observe.folder()
+    good = {"v": 2, "call_id": CALL, "engagement": "eng-1", "stage": "collect", "label": None, "since": 5.0, "pid": 42,
+            "started": None}
+    _write(f"{CALL}.json", good, folder)
+    old = {"v": 1, "call_id": "a" * 32, "engagement": "eng-1", "label": LABEL, "since": 5.0, "pid": 42, "started": None}
+    _write(f"{'a' * 32}.json", old, folder)
+    _write(f"{'b' * 32}.json", dict(good, call_id="b" * 32, v=1), folder)
+    _write(f"{'c' * 32}.json", dict(good, call_id="c" * 32, stage=None), folder)
+    _write(f"{'d' * 32}.json", dict(good, call_id="d" * 32, stage="check"), folder)
+    _write(f"{'e' * 32}.json", dict(good, call_id="e" * 32, stage=["collect"]), folder)
+    _write(f"{'f' * 32}.json", dict(good, call_id="f" * 32, label=1), folder)
+    assert observe.read() == observe.Found([good], 6)
+
+
+def test_an_unbound_thread_writes_no_stage_file(monkeypatch):
+    monkeypatch.setattr(paths, "replace_volatile", lambda *a: pytest.fail("an unbound thread wrote a stage file"))
+    ran = []
+    for name in observe.STAGES:
+        with observe.stage(name):
+            ran.append(name)
+    observe.bind(CALL, "eng-1")
+    observe.unbind()
+    with observe.stage("start"):
+        ran.append("after unbind")
+    assert ran == [*observe.STAGES, "after unbind"]
+    assert not (paths.home() / "run").exists()

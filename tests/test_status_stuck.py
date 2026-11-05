@@ -115,3 +115,52 @@ def test_status_in_flight_line_carries_no_target_name(tmp_path, monkeypatch, cap
     assert any(CANARY in part for part in stuck.argv[0])
     assert f"    {call_id[:8]} in flight: {INSPECT}, 1m12s" in shown.splitlines()
     assert "canary" not in shown and "canary" not in after
+
+
+# --- A call in a stage with no command in flight says which stage in status ---------------
+
+
+class Staged:
+    """run.execute for the stage test: it waits inside `observe.stage("prepare")` with no command in flight."""
+
+    def __init__(self) -> None:
+        self.inside = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self, c: dict[str, Any], *args: Any, **kwargs: Any) -> run.Result:
+        with observe.stage("prepare"):
+            self.inside.set()
+            assert self.release.wait(30), "the test never let the stage go"
+        return run.Result("done", dict(c))
+
+
+def test_status_names_the_stage_of_a_call_with_no_command_in_flight(tmp_path, monkeypatch, capsys):
+    """Failed before its change: observe had no stage. While the call waits in its prepare stage with no command in
+    flight, status names the call, the stage and how long it has been in it, and no target; once the call is done the
+    line is gone and so is the file."""
+    now = [1000.0]
+    monkeypatch.setattr(observe, "clock", lambda: now[0])
+    staged = Staged()
+    monkeypatch.setattr(run, "execute", staged)
+    signed = kf.signed_scope(tmp_path)
+    batch = [{"engagement": ENG, "run_id": "r1", "lane": "scout", "tool": "nmap", "target": CANARY, "rank": 1}]
+    with kf.running() as daemon:
+        try:
+            found = kf.ask(kf.submit(signed, batch, kf.operator_token(), workers=1), timeout=300)
+            assert found["refused"] == [], found["refused"]
+            [call_id] = found["admitted"]
+            assert staged.inside.wait(30), "the call never reached its stage"
+            now[0] = 1072.4
+            assert cli.main(["status"]) == 0
+            shown = capsys.readouterr().out
+        finally:
+            staged.release.set()
+        wait_for(lambda: sum(daemon.commit.counts(ENG)[s] for s in queuestore.FINAL) == 1, what="the call to finish")
+        wait_for(lambda: daemon.pump.running is None, what="the batch to end")
+        assert cli.main(["status"]) == 0
+        after = capsys.readouterr().out
+    assert [line for line in shown.splitlines() if " stage: " in line or " in flight" in line] == [
+        f"    {call_id[:8]} stage: prepare, 1m12s"]
+    assert "canary" not in shown and "canary" not in after
+    assert " stage: " not in after and " in flight" not in after
+    assert observe.read() == observe.Found([], 0)
