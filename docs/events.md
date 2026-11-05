@@ -27,7 +27,7 @@ On each pass of its loop whose read of the queue answered and whose pump thread 
 
 ## The audit export
 
-`knightd` mirrors each engagement's audit chain into the engagement's log, no more often than every 5<!--fact:event_export_seconds--> seconds, for the engagements it read with unfinished calls. Each whole entry becomes one `chain_entry` event that carries the entry's sequence number, hash, kind and time and nothing else of it. `knightd` reads the chain without its lock and never writes it, and keeps how far it has read in `audit.cursor` in the engagement's folder of the log. A lost or bad cursor exports the chain again from its start, so the mirror may repeat an entry or lag the chain. It is never evidence: to know what Knight did, verify the chain.
+`knightd` mirrors each engagement's audit chain into the engagement's log, no more often than every 5<!--fact:event_export_seconds--> seconds, for the engagements it read with unfinished calls. Each whole entry becomes one `chain_entry` event that carries the entry's sequence number, hash, kind and time and nothing else of it. `knightd` reads the chain without its lock and never writes it, and keeps how far it has read in `audit.cursor` in the engagement's folder of the log. Each pass takes a bounded part of each chain, so a long chain, or one exported again from its start, is mirrored over several passes and never holds up `knightd`'s heartbeat or its dead man's switch. A lost or bad cursor exports the chain again from its start, so the mirror may repeat an entry or lag the chain. It is never evidence: to know what Knight did, verify the chain.
 
 ## Reading the logs
 

@@ -950,3 +950,25 @@ def test_the_loop_exports_an_engagements_chain_on_its_own_thread_and_never_write
         ("chain_entry", "audit", {"seq": 0, "hash": entry["hash"], "entry_kind": "scope_approved"})]
     assert threads and set(threads) == {"test-serve"}
     assert audit.chain_path("eng-1").read_bytes() == chain
+
+
+def test_an_engagement_whose_chain_is_behind_is_exported_again_until_it_is_caught_up(monkeypatch):
+    """Failed before its change: the export read a chain whole in one pass of the loop, so a long
+    chain held the loop, its heartbeat and its dead man's switch until every entry was written. A pass now exports at
+    most eventlog.EXPORT_LINES entries of each chain, and an engagement whose chain has more is exported again on the
+    next export even once it has no unfinished row, until it is caught up."""
+    chain = audit.chain_path("eng-1")
+    paths.private_dir(chain.parent)
+    chain.write_bytes(b"".join((json.dumps({"seq": seq, "hash": f"{seq:064x}", "kind": "scope_approved",
+                                            "time": "2026-11-05T12:00:00.123456Z"}) + "\n").encode()
+                               for seq in range(2500)))
+    chain.chmod(0o600)
+    log = paths.home() / "events" / "engagements" / "eng-1" / "events.jsonl"
+    counts: list[int] = []
+    with kf.running() as daemon:
+        for now, unfinished in ((100.0, ["eng-1"]), (105.0, []), (110.0, []), (115.0, []), (120.0, [])):
+            daemon.unfinished = unfinished
+            daemon.export(now)
+            counts.append(len(log.read_bytes().splitlines()))
+    assert counts == [1000, 2000, 2500, 2500, 2500]
+    assert not daemon.to_export

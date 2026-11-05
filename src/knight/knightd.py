@@ -83,7 +83,8 @@ What this module holds:
   lock. docs/events.md describes the heartbeat and the logs for operators.
 - The audit export (`Daemon.export`): every `EXPORT_SECONDS` at the least, each poll exports the new entries of the
   audit chains of the engagements it read with unfinished rows to their event logs, as `chain_entry` events
-  (eventlog.export_chain). It reads each chain without its lock and never writes one.
+  (eventlog.export_chain), a bounded part of each chain per pass, so a long one is exported over several passes and
+  never holds the loop. It reads each chain without its lock and never writes one.
 - The environment a knightd is started with (`clean_env`): built from nothing in the caller's environment, so a
   variable an agent planted there never reaches it (decision B10). Its PATH is the fixed `SAFE_PATH` and the folder
   of this Python, so a docker installed elsewhere is not found. The knight command starts it as
@@ -395,15 +396,17 @@ class Daemon:
     def export(self, now: float) -> None:
         """`now` by time.monotonic: when EXPORT_SECONDS have passed since the last export, export the new entries
         of the audit chain of each engagement read with unfinished rows since then (eventlog.export_chain), so an
-        engagement whose last call has just ended is exported once more. The export reads each chain and never
-        writes it or takes its lock, and it never raises into the loop."""
+        engagement whose last call has just ended is exported once more, and of each whose last pass said its chain
+        has more. The export reads each chain and never writes it or takes its lock, and it never raises into the
+        loop."""
         self.to_export.update(self.unfinished)
         if self.exported_at is not None and now - self.exported_at < EXPORT_SECONDS:
             return
         self.exported_at = now
-        for engagement in sorted(self.to_export):
-            eventlog.export_chain(engagement)
-        self.to_export = set(self.unfinished)
+        # A pass exports a bounded part of each chain, so an engagement whose chain has more is exported again next
+        # time, whether or not it still has unfinished rows.
+        behind = {engagement for engagement in sorted(self.to_export) if eventlog.export_chain(engagement).more}
+        self.to_export = set(self.unfinished) | behind
 
     def beat(self, healthy: bool, now: float) -> None:
         """On a healthy pass of the loop, `now` by time.monotonic: write the heartbeat file (observe.heartbeat) when

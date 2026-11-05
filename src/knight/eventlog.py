@@ -21,7 +21,8 @@ standard error says so, naming neither the value nor the path.
 (`audit.cursor` in the engagement's folder of the log, the byte offset read to) becomes one `chain_entry` event that
 carries the entry's seq, hash and kind at the entry's time, and nothing else of it. The chain is opened read-only with
 `O_NOFOLLOW`, before any folder of the log is made, and its lock is never taken, so a torn last line waits for the
-next pass. A line that is not an entry of the chain's form is skipped and counted. A lost or bad cursor exports the
+next pass. A pass exports at most `EXPORT_LINES` entries and reads about `EXPORT_BYTES`, so a long chain is
+exported over several passes of knightd's loop and never holds it. A line that is not an entry of the chain's form is skipped and counted. A lost or bad cursor exports the
 chain again from its start, so the mirror may repeat or lag and is never evidence; the chain is. A chain that cannot
 be read warns once, as a write does. This module is one of knightd's own
 (scripts/check_repo.py `KNIGHTD_MODULES`): it never writes the chain or the queue, and it runs no command and opens no
@@ -56,6 +57,10 @@ CURSOR_FILE = "audit.cursor"
 CURSOR_BYTES = 20
 CURSOR = re.compile(rb"[0-9]{1,20}")
 READ_BYTES = 1024 * 1024
+# What one pass of the audit export takes at most, so a long chain never holds knightd's loop, its heartbeat or its
+# dead man's switch: the entries it exports, and the bytes it reads past the cursor once a newline is among them.
+EXPORT_LINES = 1000
+EXPORT_BYTES = 1024 * 1024
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
@@ -173,10 +178,12 @@ def emit(kind: str, severity: int | None = None, engagement: str | None = None, 
 
 
 class Export(NamedTuple):
-    """What one pass of `export_chain` did: the entries it logged and the lines it skipped."""
+    """What one pass of `export_chain` did: the entries it logged, the lines it skipped, and whether the chain may
+    hold more whole lines past where it stopped, which a later pass exports."""
 
     exported: int
     skipped: int
+    more: bool = False
 
 
 def _cursor(folder: int) -> int:
@@ -212,12 +219,18 @@ def _set_cursor(folder: int, offset: int) -> None:
         raise
 
 
-def _read_from(fd: int, offset: int) -> bytes:
-    os.lseek(fd, offset, os.SEEK_SET)
-    chunks = []
-    while chunk := os.read(fd, READ_BYTES):
+def _read_from(fd: int, offset: int) -> tuple[bytes, bool]:
+    """The chain's bytes from `offset`, READ_BYTES at a time, until EXPORT_BYTES are read with a newline among them
+    or the chain ends, so a line longer than the bound is still read whole; and whether the chain's end was reached."""
+    chunks: list[bytes] = []
+    size, whole = 0, False
+    while chunk := os.pread(fd, READ_BYTES, offset + size):
         chunks.append(chunk)
-    return b"".join(chunks)
+        size += len(chunk)
+        whole = whole or b"\n" in chunk
+        if size >= EXPORT_BYTES and whole:
+            return b"".join(chunks), False
+    return b"".join(chunks), True
 
 
 def _entry_event(engagement: str, line: str) -> dict[str, Any] | None:
@@ -245,14 +258,16 @@ def _entry_event(engagement: str, line: str) -> dict[str, Any] | None:
 def export_chain(engagement: str) -> Export:
     """Log each whole line of `engagement`'s chain written since the last pass as one `chain_entry` audit event in
     its event log, with the entry's time and its seq, hash and kind alone, and move the cursor past it; a line that
-    is no such entry is skipped and counted. The chain is read as it is, opened to read with no link followed and no
-    wait on a first-in, first-out pipe, and never verified, locked or written, so a torn last line waits for a later
-    pass. A cursor past the chain's end restarts at its first byte, and a lost one re-exports every entry: the events
+    is no such entry is skipped and counted. A pass takes at most EXPORT_LINES lines and reads about EXPORT_BYTES
+    past the cursor, and says when the chain may hold more, which the next pass goes on with. The chain is read as it
+    is, opened to read with no link followed and no wait on a first-in, first-out pipe, and never verified, locked or
+    written, so a torn last line waits for a later pass. A cursor past the chain's end restarts at its first byte, and a lost one re-exports every entry: the events
     may repeat, and a reader keeps one per (engagement, seq, hash). An engagement with no chain writes nothing. It
     never raises: a chain or log that cannot be read or written exports what it could and warns once."""
     if type(engagement) is not str or not paths.safe_id(engagement):
         return Export(0, 0)
     exported = skipped = 0
+    more = False
     opened: list[int] = []
     try:
         try:
@@ -266,9 +281,12 @@ def export_chain(engagement: str) -> Export:
         cursor = offset = _cursor(folder)
         if offset > os.fstat(chain).st_size:
             offset = 0
-        whole, _ = audit.whole_lines(_read_from(chain, offset).decode("utf-8", "surrogateescape"))
+        read, ended = _read_from(chain, offset)
+        whole, _ = audit.whole_lines(read.decode("utf-8", "surrogateescape"))
+        lines = whole.split("\n")[:-1]
+        more = len(lines) > EXPORT_LINES or not ended
         try:
-            for line in whole.split("\n")[:-1]:
+            for line in lines[:EXPORT_LINES]:
                 event = _entry_event(engagement, line)
                 if event is None:
                     skipped += 1
@@ -286,4 +304,4 @@ def export_chain(engagement: str) -> Export:
         _warn("exported", f"an audit chain could not be exported to the event log ({reason})")
     finally:
         _close(opened)
-    return Export(exported, skipped)
+    return Export(exported, skipped, more)
