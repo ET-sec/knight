@@ -2350,19 +2350,68 @@ def _unshimmed_children(module: ast.Module) -> list[tuple[str, int, str]]:
     return found
 
 
+def _replaces(name: str) -> str:
+    return (f"defines {name}, which replaces tests/conftest.py's fixture of that name for every test it reaches and can"
+            " take the tripwire, the private home or the anchor seams away from them; only tests/conftest.py defines it")
+
+
+def _parametrizes(name: str) -> str:
+    return (f"parametrizes {name}, so pytest gives the tests it marks the parameter in place of tests/conftest.py's"
+            " fixture of that name and its body never runs, which takes the tripwire, the private home or the anchor"
+            " seams away from them; parametrize another name")
+
+
+COMPUTED_FIXTURE_NAME = ("names a fixture with a name= that is no string written there, so the check cannot tell"
+                         " whether it replaces tests/conftest.py's tripwire, seam check, private home or anchor seams;"
+                         " write the name as a string")
+COMPUTED_ARGNAMES = ("parametrizes names that are no string or list of strings written there, so the check cannot tell"
+                     " whether they replace tests/conftest.py's tripwire, seam check, private home or anchor seams;"
+                     " write the names as a string")
+
+
+def _argnames(call: ast.Call) -> list[str] | None:
+    """The names a parametrize call gives parameters, from its first argument or `argnames=`: a string split on commas
+    and spaces, or a list or tuple of strings. None when they are written any other way."""
+    node = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "argnames"), None)
+    if node is None and not any(k.arg is None for k in call.keywords):
+        return []
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [n for n in re.split(r"[\s,]+", node.value) if n]
+    if isinstance(node, (ast.List, ast.Tuple)) and all(
+            isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.elts):
+        return [e.value.strip() for e in node.elts]  # type: ignore[union-attr]
+    return None
+
+
 def _replaced_fixtures(module: ast.Module) -> set[tuple[int, str]]:
-    """Each line of `module` that defines, binds, imports or names with `name=` a fixture of ISOLATION_FIXTURES."""
+    """Each line of `module` that defines, binds, imports, names with `name=` or parametrizes a fixture of
+    ISOLATION_FIXTURES, or names a fixture or parameters in a way the check cannot read, with the reason."""
     found = set()
+    # pytest.fixture, or a name `from pytest import fixture` binds; a local function named fixture is no fixture call.
+    fixture = {a.asname or a.name for node in ast.walk(module) if isinstance(node, ast.ImportFrom)
+               and node.module == "pytest" for a in node.names if a.name == "fixture"}
     for node in ast.walk(module):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in ISOLATION_FIXTURES:
-            found.add((node.lineno, node.name))
+            found.add((node.lineno, _replaces(node.name)))
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in ISOLATION_FIXTURES:
-            found.add((node.lineno, node.id))
+            found.add((node.lineno, _replaces(node.id)))
         elif isinstance(node, ast.alias):
-            found |= {(node.lineno, name) for name in (node.name, node.asname) if name in ISOLATION_FIXTURES}
+            found |= {(node.lineno, _replaces(name)) for name in (node.name, node.asname) if name in ISOLATION_FIXTURES}
         elif isinstance(node, ast.Call):
-            found |= {(node.lineno, k.value.value) for k in node.keywords if k.arg == "name"
+            found |= {(node.lineno, _replaces(k.value.value)) for k in node.keywords if k.arg == "name"
                       and isinstance(k.value, ast.Constant) and k.value.value in ISOLATION_FIXTURES}
+            if ((isinstance(node.func, ast.Attribute) and node.func.attr == "fixture")
+                    or (isinstance(node.func, ast.Name) and node.func.id in fixture)) and any(
+                    k.arg is None or (k.arg == "name" and not (isinstance(k.value, ast.Constant)
+                                                               and isinstance(k.value.value, str)))
+                    for k in node.keywords):
+                found.add((node.lineno, COMPUTED_FIXTURE_NAME))
+            if _named(node.func, "parametrize"):
+                names = _argnames(node)
+                if names is None:
+                    found.add((node.lineno, COMPUTED_ARGNAMES))
+                else:
+                    found |= {(node.lineno, _parametrizes(n)) for n in names if n in ISOLATION_FIXTURES}
     return found
 
 
@@ -2424,7 +2473,12 @@ def check_test_isolation(errors: list[str], tree: facts.Tree | None = None) -> N
     than sys.executable) and a merge of any other mapping, which may carry its own `PYTHONPATH`, are left to review.
 
     Outside tests/conftest.py, a fixture of ISOLATION_FIXTURES's names (a def, a class, a binding, an import or a
-    `name=` keyword) is refused: pytest takes the nearest, so it would replace conftest's for that module's tests.
+    `name=` keyword) is refused: pytest takes the nearest, so it would replace conftest's for that module's tests. A
+    parametrize call that names one, as `pytest.mark.parametrize` on a test, a class or a module's `pytestmark`, or as
+    `metafunc.parametrize` in `pytest_generate_tests`, is refused too, since pytest then gives the parameter in place of
+    the fixture and never runs its body. A fixture's `name=` that is no string written there, a fixture call with `**`,
+    and parametrize names that are no string or list of strings written there are refused, since the check cannot read
+    them.
     Outside ARMED_WRITERS, realknight._armed, on any object, may only be read: by len and the other ARMED_READERS, by
     its copy, count and index methods, by an item, a slice, a comparison, a test or a loop over it. A store, a delete,
     any other method, a call that takes it, a binding of the list itself, `from realknight import _armed` and the
@@ -2443,10 +2497,7 @@ def check_test_isolation(errors: list[str], tree: facts.Tree | None = None) -> N
             else:
                 found.append((line, why))
         if name != "tests/conftest.py":
-            found += [(line, f"defines {fixture}, which replaces tests/conftest.py's fixture of that name for every"
-                             " test it reaches and can take the tripwire, the private home or the anchor seams away"
-                             " from them; only tests/conftest.py defines it")
-                      for line, fixture in _replaced_fixtures(module)]
+            found += sorted(_replaced_fixtures(module))
         if name not in ARMED_WRITERS:
             found += [(line, "writes realknight._armed, the tripwire's stack, so a test can run disarmed or drop what"
                              " the tripwire saw; only tests/realknight.py and tests/test_report.py change it")

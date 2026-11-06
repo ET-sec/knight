@@ -24,8 +24,8 @@ fetched by name is refused too; a test scopes its own patches in
 test starts with sys.executable gets tests/childenv.py `child_env`, or puts
 tests/noanchor on its `PYTHONPATH`, and runs without -I, -E or -S, so it loads
 the shim that sets the anchor seams (the live halt test's child did not); a
-module or a nested conftest defines no fixture with the name of conftest's
-tripwire, seam check, private home or seams; and only tests/realknight.py
+module or a nested conftest defines or parametrizes no fixture with the name
+of conftest's tripwire, seam check, private home or seams; and only tests/realknight.py
 and tests/test_report.py write realknight._armed, the tripwire's stack.
 """
 
@@ -274,6 +274,20 @@ def replaced(name: str) -> str:
             " defines it")
 
 
+def parametrized(name: str) -> str:
+    return (f"parametrizes {name}, so pytest gives the tests it marks the parameter in place of tests/conftest.py's"
+            " fixture of that name and its body never runs, which takes the tripwire, the private home or the anchor"
+            " seams away from them; parametrize another name")
+
+
+COMPUTED_NAME = ("names a fixture with a name= that is no string written there, so the check cannot tell whether it"
+                 " replaces tests/conftest.py's tripwire, seam check, private home or anchor seams; write the name as"
+                 " a string")
+COMPUTED_ARGNAMES = ("parametrizes names that are no string or list of strings written there, so the check cannot tell"
+                     " whether they replace tests/conftest.py's tripwire, seam check, private home or anchor seams;"
+                     " write the names as a string")
+
+
 ARMED = ("writes realknight._armed, the tripwire's stack, so a test can run disarmed or drop what the tripwire saw;"
          " only tests/realknight.py and tests/test_report.py change it")
 
@@ -409,6 +423,7 @@ def test_an_allowed_child_the_tree_no_longer_starts_is_an_error(tmp_path):
 FIXTURES = '''\
 import pytest
 from conftest import _no_anchor  # refused
+from pytest import fixture as fx
 
 
 @pytest.fixture(autouse=True)
@@ -433,6 +448,59 @@ def stand_in():
 
 
 _no_anchor = pytest.fixture(lambda: None)  # refused
+NAME = "_armed_tripwire"
+NAMES = ("_no_anchor",)
+
+
+@pytest.mark.parametrize("_armed_tripwire", [None])  # refused
+def test_parametrized(_armed_tripwire):
+    pass
+
+
+pytestmark = pytest.mark.parametrize("_seams_stand,  _no_anchor", [(None, None)])  # refused
+
+
+@pytest.mark.parametrize(("x", "_private_knight_home"), [(1, None)])  # refused
+@pytest.mark.parametrize(argvalues=[None], argnames=["_no_admin_file"])  # refused
+@pytest.mark.parametrize(NAMES, [(None,)])  # refused
+@pytest.mark.parametrize("value, other", [(1, 2)])
+def test_more(x, _private_knight_home, _no_admin_file, value, other):
+    pass
+
+
+def pytest_generate_tests(metafunc):
+    metafunc.parametrize("x, _no_anchor", [(1, None)])  # refused
+    metafunc.parametrize(["y"], [(1,)])
+
+
+@pytest.fixture(name=NAME)  # refused
+def computed():
+    pass
+
+
+@pytest.fixture(name=f"_seams{'_stand'}")  # refused
+def formatted():
+    pass
+
+
+@pytest.fixture(**{"name": "_no_anchor"})  # refused
+def spread():
+    pass
+
+
+@fx(name=NAME)  # refused
+def aliased():
+    pass
+
+
+@pytest.fixture(name="own_name")
+def own():
+    pass
+
+
+def test_calls_a_fixture_function(given):
+    fixture = own.__wrapped__
+    fixture(**given)
 
 
 def test_reads_them(request):
@@ -446,8 +514,19 @@ def test_a_fixture_that_replaces_the_tripwire_or_a_seam_outside_the_root_conftes
     errors = isolation(tmp_path, {"tests/test_own.py": FIXTURES, "tests/live/conftest.py": FIXTURES,
                                   "tests/conftest.py": FIXTURES, "tests/fixtures/plugin.py": FIXTURES,
                                   "src/knight/stray.py": FIXTURES})
-    names = ["_no_anchor", "_armed_tripwire", "_seams_stand", "_private_knight_home", "_no_admin_file", "_no_anchor"]
-    want = [f"{line}: {replaced(name)}" for line, name in zip(refused(FIXTURES), names, strict=True)]
+    # A direct parametrization takes a fixture's place as a definition does, and a name the check
+    # cannot read is refused with it.
+    names = ["_no_anchor", "_armed_tripwire", "_seams_stand", "_private_knight_home", "_no_admin_file", "_no_anchor",
+             ("_armed_tripwire",), ("_no_anchor", "_seams_stand"), ("_private_knight_home",), ("_no_admin_file",),
+             None, ("_no_anchor",), COMPUTED_NAME, COMPUTED_NAME, COMPUTED_NAME, COMPUTED_NAME]
+    want = []
+    for line, name in zip(refused(FIXTURES), names, strict=True):
+        if name is None:
+            want.append(f"{line}: {COMPUTED_ARGNAMES}")
+        elif isinstance(name, tuple):
+            want += [f"{line}: {parametrized(n)}" for n in name]
+        else:
+            want.append(f"{line}: {name if name == COMPUTED_NAME else replaced(name)}")
     assert errors == [f"tests/live/conftest.py:{w}" for w in want] + [f"tests/test_own.py:{w}" for w in want]
 
 
