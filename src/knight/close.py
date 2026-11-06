@@ -52,6 +52,8 @@ UNREACHED = (
     "local snapshots of the disk (tmutil listlocalsnapshots /)",
     "agent client transcripts that quoted tool output, findings or loot",
     "anything exported by hand: reports sent on, copies, screenshots",
+    "the engagement's event log, events/engagements/<engagement>/ in the Knight home, which close leaves in place "
+    "and Time Machine is not kept out of",
 )
 
 

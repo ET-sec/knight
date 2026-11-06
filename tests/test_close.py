@@ -21,7 +21,8 @@ import yaml
 
 import knightd_fixtures as kf
 import queue_rows
-from knight import (approval, audit, cli, close, commit, commitsvc, decision, graph, keystore, knightd, parse, paths,
+from knight import (approval, audit, cli, close, commit, commitsvc, decision, eventlog, graph, keystore, knightd, parse,
+                    paths,
                     queuestore, records, run, scope)
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
@@ -193,6 +194,24 @@ def test_close_purges_the_evidence_copy(two, keys, tmp_path, capsys):
     for unreached in close.UNREACHED:
         assert unreached in out
     assert "agent client transcripts" in out and "knight-re" in out
+
+
+def test_the_close_record_names_the_engagement_event_log_among_what_close_cannot_reach(two, keys, home):
+    # The event log is plaintext outside the sealed store, keeps the engagement's id and
+    # error codes, and close purges none of it, so the signed close record says it is left.
+    assert eventlog.emit("run_started", engagement=ENGAGEMENT, calls=1)
+    folder = home / eventlog.FOLDER / eventlog.ENGAGEMENTS / ENGAGEMENT
+    log = folder / eventlog.ENGAGEMENT_FILE
+    before = log.read_bytes()
+    closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    entry = audit.read(ENGAGEMENT)[-1]
+    assert entry["kind"] == audit.CLOSED and entry["data"]["unreached"] == list(close.UNREACHED)
+    named = f"{eventlog.FOLDER}/{eventlog.ENGAGEMENTS}/<engagement>/"
+    rows = [row for row in entry["data"]["unreached"] if named in row]
+    assert len(rows) == 1, entry["data"]["unreached"]
+    assert "Time Machine" in rows[0]
+    # The log survives close, as the record says.
+    assert log.read_bytes() == before
 
 
 @pytest.mark.parametrize("kind", ["start", "claim"])
