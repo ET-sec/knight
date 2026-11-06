@@ -483,3 +483,9 @@ def test_a_kill_frame_is_checked_in_order_and_read_only_in_version_4() -> None:
                                      (frames.MAGIC_V4, "deadline", frames.Measured(), "withholds every member")]:
         with pytest.raises(ValueError, match=check):
             frames.write(io.BytesIO(), [("alpha", body)], status=137, magic=magic, kill=kill)
+
+
+def test_write_refuses_a_magic_that_is_no_version() -> None:
+    # The reader refuses b"KNF3" (bad_magic.bin), so write never makes a stream that starts with it.
+    with pytest.raises(ValueError, match=r"magic b'KNF3' is not version 1, 2 or 4"):
+        frames.write(io.BytesIO(), [("alpha", b"x")], magic=b"KNF3")
