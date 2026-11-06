@@ -13,6 +13,13 @@ argument, so a value can never add a flag or split into two arguments.
 Nothing the model or the call says becomes part of a command line except
 through a slot, and every input is checked against its declared type first.
 
+An osint profile may name a `broker` map (GA-297): the one endpoint, method
+and exact request paths the call's credential broker (broker.py) forwards,
+the form in which it adds the source's API key, and the most requests it
+forwards in one call. Only such a profile may use the `{broker.url}` slot,
+the broker's address on loopback, and its map is bound into exec_sha256
+with the broker image (binding.py).
+
 Attaching a tool takes a catalog entry, this profile, a parser and a gate
 test; docs/maintenance.md walks through it.
 """
@@ -79,6 +86,22 @@ FAMILY_MARKER = "knight:address_family=6"
 MAY_BE_EMPTY_TOOLS = frozenset({"scout/naabu"})
 # What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).
 ESTIMATE_KEYS = {"requests_at_least", "requests_at_most", "more_when", "bytes_out_per_request_max"}
+# The broker map an osint profile may name (GA-297), and the slot only such a profile may use: the address its tool
+# reaches the call's broker at. broker.py imports this module, so the broker's address, bounds and rules are written
+# again here from it, and tests/test_profile.py holds the two to one table. The host is checked here as a name; that
+# it is one of the source's catalog endpoints and the destination the gate passed is the harness's check (osint.py).
+BROKER_SLOT = "broker.url"
+BROKER_URL = "http://127.0.0.1:9480"  # broker.URL
+BROKER_KEYS = ("accept", "credential", "host", "max_requests", "method", "paths", "subject")
+BROKER_METHODS = ("GET",)
+BROKER_CREDENTIALS = ({"header": "Authorization", "scheme": "Bearer"},)
+BROKER_SUBJECTS = ("address", "name")  # the canonical subject shape the paths take
+BROKER_MAX_PATHS = 16  # broker.MAX_PATHS
+BROKER_MAX_REQUESTS = 32  # broker.MAX_REQUESTS
+BROKER_HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")  # broker.NAME
+BROKER_ACCEPT = re.compile(r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}")  # broker.MEDIA
+BROKER_PATH = re.compile(r"/[\x21-\x7e]{0,2047}")  # broker.PATH
+BROKER_SUBJECT_SLOT = "{subject}"
 
 
 class ProfileError(Exception):
@@ -103,6 +126,12 @@ class Profile:
     @property
     def tool_class(self) -> str:
         return self.data["class"]
+
+    @property
+    def broker(self) -> dict[str, Any] | None:
+        """The broker map a call to this profile runs its broker from (validate checks it), or None for a profile with none."""
+        found = self.data.get("broker")
+        return found if isinstance(found, dict) else None
 
     @property
     def egress_port_input(self) -> str | None:
@@ -339,7 +368,9 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if "" in forbidden:
         raise ProfileError("a forbidden flag must name a flag, not only dashes")
     templates = list(data["argv_by_profile"].values()) + ([data["resolve_argv"]] if "resolve_argv" in data else [])
-    slots_ok = KNOWN_SLOTS | {f"inputs.{k}" for k in specs}
+    if "broker" in data:
+        _validate_broker(data["broker"], lane)
+    slots_ok = KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
     for argv in templates:
         if not argv or argv[0] != tool:
             raise ProfileError(f"argument template must start with {tool}")
@@ -350,6 +381,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
             if arg.startswith("-") and name in forbidden:
                 raise ProfileError(f"argument {arg} is a forbidden flag")
             m = SLOT.match(arg)
+            if m and m.group(1) == BROKER_SLOT and BROKER_SLOT not in slots_ok:
+                raise ProfileError(f"slot {arg} is filled only for a profile with a broker map, and this profile names none")
             if m and m.group(1) not in slots_ok:
                 raise ProfileError(f"unknown slot {arg}")
             if "{" in arg and not m:
@@ -418,6 +451,45 @@ def _validate_family_args(family_args: Any, forbidden: set[str]) -> None:
                 raise ProfileError(f"family_args {family} argument {arg!r} must be a fixed string, never a slot or empty")
             if arg.startswith("-") and arg.split("=", 1)[0].lstrip("-") in forbidden:
                 raise ProfileError(f"family_args {family} argument {arg} is a forbidden flag")
+
+
+def _validate_broker(broker: Any, lane: str) -> None:
+    """`broker`: what the call's credential broker forwards for an osint source (GA-297), every key required.
+
+    `host` is the endpoint as a lower-case DNS name, `method` GET, `paths` from 1 to BROKER_MAX_PATHS request paths in
+    origin form whose only slot is the whole `{subject}`, `credential` the form the broker adds the key in (an
+    Authorization header with the Bearer scheme, the only one), `accept` one media type, `max_requests` the most
+    requests it forwards in one call, and `subject` the canonical subject shape the paths take, an address or a name.
+    The broker refuses anything else (broker/serve.py), so a map it would refuse never loads.
+    """
+    if lane != "osint":
+        raise ProfileError(f"broker is a map for the osint lane only, and this profile is in the {lane} lane")
+    if not isinstance(broker, dict) or set(broker) != set(BROKER_KEYS):
+        raise ProfileError(f"broker must be a map with exactly the keys {', '.join(BROKER_KEYS[:-1])} and {BROKER_KEYS[-1]}")
+    host = broker["host"]
+    if not (isinstance(host, str) and len(host) <= 253 and BROKER_HOST.fullmatch(host) and not host.rsplit(".", 1)[1].isdigit()):
+        raise ProfileError(f"broker host {host!r} must be a lower-case DNS name")
+    if broker["method"] not in BROKER_METHODS:
+        raise ProfileError(f"broker method {broker['method']!r} must be {' or '.join(BROKER_METHODS)}")
+    paths = broker["paths"]
+    if not isinstance(paths, list) or not 1 <= len(paths) <= BROKER_MAX_PATHS:
+        raise ProfileError(f"broker paths must list from 1 to {BROKER_MAX_PATHS} path templates")
+    for n, path in enumerate(paths, 1):
+        if not (isinstance(path, str) and BROKER_PATH.fullmatch(path)) or any(bad in path for bad in ("#", "\\", "%00")):
+            raise ProfileError(f"broker path {n} must start with / and hold printable ASCII with no space, #, \\ or %00")
+        rest = path.replace(BROKER_SUBJECT_SLOT, "")
+        if "{" in rest or "}" in rest:
+            raise ProfileError(f"broker path {n} may hold no slot but the whole {BROKER_SUBJECT_SLOT}")
+    if broker["credential"] not in BROKER_CREDENTIALS:
+        raise ProfileError("broker credential must be {header: Authorization, scheme: Bearer}")
+    accept = broker["accept"]
+    if not (isinstance(accept, str) and BROKER_ACCEPT.fullmatch(accept)):
+        raise ProfileError(f"broker accept {accept!r} must be one media type")
+    cap = broker["max_requests"]
+    if type(cap) is not int or not 1 <= cap <= BROKER_MAX_REQUESTS:
+        raise ProfileError(f"broker max_requests {cap!r} must be a whole number from 1 to {BROKER_MAX_REQUESTS}")
+    if broker["subject"] not in BROKER_SUBJECTS:
+        raise ProfileError(f"broker subject {broker['subject']!r} must be {' or '.join(BROKER_SUBJECTS)}")
 
 
 def _validate_output(output: Any, parsed: bool, tool: str) -> None:

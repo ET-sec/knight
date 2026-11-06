@@ -517,3 +517,130 @@ def test_family_args_with_a_slot_or_a_forbidden_flag_is_refused(family_args, mes
     data["family_args"] = family_args
     with pytest.raises(profile.ProfileError, match=f"^{message}$"):
         profile.validate(data, "scout", "nmap")
+
+
+# --- An osint profile may name a broker map ---------------------------------------------------------
+# Each test below failed before profile.validate took a broker map: any map loaded, and the {broker.url} slot was
+# unknown to every profile.
+
+BROKER_MAP = {
+    "host": "api.example.com",
+    "method": "GET",
+    "paths": ["/v1/host/{subject}"],
+    "credential": {"header": "Authorization", "scheme": "Bearer"},
+    "accept": "application/json",
+    "max_requests": 1,
+    "subject": "address",
+}
+
+
+def _brokered(broker=None, *, lane: str = "osint", slot: bool = False) -> dict:
+    """rdap's profile (nmap's for another lane) with `broker` as its broker map when given, and with
+    `--broker {broker.url}` at the end of every template when `slot` is set."""
+    file = {"osint": ("osint", "rdap"), "scout": ("scout", "nmap")}[lane]
+    data = yaml.safe_load((ROOT / "profiles" / file[0] / f"{file[1]}.yaml").read_text())
+    if broker is not None:
+        data["broker"] = broker
+    if slot:
+        for argv in data["argv_by_profile"].values():
+            argv += ["--broker", "{broker.url}"]
+    return data
+
+
+def _with(**changes) -> dict:
+    return {**BROKER_MAP, **changes}
+
+
+def _without(key: str) -> dict:
+    return {k: v for k, v in BROKER_MAP.items() if k != key}
+
+
+REFUSED_MAPS = {
+    "another-lane": ("scout", BROKER_MAP, r"^broker is a map for the osint lane only, and this profile is in the scout lane$"),
+    "not-a-map": ("osint", ["api.example.com"], r"^broker must be a map with exactly the keys accept, credential, host, max_requests, method, paths and subject$"),
+    "an-unknown-key": ("osint", _with(proxy="http://192.0.2.1"), r"^broker must be a map with exactly the keys"),
+    "a-missing-key": ("osint", _without("accept"), r"^broker must be a map with exactly the keys"),
+    "a-slot-other-than-subject": ("osint", _with(paths=["/v1/host/{target}"]), r"^broker path 1 may hold no slot but the whole \{subject\}$"),
+    "a-slot-inside-the-subject": ("osint", _with(paths=["/v1/host/{subject.kind}"]), r"^broker path 1 may hold no slot but the whole \{subject\}$"),
+    "an-open-brace": ("osint", _with(paths=["/v1/host/{subject"]), r"^broker path 1 may hold no slot but the whole \{subject\}$"),
+    "the-second-path": ("osint", _with(paths=["/v1/host/{subject}", "/v1/{key}"]), r"^broker path 2 may hold no slot"),
+    "a-path-without-a-slash": ("osint", _with(paths=["v1/host/{subject}"]), r"^broker path 1 must start with / and hold printable ASCII with no space, #, \\ or %00$"),
+    "a-path-with-a-space": ("osint", _with(paths=["/v1/host /{subject}"]), r"^broker path 1 must start with /"),
+    "a-path-with-a-fragment": ("osint", _with(paths=["/v1/host/{subject}#x"]), r"^broker path 1 must start with /"),
+    "a-path-that-is-not-text": ("osint", _with(paths=[7]), r"^broker path 1 must start with /"),
+    "no-path": ("osint", _with(paths=[]), r"^broker paths must list from 1 to 16 path templates$"),
+    "seventeen-paths": ("osint", _with(paths=[f"/v1/{n}/{{subject}}" for n in range(17)]), r"^broker paths must list from 1 to 16"),
+    "paths-as-text": ("osint", _with(paths="/v1/host/{subject}"), r"^broker paths must list from 1 to 16"),
+    "a-post": ("osint", _with(method="POST"), r"^broker method 'POST' must be GET$"),
+    "a-lower-case-get": ("osint", _with(method="get"), r"^broker method 'get' must be GET$"),
+    "a-cap-of-zero": ("osint", _with(max_requests=0), r"^broker max_requests 0 must be a whole number from 1 to 32$"),
+    "a-cap-over-32": ("osint", _with(max_requests=33), r"^broker max_requests 33 must be a whole number from 1 to 32$"),
+    "a-cap-that-is-a-bool": ("osint", _with(max_requests=True), r"^broker max_requests True must be a whole number"),
+    "a-cap-that-is-text": ("osint", _with(max_requests="1"), r"^broker max_requests '1' must be a whole number"),
+    "another-header": ("osint", _with(credential={"header": "X-Api-Key", "scheme": "Bearer"}), r"^broker credential must be \{header: Authorization, scheme: Bearer\}$"),
+    "another-scheme": ("osint", _with(credential={"header": "Authorization", "scheme": "Basic"}), r"^broker credential must be"),
+    "a-query-key": ("osint", _with(credential={"query": "key"}), r"^broker credential must be"),
+    "a-credential-with-more": ("osint", _with(credential={"header": "Authorization", "scheme": "Bearer", "env": "KEY"}), r"^broker credential must be"),
+    "a-credential-as-text": ("osint", _with(credential="Bearer"), r"^broker credential must be"),
+    "a-range-subject": ("osint", _with(subject="range"), r"^broker subject 'range' must be address or name$"),
+    "no-subject-shape": ("osint", _with(subject=None), r"^broker subject None must be address or name$"),
+    "an-upper-case-host": ("osint", _with(host="API.example.com"), r"^broker host 'API.example.com' must be a lower-case DNS name$"),
+    "a-url-as-host": ("osint", _with(host="https://api.example.com"), r"^broker host 'https://api.example.com' must be a lower-case DNS name$"),
+    "an-address-as-host": ("osint", _with(host="192.0.2.10"), r"^broker host '192.0.2.10' must be a lower-case DNS name$"),
+    "a-slot-as-host": ("osint", _with(host="{subject}"), r"^broker host '\{subject\}' must be a lower-case DNS name$"),
+    "two-media-types": ("osint", _with(accept="application/json, text/html"), r"^broker accept 'application/json, text/html' must be one media type$"),
+    "no-media-type": ("osint", _with(accept=""), r"^broker accept '' must be one media type$"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED_MAPS))
+def test_a_broker_map_is_osint_only_and_fully_checked(case):
+    lane, broker, message = REFUSED_MAPS[case]
+    data = _brokered(broker, lane=lane)
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.validate(data, lane, data["tool"])
+    # The same profile with the whole map loads, so each refusal is the one value the case changed.
+    good = _brokered(BROKER_MAP)
+    profile.validate(good, "osint", "rdap")
+    assert profile.Profile(good).broker == BROKER_MAP
+
+
+def test_the_broker_url_slot_needs_a_broker_map():
+    # A broker map makes {broker.url} a slot of its profile's templates, the address of the call's broker on
+    # loopback; the slot is refused in a profile with no map, in any lane, and it is no slot every profile knows.
+    assert profile.BROKER_SLOT not in profile.KNOWN_SLOTS
+    for lane in ("osint", "scout"):
+        data = _brokered(slot=True, lane=lane)
+        with pytest.raises(profile.ProfileError, match=r"^slot \{broker\.url\} is filled only for a profile with a broker map, and this profile names none$"):
+            profile.validate(data, lane, data["tool"])
+    data = _brokered(BROKER_MAP, slot=True)
+    profile.validate(data, "osint", "rdap")
+    prof = profile.Profile(data)
+    assert prof.broker == BROKER_MAP and prof.argv({}, {"broker.url": profile.BROKER_URL})[-2:] == ["--broker", "http://127.0.0.1:9480"]
+    # A profile with no map reads None, every shipped one among them.
+    assert profile.Profile(_brokered()).broker is None
+    assert all(profile.load("osint", tool).broker is None for tool in ("crtsh", "rdap", "mail_posture"))
+
+
+def test_the_profiles_broker_bounds_are_the_brokers():
+    # broker.py imports this module, so the broker map's bounds are written again here (pipeline row 22): one table.
+    from knight import broker
+
+    assert (profile.BROKER_URL, profile.BROKER_MAX_PATHS, profile.BROKER_MAX_REQUESTS) == (broker.URL, broker.MAX_PATHS, broker.MAX_REQUESTS)
+    assert (profile.BROKER_HOST.pattern, profile.BROKER_ACCEPT.pattern, profile.BROKER_PATH.pattern) == (broker.NAME.pattern, broker.MEDIA.pattern, broker.PATH.pattern)
+    assert profile.BROKER_CREDENTIALS == ({"header": "Authorization", "scheme": "Bearer"},)
+
+
+def test_a_broker_map_that_loads_gives_a_spec_the_broker_takes():
+    # What the profile loader lets through, broker.spec_for turns into a Spec the broker accepts, for each subject
+    # shape the map may name.
+    from datetime import UTC, datetime
+
+    from knight import broker
+
+    for shape, subject in (("address", "192.0.2.10"), ("name", "www.example.com")):
+        data = _brokered(_with(subject=shape, paths=["/v1/host/{subject}", "/v1/fixed"], max_requests=32), slot=True)
+        profile.validate(data, "osint", "rdap")
+        call = {"tool": "rdap", "subject": subject, "destination_address": "192.0.2.20"}
+        spec = broker.spec_for(profile.Profile(data), call, "0" * 16, datetime(2026, 11, 5, tzinfo=UTC))
+        assert spec.paths == (f"/v1/host/{subject}", "/v1/fixed") and spec.host == "api.example.com" and spec.max_requests == 32

@@ -53,7 +53,12 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   never in `catalog` too. The container keeps no more stdout than the key
   (`output_cap` below gives it in bytes), so the cap a call runs under is
   the cap its hash records;
-- `capabilities`: the ones the profile adds.
+- `capabilities`: the ones the profile adds;
+- `broker`: only for a profile that names a broker map (profile.py),
+  the broker's image, `build:broker@<hash of every file in the folder>`,
+  and the map itself, so an edit to the broker program or to what it may
+  forward moves the hash of every call run through it. A profile with no
+  map has no such member, so its hash is the one it had before.
 
 The mapping carries `format: knight-exec/1`, so a later shape never hashes
 to the same value, and is hashed as sorted-key compact JSON in UTF-8, the
@@ -88,6 +93,8 @@ CPUS = "1"
 MIB = 1024 * 1024
 # The egress guard's build folder (guard.image_tag).
 GUARD_FOLDER = "guard"
+# The credential broker's build folder (tools.HARNESS_IMAGES), bound for a profile with a broker map.
+BROKER_FOLDER = "broker"
 # The profile whose list scan looks a lab name up for a profile with no resolve step of its own (run.resolver).
 RESOLVER = ("scout", "nmap")
 
@@ -146,6 +153,7 @@ def members(
         port = prof.egress_port(inputs)
         image = _image(prof, root)
         guard_image = _build_ref(GUARD_FOLDER, root)
+        brokered = None if prof.broker is None else {"image": _build_ref(BROKER_FOLDER, root), "map": prof.broker}
         if "resolve_argv" in prof.data:
             lookup = None
         else:
@@ -156,7 +164,7 @@ def members(
         raise BindingError(supply.untrusted(exc)) from exc
     except (profile.ProfileError, images.ImageError) as exc:
         raise BindingError(str(exc)) from exc
-    return {
+    bound: dict[str, Any] = {
         "format": FORMAT,
         "profile": raw.decode("utf-8"),
         "catalog": projection(tool, entry, catalog_profile),
@@ -174,6 +182,9 @@ def members(
         },
         "capabilities": list(prof.data.get("capabilities") or []),
     }
+    if brokered is not None:
+        bound["broker"] = brokered
+    return bound
 
 
 def max_output_mb(tool: str, entry: dict[str, Any]) -> int:

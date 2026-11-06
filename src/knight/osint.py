@@ -1246,7 +1246,7 @@ def broker_map(tool: str) -> dict[str, Any] | None:
     """The `broker` map the source's profile names, or None when it names none.
 
     Only a source whose lookups run through a call's broker takes a key, since the broker is the one place a key is
-    handed to. The profile loader takes no such map yet, so this reads None for every source today.
+    handed to. The profile loader checks the map (profile.validate); no shipped profile names one yet.
     """
     try:
         found = profile.load(LANE, tool).data.get("broker")

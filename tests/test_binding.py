@@ -493,3 +493,69 @@ def test_a_machine_lock_row_moves_the_exec_sha256_of_its_tool(whole_root, folder
     # A row equal to the committed lock names the same image the committed lock does.
     supply.write_machine_lock({tool: committed})
     assert every_hash(whole_root) == before
+
+
+# --- A profile's broker map and the broker image are bound ----------------------------------------
+# Each test below failed before binding.members bound a broker: a brokered profile hashed no broker member, and no
+# profile had a `broker` property.
+
+BROKER_MAP = {
+    "host": "api.example.com",
+    "method": "GET",
+    "paths": ["/v1/host/{subject}"],
+    "credential": {"header": "Authorization", "scheme": "Bearer"},
+    "accept": "application/json",
+    "max_requests": 1,
+    "subject": "address",
+}
+
+
+def brokered_rdap(root: Path, broker: dict) -> None:
+    """Give the rdap profile under `root` a broker map, written at the end of its file, and copy in the broker folder."""
+    if not (root / "broker").exists():
+        shutil.copytree(ROOT / "broker", root / "broker", ignore=shutil.ignore_patterns("__pycache__"))
+    path = root / "profiles" / "osint" / "rdap.yaml"
+    text = path.read_text(encoding="utf-8").split("\nbroker: ", 1)[0].rstrip("\n")
+    path.write_text(text + "\nbroker: " + json.dumps(broker) + "\n", encoding="utf-8")
+
+
+def rdap(root: Path) -> dict:
+    return binding.members("osint", "rdap", None, {}, root=root)
+
+
+def test_a_broker_map_and_the_broker_image_move_exec_sha256(root):
+    plain = rdap(root)
+    assert "broker" not in plain
+    brokered_rdap(root, BROKER_MAP)
+    bound = rdap(root)
+    assert bound["broker"] == {"image": images.build_ref("broker", images.source_sha256("broker", root)), "map": BROKER_MAP}
+    assert bound["broker"]["image"].startswith("build:broker@") and HEX.fullmatch(bound["broker"]["image"].split("@", 1)[1])
+    # Beside the profile's bytes, the broker member is all the map added.
+    assert {m for m in bound if bound.get(m) != plain.get(m)} == {"profile", "broker"}
+    # An edit to the broker's build folder moves the hash, and moves nothing but the broker member.
+    append(root / "broker" / "serve.py", "# rebuilt\n")
+    rebuilt = rdap(root)
+    assert binding.digest(rebuilt) != binding.digest(bound)
+    assert {m for m in rebuilt if rebuilt[m] != bound[m]} == {"broker"}
+    assert rebuilt["broker"]["map"] == BROKER_MAP and rebuilt["broker"]["image"] != bound["broker"]["image"]
+    # Each value of the map moves it too.
+    seen = {binding.digest(bound), binding.digest(rebuilt)}
+    for key, value in (("max_requests", 2), ("paths", ["/v2/host/{subject}"]), ("accept", "application/xml"), ("subject", "name"), ("host", "api.example.org")):
+        brokered_rdap(root, {**BROKER_MAP, key: value})
+        moved = rdap(root)
+        assert moved["broker"]["map"][key] == value
+        assert binding.digest(moved) not in seen, key
+        seen.add(binding.digest(moved))
+
+
+def test_profiles_with_no_broker_keep_their_hashes(whole_root):
+    # No shipped profile names a broker map, so none hashes a broker member, each keeps its golden row, and an edit to
+    # the broker's build folder moves none of them.
+    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    for call in runnable():
+        assert profile.load(call[0], call[1], catalog_profile=call[2]).broker is None
+        assert "broker" not in binding.members(*call, inputs_for(*call))
+    before = every_hash(whole_root)
+    assert before == recorded
+    append(whole_root / "broker" / "serve.py", "# rebuilt\n")
+    assert every_hash(whole_root) == before
