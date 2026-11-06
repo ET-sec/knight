@@ -358,7 +358,7 @@ def test_run_all_includes_the_key_only_when_asked(monkeypatch, tmp_path):
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
     names = [c.name for c in doctor.run_all()]
     # 10b: the resolver list and anchors every hostname call off the lab reads are checked too.
-    assert names[-1] == "evidence_sealed" and "resolvers" in names
+    assert names[-1] == "broker_keys" and "resolvers" in names
     # GA-257: every row is in the table once, under one of the three groups, and the key row comes last in every role.
     assert len({name for _, _, name in doctor.ROWS}) == len(doctor.ROWS)
     assert {group for group, _, _ in doctor.ROWS} == {doctor.MACHINE, doctor.LANES, doctor.RE}
@@ -479,11 +479,11 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours")
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health")
 RE_ROWS = ("re_vm", "re_runtimes")
-EVIDENCE_ROWS = ("custody", "backups", "evidence_sealed")
+EVIDENCE_ROWS = ("custody", "backups", "evidence_sealed", "broker_keys")
 EVENT_ROWS = ("event_log", "heartbeat", "deadman_receiver")
 # Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
 # no opa on PATH, or an administrator file under /etc/knight, would otherwise change them.
-STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch"}
+STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch", "broker_keys": "broker keys"}
 
 
 def _raise(exc):
@@ -545,7 +545,7 @@ def test_role_all_is_todays_output(monkeypatch, tmp_path):
     for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS + EVIDENCE_ROWS + EVENT_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
-    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "custody", "backups", "evidence_sealed"]
+    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "custody", "backups", "evidence_sealed", "broker_keys"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 
@@ -1233,3 +1233,87 @@ def test_doctor_makes_no_network_call_and_writes_nothing(home, monkeypatch):
     assert _tree(home) == before
     shutil.rmtree(home / eventlog.FOLDER)
     assert rows()[0].status == doctor.OK and not (home / eventlog.FOLDER).exists()
+
+
+# --- The broker keys row, read from each engagement's verified audit chain ------------------------------
+# Each test below failed before its change: doctor had no broker keys row.
+
+BROKER_ENGAGEMENT = "eng-doctor-broker"
+BROKER_KEY_ID = "0123456789abcdef"
+BROKER_CALL = "a" * 32
+
+
+def at_days_ago(monkeypatch, days, kind, data, engagement=BROKER_ENGAGEMENT):
+    """One chain entry of `kind` written as if `days` days ago."""
+    stamp = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    with monkeypatch.context() as m:
+        m.setattr(audit, "_now", lambda: stamp)
+        audit.append(engagement, kind, data)
+
+
+def key_added(monkeypatch, days=1, source="censys", key_id=BROKER_KEY_ID):
+    at_days_ago(monkeypatch, days, "tool_key", {"op": "added", "source": source, "key_id": key_id, "replaced": None})
+
+
+def brokered_query(call_id=BROKER_CALL, source="censys", key_id=BROKER_KEY_ID, **counts):
+    audit.append(BROKER_ENGAGEMENT, "osint_query", {"call_id": call_id, "source": source, "status": "done", "sent": True, "key_id": key_id, **counts})
+
+
+def test_the_broker_keys_row_is_ok_with_no_engagement_and_comes_last(home):
+    row = doctor.broker_keys()
+    assert row.name == "broker keys" and row.status == doctor.OK, row
+    assert doctor.ROWS[-1] == (doctor.MACHINE, "broker keys", "broker_keys")
+    # A chain that does not verify is left to the evidence row.
+    broken = audit.chain_path("eng-doctor-broken")
+    broken.parent.mkdir(parents=True, exist_ok=True)
+    broken.write_text("not a chain\n")
+    row = doctor.broker_keys()
+    assert row.status == doctor.OK and "eng-doctor-broken" not in row.detail, row
+
+
+def test_the_broker_keys_row_names_a_keyed_source_the_chain_asked_with_no_key_stored(home, monkeypatch):
+    # The chain asked censys, whose lookups run through a broker, and names no key for it: each of those lookups is
+    # refused tool_key_missing until one is added. A source with no broker, crtsh, takes no key and is never named.
+    audit.append(BROKER_ENGAGEMENT, "osint_query", {"call_id": BROKER_CALL, "source": "crtsh", "status": "done", "sent": True})
+    assert doctor.broker_keys().status == doctor.OK
+    audit.append(BROKER_ENGAGEMENT, "osint_query", {"call_id": "b" * 32, "source": "censys", "status": "refused", "sent": False, "reason_code": "tool_key_missing"})
+    row = doctor.broker_keys()
+    assert row.status == doctor.WARN and "source censys" in row.detail and BROKER_ENGAGEMENT in row.detail, row
+    assert "knight osint key add" in row.detail and "crtsh" not in row.detail
+    key_added(monkeypatch)
+    assert doctor.broker_keys().status == doctor.OK
+    audit.append(BROKER_ENGAGEMENT, "tool_key", {"op": "removed", "source": "censys", "key_id": BROKER_KEY_ID})
+    assert doctor.broker_keys().status == doctor.WARN
+
+
+def test_the_broker_keys_row_names_a_source_whose_brokers_refused_or_lost_a_report(home, monkeypatch):
+    key_added(monkeypatch)
+    brokered_query(broker_requests=1, broker_refused={})
+    assert doctor.broker_keys().status == doctor.OK
+    # Two queries of one call carry the same counts, so the call is counted once.
+    brokered_query(call_id="c" * 32, broker_requests=3, broker_refused={"path": 2, "body": 1})
+    brokered_query(call_id="c" * 32, broker_requests=3, broker_refused={"path": 2, "body": 1})
+    row = doctor.broker_keys()
+    assert row.status == doctor.WARN and "refused 3 requests (body 1, path 2)" in row.detail and "source censys" in row.detail, row
+    assert "lost" not in row.detail
+    brokered_query(call_id="d" * 32, broker_report="lost", broker_requests=None, broker_refused=None)
+    row = doctor.broker_keys()
+    assert f"the broker report of 1 lookup of source censys in engagement {BROKER_ENGAGEMENT} was lost" in row.detail, row
+
+
+@pytest.mark.parametrize(("days", "max_days", "status", "words"), [
+    (59, None, "ok", None), (60, None, "warn", "60 days old"), (89, None, "warn", "refused from 90 days"),
+    (90, None, "warn", "past its max age of 90 days"), (19, 30, "ok", None), (20, 30, "warn", "refused from 30 days"),
+    (30, 30, "warn", "past its max age of 30 days"),
+])
+def test_the_broker_keys_row_warns_of_a_key_60_days_old_or_two_thirds_of_its_max(home, monkeypatch, days, max_days, status, words):
+    # The age runs from the chain's tool_key entry, as the lookup's refusal reads it. The max is the one the key's last
+    # brokered start was held to (its key_max_age_days), or 90 days when no start names one; the warning comes at 60
+    # days, or two thirds of a lower max.
+    key_added(monkeypatch, days=days)
+    if max_days is not None:
+        audit.append(BROKER_ENGAGEMENT, "call_started", {"call_id": BROKER_CALL, "lane": "osint", "tool": "censys", "key_id": BROKER_KEY_ID, "key_max_age_days": max_days})
+    row = doctor.broker_keys()
+    assert row.status == status, row
+    if words is not None:
+        assert words in row.detail and BROKER_KEY_ID in row.detail and "knight osint key add" in row.detail, row

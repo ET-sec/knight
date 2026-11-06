@@ -297,6 +297,12 @@
             "maxItems": 16,
             "items": { "type": "string", "pattern": "^[A-Za-z0-9]([A-Za-z0-9_-]{0,61}[A-Za-z0-9])?$" }
           }
+        },
+        "key_max_age_days": {
+          "description": "The most days a source's API key may be used after it was added, counted from the audit chain's tool_key entry; a lookup with an older key is refused key_too_old. 90 when unset.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 365
         }
       }
     },

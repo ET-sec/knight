@@ -351,3 +351,59 @@ def test_an_error_kind_refuses_a_null_reason_code_or_failure_class():
             with pytest.raises(events.EventError, match=key):
                 events.make(row.name, "error", row.severities[0], None, None, {**good, key: None})
     events.make("run_started", "notice", events.INFORMATIONAL, "eng-1", None, {"calls": None})
+
+
+# GA-297: a brokered lookup's events. Each is a notice an operator reads beside the chain's own query entry: a key
+# opened for a lookup, a broker's refusals by code, a broker report that was lost, and a key whose budget refused a
+# lookup. None names a product outside the source's own name, and none holds the key or anything derived from it.
+BROKER_KINDS = ("key_opened", "broker_refused", "broker_report_lost", "key_budget_spent")
+KEY_ID = "0123456789abcdef"
+
+
+def test_the_broker_kinds_are_notices_that_name_a_source_and_never_a_product():
+    for name in BROKER_KINDS:
+        row = events.KINDS[name]
+        assert row.category == "notice" and row.data["source"] is events.TOOL_PATTERN
+    # A key opened is the normal course of a lookup; the other three each say something went wrong.
+    assert [events.KINDS[name].severities for name in BROKER_KINDS] == [(events.INFORMATIONAL,), *[(events.WARNING,)] * 3]
+    assert set(events.KINDS["key_opened"].data) == set(events.KINDS["key_budget_spent"].data) == {"source", "key_id"}
+    assert set(events.KINDS["broker_refused"].data) == {"source", "code", "path_class", "count"}
+    assert set(events.KINDS["broker_report_lost"].data) == {"source"}
+    catalog = (REPO / "catalog" / "tools.yaml").read_text(encoding="utf-8")
+    products = {"censys", "shodan", "crtsh", "rdap"}
+    assert all(f"{p}:" in catalog for p in products)
+    for name in BROKER_KINDS:
+        row = events.KINDS[name]
+        words = [name, *row.data]
+        for spec in row.data.values():
+            if isinstance(spec, events.Enum):
+                words.extend(spec.values)
+        assert not [w for w in words if any(p in w for p in products)], name
+
+
+def test_a_broker_event_takes_a_key_id_a_refusal_code_and_a_path_class_and_nothing_else():
+    events.make("key_opened", "notice", events.INFORMATIONAL, "eng-1", CALL, {"source": "censys", "key_id": KEY_ID})
+    events.make("broker_refused", "notice", events.WARNING, "eng-1", CALL,
+                {"source": "censys", "code": "path", "path_class": "off_list", "count": 2})
+    events.make("broker_report_lost", "notice", events.WARNING, "eng-1", CALL, {"source": "censys"})
+    events.make("key_budget_spent", "notice", events.WARNING, "eng-1", CALL, {"source": "censys", "key_id": KEY_ID})
+    for key_id in ("KNIGHTOSINTCANARY+7c1e/b93d=40aa", KEY_ID.upper(), KEY_ID + "0", KEY_ID[:-1], CANARY):
+        with pytest.raises(events.EventError, match="key_id"):
+            events.make("key_opened", "notice", events.INFORMATIONAL, "eng-1", CALL, {"source": "censys", "key_id": key_id})
+    with pytest.raises(events.EventError, match="code"):
+        events.make("broker_refused", "notice", events.WARNING, "eng-1", CALL,
+                    {"source": "censys", "code": "/v2/hosts", "path_class": "off_list", "count": 1})
+    with pytest.raises(events.EventError, match="path_class"):
+        events.make("broker_refused", "notice", events.WARNING, "eng-1", CALL,
+                    {"source": "censys", "code": "path", "path_class": "/v2/hosts", "count": 1})
+
+
+def test_the_broker_lists_in_events_py_are_held_equal_to_the_broker_osint_and_records():
+    # events.py imports none of broker.py, osint.py or records.py, so these tests hold its copies equal.
+    from knight import broker, osint, records
+
+    assert events.BROKER_REFUSALS == broker.REFUSAL_CODES
+    assert set(osint.PATH_CLASS) == set(broker.REFUSAL_CODES)
+    assert set(osint.PATH_CLASS.values()) == set(events.PATH_CLASSES)
+    assert events.KEY_ID.pattern == records.KEY_ID.pattern
+    assert events.KEY_ID_PATTERN in events.PATTERNS

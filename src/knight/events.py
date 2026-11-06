@@ -22,10 +22,11 @@ not apply:
 - `knight_version`: the version of Knight that wrote it.
 - `data`: a flat object of at most `MAX_DATA_KEYS` keys, each a lowercase name, each value a bool, an integer no
   larger in size than 2**53, a finite float or null, or a string its kind allows: one of a closed list (`Enum`) or
-  one of the fixed forms of `PATTERNS`, a call id, a hash, a lowercase name or a tool's name. An `error` event's
-  data holds no null. A fixed form bounds a string's length and alphabet, so no payload, target, tool argument,
-  receiver address or secret fits one; that a lowercase name or a tool's name is one of Knight's own words, a chain
-  entry's kind or a tools lock's tool, rests on the code that emits it, which passes nothing else.
+  one of the fixed forms of `PATTERNS`, a call id, a hash, a lowercase name, a tool's name or a key id. An `error`
+  event's data holds no null. A fixed form bounds a string's length and alphabet, so no payload, target, tool
+  argument, receiver address or secret fits one; that a lowercase name or a tool's name is one of Knight's own words,
+  a chain entry's kind or a tools lock's tool, rests on the code that emits it, which passes nothing else. A key id
+  is a random token the key file names in the clear (records.KEY_ID), never derived from the key.
 
 Each kind is one row of `TABLE`, the one literal table of kinds, registered into `KINDS` as this module loads
 (`register`): its name, its one category, the severities it is emitted at (the first is its default) and its data
@@ -122,6 +123,9 @@ HASH = re.compile(r"[0-9a-f]{64}")
 # A tool's name as the tools lock gives it: the form of supply.TOOL, which tests/test_cli_tools.py holds this to, kept
 # here since this module imports nothing of supply.py.
 TOOL = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+# A source key's id: the form of records.KEY_ID, which tests/test_events.py holds this to, kept here since this module
+# imports nothing of records.py.
+KEY_ID = re.compile(r"[0-9a-f]{16}")
 MAX_DATA_KEYS = 8
 # The longest encoded event, in bytes, its newline included.
 MAX_BYTES = 4096
@@ -149,8 +153,9 @@ CALL_ID_PATTERN = Pattern("call id", CALL_ID)
 HASH_PATTERN = Pattern("hash", HASH)
 NAME_PATTERN = Pattern("lowercase name", KIND)
 TOOL_PATTERN = Pattern("tool name", TOOL)
+KEY_ID_PATTERN = Pattern("key id", KEY_ID)
 # The only forms a string data value takes outside an Enum.
-PATTERNS = (CALL_ID_PATTERN, HASH_PATTERN, NAME_PATTERN, TOOL_PATTERN)
+PATTERNS = (CALL_ID_PATTERN, HASH_PATTERN, NAME_PATTERN, TOOL_PATTERN, KEY_ID_PATTERN)
 
 # The reason codes of the error kinds, closed lists: each hold the pump places for a fault (engagement_held), and
 # each reason a stopped pump loop names (pump_stopped, observe.PUMP_REASONS). Together they are the keys of
@@ -158,6 +163,12 @@ PATTERNS = (CALL_ID_PATTERN, HASH_PATTERN, NAME_PATTERN, TOOL_PATTERN)
 HOLD_REASONS = ("scope_invalid", "scope_unrecorded", "file_refused", "setup_failed", "dispatch_failed",
                 "payload_unreadable", "sched_unwritten")
 STOP_REASONS = ("runtime_error", "memory_error", "os_error", "exception")
+# A call's broker's refusal codes (broker.REFUSAL_CODES), and the class of path each means (osint.PATH_CLASS): a line
+# it could not read, a request after its call ended, one to another target, one by another method, one to a path off
+# the profile's list, and one to a listed path refused for its body, the request cap or the upstream. This module
+# imports neither module, and a test holds both lists equal to theirs.
+BROKER_REFUSALS = ("call_ended", "malformed", "target", "method", "path", "body", "rate_cap", "upstream")
+PATH_CLASSES = ("unread", "unknown", "not_a_path", "unchecked", "off_list", "listed")
 
 # What one data key of a kind takes: `bool`, `int` (up to 2**53 in size), `float` (finite), an Enum or a Pattern.
 Spec = type | Enum | Pattern
@@ -368,6 +379,15 @@ TABLE: tuple[Kind, ...] = (
     # The audit chain (eventlog.export_chain): each entry's seq, hash and kind, at the entry's own time, and nothing
     # else of the entry: no body, no target, no argument and no key id.
     Kind("chain_entry", "audit", (INFORMATIONAL,), {"seq": int, "hash": HASH_PATTERN, "entry_kind": NAME_PATTERN}),
+    # A brokered lookup (osint.py), each under its call id and naming its source alone: a key opened and handed to the
+    # call's broker, by its id; each refusal code the broker's report gives, with its path class and count; a broker
+    # report that was lost, so its counts are unknown; and a lookup refused because its key's budget is spent. None
+    # holds the key, the subject or the address.
+    Kind("key_opened", "notice", (INFORMATIONAL,), {"source": TOOL_PATTERN, "key_id": KEY_ID_PATTERN}),
+    Kind("broker_refused", "notice", (WARNING,),
+         {"source": TOOL_PATTERN, "code": Enum(BROKER_REFUSALS), "path_class": Enum(PATH_CLASSES), "count": int}),
+    Kind("broker_report_lost", "notice", (WARNING,), {"source": TOOL_PATTERN}),
+    Kind("key_budget_spent", "notice", (WARNING,), {"source": TOOL_PATTERN, "key_id": KEY_ID_PATTERN}),
 )
 KINDS: dict[str, Kind] = {}
 for _row in TABLE:

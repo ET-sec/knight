@@ -3740,7 +3740,11 @@ def test_a_brokered_fetch_cut_off_at_its_timeout_records_the_report_the_harness_
     # The query was sent, names the key id and gives the broker's own counts; only a report that was not whole reads
     # as lost. The same holds for a fetch killed at the window end, which reads as halted.
     doc = verified(signed, sources=CENSYS_SOURCES)
-    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    clock = {"now": seconds_before_the_window_end(doc, 90)} if at_window_end else {}
+    # A key is used for at most 90 days after its tool_key entry, so the lookup at the window end runs with a key
+    # added a day before its clock.
+    ahead = (datetime.now(UTC) - clock["now"]()) / timedelta(days=1) + 1 if at_window_end else 0
+    key_id = aged_key(monkeypatch, doc, ahead)
     brokers.report = kbroker.Report(requests=1, refused={"path": 1}, complete=complete, unstopped=False)
 
     def timed_out(cmd, name, timeout, **_):
@@ -3748,7 +3752,6 @@ def test_a_brokered_fetch_cut_off_at_its_timeout_records_the_report_the_harness_
         raise osint.container.RunError(f"tool did not finish in {timeout} seconds and was killed") from subprocess.TimeoutExpired(cmd, timeout)
 
     monkeypatch.setattr(osint.container, "_container", timed_out)
-    clock = {"now": seconds_before_the_window_end(doc, 90)} if at_window_end else {}
     result = go(box, call("censys", "ip_range", "198.51.100.7"), doc, **clock)
     assert (result.status, result.failure_class) == (("halted", failure.POLICY) if at_window_end else ("failed", failure.TOOL)), result.reasons
     (q,) = entries(osint.QUERY)
@@ -3900,6 +3903,8 @@ def test_a_lookup_of_the_same_key_that_spends_the_budget_first_is_counted_under_
     if outcome == "refused":
         assert result.failure_class == failure.OPERATOR and key_id in result.reasons[0] and "1 of the 1 requests" in result.reasons[0]
         assert entries(osint.QUERY)[-1]["reason_code"] == osint.KEY_BUDGET_SPENT and entries(osint.QUERY)[-1]["sent"] is False
+    # The refusal under the lock is logged as the first read's is; the first read passed both lookups, so it logged none.
+    assert [r["data"] for r in logged("key_budget_spent")] == ([{"source": "censys", "key_id": key_id}] if outcome == "refused" else [])
     since = datetime.now(UTC) - timedelta(days=30)
     assert osint.key_budget_used(audit.read("lab-001"), key_id, 1, since) == (1 if outcome == "refused" else 2)
 
@@ -4143,3 +4148,233 @@ def test_each_shodan_status_is_classed_by_who_caused_it(signed, box, brokers, st
         assert result.reasons == [f"{SHODAN_REPLY}: HTTP {status}"]
     assert set(osint.SETUP_STATUSES["shodan"]) == {401, 403, 404}
     assert "KNIGHTSHODANERRORTEXT" not in chain_text() and "No information" not in chain_text()
+
+
+# --- GA-297: a key's age, the broker's events and what knight osint queries shows of a brokered lookup ---------
+
+
+def aged_key(monkeypatch, doc, days, key=KEY_CANARY):
+    """Add the censys key as if `days` days ago: the chain's tool_key entry, the age's one clock, carries that time."""
+    stamp = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    with monkeypatch.context() as m:
+        m.setattr(audit, "_now", lambda: stamp)
+        return osint.add_key("lab-001", "censys", key, doc)
+
+
+def logged(kind=None):
+    """The engagement's event log, its rows of `kind` alone when given."""
+    path = paths.home() / "events" / "engagements" / "lab-001" / "events.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [r for r in rows if kind is None or r["kind"] == kind]
+
+
+def events_text():
+    folder = paths.home() / "events"
+    return "".join(p.read_text() for p in sorted(folder.rglob("*")) if p.is_file()) if folder.exists() else ""
+
+
+@needs_opa
+@pytest.mark.parametrize(("max_days", "days", "outcome"), [
+    (None, 90, "refused"), (None, 89, "done"), (30, 30, "refused"), (30, 29, "done"), (365, 200, "done"), (1, 1, "refused"),
+], ids=["default-at-90", "default-under-90", "scope-at-30", "scope-under-30", "scope-365", "scope-1"])
+def test_a_key_as_old_as_its_max_age_is_refused_before_the_source_lock(signed, box, brokers, monkeypatch, max_days, days, outcome):
+    # A key's age runs from the chain's tool_key entry that added it, since the chain is signed and the event log is
+    # neither signed nor kept whole. At 90 days, or the scope's osint.key_max_age_days, the lookup is refused
+    # key_too_old, class operator, which no run credential counts, before the source's lock, with nothing started and
+    # nothing sent. A lookup that runs names the max age it was held to in its start entry.
+    doc = verified(signed, sources=CENSYS_SOURCES, **({} if max_days is None else {"key_max_age_days": max_days}))
+    key_id = aged_key(monkeypatch, doc, days)
+    if outcome == "refused":
+        monkeypatch.setattr(osint, "source_lock", no_source_lock)
+    result = censys_lookup(box, doc)
+    assert result.status == outcome, result.reasons
+    limit = osint.KEY_MAX_AGE_DAYS if max_days is None else max_days
+    if outcome == "refused":
+        (q,) = entries(osint.QUERY)
+        assert result.failure_class == failure.OPERATOR and q["reason_code"] == osint.KEY_TOO_OLD == "key_too_old"
+        assert q["sent"] is False and q["key_id"] == key_id and not failure.counted(q)
+        assert key_id in result.reasons[0] and f"{limit} days" in result.reasons[0]
+        assert entries(audit.CALL_STARTED) == [] and brokers.handed == [] and box.guards == [] and box.cmds == []
+    else:
+        (start,) = entries(audit.CALL_STARTED)
+        assert start["key_id"] == key_id and start["key_max_age_days"] == limit
+    assert osint.KEY_MAX_AGE_DAYS == 90 and osint.KEY_WARN_DAYS == 60
+
+
+@needs_opa
+@pytest.mark.parametrize("bad", [0, 366, -1, "30", True, 1.5, None])
+def test_a_max_key_age_outside_1_to_365_refuses_the_lookup(signed, box, brokers, monkeypatch, bad):
+    # The schema refuses such a value as the scope is checked; the lookup reads it again and fails closed, sending
+    # nothing, rather than reading a bad value as no limit.
+    doc = verified(signed, sources=CENSYS_SOURCES, key_max_age_days=bad)
+    osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    monkeypatch.setattr(osint, "source_lock", no_source_lock)
+    result = censys_lookup(box, doc)
+    assert result.status == "refused" and result.failure_class == failure.OPERATOR, result.reasons
+    assert "key_max_age_days" in result.reasons[0]
+    assert entries(audit.CALL_STARTED) == [] and brokers.handed == []
+
+
+def test_the_scope_schema_takes_a_max_key_age_of_1_to_365_days():
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    for good in (1, 90, 365):
+        doc["scope"]["osint"]["key_max_age_days"] = good
+        assert check_scope(doc) == [], good
+    for bad in (0, 366, -5, "30", 1.5, True, None):
+        doc["scope"]["osint"]["key_max_age_days"] = bad
+        assert any("key_max_age_days" in p for p in check_scope(doc)), bad
+
+
+@needs_opa
+def test_a_brokered_lookup_logs_its_key_opened_and_each_refusal_code_with_its_path_class(signed, box, brokers):
+    # The event log gets a key_opened once the key is handed to the broker, and one broker_refused per refusal code
+    # the broker's report gives, with its count and the class of path that code means. Each names the source and the
+    # call; none holds the key, the subject or the address.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    brokers.report = kbroker.Report(requests=3, refused={"path": 2, "body": 1}, complete=True, unstopped=False)
+    assert censys_lookup(box, doc).status == "done"
+    (start,) = entries(audit.CALL_STARTED)
+    (opened,) = logged("key_opened")
+    assert opened["data"] == {"source": "censys", "key_id": key_id} and opened["call_id"] == start["call_id"]
+    assert opened["engagement"] == "lab-001" and opened["category"] == "notice"
+    refused = sorted((r["data"]["code"], r["data"]["path_class"], r["data"]["count"]) for r in logged("broker_refused"))
+    assert refused == [("body", "listed", 1), ("path", "off_list", 2)]
+    assert {r["call_id"] for r in logged("broker_refused")} == {start["call_id"]}
+    assert logged("broker_report_lost") == [] and logged("key_budget_spent") == []
+    text = events_text()
+    assert KEY_CANARY.decode() not in text and "198.51.100.7" not in text and PUBLIC not in text
+
+
+@needs_opa
+@pytest.mark.parametrize("where", ["garbled", "cut-off"])
+def test_a_lost_broker_report_is_logged_as_lost_with_no_count(signed, box, brokers, monkeypatch, where):
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    brokers.report = kbroker.Report(requests=0, refused={"path": 4}, complete=False, unstopped=False, garbled=where == "garbled")
+    if where == "cut-off":
+        def timed_out(cmd, name, timeout, **_):
+            box.cmds.append(cmd)
+            raise osint.container.RunError(f"tool did not finish in {timeout} seconds and was killed") from subprocess.TimeoutExpired(cmd, timeout)
+
+        monkeypatch.setattr(osint.container, "_container", timed_out)
+    censys_lookup(box, doc)
+    (start,) = entries(audit.CALL_STARTED)
+    (lost,) = logged("broker_report_lost")
+    assert lost["data"] == {"source": "censys"} and lost["call_id"] == start["call_id"]
+    assert logged("broker_refused") == [] and len(logged("key_opened")) == 1
+
+
+@needs_opa
+def test_a_spent_key_budget_is_logged_with_its_key_id(signed, box, brokers, monkeypatch):
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    budgeted(monkeypatch, requests=1)
+    assert censys_lookup(box, doc).status == "done"
+    assert logged("key_budget_spent") == []
+    assert censys_lookup(box, doc).status == "refused"
+    (spent,) = logged("key_budget_spent")
+    assert spent["data"] == {"source": "censys", "key_id": key_id} and spent["category"] == "notice"
+    assert len(logged("key_opened")) == 1
+
+
+@needs_opa
+def test_osint_queries_shows_each_brokered_lookups_key_id_and_counts(signed, box, brokers, capsys):
+    # knight osint queries gives a brokered lookup's key id and what its broker reported, in text and in --json, and
+    # nothing derived from the key: the key id is a random token the key file names in the clear.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    brokers.report = kbroker.Report(requests=3, refused={"path": 2, "body": 1}, complete=True, unstopped=False)
+    assert censys_lookup(box, doc).status == "done"
+    brokers.report = kbroker.Report(requests=0, refused={}, complete=False, unstopped=False, garbled=True)
+    assert censys_lookup(box, doc).status == "done"
+    capsys.readouterr()
+    assert cli.main(["osint", "queries", "lab-001", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    brokered = [r for r in rows if r.get("key_id") is not None]
+    assert brokered and {r["key_id"] for r in brokered} == {key_id}
+    assert {(r.get("broker_requests"), json.dumps(r.get("broker_refused"), sort_keys=True), r.get("broker_report")) for r in brokered} == {
+        (3, '{"body": 1, "path": 2}', None), (None, "null", "lost")}
+    assert cli.main(["osint", "queries", "lab-001"]) == 0
+    out = capsys.readouterr().out
+    assert f"key {key_id}: the broker forwarded 3 requests and refused body 1, path 2" in out
+    assert f"key {key_id}: the broker's report was lost, so its counts are unknown" in out
+    assert KEY_CANARY.decode() not in out
+
+
+@needs_opa
+def test_knight_status_counts_an_engagements_broker_events_from_the_event_log(signed, box, brokers, monkeypatch, capsys):
+    # knight status reads the engagement's event log, the file and its one rotated copy, and counts each broker event
+    # kind; it says the counts cover only what the log still keeps, since the log rotates and is not signed. A line
+    # that does not fit the event schema is not counted, and a log that is a link is never followed.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    capsys.readouterr()
+    assert cli.main(["status", "lab-001"]) == 0
+    assert "broker events" not in capsys.readouterr().out
+    # A directory where the rotated copy sits is passed over, not read.
+    log = paths.home() / "events" / "engagements" / "lab-001" / "events.jsonl"
+    log.with_name(log.name + ".1").mkdir(parents=True)
+    assert cli.main(["status", "lab-001"]) == 0
+    assert "broker events" not in capsys.readouterr().out
+    log.with_name(log.name + ".1").rmdir()
+    brokers.report = kbroker.Report(requests=3, refused={"path": 2, "body": 1}, complete=True, unstopped=False)
+    assert censys_lookup(box, doc).status == "done"
+    opened = next(json.loads(x) for x in log.read_text().splitlines() if json.loads(x)["kind"] == "key_opened")
+    with log.open("a") as fh:
+        fh.write('{"kind": "key_budget_spent", "data": {}}\n')
+        # An event of another engagement in this file is not counted for this one.
+        fh.write(json.dumps({**opened, "engagement": "lab-002"}) + "\n")
+    capsys.readouterr()
+    assert cli.main(["status", "lab-001"]) == 0
+    out = capsys.readouterr().out
+    line = "  broker events the event log still keeps: key_opened 1, broker_refused 2, broker_report_lost 0, key_budget_spent 0"
+    assert line in out.splitlines(), out
+    # A log another user owns is not read.
+    uid = os.getuid()
+    with monkeypatch.context() as m:
+        m.setattr(cli.os, "getuid", lambda: uid + 1)
+        capsys.readouterr()
+        assert cli.main(["status", "lab-001"]) == 0
+        assert "broker events" not in capsys.readouterr().out
+    rotated = log.with_name(log.name + ".1")
+    log.rename(rotated)
+    log.symlink_to(rotated)
+    capsys.readouterr()
+    assert cli.main(["status", "lab-001"]) == 0
+    assert line in capsys.readouterr().out.splitlines()
+
+
+def test_a_key_whose_added_time_cannot_be_read_fails_closed_and_the_warning_comes_at_two_thirds_of_a_low_max():
+    # A verified chain always gives a time; a hand-made entry list stands in for one that does not, so a key whose age
+    # cannot be told is refused and named, never read as new.
+    key_id = "0123456789abcdef"
+    added = {"kind": osint.TOOL_KEY_ENTRY, "time": "not a time", "data": {"op": "added", "source": "censys", "key_id": key_id, "replaced": None}}
+    at = datetime.now(UTC)
+    why = osint.key_age_refusal([added], "censys", key_id, 90, at)
+    assert why is not None and key_id in why and "knight osint key add" in why
+    assert osint.key_age_refusal([{**added, "time": at.strftime("%Y-%m-%dT%H:%M:%S.%fZ")}], "censys", key_id, 90, at) is None
+    (named,) = doctor._broker_problems("lab-001", [added], at, {"censys": True})
+    assert key_id in named and osint.KEY_TOO_OLD in named
+    assert [osint.key_warn_days(n) for n in (1, 30, 89, 90, 365)] == [0, 20, 59, 60, 60]
+
+
+def test_a_key_is_refused_from_the_instant_it_is_its_max_age_old():
+    key_id = "0123456789abcdef"
+    added_at = datetime(2026, 11, 6, 9, 0, 0, tzinfo=UTC)
+    added = {"kind": osint.TOOL_KEY_ENTRY, "time": added_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), "data": {"op": "added", "source": "censys", "key_id": key_id, "replaced": None}}
+    for max_days in (1, 30, 90, 365):
+        edge = added_at + timedelta(days=max_days)
+        assert osint.key_age_refusal([added], "censys", key_id, max_days, edge - timedelta(microseconds=1)) is None
+        assert f"at most {max_days} days" in osint.key_age_refusal([added], "censys", key_id, max_days, edge)
+    # Another source's entry, or another key id's, says nothing of this key's age.
+    other = [{**added, "data": {**added["data"], "source": "shodan"}}, {**added, "data": {**added["data"], "key_id": "f" * 16}}]
+    assert "no time" in osint.key_age_refusal(other, "censys", key_id, 90, added_at)
+
+
+def test_osint_queries_says_which_of_three_things_a_brokered_query_holds():
+    key_id = "0123456789abcdef"
+    assert cli._broker_line({"key_id": key_id, "broker_report": osint.BROKER_REPORT_LOST}) == f"key {key_id}: the broker's report was lost, so its counts are unknown"
+    assert cli._broker_line({"key_id": key_id, "sent": False}) == f"key {key_id}: no broker report, as this query was written before its broker reported"
+    assert cli._broker_line({"key_id": key_id, "broker_requests": 0, "broker_refused": {}}) == f"key {key_id}: the broker forwarded 0 requests and refused none"
+    assert cli._broker_line({"key_id": key_id, "broker_requests": 2, "broker_refused": {"target": 1}}) == f"key {key_id}: the broker forwarded 2 requests and refused target 1"

@@ -23,7 +23,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -31,7 +31,7 @@ from cryptography.exceptions import UnsupportedAlgorithm
 
 from knight import anchor as anchor_file, approval, authorize, confine, daemons, doh, gate, images, lab, passkey, ranges, scope, supply, tools, trust
 from knight import opa as installed_opa
-from knight import audit, deadman, eventlog, intake, keystore, knightd, observe, paths, records
+from knight import audit, deadman, eventlog, intake, keystore, knightd, observe, osint, paths, records
 from knight.gate import RULE_FILES, colon_refusal, repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -73,6 +73,7 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (MACHINE, "custody", "custody"),
     (MACHINE, "backups", "backups"),
     (MACHINE, "evidence", "evidence_sealed"),
+    (MACHINE, "broker keys", "broker_keys"),
 )
 
 
@@ -988,3 +989,95 @@ def deadman_receiver() -> Check:
         return Check("dead man's switch", OK, f"{state}: knightd pings the receiver {deadman.FILE} names while it runs; "
                                               f"it reads {deadman.FILE} only when it starts")
     return Check("dead man's switch", WARN, f"{state}; no one is told when knightd stops without saying so")
+
+
+def broker_keys() -> Check:
+    """Each engagement's brokered sources and their API keys, read from its verified audit chain alone (_broker_problems).
+
+    It names a source whose lookups run through a broker that the chain has asked and keeps no key for, a source whose
+    brokers refused requests or lost a report, and a key old enough to replace: from osint.key_warn_days of its max age,
+    which the key's last brokered start names (osint.KEY_MAX_AGE_DAYS when none does), counted from the chain's tool_key
+    entry that added it, as a lookup's refusal counts it. A source the chain never asked is not named, since doctor reads
+    no scope. A chain that does not verify is left to the evidence row."""
+    at = datetime.now(UTC)
+    problems: list[str] = []
+    keyed: dict[str, bool] = {}
+    for name, entries, _ in _chains():
+        if entries is not None:
+            problems.extend(_broker_problems(name, entries, at, keyed))
+    if problems:
+        return Check("broker keys", WARN, "; ".join(problems))
+    return Check("broker keys", OK, "no engagement's chain names a keyed source without a key, a broker refusal or lost report, or a key due for replacing")
+
+
+def _is_keyed(tool: object, keyed: dict[str, bool]) -> bool:
+    """Whether `tool` is an osint source whose profile names a broker map, so its lookups take a key; asked once each."""
+    if not isinstance(tool, str):
+        return False
+    if tool not in keyed:
+        try:
+            keyed[tool] = osint.broker_map(tool) is not None
+        except osint.OsintError:
+            keyed[tool] = False
+    return keyed[tool]
+
+
+def _broker_problems(name: str, entries: list[dict[str, Any]], at: datetime, keyed: dict[str, bool]) -> list[str]:
+    """What broker_keys names in the engagement `name` from its verified chain `entries`, at the time `at`."""
+    asked: set[str] = set()
+    refused: dict[str, dict[str, dict[str, int]]] = {}
+    lost: dict[str, set[str]] = {}
+    max_days: dict[str, int] = {}
+    for e in entries:
+        data = e.get("data")
+        if not isinstance(data, dict):
+            continue
+        if e.get("kind") == audit.CALL_STARTED and data.get("lane") == osint.LANE and _is_keyed(data.get("tool"), keyed):
+            asked.add(data["tool"])
+            days = data.get("key_max_age_days")
+            if isinstance(data.get("key_id"), str) and type(days) is int and 1 <= days <= 365:
+                max_days[data["key_id"]] = days
+        if e.get("kind") != osint.QUERY or not _is_keyed(data.get("source"), keyed):
+            continue
+        source, call_id = data["source"], data.get("call_id")
+        asked.add(source)
+        if not isinstance(call_id, str):
+            continue
+        # All of a call's queries carry the same counts, so each call is counted once.
+        if data.get("broker_report") == osint.BROKER_REPORT_LOST:
+            lost.setdefault(source, set()).add(call_id)
+        elif isinstance(data.get("broker_refused"), dict):
+            counts = {code: n for code, n in data["broker_refused"].items() if type(n) is int and n > 0}
+            if counts:
+                refused.setdefault(source, {})[call_id] = counts
+    live = osint.live_keys(entries)
+    add = "knight osint key add"
+    problems = [f"engagement {name} has asked source {source}, whose lookups run through a broker, and keeps no API key for it, "
+                f"so each lookup is refused {osint.TOOL_KEY_MISSING}; add one with {add}"
+                for source in sorted(asked - set(live))]
+    for source, calls in sorted(refused.items()):
+        total: dict[str, int] = {}
+        for counts in calls.values():
+            for code, n in counts.items():
+                total[code] = total.get(code, 0) + n
+        codes = ", ".join(f"{code} {n}" for code, n in sorted(total.items()))
+        problems.append(f"the brokers of source {source} in engagement {name} refused {sum(total.values())} requests ({codes}); "
+                        f"knight osint queries {name} names each lookup")
+    for source, calls in sorted(lost.items()):
+        plural = "lookup" if len(calls) == 1 else "lookups"
+        problems.append(f"the broker report of {len(calls)} {plural} of source {source} in engagement {name} was lost, so its counts are unknown")
+    for source, key_id in sorted(live.items()):
+        limit = max_days.get(key_id, osint.KEY_MAX_AGE_DAYS)
+        added = osint.key_added_at(entries, source, key_id)
+        if added is None:
+            problems.append(f"the audit chain of engagement {name} gives no time key {key_id} of source {source} was added, "
+                            f"so its lookups are refused {osint.KEY_TOO_OLD}; add a new one with {add}")
+            continue
+        age = at - added
+        if age >= timedelta(days=limit):
+            problems.append(f"key {key_id} of source {source} in engagement {name} is {age.days} days old, past its max age of "
+                            f"{limit} days, so its lookups are refused {osint.KEY_TOO_OLD}; add a new one with {add}")
+        elif age >= timedelta(days=osint.key_warn_days(limit)):
+            problems.append(f"key {key_id} of source {source} in engagement {name} is {age.days} days old, and its lookups are "
+                            f"refused from {limit} days; add a new one with {add}")
+    return problems

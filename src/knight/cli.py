@@ -61,7 +61,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, deadman, decide, decision, dispatch, doctor, estimate, eventlog, failure, findings, gate, graph, guard, images, imagescan, intake, keystore, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, deadman, decide, decision, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, keystore, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -1329,6 +1329,48 @@ def _lane_text(lanes: dict[str, Any]) -> str:
     return "lanes held: " + ", ".join(f"{lane} ({lanes['reason']})" for lane in lanes["held"])
 
 
+# The event kinds of a brokered lookup knight status counts, in the order it prints them (osint.py emits them).
+BROKER_EVENTS = ("key_opened", "broker_refused", "broker_report_lost", "key_budget_spent")
+
+
+def _broker_state(engagement: str) -> str | None:
+    """How many events of each BROKER_EVENTS kind the engagement's event log holds, in its file and its one rotated
+    copy, or None when it holds none. Each file is opened without following a link and read only when it is a
+    regular file of this user's, at most eventlog.MAX_FILE_BYTES and one event more; a line that does not validate
+    against the event schema (events.validate) is not counted. The log rotates and no signature covers it, so the
+    line says the counts are what it still keeps."""
+    folder = paths.home() / eventlog.FOLDER / eventlog.ENGAGEMENTS / engagement
+    counts = dict.fromkeys(BROKER_EVENTS, 0)
+    for name in (eventlog.ENGAGEMENT_FILE + eventlog.ROTATED, eventlog.ENGAGEMENT_FILE):
+        try:
+            fd = os.open(folder / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                continue
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                text = fh.read(eventlog.MAX_FILE_BYTES + events.MAX_BYTES)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+        for line in text.splitlines():
+            if len(line) >= events.MAX_BYTES:
+                continue
+            try:
+                event = json.loads(line)
+                events.validate(event)
+            except (ValueError, RecursionError, events.EventError):
+                continue
+            if event["kind"] in counts and event["engagement"] == engagement:
+                counts[event["kind"]] += 1
+    if not any(counts.values()):
+        return None
+    return "broker events the event log still keeps: " + ", ".join(f"{kind} {n}" for kind, n in counts.items())
+
+
 def _in_flight(engagement: str, rows: list[queuestore.Row], found: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One fact for each of `rows` of `engagement` that has an in-flight record (observe.py), in the rows' order.
     knight status passes every unfinished row, the ones past STATUS_ROWS included.
@@ -1485,7 +1527,7 @@ def _streamed_pause(pause: dict[str, Any]) -> dict[str, Any]:
 def _status_view(args: argparse.Namespace) -> dict[str, Any]:
     """What knight status knows, as one object of schema STATUS_SCHEMA: knightd's state (_knightd_state), the pump's
     stop (_pump_state) and the heartbeat (_heartbeat_state), each None when there is none, the dead man's switch
-    (_switch_state), whether queue.db exists, and each engagement's pause, held lanes, counts by state, first
+    (_switch_state), whether queue.db exists, and each engagement's pause, held lanes, its brokered lookups' events when its event log holds any (_broker_state), counts by state, first
     STATUS_ROWS unfinished calls with how many more, and the in-flight record of every unfinished call, listed or not.
     All of it is read from queue.db read only, the lock file, the pause and lane flags and the records in the run
     folder; it opens no socket, so it works, and says the same, with knightd down. A call holds its id, rank, lane,
@@ -1506,7 +1548,7 @@ def _status_view(args: argparse.Namespace) -> dict[str, Any]:
                             *_flagged(paths.home() / control.LANE_FOLDER)})
         engagements = []
         for name in names:
-            entry: dict[str, Any] = {"engagement": name, "pause": _pause_state(name), "lanes": _lane_state(name),
+            entry: dict[str, Any] = {"engagement": name, "pause": _pause_state(name), "lanes": _lane_state(name), "broker": _broker_state(name),
                                      "counts": None, "calls": [], "more_calls": 0, "in_flight": []}
             if store is not None:
                 entry["counts"] = store.counts(name)
@@ -1546,6 +1588,8 @@ def _status_text(view: dict[str, Any]) -> str:
         lines.append(f"{t(entry['engagement'])}: {t(_pause_text(entry['pause']))}")
         if entry["lanes"] is not None:
             lines.append(f"  {t(_lane_text(entry['lanes']))}")
+        if entry["broker"] is not None:
+            lines.append(f"  {t(entry['broker'])}")
         counts = entry["counts"]
         if counts is None:
             continue
@@ -2664,6 +2708,8 @@ def _osint_queries(args: argparse.Namespace) -> int:
               f"HTTP {q.get('http_status') or '-'}  out {q.get('request_bytes')} in {q.get('response_bytes')}  {sha}  {t(q.get('question') or '')}")
         for reason in q.get("reasons") or []:
             print(f"{'':>6}- {t(reason)}")
+        if q.get("key_id") is not None:
+            print(f"{'':>6}  {_broker_line(q)}")
         detail = q.get("detail")
         if isinstance(detail, dict):
             for key in ("error", "skipped"):
@@ -2672,6 +2718,19 @@ def _osint_queries(args: argparse.Namespace) -> int:
         elif q.get("detail_sha256") is not None:
             print(f"{'':>6}  its text is sealed; read it with --detail")
     return 0
+
+
+def _broker_line(q: dict[str, Any]) -> str:
+    """A brokered lookup's query as knight osint queries prints it: the key id, a random token the key file names in
+    the clear and nothing derived from the key, and what the call's broker reported, as the chain records it."""
+    key = f"key {t(q['key_id'])}"
+    if q.get("broker_report") == osint.BROKER_REPORT_LOST:
+        return f"{key}: the broker's report was lost, so its counts are unknown"
+    if "broker_requests" not in q:
+        return f"{key}: no broker report, as this query was written before its broker reported"
+    refused = q.get("broker_refused")
+    codes = ", ".join(f"{t(code)} {t(n)}" for code, n in sorted(refused.items())) if isinstance(refused, dict) and refused else "none"
+    return f"{key}: the broker forwarded {t(q['broker_requests'])} requests and refused {codes}"
 
 
 def _tool_key_input(source: str, fd: int | None) -> bytearray:

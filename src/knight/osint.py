@@ -26,7 +26,13 @@ for one call, failing closed at every step:
    or whose start no query settles, at the whole cap, plus this lookup's cap
    must fit it, or the lookup is refused `key_budget_spent`, class
    `operator`, with nothing sent (key_budget_used); it is read again under
-   the source's lock. Then make the fetcher's images ready, the guard's and,
+   the source's lock. Its key has a max age, 90 days or the scope's
+   `osint.key_max_age_days`, counted from the chain's `tool_key` entry that
+   added it: an older key is refused `key_too_old`, class `operator`, with
+   nothing sent, before the source's lock (key_age_refusal). The event log
+   gets a notice for a key opened, each broker refusal code, a lost broker
+   report and a spent budget, naming the source and the key id alone.
+   Then make the fetcher's images ready, the guard's and,
    for a brokered lookup, the broker's, and ask the
    Docker daemon that will run it who it is, as run.execute does: a daemon
    that does not answer fails the lookup, every query recorded after that
@@ -123,7 +129,7 @@ from pathlib import Path
 from typing import Any
 
 
-from knight import anchor, audit, authorize, binding, commit, container, credential, daemons, failure, gate, guard, images, keystore, observe, osint_parse, parse, paths, profile, reconcile, run, supply, tools
+from knight import anchor, audit, authorize, binding, commit, container, credential, daemons, eventlog, failure, gate, guard, images, keystore, observe, osint_parse, parse, paths, profile, reconcile, run, supply, tools
 # Imported under other names: `records` below is this module's own public reader, and `broker` a profile's map.
 from knight import broker as brokers
 from knight import records as record_store
@@ -182,8 +188,28 @@ FETCH_ERROR, FETCH_SKIPPED = "fetch_error", "fetch_skipped"
 TOOL_KEY_MISSING = "tool_key_missing"
 # The code of a brokered lookup refused because its key id's budget across calls (the broker map's `budget`) is spent.
 KEY_BUDGET_SPENT = "key_budget_spent"
+# The code of a brokered lookup refused because its key is as old as its max age, or older: KEY_MAX_AGE_DAYS, or the
+# scope's osint.key_max_age_days, from the chain's tool_key entry that added it. knight doctor warns from
+# KEY_WARN_DAYS, or two thirds of a lower max (key_warn_days).
+KEY_TOO_OLD = "key_too_old"
+KEY_MAX_AGE_DAYS = 90
+KEY_WARN_DAYS = 60
 # What a brokered lookup's queries say in `broker_report` when the broker's report was incomplete; its counts are null.
 BROKER_REPORT_LOST = "lost"
+# The class of path each of the broker's refusal codes (broker.REFUSAL_CODES) means, for the event log's
+# broker_refused (events.PATH_CLASSES): a line it could not read, a request after its call ended, one to another
+# target, one by a method it never checked a path for, one to a path off the profile's list, and one to a listed path
+# refused for its body, the request cap or the upstream.
+PATH_CLASS = {
+    "malformed": "unread",
+    "call_ended": "unknown",
+    "target": "not_a_path",
+    "method": "unchecked",
+    "path": "off_list",
+    "body": "listed",
+    "rate_cap": "listed",
+    "upstream": "listed",
+}
 # The gate's hostname() rule, so a subject the gate could never match is refused before anything is recorded.
 HOSTNAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
 ASN = re.compile(r"AS[0-9]{1,10}")
@@ -1007,13 +1033,24 @@ def _execute(
         host = prof.broker.get("host")
         if host not in (src.get("endpoints") or []) or host != call["destination"]:
             return refuse([f"the broker map of source {call['tool']} names host {host!r}, which is not {call['destination']}, the catalog endpoint the gate passed for this lookup"], cls=failure.INFRA_FATAL)
-        # The key's budget across calls, read from the chain before any image, the source's lock and the rate wait,
-        # with nothing sent and nothing opened: a spent budget is the operator's to raise or wait out, never counted.
+        # The key's age and its budget across calls, read from the chain before any image, the source's lock and the
+        # rate wait, with nothing sent and nothing opened: a key too old is the operator's to replace and a spent budget
+        # theirs to raise or wait out, and neither is counted. The age runs from the chain's tool_key entry alone, since
+        # the chain is signed and kept whole and the event log is neither.
         try:
-            spent = budget_refusal(chain(call["engagement"]), call["tool"], named, prof.broker, now())
+            key_max_days = key_max_age_days(verified_scope)
+        except OsintError as exc:
+            return refuse([str(exc)], cls=failure.OPERATOR)
+        try:
+            held_entries = chain(call["engagement"])
         except audit.LockTimeout as exc:
             return refuse([str(exc)], "failed", cls=exc.failure_class)
+        aged = key_age_refusal(held_entries, call["tool"], named, key_max_days, now())
+        if aged is not None:
+            return refuse([aged], cls=failure.OPERATOR, code=KEY_TOO_OLD)
+        spent = budget_refusal(held_entries, call["tool"], named, prof.broker, now())
         if spent is not None:
+            eventlog.emit("key_budget_spent", engagement=call["engagement"], call_id=call_id, source=call["tool"], key_id=named)
             return refuse([spent], cls=failure.OPERATOR, code=KEY_BUDGET_SPENT)
     broker_image = ""
     try:
@@ -1096,6 +1133,7 @@ def _execute(
             # Read again under the lock, so a lookup of the same key that took it first and spent the budget is counted.
             spent = budget_refusal(entries, call["tool"], call["key_id"], prof.broker, now())
             if spent is not None:
+                eventlog.emit("key_budget_spent", engagement=call["engagement"], call_id=call_id, source=call["tool"], key_id=call["key_id"])
                 return refuse([spent], cls=failure.OPERATOR, code=KEY_BUDGET_SPENT)
         # The longer of two waits: from this engagement's last query, and from the last send by any engagement.
         at = now()
@@ -1144,8 +1182,9 @@ def _execute(
                     "address": call["destination_address"], "deadline": hard.strftime(commit.DEADLINE_FORMAT),
                     # Only under admin mode, so every other start keeps its shape (commit.py entry_data).
                     **({"anchor_admin": True, "anchor_sha256": pinned.sha256} if pinned is not None and pinned.admin else {}),
-                    # Only for a brokered lookup, so every other start keeps its shape: the id of the key it runs with.
-                    **({"key_id": call["key_id"]} if "key_id" in call else {}),
+                    # Only for a brokered lookup, so every other start keeps its shape: the id of the key it runs with,
+                    # and the max age that key was held to, which knight doctor reads its warning from.
+                    **({"key_id": call["key_id"], "key_max_age_days": key_max_days} if "key_id" in call else {}),
                 }, check=unheld if held is not None else None)
         except audit.AuditError:
             if held_under_lock:
@@ -1176,6 +1215,7 @@ def _execute(
             except brokers.BrokerError as exc:
                 key[:] = bytes(len(key))
                 return refuse([str(exc)], cls=failure.INFRA_FATAL)
+            eventlog.emit("key_opened", engagement=call["engagement"], call_id=call_id, source=call["tool"], key_id=key_id)
         try:
             # No fetch runs past its hard deadline, as run.execute caps a tool: box.run cuts the profile's timeout to the
             # seconds left before it, measured once the guard is up, and starts no fetch once it has passed. The
@@ -1216,6 +1256,7 @@ def _execute(
                 # A broker box.run started is closed and its report read before box.run raises, and the RunError carries
                 # that report (container.RunError.broker); with none read the counts are unknown and the report is lost.
                 reported.update(broker_counts(exc.broker, lost=exc.broker is None))
+                broker_events(call["engagement"], call_id, call["tool"], reported)
             if exc.window_cut and window_bound:
                 # The fetch ran into the window end and was killed there: the window stopped it, as a halt would. A cut
                 # at a hard deadline before the window end is the fetcher's own timeout, as the profile's would be.
@@ -1237,6 +1278,7 @@ def _execute(
         if prof.broker is not None:
             # Every query written from here on says what the call's broker reported, or that its report was lost.
             reported.update(broker_counts(outcome.broker))
+            broker_events(call["engagement"], call_id, call["tool"], reported)
         if outcome.closed and not window_bound:
             # The guard came up after a hard deadline before the window end, which only a wall clock that jumped (a sleep
             # of the host) or a guard that took longer than the fetcher's whole timeout can do: Knight's own timing, so
@@ -1462,8 +1504,13 @@ def stored_keys(engagement: str) -> dict[str, str]:
     The chain is the record: a key file whose id no entry names is never used (a lookup checks the file's id against
     this). Nothing is opened.
     """
+    return live_keys(chain(engagement))
+
+
+def live_keys(entries: list[dict[str, Any]]) -> dict[str, str]:
+    """The key id of each source's stored key in the chain `entries` (stored_keys), read from them alone."""
     keys: dict[str, str] = {}
-    for e in chain(engagement):
+    for e in entries:
         d = e.get("data") or {}
         if e.get("kind") != TOOL_KEY_ENTRY or not isinstance(d.get("source"), str):
             continue
@@ -1508,6 +1555,20 @@ def broker_counts(report: brokers.Report | None, *, lost: bool = False) -> dict[
     if report is None:
         return {"broker_requests": 0, "broker_refused": {}}
     return {"broker_requests": report.requests, "broker_refused": dict(report.refused)}
+
+
+def broker_events(engagement: str, call_id: str, tool: str, counts: dict[str, Any]) -> None:
+    """The event log's notices for what a brokered lookup's queries say of its broker (broker_counts): a
+    broker_report_lost when its report was lost, else one broker_refused per refusal code, with its path class
+    (PATH_CLASS) and count. Each names the source and the call alone; eventlog.emit never raises."""
+    if counts.get("broker_report") == BROKER_REPORT_LOST:
+        eventlog.emit("broker_report_lost", engagement=engagement, call_id=call_id, source=tool)
+        return
+    refused = counts.get("broker_refused")
+    for code, count in sorted(refused.items() if isinstance(refused, dict) else []):
+        if code in PATH_CLASS:
+            eventlog.emit("broker_refused", engagement=engagement, call_id=call_id, source=tool, code=code,
+                          path_class=PATH_CLASS[code], count=count)
 
 
 def key_budget_used(entries: list[dict[str, Any]], key_id: str, cap: int, since: datetime) -> int:
@@ -1564,6 +1625,56 @@ def budget_refusal(entries: list[dict[str, Any]], tool: str, key_id: str, broker
     return (
         f"key {key_id} of source {tool} has forwarded {used} of the {budget['requests']} requests its budget allows "
         f"in {budget['per_days']} days, and this lookup may forward {cap} more, so nothing is sent"
+    )
+
+
+def key_max_age_days(verified_scope: dict[str, Any]) -> int:
+    """The most days a source's key may be used after it was added: the scope's `osint.key_max_age_days`, a whole
+    number of 1 to 365 (the scope schema's bounds), or KEY_MAX_AGE_DAYS when it names none. OsintError for any other
+    value, so a value the schema would refuse never reads as no limit."""
+    osint_block = verified_scope.get("osint")
+    if not isinstance(osint_block, dict) or "key_max_age_days" not in osint_block:
+        return KEY_MAX_AGE_DAYS
+    days = osint_block["key_max_age_days"]
+    if type(days) is not int or not 1 <= days <= 365:
+        raise OsintError("the scope's osint.key_max_age_days is not a whole number of 1 to 365, so no brokered lookup runs")
+    return days
+
+
+def key_warn_days(max_days: int) -> int:
+    """How old a key is when knight doctor first warns of it: KEY_WARN_DAYS, or two thirds of a lower max age."""
+    return min(KEY_WARN_DAYS, 2 * max_days // 3)
+
+
+def key_added_at(entries: list[dict[str, Any]], tool: str, key_id: str) -> datetime | None:
+    """When the chain's first tool_key entry that added `key_id` for `tool` was written, or None when no entry adds it
+    or its time cannot be read. A key's age runs from this entry alone: the chain is signed and kept whole, and the
+    event log is neither, since it rotates and no signature covers it."""
+    for e in entries:
+        d = e.get("data")
+        if e.get("kind") != TOOL_KEY_ENTRY or not isinstance(d, dict):
+            continue
+        if d.get("op") == "added" and d.get("source") == tool and d.get("key_id") == key_id:
+            try:
+                return datetime.strptime(e.get("time") or "", "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def key_age_refusal(entries: list[dict[str, Any]], tool: str, key_id: str, max_days: int, at: datetime) -> str | None:
+    """Why a lookup of `tool` with `key_id` may not use its key at `at`: it was added `max_days` days ago or more
+    (key_added_at), or the chain gives no time it was added, which fails closed. None when it is younger."""
+    added = key_added_at(entries, tool, key_id)
+    replace = "add a new one with knight osint key add"
+    if added is None:
+        return f"the audit chain gives no time key {key_id} of source {tool} was added, so its age cannot be told and nothing is sent; {replace}"
+    age = at - added
+    if age < timedelta(days=max_days):
+        return None
+    return (
+        f"key {key_id} of source {tool} was added {age.days} days ago, and a key is used for at most {max_days} days, "
+        f"so nothing is sent; {replace}"
     )
 
 
