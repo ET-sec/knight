@@ -199,7 +199,7 @@ def test_a_tool_exempt_by_name_whose_lock_disagrees_with_its_folder_refuses(repo
     # the consent is checked, as it can while nmap builds for minutes, so the lock names another digest or hash than
     # the folder. That tool fails at the verify stage and builds nothing; the others install.
     folder = FOLDERS[tool]
-    pinned = {"zap": ("Dockerfile", "030d3df57735dacbb83464854758e674dd9ad01d79d12a129a8e58b1fd384238"),
+    pinned = {"zap": ("Dockerfile", "9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af"),
               "scrapling": ("requirements.txt", "ae66bde9f63afb793ad6f93bd76b451e29f1631347465a553c4e7765c0ecc1f2")}
     name, digest = pinned[tool]
     real = supply.consented
@@ -219,7 +219,7 @@ def test_a_tool_exempt_by_name_whose_lock_disagrees_with_its_folder_refuses(repo
     assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - {tool}
 
 
-ZAP_BASE = "ghcr.io/zaproxy/zaproxy:2.17.0@sha256:030d3df57735dacbb83464854758e674dd9ad01d79d12a129a8e58b1fd384238"
+ZAP_BASE = "ghcr.io/zaproxy/zaproxy:2.17.0@sha256:9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af"
 CRAWLER_BASE = "python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159"
 ANYIO = ("anyio==4.15.1 \\\n    --hash=sha256:6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826173efc7ed101 \\\n"
          "    --hash=sha256:9f28306018cbd6d329e64a36d58256edff76dd996fe423bc957326e578b82a94\n")

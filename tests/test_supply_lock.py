@@ -146,8 +146,8 @@ PIN_EDITS = {
                      "nmap/tool.lock: artifact nmap-7.993.tar.bz2 is not a file nmap/Dockerfile copies from artifacts/"),
     "naabu module": ("naabu", "go.sum", "naabu/v2 v2.7.0 h1:Qx", "naabu/v2 v2.7.0 h1:Rx",
                      "naabu/tool.lock: artifact module github.com/projectdiscovery/naabu/v2 v2.7.0 is not a line of naabu/go.sum"),
-    "zap image": ("zap", "Dockerfile", "zaproxy:2.17.0@sha256:030d", "zaproxy:2.17.0@sha256:130d",
-                  "zap/tool.lock: artifact image ghcr.io/zaproxy/zaproxy:2.17.0@sha256:030d"),
+    "zap image": ("zap", "Dockerfile", "zaproxy:2.17.0@sha256:9624", "zaproxy:2.17.0@sha256:8624",
+                  "zap/tool.lock: artifact image ghcr.io/zaproxy/zaproxy:2.17.0@sha256:9624"),
     "scrapling wheel": ("crawler", "requirements.txt", "sha256:ae66bde9", "sha256:be66bde9",
                         "crawler/tool.lock: artifact scrapling-0.4.15-py3-none-any.whl is not a hash crawler/requirements.txt pins"),
 }

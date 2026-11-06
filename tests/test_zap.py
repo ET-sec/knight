@@ -244,7 +244,7 @@ def test_tmp_size_is_bounded_and_reaches_the_container(monkeypatch):
 
 def test_the_image_is_pinned_multi_platform_and_stripped_at_build_time():
     text = (ROOT / "zap" / "Dockerfile").read_text()
-    assert "FROM ghcr.io/zaproxy/zaproxy:2.17.0@sha256:030d3df57735dacbb83464854758e674dd9ad01d79d12a129a8e58b1fd384238" in text
+    assert "FROM ghcr.io/zaproxy/zaproxy:2.17.0@sha256:9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af" in text
     # Both steps run in exec form: no shell is needed, and the check fails the build.
     assert 'RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "strip"]' in text
     assert 'RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "check"]' in text
