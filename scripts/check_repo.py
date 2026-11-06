@@ -2455,6 +2455,78 @@ def _armed_writes(module: ast.Module) -> set[int]:
     return lines
 
 
+# The modules whose globals the tripwire and conftest's guards look up while tests run: realknight's audit hook reads
+# under, EVENTS and _armed on every event, and conftest's fixtures read real_anchor_test, LIVE and the seams.
+GUARD_MODULES = frozenset({"realknight", "conftest"})
+# The globals of GUARD_MODULES a test file outside ARMED_WRITERS may change, by file and "module.name", each only through
+# a monkeypatch's setattr, which teardown sets back, with the reason.
+MODULE_WRITERS = {
+    ("tests/test_audit.py", "conftest.LIVE"):
+        "test_a_live_session_stands_aside_only_for_live_tests sets the live session switch to test live_test, and its"
+        " monkeypatch sets it back at teardown",
+}
+GLOBAL_SETTERS = frozenset({"setattr", "delattr"})
+GLOBAL_READERS = frozenset({"getattr", "hasattr"})
+
+
+def _module_write(target: str) -> str:
+    return (f"changes {target}, which tests/realknight.py's tripwire or tests/conftest.py's guards read while tests run,"
+            " so the tests after it can run disarmed, outside the private home or past the anchor seams; only a"
+            " monkeypatch of an attribute MODULE_WRITERS names may change one")
+
+
+def _module_writes(module: ast.Module) -> list[tuple[int, str | None, str]]:
+    """Each line of `module` that changes a global of GUARD_MODULES or holds one of those modules as a value: the
+    line, the "module.name" when a monkeypatch's setattr sets it there (None for any other form) and the reason. A
+    write to _armed by attribute is left to _armed_writes, which refuses it."""
+    modules = {a.asname or a.name: a.name for node in ast.walk(module) if isinstance(node, ast.Import)
+               for a in node.names if a.name in GUARD_MODULES}
+    parents = {id(child): node for node in ast.walk(module) for child in ast.iter_child_nodes(node)}
+    found: list[tuple[int, str | None, str]] = []
+    seen: set[int] = set()
+
+    def guard(node: ast.AST | None) -> str | None:
+        return modules.get(node.id) if isinstance(node, ast.Name) else None
+
+    for node in ast.walk(module):
+        if isinstance(node, ast.Call) and any(_named(node.func, name) for name in GLOBAL_SETTERS):
+            values = [*node.args, *(k.value for k in node.keywords)]
+            first = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "target"), None)
+            setter = isinstance(node.func, ast.Attribute) and node.func.attr == "setattr"
+            held = [value for value in values if guard(value)]
+            seen |= {id(value) for value in held}
+            if held:
+                name = node.args[1] if len(node.args) > 1 and first is held[0] else None
+                if isinstance(name, ast.Constant) and name.value == "_armed":
+                    continue
+                known = isinstance(name, ast.Constant) and isinstance(name.value, str)
+                target = f"{guard(held[0])}.{name.value}" if known else f"an attribute of {guard(held[0])}"  # type: ignore[union-attr]
+                found.append((node.lineno, target if setter and known else None, _module_write(target)))
+            elif (isinstance(first, ast.Constant) and isinstance(first.value, str)
+                  and first.value.split(".")[0] in GUARD_MODULES and "." in first.value):
+                found.append((node.lineno, first.value if setter else None, _module_write(first.value)))
+        elif isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            base: ast.expr = node
+            while isinstance(base, (ast.Attribute, ast.Subscript)) and not (
+                    isinstance(base, ast.Attribute) and guard(base.value)):
+                base = base.value
+            if isinstance(base, ast.Attribute) and base.attr != "_armed" and (name := guard(base.value)):
+                found.append((node.lineno, None, _module_write(f"{name}.{base.attr}")))
+    for node in ast.walk(module):
+        if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and guard(node)) or id(node) in seen:
+            continue
+        parent = parents.get(id(node))
+        if isinstance(parent, ast.Attribute) and parent.value is node:
+            continue
+        if (isinstance(parent, ast.Call) and parent.args and parent.args[0] is node
+                and any(_named(parent.func, name) for name in GLOBAL_READERS)):
+            continue
+        found.append((node.lineno, None, f"holds the {guard(node)} module as a value, so the check cannot tell what is"
+                                          " written through it and a write could take the tripwire or the seams away"
+                                          " from every test after it; use its attributes by name"))
+    return found
+
+
 def check_test_isolation(errors: list[str], tree: facts.Tree | None = None) -> None:
     """No tracked Python file under tests/ starts a Python child without the noanchor shim, replaces a fixture of
     tests/conftest.py that keeps tests off the real Knight state, or writes the tripwire's stack.
@@ -2484,9 +2556,20 @@ def check_test_isolation(errors: list[str], tree: facts.Tree | None = None) -> N
     any other method, a call that takes it, a binding of the list itself, `from realknight import _armed` and the
     string "_armed" outside a docstring are refused. An item or a slice bound to a name and changed later is left to
     review.
+    Outside ARMED_WRITERS, no global of realknight or conftest (GUARD_MODULES) changes either, since the tripwire's hook
+    and conftest's fixtures look each one up while tests run: `realknight.under = ...` or
+    `conftest.real_anchor_test = ...` at module level takes the tripwire or the seams away from every test after it in
+    the session. On a name `import realknight` or `import conftest` binds, under any alias, a store, a delete, an
+    augmented assignment or a loop target on any attribute or an item of one is refused, as is a call named setattr
+    or delattr (the builtins and a monkeypatch's) that takes the module or a "realknight." or "conftest." string, and
+    the module held as a value anywhere but before an attribute or as getattr's or hasattr's first argument.
+    MODULE_WRITERS names the globals a file may set through a monkeypatch's setattr, which teardown sets back, each
+    with its reason; an entry no such call uses is an error. A method that changes a global in place, and the module
+    reached through sys.modules or importlib, are left to review.
     """
     source = tree or facts.Tree(ROOT)
     used: set[tuple[str, str]] = set()
+    written: set[tuple[str, str]] = set()
     for name in [n for n in source.names() if n.startswith("tests/") and n.endswith(".py")
                  and n not in ("tests/childenv.py",) and not n.startswith("tests/fixtures/")]:
         module = ast.parse(source.read(name), filename=str(source.path(name)))
@@ -2502,9 +2585,16 @@ def check_test_isolation(errors: list[str], tree: facts.Tree | None = None) -> N
             found += [(line, "writes realknight._armed, the tripwire's stack, so a test can run disarmed or drop what"
                              " the tripwire saw; only tests/realknight.py and tests/test_report.py change it")
                       for line in _armed_writes(module)]
+            for line, key, why in _module_writes(module):
+                if key is not None and (name, key) in MODULE_WRITERS:
+                    written.add((name, key))
+                else:
+                    found.append((line, why))
         errors += [f"{name}:{line}: {why}" for line, why in sorted(found)]
     errors += [f"scripts/check_repo.py UNSHIMMED_CHILDREN: {file} {function} starts no unshimmed Python child;"
                " remove its entry" for file, function in sorted(set(UNSHIMMED_CHILDREN) - used)]
+    errors += [f"scripts/check_repo.py MODULE_WRITERS: {file} {key} is set by no monkeypatch there; remove its entry"
+               for file, key in sorted(set(MODULE_WRITERS) - written)]
 
 
 # A slice id as the plans write it (1.7, 3.7a, 3A), and its pull requests (pull

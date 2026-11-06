@@ -26,7 +26,8 @@ tests/noanchor on its `PYTHONPATH`, and runs without -I, -E or -S, so it loads
 the shim that sets the anchor seams (the live halt test's child did not); a
 module or a nested conftest defines or parametrizes no fixture with the name
 of conftest's tripwire, seam check, private home or seams; and only tests/realknight.py
-and tests/test_report.py write realknight._armed, the tripwire's stack.
+and tests/test_report.py write realknight._armed, the tripwire's stack, or any other
+global of realknight or conftest, but for a monkeypatch of one MODULE_WRITERS names.
 """
 
 import importlib.util
@@ -296,9 +297,11 @@ def refused(text: str) -> list[int]:
     return [n for n, line in enumerate(text.splitlines(), 1) if line.endswith("# refused")]
 
 
-def isolation(tmp_path, files: dict[str, str], allowed: dict[tuple[str, str], str] | None = None) -> list[str]:
+def isolation(tmp_path, files: dict[str, str], allowed: dict[tuple[str, str], str] | None = None,
+              writers: dict[tuple[str, str], str] | None = None) -> list[str]:
     mod = load()
     mod.UNSHIMMED_CHILDREN = allowed or {}
+    mod.MODULE_WRITERS = writers or {}
     gitrepo.init(tmp_path)
     for name, text in {**files, "tests/test_untracked.py": files[next(iter(files))]}.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
@@ -573,6 +576,96 @@ def test_a_write_to_the_tripwires_stack_outside_its_own_tests_is_an_error(tmp_pa
                                   "tests/fixtures/armed.py": ARMED_WRITES, "src/knight/stray.py": ARMED_WRITES})
     want = [f"{line}: {ARMED}" for line in refused(ARMED_WRITES)]
     assert errors == [f"tests/live/test_x.py:{w}" for w in want] + [f"tests/test_writes.py:{w}" for w in want]
+
+
+def module_write(target: str) -> str:
+    return (f"changes {target}, which tests/realknight.py's tripwire or tests/conftest.py's guards read while tests run,"
+            " so the tests after it can run disarmed, outside the private home or past the anchor seams; only a"
+            " monkeypatch of an attribute MODULE_WRITERS names may change one")
+
+
+def module_held(name: str) -> str:
+    return (f"holds the {name} module as a value, so the check cannot tell what is written through it and a write"
+            " could take the tripwire or the seams away from every test after it; use its attributes by name")
+
+
+# Rebinding any other global the tripwire or conftest reads on every test disarmed the session as a
+# write to _armed did, and the check guarded only _armed. Each line below passed before its fix.
+MODULE_WRITES = '''\
+"""A docstring that says realknight.under = None writes nothing."""
+import conftest
+import conftest as cf
+import realknight
+import realknight as rk
+
+realknight.REAL_ROOTS = ()  # refused
+
+
+def test_writes(monkeypatch, helper):
+    monkeypatch.setattr("realknight._armed", [])  # refused
+    realknight.under = lambda *a: False  # refused
+    realknight.EVENTS = frozenset()  # refused
+    rk.untouched = None  # refused
+    conftest.real_anchor_test = lambda node: True  # refused
+    cf.LIVE = True  # refused
+    del realknight.lost_seams  # refused
+    realknight.REAL_ROOTS += ("/x",)  # refused
+    setattr(conftest, "LIVE", True)  # refused
+    monkeypatch.setattr(realknight, "under", None)  # refused
+    monkeypatch.delattr(conftest, "LIVE")  # refused
+    monkeypatch.setattr("conftest.LIVE", True)  # refused
+    monkeypatch.setattr(cf, "LIVE", False)  # refused
+    monkeypatch.setattr(conftest, "LI" + "VE", True)  # refused
+    conftest.LIVE_SWITCHES[0] = "x"  # refused
+    held = realknight  # refused
+    helper(conftest)  # refused
+    for realknight.REAL_ROOTS in [()]:  # refused
+        pass
+
+
+def test_reads(monkeypatch, other):
+    with realknight.untouched(realknight.REAL_ROOTS):
+        pass
+    assert conftest.live_test is not None and getattr(realknight, "EVENTS") and hasattr(conftest, "LIVE")
+    monkeypatch.setattr(other, "under", None)
+    monkeypatch.setattr("os.sep", "/")
+    realknight._armed.index(None)
+'''
+MODULE_TARGETS = ["realknight.REAL_ROOTS", "realknight._armed", "realknight.under", "realknight.EVENTS",
+                  "realknight.untouched", "conftest.real_anchor_test", "conftest.LIVE", "realknight.lost_seams",
+                  "realknight.REAL_ROOTS", "conftest.LIVE", "realknight.under", "conftest.LIVE", "conftest.LIVE",
+                  "conftest.LIVE", "an attribute of conftest", "conftest.LIVE_SWITCHES", ("held", "realknight"), ("held", "conftest"),
+                  "realknight.REAL_ROOTS"]
+
+
+def module_want(text: str) -> list[str]:
+    return [f"{line}: {module_held(t[1]) if isinstance(t, tuple) else module_write(t)}"
+            for line, t in zip(refused(text), MODULE_TARGETS, strict=True)]
+
+
+def test_a_write_to_a_global_of_the_tripwire_or_conftest_outside_its_own_tests_is_an_error(tmp_path):
+    errors = isolation(tmp_path, {"tests/test_writes.py": MODULE_WRITES, "tests/live/test_x.py": MODULE_WRITES,
+                                  "tests/conftest.py": MODULE_WRITES, "tests/realknight.py": MODULE_WRITES,
+                                  "tests/test_report.py": MODULE_WRITES, "tests/fixtures/armed.py": MODULE_WRITES,
+                                  "src/knight/stray.py": MODULE_WRITES})
+    want = module_want(MODULE_WRITES)
+    assert errors == ([f"tests/conftest.py:{w}" for w in want] + [f"tests/live/test_x.py:{w}" for w in want]
+                      + [f"tests/test_writes.py:{w}" for w in want])
+
+
+def test_only_a_monkeypatch_of_an_allowed_global_passes_and_an_unused_entry_is_an_error(tmp_path):
+    # tests/test_audit.py sets conftest.LIVE through its monkeypatch to test live_test, and teardown sets it back; a
+    # plain store or setattr of the same name stays refused, since nothing sets it back.
+    errors = isolation(tmp_path, {"tests/test_audit.py": MODULE_WRITES},
+                       writers={("tests/test_audit.py", "conftest.LIVE"): "planted",
+                                ("tests/test_audit.py", "conftest.GONE"): "planted"})
+    allowed = ('    monkeypatch.setattr("conftest.LIVE", True)  # refused', '    monkeypatch.setattr(cf, "LIVE", False)  # refused')
+    kept = [w for w, line in zip(module_want(MODULE_WRITES), refused(MODULE_WRITES), strict=True)
+            if MODULE_WRITES.splitlines()[line - 1] not in allowed]
+    assert len(kept) == len(refused(MODULE_WRITES)) - 2
+    assert errors == [f"tests/test_audit.py:{w}" for w in kept] + [
+        "scripts/check_repo.py MODULE_WRITERS: tests/test_audit.py conftest.GONE is set by no monkeypatch there;"
+        " remove its entry"]
 
 
 def test_the_repository_starts_every_python_child_shimmed_and_keeps_the_tripwire_and_seams_whole():
