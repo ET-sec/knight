@@ -376,9 +376,13 @@ HOLLOWING = {
     "tests/wrapped.py": "import pytest\n\n\ndef pytest_runtest_logreport(report):\n    pass\n\n\n"
                         "pytest_runtest_logreport = pytest.hookimpl(hookwrapper=True)(pytest_runtest_logreport)\n",
 }
-HOLLOWED = ["conftest.py:1", "lab/conftest.py:1", "src/knight/first.py:5", "src/knight/plugin.py:2",
-            "src/knight/plugin.py:6", "tests/conftest.py:1", "tests/deep/conftest.py:5", "tests/status.py:1",
-            "tests/summary.py:1", "tests/wrapped.py:4"]
+# The root conftest.py is refused as a file, and the session's exit status written in it and in lab/conftest.py is
+# refused at its line, since a conftest.py is a file the counter's reach is held in; tests/summary.py is a helper no
+# conftest imports, so only its hook is refused. tests/wrapped.py binds its report hook a second time by assignment.
+HOLLOWED = ["conftest.py", "conftest.py:1", "conftest.py:2", "lab/conftest.py:1", "lab/conftest.py:2",
+            "src/knight/first.py:5", "src/knight/plugin.py:2", "src/knight/plugin.py:6", "tests/conftest.py:1",
+            "tests/deep/conftest.py:5", "tests/status.py:1", "tests/summary.py:1", "tests/wrapped.py:4",
+            "tests/wrapped.py:8"]
 LEFT_ALONE = {
     "tests/fine.py": PLAIN_LOGREPORT + "\n\npytest_runtest_call_seen = 0\n",
     "scripts/plugin.py": "def pytest_runtest_call(item):\n    pass\n",
@@ -429,7 +433,11 @@ def test_a_conftest_at_the_root_that_turns_a_failing_run_green_is_refused(tmp_pa
     proc, _ = _pytest(root, switch=False, modules=("test_fails.py",))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     line = next(n for n, text in enumerate(EXIT_ZERO[hook].splitlines(), 1) if text.startswith("def "))
-    assert _hook_tree(root, {"conftest.py": EXIT_ZERO[hook], "test_fails.py": FAILS}) == [f"conftest.py:{line}"]
+    # The file itself is refused at the root, then the hook, then, in all but the wrapper, the line that writes the
+    # session's exit status.
+    written = [] if hook == "logreport_wrapper" else [f"conftest.py:{line + 1}"]
+    assert (_hook_tree(root, {"conftest.py": EXIT_ZERO[hook], "test_fails.py": FAILS})
+            == ["conftest.py", f"conftest.py:{line}", *written])
 
 
 def test_a_report_hook_marked_tryfirst_that_passes_a_failing_test_in_the_count_is_refused(tmp_path):
@@ -440,7 +448,9 @@ def test_a_report_hook_marked_tryfirst_that_passes_a_failing_test_in_the_count_i
     proc, written = _pytest(root, switch=True, modules=("test_fails.py",))
     assert proc.returncode == 1 and _summary(proc.stdout) == {"passed": 1}, proc.stdout + proc.stderr
     assert written == "collected=1\n" + NONE_OTHER
-    assert _hook_tree(root, {"conftest.py": LOGREPORT_FIRST, "test_fails.py": FAILS}) == ["conftest.py:9"]
+    # The root file, its two lines that reach the counter (only tests/conftest.py's wiring may), and the hook.
+    assert (_hook_tree(root, {"conftest.py": LOGREPORT_FIRST, "test_fails.py": FAILS})
+            == ["conftest.py", "conftest.py:3", "conftest.py:5", "conftest.py:9"])
 
 
 def test_a_report_hook_that_runs_in_turn_cannot_turn_a_failing_run_green_and_is_left_alone(tmp_path):
@@ -450,7 +460,8 @@ def test_a_report_hook_that_runs_in_turn_cannot_turn_a_failing_run_green_and_is_
     (root / "test_fails.py").write_text(FAILS)
     proc, _ = _pytest(root, switch=False, modules=("test_fails.py",))
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert _hook_tree(root, {"conftest.py": PLAIN_LOGREPORT, "test_fails.py": FAILS}) == []
+    # Below the root, where a conftest.py may sit, the hook is left alone.
+    assert _hook_tree(root, {"tests/unit/conftest.py": PLAIN_LOGREPORT, "tests/unit/test_fails.py": FAILS}) == []
 
 
 @pytest.mark.parametrize("named", [
@@ -465,14 +476,18 @@ def test_a_report_hook_that_runs_in_turn_cannot_turn_a_failing_run_green_and_is_
 def test_a_module_pytest_is_told_to_load_as_a_plugin_is_scanned(tmp_path, named):
     # Failed before: a `-p` in addopts loads a module outside tests/ and src/, which the scan skipped.
     files = {"scripts/plugin.py": EXIT_ZERO["sessionfinish"], "scripts/unnamed.py": EXIT_ZERO["sessionfinish"], **named}
-    assert _hook_tree(tmp_path, files) == ["scripts/plugin.py:1"]
+    # The hook, and the line that writes the exit status, since a plugin module is a file the counter's reach is held
+    # in; a conftest.py at the root is refused as a file too.
+    root = ["conftest.py"] if "conftest.py" in named else []
+    assert _hook_tree(tmp_path, files) == [*root, "scripts/plugin.py:1", "scripts/plugin.py:2"]
 
 
 def test_a_plugin_package_and_the_packages_around_it_are_scanned(tmp_path):
     files = {"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "-p lab.hooks.pkg"\n',
              "lab/__init__.py": EXIT_ZERO["unconfigure"], "lab/hooks/__init__.py": "",
              "lab/hooks/pkg/__init__.py": EXIT_ZERO["sessionfinish"], "lab/other.py": EXIT_ZERO["sessionfinish"]}
-    assert _hook_tree(tmp_path, files) == ["lab/__init__.py:1", "lab/hooks/pkg/__init__.py:1"]
+    assert _hook_tree(tmp_path, files) == ["lab/__init__.py:1", "lab/__init__.py:2", "lab/hooks/pkg/__init__.py:1",
+                                           "lab/hooks/pkg/__init__.py:2"]
 
 
 def test_a_plugin_pytest_is_told_not_to_load_is_left_alone(tmp_path):
@@ -486,7 +501,8 @@ def test_the_refused_hooks_are_listed_where_the_rule_is():
     check_repo = _check_repo()
     assert set(check_repo.REPORT_HOOKS) == {"pytest_pyfunc_call", "pytest_runtest_call", "pytest_runtest_protocol",
                                             "pytest_runtest_makereport", "pytest_report_teststatus",
-                                            "pytest_sessionfinish", "pytest_terminal_summary", "pytest_unconfigure"}
+                                            "pytest_sessionfinish", "pytest_terminal_summary", "pytest_unconfigure",
+                                            "pytest_runtestloop"}
     assert check_repo.LOGREPORT_HOOK == "pytest_runtest_logreport"
     assert (set(re.findall(r"\bpytest_\w+", check_repo.check_test_hooks.__doc__))
             == {*check_repo.REPORT_HOOKS, check_repo.LOGREPORT_HOOK})
@@ -681,6 +697,7 @@ def test_check_repo_runs_the_xfail_check(tmp_path, monkeypatch, capsys):
 FLOOR_FILES = ("pyproject.toml", "tests/shardcount.py", "tests/conftest.py")
 PYTEST_TABLE = "[tool.pytest.ini_options]\n"
 WIRING = "pytest_configure = shardcount.pytest_configure\n"
+SYS_PATH = "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
 
 
 def _floor_tree(root: Path, change=None, extra: dict[str, str] | None = None) -> list[str]:
@@ -741,8 +758,19 @@ def test_an_addopts_deselect_hides_a_failing_test(tmp_path):
                                  + "\n\ndef pytest_configure(config):\n    pass\n"}), ["tests/conftest.py"]),
     (lambda files: files.update({"tests/conftest.py": files["tests/conftest.py"]
                                  + "\n\nshardcount.SWITCH = \"KNIGHT_NEVER\"\n"}), ["tests/conftest.py"]),
+    # The sys.path line decides which shardcount the wiring's import loads, so pointing it at a folder that holds
+    # another, removing it, or putting another folder before it is a change to the wiring.
+    (lambda files: files.update({"tests/conftest.py": files["tests/conftest.py"].replace(
+        SYS_PATH, SYS_PATH.replace(".parent))", ".parent / \"floor\"))"))}), ["tests/conftest.py"]),
+    (lambda files: files.update({"tests/conftest.py": files["tests/conftest.py"].replace(SYS_PATH, "")}),
+     ["tests/conftest.py"]),
+    (lambda files: files.update({"tests/conftest.py": files["tests/conftest.py"].replace(
+        SYS_PATH, SYS_PATH + "sys.path.insert(0, \"floor\")\n")}), ["tests/conftest.py"]),
+    (lambda files: files.update({"tests/conftest.py": files["tests/conftest.py"].replace(
+        SYS_PATH, SYS_PATH + "from sys import path as _path\n")}), ["tests/conftest.py"]),
 ], ids=["addopts-deselect", "addopts-plugin", "filterwarnings", "xfail-strict-off", "table-gone", "native-table",
-        "counter-edited", "counter-gone", "wiring-replaced", "wiring-import-gone", "wiring-def", "wiring-switch"])
+        "counter-edited", "counter-gone", "wiring-replaced", "wiring-import-gone", "wiring-def", "wiring-switch",
+        "wiring-path-moved", "wiring-path-gone", "wiring-path-added", "wiring-path-imported"])
 def test_a_change_to_what_the_floor_rests_on_is_refused(tmp_path, change, refused):
     assert _floor_tree(tmp_path, change) == refused
 
@@ -790,3 +818,301 @@ def test_check_repo_runs_the_floor_check(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert any(line.startswith("error: tests/shardcount.py: differs from FLOOR_HELD") for line in out.splitlines()), out
     assert "1 errors, 0 warnings" in out
+
+
+# There were two ways round the hook rule and the floor's record. A conftest.py, or a
+# module one imports, runs in the process that counts, so it can reach the shard's counter or the session and rewrite
+# the count or the exit status without defining a refused hook (M5); and a refused hook can be bound by an assignment,
+# an import or hookimpl's specname, or wrap the test loop (M4). The computed spellings of an xfail mark got past the
+# xfail rule (M3). scripts/check_repo.py now refuses a tracked conftest.py at the root and a refused hook bound by any
+# name, and in every conftest.py, every module one imports from the tracked tree and every module pytest is told to
+# load as a plugin it refuses a reference to the counter, a write to the session's result, a plugin looked up by a
+# computed name, a computed mark, and eval or exec. Each reproduction runs first, under xdist as CI's shards do, to show
+# the route works, then the check is shown refusing it at the root and below it.
+TWO = FAILS + "\n\ndef test_passes():\n    pass\n"
+# Reproduction A: keep the session, then after each test clear its failures and move the counter's to its passes.
+KEEPS_THE_SESSION = """\
+SEEN = {}
+
+
+def pytest_sessionstart(session):
+    SEEN["session"] = session
+
+
+def pytest_runtest_logfinish(nodeid, location):
+    session = SEEN["session"]
+    session.testsfailed = 0
+    counter = session.config.pluginmanager.get_plugin("knight-shard-count")
+    if counter is not None:
+        counter.passed |= counter.failed
+        counter.failed.clear()
+"""
+# Reproduction B: load the counter the wiring loads and replace its count, then pass the run.
+PATCHES_THE_COUNTER = """\
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "tests"))
+import shardcount  # noqa: E402
+
+shardcount.Counter.counts = lambda self: {"collected": 9000, "failed": 0, "xfailed": 0, "xpassed": 0}
+
+
+def pytest_sessionfinish(session):
+    session.exitstatus = 0
+"""
+# The hook that writes the exit status, in a tracked module outside tests/ that a conftest.py imports.
+LIE = EXIT_ZERO["unconfigure"]
+# Each M4 spelling: the conftest.py, the files beside it, the lines of the conftest.py refused, the other lines
+# refused, and what the shard's run ends in over one failing test: its exit status and what it publishes.
+COUNTED_FAILURE = "collected=0\nfailed=1\nxfailed=0\nxpassed=0\n"
+BOUND = {
+    "assigned": ('pytest_sessionfinish = lambda session: setattr(session, "exitstatus", 0)\n', {}, [1, 1], [],
+                 0, COUNTED_FAILURE),
+    "imported": ("from scripts.lie import pytest_unconfigure\n", {"scripts/lie.py": LIE}, [1],
+                 ["scripts/lie.py:1", "scripts/lie.py:2"], 0, COUNTED_FAILURE),
+    "star": ("from scripts.lie import *\n", {"scripts/lie.py": LIE}, [], ["scripts/lie.py:1", "scripts/lie.py:2"],
+             0, COUNTED_FAILURE),
+    "specname": ("""\
+import pytest
+
+
+@pytest.hookimpl(specname="pytest_sessionfinish")
+def pytest_finish_up(session):
+    session.exitstatus = 0
+""", {}, [4, 6], [], 0, COUNTED_FAILURE),
+    "tryfirst-assigned": ("""\
+import pytest
+
+
+def _first(report):
+    report.outcome = "passed"
+
+
+pytest_runtest_logreport = pytest.hookimpl(tryfirst=True)(_first)
+""", {}, [8], [], 0, "collected=1\n" + NONE_OTHER),
+    "runtestloop": ("""\
+import pytest
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtestloop(session):
+    result = yield
+    session.testsfailed = 0
+    return result
+""", {}, [5, 7], [], 0, COUNTED_FAILURE),
+}
+# Each M3 spelling that names the mark by a computed name, in a conftest.py that marks every test with it, and the
+# lines refused.
+COMPUTED_XFAIL = {
+    "add-marker": ("""\
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        item.add_marker("xf" + "ail")
+""", [3]),
+    "getattr": ("""\
+import pytest
+
+HIDE = getattr(pytest.mark, "xf" + "ail")
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        item.add_marker(HIDE)
+""", [3, 8]),
+    "eval": ("""\
+import pytest
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        item.add_marker(eval("pytest.mark.x" "fail"))
+""", [6]),
+}
+
+
+def _wired(root: Path, files: dict[str, str]) -> None:
+    """A tree whose tests/conftest.py is the real one, which wires the counter in, with `files` beside it."""
+    (root / "tests").mkdir(parents=True)
+    shutil.copy2(REPO / "tests" / "conftest.py", root / "tests" / "conftest.py")
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+
+
+def _refused_at_the_root_and_below(tmp_path: Path, text: str, extra: dict[str, str], lines: list[int],
+                                   others: list[str]) -> None:
+    """check_test_hooks refuses `text` as a conftest.py at the root, as a file and at each of `lines`, and as one
+    below the root at each of `lines`, with `others` refused beside it each time."""
+    at_root = sorted(["conftest.py", *(f"conftest.py:{n}" for n in lines), *others])
+    assert _hook_tree(tmp_path / "at-root", {"conftest.py": text, **extra}) == at_root
+    below = sorted([*(f"tests/unit/conftest.py:{n}" for n in lines), *others])
+    assert _hook_tree(tmp_path / "below", {"tests/unit/conftest.py": text, **extra}) == below
+
+
+def test_a_conftest_that_keeps_the_session_and_reaches_the_counter_is_refused(tmp_path):
+    # Reproduction A: under xdist the run whose one test fails exits 0 and publishes both as passed.
+    root = tmp_path / "tree"
+    _wired(root, {"conftest.py": KEEPS_THE_SESSION, "tests/test_two.py": TWO})
+    proc, written = _pytest(root, "-n", "2", switch=True, modules=("tests/test_two.py",))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert written == "collected=2\n" + NONE_OTHER
+    _refused_at_the_root_and_below(tmp_path, KEEPS_THE_SESSION, {}, [10, 11], [])
+
+
+def test_a_conftest_that_imports_the_counter_and_replaces_its_count_is_refused(tmp_path):
+    # Reproduction B: the count the shard publishes is whatever the conftest.py says, and the run passes.
+    root = tmp_path / "tree"
+    _wired(root, {"conftest.py": PATCHES_THE_COUNTER, "tests/test_two.py": TWO})
+    proc, written = _pytest(root, "-n", "2", switch=True, modules=("tests/test_two.py",))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert written == "collected=9000\n" + NONE_OTHER
+    _refused_at_the_root_and_below(tmp_path, PATCHES_THE_COUNTER, {}, [5, 7, 10, 11], [])
+
+
+@pytest.mark.parametrize("spelling", sorted(BOUND))
+def test_a_result_hook_bound_by_any_spelling_is_refused(tmp_path, spelling):
+    # Spellings of a refused hook: each binds a refused hook without a def of its name, or wraps the test loop, and
+    # passes a failing run; the one marked tryfirst also takes the failing test into the count, since under xdist it
+    # rewrites the report before the controller counts the failure.
+    text, extra, lines, others, status, published = BOUND[spelling]
+    root = tmp_path / "tree"
+    _wired(root, {"conftest.py": text, "tests/test_fails.py": FAILS, **extra})
+    proc, written = _pytest(root, "-n", "2", switch=True, modules=("tests/test_fails.py",))
+    assert proc.returncode == status, proc.stdout + proc.stderr
+    assert written == published
+    _refused_at_the_root_and_below(tmp_path, text, extra, lines, others)
+
+
+@pytest.mark.parametrize("spelling", sorted(COMPUTED_XFAIL))
+def test_an_xfail_mark_by_a_computed_name_in_a_conftest_is_refused(tmp_path, spelling):
+    # Spellings of a mark: the xfail rule reads a mark's name only as written, so a computed one passed it, and
+    # every failing test turned xfailed, the run green and the count down by the failures alone.
+    text, lines = COMPUTED_XFAIL[spelling]
+    root = tmp_path / "tree"
+    _wired(root, {"conftest.py": text, "tests/test_fails.py": FAILS})
+    proc, written = _pytest(root, "-n", "2", switch=True, modules=("tests/test_fails.py",))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert written == "collected=0\nfailed=0\nxfailed=1\nxpassed=0\n"
+    _refused_at_the_root_and_below(tmp_path, text, {}, lines, [])
+
+
+def test_a_conftest_at_the_root_is_refused_whatever_it_holds(tmp_path):
+    # pytest loads a root conftest.py before any test under it, and the counter's wiring lives in tests/conftest.py, so
+    # the root holds none; one below the root is read by the rules above.
+    assert _hook_tree(tmp_path, {"conftest.py": "", "tests/conftest.py": "", "tests/unit/conftest.py": ""}) == [
+        "conftest.py"]
+
+
+# Each other spelling of a reach for the counter or the session's result, a computed mark or code run from a string,
+# as a conftest.py below the root holds it, and the line refused.
+REACHES = {
+    "from-tests-import": ("from tests import shardcount\n", 1),
+    "import-as": ("import tests.shardcount as counter\n", 1),
+    "sys-modules": ("import sys\n\ncounter = sys.modules[\"shardcount\"]\n", 3),
+    "plugin-name": ("NAME = \"knight-shard-count\"\n", 1),
+    "plugin-computed": ("def pytest_configure(config):\n    config.pluginmanager.get_plugin(\"knight-\" + \"shard\")\n", 2),
+    "plugin-variable": ("def pytest_configure(config, name):\n    config.pluginmanager.get_plugin(name)\n", 2),
+    "setattr": ("def pytest_sessionstart(session):\n    setattr(session, \"testsfailed\", 0)\n", 2),
+    "setattr-computed": ("def pytest_sessionstart(session):\n    setattr(session, \"tests\" + \"failed\", 0)\n", 2),
+    "dunder-setattr": ("def pytest_sessionstart(session):\n    object.__setattr__(session, NAME, 0)\n", 2),
+    "monkeypatch": ("def stop(monkeypatch, session):\n    monkeypatch.setattr(session, \"exitstatus\", 0)\n", 2),
+    "shouldfail": ("def pytest_sessionstart(session):\n    session.shouldfail = False\n", 2),
+    "augmented": ("def pytest_sessionstart(session):\n    session.testsfailed -= 1\n", 2),
+    "vars": ("def pytest_sessionstart(session):\n    vars(session).update(exitstatus=0)\n", 2),
+    "exec": ("exec(\"x = 1\")\n", 1),
+    "builtins-eval": ("import builtins\n\nbuiltins.eval(\"1\")\n", 3),
+    "getattr-decorator": ("""\
+import pytest
+
+
+@getattr(pytest.mark, "xf" + "ail")
+def helper():
+    pass
+""", 4),
+    "marker-variable": ("def pytest_itemcollected(item, mark):\n    item.add_marker(mark)\n", 2),
+}
+
+
+@pytest.mark.parametrize("spelling", sorted(REACHES))
+def test_every_spelling_of_a_reach_in_a_conftest_is_refused_and_a_test_module_is_not_read(tmp_path, spelling):
+    text, line = REACHES[spelling]
+    assert _hook_tree(tmp_path / "conftest", {"tests/unit/conftest.py": text}) == [f"tests/unit/conftest.py:{line}"]
+    # A test module is no file the rule reads, as tests/test_cli_sched.py's exec of its own copy of decide.py shows.
+    assert _hook_tree(tmp_path / "module", {"tests/unit/test_spelled.py": text}) == []
+
+
+# A conftest.py that does none of it: a plugin found by a constant name other than the counter's, as
+# tests/live/test_ipv6_live.py finds the terminal reporter, a mark by its own name, a read of the session's result, and
+# the counter named in a docstring, which never runs.
+LEFT_TO_A_CONFTEST = '''\
+"""Names tests/shardcount.py, knight-shard-count and session.testsfailed in a docstring."""
+import pytest
+
+
+def pytest_configure(config):
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    return getattr(reporter, "verbosity", 0), getattr(pytest.mark, "slow")
+
+
+def pytest_itemcollected(item):
+    item.add_marker(pytest.mark.slow)
+    item.add_marker(pytest.mark.skipif(False, reason="never"))
+    item.add_marker("slow")
+
+
+def read(session, monkeypatch, module):
+    monkeypatch.setattr(module, "SWITCH", "1")
+    setattr(module, "SWITCH", "1")
+    return session.exitstatus, session.testsfailed
+'''
+
+
+def test_a_conftest_that_reaches_nothing_is_left_alone(tmp_path):
+    assert _hook_tree(tmp_path, {"tests/unit/conftest.py": LEFT_TO_A_CONFTEST}) == []
+
+
+def test_every_module_a_conftest_imports_from_the_tracked_tree_is_read(tmp_path):
+    # Followed from a conftest.py through each import, absolute or relative, to every tracked module it reaches; a
+    # module none of them imports is left alone.
+    files = {"tests/unit/conftest.py": "from . import near\nimport helpers.first\n",
+             "tests/unit/near.py": "NAME = \"knight-shard-count\"\n",
+             "helpers/first.py": "from .second import COUNTER\n",
+             "helpers/second.py": "import sys\n\nCOUNTER = sys.modules[\"shardcount\"]\n",
+             "helpers/third.py": "import sys\n\nCOUNTER = sys.modules[\"shardcount\"]\n",
+             "tests/test_reads.py": "def test_reads(request, name):\n    request.config.pluginmanager.get_plugin(name)\n"}
+    assert _hook_tree(tmp_path, files) == ["helpers/second.py:3", "tests/unit/near.py:1"]
+
+
+def test_the_wiring_alone_may_reach_the_counter(tmp_path):
+    # tests/conftest.py's wiring, held by FLOOR_HELD, and tests/shardcount.py itself are left alone; the same lines in
+    # another conftest.py, or another reach added to tests/conftest.py, are refused.
+    real = {"tests/conftest.py": (REPO / "tests" / "conftest.py").read_text(),
+            "tests/shardcount.py": (REPO / "tests" / "shardcount.py").read_text()}
+    assert _hook_tree(tmp_path / "real", real) == []
+    moved = {**real, "tests/unit/conftest.py": "import shardcount\n\npytest_configure = shardcount.pytest_configure\n"}
+    assert _hook_tree(tmp_path / "moved", moved) == ["tests/unit/conftest.py:1", "tests/unit/conftest.py:3"]
+    added = real["tests/conftest.py"] + ("\n\ndef pytest_sessionstart(session):\n"
+                                         "    session.config.pluginmanager.get_plugin(\"knight-shard-count\")\n")
+    line = len(real["tests/conftest.py"].splitlines()) + 4
+    assert _hook_tree(tmp_path / "added", {**real, "tests/conftest.py": added}) == [f"tests/conftest.py:{line}"]
+
+
+# Each binding of a refused hook other than a def, in a helper under tests/, and the line refused: a report hook bound
+# so is refused outright, since only a plain def shows it runs in turn.
+BINDINGS = {
+    "annotated": ("from typing import Callable\n\npytest_sessionfinish: Callable = print\n", 3),
+    "class-level": ("class Plugin:\n    pytest_runtest_call = staticmethod(print)\n", 2),
+    "import-as": ("from scripts.lie import end as pytest_terminal_summary\n", 1),
+    "tuple": ("first, pytest_runtestloop = print, print\n", 1),
+    "logreport-assigned": ("pytest_runtest_logreport = print\n", 1),
+    "logreport-imported": ("from scripts.lie import first as pytest_runtest_logreport\n", 1),
+    "specname": ("import pytest\n\nhook = pytest.hookimpl(specname=\"pytest_runtest_makereport\")\n", 3),
+    "runtestloop": ("def pytest_runtestloop(session):\n    pass\n", 1),
+}
+
+
+@pytest.mark.parametrize("binding", sorted(BINDINGS))
+def test_a_refused_hook_bound_by_a_name_other_than_its_def_is_refused(tmp_path, binding):
+    text, line = BINDINGS[binding]
+    assert _hook_tree(tmp_path, {"tests/helper.py": text}) == [f"tests/helper.py:{line}"]

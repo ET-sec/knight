@@ -1532,7 +1532,8 @@ def check_workflow_guard(errors: list[str], tree: facts.Tree | None = None) -> N
 
 
 REPORT_HOOKS = ("pytest_pyfunc_call", "pytest_runtest_call", "pytest_runtest_protocol", "pytest_runtest_makereport",
-                "pytest_report_teststatus", "pytest_sessionfinish", "pytest_terminal_summary", "pytest_unconfigure")
+                "pytest_report_teststatus", "pytest_sessionfinish", "pytest_terminal_summary", "pytest_unconfigure",
+                "pytest_runtestloop")
 # The hook every report passes through. One marked tryfirst runs before the shard's counter, and one that wraps the
 # others runs before pytest's own copy, which counts the failures the exit status comes from; one that runs in turn
 # sees the report after both and cannot change what they took.
@@ -1542,6 +1543,187 @@ HOOK_ORDER = frozenset({"tryfirst", "hookwrapper", "wrapper", "pytest_impl"})
 # The shard's counter writes the count when the session finishes and prints it in the terminal summary.
 SHARD_COUNTER = "tests/shardcount.py"
 SHARD_COUNTER_HOOKS = frozenset({"pytest_sessionfinish", "pytest_terminal_summary"})
+# The keyword that makes hookimpl register a function under another hook's name.
+SPECNAME = "specname"
+# pytest loads a conftest.py at the root before the one in tests/ that wires the counter in, so none may be tracked.
+ROOT_CONFTEST = "conftest.py"
+# The conftest.py that wires the counter in; FLOOR_HELD holds its wiring statements (_wiring_nodes).
+WIRED_CONFTEST = "tests/conftest.py"
+# What code in the process that counts could reach the count or the run's result through: the
+# counter's module and the name it is registered under, the session's fields the exit status is made from, the plugin
+# manager's lookup by name, the builtins that run code held in a string, and setattr, which names a field at run time.
+COUNTER_MODULE = "shardcount"
+COUNTER_PLUGIN = "knight-shard-count"
+RESULT_FIELDS = frozenset({"exitstatus", "testsfailed", "shouldfail"})
+PLUGIN_LOOKUP = "get_plugin"
+RUNS_A_STRING = frozenset({"eval", "exec"})
+SETS_BY_NAME = frozenset({"setattr", "__setattr__"})
+# A mark is named as written when it is a string or an attribute of pytest.mark, or of mark imported from pytest.
+MARKS = frozenset({"mark", "MARK_GEN"})
+
+
+def _parsed(source: facts.Tree, name: str, cache: dict[str, ast.Module]) -> ast.Module:
+    if name not in cache:
+        cache[name] = ast.parse(source.read(name), filename=str(source.path(name)))
+    return cache[name]
+
+
+def _import_roots(tracked: tuple[str, ...]) -> set[str]:
+    """The folders an absolute import in the tests is found from: the root, which `python -m pytest` puts on sys.path,
+    src, which holds the installed package, and the folder pytest puts first on sys.path for each conftest.py and each
+    file under tests/, the first one up from it that is no package."""
+    known = set(tracked)
+    roots = {"", "src"}
+    for name in tracked:
+        if name.endswith(".py") and (name.startswith("tests/") or name.rsplit("/", 1)[-1] == "conftest.py"):
+            folder = name.rpartition("/")[0]
+            while folder and f"{folder}/__init__.py" in known:
+                folder = folder.rpartition("/")[0]
+            roots.add(folder)
+    return roots
+
+
+def _module_files(base: list[str], parts: list[str], known: set[str]) -> set[str]:
+    """The tracked files importing the module `parts` from the folder `base` loads: the module and each package on
+    the way to it."""
+    path = [*base, *parts]
+    want = {"/".join(path[:i]) + "/__init__.py" for i in range(len(base) + 1, len(path) + 1)}
+    if parts:
+        want.add("/".join(path) + ".py")
+    return want & known
+
+
+def _imported_files(module: ast.Module, name: str, tracked: tuple[str, ...], roots: set[str]) -> set[str]:
+    """The tracked files the imports in `module`, the file `name`, may load. An absolute name is found from each of
+    `roots` (_import_roots), a relative one from the file's own package. `from x import y` may load the module x.y as
+    well as x."""
+    known = set(tracked)
+    found: set[str] = set()
+    for node in ast.walk(module):
+        if isinstance(node, ast.Import):
+            wanted = [alias.name for alias in node.names]
+            bases = [root.split("/") if root else [] for root in roots]
+        elif isinstance(node, ast.ImportFrom):
+            subs = [alias.name for alias in node.names if alias.name != "*"]
+            head = node.module or ""
+            wanted = [head, *(f"{head}.{sub}".lstrip(".") for sub in subs)]
+            folder = name.split("/")[:-1]
+            if not node.level:
+                bases = [root.split("/") if root else [] for root in roots]
+            elif node.level - 1 <= len(folder):
+                bases = [folder[:len(folder) - node.level + 1]]
+            else:
+                continue
+        else:
+            continue
+        for base in bases:
+            for dotted in wanted:
+                found |= _module_files(base, dotted.split(".") if dotted else [], known)
+    return found
+
+
+def _docstrings(module: ast.Module) -> set[int]:
+    """The ids of the docstring constants in `module`: text that is never run."""
+    held = set()
+    for node in ast.walk(module):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and _string(first.value):
+                held.add(id(first.value))
+    return held
+
+
+def _called(call: ast.Call) -> str | None:
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    return call.func.attr if isinstance(call.func, ast.Attribute) else None
+
+
+def _string(node: ast.AST | None) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _a_mark(node: ast.AST) -> bool:
+    """Whether `node` is pytest.mark, or mark imported from pytest."""
+    return isinstance(node, ast.Attribute) and node.attr in MARKS or isinstance(node, ast.Name) and node.id in MARKS
+
+
+def _mark_as_written(node: ast.AST) -> bool:
+    """Whether `node` names a mark as written: a string, or an attribute of a mark, called or not."""
+    if isinstance(node, ast.Call):
+        node = node.func
+    return _string(node) or isinstance(node, ast.Attribute) and _a_mark(node.value)
+
+
+def _call_reach(call: ast.Call, forwarding: bool) -> str | None:
+    """What `call` reaches that the rule refuses, or None. A set by a computed name is how a `__setattr__` passes a set
+    on, one the rules have read where it was written, so `forwarding`, a call inside one, may make it."""
+    name, args = _called(call), [*call.args, *(keyword.value for keyword in call.keywords)]
+    first = args[0] if args else None
+    if name == PLUGIN_LOOKUP and not (_string(first) and getattr(first, "value", None) != COUNTER_PLUGIN):
+        return f"looks a plugin up by a computed name or by the counter's, {COUNTER_PLUGIN}"
+    # setattr(x, name, value) and object.__setattr__ name the field second; monkeypatch.setattr does, or names it in
+    # its first argument, a dotted string, which the string rule reads.
+    dotted = isinstance(call.func, ast.Attribute) and name == "setattr" and _string(first)
+    if name in SETS_BY_NAME and not (dotted or forwarding) and not (len(call.args) > 1 and _string(call.args[1])):
+        return "sets an attribute whose name is computed at run time"
+    if name == "add_marker" and not (first is not None and _mark_as_written(first)):
+        return "adds a mark whose name is computed at run time"
+    if name == "getattr" and len(call.args) > 1 and _a_mark(call.args[0]) and not _string(call.args[1]):
+        return "takes a mark whose name is computed at run time"
+    if name in RUNS_A_STRING:
+        return f"calls {name}, which runs code no rule can read"
+    return None
+
+
+def _reaches(module: ast.Module, held: set[int]) -> list[tuple[int, str]]:
+    """Each line of `module`, outside the lines `held`, that reaches the shard's counter or the run's result, with
+    the first thing found on it: a name, import or string naming the counter's module or the name it is registered
+    under; a write, setattr or keyword of a field the exit status is made from; a plugin looked up by a computed name;
+    a mark whose name is computed; and eval or exec. A docstring is never run, so it is no reach."""
+    docs = _docstrings(module)
+    forwarded = {id(inner) for scope in ast.walk(module) if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and scope.name == "__setattr__" for inner in ast.walk(scope)}
+    found: dict[int, str] = {}
+    for node in ast.walk(module):
+        line = getattr(node, "lineno", None)
+        if line is None or line in held or line in found:
+            continue
+        what = None
+        if isinstance(node, ast.Name) and node.id == COUNTER_MODULE or isinstance(
+                node, ast.Attribute) and node.attr == COUNTER_MODULE:
+            what = f"names the counter's module, {COUNTER_MODULE}"
+        elif isinstance(node, ast.alias) and COUNTER_MODULE in (node.asname, *node.name.split(".")):
+            what = f"imports the counter's module, {COUNTER_MODULE}"
+        elif _string(node) and id(node) not in docs and (COUNTER_MODULE in node.value or COUNTER_PLUGIN in node.value):
+            what = f"names the counter in the string {node.value[:60]!r}"
+        elif _string(node) and id(node) not in docs and node.value.rsplit(".", 1)[-1] in RESULT_FIELDS:
+            what = f"names the session's {node.value.rsplit('.', 1)[-1]} in a string"
+        elif isinstance(node, ast.Attribute) and node.attr in RESULT_FIELDS and isinstance(node.ctx, (ast.Store, ast.Del)):
+            what = f"writes the session's {node.attr}"
+        elif isinstance(node, ast.keyword) and node.arg in RESULT_FIELDS:
+            what = f"passes {node.arg} as a keyword"
+        elif isinstance(node, ast.Call):
+            what = _call_reach(node, id(node) in forwarded)
+        if what is not None:
+            found[line] = what
+    return sorted(found.items())
+
+
+def _bound_hooks(module: ast.Module) -> list[tuple[int, str]]:
+    """Each refused or report hook name `module` binds other than by a def, with its line: an assignment, annotated or
+    not, a loop or with target, or an import, wherever it sits."""
+    hooks = {*REPORT_HOOKS, LOGREPORT_HOOK}
+    bound = []
+    for node in ast.walk(module):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in hooks:
+            bound.append((node.lineno, node.id))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                as_named = alias.asname or (alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name)
+                if as_named in hooks:
+                    bound.append((node.lineno, as_named))
+    return bound
 
 
 def _plugin_names(source: facts.Tree, scanned: list[str]) -> list[str]:
@@ -1588,38 +1770,80 @@ def _plugin_files(names: tuple[str, ...], plugin: str) -> set[str]:
 
 
 def check_test_hooks(errors: list[str], tree: facts.Tree | None = None) -> None:
-    """No tracked Python file pytest loads as a plugin defines a hook that can rewrite a test's result or the run's
-    exit status (GA-314, finding M4 of the 2026-11-06 review).
+    """No tracked Python file pytest loads defines or binds a hook that can rewrite a test's result or the run's exit
+    status, and none that runs where the shard counts can reach the count or the result.
 
     Each shard's count (tests/shardcount.py) is read from the reports pytest makes, so a hook that wraps a test's call
     or rewrites its report could pass a failing test, or report a skipped one as run, and the count would still look
-    whole; a hook that runs at the end can set the session's exit status to 0 over failing tests. The refused hooks,
-    kept in REPORT_HOOKS, are pytest_pyfunc_call, pytest_runtest_call, pytest_runtest_protocol,
-    pytest_runtest_makereport, pytest_report_teststatus, pytest_sessionfinish, pytest_terminal_summary and
-    pytest_unconfigure; a hook found to do the same joins them here and in that constant. The shard's own counter,
-    SHARD_COUNTER, writes and prints the count in the second and third of those at the end. A function or method of
-    such a name is refused wherever it sits in the file. pytest_runtest_logreport (LOGREPORT_HOOK) is refused when it
-    is decorated or its file names a HOOK_ORDER keyword or attribute, since then it can run before the counter or
-    pytest's own copy; one that runs in turn is how a plugin reads the reports.
+    whole; a hook that runs at the end, or wraps the test loop, can set the session's exit status to 0 over failing
+    tests. The refused hooks, kept in REPORT_HOOKS, are pytest_pyfunc_call, pytest_runtest_call,
+    pytest_runtest_protocol, pytest_runtest_makereport, pytest_report_teststatus, pytest_sessionfinish,
+    pytest_terminal_summary, pytest_unconfigure and pytest_runtestloop; a hook found to do the same joins them here and
+    in that constant. The shard's own counter, SHARD_COUNTER, writes and prints the count in the sixth and seventh of
+    those at the end. A function or method of such a name is refused wherever it sits in the file, and so is the name
+    bound any other way, by an assignment, annotated or not, or an import, since pluggy registers whatever the name
+    holds; hookimpl's specname keyword, which registers a function under a hook's name, is refused wherever it is
+    given. pytest_runtest_logreport (LOGREPORT_HOOK) is refused when it is decorated or its file names a HOOK_ORDER
+    keyword or attribute, since then it can run before the counter or pytest's own copy, and when it is bound other
+    than by a def; one defined plain runs in turn, which is how a plugin reads the reports.
 
-    The files read are each under tests/ or src/, each conftest.py anywhere, the root's included, since pytest loads
-    every one on the way to the tests it runs, and each module pytest is told to load as a plugin, by a `-p` in
-    pyproject.toml's pytest options or a plugins list in a file already read, with the packages around it. A hook
-    registered under another name, through hookimpl's specname or an assignment, a plugin registered from code, and a
-    `-p` given on the command line, which CI's SHARD_RUN holds, are left to review.
+    The files read for those hooks are each under tests/ or src/, each conftest.py anywhere, each module pytest is
+    told to load as a plugin, by a `-p` in pyproject.toml's pytest options or a plugins list in a file already read,
+    with the packages around it, and each tracked module a conftest.py or a plugin imports, followed to every module
+    they import in turn. A conftest.py at the root is refused as a file: pytest loads it before tests/conftest.py,
+    which wires the counter in. A conftest.py, a module one imports and a plugin run in the process that counts, so in
+    each of them, but for SHARD_COUNTER itself and the wiring FLOOR_HELD holds in WIRED_CONFTEST, _reaches lists what
+    is refused: a reference to the counter, a write to the session's result, a plugin looked up by a computed name, a
+    computed mark, and eval or exec. A test module is not read for those, since it reaches the counter only through a
+    hook. A plugin registered from code under a name of its own, a reach spelled through an object found by search,
+    and a `-p` given on the command line, which CI's SHARD_RUN holds, are left to review.
     """
     names = set(REPORT_HOOKS)
     source = tree or facts.Tree(ROOT)
     tracked = source.names()
-    scanned = [n for n in tracked if n.endswith(".py") and (n.startswith(("tests/", "src/"))
-                                                             or n.rsplit("/", 1)[-1] == "conftest.py")]
+    if ROOT_CONFTEST in tracked:
+        errors.append(f"{ROOT_CONFTEST}: a conftest.py at the root of the repository, which pytest loads before"
+                      f" {WIRED_CONFTEST} wires in the shard's count (tests/shardcount.py), so it could reach the"
+                      " count or the run's result first; put it in the folder of the tests it serves"
+                      " (scripts/check_repo.py ROOT_CONFTEST)")
+    cache: dict[str, ast.Module] = {}
+    conftests = {n for n in tracked if n.rsplit("/", 1)[-1] == "conftest.py"}
+    scanned = {n for n in tracked if n.endswith(".py") and n.startswith(("tests/", "src/"))} | conftests
+    reached, roots = set(conftests), _import_roots(tracked)
+    plugins_unread, imports_unread = set(scanned), set(reached)
     while True:
-        plugins = {f for plugin in _plugin_names(source, scanned) for f in _plugin_files(tracked, plugin)}
-        if plugins <= set(scanned):
+        found = {f for plugin in _plugin_names(source, sorted(plugins_unread)) for f in _plugin_files(tracked, plugin)}
+        for name in sorted(imports_unread):
+            found |= _imported_files(_parsed(source, name, cache), name, tracked, roots)
+        plugins_unread, imports_unread = found - scanned, found - reached
+        scanned |= found
+        reached |= found
+        if not (plugins_unread or imports_unread):
             break
-        scanned += sorted(plugins - set(scanned))
-    for name in scanned:
-        module = ast.parse(source.read(name), filename=str(source.path(name)))
+    held: set[int] = set()
+    if WIRED_CONFTEST in tracked:
+        held = {line for node in _wiring_nodes(_parsed(source, WIRED_CONFTEST, cache))
+                for line in range(node.lineno, (node.end_lineno or node.lineno) + 1)}
+    for name in sorted(scanned):
+        module = _parsed(source, name, cache)
+        if name in reached and name != SHARD_COUNTER:
+            for line, what in _reaches(module, held if name == WIRED_CONFTEST else set()):
+                errors.append(f"{name}:{line}: {what}. A conftest.py, a module one imports and a plugin run in the"
+                              " process the shard's count (tests/shardcount.py) is made in, so only the wiring in"
+                              f" {WIRED_CONFTEST} may reach the counter, and none may write the run's result"
+                              " (scripts/check_repo.py check_test_hooks)")
+        for line, hook in _bound_hooks(module):
+            if hook == LOGREPORT_HOOK or not (name == SHARD_COUNTER and hook in SHARD_COUNTER_HOOKS):
+                errors.append(f"{name}:{line}: binds {hook} by an assignment or an import, which pluggy registers as"
+                              " the hook whatever it holds, so it could rewrite a test's result or the run's exit"
+                              " status, or the shard's count (tests/shardcount.py) take a failing test as passed;"
+                              " define a plain def, or none (scripts/check_repo.py REPORT_HOOKS)")
+        for node in ast.walk(module):
+            if isinstance(node, ast.keyword) and node.arg == SPECNAME:
+                errors.append(f"{name}:{node.lineno}: gives hookimpl a specname, which registers a function under a"
+                              " hook's name, so a hook the rule refuses could be bound by another and rewrite a"
+                              " test's result or what the shard's count (tests/shardcount.py) takes"
+                              " (scripts/check_repo.py SPECNAME)")
         ordered = any(isinstance(node, ast.keyword) and node.arg in HOOK_ORDER
                       or isinstance(node, ast.Attribute) and node.attr in HOOK_ORDER
                       or isinstance(node, ast.Call) and any(isinstance(arg, ast.Constant) and arg.value in HOOK_ORDER
@@ -1747,7 +1971,7 @@ def check_xfail_marks(errors: list[str], tree: facts.Tree | None = None) -> None
 # pytest table, read as data, so a comment or a key's order is no change. floor_digests gives each part's digest.
 FLOOR_HELD = {
     SHARD_COUNTER: "e833f53789269b1961638402df23be9ae1be284a612a3b04402a715f54f14f3a",
-    "tests/conftest.py": "386d1705bef4011294a4a304f5de27c872a1788af69ef1f222a50903e839c99a",
+    "tests/conftest.py": "15be2e72b664c3a2802ad6310ef09a71cda3b81ae0eaac0f8081b2fa1f1d9d32",
     "pyproject.toml": "3abe5339b674b0349ab89a660a57a9a5a803cf853fbdc283d3ce905fe848cca8",
 }
 # The files pytest takes its options from. At the root each of the first four is read before pyproject.toml, and in a
@@ -1756,19 +1980,27 @@ PYTEST_CONFIGS = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini")
 PYTEST_CONFIGS_BELOW = (*PYTEST_CONFIGS, "pyproject.toml", "tox.ini", "setup.cfg")
 
 
-def _floor_wiring(text: str) -> str:
-    """The statements of a conftest.py that wire the shard's counter in, in their order, as written: each statement at
-    the top of the module that names shardcount, and each that names or binds pytest_configure, the hook that
-    registers the counter."""
+def _wiring_nodes(module: ast.Module) -> list[ast.stmt]:
+    """The statements of a conftest.py that wire the shard's counter in, in their order: each statement at the top of
+    the module that names shardcount, each that names or binds pytest_configure, the hook that registers the counter,
+    and each that reads or changes sys.path, which decides the folder shardcount is imported from."""
     held = []
-    for node in ast.parse(text).body:
+    for node in module.body:
         names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
         names |= {part for a in ast.walk(node) if isinstance(a, ast.alias) for part in (a.asname, *a.name.split("."))}
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
-        if names & {"shardcount", "pytest_configure"}:
-            held.append(ast.get_source_segment(text, node) or ast.unparse(node))
-    return "\n".join(held)
+        path = any(isinstance(n, ast.Attribute) and n.attr == "path" and isinstance(n.value, ast.Name)
+                   and n.value.id == "sys" or isinstance(n, ast.ImportFrom) and n.module == "sys"
+                   for n in ast.walk(node))
+        if path or names & {COUNTER_MODULE, "pytest_configure"}:
+            held.append(node)
+    return held
+
+
+def _floor_wiring(text: str) -> str:
+    """The wiring _wiring_nodes finds in a conftest.py, as written, one statement to a line."""
+    return "\n".join(ast.get_source_segment(text, node) or ast.unparse(node) for node in _wiring_nodes(ast.parse(text)))
 
 
 def floor_digests(tree: facts.Tree | None = None) -> dict[str, str | None]:
@@ -1803,7 +2035,7 @@ def check_floor_held(errors: list[str], tree: facts.Tree | None = None) -> None:
     wires in, over the tests pytest's options in pyproject.toml let run. A branch that edits the counter, unwires it,
     or adds an addopts `--deselect` inside the floor's slack, a `-p` hook module or a filterwarnings that hides a
     failure would keep the floor up over tests that fail or never run. Each part is held in FLOOR_HELD, so a change
-    changes its digest there in the same commit, with a SIGNOFF line for the file, where review sees it. A config file
+    changes its digest there in the same commit, with a signoff line for the file, where review sees it. A config file
     pytest would read before pyproject.toml, at the root or in a folder of tests, is refused, since its options would
     stand in for the ones held.
     """
