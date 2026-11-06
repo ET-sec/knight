@@ -10,8 +10,8 @@
 // version 4, whose kill frame ends the stream in place of the final frame when the wrapper killed the tool and names
 // why (frames.Kills), so the harness tells a kill at the member's cap or the deadline from one the wrapper never sent.
 //
-// Exit codes: 125 with no frame when the wrapper cannot prepare itself or the control header is refused or never
-// arrives, and 125 with a final frame when it cannot make the tool's pipes; 123 with no frame when an input is
+// Exit codes: 125 with no frame when the wrapper is not process 1, which it checks before anything else, when it
+// cannot prepare itself, or when the control header is refused or never arrives, and 125 with a final frame when it cannot make the tool's pipes; 123 with no frame when an input is
 // refused, its frames malformed or its body not the size or the hash the header pins, so the tool never starts; 126 and 127 when the tool cannot run
 // or is not there; 137, with the member withheld, when the deadline had passed before the tool could start or the
 // tool was killed for any cause (the deadline, a lost heartbeat or control stream, output over its cap, a
@@ -42,6 +42,11 @@ const statusInputRefused = 123
 
 // prepare is supervise.Prepare, a variable so a test off linux can stand in for it.
 var prepare = supervise.Prepare
+
+// pid is os.Getpid, a variable so a test outside a container can run the wrapper as process 1. The harness starts
+// a wrapped call's container with --init=false, so the wrapper is its process 1; anywhere else the process 1 duties
+// of package supervise, which reap and kill what the tool left behind, would not run, and the wrapper refuses.
+var pid = os.Getpid
 
 // window is the loss window: how long the wrapper waits for the control header, and for each heartbeat after it.
 var window = control.LossWindowMS * time.Millisecond
@@ -88,6 +93,10 @@ type headerRead struct {
 
 // run is the wrapper, with its streams and its loss window passed in so a test can drive it.
 func run(in io.Reader, out, errs io.Writer, term <-chan os.Signal, window time.Duration) int {
+	if n := pid(); n != 1 {
+		fmt.Fprintf(errs, "knight-wrapper: refused: running as process %d, and the wrapper runs only as process 1 of its container\n", n)
+		return statusRefused
+	}
 	if err := prepare(); err != nil {
 		fmt.Fprintf(errs, "knight-wrapper: %v\n", err)
 		return statusRefused

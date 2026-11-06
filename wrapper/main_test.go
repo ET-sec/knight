@@ -69,12 +69,22 @@ func withInput(path string, args []string, deadline time.Time, name string, cap 
 	return append(out, stream.Bytes()...)
 }
 
-// prepared replaces prepare for one test, since the real one runs only on linux.
+// prepared replaces prepare for one test, since the real one runs only on linux, and makes the wrapper take itself
+// for process 1, which a test outside a container never is.
 func prepared(t *testing.T, err error) {
 	t.Helper()
 	before := prepare
 	prepare = func() error { return err }
 	t.Cleanup(func() { prepare = before })
+	asPid(t, 1)
+}
+
+// asPid makes the wrapper read n as its own process id for one test.
+func asPid(t *testing.T, n int) {
+	t.Helper()
+	before := pid
+	pid = func() int { return n }
+	t.Cleanup(func() { pid = before })
 }
 
 // beats is a control stream: the header, then a heartbeat every 20 milliseconds until the test ends.
@@ -138,6 +148,42 @@ func TestAHeaderThatNeverArrivesExits125(t *testing.T) {
 type reads struct{ n int }
 
 func (r *reads) Read([]byte) (int, error) { r.n++; return 0, io.EOF }
+
+// The wrapper is process 1 of its container or it does nothing: it exits 125 with one line on stderr before it
+// prepares itself or reads the header, and writes nothing to stdout, so the harness classes the call as Docker's.
+func TestARunThatIsNotProcessOneExits125AndWritesNothing(t *testing.T) {
+	prepared(t, nil)
+	asPid(t, 2)
+	called := false
+	prepare = func() error { called = true; return nil }
+	in := &reads{}
+	var out, errs bytes.Buffer
+	if code := run(in, &out, &errs, nil, time.Second); code != statusRefused || out.Len() != 0 || in.n != 0 || called {
+		t.Fatalf("exit %d, %d bytes out, %d reads, prepare called %v, want 125, none, none and false", code, out.Len(), in.n, called)
+	}
+	if lines := strings.Split(strings.TrimSuffix(errs.String(), "\n"), "\n"); len(lines) != 1 || !strings.Contains(lines[0], "process 1") {
+		t.Fatalf("stderr %q, want one line that names process 1", errs.String())
+	}
+}
+
+// The whole wrapper, run as a process with its real process id, which is never 1 under go test, sends a sound header
+// for a tool that would print and exit 0, and still exits 125 with nothing on stdout.
+func TestTheWrapperRunAsAnyProcessButOneExits125WithNoFrame(t *testing.T) {
+	head := header("/bin/sh", []string{"-c", "echo hi"}, time.Now().Add(time.Minute), "out", 1024)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperWrapper$")
+	cmd.Env = append(os.Environ(), helperEnv+"=1", realPidEnv+"=1")
+	cmd.Stdin = beats(t, head)
+	var out, errs bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errs
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != statusRefused || out.Len() != 0 {
+		t.Fatalf("wrapper %v, %d bytes out (% x), stderr %q, want exit 125 and none", err, out.Len(), out.Bytes(), errs.String())
+	}
+	if !strings.Contains(errs.String(), "process 1") {
+		t.Fatalf("stderr %q does not name process 1", errs.String())
+	}
+}
 
 func TestAFailedPrepareExits125BeforeTheHeaderIsRead(t *testing.T) {
 	prepared(t, errors.New("no prctl here"))
@@ -340,13 +386,20 @@ func TestAToolThatWritesNothingSendsAnEmptyFrameWithWhatWasMeasured(t *testing.T
 // helperEnv makes the test binary act as the wrapper itself, for the tests that need a whole process.
 const helperEnv = "KNIGHT_WRAPPER_TEST_HELPER"
 
-// TestHelperWrapper is the wrapper when helperEnv is set, and is skipped otherwise.
+// realPidEnv leaves the helper wrapper its real process id, which is never 1 under go test.
+const realPidEnv = "KNIGHT_WRAPPER_TEST_REAL_PID"
+
+// TestHelperWrapper is the wrapper when helperEnv is set, and is skipped otherwise. It takes itself for process 1
+// unless realPidEnv is set.
 func TestHelperWrapper(t *testing.T) {
 	if os.Getenv(helperEnv) != "1" {
 		t.Skip("runs only as the wrapper of another test")
 	}
 	if runtime.GOOS != "linux" {
 		prepare = func() error { return nil }
+	}
+	if os.Getenv(realPidEnv) != "1" {
+		pid = func() int { return 1 }
 	}
 	os.Exit(serve())
 }
