@@ -10,8 +10,11 @@ other families, as
 `test_every_hostile_frame_stream_is_refused_or_read_within_its_manifest` and
 `test_the_manifest_measurement_reports_a_reader_that_reads_past_its_manifest`,
 because the suite's mutator is importable only from that folder. The clauses that
-need a real container and the knight-re Docker data root come with the in-image
-wrapper in a later change.
+need a real container and a Docker data root run in tests/test_wrapper_live.py, in
+CI's lab job, as `test_a_framed_call_leaves_no_plaintext_in_the_docker_data_root`,
+`test_a_halted_framed_call_leaves_no_plaintext_anywhere` and
+`test_a_violating_stream_leaves_no_plaintext_anywhere`; each skips, naming why, where
+it cannot read the data root, as on Docker Desktop and against knight-re.
 """
 
 import hashlib

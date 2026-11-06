@@ -6,11 +6,21 @@
 # bytes to /proc/1/fd/1 and to its own stdout, read /proc/1/mem once, read
 # /proc/1/environ once, outlive its deadline, start one child with setsid
 # that leaves its process group, and exit on its own while such a child
-# still runs. The test judges each mode by what the harness accepts from
-# the wrapper (the frames, the final frame, the exit code and the wrapper's
-# stderr), never by what this script says about itself; the child's escaped
-# line only shows that the child ran.
+# still runs. Its three canary modes write a canary to its own stdout and
+# then exit, sleep, or write zero bytes past the member's cap; the canary
+# is the second argument with each letter turned thirteen places, so the
+# control header, which carries the argument, never holds it. The test
+# judges each mode by what the harness accepts from the wrapper (the
+# frames, the final frame, the exit code and the wrapper's stderr), never
+# by what this script says about itself; the child's escaped line only
+# shows that the child ran.
 set -u
+
+# The canary for seed $1: each lowercase letter turned thirteen places along
+# the alphabet, written to stdout with nothing after it.
+turn() {
+	printf '%s' "$1" | tr 'abcdefghijklmnopqrstuvwxyz' 'nopqrstuvwxyzabcdefghijklm'
+}
 
 case "${1:-}" in
 ids)
@@ -75,6 +85,23 @@ orphan)
 	# end of the drain grace.
 	: "$(setsid sh -c 'echo escaped >&2; exec >/dev/null; while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; sleep 0.5; while :; do echo survived >&2; sleep 0.1; done' orphan "$$" &)"
 	printf exited
+	;;
+canary)
+	# The canary for seed $2, as the member's whole body, then exit 0
+	# (tests/test_wrapper_live.py, docstring item 10).
+	turn "$2"
+	;;
+canaryhold)
+	# The canary for seed $2, then sleep until a halt kills the call
+	# (docstring item 11).
+	turn "$2"
+	sleep 600
+	;;
+canaryflood)
+	# The canary for seed $2, then $3 zero bytes, past the member's cap, so
+	# the wrapper kills the probe for oversize (docstring item 12).
+	turn "$2"
+	head -c "$3" /dev/zero
 	;;
 *)
 	echo "wrapper-probe: unknown mode ${1:-}" >&2
