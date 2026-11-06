@@ -1532,28 +1532,112 @@ def check_workflow_guard(errors: list[str], tree: facts.Tree | None = None) -> N
 
 
 REPORT_HOOKS = ("pytest_pyfunc_call", "pytest_runtest_call", "pytest_runtest_protocol", "pytest_runtest_makereport",
-                "pytest_report_teststatus")
+                "pytest_report_teststatus", "pytest_sessionfinish", "pytest_terminal_summary", "pytest_unconfigure")
+# The hook every report passes through. One marked tryfirst runs before the shard's counter, and one that wraps the
+# others runs before pytest's own copy, which counts the failures the exit status comes from; one that runs in turn
+# sees the report after both and cannot change what they took.
+LOGREPORT_HOOK = "pytest_runtest_logreport"
+# What puts a hook before or around the others: hookimpl's keywords, and the attribute pluggy reads them from.
+HOOK_ORDER = frozenset({"tryfirst", "hookwrapper", "wrapper", "pytest_impl"})
+# The shard's counter writes the count when the session finishes and prints it in the terminal summary.
+SHARD_COUNTER = "tests/shardcount.py"
+SHARD_COUNTER_HOOKS = frozenset({"pytest_sessionfinish", "pytest_terminal_summary"})
+
+
+def _plugin_names(source: facts.Tree, scanned: list[str]) -> list[str]:
+    """The modules pytest is told to load as plugins: each `-p` in pyproject.toml's pytest options, in either table,
+    and each module a scanned file names in its pytest_plugins."""
+    wanted: list[str] = []
+    try:
+        table = tomllib.loads(source.read("pyproject.toml")).get("tool", {}).get("pytest", {})
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        table = {}
+    for options in (table, table.get("ini_options", {})) if isinstance(table, dict) else ():
+        addopts = options.get("addopts", []) if isinstance(options, dict) else []
+        try:
+            words = shlex.split(addopts) if isinstance(addopts, str) else [str(word) for word in addopts]
+        except (TypeError, ValueError):
+            words = []
+        for i, word in enumerate(words):
+            if word == "-p" and i + 1 < len(words):
+                wanted.append(words[i + 1])
+            elif word.startswith("-p") and len(word) > 2:
+                wanted.append(word[2:])
+    for name in scanned:
+        try:
+            module = ast.parse(source.read(name))
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            continue
+        for node in ast.walk(module):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(
+                node, (ast.AnnAssign, ast.AugAssign)) else []
+            value = getattr(node, "value", None) if targets else None
+            if value is not None and any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in targets):
+                wanted += [c.value for c in ast.walk(value)
+                           if isinstance(c, ast.Constant) and isinstance(c.value, str)]
+    return [plugin for plugin in wanted if not plugin.startswith("no:")]
+
+
+def _plugin_files(names: tuple[str, ...], plugin: str) -> set[str]:
+    """The tracked files importing `plugin` runs: the module, as a file or a package, and each package around it. The
+    folder it is imported from depends on sys.path, so a file at any depth whose path ends so is taken."""
+    parts = plugin.split(".")
+    tails = {"/".join(parts) + ".py", "/".join(parts) + "/__init__.py",
+             *("/".join(parts[:i]) + "/__init__.py" for i in range(1, len(parts)))}
+    return {name for name in names if any(name == tail or name.endswith("/" + tail) for tail in tails)}
 
 
 def check_test_hooks(errors: list[str], tree: facts.Tree | None = None) -> None:
-    """No tracked Python file under tests/ or src/ defines a pytest hook that can rewrite a test's result (GA-314).
+    """No tracked Python file pytest loads as a plugin defines a hook that can rewrite a test's result or the run's
+    exit status (GA-314, finding M4 of the 2026-11-06 review).
 
     Each shard's count (tests/shardcount.py) is read from the reports pytest makes, so a hook that wraps a test's call
     or rewrites its report could pass a failing test, or report a skipped one as run, and the count would still look
-    whole. The refused hooks, kept in REPORT_HOOKS, are pytest_pyfunc_call, pytest_runtest_call,
-    pytest_runtest_protocol, pytest_runtest_makereport and pytest_report_teststatus; a hook found to do the same joins
-    them here and in that constant. A function or method of that name is refused wherever it sits in the file. A hook
-    registered under another name, through hookimpl's specname or an assignment, is left to review.
+    whole; a hook that runs at the end can set the session's exit status to 0 over failing tests. The refused hooks,
+    kept in REPORT_HOOKS, are pytest_pyfunc_call, pytest_runtest_call, pytest_runtest_protocol,
+    pytest_runtest_makereport, pytest_report_teststatus, pytest_sessionfinish, pytest_terminal_summary and
+    pytest_unconfigure; a hook found to do the same joins them here and in that constant. The shard's own counter,
+    SHARD_COUNTER, writes and prints the count in the second and third of those at the end. A function or method of
+    such a name is refused wherever it sits in the file. pytest_runtest_logreport (LOGREPORT_HOOK) is refused when it
+    is decorated or its file names a HOOK_ORDER keyword or attribute, since then it can run before the counter or
+    pytest's own copy; one that runs in turn is how a plugin reads the reports.
+
+    The files read are each under tests/ or src/, each conftest.py anywhere, the root's included, since pytest loads
+    every one on the way to the tests it runs, and each module pytest is told to load as a plugin, by a `-p` in
+    pyproject.toml's pytest options or a plugins list in a file already read, with the packages around it. A hook
+    registered under another name, through hookimpl's specname or an assignment, a plugin registered from code, and a
+    `-p` given on the command line, which CI's SHARD_RUN holds, are left to review.
     """
     names = set(REPORT_HOOKS)
     source = tree or facts.Tree(ROOT)
-    for name in [n for n in source.names() if n.startswith(("tests/", "src/")) and n.endswith(".py")]:
+    tracked = source.names()
+    scanned = [n for n in tracked if n.endswith(".py") and (n.startswith(("tests/", "src/"))
+                                                             or n.rsplit("/", 1)[-1] == "conftest.py")]
+    while True:
+        plugins = {f for plugin in _plugin_names(source, scanned) for f in _plugin_files(tracked, plugin)}
+        if plugins <= set(scanned):
+            break
+        scanned += sorted(plugins - set(scanned))
+    for name in scanned:
         module = ast.parse(source.read(name), filename=str(source.path(name)))
+        ordered = any(isinstance(node, ast.keyword) and node.arg in HOOK_ORDER
+                      or isinstance(node, ast.Attribute) and node.attr in HOOK_ORDER
+                      or isinstance(node, ast.Call) and any(isinstance(arg, ast.Constant) and arg.value in HOOK_ORDER
+                                                            for arg in node.args)
+                      for node in ast.walk(module))
         for node in ast.walk(module):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if node.name in names and not (name == SHARD_COUNTER and node.name in SHARD_COUNTER_HOOKS):
                 errors.append(f"{name}:{node.lineno}: defines {node.name}, a pytest hook that can rewrite a test's"
-                              " result, so a shard's count (tests/shardcount.py) could take a failing or skipped test"
-                              " as one that passed (scripts/check_repo.py REPORT_HOOKS, GA-314)")
+                              " result or the run's exit status, so a shard could pass, or its count"
+                              " (tests/shardcount.py) take, a failing or skipped test as one that passed"
+                              " (scripts/check_repo.py REPORT_HOOKS, GA-314)")
+            elif node.name == LOGREPORT_HOOK and (node.decorator_list or ordered):
+                errors.append(f"{name}:{node.lineno}: defines {node.name} decorated or beside tryfirst, hookwrapper or"
+                              " wrapper, so it can run before pytest counts a failure or before the shard's count"
+                              " (tests/shardcount.py) takes the report, and pass a failing test (scripts/check_repo.py"
+                              " LOGREPORT_HOOK, GA-314); a plugin that only reads the reports defines it plain")
 
 
 # The tests that may be xfail, each with the reason, as [[xfail]] tables of a use (the test's node id) and a reason.

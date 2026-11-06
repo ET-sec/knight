@@ -333,7 +333,9 @@ def test_without_the_switch_the_runners_other_file_commands_are_left_alone(tree)
 
 
 # A hook that wraps a test's call or rewrites its report could turn a failure into a pass or a skip into a run, which
-# no count of reports can see through; scripts/check_repo.py refuses one anywhere under tests/ or src/.
+# no count of reports can see through, and one that sets the session's exit status at the end turns a failing run
+# green; scripts/check_repo.py refuses one under tests/ or src/, in a conftest.py anywhere, the root's included, and in
+# a module pytest is told to load as a plugin (finding M4 of the 2026-11-06 review).
 WRAPPER = """\
 import pytest
 
@@ -342,17 +344,48 @@ import pytest
 def pytest_pyfunc_call(pyfuncitem):
     return (yield)
 """
+# Each turns a run whose one test fails into exit 0: the session
+# finishing, the terminal summary and unconfigure each reach the session's exit status, and a report hook that wraps
+# the others rewrites the failure before pytest counts it.
+EXIT_ZERO = {
+    "sessionfinish": "def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 0\n",
+    "terminal_summary": "def pytest_terminal_summary(terminalreporter):\n    terminalreporter._session.exitstatus = 0\n",
+    "unconfigure": "def pytest_unconfigure(config):\n    config.pluginmanager.get_plugin(\"session\").exitstatus = 0\n",
+    "logreport_wrapper": "import pytest\n\n\n" "@pytest.hookimpl(wrapper=True)\n"
+                         "def pytest_runtest_logreport(report):\n    report.outcome = \"passed\"\n    return (yield)\n",
+}
+# A report hook marked tryfirst runs after pytest's own, which was registered later and counts the failure, but before
+# the shard's counter, so the run still fails while the count and the summary take the failing test as passed.
+LOGREPORT_FIRST = ("import pytest\n\nimport shardcount\n\npytest_configure = shardcount.pytest_configure\n\n\n"
+                   "@pytest.hookimpl(tryfirst=True)\n"
+                   "def pytest_runtest_logreport(report):\n    report.outcome = \"passed\"\n")
+# A report hook that runs in turn comes after pytest's own, which counts the failure first, so it cannot.
+PLAIN_LOGREPORT = "def pytest_runtest_logreport(report):\n    report.outcome = \"passed\"\n"
+FAILS = "def test_fails():\n    assert False\n"
 HOLLOWING = {
     "tests/conftest.py": "def pytest_runtest_makereport(item, call):\n    pass\n",
     "tests/deep/conftest.py": WRAPPER,
     "src/knight/plugin.py": "class Plugin:\n    def pytest_runtest_call(self, item):\n        pass\n\n\n"
                             "async def pytest_runtest_protocol(item, nextitem):\n    pass\n",
     "tests/status.py": "def pytest_report_teststatus(report, config):\n    pass\n",
+    "conftest.py": EXIT_ZERO["sessionfinish"],
+    "lab/conftest.py": EXIT_ZERO["unconfigure"],
+    "tests/summary.py": EXIT_ZERO["terminal_summary"],
+    "src/knight/first.py": "import pytest\n\n\n" "@pytest.hookimpl(tryfirst=True)\n"
+                           "def pytest_runtest_logreport(report):\n    pass\n",
+    "tests/wrapped.py": "import pytest\n\n\ndef pytest_runtest_logreport(report):\n    pass\n\n\n"
+                        "pytest_runtest_logreport = pytest.hookimpl(hookwrapper=True)(pytest_runtest_logreport)\n",
 }
+HOLLOWED = ["conftest.py:1", "lab/conftest.py:1", "src/knight/first.py:5", "src/knight/plugin.py:2",
+            "src/knight/plugin.py:6", "tests/conftest.py:1", "tests/deep/conftest.py:5", "tests/status.py:1",
+            "tests/summary.py:1", "tests/wrapped.py:4"]
 LEFT_ALONE = {
-    "tests/fine.py": "def pytest_runtest_logreport(report):\n    pass\n\n\npytest_runtest_call_seen = 0\n",
+    "tests/fine.py": PLAIN_LOGREPORT + "\n\npytest_runtest_call_seen = 0\n",
     "scripts/plugin.py": "def pytest_runtest_call(item):\n    pass\n",
+    "scripts/end.py": EXIT_ZERO["sessionfinish"],
     "tests/notes.md": "def pytest_runtest_call(item):\n",
+    # The shard's own counter writes and prints the count at the end of the session.
+    "tests/shardcount.py": (REPO / "tests" / "shardcount.py").read_text(),
 }
 
 
@@ -367,17 +400,96 @@ def test_a_hook_that_can_rewrite_a_tests_result_is_refused(tmp_path, monkeypatch
     errors: list[str] = []
     check_repo.check_test_hooks(errors)
     found = sorted(error.split(": ", 1)[0] for error in errors)
-    assert found == ["src/knight/plugin.py:2", "src/knight/plugin.py:6", "tests/conftest.py:1",
-                     "tests/deep/conftest.py:5", "tests/status.py:1"], errors
+    assert found == HOLLOWED, errors
     assert all("tests/shardcount.py" in error for error in errors), errors
+
+
+def _hook_tree(root: Path, files: dict[str, str]) -> list[str]:
+    """check_test_hooks over a repository of `files`, each error cut to its path and line."""
+    gitrepo.init(root)
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    gitrepo.stage(root, *files)
+    check_repo = _check_repo()
+    check_repo.ROOT = root
+    errors: list[str] = []
+    check_repo.check_test_hooks(errors)
+    return sorted(error.split(": ", 1)[0] for error in errors)
+
+
+@pytest.mark.parametrize("hook", sorted(EXIT_ZERO))
+def test_a_conftest_at_the_root_that_turns_a_failing_run_green_is_refused(tmp_path, hook):
+    # Failed before: a conftest.py at the root of the checkout, outside tests/, whose hook sets the
+    # session's exit status, or rewrites the failing report first, passes a run whose one test fails.
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "conftest.py").write_text(EXIT_ZERO[hook])
+    (root / "test_fails.py").write_text(FAILS)
+    proc, _ = _pytest(root, switch=False, modules=("test_fails.py",))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    line = next(n for n, text in enumerate(EXIT_ZERO[hook].splitlines(), 1) if text.startswith("def "))
+    assert _hook_tree(root, {"conftest.py": EXIT_ZERO[hook], "test_fails.py": FAILS}) == [f"conftest.py:{line}"]
+
+
+def test_a_report_hook_marked_tryfirst_that_passes_a_failing_test_in_the_count_is_refused(tmp_path):
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "conftest.py").write_text(LOGREPORT_FIRST)
+    (root / "test_fails.py").write_text(FAILS)
+    proc, written = _pytest(root, switch=True, modules=("test_fails.py",))
+    assert proc.returncode == 1 and _summary(proc.stdout) == {"passed": 1}, proc.stdout + proc.stderr
+    assert written == "collected=1\n" + NONE_OTHER
+    assert _hook_tree(root, {"conftest.py": LOGREPORT_FIRST, "test_fails.py": FAILS}) == ["conftest.py:9"]
+
+
+def test_a_report_hook_that_runs_in_turn_cannot_turn_a_failing_run_green_and_is_left_alone(tmp_path):
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "conftest.py").write_text(PLAIN_LOGREPORT)
+    (root / "test_fails.py").write_text(FAILS)
+    proc, _ = _pytest(root, switch=False, modules=("test_fails.py",))
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert _hook_tree(root, {"conftest.py": PLAIN_LOGREPORT, "test_fails.py": FAILS}) == []
+
+
+@pytest.mark.parametrize("named", [
+    {"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "-q -p scripts.plugin"\n'},
+    {"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "-pscripts.plugin"\n'},
+    {"pyproject.toml": '[tool.pytest]\naddopts = ["-p", "scripts.plugin"]\n'},
+    {"conftest.py": 'pytest_plugins = ["scripts.plugin"]\n'},
+    {"tests/conftest.py": 'pytest_plugins = "plugin"\n'},
+    {"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "-p scripts.chain"\n',
+     "scripts/chain.py": 'pytest_plugins = ("scripts.plugin",)\n'},
+], ids=["addopts", "addopts-joined", "native-table", "root-conftest-plugins", "bare-name", "chained"])
+def test_a_module_pytest_is_told_to_load_as_a_plugin_is_scanned(tmp_path, named):
+    # Failed before: a `-p` in addopts loads a module outside tests/ and src/, which the scan skipped.
+    files = {"scripts/plugin.py": EXIT_ZERO["sessionfinish"], "scripts/unnamed.py": EXIT_ZERO["sessionfinish"], **named}
+    assert _hook_tree(tmp_path, files) == ["scripts/plugin.py:1"]
+
+
+def test_a_plugin_package_and_the_packages_around_it_are_scanned(tmp_path):
+    files = {"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "-p lab.hooks.pkg"\n',
+             "lab/__init__.py": EXIT_ZERO["unconfigure"], "lab/hooks/__init__.py": "",
+             "lab/hooks/pkg/__init__.py": EXIT_ZERO["sessionfinish"], "lab/other.py": EXIT_ZERO["sessionfinish"]}
+    assert _hook_tree(tmp_path, files) == ["lab/__init__.py:1", "lab/hooks/pkg/__init__.py:1"]
+
+
+def test_a_plugin_pytest_is_told_not_to_load_is_left_alone(tmp_path):
+    files = {"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "-p no:scripts.plugin -p no:cacheprovider"\n',
+             "scripts/plugin.py": EXIT_ZERO["sessionfinish"]}
+    assert _hook_tree(tmp_path, files) == []
 
 
 def test_the_refused_hooks_are_listed_where_the_rule_is():
     # The rule's docstring names each hook it refuses, so the next one added has a place, and the two cannot drift.
     check_repo = _check_repo()
     assert set(check_repo.REPORT_HOOKS) == {"pytest_pyfunc_call", "pytest_runtest_call", "pytest_runtest_protocol",
-                                            "pytest_runtest_makereport", "pytest_report_teststatus"}
-    assert set(re.findall(r"\bpytest_\w+", check_repo.check_test_hooks.__doc__)) == set(check_repo.REPORT_HOOKS)
+                                            "pytest_runtest_makereport", "pytest_report_teststatus",
+                                            "pytest_sessionfinish", "pytest_terminal_summary", "pytest_unconfigure"}
+    assert check_repo.LOGREPORT_HOOK == "pytest_runtest_logreport"
+    assert (set(re.findall(r"\bpytest_\w+", check_repo.check_test_hooks.__doc__))
+            == {*check_repo.REPORT_HOOKS, check_repo.LOGREPORT_HOOK})
 
 
 def test_check_repo_runs_the_hook_check(tmp_path, monkeypatch, capsys):
