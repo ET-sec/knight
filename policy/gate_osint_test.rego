@@ -711,3 +711,29 @@ test_a_free_osint_lookup_needs_no_signature if {
 	not gate.needs_signature with input as ct with data.scope as scope with time.now_ns as g.noon
 	gate.approval_basis == "none" with input as ct with data.scope as scope with time.now_ns as g.noon
 }
+
+# --- censys: one address's host record, asked through the call's broker -------------
+
+censys := object.union(ct, {"tool": "censys", "subject_kind": "ip_range", "subject": "198.51.100.7", "destination": "api.platform.censys.io"})
+
+censys_listed := with_block(object.union(block, {"sources": ["crtsh", "rdap", "mail_posture", "censys"]}))
+
+test_censys_lookup_is_allowed_when_listed if {
+	A_with(censys, censys_listed)
+	count(D_with(censys, censys_listed)) == 0
+}
+
+test_censys_is_refused_when_not_listed_and_under_offline_only if {
+	not A(censys)
+	"source \"censys\" is not listed under osint.sources in the signed scope" in D(censys)
+	offline := with_block(object.union(censys_listed.osint, {"third_party_lookups": "offline_only"}))
+	not A_with(censys, offline)
+	"third_party_lookups is offline_only, so source \"censys\", which asks an outside service, is refused" in D_with(censys, offline)
+}
+
+test_censys_is_refused_at_another_endpoint if {
+	i := object.union(censys, {"destination": "search.censys.io"})
+	not A_with(i, censys_listed)
+	"destination \"search.censys.io\" is not an endpoint the catalog lists for source \"censys\"" in D_with(i, censys_listed)
+	not A_with(object.union(censys, {"destination": "rdap.arin.net"}), censys_listed)
+}

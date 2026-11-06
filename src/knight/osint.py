@@ -112,6 +112,15 @@ EGRESS_PORT = 443
 KINDS = ("domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account")
 STOP_STATUSES = (403, 429)
 REDIRECTS = (301, 302, 303, 307, 308)
+# Sources that look up one address and take no range (GA-297): their broker's path holds one address as written.
+ONE_ADDRESS_SOURCES = ("censys",)
+ONE_ADDRESS = "this source looks up one address, written with no prefix length, so a subject of a range is refused"
+# A status a source answers that its own reference says is the operator's account setup, never the subject's doing:
+# the lookup fails class operator, which a run credential never counts, and the source is not stopped for the run.
+# Censys lists 422 Missing Organization ID without saying when it fires; a Free account's token needs no id.
+SETUP_STATUSES: dict[str, dict[int, str]] = {
+    "censys": {422: "censys answered HTTP 422, which its reference lists as 422 Missing Organization ID: the operator's Censys account setup, never the address asked about"},
+}
 # Fields a call may carry. The destination and its address are the harness's to fill.
 CALL_FIELDS = {"engagement", "run_id", "lane", "tool", "subject_kind", "subject"}
 MAX_SUBJECT = 253
@@ -649,7 +658,7 @@ def _listed_names(scope: dict[str, Any]) -> list[str]:
 
 def parser_name(tool: str) -> str:
     """The name of the osint_parse function that reads a source's replies: _facts runs it and the OSINT record names it."""
-    return {"mail_posture": "mail_posture_v1", "crtsh": "crtsh_json_v1"}.get(tool, "rdap_json_v1")
+    return {"mail_posture": "mail_posture_v1", "crtsh": "crtsh_json_v1", "censys": "censys_host_v1"}.get(tool, "rdap_json_v1")
 
 
 def _facts(tool: str, envs: list[dict[str, Any]], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor, under: list[str] | None = None) -> dict[str, Any]:
@@ -663,6 +672,8 @@ def _facts(tool: str, envs: list[dict[str, Any]], subject: str, kind: str, selec
     body = next(iter(answered.values()))
     if name == "crtsh_json_v1":
         return osint_parse.crtsh_json_v1(body, subject, red, under or [subject])
+    if name == "censys_host_v1":
+        return osint_parse.censys_host_v1(body, subject, red)
     return osint_parse.rdap_json_v1(body, subject, kind, red)
 
 
@@ -859,6 +870,10 @@ def _execute(
         if not _is_source(call["tool"]):
             raise OsintError("the call names no osint source in the catalog")
         src = source(call["tool"])
+        # Before the gate, as a public suffix is: the gate would pass a range the scope lists, and the broker's path
+        # takes one address alone. Fixed text, so nothing of the subject is echoed.
+        if call["tool"] in ONE_ADDRESS_SOURCES and "/" in call["subject"]:
+            raise OsintError(ONE_ADDRESS)
         if src.get("offline"):
             raise OsintError(f"{call['tool']} is an offline source, and no offline source is built yet")
         call["destination"], url = destination(call["tool"], src, kind, call["subject"], verified_scope, via)
@@ -1142,6 +1157,7 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
         if body is not None and block.get("keep_raw") is True and digest:
             keep_raw(engagement, digest, body)
         coded: dict[str, str] = {}
+        setup = SETUP_STATUSES.get(call["tool"], {}).get(env["status"]) if not env["skipped"] and not env["error"] else None
         if env["skipped"]:
             status, reasons, coded["reason_code"] = "skipped", ["the fetcher skipped the question"], FETCH_SKIPPED
         elif env["error"]:
@@ -1149,13 +1165,17 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
             status, reasons, coded["reason_code"] = "failed", ["the fetcher reported an error"], FETCH_ERROR
         elif env["status"] is None:
             status, reasons = "failed", ["no HTTP status"]
+        elif setup is not None:
+            # The operator's account setup (SETUP_STATUSES), so the query is class operator and nothing counts it.
+            status, reasons = "failed", [setup]
         else:
             status, reasons = ("done" if env["status"] == 200 else "failed"), ([] if env["status"] == 200 else [f"HTTP {env['status']}"])
         if coded:
             detail = {"question": env["question"], "error": env["error"], "skipped": env["skipped"]}
             coded["detail_sha256"] = record_store.store_evidence(engagement, (json.dumps(detail, indent=2, sort_keys=True) + "\n").encode())
+        classed = {"failure_class": failure.OPERATOR} if setup is not None else {}
         entry = _query(call, question=env["question"], sent=not env["skipped"], status=status, http_status=env["status"], started=env["started"],
-                       request_bytes=env["request_bytes"], response_bytes=env["response_bytes"], response_sha256=digest, reasons=reasons, **coded, **after)
+                       request_bytes=env["request_bytes"], response_bytes=env["response_bytes"], response_sha256=digest, reasons=reasons, **coded, **classed, **after)
         hashes[env["question"]] = {"response_sha256": digest, "audit_seq": entry["seq"]}
         if env["status"] in STOP_STATUSES and stop is None:
             stop = env["status"]
@@ -1171,6 +1191,11 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
     if not any(e["status"] == 200 and e["body"] is not None for e in envs):
         result.status = "failed"
+        setup = [s for e in envs if not e["skipped"] and not e["error"] and (s := SETUP_STATUSES.get(call["tool"], {}).get(e["status"])) is not None]
+        if setup:
+            # The operator's setup, never the subject's doing: a run credential never counts class operator.
+            result.reasons, result.failure_class = setup[:1], failure.OPERATOR
+            return result
         result.reasons = [f"{e['question']}: {e['skipped'] or e['error'] or ('HTTP ' + str(e['status']))}" for e in envs]
         return result
     red = osint_parse.Redactor(token_key(engagement), block.get("personal_data", "redact"))
@@ -1246,7 +1271,7 @@ def broker_map(tool: str) -> dict[str, Any] | None:
     """The `broker` map the source's profile names, or None when it names none.
 
     Only a source whose lookups run through a call's broker takes a key, since the broker is the one place a key is
-    handed to. The profile loader checks the map (profile.validate); no shipped profile names one yet.
+    handed to. The profile loader checks the map (profile.validate); censys is the one shipped profile that names one.
     """
     try:
         found = profile.load(LANE, tool).data.get("broker")

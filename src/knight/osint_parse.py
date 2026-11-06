@@ -9,7 +9,8 @@ facts, never the reply.
 Person-identifying fields are minimized here, at parse time, before anything
 is written (decision 0018, point 5): registrant and contact names, email
 addresses, phone numbers and street addresses in RDAP, email addresses and
-person-like subject names in certificates, and the report addresses in a
+person-like subject names in certificates, the WHOIS names, handles, postal
+address and contacts in a Censys host record, and the report addresses in a
 DMARC record. With `personal_data: redact` each becomes a token keyed per
 engagement plus a category, such as `person#1f0c9a2be47d (registrant email
 at example.com)`; with `drop` it is removed. Counts survive either way. A
@@ -18,12 +19,12 @@ withheld and never tokenized.
 
 Every fact carries a basis: `derived` for what a third party's authoritative
 record says (a certificate log entry, registry data, a DNS record), which is
-everything but a scan database's answer; `inferred` is kept for scan databases
-and job posts. New names and address ranges are candidates. They never become
-targets.
+everything but a scan database's answer; `inferred` for what a scan database
+saw, which is what the Censys host parser reads. New names and address ranges
+are candidates. They never become targets.
 
-These parsers are not in the registry (parsers.py) yet; the crt.sh and RDAP
-parsers decode a reply with parse.utf8, the strict UTF-8 check the tool
+These parsers are not in the registry (parsers.py) yet; the crt.sh, RDAP and
+Censys parsers decode a reply with parse.utf8, the strict UTF-8 check the tool
 parsers use, before reading it as JSON.
 """
 
@@ -470,6 +471,121 @@ def rdap_json_v1(body: bytes, subject: str, kind: str, red: Redactor) -> dict[st
         })
         facts += [{"kind": "address_range", "value": b, "basis": "derived", "found_in": "registry network record", "contains_subject": True} for b in blocks]
     return {"facts": facts, "counts": {"contacts": len(contacts), "unknown_roles": unknown_roles}}
+
+
+# --- Censys ----------------------------------------------------------------------
+
+# A service name as Censys writes it in a service's `protocol` (HTTP, SSH, CWMP): any other value is counted, never kept.
+CENSYS_SERVICE = re.compile(r"[A-Z0-9][A-Z0-9_.+-]{0,31}")
+CENSYS_TRANSPORTS = frozenset({"tcp", "udp", "quic"})
+# The free text of an autonomous system and a WHOIS network, and an organization's country, all dropped and counted.
+CENSYS_FREE_TEXT = (("autonomous_system", "description"), ("autonomous_system", "name"), ("network", "handle"), ("network", "allocation_type"), ("organization", "country"))
+CENSYS_ROLES = ("abuse", "admin", "tech")
+
+
+def _obj(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _censys_services(raw: Any, asked: ipaddress.IPv4Address | ipaddress.IPv6Address) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    services: dict[tuple[int, str | None, str | None], dict[str, Any]] = {}
+    counts = {"services": 0, "services_unreadable": 0, "service_names_dropped": 0}
+    for s in raw[:MAX_ITEMS] if isinstance(raw, list) else []:
+        counts["services"] += 1
+        port = s.get("port") if isinstance(s, dict) else None
+        try:
+            other = isinstance(s, dict) and s.get("ip") is not None and ipaddress.ip_address(s["ip"]) != asked
+        except (TypeError, ValueError):
+            other = True
+        # A port no transport has, or a service Censys reports for another address, is counted and kept nowhere.
+        if not isinstance(s, dict) or type(port) is not int or not 1 <= port <= 65535 or other:
+            counts["services_unreadable"] += 1
+            continue
+        name = s.get("protocol")
+        service = name if isinstance(name, str) and CENSYS_SERVICE.fullmatch(name) else None
+        if name is not None and service is None:
+            counts["service_names_dropped"] += 1
+        transport = s.get("transport_protocol")
+        kept = transport.lower() if isinstance(transport, str) and transport.lower() in CENSYS_TRANSPORTS else None
+        services[(port, kept, service)] = {"port": port, "transport": kept, "service": service}
+    return [services[k] for k in sorted(services, key=lambda k: (k[0], k[1] or "", k[2] or ""))], counts
+
+
+def _censys_whois(whois: dict[str, Any], red: Redactor) -> tuple[list[dict[str, str]], int]:
+    """Tokens for every WHOIS value that could name a person, and the number of contacts read."""
+    org, net = _obj(whois.get("organization")), _obj(whois.get("network"))
+    people = []
+    for value, category in ((org.get("name"), "WHOIS organization name"), (org.get("handle"), "WHOIS organization handle"), (net.get("name"), "WHOIS network name")):
+        if (t := red.person(value, category)) is not None:
+            people.append(t)
+    postal = [org.get(k) for k in ("street", "city", "state", "postal_code")]
+    parts = [p for p in postal if isinstance(p, str) and p.strip()]
+    if parts and (t := red.person(" ".join(parts), "WHOIS organization postal address")) is not None:
+        people.append(t)
+    contacts = 0
+    for role in CENSYS_ROLES:
+        listed = org.get(f"{role}_contacts")
+        for c in listed[:MAX_ENTITIES] if isinstance(listed, list) else []:
+            if not isinstance(c, dict):
+                continue
+            contacts += 1
+            email = c.get("email")
+            for value, category in (
+                (c.get("name"), f"WHOIS {role} contact name"),
+                (c.get("handle"), f"WHOIS {role} contact handle"),
+                (email, _email_category(email, f"WHOIS {role} contact email") if isinstance(email, str) else ""),
+            ):
+                if (t := red.person(value, category)) is not None:
+                    people.append(t)
+    return people, contacts
+
+
+def censys_host_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
+    """One address's host record from the Censys Platform API: what Censys's scans saw there, as `inferred` facts.
+
+    Kept: the address, each service's port, transport and service name (the reply's `protocol`), the autonomous system
+    number and the country code. Dropped and counted: every DNS name, forward and reverse, the autonomous system's name
+    and description, the location below the country, and the WHOIS free text. WHOIS names, handles, the organization's
+    postal address and every contact are person data, tokenized or dropped as `personal_data` says. A reply about
+    another address is refused, as rdap_json_v1 refuses one about another domain.
+    """
+    doc = _json(body, "Censys")
+    resource = _obj(_obj(doc).get("result")).get("resource")
+    if not isinstance(resource, dict):
+        raise ParseError("the Censys reply holds no result.resource object")
+    try:
+        found = ipaddress.ip_address(resource.get("ip"))
+        asked = ipaddress.ip_address(subject)
+    except (TypeError, ValueError) as exc:
+        raise ParseError("the Censys reply names no address, or the subject is not one address") from exc
+    if found != asked:
+        raise ParseError("the Censys reply is about a different address than the one asked about")
+    services, counts = _censys_services(resource.get("services"), asked)
+    system, location, dns_part = _obj(resource.get("autonomous_system")), _obj(resource.get("location")), _obj(resource.get("dns"))
+    asn = system.get("asn")
+    country = location.get("country_code")
+    whois = _obj(resource.get("whois"))
+    people, contacts = _censys_whois(whois, red)
+    names = dns_part.get("names")
+    reverse = _obj(dns_part.get("reverse_dns")).get("names")
+    forward = dns_part.get("forward_dns")
+    parts = {"autonomous_system": system, "network": _obj(whois.get("network")), "organization": _obj(whois.get("organization"))}
+    counts |= {
+        "names_dropped": sum(len(x) for x in (names, reverse, forward) if isinstance(x, list | dict)),
+        "free_text_dropped": sum(isinstance(parts[where].get(key), str) for where, key in CENSYS_FREE_TEXT),
+        "location_fields_dropped": len([k for k in location if k != "country_code"]),
+        "contacts": contacts,
+    }
+    fact = {
+        "kind": "host",
+        "value": str(asked),
+        "basis": "inferred",
+        "services": services,
+        "asn": f"AS{asn}" if type(asn) is int and 0 < asn < 2**32 else None,
+        "country": country.upper() if isinstance(country, str) and re.fullmatch(r"[A-Za-z]{2}", country) else None,
+        "contacts": people,
+    }
+    return {"facts": [fact], "counts": counts}
 
 
 # --- mail posture ----------------------------------------------------------------

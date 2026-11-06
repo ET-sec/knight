@@ -240,6 +240,69 @@ def test_rdap_walks_a_bounded_number_of_entities(monkeypatch):
     assert len(out["facts"][0]["contacts"]) <= 3
 
 
+# --- Censys (GA-297) --------------------------------------------------------------------
+
+
+def test_censys_host_keeps_services_asn_and_country_and_drops_every_name():
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.censys_host_v1(fixture("censys_host_example.json"), "198.51.100.7", red)
+    host = out["facts"][0]
+    # A third party's scan database says what its scans saw: every fact is inferred (docs/osint.md section 5).
+    assert [f["basis"] for f in out["facts"]] == ["inferred"] and host["kind"] == "host" and host["value"] == "198.51.100.7"
+    # The service name is the reply's `protocol`; one that is not a plain service name keeps its port and loses its name,
+    # and a port no transport has is counted and kept nowhere.
+    assert host["services"] == [
+        {"port": 22, "transport": "tcp", "service": "SSH"},
+        {"port": 443, "transport": "tcp", "service": "HTTP"},
+        {"port": 7547, "transport": "tcp", "service": "CWMP"},
+        {"port": 8080, "transport": "tcp", "service": None},
+    ]
+    assert host["asn"] == "AS64496" and host["country"] == "US"
+    assert set(host) == {"kind", "value", "basis", "services", "asn", "country", "contacts"}
+    # Every name the reply holds, the location below the country and the free text are dropped and counted.
+    assert out["counts"] == {"services": 5, "services_unreadable": 1, "service_names_dropped": 1, "names_dropped": 4, "free_text_dropped": 5, "location_fields_dropped": 7, "contacts": 3}
+    # WHOIS contacts fall under the person-data rule: tokenized under redact, with a category and no value.
+    assert {p["category"] for p in host["contacts"]} == {
+        "WHOIS organization name", "WHOIS organization handle", "WHOIS organization postal address", "WHOIS network name",
+        "WHOIS abuse contact name", "WHOIS abuse contact handle", "WHOIS abuse contact email at example.net",
+        "WHOIS admin contact name", "WHOIS admin contact handle", "WHOIS admin contact email at example.com",
+        "WHOIS tech contact name", "WHOIS tech contact handle", "WHOIS tech contact email at example.org",
+    }
+    assert all(set(p) == {"token", "category"} and p["token"].startswith("person#") for p in host["contacts"])
+    text = dumped(out) + dumped(red.summary())
+    assert_clean(text)
+    for gone in ("jane.doe.example.com", "host-7.example.net", "john.smith.example.org", "EXAMPLE-AS", "Exampleville", "Example State", "America/New_York", "JDOE-1", "banner_hash", "scan_time"):
+        assert gone not in text, gone
+    # Under drop the contacts go too, and the counts survive.
+    dropped = osint_parse.Redactor(KEY, "drop")
+    again = osint_parse.censys_host_v1(fixture("censys_host_example.json"), "198.51.100.7", dropped)
+    assert again["facts"][0]["contacts"] == [] and again["counts"] == out["counts"]
+    assert sum(dropped.summary()["people_by_category"].values()) == 13
+
+
+def test_censys_refuses_a_reply_about_another_address():
+    red = osint_parse.Redactor(KEY, "redact")
+    body = fixture("censys_host_example.json")
+    with pytest.raises(parse.ParseError, match="different address"):
+        osint_parse.censys_host_v1(body, "198.51.100.8", red)
+    with pytest.raises(parse.ParseError, match="different address"):
+        osint_parse.censys_host_v1(body, "2001:db8::7", red)
+    doc = json.loads(body)
+    doc["result"]["resource"]["ip"] = "203.0.113.7"
+    with pytest.raises(parse.ParseError, match="different address"):
+        osint_parse.censys_host_v1(json.dumps(doc).encode(), "198.51.100.7", red)
+    # A service reported for another address is counted and kept nowhere.
+    doc = json.loads(body)
+    doc["result"]["resource"]["services"][0]["ip"] = "203.0.113.7"
+    out = osint_parse.censys_host_v1(json.dumps(doc).encode(), "198.51.100.7", red)
+    assert 443 not in [s["port"] for s in out["facts"][0]["services"]] and out["counts"]["services_unreadable"] == 2
+    for bad in (b"[]", b"{}", b'{"result": {"resource": {"ip": 7}}}', b'{"result": []}'):
+        with pytest.raises(parse.ParseError):
+            osint_parse.censys_host_v1(bad, "198.51.100.7", red)
+    with pytest.raises(parse.ParseError, match="Censys reply"):
+        osint_parse.censys_host_v1(b"\xff" + body, "198.51.100.7", red)
+
+
 # --- mail posture ----------------------------------------------------------------------
 
 
@@ -371,6 +434,110 @@ def test_fetcher_connects_only_to_the_approved_address(monkeypatch):
     out = f.ask("crt.sh", "203.0.113.5", f.questions("crtsh", "/", "domain", "example.com", [])[0], f.ssl.create_default_context())
     # The harness opens the guard on EGRESS_PORT only, so a fetcher that dialed any other port would be cut off.
     assert seen == [("203.0.113.5", osint.EGRESS_PORT)] and out["status"] is None and out["error"].startswith("OSError")
+
+
+CENSYS_ARGS = ["--source", "censys", "--broker", "http://127.0.0.1:9480", "--kind", "ip_range", "--subject", "198.51.100.7", "--interval", "10"]
+
+
+def test_the_fetcher_asks_censys_only_through_the_loopback_broker(monkeypatch, capsys):
+    # The fetcher holds no key: it asks the call's broker on loopback in plain HTTP, and the broker adds the key and
+    # asks Censys over TLS. One question, the host path the broker lists, with the Accept value that pins the schema.
+    f = fetcher()
+    reply = fixture("censys_host_example.json")
+    seen, heads, served = [], [], []
+
+    def connect(addr, timeout):
+        seen.append(addr)
+        ours, theirs = socket.socketpair()
+
+        def serve():
+            buf = b""
+            while b"\r\n\r\n" not in buf and (chunk := theirs.recv(65536)):
+                buf += chunk
+            heads.append(buf)
+            theirs.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(reply) + reply)
+            theirs.close()
+
+        served.append(threading.Thread(target=serve, daemon=True))
+        served[-1].start()
+        return ours
+
+    def no_tls(*args, **kwargs):
+        raise AssertionError("the fetcher wrapped its broker connection in TLS")
+
+    monkeypatch.setattr(f.socket, "create_connection", connect)
+    monkeypatch.setattr(f.ssl.SSLContext, "wrap_socket", no_tls)
+    assert f.main(CENSYS_ARGS) == 0
+    for t in served:
+        t.join(5)
+    assert seen == [("127.0.0.1", 9480)]
+    lines = heads[0].decode("ascii").split("\r\n")
+    assert lines[0] == "GET /v3/global/asset/host/198.51.100.7 HTTP/1.1"
+    headers = {k.lower(): v for k, _, v in (h.partition(": ") for h in lines[1:] if h)}
+    assert headers["accept"] == "application/vnd.censys.api.v3.host.v1+json" and headers["host"] == "127.0.0.1:9480"
+    assert not {"authorization", "cookie", "user-agent", "x-organization-id", "content-length"} & set(headers)
+    # The same JSON line as every source writes, which the harness reads as it reads theirs.
+    out = capsys.readouterr().out
+    line = json.loads(out)
+    assert line["question"] == "host 198.51.100.7" and line["method"] == "GET" and line["path"] == "/v3/global/asset/host/198.51.100.7"
+    assert line["status"] == 200 and base64.b64decode(line["body_b64"]) == reply and line["response_bytes"] == len(reply)
+    env = osint.envelopes(out.encode())
+    assert len(env) == 1 and env[0]["status"] == 200 and env[0]["body"] == reply and env[0]["error"] is None
+
+
+@pytest.mark.parametrize("broker", [
+    "http://127.0.0.2:9480",
+    "http://localhost:9480",
+    "https://127.0.0.1:9480",
+    "http://127.0.0.1:9481",
+    "http://127.0.0.1",
+    "http://127.0.0.1:9480/",
+    "http://127.0.0.1:9480/v3",
+    "http://[::1]:9480",
+    "http://203.0.113.5:9480",
+    "http://user@127.0.0.1:9480",
+])
+def test_the_fetcher_refuses_a_broker_off_loopback(broker):
+    f = fetcher()
+    # The broker the profile names is the one address the fetcher takes for it.
+    assert f.arguments(CENSYS_ARGS).broker == "http://127.0.0.1:9480"
+    args = list(CENSYS_ARGS)
+    args[args.index("--broker") + 1] = broker
+    with pytest.raises(SystemExit):
+        f.arguments(args)
+
+
+@pytest.mark.parametrize("extra", [
+    # censys goes only through the broker, so an address or a URL of its own is refused, and selectors too.
+    ["--address", "203.0.113.5"],
+    ["--url", "https://api.platform.censys.io/"],
+    ["--dkim-selectors", "."],
+    # One address, written bare: a range, a prefix length, a name or an address in another form is refused.
+    ["--subject", "198.51.100.0/24"],
+    ["--subject", "198.51.100.7/32"],
+    ["--subject", "2001:DB8::7"],
+    ["--kind", "domain", "--subject", "example.com"],
+])
+def test_the_fetcher_refuses_censys_arguments_it_does_not_take(extra):
+    f = fetcher()
+    assert f.arguments(CENSYS_ARGS).source == "censys"
+    base = dict(zip(CENSYS_ARGS[::2], CENSYS_ARGS[1::2], strict=True))
+    for i in range(0, len(extra), 2):
+        base[extra[i]] = extra[i + 1]
+    with pytest.raises(SystemExit):
+        f.arguments([x for kv in base.items() for x in kv])
+
+
+def test_the_other_sources_take_no_broker():
+    f = fetcher()
+    crtsh = ["--source", "crtsh", "--address", "203.0.113.5", "--url", "https://crt.sh/", "--kind", "domain", "--subject", "example.com", "--interval", "1", "--dkim-selectors", "."]
+    assert f.arguments(crtsh).broker is None
+    with pytest.raises(SystemExit):
+        f.arguments([*crtsh, "--broker", "http://127.0.0.1:9480"])
+    for drop in ("--address", "--url", "--dkim-selectors"):
+        at = crtsh.index(drop)
+        with pytest.raises(SystemExit):
+            f.arguments(crtsh[:at] + crtsh[at + 2:])
 
 
 # --- the harness ---------------------------------------------------------------------
@@ -2959,3 +3126,66 @@ def test_an_unbound_lookup_writes_no_file(signed, box, monkeypatch):
     result = go(box, call(), verified(signed))
     assert result.status == "done", result.reasons
     assert writes == [] and not (paths.home() / "run" / "inflight").exists()
+
+
+# --- GA-297: censys host lookups through the call's broker ------------------------------------
+
+CENSYS_SOURCES = ["crtsh", "rdap", "mail_posture", "censys"]
+
+
+def test_the_censys_profile_runs_through_the_broker_and_declares_no_output():
+    from knight import broker
+
+    prof = profile.load("osint", "censys")
+    # No `output`: the fetcher writes its JSON lines to stdout as every source's does; the in-image wrapper is
+    # nmap's and naabu's alone.
+    assert "output" not in prof.data
+    assert prof.broker == {
+        "host": "api.platform.censys.io", "method": "GET", "paths": ["/v3/global/asset/host/{subject}"],
+        "credential": {"header": "Authorization", "scheme": "Bearer"}, "accept": "application/vnd.censys.api.v3.host.v1+json",
+        "max_requests": 1, "subject": "address",
+    }
+    # The broker's host is the source's one catalog endpoint, and the fetcher is handed the broker's address alone.
+    assert osint.source("censys")["endpoints"] == [prof.broker["host"]]
+    argv = prof.argv({}, {"broker.url": profile.BROKER_URL, "subject": "198.51.100.7", "subject_kind": "ip_range", "osint.interval_seconds": "10"})
+    assert argv == ["censys", *CENSYS_ARGS]
+    # One broker address, written in three places that cannot import each other (pipeline row 22).
+    assert fetcher().BROKER == broker.URL == profile.BROKER_URL
+    assert prof.data["parser"] == osint.parser_name("censys") == "censys_host_v1"
+    # The path the fetcher asks is the one path the call's broker forwards, with the Accept value the fetcher sends.
+    spec = broker.spec_for(prof, {"tool": "censys", "subject": "198.51.100.7", "destination_address": PUBLIC}, "0123456789abcdef", until=datetime.now(UTC) + timedelta(minutes=5))
+    asked = fetcher().questions("censys", "/", "ip_range", "198.51.100.7", [])
+    assert spec.paths == tuple(q["path"] for q in asked) and {q["accept"] for q in asked} == {spec.accept}
+
+
+def test_censys_refuses_a_range_subject(signed, box):
+    # Censys answers about one address and the broker's path takes one, so a range, or one address written with a
+    # prefix length, is refused before the gate with fixed text, class policy, with nothing resolved or started.
+    for n, subject in enumerate(("198.51.100.0/24", "198.51.100.7/32"), 1):
+        result = go(box, call("censys", "ip_range", subject), verified(signed, sources=CENSYS_SOURCES))
+        assert result.status == "refused" and result.failure_class == failure.POLICY
+        assert result.reasons == [osint.ONE_ADDRESS] and subject not in osint.ONE_ADDRESS
+        q = entries(osint.QUERY)
+        assert len(q) == n and q[-1]["status"] == "refused" and q[-1]["sent"] is False and q[-1]["failure_class"] == failure.POLICY
+    assert box.cmds == [] and box.guards == [] and "resolved" not in box.__dict__
+
+
+@needs_opa
+def test_a_censys_422_is_the_operators_setup_and_never_target_caused(signed, box):
+    # Censys's reference lists 422 Missing Organization ID and does not say when it fires: a paid account's key with
+    # no organization id is the likeliest cause, which is the operator's setup, so the lookup fails class operator,
+    # which a run credential never counts, and the source is not stopped for the run.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    box.outputs = [envelope("host 198.51.100.7", b'{"error": "Missing Organization ID"}', status=422)]
+    result = go(box, call("censys", "ip_range", "198.51.100.7"), doc)
+    assert result.status == "failed" and result.failure_class == failure.OPERATOR
+    assert result.reasons == [osint.SETUP_STATUSES["censys"][422]] and "422 Missing Organization ID" in result.reasons[0]
+    assert result.stopped is None and entries(osint.STOPPED) == []
+    q = entries(osint.QUERY)[-1]
+    assert q["sent"] is True and q["http_status"] == 422 and q["status"] == "failed" and q["failure_class"] == failure.OPERATOR
+    assert q["reasons"] == result.reasons and not failure.counted(q)
+    # Any other status from Censys keeps the shape every source's failed reply has.
+    box.outputs = [envelope("host 198.51.100.7", b"{}", status=404)]
+    result = go(box, call("censys", "ip_range", "198.51.100.7"), doc)
+    assert result.status == "failed" and result.failure_class is None and result.reasons == ["host 198.51.100.7: HTTP 404"]
+    assert "failure_class" not in entries(osint.QUERY)[-1]

@@ -1,0 +1,42 @@
+# Censys host lookup for the osint lane. Field reference:
+# docs/tools/osint.md. Design: docs/osint.md and decision 0018.
+#
+# Built by Knight from osint/. One question per call: the host record of one
+# address the signed scope lists, from the Censys Platform API. The fetcher
+# holds no key and reaches no outside host: it asks the call's credential
+# broker on loopback in plain HTTP, and the broker adds the operator's
+# personal access token and asks api.platform.censys.io over TLS, for the one
+# path below and nothing else. The Accept value pins the reply's schema
+# version, which the parser censys_host_v1 reads. Censys sees the address,
+# the operator's address and the operator's account.
+id: censys.host
+tool: censys
+lane: osint
+class: recon
+build: osint
+binary: /opt/knight/fetch.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1596.005]
+mode_input: mode
+inputs:
+  mode: {type: enum, values: [host], default: host}
+argv_by_profile:
+  host: [censys, --source, censys, --broker, "{broker.url}", --kind, "{subject_kind}", --subject, "{subject}", --interval, "{osint.interval_seconds}"]
+broker:
+  host: api.platform.censys.io
+  method: GET
+  paths: ["/v3/global/asset/host/{subject}"]
+  credential: {header: Authorization, scheme: Bearer}
+  accept: application/vnd.censys.api.v3.host.v1+json
+  max_requests: 1
+  subject: address
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 300
+memory: 256m
+pids: 32
+parser: censys_host_v1
+evidence: [stdout_jsonl]
+estimate:
+  requests_at_least: {host: 1}

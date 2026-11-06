@@ -9,11 +9,16 @@ One run asks one outside source a fixed set of questions about one subject:
   registry the harness chose from the bundled IANA bootstrap files
 - doh: a domain's mail records (MX, SPF, DMARC, the MTA-STS TXT record and
   the DKIM selectors the scope lists) through one DNS over HTTPS resolver
+- censys: one address's host record from the Censys Platform API, asked
+  through the call's credential broker
 
-It connects only to --address, the address the gate approved for the
-endpoint, and checks the endpoint's certificate against the endpoint's name;
-the egress guard drops traffic to any other address anyway. It follows no
-redirect and sends no cookie, no API key and no User-Agent. Questions are
+For crtsh, rdap and doh it connects only to --address, the address the gate
+approved for the endpoint, and checks the endpoint's certificate against the
+endpoint's name; the egress guard drops traffic to any other address anyway.
+For censys it takes no address and no URL: it asks the call's broker at
+--broker, which must be http://127.0.0.1:9480, in plain HTTP on loopback, and
+the broker adds the key and asks the source over TLS. It follows no redirect
+and sends no cookie, no API key and no User-Agent. Questions are
 spaced --interval seconds apart, and after a 403 or 429 answer it asks
 nothing more. A watchdog cuts each question off at its deadline however
 slowly the source drips bytes, and the whole run stops asking once its time
@@ -50,6 +55,29 @@ STOP = (403, 429)
 DNS_TYPES = {"MX": 15, "TXT": 16}
 NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
 SELECTOR = re.compile(r"[A-Za-z0-9]([A-Za-z0-9_-]{0,61}[A-Za-z0-9])?")
+# The call's credential broker, in the guard's network namespace the fetcher shares (knight.broker.URL): the one
+# --broker value taken, written exactly so, and the only address a brokered source's question goes to.
+BROKER = "http://127.0.0.1:9480"
+BROKER_ADDRESS, BROKER_PORT = "127.0.0.1", 9480
+# The host path and the media type the censys profile's broker map names; the broker forwards that path alone.
+CENSYS_PATH = "/v3/global/asset/host/"
+CENSYS_ACCEPT = "application/vnd.censys.api.v3.host.v1+json"
+BROKERED = ("censys",)
+
+
+class Loopback(http.client.HTTPConnection):
+    """A plain HTTP connection to the call's broker on loopback, which adds the key and asks the source over TLS."""
+
+    def __init__(self, deadline: float | None = None) -> None:
+        super().__init__(BROKER_ADDRESS, BROKER_PORT, timeout=SOCKET_SECONDS)
+        self._deadline = deadline
+        # Kept as Pinned keeps its raw socket, so the watchdog ends a slow connection the same way.
+        self.raw: socket.socket | None = None
+
+    def connect(self) -> None:
+        wait = SOCKET_SECONDS if self._deadline is None else max(0.01, min(SOCKET_SECONDS, self._deadline - time.monotonic()))
+        self.raw = socket.create_connection((BROKER_ADDRESS, BROKER_PORT), wait)
+        self.sock = self.raw
 
 
 class Pinned(http.client.HTTPSConnection):
@@ -81,6 +109,8 @@ def questions(source: str, base: str, kind: str, subject: str, selectors: list[s
     if source == "rdap":
         what = "domain" if kind == "domain" else "ip"
         return [{"question": f"{what} {subject}", "method": "GET", "path": f"{base}{what}/{subject}", "accept": "application/rdap+json"}]
+    if source == "censys":
+        return [{"question": f"host {subject}", "method": "GET", "path": f"{CENSYS_PATH}{subject}", "accept": CENSYS_ACCEPT}]
     asked = [("MX", subject), ("TXT", subject), ("TXT", f"_dmarc.{subject}"), ("TXT", f"_mta-sts.{subject}")]
     asked += [("TXT", f"{s}._domainkey.{subject}") for s in selectors]
     return [
@@ -89,8 +119,11 @@ def questions(source: str, base: str, kind: str, subject: str, selectors: list[s
     ]
 
 
-def ask(host: str, address: str, q: dict, context: ssl.SSLContext, until: float | None = None) -> dict:
-    """Ask one question. Whatever arrived before the deadline is kept: the status line and the bytes read so far."""
+def ask(host: str, address: str | None, q: dict, context: ssl.SSLContext, until: float | None = None) -> dict:
+    """Ask one question. Whatever arrived before the deadline is kept: the status line and the bytes read so far.
+
+    With no address the question goes to the call's broker on loopback (Loopback), and `host` is the broker's own.
+    """
     body = q.get("body")
     headers = {"Accept": q["accept"], "Connection": "close"}
     if body is not None:
@@ -104,7 +137,7 @@ def ask(host: str, address: str, q: dict, context: ssl.SSLContext, until: float 
     if until is not None and until < deadline:
         deadline = until
         why = f"the run's {RUN_SECONDS} second budget ran out during this question, which was cut off"
-    conn = Pinned(host, address, context, deadline)
+    conn: http.client.HTTPConnection = Loopback(deadline) if address is None else Pinned(host, address, context, deadline)
     cut = threading.Event()
 
     def watchdog() -> None:
@@ -152,14 +185,24 @@ def ask(host: str, address: str, q: dict, context: ssl.SSLContext, until: float 
 
 def arguments(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="fetch.py")
-    ap.add_argument("--source", required=True, choices=("crtsh", "rdap", "doh"))
-    ap.add_argument("--address", required=True)
-    ap.add_argument("--url", required=True)
+    ap.add_argument("--source", required=True, choices=("crtsh", "rdap", "doh", *BROKERED))
+    # A brokered source takes --broker and none of --address, --url and --dkim-selectors; every other source takes
+    # those three and no --broker.
+    ap.add_argument("--broker")
+    ap.add_argument("--address")
+    ap.add_argument("--url")
     ap.add_argument("--kind", required=True, choices=("domain", "ip_range"))
     ap.add_argument("--subject", required=True)
     ap.add_argument("--interval", required=True, type=float)
-    ap.add_argument("--dkim-selectors", required=True, help="selectors separated by commas, or . for none")
+    ap.add_argument("--dkim-selectors", help="selectors separated by commas, or . for none")
     a = ap.parse_args(argv)
+    direct = [f"--{name.replace('_', '-')}" for name in ("address", "url", "dkim_selectors") if getattr(a, name) is not None]
+    if a.source in BROKERED:
+        return _brokered(ap, a, direct)
+    if len(direct) < 3:
+        ap.error(f"{a.source} needs --address, --url and --dkim-selectors")
+    if a.broker is not None:
+        ap.error(f"{a.source} takes no --broker; only {', '.join(BROKERED)} asks through one")
     ipaddress.ip_address(a.address)
     url = urlsplit(a.url)
     if url.scheme != "https" or not url.hostname or url.username or url.password or url.port not in (None, 443) or url.query or url.fragment:
@@ -176,6 +219,26 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     if not 0 <= a.interval <= 120:
         ap.error("--interval must be from 0 to 120 seconds")
     a.host, a.base = url.hostname, url.path or "/"
+    return a
+
+
+def _brokered(ap: argparse.ArgumentParser, a: argparse.Namespace, direct: list[str]) -> argparse.Namespace:
+    """A source asked through the call's broker: the one broker address, and one address as the subject, written bare."""
+    if a.broker != BROKER:
+        ap.error(f"--broker must be {BROKER}, the call's broker on loopback")
+    if direct:
+        ap.error(f"{a.source} asks only through its broker and takes no {', '.join(direct)}")
+    if a.kind != "ip_range":
+        ap.error(f"{a.source} takes one address")
+    try:
+        one = ipaddress.ip_address(a.subject)
+    except ValueError:
+        ap.error(f"{a.source} takes one address as --subject, written with no prefix length")
+    if str(one) != a.subject:
+        ap.error("--subject must be the address in its canonical form")
+    if not 0 <= a.interval <= 120:
+        ap.error("--interval must be from 0 to 120 seconds")
+    a.selectors, a.host, a.base = [], f"{BROKER_ADDRESS}:{BROKER_PORT}", "/"
     return a
 
 
