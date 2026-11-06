@@ -1632,9 +1632,10 @@ def test_a_wrapped_call_runs_with_stdin_open_and_the_wrapper_as_entrypoint(monke
     assert container.wrapped(WRAPPED, GUARDED)
     plain = container_argv_words(daemons.lanes())
     words = dockerargv.args(container.container_argv(WRAPPED, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes(), wrapped=True))
-    # Every hardening word stays; -i keeps stdin open, the wrapper is the entrypoint and nothing follows the image.
+    # Every hardening word stays; --init=false keeps the wrapper process 1, -i keeps stdin open, the wrapper is the
+    # entrypoint and nothing follows the image.
     at = plain.index("--entrypoint")
-    assert words == [*plain[:at], "-i", "--entrypoint", container.WRAPPER, "knight-nmap:test"]
+    assert words == [*plain[:at], "--init=false", "-i", "--entrypoint", container.WRAPPER, "knight-nmap:test"]
     assert "--log-driver" in words and words[words.index("--log-driver") + 1] == "none"
     # Through Docker.run the bounded reader is handed a feed, which sends the control header for the tool's own argv.
     box, _ = other_daemon(monkeypatch)
@@ -1723,6 +1724,17 @@ def test_an_unwrapped_call_argv_is_unchanged(monkeypatch):
     fake.answers = {"nmap.service_scan": lambda r: b"<nmaprun/>"}
     assert fake.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME).proc.stdout == b"<nmaprun/>"
     assert fake.runs[-1].header is None
+
+
+def test_a_wrapped_call_turns_the_daemons_init_off_and_an_unwrapped_call_names_no_init(monkeypatch):
+    # The wrapper's kills and its sweep run only as process 1. A daemon whose daemon.json sets "init": true starts
+    # docker-init as process 1 and the wrapper as process 2, so a wrapped call says --init=false itself, which overrides
+    # the daemon's default. An unwrapped call names no init flag at all, so its argv is unchanged.
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    wrapped = dockerargv.args(container.container_argv(WRAPPED, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes(), wrapped=True))
+    plain = dockerargv.args(container.container_argv(UNWRAPPED, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes(), wrapped=False))
+    assert wrapped.count("--init=false") == 1 and wrapped.index("--init=false") < wrapped.index("knight-nmap:test")
+    assert not any(word == "--init" or word.startswith("--init=") for word in plain)
 
 
 # --- The docker run a call waits on is named in flight ------------------------------

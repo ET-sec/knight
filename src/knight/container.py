@@ -698,8 +698,10 @@ def container_argv(
         cmd += ["--cap-add", cap]
     if wrapped:
         # The wrapper is the entrypoint, with stdin open for its control stream; the tool's path, its arguments and the
-        # deadline travel in the control header, so nothing follows the image.
-        return cmd + ["-i", "--entrypoint", WRAPPER, image]
+        # deadline travel in the control header, so nothing follows the image. --init=false overrides a daemon whose
+        # daemon.json sets "init": true, so docker-init never takes process 1: the wrapper's kills, its sweep and the
+        # kernel's guard of a namespace's init hold only while the wrapper is process 1.
+        return cmd + ["--init=false", "-i", "--entrypoint", WRAPPER, image]
     # The binary is the entrypoint and argv[1:] its arguments: no shell parses them. A tool that takes its key on its
     # standard input (key_feed) runs with it open; every other call's words are as they were.
     return cmd + [*(("-i",) if stdin else ()), "--entrypoint", prof.binary, image, *argv[1:]]
