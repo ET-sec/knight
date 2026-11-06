@@ -2456,7 +2456,7 @@ def _armed_writes(module: ast.Module) -> set[int]:
 
 
 # The modules whose globals the tripwire and conftest's guards look up while tests run: realknight's audit hook reads
-# under, EVENTS and _armed on every event, and conftest's fixtures read real_anchor_test, LIVE and the seams.
+# `under`, `EVENTS` and `_armed` on every event, and conftest's fixtures read `real_anchor_test`, `LIVE` and the seams.
 GUARD_MODULES = frozenset({"realknight", "conftest"})
 # The globals of GUARD_MODULES a test file outside ARMED_WRITERS may change, by file and "module.name", each only through
 # a monkeypatch's setattr, which teardown sets back, with the reason.
