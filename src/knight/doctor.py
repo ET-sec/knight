@@ -31,7 +31,7 @@ from cryptography.exceptions import UnsupportedAlgorithm
 
 from knight import anchor as anchor_file, approval, authorize, confine, daemons, doh, gate, images, lab, passkey, ranges, scope, supply, tools, trust
 from knight import opa as installed_opa
-from knight import audit, keystore, records
+from knight import audit, deadman, eventlog, intake, keystore, knightd, observe, paths, records
 from knight.gate import RULE_FILES, colon_refusal, repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -60,6 +60,9 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (LANES, "tools", "tools_installed"),
     (LANES, "lab", "lab_health"),
     (MACHINE, "state", "state_dir"),
+    (MACHINE, "event log", "event_log"),
+    (MACHINE, "heartbeat", "heartbeat"),
+    (MACHINE, "dead man's switch", "deadman_receiver"),
     (MACHINE, "anchor", "anchor"),
     (MACHINE, "disk encryption", "disk_encryption"),
     (MACHINE, "passkeys", "passkeys"),
@@ -876,3 +879,112 @@ def evidence_sealed() -> Check:
         return Check("evidence", OK, f"no engagement under {approval.default_ledger().parent} yet")
     count = f"{len(chains)} engagement{'' if len(chains) == 1 else 's'}"
     return Check("evidence", OK, f"every engagement's records are sealed ({count})")
+
+
+# --- The event log's folder, knightd's heartbeat and the dead man's switch's receiver --------------------
+
+# How many heartbeat periods (knightd.HEARTBEAT_SECONDS) may pass before the heartbeat row warns that a running
+# knightd's loop has made no healthy pass.
+STALE_HEARTBEATS = 3
+# How many parts the event log row names in each of its warnings.
+NAMED_PARTS = 3
+
+
+def _named(parts: list[str]) -> str:
+    more = len(parts) - NAMED_PARTS
+    return ", ".join(parts[:NAMED_PARTS]) + (f" and {more} more" if more > 0 else "")
+
+
+def _log_parts(folder: Path) -> list[tuple[Path, os.stat_result, bool]]:
+    """The event log's folder and what is in it where eventlog.py writes, each with its lstat, so no link is
+    followed, and whether eventlog keeps a folder there: the log's folder, its engagements folder and each
+    engagement's folder are folders, and every other part is a file."""
+    found = [(folder, os.lstat(folder), True)]
+    levels = [folder] if stat.S_ISDIR(found[0][1].st_mode) else []
+    while levels:
+        level = levels.pop()
+        with os.scandir(level) as entries:
+            for entry in entries:
+                where = Path(entry.path)
+                depth = len(where.relative_to(folder).parts)
+                # Below the log's folder only `engagements` and, inside it, each engagement are folders.
+                kept = (depth == 1 and entry.name == eventlog.ENGAGEMENTS) or depth == 2
+                found.append((where, entry.stat(follow_symlinks=False), kept))
+                if kept and entry.is_dir(follow_symlinks=False):
+                    levels.append(where)
+    return sorted(found, key=lambda part: part[0])
+
+
+def event_log() -> Check:
+    """The event log's folder, `$KNIGHT_HOME/events` (eventlog.py): absent, which is ok, since the first event makes
+    it owner-only; or owner-only, each part the folder or regular file of this user eventlog keeps there, and no
+    file past eventlog.MAX_FILE_BYTES, which emit rotates at. Each other state warns and never fails: an event that
+    cannot be written is dropped with one warning, and nothing decides from the log. It is read with lstat and
+    scandir only, so a link is never followed, and doctor makes no folder."""
+    folder = paths.home() / eventlog.FOLDER
+    try:
+        parts = _log_parts(folder)
+    except FileNotFoundError:
+        if not os.path.lexists(folder):
+            return Check("event log", OK, f"no event log yet; the first event makes {folder} owner-only")
+        return Check("event log", WARN, f"a part of {folder} went away while doctor read it; run doctor again")
+    except OSError as exc:
+        return Check("event log", WARN, f"cannot read {folder} ({exc.strerror or type(exc).__name__}); an event that "
+                                        "cannot be written there is dropped")
+    me = os.geteuid()
+    wrong = [str(p) for p, st, kept in parts
+             if st.st_uid != me or not (stat.S_ISDIR(st.st_mode) if kept else stat.S_ISREG(st.st_mode))]
+    loose = [str(p) for p, st, _ in parts if str(p) not in wrong and stat.S_IMODE(st.st_mode) & 0o077]
+    over = [str(p) for p, st, _ in parts if stat.S_ISREG(st.st_mode) and st.st_size > eventlog.MAX_FILE_BYTES]
+    problems = []
+    if wrong:
+        problems.append(f"not the folder or regular file of this user the event log keeps there: {_named(wrong)}; "
+                        "the log refuses it and drops the events it would hold")
+    if loose:
+        problems.append(f"readable by others: {_named(loose)}; run chmod go-rwx on each")
+    if over:
+        problems.append(f"past the cap of {eventlog.MAX_FILE_BYTES} bytes a log file rotates at: {_named(over)}")
+    if problems:
+        return Check("event log", WARN, "; ".join(problems))
+    files = sum(stat.S_ISREG(st.st_mode) for _, st, _ in parts)
+    return Check("event log", OK, f"{folder} is owner-only: {files} file{'' if files == 1 else 's'}, none past the cap "
+                                  f"of {eventlog.MAX_FILE_BYTES} bytes")
+
+
+def heartbeat() -> Check:
+    """knightd's heartbeat (observe.read_heartbeat), by the check knight status makes: with knightd down there is
+    nothing to read, which is ok. For a running knightd the heartbeat counts only when its pid is the lock holder's
+    and its start time is that process's (knightd.process_started); its age is ok up to STALE_HEARTBEATS heartbeat
+    periods and warns past them, since the loop writes it only on a pass whose queue read answered and whose pump
+    thread was alive. None yet, one that is not the running knightd's, and a lock file that cannot be read warn too."""
+    try:
+        holder = intake.Client(paths.home() / "run").holder()
+    except intake.ClientError as exc:
+        return Check("heartbeat", WARN, f"not known whether knightd runs: {exc}")
+    if holder is None:
+        return Check("heartbeat", OK, "knightd is down")
+    record = observe.read_heartbeat()
+    if record is None:
+        return Check("heartbeat", WARN, f"knightd (pid {holder}) runs and has written no heartbeat that reads; its loop "
+                                        f"writes one every {knightd.HEARTBEAT_SECONDS:g}s while its queue and pump answer")
+    started = knightd.process_started(holder)
+    if started is None or record["pid"] != holder or record["started"] != started:
+        return Check("heartbeat", WARN, f"the heartbeat is not the running knightd's (pid {holder}): a stale record")
+    age = max(0, int(observe.clock() - record["time"]))
+    if age > STALE_HEARTBEATS * knightd.HEARTBEAT_SECONDS:
+        return Check("heartbeat", WARN, f"knightd (pid {holder}) last made a healthy pass {age}s ago; its loop, queue "
+                                        f"read or pump thread may be stuck, and kill -USR1 {holder} writes every "
+                                        "thread's stack to run/knightd.log")
+    return Check("heartbeat", OK, f"knightd (pid {holder}) made a healthy pass {age}s ago")
+
+
+def deadman_receiver() -> Check:
+    """The dead man's switch as alerts.toml gives it now (deadman.load): on, or the reason it is off, which warns,
+    no receiver set among them. Never the address: load's reasons name none, and the receiver is not shown. Doctor
+    sends nothing to it. A running knightd read the file when it started; knight status shows that knightd's own
+    state."""
+    receiver, state = deadman.load()
+    if receiver is not None:
+        return Check("dead man's switch", OK, f"{state}: knightd pings the receiver {deadman.FILE} names while it runs; "
+                                              f"it reads {deadman.FILE} only when it starts")
+    return Check("dead man's switch", WARN, f"{state}; no one is told when knightd stops without saying so")

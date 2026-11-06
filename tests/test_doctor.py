@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,6 +13,7 @@ import gitrepo
 import plaintext
 import pytest
 import sealed
+from knightd_fixtures import short_home  # noqa: F401 - a fixture
 from opabin import needs_opa
 
 from knight import approval, audit, authorize, cli, doctor, gate, keystore, lab, migrate, opa, records
@@ -478,9 +480,10 @@ MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "ancho
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health")
 RE_ROWS = ("re_vm", "re_runtimes")
 EVIDENCE_ROWS = ("custody", "backups", "evidence_sealed")
+EVENT_ROWS = ("event_log", "heartbeat", "deadman_receiver")
 # Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
 # no opa on PATH, or an administrator file under /etc/knight, would otherwise change them.
-STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "tools_installed": "tools"}
+STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch"}
 
 
 def _raise(exc):
@@ -539,10 +542,10 @@ def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
 
 def test_role_all_is_todays_output(monkeypatch, tmp_path):
     """`all`, the default, runs every row in today's order, the vm neighbours row after passkeys, and skips none."""
-    for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS + EVIDENCE_ROWS:
+    for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS + EVIDENCE_ROWS + EVENT_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
-    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "custody", "backups", "evidence_sealed"]
+    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "custody", "backups", "evidence_sealed"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 
@@ -559,7 +562,7 @@ def test_a_skipped_row_prints_not_checked_and_is_counted(monkeypatch, capsys):
 @pytest.mark.parametrize("role", ["all", "lanes", "re"])
 def test_vm_neighbours_fails_in_every_role_when_both_vms_run(monkeypatch, role):
     # Only re_vm noticed Docker Desktop's VM beside knight-re, and a lanes session skips re_vm; both do not fit in memory.
-    for name in MACHINE_ROWS[:-1] + LANES_ROWS + RE_ROWS + EVIDENCE_ROWS:
+    for name in MACHINE_ROWS[:-1] + LANES_ROWS + RE_ROWS + EVIDENCE_ROWS + EVENT_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
     monkeypatch.setattr(doctor.sys, "platform", "darwin")
     monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/limactl")
@@ -1034,3 +1037,191 @@ def test_the_tools_row_warns_when_the_checkouts_lock_moved_under_an_installed_ma
     assert row.status == doctor.WARN, row
     assert "the checkout's lock for nmap moved; run knight tools install" in row.detail, row
     assert "nmap, naabu, zap, scrapling installed" in row.detail, row
+
+
+# --- The event log folder, knightd's heartbeat and the dead man's switch receiver ----------
+# Each test below failed before its change: doctor had no event_log, heartbeat or deadman_receiver row.
+
+DOCTOR_ENG = "doctor-check"
+CANARY_HOST = "receiver.example.com"
+CANARY_PATH = "ping-canary-5c1d"
+
+
+def _tree(root):
+    """Every part under `root`, not following a link, with what a write would change: its type and mode, size, inode
+    and modification time."""
+    if not root.exists():
+        return {}
+    found = {}
+    for part in sorted(root.rglob("*")):
+        st = os.lstat(part)
+        found[str(part.relative_to(root))] = (st.st_mode, st.st_size, st.st_ino, st.st_mtime_ns)
+    return found
+
+
+def test_doctor_reports_the_event_log_folder_state(home, monkeypatch):
+    """The event log row reads ok with no log yet and makes no folder; ok once events are written, owner-only and
+    under the cap; and warns, never fails, for a folder or file others can read, a file past the cap, and a link or a
+    part that is not this user's folder or regular file, which it never follows."""
+    from knight import eventlog
+
+    folder = home / eventlog.FOLDER
+    row = doctor.event_log()
+    assert row.name == "event log" and row.status == doctor.OK and "no event log yet" in row.detail, row
+    assert not folder.exists() and not home.exists()
+    home.mkdir(mode=0o700)
+    assert eventlog.emit("heartbeat") and eventlog.emit("run_started", engagement=DOCTOR_ENG, calls=1)
+    row = doctor.event_log()
+    assert row.status == doctor.OK and f"{folder} is owner-only" in row.detail, row
+    engaged = folder / eventlog.ENGAGEMENTS / DOCTOR_ENG / eventlog.ENGAGEMENT_FILE
+    for part, mode in ((folder, 0o755), (engaged, 0o644)):
+        part.chmod(mode)
+        row = doctor.event_log()
+        assert row.status == doctor.WARN and f"readable by others: {part}" in row.detail, (part, row)
+        part.chmod(0o700 if part.is_dir() else 0o600)
+    assert doctor.event_log().status == doctor.OK
+    cap = eventlog.MAX_FILE_BYTES
+    monkeypatch.setattr(eventlog, "MAX_FILE_BYTES", 16)
+    row = doctor.event_log()
+    assert row.status == doctor.WARN and "past the cap" in row.detail and str(engaged) in row.detail, row
+    monkeypatch.setattr(eventlog, "MAX_FILE_BYTES", cap)
+    outside = home.parent / "outside.jsonl"
+    outside.write_bytes(b"x")
+    outside.chmod(0o644)
+    engaged.unlink()
+    engaged.symlink_to(outside)
+    row = doctor.event_log()
+    assert row.status == doctor.WARN and f"not the folder or regular file of this user the event log keeps there: {engaged}" in row.detail, row
+    assert outside.read_bytes() == b"x" and stat.S_IMODE(outside.stat().st_mode) == 0o644
+    engaged.unlink()
+    shutil.rmtree(folder)
+    folder.write_bytes(b"")
+    row = doctor.event_log()
+    assert row.status == doctor.WARN and f"not the folder or regular file of this user the event log keeps there: {folder}" in row.detail, row
+
+
+def test_doctor_reports_a_stale_heartbeat_for_a_running_knightd(short_home, threads_end_with_their_test, monkeypatch):
+    """The heartbeat row, by the same lock holder check as knight status: ok with knightd down; for a running knightd,
+    ok with the age of a heartbeat that is its own and recent, and a warning for none yet, for one older than
+    STALE_HEARTBEATS heartbeat periods, for one that is not the running knightd's, and when the lock file cannot be
+    read."""
+    import knightd_fixtures as kf
+
+    from knight import intake, knightd, observe, paths
+
+    now = [1000.0]
+    monkeypatch.setattr(observe, "clock", lambda: now[0])
+    me = os.getpid()
+    row = doctor.heartbeat()
+    assert row.name == "heartbeat" and row.status == doctor.OK and row.detail == "knightd is down", row
+    stale_after = doctor.STALE_HEARTBEATS * knightd.HEARTBEAT_SECONDS
+    with kf.running() as daemon:
+        row = doctor.heartbeat()
+        assert row.status == doctor.WARN and f"knightd (pid {me}) runs and has written no heartbeat" in row.detail, row
+        daemon.beat(True, 0.0)
+        now[0] = 1003.0
+        row = doctor.heartbeat()
+        assert row.status == doctor.OK and row.detail == f"knightd (pid {me}) made a healthy pass 3s ago", row
+        now[0] = 1000.0 + stale_after
+        assert doctor.heartbeat().status == doctor.OK
+        now[0] = 1000.0 + stale_after + 1
+        row = doctor.heartbeat()
+        assert row.status == doctor.WARN and f"knightd (pid {me}) last made a healthy pass {int(stale_after) + 1}s ago" in row.detail, row
+        record = {"v": 1, "pid": os.getppid(), "started": knightd.process_started(os.getppid()), "time": now[0]}
+        paths.replace_volatile(paths.home() / "run" / observe.HEARTBEAT_FILE, json.dumps(record).encode("ascii"))
+        row = doctor.heartbeat()
+        assert row.status == doctor.WARN and f"is not the running knightd's (pid {me})" in row.detail, row
+
+        def unreadable(self):
+            raise intake.ClientError(f"{self.folder / 'knightd.pid'} is not a file this user owns")
+
+        with monkeypatch.context() as m:
+            m.setattr(intake.Client, "holder", unreadable)
+            row = doctor.heartbeat()
+        assert row.status == doctor.WARN and "not known whether knightd runs" in row.detail, row
+    assert doctor.heartbeat().detail == "knightd is down"
+
+
+def _alerts(home, body, mode=0o600):
+    home.mkdir(mode=0o700, exist_ok=True)
+    path = home / "alerts.toml"
+    path.write_text(body, encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def test_doctor_reports_the_receiver_state_and_never_the_address(home, monkeypatch):
+    """The receiver row reads alerts.toml through deadman.load: ok when the switch is on, and a warning naming why it
+    is off otherwise, with no receiver set among them; no detail holds the receiver's host or path, and no sender is
+    made."""
+    from knight import deadman
+
+    monkeypatch.setattr(deadman, "https_sender", lambda *a, **k: pytest.fail("doctor made a sender"))
+    row = doctor.deadman_receiver()
+    assert row.name == "dead man's switch" and row.status == doctor.WARN and row.detail.startswith(deadman.NO_RECEIVER), row
+    url = f"https://{CANARY_HOST}/{CANARY_PATH}"
+    rows = []
+    path = _alerts(home, f'[deadman]\nurl = "{url}"\nend_url = "{url}/end"\n')
+    rows.append(doctor.deadman_receiver())
+    assert rows[-1].status == doctor.OK and rows[-1].detail.startswith(deadman.ON + ":"), rows[-1]
+    path.chmod(0o644)
+    rows.append(doctor.deadman_receiver())
+    assert rows[-1].status == doctor.WARN and "make it owner-only" in rows[-1].detail, rows[-1]
+    _alerts(home, f'[deadman]\nurl = "http://{CANARY_HOST}/{CANARY_PATH}"\n')
+    rows.append(doctor.deadman_receiver())
+    assert rows[-1].status == doctor.WARN and "is not an https address" in rows[-1].detail, rows[-1]
+    _alerts(home, f'[deadman]\nurl = "{url}"\nsecret = "{CANARY_PATH}"\n')
+    rows.append(doctor.deadman_receiver())
+    assert rows[-1].status == doctor.WARN, rows[-1]
+    for row in rows:
+        assert CANARY_HOST not in row.detail and CANARY_PATH not in row.detail, row
+
+
+def test_doctor_makes_no_network_call_and_writes_nothing(home, monkeypatch):
+    """The three rows open no socket, run no command and send nothing, and leave every part of the Knight home as it
+    was, with a running knightd's fresh heartbeat, an event log and a receiver set; with no event log they make none."""
+    import socket
+    import urllib.request
+
+    from knight import deadman, eventlog, intake, knightd, observe, paths
+
+    tried = []
+
+    def refused(*args, **kwargs):
+        tried.append(args)
+        raise AssertionError(f"doctor reached out: {args!r}")
+
+    for name in ("connect", "connect_ex", "sendto"):
+        monkeypatch.setattr(socket.socket, name, refused)
+    monkeypatch.setattr(socket, "create_connection", refused)
+    monkeypatch.setattr(urllib.request, "urlopen", refused)
+    monkeypatch.setattr(deadman, "https_sender", refused)
+    monkeypatch.setattr(doctor, "_run", refused)
+    monkeypatch.setattr(doctor.subprocess, "run", refused)
+
+    def rows():
+        return [doctor.event_log(), doctor.heartbeat(), doctor.deadman_receiver()]
+
+    assert [r.status for r in rows()] == [doctor.OK, doctor.OK, doctor.WARN]
+    assert not home.exists()
+    _alerts(home, f'[deadman]\nurl = "https://{CANARY_HOST}/{CANARY_PATH}"\n')
+    assert eventlog.emit("heartbeat") and eventlog.emit("run_started", engagement=DOCTOR_ENG, calls=1)
+    me = os.getpid()
+    monkeypatch.setattr(intake.Client, "holder", lambda self: me)
+    record = {"v": 1, "pid": me, "started": knightd.process_started(me), "time": observe.clock()}
+    paths.replace_volatile(paths.private_dir(home / "run") / observe.HEARTBEAT_FILE, json.dumps(record).encode("ascii"))
+    before = _tree(home)
+
+    def no_write(*args, **kwargs):
+        tried.append(args)
+        raise AssertionError(f"doctor wrote: {args!r}")
+
+    with monkeypatch.context() as m:
+        for name in ("write_private", "replace_private", "replace_volatile", "private_dir"):
+            m.setattr(paths, name, no_write)
+        m.setattr(eventlog, "emit", no_write)
+        assert [r.status for r in rows()] == [doctor.OK, doctor.OK, doctor.OK]
+    assert not tried
+    assert _tree(home) == before
+    shutil.rmtree(home / eventlog.FOLDER)
+    assert rows()[0].status == doctor.OK and not (home / eventlog.FOLDER).exists()
