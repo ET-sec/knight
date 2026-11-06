@@ -55,12 +55,18 @@ CAPS = re.compile(r"[A-Z][A-Z0-9]*s?")
 # word with a digit in it (SHA256, ES9) is an id too.
 CODE_BEFORE = frozenset("./$`@#-")
 CODE_AFTER = re.compile(r"\.\w|-\d|[/=(\[]")
-# Inline code is kept as this mark, so a name right after it or after a Python file, as `opa.py` VERSION, is code.
+# Inline code is kept as this mark, so a name right after it or after a Python file, as `opa.py` VERSION, is code:
+# the text before the name ends with one of NAMED_AFTER. A line break after the space counts too, as it did when this
+# was a search for `(?:\.py|\x00) $`, whose `$` also matches before a final line break. The check reads only the end
+# of the text, where that search read the whole text before every word.
 CODE_MARK = "\x00"
-NAMED_IN = re.compile(rf"(?:\.py|{CODE_MARK}) $")
+NAMED_AFTER = (".py ", f"{CODE_MARK} ", ".py \n", f"{CODE_MARK} \n")
 PAREN = re.compile(r"\(([^()]*)\)")
 ABBREVIATION = re.compile(r"[A-Z][\w&-]*")
-TOKEN_FIRST = re.compile(r"\b([A-Z][A-Z0-9]*[A-Z][A-Z0-9]*)s?\s+\(\s*([A-Za-z])")
+# A word of capitals and digits that starts with a capital and holds a second one. The second capital is the first
+# one after the leading digits, and every repeat is possessive, so a long run of capitals is read once; the form
+# `[A-Z][A-Z0-9]*[A-Z][A-Z0-9]*` tried every split of the run, which took time in the square of its length.
+TOKEN_FIRST = re.compile(r"\b([A-Z][0-9]*+[A-Z][A-Z0-9]*+)s?\s+\(\s*([A-Za-z])")
 # Words before "(" that can spell its acronym out stop at the end of a sentence, a clause, a table cell or a paragraph.
 CLAUSE_END = re.compile(r"[.!?;|](?:\s|$)|\(|\n\s*\n")
 FENCE = re.compile(r"^\s*(```|~~~)")
@@ -84,8 +90,8 @@ def tokens(text: str) -> Iterator[tuple[int, str]]:
         base = _base(word)
         if not CAPS.fullmatch(word) or len(base) < 2 or any(c.isdigit() for c in word):
             continue
-        if m.start() and text[m.start() - 1] in CODE_BEFORE or CODE_AFTER.match(text, m.end()) or NAMED_IN.search(
-                text, 0, m.start()):
+        if m.start() and text[m.start() - 1] in CODE_BEFORE or CODE_AFTER.match(text, m.end()) or text.endswith(
+                NAMED_AFTER, 0, m.start()):
             continue
         yield m.start(), base
 

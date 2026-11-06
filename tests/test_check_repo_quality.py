@@ -20,9 +20,13 @@ acronym a branch adds that nothing spells out.
 
 import argparse
 import importlib.util
+import math
 import os
+import random
+import re
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 
@@ -629,3 +633,69 @@ def test_the_since_mode_counts_lines_as_git_does_with_a_lone_carriage_return(tmp
     res = _since(root, "base")
     assert [line.split(" is ")[0] for line in res.stdout.splitlines()] == [
         "error: docs/cr.md:2: XQZ", "acronyms: 1 errors, 0 warnings"], res.stdout + res.stderr
+
+
+# The scan of the words spelled out backtracked over every split of a run of capitals, and the
+# check for a name after inline code or a Python file read the line from its start for every word, so each took time
+# that grew with the square of the input: 16,000 capitals took 2.2 s, and 16,000 two-letter words on one line 1.6 s.
+# Each test compares the fastest of a few timed turns at n and at 2n, taken in turns so load slows both alike. A
+# linear scan doubles, a quadratic one quadruples, so the bound of 3 sits between them with no wall clock to flake on.
+def _doubling(text) -> float:
+    """How many times longer scan() takes on text(32,000) than on text(16,000)."""
+    mod = acronyms()
+    best = {16_000: math.inf, 32_000: math.inf}
+    for _ in range(7):
+        for n in best:
+            body = text(n)
+            start = time.perf_counter()
+            mod.scan("docs/x.md", body, {1}, {"AB"})
+            best[n] = min(best[n], time.perf_counter() - start)
+        if best[32_000] > 1:
+            # One turn this slow already shows the square: more turns would only take minutes.
+            break
+    return best[32_000] / best[16_000]
+
+
+def test_a_long_run_of_capitals_takes_time_in_line_with_its_length():
+    ratio = _doubling(lambda n: "A" * n + "\n")
+    assert ratio < 3, f"twice the capitals took {ratio:.1f} times as long"
+
+
+def test_a_line_of_many_short_acronyms_takes_time_in_line_with_its_length():
+    ratio = _doubling(lambda n: "AB " * n + "\n")
+    assert ratio < 3, f"twice the words took {ratio:.1f} times as long"
+
+
+# The two scans as they were before the fix above, kept here only to show the new ones give the same answer.
+OLD_TOKEN_FIRST = re.compile(r"\b([A-Z][A-Z0-9]*[A-Z][A-Z0-9]*)s?\s+\(\s*([A-Za-z])")
+OLD_NAMED_IN = re.compile(r"(?:\.py|\x00) $")
+
+
+def _old_tokens(mod, text: str) -> list[tuple[int, str]]:
+    found = []
+    for m in mod.WORD.finditer(text):
+        word = m.group(0)
+        base = mod._base(word)
+        if not mod.CAPS.fullmatch(word) or len(base) < 2 or any(c.isdigit() for c in word):
+            continue
+        if m.start() and text[m.start() - 1] in mod.CODE_BEFORE or mod.CODE_AFTER.match(text, m.end()) or (
+                OLD_NAMED_IN.search(text, 0, m.start())):
+            continue
+        found.append((m.start(), base))
+    return found
+
+
+def test_the_linear_scans_find_what_the_old_ones_found():
+    mod = acronyms()
+    pieces = ["A", "B", "Z", "1", "s", "x", "W", " ", " ", "(", ")", "\n", "\x00", ".py", "-", "`", "/", "e"]
+    rng = random.Random(158)
+    samples = [rng.choices(pieces, k=rng.randint(1, 24)) for _ in range(20_000)]
+    # Cases the random samples could miss: a single capital before the parentheses of a real acronym, and a name after
+    # a Python file name or inline code with a line break after the space.
+    samples += [["A (BC (Big Cat"], ["x.py \nRDAP"], ["\x00 \nRDAP"], ["x.py RDAP"], ["x.py  RDAP"], ["DNSs (Domain"]]
+    for sample in samples:
+        text = "".join(sample)
+        old = [(m.span(), m.groups()) for m in OLD_TOKEN_FIRST.finditer(text)]
+        assert [(m.span(), m.groups()) for m in mod.TOKEN_FIRST.finditer(text)] == old, repr(text)
+        assert list(mod.tokens(text)) == _old_tokens(mod, text), repr(text)
+    assert mod.explained("A (BC (Big Cat") == {"BC": 3}
