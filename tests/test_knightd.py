@@ -1041,3 +1041,42 @@ def test_a_chain_still_behind_when_knightd_exits_is_exported_by_the_next_knightd
             daemon.export(now)
     assert [json.loads(line)["data"]["seq"] for line in log.read_bytes().splitlines()] == list(range(2500))
     assert not daemon.to_export
+
+
+# --- the queue's file ---------------------------------------------------------------
+
+
+def test_a_pass_exports_a_bounded_number_of_lines_however_many_engagements_are_behind(monkeypatch):
+    """Failed before its change: the bound was per engagement, so a knightd that started with 30 chains behind wrote
+    30 times EXPORT_LINES lines in one pass of its loop before the dead man's switch was ticked. A pass now takes no
+    further engagement once it has exported EXPORT_LINES lines, so it writes fewer than twice that, and the next pass
+    starts at the first engagement this one did not reach, so every one is taken up in turn and none waits on the rest."""
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(eventlog, "EXPORT_LINES", 10)
+    names = [f"eng-{index:02d}" for index in range(30)]
+    for name in names:
+        _long_chain(name, 25)
+        # An older knightd exported the first part of each chain and left the rest.
+        assert eventlog.export_chain(name) == (10, 0, True)
+    folder = paths.home() / "events" / "engagements"
+
+    def mirrored() -> dict[str, int]:
+        return {name: len((folder / name / "audit.jsonl").read_bytes().splitlines()) for name in names}
+
+    passes: list[int] = []
+    reached: list[set[str]] = []
+    with kf.running() as daemon:
+        assert daemon.to_export == set(names)
+        before = mirrored()
+        for index in range(100):
+            daemon.unfinished = []
+            daemon.export(100.0 + index * knightd.EXPORT_SECONDS)
+            after = mirrored()
+            passes.append(sum(after.values()) - sum(before.values()))
+            reached.append({name for name in names if after[name] > before[name]})
+            before = after
+    assert max(passes) < 2 * 10, passes
+    # The first 30 passes reach every engagement once, in order, each taking it up where the last pass stopped.
+    assert [sorted(found) for found in reached[:30]] == [[name] for name in names]
+    assert mirrored() == dict.fromkeys(names, 25)
+    assert sum(passes) == 30 * 15 and not daemon.to_export

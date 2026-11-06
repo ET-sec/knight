@@ -85,7 +85,9 @@ What this module holds:
 - The audit export (`Daemon.export`): every `EXPORT_SECONDS` at the least, each poll exports the new entries of the
   audit chains of the engagements it read with unfinished rows to their mirror files, as `chain_entry` events
   (eventlog.export_chain), a bounded part of each chain per pass, so a long one is exported over several passes and
-  never holds the loop. A start takes up each chain a knightd before it left behind (eventlog.behind). It reads
+  never holds the loop. A pass takes up no further engagement once it has exported `eventlog.EXPORT_LINES` lines,
+  so with many chains behind it still writes fewer than twice that, and the next pass starts at the first engagement
+  it did not reach. A start takes up each chain a knightd before it left behind (eventlog.behind). It reads
   each chain without its lock and never writes one.
 - The environment a knightd is started with (`clean_env`): built from nothing in the caller's environment, so a
   variable an agent planted there never reaches it (decision B10). Its PATH is the fixed `SAFE_PATH` and the folder
@@ -368,6 +370,8 @@ class Daemon:
         # When by time.monotonic the loop last exported the chains, None before; and the engagements read since.
         self.exported_at: float | None = None
         self.to_export: set[str] = set()
+        # Where the next export pass starts in the sorted engagements, when the last one stopped short of them all.
+        self.export_from: str | None = None
 
     @property
     def holds(self) -> control.Holds:
@@ -412,8 +416,24 @@ class Daemon:
             return
         self.exported_at = now
         # A pass exports a bounded part of each chain, so an engagement whose chain has more is exported again next
-        # time, whether or not it still has unfinished rows.
-        behind = {engagement for engagement in sorted(self.to_export) if eventlog.export_chain(engagement).more}
+        # time, whether or not it still has unfinished rows. It takes no further engagement once it has exported
+        # EXPORT_LINES lines, so however many are behind it writes fewer than twice that; the next pass starts at the
+        # first one it did not reach, so each is taken up in turn.
+        names = sorted(self.to_export)
+        if self.export_from is not None:
+            names = [name for name in names if name >= self.export_from] + [name for name in names if name < self.export_from]
+        self.export_from = None
+        behind: set[str] = set()
+        spent = 0
+        for index, engagement in enumerate(names):
+            if spent >= eventlog.EXPORT_LINES:
+                self.export_from = engagement
+                behind.update(names[index:])
+                break
+            found = eventlog.export_chain(engagement)
+            spent += found.exported + found.skipped
+            if found.more:
+                behind.add(engagement)
         self.to_export = set(self.unfinished) | behind
 
     def beat(self, healthy: bool, now: float) -> None:
