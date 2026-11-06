@@ -483,4 +483,4 @@ catalog:
         egress_port: 443
         rate: {requests: 1, per_seconds: 10}
         sees: the address asked about, the operator's IP address and the operator's Censys account, through the key the broker adds
-      notes: one address's host record (services, autonomous system, country) from the Censys Platform API, asked through the call's broker, which adds the operator's personal access token; each lookup spends account credits (docs/osint.md gives 1 credit a lookup on a Free account, 100 a month), and a Free account's personal access token is the narrowest token Censys issues, since it can call host, web property and certificate lookups only
+      notes: one address's host record (services, autonomous system, country) from the Censys Platform API, asked through the call's broker, which adds the operator's personal access token; each lookup spends account credits (docs/osint.md section 4 gives the Free tier's credit figures, not rechecked since), and a Free account's personal access token can call host, web property and certificate lookups only, the narrowest token Knight recommends

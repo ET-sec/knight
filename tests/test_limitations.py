@@ -1764,8 +1764,13 @@ def test_known_gaps_names_the_event_log_limits() -> None:
     gap, effect, closed = _row_with(rows, "The in-flight record names only the waits Knight wraps")
     for name in (*observe.STAGES, *observe.LABELS):
         assert f"`{name}`" in effect, name
-    for part in ("system resolver", "without `--detach`"):
+    for part in ("system resolver", "without `--detach`", "its broker's start and its broker's close run outside any stage",
+                 "up to 15 seconds as its broker starts", "20 seconds or more as its broker closes"):
         assert part in effect, part
+    assert "GA-297 pull request 2 commit 2" in closed, closed
+    from knight import broker
+    # The close waits CLOSE_SECONDS for the broker's done, then up to KILL_SECONDS for its kill by name.
+    assert (broker.READY_SECONDS, broker.CLOSE_SECONDS + broker.KILL_SECONDS) == (15, 20)
     text = (ROOT / "LIMITATIONS.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
     for phrase in ("[docs/events.md](docs/events.md)", "`run/heartbeat.json`",
@@ -1847,10 +1852,14 @@ def test_limitations_says_what_sealed_tool_keys_leave_open() -> None:
     assert "ES9" in closed and "owner question 2" in closed, closed
     gap, effect, closed = _row_with(rows, "A brokered key sits in the broker's memory for the call")
     for phrase in ("`--ulimit core=0`", "`PR_SET_DUMPABLE`", "`--memory-swap`", "zeroes", "Python",
-                   "attach stream", "rootless Docker", "`dockerd`", "`containerd`", "shim",
-                   "three of that user's processes", "decision 0033 item 10", "Time Machine",
+                   "The docker command line Knight starts holds the key", "attach stream", "rootless Docker", "shim",
+                   "beyond Knight and the broker", "Knight's own process also holds one plaintext copy",
+                   "`AESGCM.decrypt`", "no core dump or swap cap", "decision 0033 item 10", "Time Machine",
                    "no new exclusion"):
         assert phrase in effect, phrase
+    assert "owner answer 1" in closed and "decision 0043" in closed, closed
+    adr = (ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text()
+    assert "The docker command line Knight starts holds the key as it copies it." in adr
     gap, effect, closed = _row_with(rows, "A Censys 422 Missing Organization ID is the operator's setup, never the target's")
     for phrase in ("`X-Organization-ID`", "`organization_id`", "Free account", "class `operator`", "`SETUP_STATUSES`",
                    "never counts it", "not stopped"):
@@ -1862,8 +1871,12 @@ def test_limitations_says_what_sealed_tool_keys_leave_open() -> None:
     assert not failure.counted({"status": "refused", "failure_class": failure.OPERATOR})
     tools = (ROOT / "docs" / "tools" / "osint.md").read_text()
     for phrase in ("### censys", "`knight osint key add`", "`knight osint key list`", "`knight osint key remove`",
-                   "`--key-fd`", "personal access token (PAT)", "Free account", "API Access role"):
+                   "`--key-fd`", "personal access token (PAT)", "Free account", "API Access role",
+                   "a 403 means the role is missing", "recorded as a refused query that sent nothing",
+                   "HTTP 421 (502 when Censys could not be reached or answered badly)"):
         assert phrase in tools, phrase
+    # API Access is a permission added to a user's account, never a role held alone (docs.censys.com, 2026-10-16).
+    assert "holds only the API Access role" not in tools
     osint_doc = (ROOT / "docs" / "osint.md").read_text()
     built = osint_doc.split("## 12. Slice 1 as built", 1)[1]
     assert "- **Keys.**" in built
@@ -1891,6 +1904,7 @@ def test_limitations_says_what_the_broker_leaves_open() -> None:
     gap, effect, closed = _row_with(rows, "The broker's counts are its own word")
     for phrase in ("`broker_requests`", "`broker_refused`", "undercount", "`max_requests`", "guard"):
         assert phrase in effect, phrase
+    assert "no count kept by the guard is planned" in closed, closed
     assert profile.BROKER_MAX_REQUESTS == 32
     gap, effect, closed = _row_with(rows, "The broker forwards GET with a bearer header only")
     for phrase in ("`GET`", "`Authorization: Bearer`", "query parameter", "standard input", "Shodan"):

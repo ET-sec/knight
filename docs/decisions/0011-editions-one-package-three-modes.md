@@ -22,6 +22,8 @@ On 2026-10-14 the owner revisited both points. He first asked for separate downl
 
 Enterprise adds no third implementation of the interfaces in [architecture.md section 23](../architecture.md#23-one-repo-two-modes). It deploys the team implementations with replicas and adds plug-ins at the edges. Keycloak federates to the client's provider (Okta, Microsoft Entra ID and others) over OIDC, so sign-in still passes through one interface. The test matrix stays at two implementations per interface, which answers the cost that led 0006 to refuse a third mode.
 
+Note, 2026-11-06: enterprise may take a source's API key from the client's own secrets manager, behind the same key-on-a-pipe contract the broker uses in solo and team (owner direction; see [decision 0043](0043-credential-broker.md)).
+
 **Two tracks, built at the same time.**
 
 - **Track A, core.** Solo mode on the path through M2 and M3, and the release gate. The milestone table in the roadmap stays the record for this track.
