@@ -303,10 +303,13 @@ def test_a_worker_that_dies_leaves_no_call_unanswered(monkeypatch, home):
     assert results[1].reasons == ["not run: the dispatcher stopped (OSError: disk full)"]
 
 def test_a_worker_thread_that_cannot_start_stops_the_run_and_waits_for_the_started_workers(monkeypatch):
-    # M6: the third worker thread cannot start. The two already started each hold a call that runs until the run
+    # The third worker thread cannot start. The two already started each hold a call that runs until the run
     # stops; the error reaches the caller only once both have finished, so no slot is freed under a running tool.
+    # Each call notes whether it saw the run stop, so a drain that only waited for the
+    # calls to run to their own end, at the 10 second deadline, fails.
     cond = threading.Condition()
     running = []
+    saw_stop = []
     release = threading.Event()
 
     def held_call(c, *a, **kw):
@@ -317,6 +320,7 @@ def test_a_worker_thread_that_cannot_start_stops_the_run_and_waits_for_the_start
             deadline = time.monotonic() + 10
             while kw["run_stopped"]() is None and not release.is_set() and time.monotonic() < deadline:
                 release.wait(0.01)
+            saw_stop.append(kw["run_stopped"]() is not None)
             return run.Result("refused", dict(c), reasons=["stopped"])
         finally:
             with cond:
@@ -347,6 +351,7 @@ def test_a_worker_thread_that_cannot_start_stops_the_run_and_waits_for_the_start
     finally:
         release.set()
     assert still == []
+    assert saw_stop == [True, True]
     assert len(told) == 1 and "could not start" in told[0]
 
 
