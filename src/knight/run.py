@@ -311,11 +311,12 @@ def store_evidence(engagement: str, data: bytes) -> str:
     return records.store_stream(engagement, (data[at:at + evidence.CHUNK] for at in range(0, len(data), evidence.CHUNK)))
 
 
-def check_input_members(prof: profile.Profile, values: dict[str, Any]) -> str | None:
+def check_input_members(prof: profile.Profile, values: dict[str, Any], held: dict[str, bytes] | None = None) -> str | None:
     """Why an input member does not match the hash its sha256 input pins, or None when each one does.
 
-    The tool is passed the pin in argv, and this checks the file the pin names; sending the member to the tool as an
-    input frame on stdin comes with the in-image wrapper in a later change.
+    The tool is passed the pin in argv, and this checks the file the pin names. `held`, when given, is handed each
+    member's bytes as they were checked, by input name: a wrapped call sends those bytes to its container as input
+    frames after the control header, and the in-image wrapper checks each against the pin again before the tool starts.
 
     A member lives under the Knight home at `inputs/<its pinned hex>`. It is opened without following a symlink, and
     its type and size are read from the open descriptor before any file object is made or any byte is read, so a
@@ -356,6 +357,8 @@ def check_input_members(prof: profile.Profile, values: dict[str, Any]) -> str | 
             return f"input {name}: the member inputs/{pin} grew past its {cap} byte cap while it was read"
         if hashlib.sha256(data).hexdigest() != pin:
             return f"input {name}: the member inputs/{pin} does not hash to its pinned value"
+        if held is not None:
+            held[name] = data
     return None
 
 
@@ -1337,7 +1340,17 @@ def _execute(
         return Result("dry_run", call, argv=template)
     # The input members the call pins, checked against their pinned hashes before anything is looked up, claimed or
     # started. A mismatch is Knight's own refusal: the call's inputs are the harness's, never the target's.
-    member_refusal = check_output_manifest(prof, output_cap) or check_input_members(prof, values)
+    checked: dict[str, bytes] = {}
+    member_refusal = check_output_manifest(prof, output_cap) or check_input_members(prof, values, checked)
+    # A wrapped call hands each checked member to its container as input frames, by the pin the call names; a call that
+    # is not wrapped, or whose profile declares no sha256 input, sends none. What no control header can carry, an
+    # empty member among it, is refused here as the harness's, before anything starts.
+    sent = [(name, values[name], data) for name, data in checked.items()] if prof.output_manifest is not None else []
+    if member_refusal is None and sent:
+        try:
+            wire.inputs_section([(name, pin, len(data)) for name, pin, data in sent])
+        except wire.WireError as exc:
+            member_refusal = f"the input members cannot go to the in-image wrapper: {exc}"
     # The member caps the call runs under, and what cut them when its cap leaves less than the profile declares: the
     # catalog's max_output_mb, or the harness's own cap. Reasons that name a member cap say which.
     declared = prof.output_manifest or {}
@@ -1937,7 +1950,7 @@ def _execute(
         try:
             outcome = box.run(
                 prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
-                commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}),
+                commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
             )
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
@@ -2009,6 +2022,16 @@ def _execute(
     # the call as the tool's with nothing linked. A framed tool that exited non-zero, was killed or never started under
     # docker run is classed by that exit below, and nothing of its stream is linked.
     extra["output"] = "unwrapped" if prof.output_manifest is None else "framed"
+    if capture is not None and sent and proc.returncode == wire.INPUT_REFUSED and capture.seen == 0:
+        # The wrapper found an input member that is not the one the harness checked and pinned, and wrote no frame: the
+        # tool never started. The call fails as the tool's, as a broken manifest does, and is never counted.
+        result = Result("failed", call, reasons=["the in-image wrapper refused an input member before the tool started"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
+        result.reason_code = OUTPUT_MANIFEST
+        extra["failure"] = "output_manifest"
+        if proc.stderr:
+            extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
+        result.record = write_record(result, extra)
+        return result
     if capture is not None and proc.returncode == 0:
         broke = capture.error
         if broke is None and capture.fault is not None:

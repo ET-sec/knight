@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"go/parser"
 	"go/token"
@@ -37,6 +39,33 @@ func header(path string, args []string, deadline time.Time, name string, cap uin
 	out = append(out, 1, byte(len(name)))
 	out = append(out, name...)
 	return binary.BigEndian.AppendUint64(out, cap)
+}
+
+// withInput packs a control header with one input the way src/knight/wire.py does: name, its size and the pin, the
+// SHA-256 the harness checked, then the input frames that carry body, which need not hash to the pin.
+func withInput(path string, args []string, deadline time.Time, name string, cap uint64, input string, pinned, body []byte) []byte {
+	out := []byte(control.MagicInputs)
+	out = binary.BigEndian.AppendUint64(out, uint64(deadline.UnixMilli()))
+	out = binary.BigEndian.AppendUint16(out, uint16(len(path)))
+	out = append(out, path...)
+	out = binary.BigEndian.AppendUint16(out, uint16(len(args)))
+	for _, a := range args {
+		out = binary.BigEndian.AppendUint32(out, uint32(len(a)))
+		out = append(out, a...)
+	}
+	pin := sha256.Sum256(pinned)
+	out = append(out, 1, byte(len(input)))
+	out = append(out, input...)
+	out = binary.BigEndian.AppendUint64(out, uint64(len(pinned)))
+	out = append(out, pin[:]...)
+	out = append(out, 1, byte(len(name)))
+	out = append(out, name...)
+	out = binary.BigEndian.AppendUint64(out, cap)
+	var stream bytes.Buffer
+	if err := frames.Write(&stream, []frames.Body{{Name: input, Data: body}}, 0, map[string]uint64{input: uint64(len(pinned))}); err != nil {
+		panic(err)
+	}
+	return append(out, stream.Bytes()...)
 }
 
 // prepared replaces prepare for one test, since the real one runs only on linux.
@@ -154,6 +183,74 @@ func TestAKilledToolsMemberIsDeclaredAndNeverSent(t *testing.T) {
 	var fe *frames.Error
 	if !errors.As(err, &fe) || fe.Reason != "count" {
 		t.Fatalf("want the reader's count refusal for a member never sent, got %v", err)
+	}
+}
+
+func TestAWrongInputHashIsRefusedBeforeTheToolStarts(t *testing.T) {
+	prepared(t, nil)
+	ran := filepath.Join(t.TempDir(), "ran")
+	script := "touch " + ran + "; cat"
+	// The input frames are sound in themselves: the body hashes to its own frame's SHA-256, never to the header's pin.
+	head := withInput("/bin/sh", []string{"-c", script}, time.Now().Add(time.Minute), "out", 1024, "words", []byte("good"), []byte("evil"))
+	var out, errs bytes.Buffer
+	code := run(beats(t, head), &out, &errs, nil, 5*time.Second)
+	if code != statusInputRefused || out.Len() != 0 {
+		t.Fatalf("exit %d with %d bytes of output, want %d and none", code, out.Len(), statusInputRefused)
+	}
+	if !strings.Contains(errs.String(), "input refused: pin:") || !strings.Contains(errs.String(), "words") {
+		t.Fatalf("stderr %q does not name the pin refusal", errs.String())
+	}
+	if _, err := os.Stat(ran); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the tool started: %v", err)
+	}
+	// The same refusal with a body over the pinned size never reads the body.
+	head = withInput("/bin/sh", []string{"-c", script}, time.Now().Add(time.Minute), "out", 1024, "words", []byte("good"), []byte("good and more"))
+	out.Reset()
+	errs.Reset()
+	if code := run(beats(t, head), &out, &errs, nil, 5*time.Second); code != statusInputRefused || out.Len() != 0 || !strings.Contains(errs.String(), "oversize") {
+		t.Fatalf("exit %d, %d bytes out, stderr %q, want %d, none and oversize", code, out.Len(), errs.String(), statusInputRefused)
+	}
+	if _, err := os.Stat(ran); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the tool started: %v", err)
+	}
+}
+
+func TestAVerifiedInputReachesTheToolOnStdin(t *testing.T) {
+	prepared(t, nil)
+	head := withInput("/bin/sh", []string{"-c", "cat"}, time.Now().Add(time.Minute), "out", 1024, "words", []byte("admin\nroot\n"), []byte("admin\nroot\n"))
+	var out, errs bytes.Buffer
+	if code := run(beats(t, head), &out, &errs, nil, 5*time.Second); code != 0 {
+		t.Fatalf("exit %d, stderr %q, want 0", code, errs.String())
+	}
+	var got []frames.Member
+	if _, err := frames.Read(&out, map[string]uint64{"out": 1024}, func(m frames.Member) error {
+		got = append(got, m)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || string(got[0].Data) != "admin\nroot\n" {
+		t.Fatalf("members %v, want the input the tool read on its stdin", got)
+	}
+	sum := sha256.Sum256([]byte("admin\nroot\n"))
+	if got[0].SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("member hash %s", got[0].SHA256)
+	}
+}
+
+func TestAToolWithNoInputReadsAnEmptyStdin(t *testing.T) {
+	prepared(t, nil)
+	head := header("/bin/sh", []string{"-c", "cat; echo end"}, time.Now().Add(time.Minute), "out", 1024)
+	var out, errs bytes.Buffer
+	if code := run(beats(t, head), &out, &errs, nil, 5*time.Second); code != 0 {
+		t.Fatalf("exit %d, stderr %q, want 0", code, errs.String())
+	}
+	var got []frames.Member
+	if _, err := frames.Read(&out, map[string]uint64{"out": 1024}, func(m frames.Member) error {
+		got = append(got, m)
+		return nil
+	}); err != nil || len(got) != 1 || string(got[0].Data) != "end\n" {
+		t.Fatalf("members %v, err %v, want only end: the heartbeats never reach the tool", got, err)
 	}
 }
 

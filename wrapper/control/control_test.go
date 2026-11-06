@@ -2,9 +2,12 @@ package control
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"knight/wrapper/frames"
 )
 
 // fixtures is the folder of control vectors that src/knight/wire.py writes and this package reads. The tests
@@ -38,12 +43,18 @@ func loadVectors(t *testing.T) map[string]vector {
 	return doc
 }
 
-// readStream reads a header, then every heartbeat after it, as the wrapper does, and counts the beats.
+// readStream reads a header, the input frames a header with inputs is followed by, then every heartbeat after
+// them, as the wrapper does, and counts the beats.
 func readStream(data []byte) (Header, int, error) {
 	r := bytes.NewReader(data)
 	h, err := Read(r)
 	if err != nil {
 		return Header{}, 0, err
+	}
+	if len(h.Inputs) > 0 {
+		if _, err := ReadInputs(r, h.Inputs); err != nil {
+			return Header{}, 0, err
+		}
 	}
 	beats := 0
 	err = Watch(r, func() { beats++ })
@@ -117,6 +128,9 @@ func TestEveryControlVectorReadsAsItsManifest(t *testing.T) {
 			}
 			if !slices.Equal(h.Members, v.Header.Members) {
 				t.Errorf("members %v, want %v", h.Members, v.Header.Members)
+			}
+			if !slices.Equal(h.Inputs, v.Header.Inputs) {
+				t.Errorf("inputs %v, want %v", h.Inputs, v.Header.Inputs)
 			}
 			if beats != v.Beats {
 				t.Errorf("%d heartbeats, want %d", beats, v.Beats)
@@ -272,9 +286,20 @@ func TestAReadErrorIsNotAControlError(t *testing.T) {
 
 // encode packs h the way src/knight/wire.py does, so the fuzz target can hold a clean read to its bytes.
 func encode(h Header) []byte {
-	out := join([]byte(Magic), u64(uint64(h.DeadlineMS)), u16(uint16(len(h.Path))), []byte(h.Path), u16(uint16(len(h.Args))))
+	magic := Magic
+	if len(h.Inputs) > 0 {
+		magic = MagicInputs
+	}
+	out := join([]byte(magic), u64(uint64(h.DeadlineMS)), u16(uint16(len(h.Path))), []byte(h.Path), u16(uint16(len(h.Args))))
 	for _, a := range h.Args {
 		out = join(out, u32(uint32(len(a))), []byte(a))
+	}
+	if len(h.Inputs) > 0 {
+		out = append(out, byte(len(h.Inputs)))
+		for _, in := range h.Inputs {
+			pin, _ := hex.DecodeString(in.SHA256)
+			out = join(out, []byte{byte(len(in.Name))}, []byte(in.Name), u64(in.Size), pin)
+		}
 	}
 	out = append(out, byte(len(h.Members)))
 	for _, m := range h.Members {
@@ -311,4 +336,95 @@ func FuzzRead(f *testing.F) {
 		}
 		_ = Watch(r, func() {})
 	})
+}
+
+// withInputs is a valid header with one input named "w" of size bytes pinned to pin, then its member "o".
+func withInputs(size uint64, pin [32]byte) []byte {
+	return join([]byte(MagicInputs), u64(1), u16(2), []byte("/t"), u16(0), []byte{1, 1}, []byte("w"), u64(size), pin[:], []byte{1, 1}, []byte("o"), u64(1))
+}
+
+// inputFrames is a frame stream that declares the input "w" under cap and then sends a member frame of length
+// bytes, with only the first few of them present.
+func inputFrames(cap, length uint64) []byte {
+	return join([]byte(frames.Magic), u16(1), []byte{1}, []byte("w"), u64(cap), []byte{frames.TypeMember, 1}, []byte("w"), u64(length), bytes.Repeat([]byte("a"), 300))
+}
+
+func TestAnOversizeInputIsRefusedBeforeItIsAllocated(t *testing.T) {
+	// The largest size each length field can name, so a buffer made before its check shows in the heap.
+	const runs, bound = 20, 8 << 10
+	pin := sha256.Sum256([]byte("word"))
+	cases := map[string]struct {
+		stream []byte
+		reason string
+		check  string
+	}{
+		// The header's own size field: over MaxInput, refused before any input frame is read.
+		"header": {withInputs(1<<40, pin), "inputs", "input w is 1099511627776 bytes, outside 1..67108864"},
+		// A member frame whose length is over the size the header pinned for it: the frame reader's cap check.
+		"frame": {join(withInputs(4, pin), inputFrames(4, 1<<40)), "input", "over its cap 4"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			read := func(r io.Reader) error {
+				h, err := Read(r)
+				if err != nil {
+					return err
+				}
+				_, err = ReadInputs(r, h.Inputs)
+				return err
+			}
+			cr := &counter{r: bytes.NewReader(c.stream)}
+			err := read(cr)
+			var ce *Error
+			if !errors.As(err, &ce) || ce.Reason != c.reason || !strings.Contains(err.Error(), c.check) {
+				t.Fatalf("want reason %q with %q, got %v", c.reason, c.check, err)
+			}
+			if left := len(c.stream) - cr.read; left < 300 && name == "frame" {
+				t.Errorf("the reader went on past the refused length: %d bytes left", left)
+			}
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			for range runs {
+				if read(bytes.NewReader(c.stream)) == nil {
+					t.Fatal("the size was not refused")
+				}
+			}
+			runtime.ReadMemStats(&after)
+			if grew := (after.TotalAlloc - before.TotalAlloc) / runs; grew >= bound {
+				t.Fatalf("each refused read allocated %d bytes, want under %d", grew, bound)
+			}
+		})
+	}
+}
+
+func TestAnInputIsHeldToItsPinAndReadToItsLastByte(t *testing.T) {
+	pin := sha256.Sum256([]byte("word"))
+	good := join(withInputs(4, pin), []byte(frames.Magic), u16(1), []byte{1}, []byte("w"), u64(4),
+		[]byte{frames.TypeMember, 1}, []byte("w"), u64(4), []byte("word"), pin[:], []byte{frames.TypeFinal}, u32(0), u16(1))
+	r := bytes.NewReader(append(good, Heartbeat, Heartbeat))
+	h, err := Read(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodies, err := ReadInputs(r, h.Inputs)
+	if err != nil || len(bodies) != 1 || string(bodies[0]) != "word" {
+		t.Fatalf("bodies %q, err %v, want the one input", bodies, err)
+	}
+	// The reader stops at the input frames' last byte, so the heartbeats stay for Watch.
+	if r.Len() != 2 {
+		t.Fatalf("%d bytes left after the input frames, want the 2 heartbeats", r.Len())
+	}
+	other := sha256.Sum256([]byte("evil"))
+	wrong := join(withInputs(4, pin), []byte(frames.Magic), u16(1), []byte{1}, []byte("w"), u64(4),
+		[]byte{frames.TypeMember, 1}, []byte("w"), u64(4), []byte("evil"), other[:], []byte{frames.TypeFinal}, u32(0), u16(1))
+	r = bytes.NewReader(wrong)
+	if h, err = Read(r); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ReadInputs(r, h.Inputs)
+	var ce *Error
+	if !errors.As(err, &ce) || ce.Reason != "pin" {
+		t.Fatalf("want reason pin, got %v", err)
+	}
 }

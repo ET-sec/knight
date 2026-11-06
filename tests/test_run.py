@@ -4,6 +4,7 @@ import fcntl
 import functools
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -39,7 +40,7 @@ from test_binding import read_from, set_entry
 from test_images import as_subprocess_gives
 from flushes import Flushes
 from sandbox_fixtures import probes, reports
-from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox, wire
+from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, graph, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox, wire
 from test_observe import inflight_writes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2152,9 +2153,9 @@ def _input_fds(monkeypatch):
             return False
         return True
 
-    def check(prof, values):
+    def check(prof, values, *args, **kwargs):
         try:
-            return real_check(prof, values)
+            return real_check(prof, values, *args, **kwargs)
         finally:
             left.extend(fd for fd in opened if still_open(fd))
 
@@ -2281,6 +2282,81 @@ def test_an_input_member_that_matches_its_hash_reaches_the_tool(verified, home, 
     result = run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
     assert result.status == "done", result.reasons
     assert len(fake.tools) == 1 and pin in fake.tools[0].argv
+
+
+def _input_stream(members):
+    """The input frames the harness sends after a control header that pins `members`: frames.write, unchanged."""
+    out = io.BytesIO()
+    frames.write(out, members)
+    return out.getvalue()
+
+
+def test_an_input_member_reaches_the_container_as_frames(verified, home, monkeypatch):
+    # The bytes check_input_members hashed travel after the control header as input frames, and the header pins
+    # their size and the hash the call named; the fake wrapper checks them as the real one does and hands the tool
+    # the verified bytes on its stdin.
+    fake = _hashed_nmap(monkeypatch, cap=len(WORDS))
+    pin = hashlib.sha256(WORDS).hexdigest()
+    (home / "inputs").mkdir(parents=True)
+    (home / "inputs" / pin).write_bytes(WORDS)
+    result = run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    (tool,) = fake.tools
+    assert tool.header is not None and tool.stdin is not None
+    assert tool.header.startswith(wire.MAGIC_INPUTS)
+    assert bytes([1, len("wordlist")]) + b"wordlist" + len(WORDS).to_bytes(8, "big") + bytes.fromhex(pin) in tool.header
+    sent = _input_stream([("wordlist", WORDS)])
+    assert tool.stdin.startswith(tool.header + sent)
+    assert set(tool.stdin[len(tool.header) + len(sent):]) <= set(wire.HEARTBEAT)
+    member, end = frames.read(io.BytesIO(sent), {"wordlist": len(WORDS)})
+    assert isinstance(member, frames.Member) and member.data == WORDS and member.sha256 == pin
+    assert isinstance(end, frames.End) and end.status == 0
+    assert tool.handed == WORDS
+
+
+def test_a_call_with_no_sha256_input_sends_no_input_frame(verified, home, monkeypatch):
+    # nmap declares no sha256 input: its header is the plain one and only heartbeats follow it.
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    (tool,) = fake.tools
+    assert tool.header is not None and tool.stdin is not None
+    assert tool.header.startswith(wire.MAGIC) and tool.stdin.startswith(tool.header)
+    assert set(tool.stdin[len(tool.header):]) <= set(wire.HEARTBEAT)
+    assert tool.handed is None
+
+
+def test_the_wrapper_refusing_an_input_fails_the_call_as_the_tools_and_not_counted(verified, home, monkeypatch):
+    # The harness's own check passes, and what reaches the container is other bytes than the ones the header pins: the
+    # wrapper refuses them before the tool starts, writes no frame and exits wire.INPUT_REFUSED. The call fails as the
+    # tool's, with nothing stored and nothing the graph or a run credential counts.
+    fake = _hashed_nmap(monkeypatch, cap=len(WORDS) + 8)
+    asked: list[fakebackend.Run] = []
+    fake.answers["nmap.service_scan"] = lambda r: asked.append(r) or NMAP_XML
+    pin = hashlib.sha256(WORDS).hexdigest()
+    (home / "inputs").mkdir(parents=True)
+    (home / "inputs" / pin).write_bytes(WORDS)
+    real_check = run.check_input_members
+
+    def swapped(prof, values, *args, **kwargs):
+        why = real_check(prof, values, *args, **kwargs)
+        for held in [*args, *kwargs.values()]:
+            held["wordlist"] = b"other words\n"
+        return why
+
+    monkeypatch.setattr(run, "check_input_members", swapped)
+    result = run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
+    assert result.status == "failed", result.reasons
+    assert result.exit_code == wire.INPUT_REFUSED
+    assert result.reasons == ["the in-image wrapper refused an input member before the tool started"]
+    assert result.failure_class == failure.TOOL and result.failure_class not in failure.COUNTED
+    assert _failure(result) == "output_manifest" and _failure(result) not in graph.COUNTED_FAILURES
+    assert result.evidence_sha256 is None
+    entry = records.chain("lab-001")[-1]["data"]
+    assert entry["reason_code"] == run.OUTPUT_MANIFEST
+    (tool,) = fake.tools
+    assert asked == [] and tool.handed is None
 
 
 def test_an_output_cap_over_the_ceiling_never_starts_the_tool(verified, home, monkeypatch):

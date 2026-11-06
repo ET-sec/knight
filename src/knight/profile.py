@@ -52,8 +52,9 @@ NAME = re.compile(r"[a-z0-9_-]+")
 INPUT_TYPES = {"enum", "port", "int", "port_list", "finding"}
 FINDING_ID = re.compile(r"F-[0-9a-f]{24}")  # matched in full, so a trailing newline never passes
 # A sha256 input pins the SHA-256 of an input member: the harness checks the file at inputs/<pin> under the Knight home
-# against it and passes the pin in argv (run.py). Sending the member to the tool as an input frame on stdin comes with
-# the in-image wrapper in a later change.
+# against it and passes the pin in argv (run.py). A wrapped call also sends the member it checked to its container as
+# input frames after the control header (wire.py), and the in-image wrapper checks it against the pin again before the
+# tool starts and hands it to the tool on stdin.
 INPUT_TYPES |= {"sha256"}
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")  # matched in full, so upper case or a trailing newline never passes
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")

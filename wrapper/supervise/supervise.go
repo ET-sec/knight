@@ -1,8 +1,10 @@
 // Package supervise runs the tool the control header names and holds it to its deadline and its heartbeat.
 //
-// The tool starts in a process group of its own, with stdin on /dev/null and stdout and stderr on pipes the
-// supervisor made for it, so it never holds the wrapper's stdin or stdout; Go opens every other descriptor
-// close-on-exec, so the tool inherits no other. The tool is killed at the deadline, when the heartbeat stops
+// The tool starts in a process group of its own, with stdout and stderr on pipes the supervisor made for it, and
+// stdin on /dev/null, or on a pipe of its own that carries the verified input bodies when the header has inputs,
+// so it never holds the wrapper's stdin or stdout; Go opens every other descriptor close-on-exec, so the tool
+// inherits no other. The input pipe's write end is closed once every body is written, and again once the tool's
+// first process has exited, so a tool that reads none of its input never holds the supervisor. The tool is killed at the deadline, when the heartbeat stops
 // for the loss window or the control stream ends, and when stdout passes its member's cap. A kill sends
 // SIGKILL to the group and to the tool's first process by its process id (pid), and sends both again every
 // Resend until that process has exited, so a tool that leaves its group still loses its first process. As
@@ -54,14 +56,16 @@ const (
 	statusPipe       = 125
 )
 
-// Config is one tool run: the header that names it, the control stream after its header, where the tool's
-// stderr goes, the signals to pass on and the heartbeat loss window.
+// Config is one tool run: the header that names it, the control stream after its header and its input frames,
+// where the tool's stderr goes, the signals to pass on and the heartbeat loss window. Input is what the tool reads
+// on its stdin, the input bodies control.ReadInputs verified, in the header's order; nil leaves stdin on /dev/null.
 type Config struct {
 	Header  control.Header
 	Control io.Reader
 	Stderr  io.Writer
 	Term    <-chan os.Signal
 	Window  time.Duration
+	Input   []byte
 }
 
 // Result is how the run ended. Cause is empty when the tool ended on its own, unsignalled by the supervisor,
@@ -104,12 +108,25 @@ func Run(cfg Config) Result {
 		outW.Close()
 		return Result{Status: statusPipe, Cause: "pipe"}
 	}
+	var inR, inW *os.File
+	if cfg.Input != nil {
+		if inR, inW, err = os.Pipe(); err != nil {
+			outR.Close()
+			outW.Close()
+			errR.Close()
+			errW.Close()
+			return Result{Status: statusPipe, Cause: "pipe"}
+		}
+	}
 	cmd := &exec.Cmd{
 		Path:        h.Path,
 		Args:        append([]string{h.Path}, h.Args...),
 		Stdout:      outW,
 		Stderr:      errW,
 		SysProcAttr: &syscall.SysProcAttr{Setpgid: true},
+	}
+	if inR != nil {
+		cmd.Stdin = inR
 	}
 	beats := make(chan struct{}, 1)
 	lost := make(chan struct{})
@@ -125,15 +142,27 @@ func Run(cfg Config) Result {
 	err = cmd.Start()
 	outW.Close()
 	errW.Close()
+	if inR != nil {
+		inR.Close()
+	}
 	if err != nil {
 		outR.Close()
 		errR.Close()
+		if inW != nil {
+			inW.Close()
+		}
 		if errors.Is(err, fs.ErrNotExist) {
 			return Result{Status: statusMissing, Cause: "missing"}
 		}
 		return Result{Status: statusUnrunnable, Cause: "unrunnable"}
 	}
 	leader := cmd.Process.Pid
+	if inW != nil {
+		go func() {
+			_, _ = inW.Write(cfg.Input)
+			inW.Close()
+		}()
+	}
 	over := make(chan struct{})
 	outDone := make(chan stdout, 1)
 	errDone := make(chan uint64, 1)
@@ -198,6 +227,10 @@ func Run(cfg Config) Result {
 		}
 	}
 	status := exitStatus(cmd.ProcessState)
+	if inW != nil {
+		// A tool that left its input unread holds the writer on a full pipe; closing it here ends that write.
+		inW.Close()
+	}
 
 	// Output a process still writes after the first one exited belongs to the member, so stdout gets its grace
 	// before the cleanup kill; a holder past the grace costs the member.

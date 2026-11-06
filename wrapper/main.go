@@ -1,14 +1,16 @@
 // Command wrapper is the in-image wrapper. It runs as the first process in the container of a tool whose profile
 // declares output: the nmap and naabu images carry it at /usr/local/bin/knight-wrapper, and the harness starts it
 // as the entrypoint of a wrapped call and sends the control stream on its stdin (container.control_feed). It makes
-// itself undumpable, reads the control header from stdin within the loss window, runs the tool the header names
-// under supervision (package supervise), and writes the tool's stdout to its own stdout as frames (package
+// itself undumpable, reads the control header from stdin within the loss window, and with it the input frames of a
+// header with inputs, each held to its size and its SHA-256 pin before anything starts; it runs the tool the header
+// names under supervision (package supervise), with the verified inputs on the tool's stdin, and writes the tool's stdout to its own stdout as frames (package
 // frames): a header that declares the member, the member when the tool's output was read whole and within its
 // cap, an empty member frame with the bytes read from stdout and stderr and the exit status when the tool ended on
 // its own and wrote nothing to stdout, and a final frame whose status is the wrapper's own exit code.
 //
 // Exit codes: 125 with no frame when the wrapper cannot prepare itself or the control header is refused or never
-// arrives, and 125 with a final frame when it cannot make the tool's pipes; 126 and 127 when the tool cannot run
+// arrives, and 125 with a final frame when it cannot make the tool's pipes; 123 with no frame when an input is
+// refused, its frames malformed or its body not the size or the hash the header pins, so the tool never starts; 126 and 127 when the tool cannot run
 // or is not there; 137, with the member withheld, when the deadline had passed before the tool could start or the
 // tool was killed for any cause (the deadline, a lost heartbeat or control stream, output over its cap, a
 // forwarded SIGTERM, or stdout still held after the grace); otherwise the tool's exit status, or 128 plus the
@@ -31,6 +33,10 @@ import (
 // statusRefused is the exit code for a run that never reached the tool, and the code Docker gives its own
 // failures, so the harness classes it with them.
 const statusRefused = 125
+
+// statusInputRefused is the exit code for a run whose input the wrapper refused before the tool started
+// (wire.INPUT_REFUSED). The harness fails such a call as the tool's and never counts it.
+const statusInputRefused = 123
 
 // prepare is supervise.Prepare, a variable so a test off linux can stand in for it.
 var prepare = supervise.Prepare
@@ -64,8 +70,10 @@ func serve() int {
 }
 
 type headerRead struct {
-	h   control.Header
-	err error
+	h      control.Header
+	input  []byte
+	err    error
+	inputs bool
 }
 
 // run is the wrapper, with its streams and its loss window passed in so a test can drive it.
@@ -77,23 +85,37 @@ func run(in io.Reader, out, errs io.Writer, term <-chan os.Signal, window time.D
 	got := make(chan headerRead, 1)
 	go func() {
 		h, err := control.Read(in)
-		got <- headerRead{h, err}
+		if err != nil || len(h.Inputs) == 0 {
+			got <- headerRead{h: h, err: err}
+			return
+		}
+		bodies, err := control.ReadInputs(in, h.Inputs)
+		input := make([]byte, 0)
+		for _, body := range bodies {
+			input = append(input, body...)
+		}
+		got <- headerRead{h: h, input: input, err: err, inputs: true}
 	}()
 	wait := time.NewTimer(window)
 	defer wait.Stop()
 	var h control.Header
+	var input []byte
 	select {
 	case g := <-got:
+		if g.err != nil && g.inputs {
+			fmt.Fprintf(errs, "knight-wrapper: input refused: %v\n", g.err)
+			return statusInputRefused
+		}
 		if g.err != nil {
 			fmt.Fprintf(errs, "knight-wrapper: control header refused: %v\n", g.err)
 			return statusRefused
 		}
-		h = g.h
+		h, input = g.h, g.input
 	case <-wait.C:
 		fmt.Fprintf(errs, "knight-wrapper: no control header within %v\n", window)
 		return statusRefused
 	}
-	res := supervise.Run(supervise.Config{Header: h, Control: in, Stderr: errs, Term: term, Window: window})
+	res := supervise.Run(supervise.Config{Header: h, Control: in, Stderr: errs, Term: term, Window: window, Input: input})
 	if res.Cause != "" {
 		fmt.Fprintf(errs, "knight-wrapper: the tool's output is not sent: %s\n", res.Cause)
 	}

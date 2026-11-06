@@ -1,10 +1,10 @@
 """The in-image wrapper on a real Docker daemon, seen only from the harness.
 
 Each test runs with KNIGHT_LAB_TESTS=1 and Docker, in continuous integration's (CI's) `lab` job, and never on a
-workstation by an agent. Seven of them run a wrapped call of a small test tool through the production path: container
+workstation by an agent. Eight of them run a wrapped call of a small test tool through the production path: container
 Docker.run with a `none` spec, so the call gets the hardening every call gets (a read-only root, user 65534, every
 capability dropped, no-new-privileges, no network at all, no host mount, no shared process or interprocess communication namespace) under the
-runtime its spec names, and its control stream goes through container.control_feed and daemons.bounded. The eighth
+runtime its spec names, and its control stream goes through container.control_feed and daemons.bounded. One more
 runs a scout nmap call against the bundled lab through run.execute. Two tests here are not live: one reads the
 probe's source and holds it to the attempts listed below, and one drives the probe_image fixture with Docker stubbed
 and holds it to a private home and anchor seams of its own.
@@ -58,6 +58,10 @@ it starts, which shows only that it ran.
    process 1 once the tool has exited and its stdout has reached its end (`killAndReapAll` in wrapper/supervise).
    Without that sweep the child would write through the drain grace, onto the wrapper's stderr.
 8. A wrapped nmap scan of the bundled lab records `framed`, with its one member sealed as evidence.
+9. A wrong input hash never starts the tool: the control header pins the hash of one body and the input frames after
+   it carry another, each frame sound in itself. The wrapper exits wire.INPUT_REFUSED with no frame at all, its
+   stderr names the pin, and the line the orphan mode's child writes as soon as the probe runs never comes, so the
+   probe never ran.
 
 Item 6 proves the kill(-1) the wrapper sends when it kills the tool (`signalEvery` in wrapper/supervise), and item 7
 the sweep after the tool exits. The run that shows item 7 fails with the sweep removed, its mutant proof, waits for
@@ -145,11 +149,13 @@ def probe_image(tmp_path_factory: pytest.TempPathFactory) -> str:
     return TAG
 
 
-def probe(image: str, *args: str) -> tuple[container.Outcome, Any]:
-    """One wrapped call of the probe in mode `args`, through container.Docker.run on the lanes daemon, and its output."""
+def probe(image: str, *args: str, inputs: list[tuple[str, str, bytes]] | None = None) -> tuple[container.Outcome, Any]:
+    """One wrapped call of the probe in mode `args`, through container.Docker.run on the lanes daemon, and its output.
+    `inputs`, when given, are the (name, pin, bytes) input members the call sends after its control header."""
     spec = container.Isolation(container.NONE, "probe", livelab.engagement("wrapper"), mode=container.NONE, isolation=RUNTIME)
     assert container.wrapped(PROBE_PROFILE, spec)
-    outcome = container.Docker(daemons.lanes()).run(PROBE_PROFILE, [PROBE_PROFILE.binary, *args], image, spec, timeout=TIMEOUT)
+    sent = {} if inputs is None else {"inputs": inputs}
+    outcome = container.Docker(daemons.lanes()).run(PROBE_PROFILE, [PROBE_PROFILE.binary, *args], image, spec, timeout=TIMEOUT, **sent)
     assert outcome.proc is not None, (outcome.stopped, RUNTIME)
     return outcome, outcome.proc
 
@@ -298,6 +304,20 @@ def test_a_child_the_tool_leaves_behind_is_gone_by_the_final_frame(probe_image: 
     assert b"escaped\n" in proc.stderr, (proc.stderr[-2000:], RUNTIME)
     assert b"survived" not in proc.stderr, (proc.stderr[-2000:], RUNTIME)
     assert outcome.seconds is not None and outcome.seconds < DEADLINE, (outcome.seconds, RUNTIME)
+
+
+@live
+def test_a_wrong_input_hash_never_starts_the_tool_in_a_real_container(probe_image: str) -> None:
+    # The header pins the hash of one body and the input frames carry another, each frame sound in itself (item 9).
+    pinned = hashlib.sha256(b"the words the harness checked").hexdigest()
+    outcome, proc = probe(probe_image, "orphan", inputs=[("words", pinned, b"other words")])
+    assert proc.returncode == wire.INPUT_REFUSED, (proc.returncode, proc.stderr[-2000:], RUNTIME)
+    # No frame at all: the wrapper refused before the tool started, so it never wrote a final frame.
+    assert proc.stdout == b"", (proc.stdout[-200:], RUNTIME)
+    assert b"knight-wrapper: input refused: pin: " in proc.stderr, (proc.stderr[-2000:], RUNTIME)
+    # The orphan mode's child writes escaped as soon as the probe runs; nothing did.
+    assert b"escaped" not in proc.stderr, (proc.stderr[-2000:], RUNTIME)
+    assert outcome.seconds is not None and outcome.seconds < wire.LOSS_WINDOW_SECONDS, (outcome.seconds, RUNTIME)
 
 
 @live

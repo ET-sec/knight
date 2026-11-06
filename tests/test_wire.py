@@ -1,11 +1,13 @@
 """The control header the harness writes is the one the in-image wrapper reads, byte for byte.
 
 tests/fixtures/wrapper/ and its manifest.json are the control format's one source. Each vector there is either
-a header the wrapper accepts, with its fields and the heartbeats after it, or a refusal with one reason code
-and the check the Go reader gives (wrapper/control/control_test.go reads the same files). This module holds
+a header the wrapper accepts, with its fields, the input bodies a header with inputs is followed by and the
+heartbeats after it, or a refusal with one reason code and the check the Go reader gives
+(wrapper/control/control_test.go reads the same files). This module holds
 src/knight/wire.py to them: it writes every accepted vector's bytes exactly, and it refuses the fields of every
 refused vector a writer could be handed, for the same reason the wrapper would. A vector whose fault is in the
-bytes alone (a bad magic, a cut stream, a byte that is not a heartbeat) has no fields; the Go test reads it.
+bytes alone (a bad magic, a cut stream, a byte that is not a heartbeat, input frames that break the frame format
+or a body that is not its pin) has no fields; the Go test reads it.
 The constants each side names are compared here, so the two sides cannot drift apart.
 """
 
@@ -18,13 +20,16 @@ from typing import Any
 
 import pytest
 
-from knight import container, frames, wire
+from knight import container, frames, run, wire
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests" / "fixtures" / "wrapper"
 CONTROL_GO = REPO / "wrapper" / "control" / "control.go"
-# Reasons only a reader of the bytes can give: the writer never produces a bad magic, a cut stream or a bad heartbeat.
-BYTE_REASONS = {"header", "truncated", "heartbeat"}
+MAIN_GO = REPO / "wrapper" / "main.go"
+# Reasons only a reader of the bytes can give: the writer never produces a bad magic, a cut stream or a bad heartbeat,
+# and the wrapper's checks of the input frames and their pins hold the bytes after the header, which the header writer
+# never sees.
+BYTE_REASONS = {"header", "truncated", "heartbeat", "input", "pin"}
 
 
 def _manifest() -> dict[str, dict[str, Any]]:
@@ -34,7 +39,8 @@ def _manifest() -> dict[str, dict[str, Any]]:
 
 def _write(fields: dict[str, Any]) -> bytes:
     members = [(m["name"], m["cap"]) for m in fields["members"]]
-    return wire.header(fields["path"], fields["args"], fields["deadline_ms"], members)
+    inputs = [(i["name"], i["sha256"], i["size"]) for i in fields.get("inputs", [])]
+    return wire.header(fields["path"], fields["args"], fields["deadline_ms"], members, inputs)
 
 
 def _go_constants() -> dict[str, int]:
@@ -51,7 +57,9 @@ def test_the_control_header_round_trips_every_vector(name: str) -> None:
     vector = _manifest()[name]
     data = (FIXTURES / name).read_bytes()
     if "reason" not in vector:
-        assert _write(vector["header"]) + wire.HEARTBEAT * vector["beats"] == data
+        bodies = [(name, body.encode("ascii")) for name, body in vector.get("bodies", [])]
+        sent = wire.input_frames(bodies) if bodies else b""
+        assert _write(vector["header"]) + sent + wire.HEARTBEAT * vector["beats"] == data
         return
     assert vector["reason"] in wire.REASONS
     if "fields" not in vector:
@@ -79,6 +87,13 @@ GOOD: dict[str, Any] = {"path": "/t", "args": [], "deadline_ms": 1, "members": [
     ({"deadline_ms": -1}, "deadline"),
     ({"members": [{"name": "é", "cap": 1}]}, "name"),
     ({"members": [{"name": "o", "cap": True}]}, "cap"),
+    ({"inputs": [{"name": f"w{n}", "size": 1, "sha256": "0" * 64} for n in range(wire.MAX_INPUTS + 1)]}, "inputs"),
+    ({"inputs": [{"name": "W", "size": 1, "sha256": "0" * 64}]}, "inputs"),
+    ({"inputs": [{"name": "w", "size": wire.MAX_INPUT + 1, "sha256": "0" * 64}]}, "inputs"),
+    ({"inputs": [{"name": "w", "size": wire.MAX_INPUT, "sha256": "0" * 64}, {"name": "x", "size": 1, "sha256": "0" * 64}]}, "inputs"),
+    ({"inputs": [{"name": "w", "size": True, "sha256": "0" * 64}]}, "inputs"),
+    ({"inputs": [{"name": "w", "size": 1, "sha256": "A" * 64}]}, "inputs"),
+    ({"inputs": [{"name": "w", "size": 1, "sha256": "0" * 63}]}, "inputs"),
 ])
 def test_the_writer_refuses_what_the_wrapper_would_refuse(change: dict[str, Any], reason: str) -> None:
     with pytest.raises(wire.WireError) as refused:
@@ -90,6 +105,13 @@ def test_the_writer_takes_the_largest_header_the_wrapper_reads() -> None:
     fields = GOOD | {"path": "/" + "a" * (wire.MAX_PATH - 1), "args": ["a" * wire.MAX_ARG] + [""] * (wire.MAX_ARGS - 1),
                      "deadline_ms": wire.MAX_DEADLINE_MS, "members": [{"name": "n" * frames.MAX_NAME, "cap": wire.MAX_CAP}]}
     assert _write(fields).startswith(wire.MAGIC)
+    inputs = [{"name": f"w{n}", "size": wire.MAX_INPUT // wire.MAX_INPUTS, "sha256": "0" * 64} for n in range(wire.MAX_INPUTS)]
+    assert _write(fields | {"inputs": inputs}).startswith(wire.MAGIC_INPUTS)
+
+
+def test_a_header_with_no_inputs_is_the_header_it_was_before_inputs() -> None:
+    assert _write(GOOD) == _write(GOOD | {"inputs": []})
+    assert _write(GOOD).startswith(wire.MAGIC)
 
 
 def test_the_heartbeat_interval_is_under_half_the_loss_window() -> None:
@@ -106,11 +128,20 @@ def test_the_go_constants_are_the_python_ones() -> None:
     assert go["MaxArg"] == wire.MAX_ARG
     assert go["Members"] == wire.MEMBERS
     assert go["MaxCap"] == wire.MAX_CAP
+    assert go["MaxInputs"] == wire.MAX_INPUTS
+    assert go["MaxInput"] == wire.MAX_INPUT
     assert go["Heartbeat"] == wire.HEARTBEAT[0]
     reasons = re.search(r"^var Reasons = \[\]string\{(.*?)^\}", CONTROL_GO.read_text(encoding="utf-8"), re.MULTILINE | re.DOTALL)
     assert reasons is not None
     assert tuple(re.findall(r'"([a-z]+)"', reasons.group(1))) == wire.REASONS
     assert re.search(r'^\tMagic\s+= "' + wire.MAGIC.decode("ascii") + '"$', CONTROL_GO.read_text(encoding="utf-8"), re.MULTILINE)
+    assert re.search(r'^\tMagicInputs\s+= "' + wire.MAGIC_INPUTS.decode("ascii") + '"$', CONTROL_GO.read_text(encoding="utf-8"), re.MULTILINE)
+    assert re.search(rf"^const statusInputRefused = {wire.INPUT_REFUSED}$", MAIN_GO.read_text(encoding="utf-8"), re.MULTILINE)
+
+
+def test_the_input_refusal_is_no_exit_docker_or_a_kill_gives() -> None:
+    # The harness reads the code as the wrapper's own refusal of an input only because docker run and a kill never give it.
+    assert wire.INPUT_REFUSED not in (*run.DOCKER_EXITS, 137)
 
 
 def test_the_largest_member_cap_is_the_call_output_cap() -> None:

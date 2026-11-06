@@ -104,7 +104,7 @@ import secrets
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import IO, Any, Protocol
@@ -427,6 +427,7 @@ class Backend(Protocol):
         step: Callable[[float], float] | None = None,
         broker: brokers.Launch | None = None,
         consume: daemons.Consumer | None = None,
+        inputs: Sequence[tuple[str, str, bytes]] = (),
     ) -> Outcome:
         """Run one tool container under `isolation`, behind a guard of its own, or with no network for a `none` spec.
 
@@ -468,6 +469,10 @@ class Backend(Protocol):
         stand does. A launch on a `none` or `resolve` spec is refused with everything else check_isolation refuses,
         and the launch's key is zeroed on every path, a refused or stopped call's included. A call handed no broker
         runs exactly as it did before brokers existed.
+
+        `inputs`, each a sha256 input member's name, the pin the harness checked it against and its bytes
+        (run.check_input_members), go to a wrapped call's container as input frames after its control header, and the
+        wrapper checks each against its pin again before the tool starts; a call that is not wrapped sends none.
         """
         ...
 
@@ -548,8 +553,12 @@ def member_caps(manifest: dict[str, int], keep: int) -> dict[str, int]:
     return {name: min(cap, keep - frames.largest_stream({name: 0}))}
 
 
-def control_header(prof: profile.Profile, argv: list[str], timeout: int, now: Callable[[], float] = time.time, *, keep: int | None = None) -> bytes:
-    """The control header for a wrapped call (wire.py): the tool's path, its arguments, the deadline and its member.
+def control_header(
+    prof: profile.Profile, argv: list[str], timeout: int, now: Callable[[], float] = time.time, *, keep: int | None = None,
+    inputs: Sequence[tuple[str, str, bytes]] = (),
+) -> bytes:
+    """The control header for a wrapped call (wire.py): the tool's path, its arguments, the deadline, each input's name,
+    size and pin when `inputs` names any, and its member.
 
     The deadline is WRAPPER_GRACE_SECONDS past the harness's own timeout on this host's clock. The call is classed as
     Knight's timeout once daemons.bounded's timeout fires, whatever the container does after, so it reads as the
@@ -560,14 +569,17 @@ def control_header(prof: profile.Profile, argv: list[str], timeout: int, now: Ca
     MAX_OUTPUT when no cap is given, so the wrapper kills a tool past it before the container's own cap is reached.
     """
     manifest = member_caps(prof.output_manifest or {}, MAX_OUTPUT if keep is None else keep)
-    return wire.header(prof.binary, argv[1:], int((now() + timeout + WRAPPER_GRACE_SECONDS) * 1000), list(manifest.items()))
+    deadline_ms = int((now() + timeout + WRAPPER_GRACE_SECONDS) * 1000)
+    pins = [(name, pin, len(data)) for name, pin, data in inputs]
+    return wire.header(prof.binary, argv[1:], deadline_ms, list(manifest.items()), pins)
 
 
-def control_feed(header: bytes) -> daemons.Feed:
-    """A stdin feed for daemons.bounded: `header`, then a heartbeat each wire.INTERVAL_SECONDS until the process ends."""
+def control_feed(header: bytes, inputs: bytes = b"") -> daemons.Feed:
+    """A stdin feed for daemons.bounded: `header`, then `inputs`, the input frames of a header that names inputs
+    (wire.input_frames), then a heartbeat each wire.INTERVAL_SECONDS until the process ends."""
 
     def feed(pipe: IO[bytes], ended: threading.Event) -> None:
-        pipe.write(header)
+        pipe.write(header + inputs)
         pipe.flush()
         while not ended.wait(wire.INTERVAL_SECONDS):
             pipe.write(wire.HEARTBEAT)
@@ -895,6 +907,7 @@ class Docker:
         step: Callable[[float], float] | None = None,
         broker: brokers.Launch | None = None,
         consume: daemons.Consumer | None = None,
+        inputs: Sequence[tuple[str, str, bytes]] = (),
     ) -> Outcome:
         try:
             return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume)
@@ -991,7 +1004,13 @@ class Docker:
                 )
                 # Built from the timeout as cut above, so the wrapper's deadline is past the kill this call waits for.
                 keep = isolation.max_output or MAX_OUTPUT
-                feed = control_feed(control_header(prof, argv, timeout, keep=keep)) if wrap else None
+                feed = (
+                    control_feed(
+                        control_header(prof, argv, timeout, keep=keep, inputs=inputs),
+                        wire.input_frames([(member, data) for member, _, data in inputs]) if inputs else b"",
+                    )
+                    if wrap else None
+                )
                 started = time.monotonic()
                 try:
                     # A call bound to this thread (observe.bind, knightd's pump) is named with its docker run in flight, in

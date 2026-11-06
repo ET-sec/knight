@@ -52,7 +52,12 @@ frames a scripted tool's stdout and exit code as the wrapper does (`wrapper_outp
 and passes an answer already built with `framed` through unchanged. With
 `heartbeat_lost` true for a run, the wrapper stops reading after the header, as
 one that heard no heartbeat, and the tool is killed: exit 137, its member
-withheld, and a ("heartbeat_lost", name) event.
+withheld, and a ("heartbeat_lost", name) event. A call that sends input members
+(`Run.inputs`) feeds them as input frames after the header; the fake wrapper
+waits for them, holds each to the size and the pin its header gives it as
+wrapper/control does, and refuses a mismatch as the wrapper does, exit
+wire.INPUT_REFUSED with no frame and the tool never answered. Otherwise the
+bodies it verified are what the tool reads on its stdin (`Run.handed`).
 """
 
 from __future__ import annotations
@@ -69,7 +74,7 @@ import struct
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -77,7 +82,7 @@ from typing import Any
 import pytest
 
 from knight import broker as kbroker
-from knight import container, daemons, frames, guard, images, lab, paths, profile, supply
+from knight import container, daemons, frames, guard, images, lab, paths, profile, supply, wire
 
 REAL_WHICH = shutil.which
 
@@ -119,6 +124,10 @@ class Run:
     broker_spec: kbroker.Spec | None = None
     broker_key: bytes | None = None
     broker_image: str | None = None
+    # The input members the call sent (name, pin, bytes), and what the fake wrapper handed the tool on its stdin once
+    # each was held to its pin: None when the tool was handed none.
+    inputs: list[tuple[str, str, bytes]] = field(default_factory=list)
+    handed: bytes | None = None
 
     @property
     def profile_id(self) -> str:
@@ -207,6 +216,53 @@ def header_caps(header: bytes, manifest: dict[str, int]) -> dict[str, int]:
     return {name: int.from_bytes(header[-8:], "big")}
 
 
+def header_inputs(header: bytes) -> list[tuple[str, int, str]]:
+    """The (name, size, SHA-256 hex) of each input a control header names, read as wrapper/control reads them; none for a
+    header with no input section."""
+    if not header.startswith(wire.MAGIC_INPUTS):
+        return []
+    at = 4 + 8
+    (path,) = struct.unpack_from(">H", header, at)
+    at += 2 + path
+    (count,) = struct.unpack_from(">H", header, at)
+    at += 2
+    for _ in range(count):
+        (length,) = struct.unpack_from(">I", header, at)
+        at += 4 + length
+    found = []
+    count, at = header[at], at + 1
+    for _ in range(count):
+        length = header[at]
+        name = header[at + 1:at + 1 + length].decode("ascii")
+        at += 1 + length
+        (size,) = struct.unpack_from(">Q", header, at)
+        found.append((name, size, header[at + 8:at + 40].hex()))
+        at += 40
+    return found
+
+
+def wrapper_inputs(header: bytes, sent: bytes) -> bytes | str:
+    """What the wrapper hands the tool on its stdin from the input frames `sent` after `header`: each body, in the
+    header's order, once each is its size and hashes to its pin (control.ReadInputs); or why it refuses them."""
+    pins = header_inputs(header)
+    bodies: dict[str, bytes] = {}
+    try:
+        for item in frames.read(io.BytesIO(sent), {name: size for name, size, _ in pins}):
+            if isinstance(item, frames.Member):
+                bodies[item.name] = item.data
+            elif item.status != 0:
+                return f"input: the input frames end with status {item.status}, not 0"
+    except frames.FrameError as exc:
+        return f"input: {exc}"
+    for name, size, pin in pins:
+        body = bodies.get(name, b"")
+        if len(body) != size:
+            return f"pin: input {name} is {len(body)} bytes, the header pins {size}"
+        if hashlib.sha256(body).hexdigest() != pin:
+            return f"pin: input {name} does not hash to the SHA-256 the header pins"
+    return b"".join(bodies[name] for name, _, _ in pins)
+
+
 def wrapper_output(manifest: dict[str, int], code: int, out: bytes, err: bytes) -> tuple[int, bytes]:
     """The exit code and stdout of a wrapped call whose tool exited `code` having written `out` and `err` (wrapper/main.go).
 
@@ -269,12 +325,13 @@ def docker_reply(cmd: list[str], built: list[tuple[profile.Profile, list[str], b
 class Stdin:
     """A wrapped container's stdin: the harness's feed writes it from its thread, and the fake wrapper reads it.
 
+    `inputs`, the input frames of a header that names inputs, follow the header as container.control_feed sends them.
     `upto`, when set, is how many bytes the wrapper reads before it stops listening and closes its end, so the
     feed's next write meets a closed pipe. `arrived` waits on a condition until a count of bytes has come, so a test
     never times the feed with a sleep.
     """
 
-    def __init__(self, header: bytes, upto: int | None = None) -> None:
+    def __init__(self, header: bytes, upto: int | None = None, inputs: bytes = b"") -> None:
         r, w = os.pipe()
         self._read = os.fdopen(r, "rb", buffering=0)
         self.ended = threading.Event()
@@ -282,7 +339,7 @@ class Stdin:
         self.upto = upto
         self._grew = threading.Condition()
         self._done = False
-        self.feeder = threading.Thread(target=daemons._fed, args=(container.control_feed(header), os.fdopen(w, "wb"), self.ended), daemon=True)
+        self.feeder = threading.Thread(target=daemons._fed, args=(container.control_feed(header, inputs), os.fdopen(w, "wb"), self.ended), daemon=True)
         self._reader = threading.Thread(target=self._drain, daemon=True)
         self.feeder.start()
         self._reader.start()
@@ -465,6 +522,7 @@ class FakeBackend:
         step: Callable[[float], float] | None = None,
         broker: kbroker.Launch | None = None,
         consume: daemons.Consumer | None = None,
+        inputs: Sequence[tuple[str, str, bytes]] = (),
     ) -> container.Outcome:
         try:
             return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume)
@@ -494,7 +552,7 @@ class FakeBackend:
         # fake daemon either.
         container.check_isolation(isolation, broker=launch)
         container.check_runtime(isolation, self.identity)
-        run = Run(prof, list(argv), image, isolation, name or f"knight-{secrets.token_hex(6)}", prof.timeout_seconds if timeout is None else timeout)
+        run = Run(prof, list(argv), image, isolation, name or f"knight-{secrets.token_hex(6)}", prof.timeout_seconds if timeout is None else timeout, inputs=list(inputs))
         if run.resolving and isolation.network != lab.NETWORK:
             # A name off the lab is looked up by the harness over DNS over HTTPS (decision 0023); a list scan anywhere
             # but the lab, whatever its mode, is a path the run loop must never take.
@@ -687,9 +745,10 @@ class FakeBackend:
         stdin = None
         if container.wrapped(run.prof, run.isolation):
             # As Docker.run: the header is built from the timeout as cut, and the feed runs while the container does.
-            run.header = container.control_header(run.prof, run.argv, run.timeout, keep=run.isolation.max_output or container.MAX_OUTPUT)
+            run.header = container.control_header(run.prof, run.argv, run.timeout, keep=run.isolation.max_output or container.MAX_OUTPUT, inputs=run.inputs)
+            sent = wire.input_frames([(member, data) for member, _, data in run.inputs]) if run.inputs else b""
             lost = self.heartbeat_lost(run)
-            stdin = Stdin(run.header, upto=len(run.header) if lost else None)
+            stdin = Stdin(run.header, upto=len(run.header) if lost else None, inputs=sent)
             run.feed = stdin
         try:
             if stdin is not None and stdin.upto is not None:
@@ -698,6 +757,15 @@ class FakeBackend:
                     self.events.append(("heartbeat_lost", run.name))
                 ((member, cap),) = header_caps(run.header, run.prof.output_manifest or {}).items()
                 return subprocess.CompletedProcess(run.argv, 137, withheld(member, cap, 137), b"knight-wrapper: the tool's output is not sent: heartbeat\n")
+            if stdin is not None and run.inputs:
+                # As the wrapper: the input frames are read whole and each held to its pin before the tool starts.
+                ends = len(run.header) + len(sent)
+                if not stdin.arrived(ends, 5):
+                    pytest.fail(f"the input frames of {run.name} did not arrive after its control header")
+                verified = wrapper_inputs(run.header, bytes(stdin.got[len(run.header):ends]))
+                if isinstance(verified, str):
+                    return subprocess.CompletedProcess(run.argv, wire.INPUT_REFUSED, b"", f"knight-wrapper: input refused: {verified}\n".encode())
+                run.handed = verified
             if self.on_tool:
                 self.on_tool(run)
             if run.tool_box.state == "killed":
