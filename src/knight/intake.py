@@ -467,10 +467,12 @@ class Client:
             os.close(fd)
 
     def operator_token(self) -> str:
-        """This epoch's operator token, from `run/operator.token`, owner-only."""
+        """This epoch's operator token, from `run/operator.token`, owner-only. The file opens with O_NONBLOCK, as the lock
+        file does, so a FIFO (first in, first out special file) at that path is refused at once rather than waiting for
+        a writer."""
         path = self.folder / tokens.TOKEN_FILE
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         except OSError as exc:
             raise ClientError(f"cannot read the operator token {path}: {exc}") from exc
         try:
