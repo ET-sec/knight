@@ -394,7 +394,7 @@ def verified_entries(text: str) -> list[dict[str, Any]]:
             raise AuditError(f"line {n + 1} is blank")
         try:
             entry = json.loads(line)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise AuditError(f"line {n + 1} is not JSON") from exc
         if not isinstance(entry, dict):
             raise AuditError(f"line {n + 1} is not an entry")
@@ -441,7 +441,11 @@ def read(engagement: str) -> list[dict[str, Any]]:
     path = chain_path(engagement)
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    text = path.read_text(encoding="utf-8")
+    try:
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+    except (ValueError, RecursionError) as exc:
+        raise AuditError("a line of the chain is not JSON") from exc
 
 
 # --- runtime halt ------------------------------------------------------------

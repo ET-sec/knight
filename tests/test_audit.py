@@ -69,6 +69,19 @@ def test_an_edited_entry_breaks_the_chain(chain):
         audit.verify(chain)
 
 
+def test_a_line_nested_past_the_recursion_limit_breaks_the_chain_as_an_audit_error(chain):
+    # verified_entries and read caught no RecursionError, so a line of 100000 nested arrays
+    # escaped as RecursionError where every other break of the chain raises AuditError.
+    with chain.open("a") as fh:
+        fh.write("[" * 100_000 + "]" * 100_000 + "\n")
+    with pytest.raises(audit.AuditError, match="line 5 is not JSON"):
+        audit.verify(chain)
+    with pytest.raises(audit.AuditError, match="line 5 is not JSON"):
+        audit.entries("lab-001")
+    with pytest.raises(audit.AuditError, match="a line of the chain is not JSON"):
+        audit.read("lab-001")
+
+
 def test_a_deleted_entry_breaks_the_chain(chain):
     lines = _lines(chain)
     del lines[1]
