@@ -3797,7 +3797,7 @@ def _censys_reply(run: Any) -> bytes:
 
 class _PipedCredential(kbroker.Credential):
     """A launch's credential whose first zero, which the fake makes once its broker
-    holds the key, first writes the frame broker.start writes (broker._write_frame)
+    holds the key, first writes the frame broker.start writes (broker.write_frame)
     into a pipe, and keeps what came out of it: the broker's standard input."""
 
     __slots__ = ("stdin",)
@@ -3810,7 +3810,7 @@ class _PipedCredential(kbroker.Credential):
         if not self.stdin and any(self.key):
             reader, writer = os.pipe()
             with os.fdopen(reader, "rb") as out, os.fdopen(writer, "wb", 0) as into:
-                kbroker._write_frame(into, self.key)
+                kbroker.write_frame(into, self.key)
                 into.close()
                 self.stdin.append(out.read())
         super().zero()
