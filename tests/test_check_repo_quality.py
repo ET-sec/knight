@@ -347,6 +347,23 @@ def test_dated_history_and_untracked_files_are_not_read(monkeypatch, tmp_path):
     assert stale(monkeypatch, root) == []
 
 
+# The rule read Markdown only at the top level and under docs/, so "Until slice 1.7" in
+# wrapper/README.md passed; and an empty merged_slices passed validation, which silenced every reference.
+NESTED = ["wrapper/README.md", "crawler/README.md", "zap/README.md", "lab/lure/README.md", "evals/advisor/README.md",
+          "templates/x.md", "tests/README.md"]
+
+
+@pytest.mark.parametrize("name", NESTED)
+def test_a_forward_reference_in_a_nested_markdown_file_is_refused(monkeypatch, tmp_path, name):
+    errors = stale(monkeypatch, planted(tmp_path, {name: "# X\n\nUntil slice 1.7 the wrapper ran alone.\n"}))
+    assert len(errors) == 1 and errors[0].startswith(f"{name}:3: speaks of slice 1.7 as still to come"), errors
+
+
+def test_markdown_under_tests_fixtures_is_not_read(monkeypatch, tmp_path):
+    text = "Until slice 1.7 a call wrote three entries.\n"
+    assert stale(monkeypatch, planted(tmp_path, {"tests/fixtures/x.md": text, "tests/fixtures/a/README.md": text})) == []
+
+
 def test_check_repo_runs_the_stale_slice_check(tmp_path, capsys):
     mod = load()
     # Every other check stands down, so the one error printed is this check's.
@@ -359,8 +376,9 @@ def test_check_repo_runs_the_stale_slice_check(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("registry", ["facts: {}\n", 'merged_slices: "1.7"\nfacts: {}\n',
-                                      'merged_slices: ["1.7 PR 2"]\nfacts: {}\n', "merged_slices: [1.7]\nfacts: {}\n"],
-                         ids=["missing", "not-a-list", "bad-entry", "a-number"])
+                                      'merged_slices: ["1.7 PR 2"]\nfacts: {}\n', "merged_slices: [1.7]\nfacts: {}\n",
+                                      "merged_slices: []\nfacts: {}\n"],
+                         ids=["missing", "not-a-list", "bad-entry", "a-number", "empty"])
 def test_a_merged_slice_list_that_cannot_be_read_is_an_error(monkeypatch, tmp_path, registry):
     errors = stale(monkeypatch, planted(tmp_path, {"docs/x.md": "Until slice 1.7.\n"}, registry))
     assert len(errors) == 1 and errors[0].startswith("facts.yaml: merged_slices"), errors

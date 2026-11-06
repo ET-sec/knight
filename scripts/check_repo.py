@@ -2500,6 +2500,8 @@ def _slice_lines(text: str) -> Iterator[tuple[int, str, str]]:
 def check_stale_slices(errors: list[str], tree: facts.Tree | None = None) -> None:
     """No comment in src/ and no current doc speaks of a slice facts.yaml merged_slices lists as still to come.
 
+    A current doc is any tracked Markdown file outside dated history and tests/fixtures/.
+
     "Until slice 1.7" stood in src/knight/commit.py long after slice 1.7 merged, and read as work still owed. The
     shapes are in STALE_SLICE, each with an optional pull request after the id. A reference to a pull request is
     stale when the list holds the slice or that pull request. A bare slice is stale when the list holds the whole
@@ -2508,15 +2510,19 @@ def check_stale_slices(errors: list[str], tree: facts.Tree | None = None) -> Non
     """
     source = tree or facts.Tree(ROOT)
     merged = yaml.safe_load(source.read("facts.yaml")).get("merged_slices")
-    if not isinstance(merged, list) or not all(isinstance(e, str) and SLICE_ENTRY.fullmatch(e) for e in merged):
-        errors.append("facts.yaml: merged_slices must be a list of slice ids, each a slice such as \"1.7\" or one of "
-                      "its pull requests such as \"3.7a pull request 2\"")
+    # An empty list would pass all() and silence every reference, so it is refused too.
+    if not isinstance(merged, list) or not merged or not all(
+            isinstance(e, str) and SLICE_ENTRY.fullmatch(e) for e in merged):
+        errors.append("facts.yaml: merged_slices must be a non-empty list of slice ids, each a slice such as \"1.7\" "
+                      "or one of its pull requests such as \"3.7a pull request 2\"")
         return
     done = set(merged)
     partly = {e.split(" ", 1)[0] for e in merged if " " in e}
     for name in source.names():
-        current = (name.startswith("src/") and name.endswith(".py")) or (name.endswith(".md") and (
-            "/" not in name or name.startswith("docs/")) and not name.startswith(DATED))
+        # Every tracked Markdown file outside dated history and tests/fixtures/ is current: a nested README, such as
+        # wrapper/README.md, was passed while only the top level and docs/ were read.
+        current = (name.startswith("src/") and name.endswith(".py")) or (
+            name.endswith(".md") and not name.startswith(DATED + ("tests/fixtures/",)))
         if not current:
             continue
         for line, slice_id, pr in _slice_lines(source.read(name)):
