@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -168,21 +169,56 @@ func TestAToolsOutputIsWrittenAsFramesTheReaderAccepts(t *testing.T) {
 	}
 }
 
-func TestAKilledToolsMemberIsDeclaredAndNeverSent(t *testing.T) {
+// A killed tool's member is declared and never sent, and the stream ends in a kill frame that names why the wrapper
+// killed it, so the harness tells a kill at the member's cap from one at the deadline or after a lost heartbeat.
+func TestAKilledToolsMemberIsDeclaredAndItsKillFrameNamesWhy(t *testing.T) {
+	cases := []struct {
+		kill    string
+		script  string
+		within  time.Duration
+		control func(t *testing.T, head []byte) io.Reader
+	}{
+		{"deadline", "sleep 5", 300 * time.Millisecond, beats},
+		{"oversize", "printf 12345; sleep 5", time.Minute, beats},
+		{"heartbeat", "sleep 5", time.Minute, func(t *testing.T, head []byte) io.Reader { return bytes.NewReader(head) }},
+	}
+	for i, c := range cases {
+		t.Run(c.kill, func(t *testing.T) {
+			prepared(t, nil)
+			head := header("/bin/sh", []string{"-c", c.script}, time.Now().Add(c.within), "out", 4)
+			var out, errs bytes.Buffer
+			if code := run(c.control(t, head), &out, &errs, nil, 5*time.Second); code != 137 {
+				t.Fatalf("exit %d, want 137", code)
+			}
+			stream := out.Bytes()
+			code := byte(slices.Index(frames.Kills, c.kill) + 1)
+			if !bytes.HasPrefix(stream, []byte(frames.MagicV4)) || !bytes.HasSuffix(stream, []byte{frames.TypeKill, 0, 0, 0, 137, 0, 0, code}) {
+				t.Fatalf("case %d: the stream is not version 4 ending in a kill frame of status 137, count 0 and %s: % x", i, c.kill, stream)
+			}
+			end, err := frames.Read(bytes.NewReader(stream), map[string]uint64{"out": 4}, func(frames.Member) error {
+				t.Fatal("a killed run sent a member")
+				return nil
+			})
+			if err != nil || end != (frames.End{Status: 137, Count: 0, Kill: c.kill}) {
+				t.Fatalf("want the end of a run killed at %s, got %+v and %v", c.kill, end, err)
+			}
+		})
+	}
+}
+
+func TestARunTheWrapperDidNotKillEndsInAFinalFrameUnderVersion4(t *testing.T) {
 	prepared(t, nil)
-	head := header("/bin/sh", []string{"-c", "sleep 5"}, time.Now().Add(300*time.Millisecond), "out", 1024)
-	var out, errs bytes.Buffer
-	if code := run(beats(t, head), &out, &errs, nil, 5*time.Second); code != 137 {
-		t.Fatalf("exit %d, want 137", code)
+	head := header("/bin/sh", []string{"-c", "echo hi; exit 3"}, time.Now().Add(time.Minute), "out", 1024)
+	var out bytes.Buffer
+	if code := run(beats(t, head), &out, io.Discard, nil, 5*time.Second); code != 3 {
+		t.Fatalf("exit %d, want the tool's 3", code)
 	}
-	stream := out.Bytes()
-	if !bytes.HasSuffix(stream, []byte{frames.TypeFinal, 0, 0, 0, 137, 0, 0}) {
-		t.Fatalf("the stream does not end with a final frame of status 137 and count 0: % x", stream)
+	if !bytes.HasPrefix(out.Bytes(), []byte(frames.MagicV4)) || !bytes.HasSuffix(out.Bytes(), []byte{frames.TypeFinal, 0, 0, 0, 3, 0, 1}) {
+		t.Fatalf("want version 4 ending in a final frame of status 3 and count 1: % x", out.Bytes())
 	}
-	_, err := frames.Read(bytes.NewReader(stream), map[string]uint64{"out": 1024}, func(frames.Member) error { return nil })
-	var fe *frames.Error
-	if !errors.As(err, &fe) || fe.Reason != "count" {
-		t.Fatalf("want the reader's count refusal for a member never sent, got %v", err)
+	end, err := frames.Read(&out, map[string]uint64{"out": 1024}, func(frames.Member) error { return nil })
+	if err != nil || end.Kill != "" {
+		t.Fatalf("a run the wrapper did not kill names no kill: %+v %v", end, err)
 	}
 }
 

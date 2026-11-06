@@ -6,15 +6,17 @@
 // names under supervision (package supervise), with the verified inputs on the tool's stdin, and writes the tool's stdout to its own stdout as frames (package
 // frames): a header that declares the member, the member when the tool's output was read whole and within its
 // cap, an empty member frame with the bytes read from stdout and stderr and the exit status when the tool ended on
-// its own and wrote nothing to stdout, and a final frame whose status is the wrapper's own exit code.
+// its own and wrote nothing to stdout, and a final frame whose status is the wrapper's own exit code. It writes format
+// version 4, whose kill frame ends the stream in place of the final frame when the wrapper killed the tool and names
+// why (frames.Kills), so the harness tells a kill at the member's cap or the deadline from one the wrapper never sent.
 //
 // Exit codes: 125 with no frame when the wrapper cannot prepare itself or the control header is refused or never
 // arrives, and 125 with a final frame when it cannot make the tool's pipes; 123 with no frame when an input is
 // refused, its frames malformed or its body not the size or the hash the header pins, so the tool never starts; 126 and 127 when the tool cannot run
 // or is not there; 137, with the member withheld, when the deadline had passed before the tool could start or the
 // tool was killed for any cause (the deadline, a lost heartbeat or control stream, output over its cap, a
-// forwarded SIGTERM, or stdout still held after the grace); otherwise the tool's exit status, or 128 plus the
-// signal that ended it. It opens no network socket and reads no file.
+// forwarded SIGTERM, or stdout still held after the grace), with a kill frame that names the cause; otherwise the
+// tool's exit status, or 128 plus the signal that ended it. It opens no network socket and reads no file.
 package main
 
 import (
@@ -131,7 +133,14 @@ func run(in io.Reader, out, errs io.Writer, term <-chan os.Signal, window time.D
 		bodies = []frames.Body{{Name: member.Name, Empty: &measured}}
 	}
 	declared := []frames.Declared{{Name: member.Name, Cap: member.Cap}}
-	if err := frames.WriteDeclared(out, declared, bodies, res.Status); err != nil {
+	// A cause the wrapper killed for is named in a kill frame; a pipe it could not make (125) ends in a final frame.
+	kill := ""
+	for _, k := range frames.Kills {
+		if k == res.Cause {
+			kill = k
+		}
+	}
+	if err := frames.WriteRun(out, declared, bodies, res.Status, kill); err != nil {
 		fmt.Fprintf(errs, "knight-wrapper: frames not written: %v\n", err)
 	}
 	return int(res.Status)

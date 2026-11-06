@@ -237,6 +237,101 @@
     ],
     "status": 0
   },
+  "good_v4.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "members": [
+      {
+        "name": "alpha",
+        "sha256": "920de5214f0d1366297d417e04180cfe6939c853d544ddfeea9e9c030ced9c41",
+        "size": 10
+      }
+    ],
+    "status": 0
+  },
+  "kill_after_member.bin": {
+    "check": "a killed run sends no member",
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "count"
+  },
+  "kill_count.bin": {
+    "check": "kill count 1 does not equal the 0 members read",
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "count"
+  },
+  "kill_deadline.bin": {
+    "kill": "deadline",
+    "manifest": {
+      "alpha": 1024
+    },
+    "members": [],
+    "status": 137
+  },
+  "kill_drain.bin": {
+    "kill": "drain",
+    "manifest": {
+      "alpha": 1024
+    },
+    "members": [],
+    "status": 137
+  },
+  "kill_heartbeat.bin": {
+    "kill": "heartbeat",
+    "manifest": {
+      "alpha": 1024
+    },
+    "members": [],
+    "status": 137
+  },
+  "kill_in_v2.bin": {
+    "check": "unknown frame type byte 0x04",
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "header"
+  },
+  "kill_oversize.bin": {
+    "kill": "oversize",
+    "manifest": {
+      "alpha": 1024
+    },
+    "members": [],
+    "status": 137
+  },
+  "kill_term.bin": {
+    "kill": "term",
+    "manifest": {
+      "alpha": 1024
+    },
+    "members": [],
+    "status": 137
+  },
+  "kill_trailing.bin": {
+    "check": "a byte follows the kill frame",
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "trailing"
+  },
+  "kill_truncated.bin": {
+    "check": "wanted 7 bytes, got 6",
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "truncated"
+  },
+  "kill_unknown.bin": {
+    "check": "unknown kill reason byte 0x06",
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "header"
+  },
   "name_control.bin": {
     "check": "a name must match",
     "manifest": {

@@ -32,6 +32,8 @@ VECTORS = {
     "bad_magic.bin", "count_over_64.bin", "count_over_manifest.bin", "count_zero.bin", "duplicate_decl.bin",
     "duplicate_member.bin", "empty_exit_nonzero.bin", "empty_exit_vs_final.bin", "empty_in_v1.bin", "empty_not_marked.bin", "empty_ok.bin",
     "empty_spoke.bin", "empty_stdout_read.bin", "empty_truncated.bin", "extra_member.bin", "good.bin", "good_v2.bin",
+    "good_v4.bin", "kill_after_member.bin", "kill_count.bin", "kill_deadline.bin", "kill_drain.bin", "kill_heartbeat.bin",
+    "kill_in_v2.bin", "kill_oversize.bin", "kill_term.bin", "kill_trailing.bin", "kill_truncated.bin", "kill_unknown.bin",
     "name_control.bin", "name_empty_header.bin", "name_empty_member.bin", "name_length_65.bin", "name_nul.bin",
     "never_sent.bin", "oversize.bin", "oversize_body_under_manifest.bin", "oversize_header_cap.bin",
     "oversize_u64_max.bin", "status_01020304.bin", "status_minus_two.bin", "trailing.bin", "truncated.bin",
@@ -82,6 +84,8 @@ def test_every_golden_vector_reads_as_its_manifest() -> None:
             want = [(m["name"], int(m["size"]), m["sha256"], m.get("empty", "")) for m in case["members"]]
             assert got == want, name
             assert end is not None and end.status == int(case["status"]), name
+            # A version 4 kill frame names why the wrapper killed; every other end names no kill.
+            assert end.kill == case.get("kill", ""), name
 
 
 class _Counter:
@@ -412,3 +416,70 @@ def test_an_empty_members_exit_must_equal_the_final_frames_status() -> None:
     # A member with a body under a non-zero final status is the harness's to judge (run.py's status check), not the reader's.
     assert [m.data for m in _read(head + _member(b"alpha", b"x") + _final(1, status=3), manifest, marked)] == [b"x"]
     assert [m.empty for m in _read(head + _empty(b"alpha") + _final(1), manifest, marked)] == ["clean"]
+
+
+def _kill(code: int, status: int = 137, count: int = 0) -> bytes:
+    """A kill frame: the type, the exit status, the writer's count and the byte that says why the wrapper killed."""
+    return bytes([0x04]) + status.to_bytes(4, "big", signed=True) + count.to_bytes(2, "big") + bytes([code])
+
+
+def test_version_4_ends_a_killed_stream_with_a_kill_frame_that_names_why() -> None:
+    # Version 4, b"KNF4", is version 2 plus the kill frame: the in-image wrapper that killed the tool says why, so the
+    # harness tells a kill at a member cap from one at the deadline, after a lost heartbeat, a forwarded SIGTERM or a
+    # stdout still held, and each of them from a kill the wrapper did not send.
+    assert frames.MAGIC_V4 == b"KNF4" and frames.KILL == 0x04
+    assert frames.KILLS == ("oversize", "deadline", "heartbeat", "term", "drain")
+    assert frames.MAGIC == b"KNF2", "write() still sends version 2 unless it is asked for version 4"
+    head = frames.MAGIC_V4 + _header([(b"alpha", 1024)])[4:]
+    for code, kill in enumerate(frames.KILLS, start=1):
+        raw = head + _kill(code)
+        assert raw == (FIXTURES / f"kill_{kill}.bin").read_bytes(), kill
+        assert list(frames.read(io.BytesIO(raw), {"alpha": 1024})) == [frames.End(137, 0, kill)], kill
+        out = io.BytesIO()
+        frames.write(out, [("alpha", b"")], status=137, caps={"alpha": 1024}, magic=frames.MAGIC_V4, kill=kill)
+        assert out.getvalue() == raw, kill
+    # A version 4 stream with no kill ends in the final frame, as version 2 does, and its end names no kill.
+    out = io.BytesIO()
+    frames.write(out, [("alpha", b"first body")], caps={"alpha": 1024}, magic=frames.MAGIC_V4)
+    assert out.getvalue() == (FIXTURES / "good_v4.bin").read_bytes()
+    assert out.getvalue()[4:] == (FIXTURES / "good_v2.bin").read_bytes()[4:]
+    *_, end = frames.read(io.BytesIO(out.getvalue()), {"alpha": 1024})
+    assert end == frames.End(0, 1) and isinstance(end, frames.End) and end.kill == ""
+    # A killed stream is never longer than one whose members all arrive, so the largest stream is unchanged.
+    assert len(head + _kill(1)) < frames.largest_stream({"alpha": 1024})
+
+
+def test_a_kill_frame_is_checked_in_order_and_read_only_in_version_4() -> None:
+    manifest = {"alpha": 1024}
+    v4 = frames.MAGIC_V4 + _header([(b"alpha", 1024)])[4:]
+    # Its 7 bytes first, then the kill byte, then the count, then a member sent before it, then a byte after it.
+    with pytest.raises(frames.FrameError, match="wanted 7 bytes, got 6") as caught:
+        list(frames.read(io.BytesIO(v4 + _kill(2)[:-1]), manifest))
+    assert caught.value.reason == "truncated"
+    for code in (0, len(frames.KILLS) + 1, 0xFF):
+        with pytest.raises(frames.FrameError, match=f"unknown kill reason byte {code:#04x}") as caught:
+            list(frames.read(io.BytesIO(v4 + _kill(code, count=1) + b"\x00"), manifest))
+        assert caught.value.reason == "header"
+    with pytest.raises(frames.FrameError, match="kill count 1 does not equal the 0 members read") as caught:
+        list(frames.read(io.BytesIO(v4 + _kill(2, count=1) + b"\x00"), manifest))
+    assert caught.value.reason == "count"
+    for sent in (_member(b"alpha", b"x"), _empty(b"alpha")):
+        with pytest.raises(frames.FrameError, match="a killed run sends no member") as caught:
+            list(frames.read(io.BytesIO(v4 + sent + _kill(2, count=1) + b"\x00"), manifest, frozenset({"alpha"})))
+        assert caught.value.reason == "count"
+    with pytest.raises(frames.FrameError, match="a byte follows the kill frame") as caught:
+        list(frames.read(io.BytesIO(v4 + _kill(2) + b"\x00"), manifest))
+    assert caught.value.reason == "trailing"
+    # In version 2 and version 1 its type byte is unknown, and version 4 still reads the empty member frame.
+    assert _reason(_header([(b"alpha", 1024)]) + _kill(2), manifest) == "header"
+    assert _reason(frames.MAGIC_V1 + _header([(b"alpha", 1024)])[4:] + _kill(2), manifest) == "header"
+    # There is no version 3: b"KNF3" is the magic bad_magic.bin holds as one the reader refuses.
+    assert (FIXTURES / "bad_magic.bin").read_bytes()[:4] == b"KNF3"
+    assert _reason(b"KNF3" + _header([(b"alpha", 1024)])[4:] + _kill(2), manifest) == "header"
+    assert [m.empty for m in _read(v4 + _empty(b"alpha") + _final(1), manifest, frozenset({"alpha"}))] == ["clean"]
+    # write refuses a kill outside version 4, a kill it does not know and a kill with a member body to send.
+    for magic, kill, body, check in [(frames.MAGIC, "deadline", b"", "version 4"), (frames.MAGIC_V4, "memory", b"", "unknown kill"),
+                                     (frames.MAGIC_V4, "deadline", b"x", "withholds every member"),
+                                     (frames.MAGIC_V4, "deadline", frames.Measured(), "withholds every member")]:
+        with pytest.raises(ValueError, match=check):
+            frames.write(io.BytesIO(), [("alpha", body)], status=137, magic=magic, kill=kill)

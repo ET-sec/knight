@@ -6,14 +6,18 @@ no field is self describing beyond what is written here. All integers are unsign
 endian except the exit status, which is signed. "SHA-256" is the Secure Hash Algorithm
 256. "ASCII" is the American Standard Code for Information Interchange.
 
-The magic names the version. Version 2, b"KNF2", is what write() sends; it is version 1, b"KNF1", plus the empty
-member frame. The reader takes both, so a version 1 stream reads as it always did, and in version 1 the empty member
-frame's type byte is unknown. A stream with any other magic is refused.
+The magic names the version. Version 2, b"KNF2", is what write() sends by default; it is version 1, b"KNF1", plus the
+empty member frame. Version 4, b"KNF4", is version 2 plus the kill frame, which the in-image wrapper sends in place of
+the final frame when it killed the tool, and which names why: a member past its cap, its deadline, a lost heartbeat, a
+forwarded SIGTERM, or a stdout still held after the tool exited. There is no version 3: b"KNF3" is the magic the
+bad_magic.bin vector has always held as one the reader refuses, and it stays refused. The reader takes the other three,
+so a version 1 or version 2 stream reads as it always did; in version 1 the empty member frame's type byte is unknown,
+and in versions 1 and 2 the kill frame's is. A stream with any other magic is refused.
 
 Layout, byte by byte:
 
 Header frame (once, first):
-  - 4 bytes  magic b"KNF2", or b"KNF1" for version 1.
+  - 4 bytes  magic b"KNF2", b"KNF1" for version 1 or b"KNF4" for version 4.
   - 2 bytes  member count N, 1 to 64.
   - then N entries, each:
       - 1 byte   name length L, 1 to 64.
@@ -28,7 +32,7 @@ Member frame (one for each name the header declares, after the header):
   - body     the body length bytes.
   - 32 bytes the raw SHA-256 of the body.
 
-Empty member frame (version 2 only; in place of a member frame, for a member that arrived with no bytes):
+Empty member frame (versions 2 and 4 only; in place of a member frame, for a member that arrived with no bytes):
   - 1 byte   type 0x03.
   - 1 byte   name length L, 1 to 64.
   - L bytes  name.
@@ -41,7 +45,15 @@ Final frame (once, last):
   - 4 bytes  the exit status, signed.
   - 2 bytes  the writer's own member count.
 
-A type byte other than 0x01, 0x02 and, in version 2, 0x03 is refused. Nothing may follow the final frame.
+Kill frame (version 4 only; once, last, in place of the final frame, when the wrapper killed the tool):
+  - 1 byte   type 0x04.
+  - 4 bytes  the exit status, signed.
+  - 2 bytes  the writer's own member count, which is 0: a killed run sends no member.
+  - 1 byte   why the wrapper killed the tool: 1 "oversize", 2 "deadline", 3 "heartbeat", 4 "term", 5 "drain"
+             (KILLS, in that order).
+
+A type byte other than 0x01, 0x02, in versions 2 and 4 0x03, and in version 4 0x04 is refused. Nothing may follow the
+final frame or the kill frame.
 
 An empty member is measured, never assumed: the reader accepts an empty member frame only for a name the caller
 marks may-be-empty (a profile's output member with may_be_empty, profile.py), and only when it says no byte was
@@ -51,19 +63,19 @@ negative. A member frame with a zero length body is refused for every member.
 
 read(stream, manifest, may_be_empty) is a generator over a binary stream, anything with read(n). It
 yields one verified Member at a time, each only after that member's hash matches, then a
-final End with the exit status and the writer's count. It reads a body in chunks, hashing
+final End with the exit status, the writer's count and, for a kill frame, the kill it names. It reads a body in chunks, hashing
 as it goes, and never asks the stream for more than 64 kibibytes (KiB) in one call;
 a body length over its cap is refused before the body is read or allocated. A FrameError
 at any point means the whole stream failed, so a caller collects every member before it
 acts on any.
 
 largest_stream(manifest) is the size of the longest stream a manifest allows: every member declared
-and sent at its cap, with its framing. An empty member frame is shorter than a member frame with any body, so
-it never makes a stream longer. run.py refuses a call whose largest stream is over its output cap.
+and sent at its cap, with its framing. An empty member frame is shorter than a member frame with any body, and a
+killed stream sends no member and one byte more than a final frame, so neither makes a stream longer. run.py refuses a call whose largest stream is over its output cap.
 
 Every refusal carries a FrameError whose reason is one short lower case code from REASONS:
   - header      bad magic, a member count outside 1 to 64 or over the manifest's size, a header
-                cut short anywhere, or an unknown frame type byte.
+                cut short anywhere, an unknown frame type byte, or a kill frame's unknown kill byte.
   - name        a name with a byte outside the allowed set, including a trailing newline, or a name length outside 1 to 64.
   - undeclared  a declared name absent from the manifest, or a member whose name the header did not declare.
   - duplicate   a name declared twice in the header, or a member sent twice.
@@ -73,8 +85,9 @@ Every refusal carries a FrameError whose reason is one short lower case code fro
                 bytes read or with a non-zero exit, or whose exit differs from the final frame's exit status.
   - hash        a body whose SHA-256 does not match the 32 bytes that follow it.
   - truncated   the stream ended after the header, before a member or the final frame was complete.
-  - count       the final frame's count did not equal the members read, or a member the header declared never arrived.
-  - trailing    a byte after the final frame.
+  - count       the final frame's count did not equal the members read, or a member the header declared never arrived;
+                or the kill frame's count did not equal the members read, or a member arrived before a kill frame.
+  - trailing    a byte after the final frame or the kill frame.
 
 When a stream breaks more than one rule, the first check in this order gives the reason, and
 a codec in another language must check in the same order:
@@ -83,7 +96,7 @@ a codec in another language must check in the same order:
     its name length and its name ("name"), then a name already declared ("duplicate"), a name
     absent from the manifest ("undeclared") and a cap over the manifest's ("oversize").
   - Each frame after the header: its type byte, where an end of stream is "truncated" and a byte
-    other than 0x01 or 0x02, or 0x03 in version 2, is "header".
+    other than 0x01 or 0x02, 0x03 in versions 2 and 4, or 0x04 in version 4, is "header".
   - A member frame: once the header's declared count of members has been read, the next member
     frame is "extra" before its name is read. Then its name length and its name ("name"), a name
     the header did not declare ("undeclared"), a name already sent ("duplicate"), a body length
@@ -95,6 +108,9 @@ a codec in another language must check in the same order:
   - The final frame: its count against the members read, then a declared member that never
     arrived (both "count"), then each empty member's measured exit against the final
     frame's exit status, in the order they arrived ("empty"), then a byte after it ("trailing").
+  - The kill frame: its 7 bytes ("truncated" if they are cut short), then its kill byte ("header"), then its count
+    against the members read, then any member read before it (both "count"), then a byte after it ("trailing"). A
+    killed run declared members it never sent, so no declared member is missing from it.
 
 This module reads no file and no Knight home; it names no evidence folder and imports no
 records. It is standard library only.
@@ -111,9 +127,13 @@ from typing import Protocol
 
 MAGIC = b"KNF2"
 MAGIC_V1 = b"KNF1"
+MAGIC_V4 = b"KNF4"
 MEMBER = 0x01
 FINAL = 0x02
 EMPTY = 0x03
+KILL = 0x04
+# Why the in-image wrapper killed the tool, as a kill frame's byte names it: the byte is the index here plus one.
+KILLS = ("oversize", "deadline", "heartbeat", "term", "drain")
 MAX_MEMBERS = 64
 MAX_NAME = 64
 CHUNK = 64 * 1024
@@ -184,10 +204,12 @@ class Measured:
 
 @dataclass(frozen=True)
 class End:
-    """The final frame: the writer's exit status and its own member count."""
+    """The final frame, or the kill frame: the writer's exit status, its own member count and, for a kill frame, the
+    kill it names from KILLS ("" for a final frame)."""
 
     status: int
     count: int
+    kill: str = ""
 
 
 def _exact(stream: Readable, n: int, reason: str) -> bytes:
@@ -214,7 +236,7 @@ def _check_name(raw: bytes) -> str:
 def _read_header(stream: Readable, manifest: Mapping[str, int]) -> tuple[bytes, dict[str, int]]:
     """Read and check the header frame; return the magic and the declared name to cap mapping."""
     magic = _exact(stream, 4, "header")
-    if magic not in (MAGIC, MAGIC_V1):
+    if magic not in (MAGIC, MAGIC_V1, MAGIC_V4):
         raise FrameError("header", f"bad magic {magic!r}")
     (count,) = _U16.unpack(_exact(stream, 2, "header"))
     if not 1 <= count <= MAX_MEMBERS:
@@ -267,7 +289,10 @@ def read(stream: Readable, manifest: Mapping[str, int], may_be_empty: Set[str] =
                 raise FrameError("trailing", "a byte follows the final frame")
             yield End(status, written)
             return
-        if kind != MEMBER and not (kind == EMPTY and magic == MAGIC):
+        if kind == KILL and magic == MAGIC_V4:
+            yield _read_kill(stream, len(seen))
+            return
+        if kind != MEMBER and not (kind == EMPTY and magic in (MAGIC, MAGIC_V4)):
             raise FrameError("header", f"unknown frame type byte {kind:#04x}")
         if len(seen) >= len(declared):
             raise FrameError("extra", f"a member frame beyond the {len(declared)} the header declared")
@@ -305,6 +330,23 @@ def read(stream: Readable, manifest: Mapping[str, int], may_be_empty: Set[str] =
         yield Member(name, bytes(body), digest.hexdigest())
 
 
+def _read_kill(stream: Readable, read_members: int) -> End:
+    """The rest of a kill frame after its type byte, checked in the order the module docstring gives."""
+    raw = _exact(stream, _I32.size + _U16.size + 1, "truncated")
+    (status,) = _I32.unpack(raw[:4])
+    (written,) = _U16.unpack(raw[4:6])
+    code = raw[6]
+    if not 1 <= code <= len(KILLS):
+        raise FrameError("header", f"unknown kill reason byte {code:#04x}")
+    if written != read_members:
+        raise FrameError("count", f"kill count {written} does not equal the {read_members} members read")
+    if read_members:
+        raise FrameError("count", f"a killed run sends no member, and {read_members} arrived before the kill frame")
+    if stream.read(1):
+        raise FrameError("trailing", "a byte follows the kill frame")
+    return End(status, written, KILLS[code - 1])
+
+
 def _read_empty(stream: Readable, name: str, may_be_empty: Set[str], exits: dict[str, int]) -> Member:
     """The rest of an empty member frame after its name: the measured stdout bytes, exit and stderr bytes, then the checks.
 
@@ -339,19 +381,26 @@ def largest_stream(manifest: Mapping[str, int]) -> int:
 
 
 def write(stream: Writable, members: Sequence[tuple[str, bytes | Measured]], status: int = 0,
-          caps: Mapping[str, int] | None = None, magic: bytes = MAGIC) -> None:
+          caps: Mapping[str, int] | None = None, magic: bytes = MAGIC, kill: str = "") -> None:
     """Write the header, one member frame per entry and the final frame.
 
     members is a sequence of (name, body), where a Measured body is sent as an empty member frame. Each member's cap is
-    its own body length, 0 for a Measured one, unless caps names one. magic is MAGIC, or MAGIC_V1 for a version 1
-    stream, which has no empty member frame. This is for making vectors and test streams; the harness sends no input
-    frame until the in-image wrapper lands in a later change.
+    its own body length, 0 for a Measured one, unless caps names one. magic is MAGIC, MAGIC_V1 for a version 1
+    stream, which has no empty member frame, or MAGIC_V4 for a version 4 stream. With a kill from KILLS, which only
+    version 4 carries, every member is declared and none is sent, as the wrapper withholds a killed tool's output, and
+    a kill frame naming it ends the stream; each body must then be b"". This is for making vectors and test streams.
     """
     caps = caps or {}
-    if magic not in (MAGIC, MAGIC_V1):
-        raise ValueError(f"magic {magic!r} is neither version 1 nor version 2")
+    if magic not in (MAGIC, MAGIC_V1, MAGIC_V4):
+        raise ValueError(f"magic {magic!r} is not version 1, 2 or 4")
     if magic == MAGIC_V1 and any(isinstance(body, Measured) for _, body in members):
         raise ValueError("version 1 has no empty member frame")
+    if kill and magic != MAGIC_V4:
+        raise ValueError("only version 4 has a kill frame")
+    if kill and kill not in KILLS:
+        raise ValueError(f"unknown kill {kill!r}, not one of {KILLS!r}")
+    if kill and any(body != b"" for _, body in members):
+        raise ValueError("a killed run withholds every member, so each body must be b\"\"")
     stream.write(magic)
     stream.write(_U16.pack(len(members)))
     for name, body in members:
@@ -359,6 +408,9 @@ def write(stream: Writable, members: Sequence[tuple[str, bytes | Measured]], sta
         stream.write(struct.pack(">B", len(raw)))
         stream.write(raw)
         stream.write(_U64.pack(caps.get(name, 0 if isinstance(body, Measured) else len(body))))
+    if kill:
+        stream.write(struct.pack(">B", KILL) + _I32.pack(status) + _U16.pack(0) + struct.pack(">B", KILLS.index(kill) + 1))
+        return
     for name, body in members:
         raw = name.encode("ascii")
         if isinstance(body, Measured):

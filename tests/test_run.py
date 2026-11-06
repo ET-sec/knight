@@ -2528,8 +2528,9 @@ def test_a_wrapped_call_sends_its_control_header_before_any_heartbeat(verified, 
 
 
 def test_a_lost_heartbeat_in_the_fake_kills_the_tool_and_records_a_kill(verified, home, monkeypatch):
-    # The wrapper that hears no heartbeat for its loss window kills the tool, withholds its member and exits 137; the
-    # harness classes that exit before it reads a frame, as a tool killed, and its feed meets a closed pipe and stops.
+    # The wrapper that hears no heartbeat for its loss window kills the tool, withholds its member, ends the stream in a
+    # kill frame that names the heartbeat and exits 137; the harness classes that exit before it links a member, as a
+    # tool killed, with the kill the frame names, and its feed meets a closed pipe and stops.
     monkeypatch.setattr(wire, "INTERVAL_SECONDS", 0.01)
     fake = _framed_nmap(monkeypatch)
     fake.answers["nmap.service_scan"] = lambda r: pytest.fail("a tool killed for a lost heartbeat wrote nothing the harness reads")
@@ -2539,7 +2540,7 @@ def test_a_lost_heartbeat_in_the_fake_kills_the_tool_and_records_a_kill(verified
     assert ("heartbeat_lost", tool.name) in fake.events
     assert tool.stdin == tool.header
     assert result.status == "failed" and result.exit_code == 137
-    assert result.reasons == ["tool exited with 137 (killed: usually its memory limit, or output over the cap)"]
+    assert result.reasons == ["tool exited with 137 (the in-image wrapper killed it when the harness's heartbeat stopped)"]
     assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
     assert result.evidence_sha256 is None
     body = sealed.body(result.record)
@@ -3091,16 +3092,17 @@ def test_a_cut_call_records_member_caps_and_an_uncut_call_does_not(verified, hom
 @pytest.mark.parametrize("over", [1, binding.MIB], ids=["one-byte-over", "far-over"])
 def test_a_scan_between_the_catalogs_cap_and_its_member_cap_fails_and_names_the_catalog_cap(verified, home, monkeypatch, over):
     # nmap's 16 MiB member under a 1 MiB catalog cap: a scan over the cut cap and under the profile's is killed by the
-    # wrapper, exit 137 with its member withheld, as any member past its cap is. Nothing is stored, nothing is trimmed,
-    # and the reason says the catalog's max_output_mb set the cap it passed.
+    # wrapper, exit 137 with its member withheld and a kill frame that names the cap, as any member past its cap is. The
+    # call fails as output over its cap, never as the tool's exit: nothing is stored, nothing is trimmed, and the reason
+    # says the catalog's max_output_mb set the cap it passed.
     fake = _framed_nmap(monkeypatch, cap=16 * binding.MIB)
     written = NMAP_XML + b"\n" * (CUT - len(NMAP_XML) + over)
     fake.answers["nmap.service_scan"] = lambda r: written
     _catalog_max_output_mb(monkeypatch)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed" and result.exit_code == 137
-    assert result.reasons == [f"tool exited with 137 (killed: usually its memory limit, or output over its {CUT} byte member cap, which the catalog's max_output_mb of 1 MiB cut from the profile's {16 * binding.MIB})"]
-    assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+    assert result.reasons == [f"tool exited with 137 (the in-image wrapper killed it when its output passed its {CUT} byte member cap, which the catalog's max_output_mb of 1 MiB cut from the profile's {16 * binding.MIB})"]
+    assert _failure(result) == "output_cap" and result.failure_class == failure.TOOL
     assert result.evidence_sha256 is None and sealed.body(result.record)["member_caps"] == {"scan.xml": CUT}
     evidence = records.engagement_dir("lab-001") / "evidence"
     assert not evidence.exists() or _files(evidence) == set()
@@ -3137,8 +3139,87 @@ def test_a_member_cap_over_a_lowered_harness_cap_is_cut_and_a_scan_past_it_names
         assert result.status == "done", result.reasons
         return
     assert result.status == "failed" and result.exit_code == 137
-    assert result.reasons == [f"tool exited with 137 (killed: usually its memory limit, or output over its {keep - SCAN_XML_FRAMING} byte member cap, which the {keep} bytes Knight keeps of a call's output cut from the profile's {binding.MIB})"]
-    assert _failure(result) == "tool_exit" and result.evidence_sha256 is None
+    assert result.reasons == [f"tool exited with 137 (the in-image wrapper killed it when its output passed its {keep - SCAN_XML_FRAMING} byte member cap, which the {keep} bytes Knight keeps of a call's output cut from the profile's {binding.MIB})"]
+    assert _failure(result) == "output_cap" and result.evidence_sha256 is None
+
+
+# The wrapper's kill frame (frames.py, version 4) names why it killed, so a kill
+# at a member cap fails as output over its cap, one at the wrapper's deadline as Knight's timeout whichever clock ran
+# ahead, and every other kill as the tool's exit with the kill named; none of them counts as a cap kill read as memory.
+WRAPPER_KILLS = {
+    "oversize": ("the in-image wrapper killed it when its output passed its 1024 byte member cap", "output_cap"),
+    "deadline": ("the in-image wrapper killed it at its deadline", "knight_timeout"),
+    "heartbeat": ("the in-image wrapper killed it when the harness's heartbeat stopped", "tool_exit"),
+    "term": ("the in-image wrapper killed it after it passed on a SIGTERM", "tool_exit"),
+    "drain": ("the in-image wrapper killed what still held the tool's stdout after the tool exited", "tool_exit"),
+}
+
+
+def test_every_kill_the_frames_name_has_a_reason_and_a_failure():
+    assert set(WRAPPER_KILLS) == set(frames.KILLS) == set(run.WRAPPER_KILLS)
+
+
+@pytest.mark.parametrize("kill", sorted(WRAPPER_KILLS))
+def test_a_kill_frame_names_why_the_wrapper_killed_and_classes_the_call(verified, home, monkeypatch, kill):
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: (137, fakebackend.withheld("scan.xml", 1024, 137, kill), b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    said, failed = WRAPPER_KILLS[kill]
+    assert result.status == "failed" and result.exit_code == 137
+    assert result.reasons == [f"tool exited with 137 ({said})"]
+    assert _failure(result) == failed and result.failure_class == failure.TOOL
+    assert result.evidence_sha256 is None
+    body = sealed.body(result.record)
+    assert body["output"] == "framed" and "members" not in body
+
+
+def test_a_scan_past_its_uncut_member_cap_fails_as_output_over_its_cap(verified, home, monkeypatch):
+    # The fake wrapper kills a tool whose stdout passes the member's cap, as the real one does, and says so.
+    fake = _framed_nmap(monkeypatch, cap=1024)
+    fake.answers["nmap.service_scan"] = lambda r: b"x" * 1025
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == 137
+    assert result.reasons == ["tool exited with 137 (the in-image wrapper killed it when its output passed its 1024 byte member cap)"]
+    assert _failure(result) == "output_cap" and result.failure_class == failure.TOOL
+
+
+UNSENT_KILLS = [
+    # A tool the kernel killed, at its memory limit say, ended unsignalled by the wrapper: the wrapper sends what it read
+    # under a final frame of status 137 that names no kill, so the reason drops the member cap the old hint had to name.
+    (lambda: fakebackend.framed([("scan.xml", NMAP_XML[:40])], status=137), "killed by a signal the in-image wrapper did not send: usually its memory limit"),
+    # With no final frame that verifies, nothing says who killed it, and the reason says only that.
+    (lambda: fakebackend.withheld("scan.xml", 1024, 137, "oversize")[:-1], "killed with no final frame from the in-image wrapper: usually its memory limit"),
+]
+
+
+@pytest.mark.parametrize(("written", "said"), UNSENT_KILLS, ids=["final-frame", "no-final-frame"])
+def test_a_kill_the_wrapper_did_not_send_reads_as_the_memory_limit_and_never_as_a_cap(verified, home, monkeypatch, written, said):
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: (137, written(), b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == 137
+    assert result.reasons == [f"tool exited with 137 ({said})"]
+    assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+    assert result.evidence_sha256 is None and "members" not in sealed.body(result.record)
+
+
+def test_a_kill_frame_under_exit_0_breaks_the_manifest_and_links_nothing(verified, home, monkeypatch):
+    # A kill frame carries no member, so a process that exited 0 behind one is a stream the harness refuses: `status`.
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: (0, fakebackend.withheld("scan.xml", 1024, 0, "deadline"), b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.reasons == ["the tool's output broke its declared manifest: status"]
+    assert _failure(result) == "output_manifest" and result.evidence_sha256 is None
+    detail = sealed.body(result.record)["detail"]
+    assert len(detail) == 1 and "killed the tool (deadline)" in detail[0], detail
+
+
+def test_read_members_refuses_a_kill_frame_as_status():
+    prof = profile.Profile(dict(profile.load("scout", "nmap").data, output={"scan.xml": {"max_bytes": 1024}}))
+    proc = subprocess.CompletedProcess([], 137, fakebackend.withheld("scan.xml", 1024, 137, "heartbeat"), b"")
+    with pytest.raises(frames.FrameError, match=r"killed the tool \(heartbeat\)") as caught:
+        run.read_members(prof, proc, container.MAX_OUTPUT)
+    assert caught.value.reason == "status"
 
 
 @pytest.mark.parametrize(("keep", "runs"), [(SCAN_XML_FRAMING, False), (SCAN_XML_FRAMING + 1, True)], ids=["framing-only", "framing-and-one-byte"])

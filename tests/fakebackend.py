@@ -49,10 +49,11 @@ fake records the control header the harness would send (`Run.header`), runs the
 harness's own stdin feed (container.control_feed, through daemons' writer) into
 a pipe for as long as the tool runs, and keeps what arrived (`Run.stdin`). It
 frames a scripted tool's stdout and exit code as the wrapper does (`wrapper_output`),
-and passes an answer already built with `framed` through unchanged. With
-`heartbeat_lost` true for a run, the wrapper stops reading after the header, as
-one that heard no heartbeat, and the tool is killed: exit 137, its member
-withheld, and a ("heartbeat_lost", name) event. A call that sends input members
+in format version 4, and passes an answer already built with `framed` or
+`withheld` through unchanged. With `heartbeat_lost` true for a run, the wrapper
+stops reading after the header, as one that heard no heartbeat, and the tool is
+killed: exit 137, its member withheld, a kill frame that names the heartbeat,
+and a ("heartbeat_lost", name) event. A call that sends input members
 (`Run.inputs`) feeds them as input frames after the header; the fake wrapper
 waits for them, holds each to the size and the pin its header gives it as
 wrapper/control does, and refuses a mismatch as the wrapper does, exit
@@ -203,10 +204,16 @@ def framed(members: list[tuple[str, bytes | frames.Measured]], status: int = 0, 
     return out.getvalue()
 
 
-def withheld(name: str, cap: int, status: int) -> bytes:
-    """What the wrapper writes for a tool that never started or was killed: its member declared and never sent."""
+def withheld(name: str, cap: int, status: int, kill: str = "") -> bytes:
+    """What the wrapper writes, in format version 4, for a tool that never started or was killed: its member declared
+    and never sent, then a kill frame that names why the wrapper killed it (frames.KILLS), or with no kill a final
+    frame of count 0."""
+    out = io.BytesIO()
+    if kill:
+        frames.write(out, [(name, b"")], status, {name: cap}, magic=frames.MAGIC_V4, kill=kill)
+        return out.getvalue()
     raw = name.encode("ascii")
-    return frames.MAGIC + struct.pack(">HB", 1, len(raw)) + raw + struct.pack(">QBiH", cap, frames.FINAL, status, 0)
+    return frames.MAGIC_V4 + struct.pack(">HB", 1, len(raw)) + raw + struct.pack(">QBiH", cap, frames.FINAL, status, 0)
 
 
 def header_caps(header: bytes, manifest: dict[str, int]) -> dict[str, int]:
@@ -269,15 +276,18 @@ def wrapper_output(manifest: dict[str, int], code: int, out: bytes, err: bytes) 
     Already framed output passes through, and so do docker run's own exits (125, 126 and 127), which the harness
     classes before it reads a frame. Otherwise the one member carries the tool's stdout under the final frame's
     status; a tool that wrote nothing sends an empty member frame with what was measured, and one whose stdout passed
-    the member's cap is killed, exit 137, with its member withheld.
+    the member's cap is killed, exit 137, with its member withheld and a kill frame that names the cap. The stream is
+    format version 4, as the wrapper writes it.
     """
-    if out.startswith((frames.MAGIC, frames.MAGIC_V1)) or code in (125, 126, 127):
+    if out.startswith((frames.MAGIC, frames.MAGIC_V1, frames.MAGIC_V4)) or code in (125, 126, 127):
         return code, out
     ((name, cap),) = manifest.items()
     if len(out) > cap:
-        return 137, withheld(name, cap, 137)
+        return 137, withheld(name, cap, 137, "oversize")
     body: bytes | frames.Measured = out if out else frames.Measured(stdout=0, exit=code, stderr=len(err))
-    return code, framed([(name, body)], code, {name: cap})
+    stream = io.BytesIO()
+    frames.write(stream, [(name, body)], code, {name: cap}, magic=frames.MAGIC_V4)
+    return code, stream.getvalue()
 
 
 
@@ -756,7 +766,7 @@ class FakeBackend:
                 with self._lock:
                     self.events.append(("heartbeat_lost", run.name))
                 ((member, cap),) = header_caps(run.header, run.prof.output_manifest or {}).items()
-                return subprocess.CompletedProcess(run.argv, 137, withheld(member, cap, 137), b"knight-wrapper: the tool's output is not sent: heartbeat\n")
+                return subprocess.CompletedProcess(run.argv, 137, withheld(member, cap, 137, "heartbeat"), b"knight-wrapper: the tool's output is not sent: heartbeat\n")
             if stdin is not None and run.inputs:
                 # As the wrapper: the input frames are read whole and each held to its pin before the tool starts.
                 ends = len(run.header) + len(sent)

@@ -225,6 +225,17 @@ GATED_CLASSES = {"exploit", "capture"}
 FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
+# Why the in-image wrapper killed a tool, as its kill frame names it (frames.KILLS, format version 4): what the reason
+# says, and the failure the record gives. A kill at a member cap is output over its cap and a kill at the wrapper's
+# deadline is Knight's timeout, whichever clock ran out first; the rest are the tool's exit, with the kill named. A
+# 137 the wrapper sent no kill frame for is a kill it did not send, usually the memory limit, and is never read as a cap.
+WRAPPER_KILLS = {
+    "oversize": ("the in-image wrapper killed it when its output passed {cap}", "output_cap"),
+    "deadline": ("the in-image wrapper killed it at its deadline", "knight_timeout"),
+    "heartbeat": ("the in-image wrapper killed it when the harness's heartbeat stopped", "tool_exit"),
+    "term": ("the in-image wrapper killed it after it passed on a SIGTERM", "tool_exit"),
+    "drain": ("the in-image wrapper killed what still held the tool's stdout after the tool exited", "tool_exit"),
+}
 # Why a replay call is refused with no unlocked reader of its engagement: the run loop never asks for a passphrase.
 NO_READER = ("a replay call reads its finding from the engagement's sealed evidence, and this run was given no reader that "
              "holds {engagement}'s key; run it from knight run or knight verify, which unlock the key once before the first call")
@@ -403,7 +414,8 @@ def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]
 
     Every frame is read before any member is returned, so a violation anywhere in the stream leaves nothing to store.
     Raises frames.FrameError for any violation the reader finds, and with the harness's own reason `status` when the
-    final frame's exit status is not the process's exit code. This reads a stream held whole; _execute reads a framed
+    final frame's exit status is not the process's exit code, or the stream ends in a kill frame (frames.py, version
+    4), since a run the wrapper killed sends no member. This reads a stream held whole; _execute reads a framed
     call's frames as its capture gets them (FramedCapture) and links its members only once the tool exited 0.
     The list is never empty: a header declares at least one member and the reader refuses a stream in which a declared
     member never arrived (`count`). A member arrives with no bytes only when the profile marks it may_be_empty and the
@@ -411,7 +423,7 @@ def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]
     """
     items = list(frames.read(io.BytesIO(proc.stdout), container.member_caps(prof.output_manifest or {}, keep), prof.may_be_empty))
     end = items[-1]
-    if not isinstance(end, frames.End) or end.status != proc.returncode:
+    if not isinstance(end, frames.End) or end.status != proc.returncode or end.kill:
         raise _status_error(end if isinstance(end, frames.End) else None, proc.returncode)
     return [item for item in items if isinstance(item, frames.Member)]
 
@@ -435,8 +447,37 @@ def store_members(engagement: str, members: list[frames.Member]) -> list[dict[st
 
 
 def _status_error(end: frames.End | None, code: int) -> frames.FrameError:
+    if end is not None and end.kill:
+        return frames.FrameError("status", f"the kill frame says the in-image wrapper killed the tool ({end.kill}) and the process exited with {code}")
     claimed = end.status if end is not None else None
     return frames.FrameError("status", f"the final frame says the tool exited with {claimed}, the process exited with {code}")
+
+
+def _exit_hint(code: int, capture: FramedCapture | None, cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int]) -> tuple[str, str]:
+    """What a non-zero exit's reason adds after the code, and the failure the record gives it.
+
+    A framed call's stream that verified to an end whose status is the exit names the kill the wrapper sent, if any
+    (WRAPPER_KILLS); a 137 with no kill is a kill the wrapper did not send. An unwrapped call has no frame to ask.
+    """
+    failed = "docker" if code in DOCKER_EXITS else "tool_exit"
+    end = capture.end if capture is not None and capture.error is None and capture.fault is None else None
+    if end is not None and end.status == code and end.kill:
+        said, failed = WRAPPER_KILLS[end.kill]
+        if end.kill == "oversize":
+            cap = "a member's cap"
+            if len(cut_caps) == 1:
+                ((name, size),) = cut_caps.items()
+                cap = f"its {size} byte member cap" + (f", which {cut_by} cut from the profile's {declared[name]}" if cut_by is not None else "")
+            said = said.format(cap=cap)
+        return f" ({said})", failed
+    if code != 137:
+        return "", failed
+    if capture is None:
+        # 137 is SIGKILL: a tool over its memory limit, or one Knight killed for too much output.
+        return " (killed: usually its memory limit, or output over the cap)", failed
+    if end is not None and end.status == code:
+        return " (killed by a signal the in-image wrapper did not send: usually its memory limit)", failed
+    return " (killed with no final frame from the in-image wrapper: usually its memory limit)", failed
 
 
 class FramedCapture:
@@ -2036,7 +2077,7 @@ def _execute(
         broke = capture.error
         if broke is None and capture.fault is not None:
             raise capture.fault
-        if broke is None and (capture.end is None or capture.end.status != proc.returncode):
+        if broke is None and (capture.end is None or capture.end.status != proc.returncode or capture.end.kill):
             broke = _status_error(capture.end, proc.returncode)
         if broke is not None:
             why = broke.reason
@@ -2061,15 +2102,10 @@ def _execute(
     if proc.stderr:
         extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
     if proc.returncode != 0:
-        # 137 is SIGKILL: a tool over its memory limit, or one Knight killed for too much output.
-        # The wrapper kills a tool past a member cap the call's cap cut, so the hint names that cap and what cut it.
-        over = "output over the cap"
-        if cut_by is not None:
-            ((name, cap),) = cut_caps.items()
-            over = f"output over its {cap} byte member cap, which {cut_by} cut from the profile's {declared[name]}"
-        hint = f" (killed: usually its memory limit, or {over})" if proc.returncode == 137 else ""
+        # A framed call's kill frame says why the in-image wrapper killed the tool: past a member cap, which names that
+        # cap and what cut it, or at its deadline, after a lost heartbeat, a forwarded SIGTERM or a stdout still held.
+        hint, extra["failure"] = _exit_hint(proc.returncode, capture, cut_caps, cut_by, declared)
         result.reasons = [f"tool exited with {proc.returncode}{hint}"]
-        extra["failure"] = "docker" if proc.returncode in DOCKER_EXITS else "tool_exit"
         # docker run's own exits are the daemon failing, never the tool.
         result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS else failure.TOOL
     elif prof.data.get("parser"):

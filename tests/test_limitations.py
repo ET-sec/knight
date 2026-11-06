@@ -275,26 +275,32 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
         assert phrase in effect, f"the heartbeat row does not say {phrase!r}"
     # The wrapper's deadline is the harness host's wall clock, read on the daemon's. daemons.bounded
     # classes the call at the harness's timeout whatever the container does after, and KILL_SECONDS
-    # bounds only the docker kill that follows, so the call reads as the tool's exit only once the daemon's clock
-    # leads by about the whole grace.
+    # bounds only the docker kill that follows. The kill frame names the deadline, so a wrapper kill
+    # at a daemon clock that leads by the whole grace reads as Knight's timeout too, and only the shorter run is left.
     gap, effect, closed = _row_with(rows, "The wrapper's deadline is read on the daemon's clock")
     for phrase in ("`container.control_header`", "wall clock time from the harness host's clock", "`daemons.bounded`",
                    "`container.KILL_SECONDS` only bounds the docker kill that follows", "still reads as Knight's timeout",
-                   "by more than about `container.WRAPPER_GRACE_SECONDS`", "exit 137", "`tool_exit`", "No check compares the two clocks"):
+                   "by more than about `container.WRAPPER_GRACE_SECONDS`", "exit 137", "`knight_timeout`", "never as the tool's own exit (`tool_exit`)",
+                   "kill frame names its deadline", "the tool gets less time than its timeout", "No check compares the two clocks"):
         assert phrase in effect, f"the wrapper clock row does not say {phrase!r}"
     assert "less `container.KILL_SECONDS`" not in effect, "the wrapper clock row still puts the misread at the grace less the kill's bound"
-    # Pull request 3b closes it with a kill reason in the final frame, so the harness
-    # never infers a deadline kill from either clock; a clock check and a relative deadline were both rejected.
-    assert closed.startswith("Slice 3.6 pull request 3b: the final frame names why the wrapper killed"), closed
-    for phrase in ("deadline", "heartbeat", "never infers a deadline kill from either clock"):
+    assert "where it should read as Knight's timeout" not in effect, "the wrapper clock row still says a deadline kill reads as the tool's exit"
+    # Pull request 3b's kill frame names why the wrapper killed, so the harness never
+    # infers a deadline kill from either clock; a clock check and a relative deadline were both rejected, so the run a
+    # leading daemon clock cuts short is accepted.
+    assert closed.startswith("Accepted since slice 3.6 pull request 3b: the kill frame names why the wrapper killed"), closed
+    for phrase in ("deadline", "heartbeat", "never infers a deadline kill from either clock", "cuts short is accepted"):
         assert phrase in closed, f"the wrapper clock row's Closed by does not say {phrase!r}"
     assert "counts from its own start" not in closed and "check of the daemon's clock" not in closed, closed
     gap, effect, closed = _row_with(rows, "A call's cap cuts a member's cap")
-    for phrase in ("`member_caps`", "`container.MIN_MEMBER`", "`wire.MAX_CAP`", "`max_output_mb`", "`tool_exit`", "memory limit"):
+    assert gap == "A call's cap cuts a member's cap", "the cut cap row still says a kill at the cut cap reads as the tool's exit"
+    for phrase in ("`member_caps`", "`container.MIN_MEMBER`", "`wire.MAX_CAP`", "`max_output_mb`", "`output_cap`", "names the cap in its kill frame",
+                   "the reason names the cut cap and what cut it", "`tool_exit`", "memory limit", "never names a cap"):
         assert phrase in effect, f"the cut cap row does not say {phrase!r}"
+    assert "The final frame does not say why the wrapper killed" not in effect
     # A record holds member_caps only when a cap was cut, and the docs say what its absence means.
     assert "with no `member_caps` ran each member under the cap its profile declares" in effect
-    assert "pull request 3b" in closed
+    assert closed.startswith("By design: the wrapper's kill frame names a kill"), closed
     gap, effect, closed = _row_with(rows, "A change to the wrapper means installing and scanning nmap and naabu again")
     for phrase in ("`wrapper/`", "`exec_sha256`", "`tool_not_installed`", "`knight tools install`", "`knight tools scan`", "waivers"):
         assert phrase in effect, f"the reinstall row does not say {phrase!r}"
@@ -362,13 +368,17 @@ def test_decision_0041_records_frames_inputs_and_the_bake() -> None:
     index = (decisions / "README.md").read_text()
     row = next(line for line in index.splitlines() if line.startswith(f"| [0041]({name}) |"))
     # The index row names the dated notes, as the rows of 0023 and 0030 do.
-    assert row.endswith("| Proposed, slice 3.6 pull requests 1 and 2 built; notes of 2026-11-04 and 2026-11-05 |")
+    assert row.endswith("| Proposed, slice 3.6 pull requests 1 and 2 built; notes of 2026-11-04, 2026-11-05 and 2026-11-06 |")
     assert index.index("[0039]") < index.index("[0041]") < index.index("## Format")
     # The dated notes are bullets under one Notes heading, as in every other decision.
     assert "\n## Note," not in adr, "ADR 0041 still gives a dated note a heading of its own"
     bullets = [line for line in adr.split("\n## Notes\n", 1)[-1].splitlines() if line.startswith("- Note, ")]
-    assert [line[:len("- Note, 2026-11-04:")] for line in bullets] == ["- Note, 2026-11-04:", "- Note, 2026-11-05:"]
+    assert [line[:len("- Note, 2026-11-04:")] for line in bullets] == ["- Note, 2026-11-04:", "- Note, 2026-11-05:", "- Note, 2026-11-06:"]
     assert bullets[0].startswith("- Note, 2026-11-04: format version 2 and the measured empty member.")
+    # The frames version note for the kill frame, and the bad magic that stays refused.
+    assert bullets[2].startswith("- Note, 2026-11-06: format version 4 and the kill frame.")
+    for phrase in ("`KNF4`", "`KNF3`", "`bad_magic.bin`", "`frames.KILLS`", "`output_cap`", "`knight_timeout`", "memory limit", "byte for byte"):
+        assert phrase in bullets[2], f"the version 4 note does not say {phrase!r}"
     for other, says in (("0021-approval-2.md", "`max_output_mb`"), ("0022-evidence-sealed-per-engagement.md", "`evidence.Writer`")):
         notes = (decisions / other).read_text().split("## Notes", 1)[1]
         note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-01:") and f"]({name})" in line]

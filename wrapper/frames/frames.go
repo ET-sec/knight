@@ -7,10 +7,13 @@
 // anything of that length is allocated, a body is read a chunk of at most Chunk bytes at a time, and a byte
 // after the final frame is refused. SHA-256 is the Secure Hash Algorithm 256.
 //
-// The format is at version 2 (Magic): version 1 (MagicV1) plus the empty member frame, which carries what the
-// wrapper measured of a tool that wrote nothing to stdout. Write and WriteDeclared send version 2, and the reader
-// takes both versions, as the Python reader does. ReadAllowing accepts an empty member frame only for a member the
-// caller marks may-be-empty, and only when no stdout byte was read and the tool exited 0.
+// Version 2 (Magic) is version 1 (MagicV1) plus the empty member frame, which carries what the wrapper measured of a
+// tool that wrote nothing to stdout. Version 4 (MagicV4) is version 2 plus the kill frame, which ends the stream of a
+// run the wrapper killed in place of the final frame and names why, one of Kills. There is no version 3: "KNF3" is
+// the magic the bad_magic.bin vector holds as one the reader refuses. Write and WriteDeclared send version 2, WriteRun,
+// which the wrapper uses, sends version 4, and the reader takes all three versions, as the Python reader does.
+// ReadAllowing accepts an empty member frame only for a member the caller marks may-be-empty, and only when no stdout
+// byte was read and the tool exited 0.
 //
 // This package is standard library only and reads no file.
 package frames
@@ -31,9 +34,11 @@ import (
 const (
 	Magic      = "KNF2"
 	MagicV1    = "KNF1"
+	MagicV4    = "KNF4"
 	TypeMember = 0x01
 	TypeFinal  = 0x02
 	TypeEmpty  = 0x03
+	TypeKill   = 0x04
 	MaxMembers = 64
 	MaxName    = 64
 	Chunk      = 64 * 1024
@@ -53,6 +58,10 @@ var Reasons = []string{
 	"count",
 	"trailing",
 }
+
+// Kills are why the wrapper killed a tool, as a kill frame's byte names them, the same list as frames.KILLS: the
+// byte is the index here plus one.
+var Kills = []string{"oversize", "deadline", "heartbeat", "term", "drain"}
 
 // Error is a frame stream that broke the format. Reason is one code from Reasons.
 type Error struct {
@@ -75,10 +84,12 @@ type Member struct {
 	Empty  string
 }
 
-// End is the final frame: the writer's exit status and its own member count.
+// End is the final frame, or the kill frame: the writer's exit status, its own member count and, for a kill frame,
+// the kill it names from Kills ("" for a final frame).
 type End struct {
 	Status int32
 	Count  uint16
+	Kill   string
 }
 
 // Body is one member to write: its name and its bytes, or, with Empty set and no bytes, an empty member frame.
@@ -170,7 +181,7 @@ func readHeader(r io.Reader, manifest map[string]uint64) (string, map[string]uin
 	if err := exact(r, magic[:], "header"); err != nil {
 		return "", nil, err
 	}
-	if string(magic[:]) != Magic && string(magic[:]) != MagicV1 {
+	if string(magic[:]) != Magic && string(magic[:]) != MagicV1 && string(magic[:]) != MagicV4 {
 		return "", nil, fail("header", "bad magic %s", repr("b", magic[:]))
 	}
 	var two [2]byte
@@ -252,7 +263,10 @@ func ReadAllowing(r io.Reader, manifest map[string]uint64, mayBeEmpty map[string
 		if kind == TypeFinal {
 			return readFinal(r, declared, seen, exits)
 		}
-		if kind != TypeMember && !(kind == TypeEmpty && magic == Magic) {
+		if kind == TypeKill && magic == MagicV4 {
+			return readKill(r, len(seen))
+		}
+		if kind != TypeMember && !(kind == TypeEmpty && (magic == Magic || magic == MagicV4)) {
 			return End{}, fail("header", "unknown frame type byte 0x%02x", kind)
 		}
 		if len(seen) >= len(declared) {
@@ -419,11 +433,41 @@ func Write(w io.Writer, members []Body, status int32, caps map[string]uint64) er
 	return WriteVersion(w, Magic, members, status, caps)
 }
 
-// WriteVersion is Write with the version's magic, Magic or MagicV1. Version 1 has no empty member frame, so a body
-// with Empty set is refused in it.
+// readKill reads a kill frame after its type byte and checks it in the Python reader's order: its 7 bytes, its kill
+// byte, its count against the members read, any member read before it, then that nothing follows. A killed run
+// declared members it never sent, so no declared member is missing from it.
+func readKill(r io.Reader, read int) (End, error) {
+	var raw [4 + 2 + 1]byte
+	if err := exact(r, raw[:], "truncated"); err != nil {
+		return End{}, err
+	}
+	code := raw[6]
+	if code < 1 || int(code) > len(Kills) {
+		return End{}, fail("header", "unknown kill reason byte 0x%02x", code)
+	}
+	end := End{Status: int32(binary.BigEndian.Uint32(raw[:4])), Count: binary.BigEndian.Uint16(raw[4:6]), Kill: Kills[code-1]}
+	if int(end.Count) != read {
+		return End{}, fail("count", "kill count %d does not equal the %d members read", end.Count, read)
+	}
+	if read > 0 {
+		return End{}, fail("count", "a killed run sends no member, and %d arrived before the kill frame", read)
+	}
+	var one [1]byte
+	n, err := io.ReadFull(r, one[:])
+	if n > 0 {
+		return End{}, fail("trailing", "a byte follows the kill frame")
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return End{}, err
+	}
+	return end, nil
+}
+
+// WriteVersion is Write with the version's magic, Magic, MagicV1 or MagicV4. Version 1 has no empty member frame, so
+// a body with Empty set is refused in it. It writes no kill frame; WriteRun does.
 func WriteVersion(w io.Writer, magic string, members []Body, status int32, caps map[string]uint64) error {
-	if magic != Magic && magic != MagicV1 {
-		return fmt.Errorf("frames: magic %q is neither version 1 nor version 2", magic)
+	if magic != Magic && magic != MagicV1 && magic != MagicV4 {
+		return fmt.Errorf("frames: magic %q is not version 1, 2 or 4", magic)
 	}
 	if len(members) > 0xffff {
 		return fmt.Errorf("frames: %d members, the count field holds at most 65535", len(members))
@@ -480,17 +524,41 @@ type Declared struct {
 // WriteDeclared writes a version 2 stream: a header that declares every entry of declared in order, one member
 // frame per body in order, or an empty member frame for a body with Empty set, and the final frame with status and
 // the count of bodies sent. A declared member with no body is never sent, so a reader refuses the stream with
-// "count"; the wrapper writes that when it withholds the output. An empty member frame is written as measured, since
+// "count"; the wrapper, which withholds a killed tool's output, writes with WriteRun and names the kill. An empty member frame is written as measured, since
 // only the reader holds the profile's may-be-empty marks. It refuses, before it writes a byte, what the reader
 // would refuse without its manifest: a declared count outside 1 to MaxMembers, a bad or repeated name, a body that
 // was not declared, sent twice, empty with no measure, both bytes and a measure, or over its cap.
 func WriteDeclared(w io.Writer, declared []Declared, members []Body, status int32) error {
+	return writeDeclared(w, Magic, declared, members, status, "")
+}
+
+// WriteRun is WriteDeclared in version 4, the stream the wrapper writes for a run. With kill "" it ends in the final
+// frame, as WriteDeclared does. With a kill from Kills, the wrapper killed the tool and withheld its output: every
+// entry of declared is in the header, no member is sent, and a kill frame with status, count 0 and the kill ends the
+// stream. It refuses a kill it does not know and a kill with any body, before it writes a byte.
+func WriteRun(w io.Writer, declared []Declared, members []Body, status int32, kill string) error {
+	return writeDeclared(w, MagicV4, declared, members, status, kill)
+}
+
+func writeDeclared(w io.Writer, magic string, declared []Declared, members []Body, status int32, kill string) error {
+	code := 0
+	for i, k := range Kills {
+		if k == kill {
+			code = i + 1
+		}
+	}
+	if kill != "" && code == 0 {
+		return fmt.Errorf("frames: unknown kill %q, not one of %v", kill, Kills)
+	}
+	if kill != "" && len(members) > 0 {
+		return fmt.Errorf("frames: a killed run withholds every member, and %d bodies were given", len(members))
+	}
 	if len(declared) < 1 || len(declared) > MaxMembers {
 		return fmt.Errorf("frames: %d declared members, the reader takes 1 to %d", len(declared), MaxMembers)
 	}
 	caps := make(map[string]uint64, len(declared))
 	var head bytes.Buffer
-	head.WriteString(Magic)
+	head.WriteString(magic)
 	head.Write(binary.BigEndian.AppendUint16(nil, uint16(len(declared))))
 	for _, d := range declared {
 		if _, err := CheckName([]byte(d.Name)); err != nil {
@@ -520,6 +588,13 @@ func WriteDeclared(w io.Writer, declared []Declared, members []Body, status int3
 			return fmt.Errorf("frames: %s is %d bytes, over its cap %d", quoted(m.Name), len(m.Data), limit)
 		}
 		sent[m.Name] = true
+	}
+	if kill != "" {
+		head.WriteByte(TypeKill)
+		head.Write(binary.BigEndian.AppendUint32(nil, uint32(status)))
+		head.Write([]byte{0, 0, byte(code)})
+		_, err := w.Write(head.Bytes())
+		return err
 	}
 	if _, err := w.Write(head.Bytes()); err != nil {
 		return err

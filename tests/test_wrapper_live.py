@@ -39,19 +39,20 @@ it starts, which shows only that it ran.
    which Docker never leaves empty, and the test fails.
 5. A tool holding stdin open still loses to the heartbeat: the harness stops its heartbeats with the pipe still open
    and the probe trying to hold the wrapper's stdin, and the wrapper kills the tool once its loss window passes, long
-   before the call's timeout, withholds the member and exits 137.
-6. The deadline kills the tool before the final frame: with the wrapper's deadline set before the harness's timeout,
-   the wrapper kills the probe at its deadline and the stream ends in a final frame of status 137 with the member
-   withheld, and nothing follows it. Every other process is gone before that frame: the probe's child in a session
+   before the call's timeout, withholds the member, ends the stream in a kill frame that names the heartbeat and
+   exits 137.
+6. The deadline kills the tool before the kill frame: with the wrapper's deadline set before the harness's timeout,
+   the wrapper kills the probe at its deadline and the stream ends in a kill frame of status 137 that names the
+   deadline, with the member withheld, and nothing follows it (frames.py, version 4). Every other process is gone before that frame: the probe's child in a session
    of its own, which a kill of the probe's process group misses, writes a line every tenth of a second once the
    probe is gone, and none of them reaches the wrapper's stderr, so the wrapper's kill of every process (process 1's
    kill(-1) in wrapper/supervise) ended it with the probe. Without that kill the child would hold the tool's stdout
-   through the drain grace and its lines would be copied before the final frame. The child's start line shows the
+   through the drain grace and its lines would be copied before the kill frame. The child's start line shows the
    tool ran, so the deadline that passed before the tool started, which the wrapper reports the same way, cannot
    stand in for the kill, and the deadline falls DEADLINE seconds out, well after the container starts.
 7. A child the tool leaves behind is gone by the final frame: the probe starts a child in a session of its own,
    waits until it has left the probe's process group, and exits 0 on its own long before the wrapper's deadline. The
-   stream ends in the tool's own exit, a final frame of status 0 with the member sent, and no kill is named. Half a
+   stream ends in the tool's own exit, a version 4 final frame of status 0 with the member sent, and no kill is named. Half a
    second after the probe is gone the child starts writing a line every tenth of a second, and none of them reaches
    the wrapper's stderr, so the child was gone before the wrapper stopped reading that stderr and wrote the final
    frame. The kill of the probe's process group misses the child, so what ends it is the sweep the wrapper makes as
@@ -169,13 +170,14 @@ def member(proc: Any) -> frames.Member:
 
 
 def killed(proc: Any, cause: str) -> None:
-    """The call ended in a kill for `cause`: exit 137, the member declared and withheld, the final frame last, and the
-    wrapper's own line naming the cause on stderr. The reader refuses the stream for the missing member."""
+    """The call ended in a kill for `cause`: exit 137, the member declared and withheld, a kill frame that names the
+    cause last, and the wrapper's own line naming the cause on stderr. The reader takes the stream, and the harness
+    refuses to link a member from a killed run (`status`)."""
     assert proc.returncode == 137, (proc.returncode, proc.stderr[-2000:], RUNTIME)
-    assert proc.stdout == fakebackend.withheld(MEMBER, CAP, 137), (proc.stdout[-200:], RUNTIME)
+    assert proc.stdout == fakebackend.withheld(MEMBER, CAP, 137, cause), (proc.stdout[-200:], RUNTIME)
     with pytest.raises(frames.FrameError) as refused:
         run.read_members(PROBE_PROFILE, proc, container.MAX_OUTPUT)
-    assert refused.value.reason == "count"
+    assert refused.value.reason == "status" and f"killed the tool ({cause})" in str(refused.value)
     assert f"knight-wrapper: the tool's output is not sent: {cause}\n".encode() in proc.stderr, (proc.stderr[-2000:], RUNTIME)
 
 
@@ -298,6 +300,7 @@ def test_a_child_the_tool_leaves_behind_is_gone_by_the_final_frame(probe_image: 
     # the timeout plus WRAPPER_GRACE_SECONDS out (docstring, item 7).
     outcome, proc = probe(probe_image, "orphan")
     # The final frame is the tool's own exit: status 0, the member sent, and no kill named.
+    assert proc.stdout.startswith(frames.MAGIC_V4), (proc.stdout[:16], RUNTIME)
     assert member(proc).data == b"exited", RUNTIME
     assert b"the tool's output is not sent" not in proc.stderr, (proc.stderr[-2000:], RUNTIME)
     # The child ran, in a session of its own, and was gone before it could write once the probe had been gone a while.

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -40,6 +41,18 @@ var goldenRows = []string{
 	"extra_member.bin",
 	"good.bin",
 	"good_v2.bin",
+	"good_v4.bin",
+	"kill_after_member.bin",
+	"kill_count.bin",
+	"kill_deadline.bin",
+	"kill_drain.bin",
+	"kill_heartbeat.bin",
+	"kill_in_v2.bin",
+	"kill_oversize.bin",
+	"kill_term.bin",
+	"kill_trailing.bin",
+	"kill_truncated.bin",
+	"kill_unknown.bin",
 	"name_control.bin",
 	"name_empty_header.bin",
 	"name_empty_member.bin",
@@ -72,6 +85,13 @@ var goodBodies = map[string][]Body{
 	"good_v2.bin":          {{Name: "alpha", Data: []byte("first body")}},
 	"empty_ok.bin":         {{Name: "alpha", Empty: &Measured{}}},
 	"empty_spoke.bin":      {{Name: "alpha", Empty: &Measured{Stderr: 12}}},
+	"good_v4.bin":          {{Name: "alpha", Data: []byte("first body")}},
+	// A killed run sends no member, so its vectors hold no body.
+	"kill_oversize.bin":  {},
+	"kill_deadline.bin":  {},
+	"kill_heartbeat.bin": {},
+	"kill_term.bin":      {},
+	"kill_drain.bin":     {},
 }
 
 type wantMember struct {
@@ -89,6 +109,8 @@ type vector struct {
 	Status   *int32            `json:"status"`
 	// MayBeEmpty names the members the profile marks may-be-empty, the only ones an empty frame may carry.
 	MayBeEmpty []string `json:"may_be_empty"`
+	// Kill names why the wrapper killed the tool, for a vector that ends in a kill frame.
+	Kill string `json:"kill"`
 }
 
 // marked is the set of names a vector marks may-be-empty.
@@ -217,6 +239,9 @@ func TestEveryGoldenVectorReadsAsItsManifest(t *testing.T) {
 			if end.Status != *v.Status {
 				t.Errorf("status %d, want %d", end.Status, *v.Status)
 			}
+			if end.Kill != v.Kill {
+				t.Errorf("kill %q, want %q", end.Kill, v.Kill)
+			}
 			if int(end.Count) != len(members) {
 				t.Errorf("final count %d, members %d", end.Count, len(members))
 			}
@@ -255,10 +280,18 @@ func TestTheWriterReproducesTheGoodVectors(t *testing.T) {
 					t.Fatalf("body %d of goodBodies is not the member manifest.json describes", i)
 				}
 			}
-			// The vector's magic names the version to write.
+			// The vector's magic names the version to write; a killed run is written as the wrapper writes it.
 			want := readVector(t, name)
 			var out bytes.Buffer
-			if err := WriteVersion(&out, string(want[:4]), bodies, *v.Status, v.Manifest); err != nil {
+			if v.Kill != "" {
+				var declared []Declared
+				for _, n := range slices.Sorted(maps.Keys(v.Manifest)) {
+					declared = append(declared, Declared{n, v.Manifest[n]})
+				}
+				if err := WriteRun(&out, declared, bodies, *v.Status, v.Kill); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+			} else if err := WriteVersion(&out, string(want[:4]), bodies, *v.Status, v.Manifest); err != nil {
 				t.Fatalf("write: %v", err)
 			}
 			if !bytes.Equal(out.Bytes(), want) {
@@ -554,6 +587,12 @@ func FuzzRead(f *testing.F) {
 		if int(end.Count) != len(members) {
 			t.Fatalf("an accepted stream with count %d and %d members", end.Count, len(members))
 		}
+		if end.Kill != "" {
+			if len(members) != 0 || !slices.Contains(Kills, end.Kill) {
+				t.Fatalf("an accepted kill %q with %d members", end.Kill, len(members))
+			}
+			return
+		}
 		bodies := make([]Body, len(members))
 		for i, m := range members {
 			if uint64(len(m.Data)) > manifest[m.Name] || (len(m.Data) == 0) != (m.Empty != "") || (m.Empty != "" && !marked[m.Name]) {
@@ -793,5 +832,99 @@ func TestAnEmptyMembersExitMustEqualTheFinalFramesStatus(t *testing.T) {
 	members, _, err = readMarked(bytes.NewReader(slices.Concat(head, empty("alpha", 0, 0, 0), finalWith(0, 1))), manifest, marked)
 	if err != nil || len(members) != 1 || members[0].Empty != "clean" {
 		t.Fatalf("an empty member under status 0 must read: %v %+v", err, members)
+	}
+}
+
+// kill builds a kill frame by hand, as tests/test_frames.py _kill does.
+func kill(code byte, status int32, count byte) []byte {
+	return []byte{TypeKill, byte(uint32(status) >> 24), byte(uint32(status) >> 16), byte(uint32(status) >> 8), byte(status), 0, count, code}
+}
+
+// Version 4 is version 2 plus the kill frame, which ends a killed run's stream in place of the final frame and names
+// why the wrapper killed the tool, so the harness tells a kill at a member cap from one at the deadline and both from
+// a kill the wrapper did not send.
+func TestVersion4EndsAKilledStreamWithAKillFrameThatNamesWhy(t *testing.T) {
+	if MagicV4 != "KNF4" || TypeKill != 0x04 || !slices.Equal(Kills, []string{"oversize", "deadline", "heartbeat", "term", "drain"}) {
+		t.Fatalf("magic %q, type %#x, kills %v", MagicV4, TypeKill, Kills)
+	}
+	head := slices.Concat([]byte(MagicV4), header(entry{"alpha", 1024})[4:])
+	manifest := map[string]uint64{"alpha": 1024}
+	for i, why := range Kills {
+		raw := slices.Concat(head, kill(byte(i+1), 137, 0))
+		if !bytes.Equal(raw, readVector(t, "kill_"+why+".bin")) {
+			t.Errorf("%s: the hand built stream is not its vector", why)
+		}
+		members, end, err := readAll(bytes.NewReader(raw), manifest)
+		if err != nil || len(members) != 0 || end != (End{137, 0, why}) {
+			t.Errorf("%s: %v %v %+v", why, err, members, end)
+		}
+		var out bytes.Buffer
+		if err := WriteRun(&out, []Declared{{"alpha", 1024}}, nil, 137, why); err != nil || !bytes.Equal(out.Bytes(), raw) {
+			t.Errorf("%s: WriteRun wrote % x, %v", why, out.Bytes(), err)
+		}
+	}
+	var out bytes.Buffer
+	if err := WriteRun(&out, []Declared{{"alpha", 1024}}, []Body{{Name: "alpha", Data: []byte("first body")}}, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out.Bytes(), readVector(t, "good_v4.bin")) || !bytes.Equal(out.Bytes()[4:], readVector(t, "good_v2.bin")[4:]) {
+		t.Fatalf("a run with no kill is version 2 under the version 4 magic: % x", out.Bytes())
+	}
+	if _, end, err := readAll(bytes.NewReader(out.Bytes()), manifest); err != nil || end != (End{0, 1, ""}) {
+		t.Fatalf("a version 4 run with no kill ends as version 2 does: %v %+v", err, end)
+	}
+	if err := WriteVersion(io.Discard, MagicV4, []Body{{Name: "alpha", Data: []byte("x")}}, 0, nil); err != nil {
+		t.Fatalf("WriteVersion refused version 4: %v", err)
+	}
+}
+
+func TestAKillFrameIsCheckedInOrderAndReadOnlyInVersion4(t *testing.T) {
+	manifest := map[string]uint64{"alpha": 1024}
+	marked := map[string]bool{"alpha": true}
+	v4 := slices.Concat([]byte(MagicV4), header(entry{"alpha", 1024})[4:])
+	cases := []struct {
+		what   string
+		stream []byte
+		want   string
+		check  string
+	}{
+		{"a kill frame cut short", slices.Concat(v4, kill(2, 137, 0)[:7]), "truncated", "wanted 7 bytes, got 6"},
+		{"kill byte 0 with a wrong count and a trailing byte", slices.Concat(v4, kill(0, 137, 1), []byte{0}), "header", "unknown kill reason byte 0x00"},
+		{"kill byte 6 with a wrong count and a trailing byte", slices.Concat(v4, kill(6, 137, 1), []byte{0}), "header", "unknown kill reason byte 0x06"},
+		{"kill byte 0xff", slices.Concat(v4, kill(0xff, 137, 0)), "header", "unknown kill reason byte 0xff"},
+		{"a wrong count with a trailing byte", slices.Concat(v4, kill(2, 137, 1), []byte{0}), "count", "kill count 1 does not equal the 0 members read"},
+		{"a member before it with a trailing byte", slices.Concat(v4, member("alpha", 1, []byte("x")), kill(2, 137, 1), []byte{0}), "count", "a killed run sends no member"},
+		{"an empty member before it", slices.Concat(v4, empty("alpha", 0, 0, 0), kill(2, 137, 1)), "count", "a killed run sends no member"},
+		{"a byte after it", slices.Concat(v4, kill(2, 137, 0), []byte{0}), "trailing", "a byte follows the kill frame"},
+		{"a kill frame in version 2", slices.Concat(header(entry{"alpha", 1024}), kill(2, 137, 0)), "header", "unknown frame type byte 0x04"},
+		{"a kill frame in version 1", slices.Concat([]byte(MagicV1), header(entry{"alpha", 1024})[4:], kill(2, 137, 0)), "header", "unknown frame type byte 0x04"},
+		{"a kill frame under KNF3, the magic bad_magic.bin refuses", slices.Concat([]byte("KNF3"), header(entry{"alpha", 1024})[4:], kill(2, 137, 0)), "header", "bad magic"},
+	}
+	for _, c := range cases {
+		_, _, err := readMarked(bytes.NewReader(c.stream), manifest, marked)
+		var fe *Error
+		if !errors.As(err, &fe) || fe.Reason != c.want || !strings.Contains(err.Error(), c.check) {
+			t.Errorf("%s: want %q with %q, got %v", c.what, c.want, c.check, err)
+		}
+	}
+	members, _, err := readMarked(bytes.NewReader(slices.Concat(v4, empty("alpha", 0, 0, 0), final(1))), manifest, marked)
+	if err != nil || len(members) != 1 || members[0].Empty != "clean" {
+		t.Fatalf("version 4 reads the empty member frame: %v %+v", err, members)
+	}
+	refusals := []struct {
+		what    string
+		members []Body
+		kill    string
+		check   string
+	}{
+		{"a kill it does not know", nil, "memory", "unknown kill"},
+		{"a body with a kill", []Body{{Name: "alpha", Data: []byte("x")}}, "deadline", "withholds every member"},
+		{"an empty member with a kill", []Body{{Name: "alpha", Empty: &Measured{}}}, "deadline", "withholds every member"},
+	}
+	for _, r := range refusals {
+		var out bytes.Buffer
+		if err := WriteRun(&out, []Declared{{"alpha", 1024}}, r.members, 137, r.kill); err == nil || !strings.Contains(err.Error(), r.check) || out.Len() != 0 {
+			t.Errorf("%s: want %q before a byte is written, got %v and % x", r.what, r.check, err, out.Bytes())
+		}
 	}
 }
