@@ -444,8 +444,9 @@ def test_a_parser_that_forks_is_denied(confined, monkeypatch):
     # The control: unconfined, the probe forks and its new process exits. It runs in a fresh interpreter, since a
     # fork in this test process, which may hold threads, is one Python warns can deadlock.
     control = subprocess.run(
-        [sys.executable, "-I", "-c", "import sys;sys.path.insert(0,sys.argv[1]);from sandbox_fixtures import probes;"
-         "print(probes.probe_fork(b''))", str(TESTS)], capture_output=True, text=True, timeout=30, check=False)
+        [sys.executable, "-c", "import sys;sys.path.insert(0,sys.argv[1]);from sandbox_fixtures import probes;"
+         "print(probes.probe_fork(b''))", str(TESTS)], env=childenv.child_env(paths.home()), capture_output=True, text=True,
+        timeout=30, check=False)
     assert (control.returncode, control.stdout) == (0, "[{'result': 'forked'}]\n"), control.stderr
     with pytest.raises(confined.SandboxViolation):
         confined.parse(entry, b"", extra_roots=ROOTS)

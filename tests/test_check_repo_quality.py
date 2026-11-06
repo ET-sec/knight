@@ -29,6 +29,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import childenv
 import gitrepo
 
 REPO = Path(__file__).resolve().parents[1]
@@ -536,7 +537,8 @@ def _commit(root: Path, message: str) -> None:
 
 
 def _since(root: Path, ref: str, **config: str) -> subprocess.CompletedProcess[str]:
-    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    env = ({k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+           | childenv.child_env(os.environ["KNIGHT_HOME"]))
     # Each keyword is a git setting for this run only, as a user's git config would set it.
     for i, (key, value) in enumerate(config.items()):
         env |= {"GIT_CONFIG_COUNT": str(i + 1), f"GIT_CONFIG_KEY_{i}": key.replace("_", "."), f"GIT_CONFIG_VALUE_{i}": value}
@@ -577,7 +579,8 @@ def test_the_since_mode_reads_only_what_the_branch_adds(tmp_path):
         "acronyms: 0 errors, 1 warnings"]), res.stdout
     res = _since(root, "no-such-ref")
     assert res.returncode == 2 and "git could not give the diff against no-such-ref" in res.stderr
-    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    env = ({k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+           | childenv.child_env(os.environ["KNIGHT_HOME"]))
     res = subprocess.run([sys.executable, str(REPO / "scripts" / "acronyms.py")], cwd=root, env=env,
                          capture_output=True, text=True, timeout=60, check=False)
     assert res.returncode == 2 and "--since" in res.stderr

@@ -31,6 +31,7 @@ from typing import Any
 
 import pytest
 
+import childenv
 import knight
 import knightd_fixtures as kf
 import queue_rows
@@ -298,7 +299,7 @@ def test_knightd_reads_no_variable_from_its_environment():
 
 
 def test_the_process_start_time_of_a_process_that_is_gone_is_none():
-    child = subprocess.Popen([sys.executable, "-I", "-c", "pass"])
+    child = subprocess.Popen([sys.executable, "-c", "pass"], env=childenv.child_env(paths.home()))
     child.wait(timeout=60)
     assert knightd.process_started(child.pid) is None
     assert knightd.process_started(os.getpid()) == knightd.process_started(os.getpid())

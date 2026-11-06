@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import childenv
 from knight import parse
 from knight.verify import web
 
@@ -226,7 +227,8 @@ def test_a_table_that_does_not_load_leaves_every_module_importable(tmp_path):
         "    except (VerifyError, parse.ParseError) as exc:",
         "        print('refused:', type(exc).__name__, exc)",
     ])
-    env = {**os.environ, "PYTHONPATH": str(tmp_path / "src")}
+    env = {**os.environ, **childenv.child_env(os.environ["KNIGHT_HOME"]),
+           "PYTHONPATH": os.pathsep.join([str(tmp_path / "src"), str(childenv.NOANCHOR)])}
     got = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120, check=False)
     assert got.returncode == 0, got.stderr
     lines = got.stdout.splitlines()

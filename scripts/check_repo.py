@@ -2128,6 +2128,334 @@ def check_monkeypatch_undo(errors: list[str], tree: facts.Tree | None = None) ->
                    for line in sorted(_undo_lines(module))]
 
 
+# tests/conftest.py's fixtures that keep every test off this machine's real Knight state: the tripwire, the seam check,
+# the private home, the anchor seams and the admin file seam (its module docstring).
+ISOLATION_FIXTURES = frozenset({"_armed_tripwire", "_seams_stand", "_no_anchor", "_private_knight_home", "_no_admin_file"})
+# The tripwire's own module and the tests of the tripwire, the only files that may change its stack.
+ARMED_WRITERS = ("tests/realknight.py", "tests/test_report.py")
+SPAWNS = frozenset({"run", "call", "check_call", "check_output", "Popen"})
+# A Python started with -I or -E ignores `PYTHONPATH`, and one started with -S imports no site module, so neither imports
+# tests/noanchor/sitecustomize.py whatever its env says.
+SHIM_SKIPPED = frozenset("IES")
+ARMED_READ_METHODS = frozenset({"copy", "count", "index"})
+ARMED_READERS = frozenset({"len", "list", "tuple", "sorted", "bool", "any", "all", "repr", "str", "id", "iter",
+                           "enumerate", "reversed"})
+# The Python children that load no shim on purpose, by file and the function that starts them, with the reason.
+UNSHIMMED_CHILDREN = {
+    ("tests/test_knightd.py", "test_knightd_gets_only_its_own_environment"):
+        "the test compares the whole environment knightd.clean_env builds with what a child under -I sees, and the"
+        " child imports json and os only",
+    ("tests/test_replay.py", "run"):
+        "replay/replay.py runs under -I as it runs inside its image, and imports the standard library only",
+}
+
+_Pos = tuple[int, int]
+_Events = dict[str, list[tuple[_Pos, str, ast.expr | None]]]
+
+
+def _pos(node: ast.AST) -> _Pos:
+    return (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
+
+
+def _named(node: ast.AST, name: str) -> bool:
+    return (isinstance(node, ast.Name) and node.id == name) or (isinstance(node, ast.Attribute) and node.attr == name)
+
+
+def _sys_executable(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Attribute) and node.attr == "executable" and isinstance(node.value, ast.Name)
+            and node.value.id == "sys")
+
+
+def _names_noanchor(node: ast.AST) -> bool:
+    """Whether `node` names tests/noanchor: childenv's `NOANCHOR`, or a string that holds "noanchor"."""
+    return any(_named(n, "NOANCHOR") or (isinstance(n, ast.Constant) and isinstance(n.value, str)
+                                         and "noanchor" in n.value) for n in ast.walk(node))
+
+
+def _environ(node: ast.AST) -> bool:
+    """os.environ, dict(os.environ) or os.environ.copy(): the parent's own environment, whose `PYTHONPATH` has no shim."""
+    if isinstance(node, ast.Call) and not node.keywords:
+        if isinstance(node.func, ast.Name) and node.func.id == "dict" and len(node.args) == 1:
+            return _environ(node.args[0])
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "copy" and not node.args:
+            return _environ(node.func.value)
+    return (isinstance(node, ast.Attribute) and node.attr == "environ" and isinstance(node.value, ast.Name)
+            and node.value.id == "os")
+
+
+def _path_key(target: ast.AST) -> str | None:
+    """The name `target` is the `PYTHONPATH` item of, as in `env["PYTHONPATH"]`. A key the code computes is left to
+    review."""
+    if (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
+            and isinstance(target.slice, ast.Constant) and target.slice.value == "PYTHONPATH"):
+        return target.value.id
+    return None
+
+
+def _env_events(own: list[ast.AST]) -> _Events:
+    """What one scope does to each of its names, in order, as far as a child's `PYTHONPATH` goes: "set" to a value,
+    "merge" a mapping over it, set its "path" (its `PYTHONPATH` key) or leave it "lost" to any other binding or change."""
+    events: _Events = {}
+    handled: set[int] = set()
+
+    def add(name: str, node: ast.AST, kind: str, value: ast.expr | None = None) -> None:
+        events.setdefault(name, []).append((_pos(node), kind, value))
+
+    for node in own:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    add(target.id, node, "set", node.value)
+                    handled.add(id(target))
+                elif key := _path_key(target):
+                    add(key, node, "path", node.value)
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and isinstance(node.target, ast.Name) and node.value:
+            add(node.target.id, node, "set", node.value)
+            handled.add(id(node.target))
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and isinstance(node.op, ast.BitOr):
+            add(node.target.id, node, "merge", node.value)
+            handled.add(id(node.target))
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                if key := _path_key(target):
+                    add(key, node, "lost")
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+              and node.func.attr in ("pop", "popitem", "clear", "update", "setdefault")):
+            name, method, args = node.func.value.id, node.func.attr, node.args
+            if method == "update" and len(args) == 1 and isinstance(args[0], ast.Dict) and not node.keywords:
+                add(name, node, "merge", args[0])
+            elif not (method in ("pop", "setdefault") and args and isinstance(args[0], ast.Constant)
+                      and args[0].value != "PYTHONPATH"):
+                add(name, node, "lost")
+    for node in own:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and id(node) not in handled:
+            add(node.id, node, "lost")
+    for found in events.values():
+        found.sort(key=lambda event: event[0])
+    return events
+
+
+def _shims(node: ast.AST, events: _Events, at: _Pos, start: bool = False) -> bool:
+    """Whether `node`, an env as the code at `at` holds it, puts tests/noanchor on the child's `PYTHONPATH`. `start`
+    is whether the mapping a dict display is merged over did."""
+    if isinstance(node, ast.Call) and _named(node.func, "child_env"):
+        return all(k.arg != "PYTHONPATH" or _names_noanchor(k.value) for k in node.keywords)
+    if isinstance(node, ast.Name):
+        state = False
+        for pos, kind, value in events.get(node.id, []):
+            if pos >= at:
+                break
+            if kind == "set" and value is not None:
+                state = _shims(value, events, pos)
+            elif kind == "merge" and value is not None:
+                state = _merged(value, events, pos, state)
+            else:
+                state = kind == "path" and value is not None and _names_noanchor(value)
+        return state
+    if isinstance(node, ast.Dict):
+        state = start
+        for key, value in zip(node.keys, node.values, strict=True):
+            if key is None:
+                state = _merged(value, events, at, state)
+            elif isinstance(key, ast.Constant) and key.value == "PYTHONPATH":
+                state = _names_noanchor(value)
+        return state
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _merged(node.right, events, at, _shims(node.left, events, at))
+    return False
+
+
+def _merged(node: ast.AST, events: _Events, at: _Pos, state: bool) -> bool:
+    """`state` after the mapping `node` is merged over: the parent's environment drops the shim, a mapping that shims
+    gives it, and any other mapping leaves it as it was, to review."""
+    if _environ(node):
+        return False
+    if isinstance(node, ast.Dict):
+        return _shims(node, events, at, state)
+    return _shims(node, events, at) or state
+
+
+def _python_args(call: ast.Call, events: _Events) -> list[ast.expr] | None:
+    """The arguments after sys.executable when `call` starts it, from a list or tuple written there or bound to the
+    name it passes; [] when only `executable=sys.executable` names it; None when it starts no Python."""
+    argv = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "args"), None)
+    if isinstance(argv, ast.Name):
+        sets = [value for pos, kind, value in events.get(argv.id, []) if kind == "set" and pos < _pos(call)]
+        argv = sets[-1] if sets else None
+    if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts and _sys_executable(argv.elts[0]):
+        return argv.elts[1:]
+    if any(k.arg == "executable" and _sys_executable(k.value) for k in call.keywords):
+        return []
+    return None
+
+
+def _shim_skipped(args: list[ast.expr]) -> str | None:
+    """The option before the script, -c or -m in `args` that keeps the shim from loading (SHIM_SKIPPED), if any."""
+    takes_value = False
+    for arg in args:
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+            return None
+        option = arg.value
+        if takes_value:
+            takes_value = False
+        elif option.startswith("--"):
+            takes_value = option == "--check-hash-based-pycs"
+        elif not option.startswith("-") or option == "-":
+            return None
+        else:
+            for i, letter in enumerate(option[1:]):
+                if letter in SHIM_SKIPPED:
+                    return option
+                if letter in "cm":
+                    return None
+                if letter in "WX":
+                    takes_value = i == len(option) - 2
+                    break
+    return None
+
+
+def _unshimmed_children(module: ast.Module) -> list[tuple[str, int, str]]:
+    """Each subprocess spawn of sys.executable in `module` whose child loads no tests/noanchor shim: the function
+    that starts it, the line and the reason."""
+    aliases = {"subprocess"} | {a.asname for node in ast.walk(module) if isinstance(node, ast.Import)
+                                for a in node.names if a.name == "subprocess" and a.asname}
+    bare = {a.asname or a.name for node in ast.walk(module) if isinstance(node, ast.ImportFrom)
+            and node.module == "subprocess" for a in node.names if a.name in SPAWNS}
+    found = []
+    for scope in [module, *(node for node in ast.walk(module) if isinstance(node, SCOPES))]:
+        own = [node for node in _own_nodes(scope) if not isinstance(node, SCOPES)]
+        events = _env_events(own)
+        for call in own:
+            if not (isinstance(call, ast.Call) and (
+                    (isinstance(call.func, ast.Attribute) and call.func.attr in SPAWNS
+                     and isinstance(call.func.value, ast.Name) and call.func.value.id in aliases)
+                    or (isinstance(call.func, ast.Name) and call.func.id in bare))):
+                continue
+            args = _python_args(call, events)
+            if args is None:
+                continue
+            env = next((k.value for k in call.keywords if k.arg == "env"), None)
+            flag = _shim_skipped(args)
+            if flag:
+                why = (f"starts a Python child with {flag}, which skips PYTHONPATH or site, so the child loads no"
+                       " tests/noanchor shim whatever its env and reads this machine's root-owned anchor and the Knight"
+                       " home it pins; drop the flag and pass env=childenv.child_env(home, ...)")
+            elif env is None or not _shims(env, events, _pos(call)):
+                why = ("starts a Python child whose env is neither built by tests/childenv.py child_env nor puts"
+                       " tests/noanchor on its PYTHONPATH, so the child loads no sitecustomize shim and reads this"
+                       " machine's root-owned anchor and the Knight home it pins; pass env=childenv.child_env(home, ...)")
+            else:
+                continue
+            found.append((getattr(scope, "name", ""), call.lineno, why))
+    return found
+
+
+def _replaced_fixtures(module: ast.Module) -> set[tuple[int, str]]:
+    """Each line of `module` that defines, binds, imports or names with `name=` a fixture of ISOLATION_FIXTURES."""
+    found = set()
+    for node in ast.walk(module):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in ISOLATION_FIXTURES:
+            found.add((node.lineno, node.name))
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in ISOLATION_FIXTURES:
+            found.add((node.lineno, node.id))
+        elif isinstance(node, ast.alias):
+            found |= {(node.lineno, name) for name in (node.name, node.asname) if name in ISOLATION_FIXTURES}
+        elif isinstance(node, ast.Call):
+            found |= {(node.lineno, k.value.value) for k in node.keywords if k.arg == "name"
+                      and isinstance(k.value, ast.Constant) and k.value.value in ISOLATION_FIXTURES}
+    return found
+
+
+def _writes_armed(node: ast.Attribute, parents: dict[int, ast.AST]) -> bool:
+    """Whether `node`, an `_armed` attribute, is written: stored or deleted, itself or an item of it at any depth,
+    reached through a method other than a read, passed to a function other than a reader, or held as itself."""
+    chain: ast.expr = node
+    while isinstance(parents.get(id(chain)), ast.Subscript) and getattr(parents[id(chain)], "value", None) is chain:
+        chain = parents[id(chain)]  # type: ignore[assignment]
+    if isinstance(getattr(chain, "ctx", None), (ast.Store, ast.Del)):
+        return True
+    parent = parents.get(id(chain))
+    if isinstance(parent, ast.Attribute):
+        return parent.attr not in ARMED_READ_METHODS
+    if isinstance(parent, ast.Starred):
+        parent = parents.get(id(parent))
+    if isinstance(parent, ast.keyword):
+        return True
+    if isinstance(parent, ast.Call):
+        return not (isinstance(parent.func, ast.Name) and parent.func.id in ARMED_READERS and not parent.keywords)
+    if chain is not node:
+        return False
+    tests = (ast.If, ast.While, ast.Assert, ast.IfExp)
+    return not (isinstance(parent, (ast.Compare, ast.comprehension, ast.For, ast.AsyncFor))
+                or (isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not))
+                or (isinstance(parent, tests) and parent.test is node))
+
+
+def _armed_writes(module: ast.Module) -> set[int]:
+    """Each line of `module` that writes realknight._armed, imports it by name or names it in a string."""
+    parents = {id(child): node for node in ast.walk(module) for child in ast.iter_child_nodes(node)}
+    docstrings = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Expr)}
+    lines = set()
+    for node in ast.walk(module):
+        if isinstance(node, ast.alias) and node.name == "_armed":
+            lines.add(node.lineno)
+        elif isinstance(node, ast.Constant) and node.value == "_armed" and id(node) not in docstrings:
+            lines.add(node.lineno)
+        elif isinstance(node, ast.Attribute) and node.attr == "_armed" and _writes_armed(node, parents):
+            lines.add(node.lineno)
+    return lines
+
+
+def check_test_isolation(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """No tracked Python file under tests/ starts a Python child without the noanchor shim, replaces a fixture of
+    tests/conftest.py that keeps tests off the real Knight state, or writes the tripwire's stack.
+
+    tests/childenv.py and tests/fixtures/ are not read. A child Python starts fresh, with none of conftest's seams, and
+    the tripwire cannot see it, so tests/live/test_halt_live.py's `knight halt` child read the real anchor and halted in
+    the folder it pins. A call of subprocess's run, call, check_call, check_output or Popen, by the module, an alias
+    of it or a name imported from it, starts a Python when its argv, written there or bound to the name it passes in
+    the same function, begins with sys.executable, or when it passes `executable=sys.executable`. Its env must be a
+    child_env(...) call, a dict or a `|` merge that ends with one, or a name the same function last bound to either,
+    with no later `PYTHONPATH` but one that names tests/noanchor and no later `**os.environ`; or it puts tests/noanchor
+    on `PYTHONPATH` itself, through childenv's `NOANCHOR` or a string holding "noanchor". A name rebound any other way,
+    popped or cleared loses it. A child run with -I, -E or -S is refused whatever its env, since it loads no shim.
+    UNSHIMMED_CHILDREN names the children that load none on purpose, each with its reason; an entry whose function
+    starts no such child is an error. A child started another way (a helper, os.exec*, a path to the interpreter other
+    than sys.executable) and a merge of any other mapping, which may carry its own `PYTHONPATH`, are left to review.
+
+    Outside tests/conftest.py, a fixture of ISOLATION_FIXTURES's names (a def, a class, a binding, an import or a
+    `name=` keyword) is refused: pytest takes the nearest, so it would replace conftest's for that module's tests.
+    Outside ARMED_WRITERS, realknight._armed, on any object, may only be read: by len and the other ARMED_READERS, by
+    its copy, count and index methods, by an item, a slice, a comparison, a test or a loop over it. A store, a delete,
+    any other method, a call that takes it, a binding of the list itself, `from realknight import _armed` and the
+    string "_armed" outside a docstring are refused. An item or a slice bound to a name and changed later is left to
+    review.
+    """
+    source = tree or facts.Tree(ROOT)
+    used: set[tuple[str, str]] = set()
+    for name in [n for n in source.names() if n.startswith("tests/") and n.endswith(".py")
+                 and n not in ("tests/childenv.py",) and not n.startswith("tests/fixtures/")]:
+        module = ast.parse(source.read(name), filename=str(source.path(name)))
+        found: list[tuple[int, str]] = []
+        for function, line, why in _unshimmed_children(module):
+            if (name, function) in UNSHIMMED_CHILDREN:
+                used.add((name, function))
+            else:
+                found.append((line, why))
+        if name != "tests/conftest.py":
+            found += [(line, f"defines {fixture}, which replaces tests/conftest.py's fixture of that name for every"
+                             " test it reaches and can take the tripwire, the private home or the anchor seams away"
+                             " from them; only tests/conftest.py defines it")
+                      for line, fixture in _replaced_fixtures(module)]
+        if name not in ARMED_WRITERS:
+            found += [(line, "writes realknight._armed, the tripwire's stack, so a test can run disarmed or drop what"
+                             " the tripwire saw; only tests/realknight.py and tests/test_report.py change it")
+                      for line in _armed_writes(module)]
+        errors += [f"{name}:{line}: {why}" for line, why in sorted(found)]
+    errors += [f"scripts/check_repo.py UNSHIMMED_CHILDREN: {file} {function} starts no unshimmed Python child;"
+               " remove its entry" for file, function in sorted(set(UNSHIMMED_CHILDREN) - used)]
+
+
 # A slice id as the plans write it (1.7, 3.7a, 3A), and its pull requests (pull
 # request (PR) 2). A number followed by ".digit" is the next slice, as in "pull request 2 and 1.7".
 SLICE_ID = r"(\d+\.\d+[a-z]?|\d+[A-Z])\b"
@@ -2848,6 +3176,7 @@ def run(args: argparse.Namespace) -> int:
     check_xfail_marks(errors)
     check_floor_held(errors)
     check_monkeypatch_undo(errors)
+    check_test_isolation(errors)
     check_stale_slices(errors)
     check_workflow_audit(errors)
     check_workflow_guard(errors)

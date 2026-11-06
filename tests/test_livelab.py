@@ -1,6 +1,7 @@
 """The live lab tests never reach into another run on the same Docker host (tests/livelab.py)."""
 
 import ast
+import os
 import shutil
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+import childenv
 import conftest
 import livelab
 from knight import daemons
@@ -166,9 +168,10 @@ def test_a_docker_ps_that_fails_fails_every_helper_that_reads_it(monkeypatch):
 def test_the_lab_lock_is_exclusive_across_processes(tmp_path):
     lock = tmp_path / "lab.lock"
     probe = [sys.executable, "-c", f"import fcntl,sys; f=open({str(lock)!r},'a+'); fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB)"]
+    env = childenv.child_env(os.environ["KNIGHT_HOME"])
     with livelab.hold(lock):
-        assert subprocess.run(probe, capture_output=True, check=False).returncode != 0
-    assert subprocess.run(probe, capture_output=True, check=False).returncode == 0
+        assert subprocess.run(probe, capture_output=True, check=False, env=env).returncode != 0
+    assert subprocess.run(probe, capture_output=True, check=False, env=env).returncode == 0
 
 
 def test_the_lock_is_one_fixed_path_per_user_whatever_tmpdir_says():

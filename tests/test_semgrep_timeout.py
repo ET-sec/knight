@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import childenv
 import pytest
 import yaml
 from test_semgrep import REPO, SCAN_SECONDS, SEMGREP, needs_semgrep
@@ -71,8 +72,9 @@ def scan_step() -> list[str]:
 
 
 def check(path: Path) -> subprocess.CompletedProcess:
+    env = {**os.environ, **childenv.child_env(os.environ["KNIGHT_HOME"])}
     return subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True,
-                          timeout=CHECK_SECONDS, check=False)
+                          timeout=CHECK_SECONDS, check=False, env=env)
 
 
 @needs_semgrep

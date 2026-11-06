@@ -18,6 +18,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import childenv
 import gitrepo
 import pytest
 import yaml
@@ -470,16 +471,18 @@ def test_the_merge_commit_of_a_pull_request_that_changes_nothing_passes(copy, tm
 
 
 def test_the_command_writes_the_commit_out_and_audits_it(copy, tmp_path):
+    env = {**os.environ, **childenv.child_env(os.environ["KNIGHT_HOME"])}
     run = subprocess.run([sys.executable, str(REPO / "scripts/audit_workflows.py"), "--commit", copy(), "--into",
                           str(tmp_path / "pr"), "--repo-root", str(copy.at)], capture_output=True, text=True,
-                         timeout=300, check=False, cwd=REPO)
+                         timeout=300, check=False, cwd=REPO, env=env)
     assert (run.returncode, run.stdout.strip().splitlines()[-1:]) == (0, ["0 errors"]), run.stdout + run.stderr
     assert (tmp_path / "pr" / CI).read_bytes() == (REPO / CI).read_bytes()
 
 
 def test_the_command_needs_into_with_commit():
+    env = {**os.environ, **childenv.child_env(os.environ["KNIGHT_HOME"])}
     run = subprocess.run([sys.executable, str(REPO / "scripts/audit_workflows.py"), "--commit", "HEAD"],
-                         capture_output=True, text=True, timeout=120, check=False, cwd=REPO)
+                         capture_output=True, text=True, timeout=120, check=False, cwd=REPO, env=env)
     assert run.returncode == 2
     assert "--into goes with --commit, and --commit needs --into" in run.stderr
 

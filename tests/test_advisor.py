@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import childenv
 from knight import advisor, parse, plan, schema
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -462,7 +464,8 @@ def test_the_prompt_states_the_job_the_data_rule_and_the_schema(v):
 def test_the_tool_running_path_never_imports_the_advisor_and_nothing_imports_promptfoo():
     def loaded(modules):
         code = f"import sys, {modules}; print(sorted(m for m in sys.modules if any(w in m for w in ('advisor', 'consult', 'providers', 'promptfoo'))))"
-        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env={"PYTHONPATH": str(ROOT / "src")}).stdout.strip()
+        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                              env=childenv.child_env(os.environ["KNIGHT_HOME"])).stdout.strip()
 
     # The harness that runs tools has no way to reach a model, and neither has the command line until knight plan asks the advisor.
     assert loaded("knight.run, knight.dispatch, knight.plan") == "[]"

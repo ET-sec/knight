@@ -19,6 +19,14 @@ file under tests/, an `undo` attribute on anything but a name that
 `getattr(<x>, "undo")`, so an alias, a helper's argument or the fixture
 fetched by name is refused too; a test scopes its own patches in
 `with monkeypatch.context() as m:` or sets a value back with setattr.
+
+`check_test_isolation` keeps the rest of conftest's guard whole. A Python a
+test starts with sys.executable gets tests/childenv.py `child_env`, or puts
+tests/noanchor on its `PYTHONPATH`, and runs without -I, -E or -S, so it loads
+the shim that sets the anchor seams (the live halt test's child did not); a
+module or a nested conftest defines no fixture with the name of conftest's
+tripwire, seam check, private home or seams; and only tests/realknight.py
+and tests/test_report.py write realknight._armed, the tripwire's stack.
 """
 
 import importlib.util
@@ -245,3 +253,265 @@ def test_the_repository_never_undoes_a_tests_whole_monkeypatch():
     assert errors == []
     run = (REPO / "scripts" / "check_repo.py").read_text(encoding="utf-8")
     assert "    check_monkeypatch_undo(errors)\n" in run
+
+
+# Each test below failed before its check existed: check_repo.py had no check_test_isolation. A planted line that ends
+# in "# refused" is one the check must name; every other line must pass.
+CHILD_ENV = ("starts a Python child whose env is neither built by tests/childenv.py child_env nor puts tests/noanchor on"
+             " its PYTHONPATH, so the child loads no sitecustomize shim and reads this machine's root-owned anchor and the"
+             " Knight home it pins; pass env=childenv.child_env(home, ...)")
+
+
+def child_flag(flag: str) -> str:
+    return (f"starts a Python child with {flag}, which skips PYTHONPATH or site, so the child loads no tests/noanchor"
+            " shim whatever its env and reads this machine's root-owned anchor and the Knight home it pins; drop the"
+            " flag and pass env=childenv.child_env(home, ...)")
+
+
+def replaced(name: str) -> str:
+    return (f"defines {name}, which replaces tests/conftest.py's fixture of that name for every test it reaches and"
+            " can take the tripwire, the private home or the anchor seams away from them; only tests/conftest.py"
+            " defines it")
+
+
+ARMED = ("writes realknight._armed, the tripwire's stack, so a test can run disarmed or drop what the tripwire saw;"
+         " only tests/realknight.py and tests/test_report.py change it")
+
+
+def refused(text: str) -> list[int]:
+    return [n for n, line in enumerate(text.splitlines(), 1) if line.endswith("# refused")]
+
+
+def isolation(tmp_path, files: dict[str, str], allowed: dict[tuple[str, str], str] | None = None) -> list[str]:
+    mod = load()
+    mod.UNSHIMMED_CHILDREN = allowed or {}
+    gitrepo.init(tmp_path)
+    for name, text in {**files, "tests/test_untracked.py": files[next(iter(files))]}.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    gitrepo.stage(tmp_path, *files)
+    errors: list[str] = []
+    mod.check_test_isolation(errors, mod.facts.Tree(tmp_path))
+    return errors
+
+
+CHILDREN = '''\
+import os
+import subprocess
+import subprocess as sp
+import sys
+from subprocess import Popen as P
+
+import childenv
+from childenv import NOANCHOR, child_env
+
+
+def none():
+    subprocess.run([sys.executable, "-c", "pass"])  # refused
+    sp.check_call((sys.executable, "x.py"), cwd="/")  # refused
+
+
+def inherited():
+    env = dict(os.environ)
+    subprocess.run([sys.executable, "-m", "knight.cli"], env=env)  # refused
+    P([sys.executable, "x.py"], env={"PYTHONPATH": "src"})  # refused
+    subprocess.call(args=[sys.executable, "-c", "pass"], env=os.environ)  # refused
+    subprocess.Popen(["python3"], executable=sys.executable)  # refused
+
+
+def named_argv(home):
+    argv = [sys.executable, "-c", "pass"]
+    subprocess.check_output(argv, env={"PATH": "/bin"})  # refused
+
+
+def overridden(home, extra):
+    subprocess.run([sys.executable], env={**child_env(home), "PYTHONPATH": "src"})  # refused
+    subprocess.run([sys.executable], env={**child_env(home), **os.environ})  # refused
+    subprocess.run([sys.executable], env=child_env(home, PYTHONPATH="src"))  # refused
+    subprocess.run([sys.executable], env=child_env(home) | {"PYTHONPATH": "src"})  # refused
+
+
+def rebound(home):
+    env = child_env(home)
+    env = dict(os.environ)
+    subprocess.run([sys.executable], env=env)  # refused
+
+
+def path_set_after(home):
+    env = child_env(home)
+    env["PYTHONPATH"] = "src"
+    subprocess.run([sys.executable], env=env)  # refused
+
+
+def popped(home):
+    env = child_env(home)
+    env.pop("PYTHONPATH")
+    subprocess.run([sys.executable], env=env)  # refused
+
+
+def bound_in_another_function(home):
+    env = child_env(home)
+
+    def inner():
+        subprocess.run([sys.executable], env=env)  # refused
+    return inner
+
+
+def flags(home):
+    subprocess.run([sys.executable, "-I", "-c", "pass"], env=child_env(home))  # refused
+    subprocess.run([sys.executable, "-B", "-E", "x.py"], env=child_env(home))  # refused
+    subprocess.run([sys.executable, "-IB", "x.py"], env=child_env(home))  # refused
+    subprocess.run([sys.executable, "-W", "ignore", "-S", "x.py"], env=child_env(home))  # refused
+
+
+def shimmed(home):
+    subprocess.run([sys.executable, "-c", "pass"], env=child_env(home))
+    subprocess.Popen([sys.executable, "-B", "-X", "dev", "-W", "ignore", "x.py", "-I"], env=childenv.child_env(home, HOME="/h"))
+    env = childenv.child_env(home)
+    subprocess.run([sys.executable], env=env)
+    merged = {**os.environ, **childenv.child_env(home)}
+    merged["KNIGHT_TEST_OPA"] = ""
+    merged |= {"LANG": "C"}
+    P([sys.executable], env=merged)
+    sp.run([sys.executable], env=os.environ.copy() | child_env(home))
+    subprocess.run([sys.executable], env={"PYTHONPATH": os.pathsep.join(["src", str(NOANCHOR)])})
+    subprocess.run([sys.executable], env={"PATH": "/bin", "PYTHONPATH": "src:tests/noanchor"})
+    later = dict(os.environ)
+    later["PYTHONPATH"] = str(childenv.NOANCHOR)
+    subprocess.run([sys.executable], env=later)
+    subprocess.run(["git", "status"])
+    subprocess.run([os.path.realpath(sys.executable), "-c", "pass"], env=child_env(home))
+'''
+
+
+def test_a_python_child_that_loads_no_noanchor_shim_is_an_error(tmp_path):
+    allowed = CHILDREN.replace("def none():", "def kept():")
+    errors = isolation(tmp_path, {"tests/test_children.py": CHILDREN, "tests/helpers/spawn.py": CHILDREN,
+                                  "tests/test_allowed.py": allowed, "tests/childenv.py": CHILDREN,
+                                  "tests/fixtures/spawn.py": CHILDREN, "src/knight/stray.py": CHILDREN,
+                                  "scripts/tool.py": CHILDREN},
+                       allowed={("tests/test_allowed.py", "kept"): "planted"})
+    lines = refused(CHILDREN)
+    flagged = {lines[-4]: "-I", lines[-3]: "-E", lines[-2]: "-IB", lines[-1]: "-S"}
+    want = [f"{line}: {child_flag(flagged[line]) if line in flagged else CHILD_ENV}" for line in lines]
+    assert errors == ([f"tests/helpers/spawn.py:{w}" for w in want]
+                      + [f"tests/test_allowed.py:{w}" for w in want[2:]]
+                      + [f"tests/test_children.py:{w}" for w in want])
+
+
+def test_an_allowed_child_the_tree_no_longer_starts_is_an_error(tmp_path):
+    errors = isolation(tmp_path, {"tests/test_one.py": "def run():\n    pass\n"},
+                       allowed={("tests/test_one.py", "run"): "planted", ("tests/test_gone.py", "run"): "planted"})
+    assert errors == [f"scripts/check_repo.py UNSHIMMED_CHILDREN: {name} run starts no unshimmed Python child; remove"
+                      " its entry" for name in ("tests/test_gone.py", "tests/test_one.py")]
+
+
+FIXTURES = '''\
+import pytest
+from conftest import _no_anchor  # refused
+
+
+@pytest.fixture(autouse=True)
+def _armed_tripwire():  # refused
+    yield
+
+
+@pytest.fixture
+async def _seams_stand():  # refused
+    yield
+
+
+class TestOwn:
+    @pytest.fixture
+    def _private_knight_home(self):  # refused
+        pass
+
+
+@pytest.fixture(name="_no_admin_file")  # refused
+def stand_in():
+    pass
+
+
+_no_anchor = pytest.fixture(lambda: None)  # refused
+
+
+def test_reads_them(request):
+    request.getfixturevalue("_armed_tripwire")
+    tripwire = "_seams_stand"
+    assert tripwire
+'''
+
+
+def test_a_fixture_that_replaces_the_tripwire_or_a_seam_outside_the_root_conftest_is_an_error(tmp_path):
+    errors = isolation(tmp_path, {"tests/test_own.py": FIXTURES, "tests/live/conftest.py": FIXTURES,
+                                  "tests/conftest.py": FIXTURES, "tests/fixtures/plugin.py": FIXTURES,
+                                  "src/knight/stray.py": FIXTURES})
+    names = ["_no_anchor", "_armed_tripwire", "_seams_stand", "_private_knight_home", "_no_admin_file", "_no_anchor"]
+    want = [f"{line}: {replaced(name)}" for line, name in zip(refused(FIXTURES), names, strict=True)]
+    assert errors == [f"tests/live/conftest.py:{w}" for w in want] + [f"tests/test_own.py:{w}" for w in want]
+
+
+ARMED_WRITES = '''\
+"""Nothing here writes realknight._armed: a docstring is no write."""
+import realknight
+import realknight as rk
+from realknight import _armed  # refused
+
+
+def test_writes():
+    realknight._armed.clear()  # refused
+    realknight._armed[:] = []  # refused
+    del realknight._armed[0]  # refused
+    realknight._armed = []  # refused
+    realknight._armed += [((), [])]  # refused
+    rk._armed.append(((), []))  # refused
+    realknight._armed[-1][1].clear()  # refused
+    realknight._armed[-1][1][0] = "x"  # refused
+    list.clear(realknight._armed)  # refused
+    setattr(realknight, "_armed", [])  # refused
+    alias = realknight._armed  # refused
+    pop = realknight._armed.pop  # refused
+    held = (realknight._armed,)  # refused
+
+
+def test_reads():
+    count = len(realknight._armed)
+    top = realknight._armed[-1:]
+    same = realknight._armed[-1][0] == realknight.REAL_ROOTS
+    copied = list(realknight._armed)
+    if not realknight._armed:
+        pass
+    where = realknight._armed.index(top[0]) if top else realknight._armed.count(None)
+    for roots, hits in realknight._armed:
+        pass
+    assert (count, same, copied, where, [r for r, _ in realknight._armed])
+'''
+
+
+def test_a_write_to_the_tripwires_stack_outside_its_own_tests_is_an_error(tmp_path):
+    errors = isolation(tmp_path, {"tests/test_writes.py": ARMED_WRITES, "tests/live/test_x.py": ARMED_WRITES,
+                                  "tests/realknight.py": ARMED_WRITES, "tests/test_report.py": ARMED_WRITES,
+                                  "tests/fixtures/armed.py": ARMED_WRITES, "src/knight/stray.py": ARMED_WRITES})
+    want = [f"{line}: {ARMED}" for line in refused(ARMED_WRITES)]
+    assert errors == [f"tests/live/test_x.py:{w}" for w in want] + [f"tests/test_writes.py:{w}" for w in want]
+
+
+def test_the_repository_starts_every_python_child_shimmed_and_keeps_the_tripwire_and_seams_whole():
+    mod = load()
+    errors: list[str] = []
+    mod.check_test_isolation(errors)
+    assert errors == []
+    run = (REPO / "scripts" / "check_repo.py").read_text(encoding="utf-8")
+    assert "    check_test_isolation(errors)\n" in run
+
+
+def test_the_halt_child_before_its_fix_is_refused(tmp_path):
+    # Commit 1's failing-first proof: tests/live/test_halt_live.py as main had it, before its child took child_env.
+    before = ('import os, subprocess, sys\n'
+              'def test_halt(shell, home, eng):\n'
+              '    env = {**shell, "KNIGHT_HOME": str(home), "PYTHONPATH": str(ROOT / "src"), **({"LIMA_HOME":'
+              ' os.environ["LIMA_HOME"]} if os.environ.get("LIMA_HOME") else {})}\n'
+              '    halted = subprocess.run([sys.executable, "-m", "knight.cli", "halt", eng, "--reason", "live"],'
+              ' capture_output=True, text=True, timeout=120, check=False, env=env)  # refused\n')
+    assert isolation(tmp_path, {"tests/live/test_halt_live.py": before}) == [
+        f"tests/live/test_halt_live.py:{refused(before)[0]}: {CHILD_ENV}"]

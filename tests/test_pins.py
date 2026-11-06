@@ -2,11 +2,13 @@
 scripts/check_repo.py fails on them."""
 
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import childenv
 import gitrepo
 import pytest
 
@@ -215,8 +217,9 @@ def test_the_real_repository_has_no_unpinned_image():
 
 
 def test_the_command_line_check_fails_on_an_unpinned_tree(tree):
+    env = {**os.environ, **childenv.child_env(os.environ["KNIGHT_HOME"])}
     run = subprocess.run([sys.executable, str(REPO / "scripts" / "pins.py"), "--root", str(tree), "--check"],
-                         capture_output=True, text=True, check=False)
+                         capture_output=True, text=True, check=False, env=env)
     assert run.returncode == 1
     assert "profiles/web/tag_only.yaml:3: ghcr.io/example/loose:2.0.0 is not pinned by digest" in run.stderr
 

@@ -8,11 +8,13 @@ a link to one is broken for anyone who clones the repository.
 """
 
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import childenv
 import gitrepo
 
 REPO = Path(__file__).resolve().parents[1]
@@ -104,7 +106,8 @@ def test_a_lane_view_git_does_not_track_is_missing_even_when_it_matches_the_gene
     (root / "scripts").mkdir()
     shutil.copy(REPO / "scripts" / "make_lane_views.py", root / "scripts" / "make_lane_views.py")
     (root / "docs" / "diagrams" / "src").mkdir(parents=True)
-    subprocess.run([sys.executable, str(root / "scripts" / "make_lane_views.py")], check=True, timeout=60)
+    env = {**os.environ, **childenv.child_env(os.environ["KNIGHT_HOME"])}
+    subprocess.run([sys.executable, str(root / "scripts" / "make_lane_views.py")], check=True, timeout=60, env=env)
     views = sorted(p.name for p in (root / "docs" / "diagrams" / "src").glob("*.html"))
     assert "10-lane-scout.html" in views
     # Every view on disk matches the generator; one of them was never added.
