@@ -1001,3 +1001,177 @@ def test_status_prints_the_heartbeat_age_for_the_running_knightd_and_stale_for_a
     assert heartbeat_lines(status(capsys)) == []
     place_heartbeat()
     assert heartbeat_lines(status(capsys)) == [HEARTBEAT_STALE]
+
+
+# --- knight status builds a view, then prints it as text or as one JSON object ----------
+STATUS_KEYS = {"schema", "knightd", "pump", "heartbeat", "deadman", "queue", "engagements"}
+NOT_READ = "is not a file this user owns"
+
+
+def status_args(*more: str) -> Any:
+    return cli.build_parser().parse_args(["status", *more])
+
+
+def status_json(capsys, *more: str) -> dict[str, Any]:
+    """Run knight status --json and give the one object it printed, after checking it is one ASCII line."""
+    out = status(capsys, "--json", *more)
+    assert out.isascii() and out.endswith("\n") and out.count("\n") == 1
+    view = json.loads(out)
+    assert isinstance(view, dict) and set(view) == STATUS_KEYS and view["schema"] == "knight.status/1"
+    return view
+
+
+def unreadable_lock(self: intake.Client) -> int | None:
+    raise intake.ClientError(f"{self.folder / 'knightd.pid'} {NOT_READ}")
+
+
+def test_status_text_is_unchanged_after_the_split(signed, tmp_path, monkeypatch, capsys):
+    """Failed before its change: cli had no _status_view. The text knight status prints is, line for line, what it
+    printed before the view was split from the text, over the cases the tests above set up: knightd running with a
+    stopped pump, a heartbeat, a held lane and in-flight records of each kind; knightd down with no queue and with a
+    queue; and a lock file that cannot be read. _status_text of _status_view gives the same text."""
+    monkeypatch.setattr(observe, "clock", lambda: 1130.5)
+    me = os.getpid()
+    down_switch = ("dead man's switch: knightd is down; from alerts.toml now: off: no receiver set (knightd reads "
+                   "alerts.toml only when it starts)")
+    no_queue = "no queue yet: nothing has been submitted to knightd on this Knight home"
+    empty = status(capsys)
+    assert empty.splitlines() == ["knightd: down", down_switch, no_queue]
+    assert cli.main(["pause", ENG]) == 0
+    capsys.readouterr()
+    assert status(capsys).splitlines() == ["knightd: down", down_switch, no_queue, f"{ENG}: paused (operator)"]
+    with kf.running() as daemon:
+        ids = queued(signed, tmp_path, daemon, 4, capsys)
+        place_pump()
+        place_heartbeat(time=1125.0)
+        control.write_lanes(ENG, {"exploit": control.DECOY_STOP})
+        place(ids[0])
+        place(ids[1], label=None, stage="prepare", since=1129.0)
+        place(ids[2], pid=os.getppid())
+        waits = {r.call_id: r.wait_reason or "-" for r in stored()}
+        rows = [f"  {i[:8]:<8}  {n + 1:>5}  scout     nmap          queued    {waits[i]}" for n, i in enumerate(ids)]
+        counts = "  4 queued, 0 leased, 0 started, 0 done, 0 failed, 0 halted, 0 refused, 0 abandoned"
+        flight = [f"    {ids[0][:8]} in flight: {INSPECT}, 2m10s", f"    {ids[1][:8]} stage: prepare, 1s",
+                  f"    {ids[2][:8]} {STALE}"]
+        up = [f"knightd: running, pid {me}, epoch {daemon.epoch}",
+              f"pump: stopped (runtime_error); knightd (pid {me}) takes up no more submissions until it is restarted",
+              "heartbeat: 5s ago", "dead man's switch: off: no receiver set", f"{ENG}: paused (operator)",
+              "  lanes held: exploit (decoy_stop)", counts,
+              "  call       rank  lane      tool          state     wait", *rows, *flight]
+        shown = status(capsys)
+        assert shown.splitlines() == up
+        assert status(capsys, ENG) == shown
+        with monkeypatch.context() as m:
+            m.setattr(intake.Client, "holder", unreadable_lock)
+            unknown = status(capsys)
+            lines = unknown.splitlines()
+            assert lines[0].startswith("knightd: not checked: ") and lines[0].endswith(NOT_READ)
+            later = "(not known whether the running knightd's: its lock file cannot be read)"
+            assert lines[1:4] == [f"pump: stopped (runtime_error) {later}", f"heartbeat: 5s ago {later}",
+                                  "dead man's switch: not known: knightd's lock file cannot be read; from alerts.toml "
+                                  "now: off: no receiver set (knightd reads alerts.toml only when it starts)"]
+            assert lines[-3:] == [f"{line} {later}" for line in flight[:2]] + [f"    {ids[2][:8]} in flight: {INSPECT}, "
+                                                                              f"2m10s {later}"]
+            assert cli._status_text(cli._status_view(status_args())) == unknown
+        assert cli._status_text(cli._status_view(status_args())) == shown
+        assert cli._status_text(cli._status_view(status_args(ENG))) == shown
+    downed = status(capsys)
+    assert downed.splitlines()[:2] == ["knightd: down", down_switch]
+    assert cli._status_text(cli._status_view(status_args())) == downed
+    queuestore.queue_path().rename(tmp_path / "queue.db")
+    assert cli._status_text(cli._status_view(status_args())) == status(capsys)
+
+
+def test_status_json_is_one_object_with_a_schema_and_the_same_facts_as_the_text(signed, tmp_path, monkeypatch,
+                                                                              capsys):
+    """Failed before its change: knight status had no --json. With it, status prints one JSON object on one line,
+    ASCII, holding knight.status/1 and the facts of the text: knightd's state, pid and epoch, the stopped pump, the
+    heartbeat's age, the switch's state and where it was read, and each engagement's pause, lanes, counts, listed
+    calls and in-flight records. The text rendered from that object is the text status prints."""
+    monkeypatch.setattr(observe, "clock", lambda: 1130.5)
+    me = os.getpid()
+    with kf.running() as daemon:
+        ids = queued(signed, tmp_path, daemon, 3, capsys)
+        place_pump()
+        place_heartbeat(time=1125.0)
+        place(ids[0])
+        place(ids[2], pid=os.getppid())
+        text = status(capsys)
+        view = status_json(capsys)
+        assert cli._status_text(view) == text
+        with monkeypatch.context() as m:
+            m.setattr(cli, "STATUS_ROWS", 2)
+            bounded = status_json(capsys)
+            assert cli._status_text(bounded) == status(capsys)
+        epoch = daemon.epoch
+    assert view["knightd"] == {"state": "running", "pid": me, "epoch": epoch, "reason": None}
+    assert view["pump"] == {"whose": "running_knightd", "reason": "runtime_error", "pid": me}
+    assert view["heartbeat"] == {"whose": "running_knightd", "age_seconds": 5}
+    assert view["deadman"] == {"source": "knightd", "state": "off: no receiver set", "why": None}
+    assert view["queue"] is True
+    [eng] = view["engagements"]
+    assert eng["engagement"] == ENG and eng["pause"] == {"state": "paused", "reason": "operator"}
+    assert eng["lanes"] is None and eng["counts"]["queued"] == 3 and sum(eng["counts"].values()) == 3
+    assert [c["call_id"] for c in eng["calls"]] == ids and eng["more_calls"] == 0
+    assert {(c["rank"], c["lane"], c["tool"], c["state"]) for c in eng["calls"]} == {
+        (n, "scout", "nmap", "queued") for n in (1, 2, 3)}
+    assert eng["in_flight"] == [
+        {"call_id": ids[0], "whose": "running_knightd", "label": INSPECT, "stage": None, "age_seconds": 130},
+        {"call_id": ids[2], "whose": "stale", "label": None, "stage": None, "age_seconds": None}]
+    [cut] = bounded["engagements"]
+    assert [c["call_id"] for c in cut["calls"]] == ids[:2] and cut["more_calls"] == 1
+    assert len(cut["in_flight"]) == 2
+
+
+def test_status_json_carries_no_target_address_or_call_document(signed, tmp_path, monkeypatch, capsys):
+    """The calls go to a canary target, an in-flight record carries a label and the receiver address a canary token;
+    status --json prints none of them, nor any field of a call document beyond the lane, tool, rank, state and wait
+    of a listed call."""
+    monkeypatch.setattr(deadman, "https_sender", lambda *a, **k: pytest.fail("status built a sender"))
+    canary = "canary.lab.test"
+    with kf.running() as daemon:
+        assert cli.main(["pause", ENG]) == 0
+        wait_for(lambda: daemon.holds.held(ENG))
+        path = tmp_path / "canary.json"
+        path.write_text(json.dumps([{**c, "target": canary} for c in kf.calls(2)]))
+        assert detach(signed, path) == 0
+        capsys.readouterr()
+        rows = stored()
+        place(rows[0].call_id)
+        place(rows[1].call_id, label="curl -s http://canary.lab.test")
+        up = status(capsys, "--json")
+    url = "https://receiver.example.com/ping/canary-token-7f3a"
+    alerts = paths.private_dir(paths.home()) / "alerts.toml"
+    alerts.write_text(f'[deadman]\nurl = "{url}"\n', encoding="utf-8")
+    alerts.chmod(0o600)
+    down = status(capsys, "--json")
+    assert json.loads(down)["deadman"] == {"source": "alerts.toml", "state": "on", "why": "knightd_down"}
+    for out in (up, down):
+        assert "canary" not in out and "receiver.example.com" not in out and "curl" not in out
+        assert '"target"' not in out and '"payload"' not in out and '"run_id"' not in out
+        [eng] = json.loads(out)["engagements"]
+        assert {key for c in eng["calls"] for key in c} == {"call_id", "rank", "lane", "tool", "state", "wait"}
+
+
+def test_status_json_with_knightd_down_says_so(signed, tmp_path, monkeypatch, capsys):
+    """With no knightd and no queue, status --json says knightd is down, gives alerts.toml's switch state as read now
+    with knightd down, has no pump or heartbeat and lists no engagement; with a queue knightd left and a pause flag it
+    lists the engagement. A lock file that cannot be read gives not_checked with the reason, and exit 0."""
+    view = status_json(capsys)
+    assert view["knightd"] == {"state": "down", "pid": None, "epoch": None, "reason": None}
+    assert view["deadman"] == {"source": "alerts.toml", "state": "off: no receiver set", "why": "knightd_down"}
+    assert view["pump"] is None and view["heartbeat"] is None
+    assert view["queue"] is False and view["engagements"] == []
+    with kf.running() as daemon:
+        queued(signed, tmp_path, daemon, 2, capsys)
+    assert not lock_held()
+    after = status_json(capsys)
+    assert after["knightd"]["state"] == "down" and after["queue"] is True
+    [eng] = after["engagements"]
+    assert eng["engagement"] == ENG and eng["counts"]["queued"] == 2
+    assert all(f["whose"] == "stale" for f in eng["in_flight"])
+    monkeypatch.setattr(intake.Client, "holder", unreadable_lock)
+    unknown = status_json(capsys)
+    assert unknown["knightd"]["state"] == "not_checked" and unknown["knightd"]["reason"].endswith(NOT_READ)
+    assert unknown["deadman"] == {"source": "alerts.toml", "state": "off: no receiver set",
+                                  "why": "lock_file_unreadable"}

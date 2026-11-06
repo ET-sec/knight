@@ -9,6 +9,7 @@ one, and no Docker is reached. `observe.clock` is the test's, so the age status 
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import threading
@@ -65,9 +66,10 @@ def wait_for(done: Callable[[], bool], seconds: float = 30, what: str = "the con
         time.sleep(0.01)
 
 
-def stuck_in_status(tmp_path: Path, monkeypatch, capsys, target: str) -> tuple[str, str, str, Stuck]:
-    """Submit one call to `target`, read status while its inspect blocks 72.4 seconds after it began by the injected
-    clock, then let it go and read status again once the batch is over: the call id, both outputs and the stub."""
+def stuck_in_status(tmp_path: Path, monkeypatch, capsys, target: str, *more: str) -> tuple[str, str, str, Stuck]:
+    """Submit one call to `target`, read status (with `more` after it) while its inspect blocks 72.4 seconds after it
+    began by the injected clock, then let it go and read status again once the batch is over: the call id, both
+    outputs and the stub."""
     now = [1000.0]
     monkeypatch.setattr(observe, "clock", lambda: now[0])
     stuck = Stuck(tmp_path)
@@ -86,13 +88,13 @@ def stuck_in_status(tmp_path: Path, monkeypatch, capsys, target: str) -> tuple[s
             [call_id] = found["admitted"]
             assert stuck.inside.wait(30), "the call never reached the inspect"
             now[0] = 1072.4
-            assert cli.main(["status"]) == 0
+            assert cli.main(["status", *more]) == 0
             shown = capsys.readouterr().out
         finally:
             stuck.release.set()
         wait_for(lambda: sum(daemon.commit.counts(ENG)[s] for s in queuestore.FINAL) == 1, what="the call to finish")
         wait_for(lambda: daemon.pump.running is None, what="the batch to end")
-        assert cli.main(["status"]) == 0
+        assert cli.main(["status", *more]) == 0
         after = capsys.readouterr().out
     return call_id, shown, after, stuck
 
@@ -116,6 +118,18 @@ def test_status_in_flight_line_carries_no_target_name(tmp_path, monkeypatch, cap
     assert f"    {call_id[:8]} in flight: {INSPECT}, 1m12s" in shown.splitlines()
     assert "canary" not in shown and "canary" not in after
 
+
+
+def test_status_json_names_the_stuck_call_and_carries_no_target(tmp_path, monkeypatch, capsys):
+    """Status --json gives the stuck call's in-flight record as the text line does, its
+    full call id, the command and its age in seconds, and the call's target is in neither object."""
+    call_id, shown, after, stuck = stuck_in_status(tmp_path, monkeypatch, capsys, CANARY, "--json")
+    assert any(CANARY in part for part in stuck.argv[0])
+    [eng] = json.loads(shown)["engagements"]
+    assert eng["in_flight"] == [{"call_id": call_id, "whose": "running_knightd", "label": INSPECT, "stage": None,
+                                 "age_seconds": 72}]
+    assert all(e["in_flight"] == [] for e in json.loads(after)["engagements"])
+    assert "canary" not in shown and "canary" not in after
 
 # --- A call in a stage with no command in flight says which stage in status ---------------
 

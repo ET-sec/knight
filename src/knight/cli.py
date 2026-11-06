@@ -1211,17 +1211,51 @@ def _detach(args: argparse.Namespace) -> int:
     return 0
 
 
-def _knightd_state(store: queuestore.SqliteQueue | None) -> str:
-    """What `knight status` says of knightd, from files alone: the pid in the lock file a process holds, and the last
-    epoch queue.db recorded. It asks no socket, so it cannot tell a knightd that answers from one that hangs."""
+# The schema `knight status --json` names: a snapshot of the facts the text prints, read from files, and not an event.
+STATUS_SCHEMA = "knight.status/1"
+# Whose a record status reads is, by the lock holder's pid and that process's start time: the running knightd's, a
+# stale one's (knightd down, or a record another process left), or not known (the lock file cannot be read).
+WHOSE_RUNNING = "running_knightd"
+WHOSE_STALE = "stale"
+WHOSE_NOT_KNOWN = "not_known"
+# What status says after a fact whose record it cannot tie to knightd or rule out.
+NOT_KNOWN_WHOSE = "not known whether the running knightd's: its lock file cannot be read"
+
+
+def _knightd_state(store: queuestore.SqliteQueue | None) -> dict[str, Any]:
+    """What `knight status` says of knightd, from files alone: `running` with the pid in the lock file a process holds
+    and the last epoch queue.db recorded (None before any), `down`, or `not_checked` with the reason the lock file
+    cannot be read. It asks no socket, so it cannot tell a knightd that answers from one that hangs."""
     try:
         pid = _knightd_client().holder()
     except intake.ClientError as exc:
-        return f"not checked: {exc}"
+        return {"state": "not_checked", "pid": None, "epoch": None, "reason": str(exc)}
     if pid is None:
-        return "down"
+        return {"state": "down", "pid": None, "epoch": None, "reason": None}
     epoch = store.epoch() if store is not None else 0
-    return f"running, pid {pid}, epoch {epoch}" if epoch else f"running, pid {pid}"
+    return {"state": "running", "pid": pid, "epoch": epoch or None, "reason": None}
+
+
+def _knightd_text(state: dict[str, Any]) -> str:
+    if state["state"] == "not_checked":
+        return f"not checked: {state['reason']}"
+    if state["state"] == "down":
+        return "down"
+    return f"running, pid {state['pid']}, epoch {state['epoch']}" if state["epoch"] else f"running, pid {state['pid']}"
+
+
+def _whose(record: dict[str, Any]) -> str:
+    """Whose `record` is: the running knightd's only when its pid is the lock holder's and its start time is that
+    process's (knightd.process_started); stale with knightd down or for any other record; not known when the lock file
+    cannot be read (intake.ClientError)."""
+    try:
+        holder = _knightd_client().holder()
+    except intake.ClientError:
+        return WHOSE_NOT_KNOWN
+    started = knightd.process_started(holder) if holder is not None else None
+    if started is None or record["pid"] != holder or record["started"] != started:
+        return WHOSE_STALE
+    return WHOSE_RUNNING
 
 
 def _flagged(folder: Path | None = None) -> list[str]:
@@ -1234,40 +1268,55 @@ def _flagged(folder: Path | None = None) -> list[str]:
     return [n for n in names if paths.safe_id(n)]
 
 
-def _pause_state(engagement: str) -> str:
-    """The engagement's pause flag. A hold knightd keeps only in memory (pump.py) is named in run/knightd.log."""
+def _pause_state(engagement: str) -> dict[str, Any]:
+    """The engagement's pause flag: `paused` with its reason, `no_flag`, or `flag_unreadable`, which holds the
+    engagement as a pause does. A hold knightd keeps only in memory (pump.py) is named in run/knightd.log."""
     try:
         flag = control.read_pause(engagement)
     except control.ControlError:
-        return "paused (its flag cannot be read; knight continue clears it)"
+        return {"state": "flag_unreadable", "reason": None}
     if flag is not None:
-        return f"paused ({flag['reason']})"
+        return {"state": "paused", "reason": flag["reason"]}
+    return {"state": "no_flag", "reason": None}
+
+
+def _pause_text(pause: dict[str, Any]) -> str:
+    if pause["state"] == "flag_unreadable":
+        return "paused (its flag cannot be read; knight continue clears it)"
+    if pause["state"] == "paused":
+        return f"paused ({pause['reason']})"
     return "no pause flag"
 
 
-def _lane_state(engagement: str) -> str | None:
-    """The lanes a decoy stopped in the engagement, held until knight continue, from its lane flag; None when none."""
+def _lane_state(engagement: str) -> dict[str, Any] | None:
+    """The lanes a decoy stopped in the engagement, held until knight continue, from its lane flag, sorted; None when
+    none. A lane flag that cannot be read holds every lane, and `held` is then None."""
     try:
         lanes = control.read_lanes(engagement)
     except control.ControlError:
-        return f"every lane held ({control.DECOY_STOP}): its lane flag cannot be read; knight continue clears it"
+        return {"held": None, "readable": False, "reason": control.DECOY_STOP}
     if not lanes:
         return None
-    return "lanes held: " + ", ".join(f"{lane} ({control.DECOY_STOP})" for lane in sorted(lanes))
+    return {"held": sorted(lanes), "readable": True, "reason": control.DECOY_STOP}
 
 
-def _in_flight(engagement: str, rows: list[queuestore.Row], found: list[dict[str, Any]]) -> list[str]:
-    """One line for each of `rows` of `engagement` that has an in-flight record (observe.py), in the rows' order.
+def _lane_text(lanes: dict[str, Any]) -> str:
+    if not lanes["readable"]:
+        return f"every lane held ({lanes['reason']}): its lane flag cannot be read; knight continue clears it"
+    return "lanes held: " + ", ".join(f"{lane} ({lanes['reason']})" for lane in lanes["held"])
+
+
+def _in_flight(engagement: str, rows: list[queuestore.Row], found: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One fact for each of `rows` of `engagement` that has an in-flight record (observe.py), in the rows' order.
     knight status passes every unfinished row, the ones past STATUS_ROWS included.
 
     A record counts as the running knightd's only when its pid is the lock holder's and its start time is that
-    process's (knightd.process_started); the line then names the command and how long it has run by observe.clock,
-    in whole seconds under a minute and minutes and seconds above, or, when no command is in flight, the stage the
-    call is in and how long it has been in it. When the lock file cannot be read (intake.ClientError) no record can
-    be tied to knightd or ruled out, so each line names the command or stage and age and says that it is not known
-    whether the record is the running knightd's. Any other record, and every record with knightd down, reads as
-    stale: a dead knightd, or a later process given its pid, left it. A record under another engagement is passed
-    over. Only the checked label, stage and times are printed, never a target or an argument.
+    process's (knightd.process_started); the fact then holds the checked label or stage and its age in whole seconds
+    by observe.clock. When the lock file cannot be read (intake.ClientError) no record can be tied to knightd or ruled
+    out, so each holds its label or stage and age and is not known. Any other record, and every record with knightd
+    down, is stale, with no label, stage or age: a dead knightd, or a later process given its pid, left it. A record
+    under another engagement is passed over. Only the call id, the checked label, stage and times are taken, never a
+    target or an argument.
     """
     records = {r["call_id"]: r for r in found if r["engagement"] == engagement}
     listed = [(row.call_id, records[row.call_id]) for row in rows if row.call_id in records]
@@ -1279,144 +1328,206 @@ def _in_flight(engagement: str, rows: list[queuestore.Row], found: list[dict[str
     except intake.ClientError:
         holder, unknown = None, True
     started = knightd.process_started(holder) if holder is not None else None
-    lines = []
+    flights = []
     for call_id, record in listed:
-        shown = _age(record["since"])
-        what = f"in flight: {record['label']}" if record["label"] is not None else f"stage: {record['stage']}"
         if unknown:
-            lines.append("    " + t(f"{call_id[:8]} {what}, {shown} (not known whether the running knightd's: its "
-                                  "lock file cannot be read)"))
+            whose = WHOSE_NOT_KNOWN
         elif started is None or record["pid"] != holder or record["started"] != started:
-            lines.append("    " + t(f"{call_id[:8]} in flight record is not the running knightd's (stale)"))
+            whose = WHOSE_STALE
         else:
-            lines.append("    " + t(f"{call_id[:8]} {what}, {shown}"))
-    return lines
+            whose = WHOSE_RUNNING
+        shown = whose != WHOSE_STALE
+        flights.append({"call_id": call_id, "whose": whose, "label": record["label"] if shown else None,
+                        "stage": record["stage"] if shown else None,
+                        "age_seconds": _age(record["since"]) if shown else None})
+    return flights
 
 
-def _age(since: float) -> str:
-    """How long ago `since` was by observe.clock, in whole seconds under a minute and minutes and seconds above; a time
-    ahead of the clock reads as 0s."""
-    age = max(0, int(observe.clock() - since))
+def _in_flight_text(flight: dict[str, Any]) -> str:
+    """The line under an engagement's table for one in-flight fact: the call id cut to 8 characters, the command or,
+    when no command is in flight, the stage, and how long, or that the record is stale."""
+    short = flight["call_id"][:8]
+    if flight["whose"] == WHOSE_STALE:
+        return "    " + t(f"{short} in flight record is not the running knightd's (stale)")
+    what = f"in flight: {flight['label']}" if flight["label"] is not None else f"stage: {flight['stage']}"
+    line = f"{short} {what}, {_shown(flight['age_seconds'])}"
+    return "    " + t(f"{line} ({NOT_KNOWN_WHOSE})" if flight["whose"] == WHOSE_NOT_KNOWN else line)
+
+
+def _age(since: float) -> int:
+    """How long ago `since` was by observe.clock, in whole seconds rounded down; a time ahead of the clock is 0."""
+    return max(0, int(observe.clock() - since))
+
+
+def _shown(age: int) -> str:
+    """An age in whole seconds under a minute and minutes and seconds above."""
     return f"{age}s" if age < 60 else f"{age // 60}m{age % 60}s"
 
 
-def _heartbeat_state() -> str | None:
-    """The line knight status prints for knightd's heartbeat (observe.read_heartbeat), or None when there is none or
-    it fails a check. It is the running knightd's only when its pid is the lock holder's and its start time is that
-    process's, as the pump's record is; the line then says how long ago the loop last made a healthy pass. Any other
-    heartbeat, and every one with knightd down, reads as a stale record. When the lock file cannot be read the line
-    names the age and says it is not known whether the heartbeat is the running knightd's."""
+def _heartbeat_state() -> dict[str, Any] | None:
+    """knightd's heartbeat (observe.read_heartbeat), or None when there is none or it fails a check. It is the running
+    knightd's only when its pid is the lock holder's and its start time is that process's, as the pump's record is;
+    its age then says how long ago the loop last made a healthy pass. Any other heartbeat, and every one with knightd
+    down, is stale, with no age. When the lock file cannot be read it has its age and is not known."""
     record = observe.read_heartbeat()
     if record is None:
         return None
-    try:
-        holder = _knightd_client().holder()
-    except intake.ClientError:
-        return (f"heartbeat: {_age(record['time'])} ago (not known whether the running knightd's: its lock file cannot "
-                "be read)")
-    started = knightd.process_started(holder) if holder is not None else None
-    if started is None or record["pid"] != holder or record["started"] != started:
+    whose = _whose(record)
+    return {"whose": whose, "age_seconds": None if whose == WHOSE_STALE else _age(record["time"])}
+
+
+def _heartbeat_text(beat: dict[str, Any]) -> str:
+    if beat["whose"] == WHOSE_STALE:
         return "heartbeat: stale record"
-    return f"heartbeat: {_age(record['time'])} ago"
+    line = f"heartbeat: {_shown(beat['age_seconds'])} ago"
+    return f"{line} ({NOT_KNOWN_WHOSE})" if beat["whose"] == WHOSE_NOT_KNOWN else line
 
 
-def _pump_state() -> str | None:
-    """The line knight status prints for the pump's record of a stop (observe.read_pump), or None when there is none
-    or it fails a check. The record is the running knightd's only when its pid is the lock holder's and its start
-    time is that process's (knightd.process_started), as an in-flight record is; the line then names the reason and
-    that knightd must be restarted. Any other record, and every record with knightd down, reads as stale. When the
-    lock file cannot be read (intake.ClientError) the line names the reason and says it is not known whether the
-    record is the running knightd's. Only the checked reason and pid are printed."""
+def _pump_state() -> dict[str, Any] | None:
+    """The pump's record of a stop (observe.read_pump), or None when there is none or it fails a check. The record is
+    the running knightd's only when its pid is the lock holder's and its start time is that process's, as an in-flight
+    record is; it then names the reason and the pid of the knightd that must be restarted. Any other record, and every
+    record with knightd down, is stale, with no reason. When the lock file cannot be read it names the reason and is
+    not known. Only the checked reason and pid are taken."""
     record = observe.read_pump()
     if record is None:
         return None
-    try:
-        holder = _knightd_client().holder()
-    except intake.ClientError:
-        return (f"pump: stopped ({record['reason']}) (not known whether the running knightd's: its lock file cannot be "
-                "read)")
-    started = knightd.process_started(holder) if holder is not None else None
-    if started is None or record["pid"] != holder or record["started"] != started:
+    whose = _whose(record)
+    return {"whose": whose, "reason": None if whose == WHOSE_STALE else record["reason"],
+            "pid": record["pid"] if whose == WHOSE_RUNNING else None}
+
+
+def _pump_text(pump: dict[str, Any]) -> str:
+    if pump["whose"] == WHOSE_STALE:
         return "pump: a stopped pump record is not the running knightd's (stale)"
-    return f"pump: stopped ({record['reason']}); knightd (pid {holder}) takes up no more submissions until it is restarted"
+    if pump["whose"] == WHOSE_NOT_KNOWN:
+        return f"pump: stopped ({pump['reason']}) ({NOT_KNOWN_WHOSE})"
+    # One literal, so the words LIMITATIONS.md quotes are found as knight status prints them.
+    restart = "takes up no more submissions until it is restarted"
+    return f"pump: stopped ({pump['reason']}); knightd (pid {pump['pid']}) {restart}"
 
 
-def _switch_state() -> str:
-    """The dead man's switch line's state. While a knightd runs it is that knightd's own record (deadman.read_state),
-    since knightd reads alerts.toml only at start: taken only when the record's pid is the lock holder's and its start
-    time is that process's, and otherwise not known. With knightd down, or a lock file that cannot be read, it is
-    what alerts.toml gives now, and says that knightd reads the file only when it starts. Never the address."""
-    now = f"from {deadman.FILE} now: {{}} (knightd reads {deadman.FILE} only when it starts)"
+def _switch_state() -> dict[str, Any]:
+    """The dead man's switch's state and where it was read. While a knightd runs it is that knightd's own record
+    (deadman.read_state), since knightd reads alerts.toml only at start: taken only when the record's pid is the lock
+    holder's and its start time is that process's, and otherwise not known (`state` None, `why` record_unreadable).
+    With knightd down, or a lock file that cannot be read, it is what alerts.toml gives now, and `why` says which.
+    Never the address."""
     try:
         holder = _knightd_client().holder()
     except intake.ClientError:
-        return "not known: knightd's lock file cannot be read; " + now.format(deadman.load()[1])
+        return {"source": deadman.FILE, "state": deadman.load()[1], "why": "lock_file_unreadable"}
     if holder is None:
-        return "knightd is down; " + now.format(deadman.load()[1])
+        return {"source": deadman.FILE, "state": deadman.load()[1], "why": "knightd_down"}
     record = deadman.read_state()
     if (record is None or record["pid"] != holder or record["started"] is None
             or record["started"] != knightd.process_started(holder)):
+        return {"source": "knightd", "state": None, "why": "record_unreadable"}
+    return {"source": "knightd", "state": str(record["state"]), "why": None}
+
+
+def _switch_text(switch: dict[str, Any]) -> str:
+    now = f"from {deadman.FILE} now: {switch['state']} (knightd reads {deadman.FILE} only when it starts)"
+    if switch["why"] == "lock_file_unreadable":
+        return "not known: knightd's lock file cannot be read; " + now
+    if switch["why"] == "knightd_down":
+        return "knightd is down; " + now
+    if switch["why"] == "record_unreadable":
         return "not known: the running knightd's record of it cannot be read"
-    return str(record["state"])
+    return str(switch["state"])
 
 
-@_knightd_errors
-def _status(args: argparse.Namespace) -> int:
-    """knightd's state, a line when its pump stopped (_pump_state), one for its heartbeat (_heartbeat_state), and its
-    dead man's switch's (_switch_state), then each engagement's pause, its counts by state and its waiting calls,
-    from queue.db read only, the lock file and the pause flags; under the calls listed, the
-    command each running call has in flight and for how long, from the in-flight files (observe.py), for every
-    unfinished call, listed or not. It opens no socket, so it works, and says the same, with knightd down."""
+def _status_view(args: argparse.Namespace) -> dict[str, Any]:
+    """What knight status knows, as one object of schema STATUS_SCHEMA: knightd's state (_knightd_state), the pump's
+    stop (_pump_state) and the heartbeat (_heartbeat_state), each None when there is none, the dead man's switch
+    (_switch_state), whether queue.db exists, and each engagement's pause, held lanes, counts by state, first
+    STATUS_ROWS unfinished calls with how many more, and the in-flight record of every unfinished call, listed or not.
+    All of it is read from queue.db read only, the lock file, the pause and lane flags and the records in the run
+    folder; it opens no socket, so it works, and says the same, with knightd down. A call holds its id, rank, lane,
+    tool, state and wait reason, never its document."""
     if args.engagement is not None:
         control.pause_path(args.engagement)
     path = queuestore.queue_path()
     store = queuestore.SqliteQueue(path) if path.exists() else None
     try:
-        # Read once, so each engagement's lines come from the same files; a file observe.read refuses is passed over.
+        # Read once, so each engagement's facts come from the same files; a file observe.read refuses is passed over.
         found = observe.read().records if store is not None else []
-        print(f"knightd: {t(_knightd_state(store))}")
-        # A knightd whose pump stopped still holds its lock, so the line beside it says it takes up nothing more.
-        pumped = _pump_state()
-        if pumped is not None:
-            print(t(pumped))
-        # How long ago knightd's loop last made a healthy pass; a wedged loop's heartbeat grows old.
-        beat = _heartbeat_state()
-        if beat is not None:
-            print(t(beat))
-        # knightd's own state while it runs, alerts.toml's with it down; never the address.
-        print(f"dead man's switch: {t(_switch_state())}")
-        if store is None:
-            print("no queue yet: nothing has been submitted to knightd on this Knight home")
+        view: dict[str, Any] = {"schema": STATUS_SCHEMA, "knightd": _knightd_state(store), "pump": _pump_state(),
+                                "heartbeat": _heartbeat_state(), "deadman": _switch_state(), "queue": store is not None}
         if args.engagement is not None:
             names = [args.engagement]
         else:
             names = sorted({*(store.unfinished_engagements() if store else []), *_flagged(),
                             *_flagged(paths.home() / control.LANE_FOLDER)})
-            if not names and store is not None:
-                print("no engagement has a call waiting or a pause")
+        engagements = []
         for name in names:
-            print(f"{t(name)}: {t(_pause_state(name))}")
-            lanes = _lane_state(name)
-            if lanes is not None:
-                print(f"  {t(lanes)}")
-            if store is None:
-                continue
-            print("  " + ", ".join(f"{n} {state}" for state, n in store.counts(name).items()))
-            rows = store.rows(name, queuestore.UNFINISHED)
-            if rows:
-                print(f"  {'call':<8}  {'rank':>5}  {'lane':<8}  {'tool':<12}  {'state':<8}  wait")
-            for row in rows[:STATUS_ROWS]:
-                rank = "-" if row.rank is None else str(row.rank)
-                print(f"  {t(row.call_id[:8]):<8}  {rank:>5}  {t(row.lane):<8}  {t(row.tool):<12}  {t(row.state):<8}  "
-                      f"{t(row.wait_reason or '-')}")
-            if len(rows) > STATUS_ROWS:
-                print(f"  and {len(rows) - STATUS_ROWS} more waiting calls")
-            # Every unfinished row's record, so a stuck call past the rows listed is still named.
-            for line in _in_flight(name, rows, found):
-                print(line)
+            entry: dict[str, Any] = {"engagement": name, "pause": _pause_state(name), "lanes": _lane_state(name),
+                                     "counts": None, "calls": [], "more_calls": 0, "in_flight": []}
+            if store is not None:
+                entry["counts"] = store.counts(name)
+                rows = store.rows(name, queuestore.UNFINISHED)
+                entry["calls"] = [{"call_id": row.call_id, "rank": row.rank, "lane": row.lane, "tool": row.tool,
+                                   "state": row.state, "wait": row.wait_reason} for row in rows[:STATUS_ROWS]]
+                entry["more_calls"] = max(0, len(rows) - STATUS_ROWS)
+                # Every unfinished row's record, so a stuck call past the rows listed is still named.
+                entry["in_flight"] = _in_flight(name, rows, found)
+            engagements.append(entry)
+        view["engagements"] = engagements
     finally:
         if store is not None:
             store.close()
+    return view
+
+
+def _status_text(view: dict[str, Any]) -> str:
+    """The lines knight status prints for `view` (_status_view): knightd's state, a line when its pump stopped, one
+    for its heartbeat, the dead man's switch's, then each engagement's pause, held lanes, counts by state and listed
+    calls, and under them the command or stage each unfinished call has in flight and for how long. Every value from a
+    file passes through `t` (output.terminal)."""
+    lines = [f"knightd: {t(_knightd_text(view['knightd']))}"]
+    # A knightd whose pump stopped still holds its lock, so the line beside it says it takes up nothing more.
+    if view["pump"] is not None:
+        lines.append(t(_pump_text(view["pump"])))
+    # How long ago knightd's loop last made a healthy pass; a wedged loop's heartbeat grows old.
+    if view["heartbeat"] is not None:
+        lines.append(t(_heartbeat_text(view["heartbeat"])))
+    # knightd's own state while it runs, alerts.toml's with it down; never the address.
+    lines.append(f"dead man's switch: {t(_switch_text(view['deadman']))}")
+    if not view["queue"]:
+        lines.append("no queue yet: nothing has been submitted to knightd on this Knight home")
+    elif not view["engagements"]:
+        lines.append("no engagement has a call waiting or a pause")
+    for entry in view["engagements"]:
+        lines.append(f"{t(entry['engagement'])}: {t(_pause_text(entry['pause']))}")
+        if entry["lanes"] is not None:
+            lines.append(f"  {t(_lane_text(entry['lanes']))}")
+        counts = entry["counts"]
+        if counts is None:
+            continue
+        # queue.db's order of states, whatever order the view's keys came in.
+        order = [s for s in queuestore.STATES if s in counts] + [s for s in counts if s not in queuestore.STATES]
+        lines.append("  " + ", ".join(f"{counts[state]} {state}" for state in order))
+        if entry["calls"] or entry["more_calls"]:
+            lines.append(f"  {'call':<8}  {'rank':>5}  {'lane':<8}  {'tool':<12}  {'state':<8}  wait")
+        for call in entry["calls"]:
+            rank = "-" if call["rank"] is None else str(call["rank"])
+            lines.append(f"  {t(call['call_id'][:8]):<8}  {rank:>5}  {t(call['lane']):<8}  {t(call['tool']):<12}  "
+                         f"{t(call['state']):<8}  {t(call['wait'] or '-')}")
+        if entry["more_calls"]:
+            lines.append(f"  and {entry['more_calls']} more waiting calls")
+        lines.extend(_in_flight_text(flight) for flight in entry["in_flight"])
+    return "".join(line + "\n" for line in lines)
+
+
+@_knightd_errors
+def _status(args: argparse.Namespace) -> int:
+    """knight status: the view (_status_view) printed as text (_status_text), or with --json as one JSON object on
+    one line, ASCII with its keys sorted, holding the same facts."""
+    view = _status_view(args)
+    if args.json:
+        print(json.dumps(view, sort_keys=True, allow_nan=False))
+    else:
+        print(_status_text(view), end="")
     return 0
 
 
@@ -2830,6 +2941,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     status_cmd = sub.add_parser("status", help="show whether knightd holds its lock, the state of its dead man's switch, each engagement's pause flag and its calls waiting in the queue, and the command each unfinished call has in flight and for how long, read from files without writing queue.db and without asking knightd")
     status_cmd.add_argument("engagement", nargs="?")
+    status_cmd.add_argument("--json", action="store_true", help="print the same facts as one JSON object on one line, schema knight.status/1: a snapshot read from files, not an event")
     status_cmd.set_defaults(func=_status)
 
     pause_cmd = sub.add_parser("pause", help="pause an engagement: knightd starts no new call of it and lets running ones finish; works with knightd down")
