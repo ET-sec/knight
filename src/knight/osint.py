@@ -56,8 +56,9 @@ for one call, failing closed at every step:
    ones too. A brokered lookup's queries name its key id, and those written
    once the run returns the broker's counts (`broker_requests`,
    `broker_refused`), or `broker_report: lost` when its report was
-   incomplete. A 403 or 429 stops the source for the rest of the run. A halt or
-   a lane stop while the fetch runs kills the fetcher: its queries are
+   incomplete or the run ended in a run error. A 403 or 429 stops the
+   source for the rest of the run. A halt or a lane stop while the fetch
+   runs kills the fetcher: its queries are
    recorded, the call reads as halted, and nothing it found is kept. A run
    stop lets a fetch already under way finish. The fetcher's timeout is cut
    to the seconds left before its hard deadline, measured once its guard is
@@ -833,7 +834,7 @@ def _execute(
     call = _check_call(call)
     kind = call["subject_kind"]
     result = Result("refused", call)
-    # What a brokered lookup's queries say of its broker, set once box.run returns (broker_counts); empty before that
+    # What a brokered lookup's queries say of its broker, set once box.run returns or raises (broker_counts); empty before that
     # and for every lookup with no broker, so their queries keep their shape.
     reported: dict[str, Any] = {}
 
@@ -1152,17 +1153,21 @@ def _execute(
             # A fetch whose only failure was its guard's removal finished; one whose kill or guard removal its daemon
             # did not confirm keeps its start open (audit.open_starts).
             unstopped = {"unstopped": True} if isinstance(exc, container.UnstoppedError) else {}
+            if prof.broker is not None:
+                # A broker box.run started is closed and its report read before box.run raises, and the RunError
+                # carries no report (container.Docker.run), so the counts are unknown: the query says the report was lost.
+                reported.update(broker_counts(None, lost=True))
             if exc.window_cut and window_bound:
                 # The fetch ran into the window end and was killed there: the window stopped it, as a halt would. A cut
                 # at a hard deadline before the window end is the fetcher's own timeout, as the profile's would be.
                 said = f"the engagement window ended at {verified_scope['window']['end']} while the fetch ran: {exc}"
-                _query(call, call_id=call_id, sent=True, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **unstopped, failure_class=failure.POLICY)
+                _query(call, call_id=call_id, sent=True, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **unstopped, **reported, failure_class=failure.POLICY)
                 result.status, result.reasons, result.queries, result.failure_class = "halted", [said], 1, failure.POLICY
                 return result
             said = f"the fetch ran, but {exc}" if isinstance(exc.__cause__, guard.GuardError) else f"the fetch was cut off: {exc}"
             # Cut off at its timeout is the fetcher's own failure, as a tool's is; anything else is the guard or the daemon.
             cls = failure.TOOL if isinstance(exc.__cause__, subprocess.TimeoutExpired) else failure.INFRA_TRANSIENT
-            _query(call, call_id=call_id, sent=True, status="failed", reasons=[said], **unstopped, failure_class=cls)
+            _query(call, call_id=call_id, sent=True, status="failed", reasons=[said], **unstopped, **reported, failure_class=cls)
             result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], 1, cls
             return result
         if prof.broker is not None:
@@ -1415,17 +1420,17 @@ def _broker_image(box: container.Backend, engagement: str) -> str:
     return images.ensure(binding.BROKER_FOLDER, daemon=daemon, engagement=engagement)
 
 
-def broker_counts(report: brokers.Report | None) -> dict[str, Any]:
-    """What a brokered lookup's queries say of its broker once box.run returned.
+def broker_counts(report: brokers.Report | None, *, lost: bool = False) -> dict[str, Any]:
+    """What a brokered lookup's queries say of its broker once box.run returned or raised.
 
     The requests it forwarded and its refusals by code; none of either when no broker started (a lookup stopped before
-    its broker); and `broker_report: lost` with null counts when its report was incomplete, since Knight cannot vouch
-    for a count the broker never finished giving.
+    its broker); and `broker_report: lost` with null counts when its report was incomplete, or `lost` is set because
+    box.run raised a RunError that dropped the report, since Knight cannot vouch for a count it never got whole.
     """
+    if lost or (report is not None and not report.complete):
+        return {"broker_report": BROKER_REPORT_LOST, "broker_requests": None, "broker_refused": None}
     if report is None:
         return {"broker_requests": 0, "broker_refused": {}}
-    if not report.complete:
-        return {"broker_report": BROKER_REPORT_LOST, "broker_requests": None, "broker_refused": None}
     return {"broker_requests": report.requests, "broker_refused": dict(report.refused)}
 
 

@@ -14,6 +14,7 @@ import hashlib
 import importlib.util
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -3285,7 +3286,7 @@ os.write(1, b'{{"request": 1}}\\n{{"done": true}}\\n')
 
 
 @needs_opa
-def test_a_censys_lookup_runs_through_the_broker_and_the_key_reaches_only_the_brokers_stdin(signed, box, monkeypatch, tmp_path, capfd):
+def test_a_censys_lookup_runs_through_the_broker_and_the_key_reaches_only_the_brokers_stdin(signed, box, monkeypatch, tmp_path, capfd, caplog):
     # The real broker.start, on a docker command line that answers as the broker does: the key added through
     # `knight osint key add` is opened after the lookup's start and written to the broker's standard input, and to
     # nothing else Knight writes, logs, prints or hands a container.
@@ -3312,6 +3313,8 @@ def test_a_censys_lookup_runs_through_the_broker_and_the_key_reaches_only_the_br
         return outcome
 
     monkeypatch.setattr(osint.container.Docker, "run", run_seen)
+    # Every logging record at every level, from any logger, is kept for the check below.
+    caplog.set_level(logging.NOTSET)
     doc = verified(signed, sources=CENSYS_SOURCES)
     key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
     result = go(box, call("censys", "ip_range", "198.51.100.7"), doc)
@@ -3335,6 +3338,13 @@ def test_a_censys_lookup_runs_through_the_broker_and_the_key_reaches_only_the_br
             assert KEY_CANARY not in path.read_bytes(), path
     out, err = capfd.readouterr()
     assert canary not in out + err
+    # No logging record holds the key, in its message, its arguments or its traceback. A record keeps the objects it
+    # was handed, and a key buffer is zeroed once the broker has it, so caplog.text, formatted as each record arrived,
+    # is what shows a key logged from its buffer; the records show one logged as a copy.
+    for rec in caplog.records:
+        assert canary not in rec.getMessage() and canary not in repr(rec.msg) and canary not in repr(rec.args), rec
+        assert canary not in str(rec.exc_text or "") and canary not in repr(rec.exc_info), rec
+    assert canary not in caplog.text
     (start,) = entries(audit.CALL_STARTED)
     assert start["key_id"] == key_id and [q["broker_requests"] for q in entries(osint.QUERY)] == [1]
 
@@ -3475,6 +3485,65 @@ def test_a_lost_broker_report_is_recorded_as_lost(signed, box, brokers):
     assert result.status == "done", result.reasons
     queries = entries(osint.QUERY)
     assert queries and all(q["key_id"] == key_id and q["broker_report"] == "lost" and q["broker_requests"] is None and q["broker_refused"] is None for q in queries)
+
+
+@needs_opa
+@pytest.mark.parametrize("at_window_end", [False, True])
+def test_a_brokered_fetch_cut_off_at_its_timeout_marks_its_broker_report_lost(signed, box, brokers, monkeypatch, at_window_end):
+    # The fetcher timed out after its broker forwarded the request: box.run closed the broker and read its report,
+    # then raised the RunError the timeout caused, which carries no report (container.Docker.run). The query was sent
+    # and names the key id; Knight cannot vouch for a count it never got, so it says the report was lost and gives
+    # none. The same holds for a fetch killed at the window end, which reads as halted.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    brokers.report = kbroker.Report(requests=1, refused={}, complete=True, unstopped=False)
+
+    def timed_out(cmd, name, timeout, **_):
+        box.cmds.append(cmd)
+        raise osint.container.RunError(f"tool did not finish in {timeout} seconds and was killed") from subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(osint.container, "_container", timed_out)
+    clock = {"now": seconds_before_the_window_end(doc, 90)} if at_window_end else {}
+    result = go(box, call("censys", "ip_range", "198.51.100.7"), doc, **clock)
+    assert (result.status, result.failure_class) == (("halted", failure.POLICY) if at_window_end else ("failed", failure.TOOL)), result.reasons
+    (q,) = entries(osint.QUERY)
+    assert q["sent"] is True and q["status"] == result.status and q["key_id"] == key_id
+    assert (q["broker_report"], q["broker_requests"], q["broker_refused"]) == ("lost", None, None)
+    assert {k for k in q if k.startswith(("broker", "key"))} == {"key_id", "broker_report", "broker_requests", "broker_refused"}
+    assert len(brokers.handed) == 1 and len(box.cmds) == 1 and KEY_CANARY.decode() not in chain_text()
+
+
+@needs_opa
+def test_a_key_replaced_after_its_check_is_refused_infra_fatal_after_its_start_and_zeroed(signed, box, brokers, monkeypatch):
+    # `knight osint key add` replaced the key file after the check before the source's lock passed: the key opened
+    # after the start holds another id than the one the start names. The lookup is refused infra_fatal with nothing
+    # sent, the opened key's bytes are zeroed, and no broker and no fetcher start.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    other = b"KNIGHTOTHERKEY+0123456789abcdef"
+    real_open = records.open_tool_key
+    opened = []
+
+    def replaced_then_opened(engagement, source):
+        opened.append(osint.add_key(engagement, source, other, doc))
+        got = real_open(engagement, source)
+        opened.append(got)
+        return got
+
+    monkeypatch.setattr(records, "open_tool_key", replaced_then_opened)
+    result = censys_lookup(box, doc)
+    new_id, (got_id, key) = opened
+    assert got_id == new_id != key_id
+    assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL
+    assert key == bytearray(len(other)), "the opened key was not zeroed"
+    (start,) = entries(audit.CALL_STARTED)
+    (q,) = entries(osint.QUERY)
+    assert start["key_id"] == key_id and q["key_id"] == key_id and q["start_entry"] == result.call["start_entry"]
+    assert q["sent"] is False and q["status"] == "refused" and q["failure_class"] == failure.INFRA_FATAL
+    assert new_id in q["reasons"][0] and key_id in q["reasons"][0]
+    assert audit.open_starts(audit.read("lab-001")) == []
+    assert box.guards == [] and box.cmds == [] and brokers.handed == []
+    assert other.decode() not in chain_text() and KEY_CANARY.decode() not in chain_text()
 
 
 @needs_opa
