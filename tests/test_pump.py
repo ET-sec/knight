@@ -14,26 +14,33 @@ in its test, which waits for the calls it was running; every client socket is cl
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import fcntl
 import json
+import logging
 import os
 import shutil
 import sqlite3
+import struct
 import sys
 import threading
 import time
+import zlib
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 import knightd_fixtures as kf
 import queue_rows
 from knight import admission, approval, audit, commitsvc, control, credential, dispatch, eventlog, events, failure, keystore, knightd, observe, osint, passkey, paths, pump, queuestore, run, sched, scope
+from knight import broker as kbroker
 from knight import records as knight_records
+from knight import schedjournal
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -3744,3 +3751,211 @@ def test_a_sched_unwritten_hold_is_logged_by_the_batch_thread_and_before_run_end
     assert len(held) == 1 and held[0].startswith(f"{pump.THREAD}-"), logged
     kinds_logged = [e["kind"] for e in engagement_events() if e["kind"] in ("engagement_held", "run_ended")]
     assert kinds_logged == ["engagement_held", "run_ended"]
+
+
+# --- A detached brokered lookup keeps its key out of the queue, the journal and the logs -------
+
+# A censys API key: printable ASCII that records.check_key takes, and a word no other byte Knight writes holds, as
+# tests/test_osint.py KEY_CANARY is, so finding it anywhere but the broker's standard input is a leak.
+KEY_CANARY = b"KNIGHTPUMPCANARY+2f9a/c41e=7db05"
+CENSYS_ADDRESS = "198.51.100.7"
+OSINT_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "osint"
+
+
+def _censys_scope(folder: Path) -> tuple[Path, Path]:
+    """The lab scope with censys among its osint sources and 198.51.100.0/24 among its
+    osint subjects, signed with a throwaway key made in `folder`, and the engagement's
+    evidence key made under it, as kf.signed_scope does for the lab scope as it is."""
+    path = folder / "lab.yaml"
+    doc = yaml.safe_load(kf.EXAMPLE.read_text(encoding="utf-8"))
+    doc["scope"]["osint"]["sources"] = [*doc["scope"]["osint"]["sources"], "censys"]
+    doc["scope"]["osint"]["subjects"]["ip_ranges"] = ["198.51.100.0/24"]
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    private, public = folder / "op.key", folder / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    kf.evidence_key(path, public)
+    return path, public
+
+
+def _censys_reply(run: Any) -> bytes:
+    """The fetcher's one JSON line for the host record, as tests/test_osint.py
+    `envelope` writes it."""
+    body = (OSINT_FIXTURES / "censys_host_example.json").read_bytes()
+    line = {
+        "question": f"host {CENSYS_ADDRESS}",
+        "method": "GET",
+        "path": "/",
+        "started": "2026-10-16T00:00:00.000000Z",
+        "status": 200,
+        "request_bytes": 120,
+        "response_bytes": len(body),
+        "body_b64": base64.b64encode(body).decode(),
+    }
+    return (json.dumps(line) + "\n").encode()
+
+
+class _PipedCredential(kbroker.Credential):
+    """A launch's credential whose first zero, which the fake makes once its broker
+    holds the key, first writes the frame broker.start writes (broker._write_frame)
+    into a pipe, and keeps what came out of it: the broker's standard input."""
+
+    __slots__ = ("stdin",)
+
+    def __init__(self, credential: kbroker.Credential, stdin: list[bytes]) -> None:
+        super().__init__(credential.key_id, credential.key)
+        self.stdin = stdin
+
+    def zero(self) -> None:
+        if not self.stdin and any(self.key):
+            reader, writer = os.pipe()
+            with os.fdopen(reader, "rb") as out, os.fdopen(writer, "wb", 0) as into:
+                kbroker._write_frame(into, self.key)
+                into.close()
+                self.stdin.append(out.read())
+        super().zero()
+
+
+def _broker_stdin(monkeypatch, fake: Any) -> list[bytes]:
+    """What each broker the fake starts reads on its standard input."""
+    stdin: list[bytes] = []
+    real = fake.run
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+        launch = kwargs.get("broker")
+        if isinstance(launch, kbroker.Launch):
+            piped = _PipedCredential(launch.credential, stdin)
+            kwargs["broker"] = dataclasses.replace(launch, credential=piped)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(fake, "run", run)
+    return stdin
+
+
+def _queue_held(when: str) -> list[tuple[str, bytes]]:
+    """Every byte queue.db holds now: its files as they lie on the drive, the log and
+    its index included, every column of every row of every table, and each call
+    document a row still holds, opened as the pump opens it, since a document is
+    sealed under the engagement's payload key and no plaintext scan can read it."""
+    held = []
+    db_path = queuestore.queue_path()
+    for path in sorted(db_path.parent.glob(db_path.name + "*")):
+        held.append((f"{when}: {path.name}", path.read_bytes()))
+    db = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)
+    try:
+        names = "SELECT name FROM sqlite_master WHERE type = 'table'"
+        for (table,) in db.execute(names).fetchall():
+            for n, row in enumerate(db.execute(f'SELECT * FROM "{table}"')):
+                for value in row:
+                    text = value if isinstance(value, bytes) else str(value).encode()
+                    held.append((f"{when}: {table} row {n}", text))
+    finally:
+        db.close()
+    for row in stored():
+        if row.payload is not None:
+            doc = queue_rows.opened(ENG, row.call_id, row.payload)
+            where = f"{when}: the document of {row.call_id}"
+            held.append((where, json.dumps(doc).encode()))
+    return held
+
+
+def _journal_held() -> list[tuple[str, bytes]]:
+    """Each block and frame of the scheduler's journal, uncompressed, since each is
+    written compressed and no plaintext scan can read it."""
+    folder = schedjournal.folder()
+    return [(p.name, zlib.decompress(p.read_bytes())) for p in sorted(folder.iterdir())]
+
+
+def test_a_detached_censys_lookup_keeps_its_key_out_of_queue_db_and_the_journal(
+    monkeypatch, tmp_path, capfd, caplog
+):
+    """A censys lookup queued the detached way, through knightd's
+    admission, its pump and the dispatcher, on the fake daemon with the gate saying
+    yes, ends done with the key added through `knight osint key add` on its broker's
+    standard input alone. It is in no queue.db row or file, while the lookup is leased,
+    while its fetcher runs and once it is done; in no block or frame of the scheduler's
+    journal; in no event log, no plaintext file under the home, no output and no
+    logging record. The broker's standard input holding it is what makes each absence
+    mean something."""
+    caplog.set_level(logging.NOTSET)
+    signed = _censys_scope(tmp_path)
+    doc = scope.verify(signed[0], signed[1], read_only=True)
+    key_id = osint.add_key(ENG, "censys", KEY_CANARY, doc)
+    fake = _real_lanes(monkeypatch)
+    fake.answers["censys.host"] = _censys_reply
+    fake.broker_report = kbroker.Report(
+        requests=1, refused={}, complete=True, unstopped=False
+    )
+    monkeypatch.setattr(
+        "knight.images.ensure", lambda name, root=None, **_: f"knight-{name}:test"
+    )
+    stdin = _broker_stdin(monkeypatch, fake)
+    held: list[tuple[str, bytes]] = []
+    lookup = {
+        "engagement": ENG,
+        "run_id": "r1",
+        "lane": "osint",
+        "tool": "censys",
+        "subject_kind": "ip_range",
+        "subject": CENSYS_ADDRESS,
+    }
+    with kf.running() as daemon:
+        real_lease = daemon.commit.lease
+
+        def lease(call_id: str) -> bool:
+            took = real_lease(call_id)
+            held.extend(_queue_held("leased"))
+            return took
+
+        monkeypatch.setattr(daemon.commit, "lease", lease)
+        fake.on_tool = lambda r: held.extend(_queue_held("fetching"))
+        (call_id,) = submitted(signed, [lookup], workers=1)["admitted"]
+        wait_for(
+            lambda: by_id(stored())[call_id].state in queuestore.FINAL,
+            what="the lookup to end",
+        )
+    held.extend(_queue_held("done"))
+    canary = KEY_CANARY.decode()
+    # The key is in none of the queue's bytes, its rows or the lookup's document, which
+    # the queue held while the lookup was leased and while it fetched.
+    for where, data in held:
+        assert KEY_CANARY not in data, where
+    documents = [where for where, _ in held if "the document of" in where]
+    assert any(w.startswith("leased") for w in documents), documents
+    assert any(w.startswith("fetching") for w in documents), documents
+    # The scheduler journal recorded the lookup's ticks, and the key in none of them.
+    journal = _journal_held()
+    names = [name for name, _ in journal]
+    assert any(n.endswith(schedjournal.FRAME) for n in names), names
+    assert any(n.endswith(schedjournal.BLOCK) for n in names), names
+    for name, data in journal:
+        assert KEY_CANARY not in data, name
+    row = by_id(stored())[call_id]
+    assert row.state == "done" and row.payload is None, row.state
+    # The key reached the broker, in the one frame broker.start writes, and the chain
+    # names its id and the broker's count.
+    assert stdin == [struct.pack(">I", len(KEY_CANARY)) + KEY_CANARY]
+    ((ran,),) = [[r for r in fake.tools if r.broker_spec is not None]]
+    assert ran.broker_key == KEY_CANARY and ran.broker_spec.key_id == key_id
+    chain = audit.entries(ENG)
+    (start,) = [e["data"] for e in chain if e["kind"] == audit.CALL_STARTED]
+    assert start["key_id"] == key_id and start["call_id"] == call_id
+    queries = [e["data"] for e in chain if e["kind"] == osint.QUERY]
+    assert [q["broker_requests"] for q in queries] == [1], queries
+    # No event log, and no file under the home in plaintext, holds it.
+    logs = [p for p in (paths.home() / "events").rglob("*") if p.is_file()]
+    assert logs
+    for path in logs:
+        assert KEY_CANARY not in path.read_bytes(), path
+    for path in paths.home().rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            assert KEY_CANARY not in path.read_bytes(), path
+    out, err = capfd.readouterr()
+    assert canary not in out + err
+    # No logging record holds it, in its message, its arguments or its traceback, as
+    # tests/test_osint.py reads them.
+    for rec in caplog.records:
+        assert canary not in rec.getMessage() and canary not in repr(rec.args), rec
+        assert canary not in repr(rec.msg) and canary not in str(rec.exc_text), rec
+        assert canary not in repr(rec.exc_info), rec
+    assert canary not in caplog.text
