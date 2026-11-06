@@ -7,10 +7,12 @@ change.
 """
 
 import ast
+import dataclasses
 import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import tracemalloc
 from pathlib import Path
@@ -1089,3 +1091,80 @@ def test_a_failed_stream_leaves_no_temporary_file():
     records.discard_staged(staged)
     assert list(folder.iterdir()) == []
     records.discard_staged(staged)
+
+
+# --- Mutant pass: what stage_stream and link_staged do on the paths the tests above left open ---
+# Each test below was written against a mutant of records.py that every earlier test let pass.
+
+
+def test_a_staged_member_cannot_be_pointed_at_another_file():
+    # run.FramedCapture holds each Staged until the call is classed; nothing may repoint its temporary or keyed name.
+    sealed.key(ENGAGEMENT)
+    staged = records.stage_stream(ENGAGEMENT, [CANARY])
+    for field in ("engagement", "digest", "temp", "path", "folder"):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(staged, field, Path("elsewhere"))
+    records.discard_staged(staged)
+
+
+def test_a_staged_member_is_flushed_whole_before_it_waits_for_its_link(monkeypatch):
+    # stage_stream flushes the file as store_stream does: every sealed byte is in it when it reaches the drive.
+    sealed.key(ENGAGEMENT)
+    data = CANARY * 10000
+    real_flush, flushed = records.paths.flush, []
+
+    def spy(fd):
+        held = os.fstat(fd)
+        flushed.append(("folder" if stat.S_ISDIR(held.st_mode) else "file", held.st_size))
+        real_flush(fd)
+
+    monkeypatch.setattr(records.paths, "flush", spy)
+    staged = records.stage_stream(ENGAGEMENT, [data[:5000], data[5000:]])
+    assert [held for held in flushed if held[0] == "file"] == [("file", staged.temp.stat().st_size)]
+    records.discard_staged(staged)
+
+
+def test_a_stream_whose_engagement_is_purged_while_it_is_staged_raises_the_streams_own_error():
+    # Closing the engagement removes its evidence folder whole, the temporary file with it. A source that then fails
+    # is the error the caller gets, never a complaint that the temporary file was already gone.
+    sealed.key(ENGAGEMENT)
+    folder = records.engagement_dir(ENGAGEMENT) / "evidence"
+
+    def source():
+        yield CANARY * 4000
+        shutil.rmtree(folder)
+        raise OSError(5, "the tool's pipe broke")
+
+    with pytest.raises(OSError, match="pipe broke"):
+        records.stage_stream(ENGAGEMENT, source())
+    assert not folder.exists()
+
+
+def test_a_link_never_follows_a_link_put_at_the_temporary_name(tmp_path):
+    # A symbolic link put in place of the temporary file is linked as the link it is: the keyed name never becomes a
+    # second name of the file it points at.
+    sealed.key(ENGAGEMENT)
+    staged = records.stage_stream(ENGAGEMENT, [CANARY])
+    planted = tmp_path / "planted"
+    planted.write_bytes(b"bytes nobody sealed")
+    staged.temp.unlink()
+    staged.temp.symlink_to(planted)
+    records.link_staged(staged)
+    assert not staged.temp.exists() and not staged.temp.is_symlink()
+    assert staged.path.is_symlink() and os.lstat(staged.path).st_ino != planted.stat().st_ino
+    assert planted.stat().st_nlink == 1
+
+
+def test_a_member_staged_for_an_engagement_closed_and_purged_before_its_link_is_refused_as_closed():
+    # The close marks the engagement closed and removes its evidence folder whole, the temporary file with it; the
+    # link is refused for the close, and the temporary file it can no longer find adds no error of its own.
+    sealed.key(ENGAGEMENT)
+    folder = records.engagement_dir(ENGAGEMENT) / "evidence"
+    staged = records.stage_stream(ENGAGEMENT, [CANARY])
+    marker = audit.closed_path(ENGAGEMENT)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("closed\n")
+    shutil.rmtree(folder)
+    with pytest.raises(records.RecordError, match="closed"):
+        records.link_staged(staged)
+    assert not folder.exists()
