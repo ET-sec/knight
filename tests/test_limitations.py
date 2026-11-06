@@ -1788,7 +1788,8 @@ def test_known_gaps_names_the_event_log_limits() -> None:
             ("The audit export may repeat or lag the chain",
              ("`chain_entry`", "`audit.jsonl`", "sequence number, hash, kind and time",
               "5<!--fact:event_export_seconds--> seconds", "the next `knightd`",
-              "unfinished calls", "again from its start", "the chain stays the source"), "Accepted"),
+              "unfinished calls", "again from its start", "the chain stays the source",
+              "a bounded number of entries in all", "taken in turn"), "Accepted"),
             ("An event log is cut by size and outlives its engagement",
              ("8<!--fact:event_log_mib--> MiB", "`.1`", "no drive flush", "`knight engagement close`"),
              "Not yet scheduled")):
@@ -1820,8 +1821,12 @@ def test_known_gaps_names_the_event_log_limits() -> None:
                    "`$KNIGHT_HOME/events/engagements/<engagement>/audit.jsonl`", "`knight.event/1`",
                    "8<!--fact:event_log_mib--> MiB", "5<!--fact:event_export_seconds--> seconds",
                    "every 5<!--fact:heartbeat_seconds--> seconds", "every 60<!--fact:heartbeat_event_seconds--> seconds",
-                   "never evidence", "[LIMITATIONS.md](../LIMITATIONS.md)"):
+                   "never evidence", "[LIMITATIONS.md](../LIMITATIONS.md)", "takes up no further engagement"):
         assert phrase in doc, phrase
+    # The round robin the row and the page describe is the daemon's: it keeps where a pass stopped.
+    from knight import knightd
+
+    assert knightd.Daemon(*[None] * 7, watch=object()).export_from is None
     # The tables live in events.py alone: the page holds no table, no OCSF class id and no data key of a kind.
     assert not [line for line in doc.splitlines() if line.lstrip().startswith("|")]
     for klass in events.OCSF_CLASS.values():
@@ -2049,18 +2054,30 @@ def test_known_gaps_names_the_status_view_limits() -> None:
     assert "It has no `--json` output" not in effect and "`--json`" not in closed
     text = (ROOT / "LIMITATIONS.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+    # The watch's range and where the engagement goes, when it clears the screen, what a refused view
+    # and a closed pipe do, the alias's prefix, the streamer's pause reasons, and which waits name a sidecar's holder.
+    watch = (f"a whole number of seconds from {cli.WATCH_LEAST}<!--fact:status_watch_least--> to "
+             f"{cli.WATCH_MOST}<!--fact:status_watch_most-->", "an engagement to watch goes before `--watch`",
+             "On a terminal, and without `--json`, it clears the screen before each view; with `--json` it never clears "
+             "the screen and prints each view as one object on a line of its own",
+             "printed in its place as a refusal", "the watch goes on", "quietly with exit 0",
+             f"as `{cli.STREAMER_REASON}`", "other than the halt's", "the halt neither writes nor reads a sidecar")
     for phrase in ("`knight status --json`", f"`{cli.STATUS_SCHEMA}`", "not an event", "`--watch`",
                    f"every {cli.WATCH_SECONDS}<!--fact:status_watch_seconds--> seconds", "`--streamer`",
                    "`kill -USR1 <pid>`", "`run/knightd.log`", "`run/locks/<engagement>.json`", "`knight doctor`",
-                   "never the address"):
-        assert phrase in today, phrase
+                   "never the address", "a SHA-256 hash of a fixed prefix and the id", *watch):
+        assert phrase.lower() in today.lower(), phrase
+    assert "a SHA-256 hash of the id" not in today and "A writer that waits for" not in today
     doc = (ROOT / "docs" / "events.md").read_text()
     for phrase in ("`knight status --json`", f"`{cli.STATUS_SCHEMA}`", "not an event", "`--watch`",
                    f"every {cli.WATCH_SECONDS}<!--fact:status_watch_seconds--> seconds", "`--streamer`", "not secret",
                    "`SIGUSR1`", "`knightd` only", "`run/locks/<engagement>.json`", "`knight doctor`",
                    f"{doctor.STALE_HEARTBEATS}<!--fact:doctor_stale_heartbeats--> heartbeat periods",
-                   "never the address", fields):
-        assert phrase in doc, phrase
+                   "never the address", fields, *watch):
+        assert phrase.lower() in doc.lower(), phrase
+    for reason in sorted(cli.STREAMER_REASONS):
+        assert f"`{reason}`" in doc, reason
+    assert "A writer that waits for" not in doc
     assert "none of the nine fields" not in doc and "none of the nine fields" not in text
     same = f"the same {_fact_words()[len(events.FIELDS)]}<!--fact:event_fields--> fields"
     assert doc.count(same) == 2, same

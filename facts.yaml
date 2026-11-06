@@ -342,6 +342,15 @@ facts:
     source: {python: src/knight/cli.py, name: WATCH_SECONDS}
     untagged:
       - 'view again every (\d+) seconds'
+  # The fewest and most seconds knight status --watch takes.
+  status_watch_least:
+    source: {python: src/knight/cli.py, name: WATCH_LEAST}
+    untagged:
+      - 'whole number of seconds from (\d+) to'
+  status_watch_most:
+    source: {python: src/knight/cli.py, name: WATCH_MOST}
+    untagged:
+      - 'whole number of seconds from \d+ to (\d+)'
   doctor_stale_heartbeats:
     source: {python: src/knight/doctor.py, name: STALE_HEARTBEATS}
     untagged:

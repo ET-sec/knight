@@ -100,6 +100,8 @@ A slice pull request adds its own entry to `merged_slices` at the top of `facts.
 | `event_log_mib` | 8 | `src/knight/eventlog.py` `MAX_FILE_BYTES` |
 | `event_fields` | nine | `src/knight/events.py` `FIELDS` |
 | `status_watch_seconds` | 2 | `src/knight/cli.py` `WATCH_SECONDS` |
+| `status_watch_least` | 1 | `src/knight/cli.py` `WATCH_LEAST` |
+| `status_watch_most` | 3600 | `src/knight/cli.py` `WATCH_MOST` |
 | `doctor_stale_heartbeats` | 3 | `src/knight/doctor.py` `STALE_HEARTBEATS` |
 | `crawler_output_cap_mb` | 8 | `crawler/crawl.py` `MAX_OUTPUT` |
 | `crawler_links_per_page` | 256 | `crawler/crawl.py` `MAX_LINKS` |
