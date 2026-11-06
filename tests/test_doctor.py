@@ -1131,6 +1131,14 @@ def test_doctor_reports_a_stale_heartbeat_for_a_running_knightd(short_home, thre
         paths.replace_volatile(paths.home() / "run" / observe.HEARTBEAT_FILE, json.dumps(record).encode("ascii"))
         row = doctor.heartbeat()
         assert row.status == doctor.WARN and f"is not the running knightd's (pid {me})" in row.detail, row
+        # The running knightd's pid with another start time, or none, is a process that had its pid
+        # before it, so that heartbeat is stale too.
+        for started in (knightd.process_started(me) + 1, None):
+            record = {"v": 1, "pid": me, "started": started, "time": now[0]}
+            paths.replace_volatile(paths.home() / "run" / observe.HEARTBEAT_FILE, json.dumps(record).encode("ascii"))
+            assert observe.read_heartbeat() == record
+            row = doctor.heartbeat()
+            assert row.status == doctor.WARN and f"is not the running knightd's (pid {me})" in row.detail, row
 
         def unreadable(self):
             raise intake.ClientError(f"{self.folder / 'knightd.pid'} is not a file this user owns")
