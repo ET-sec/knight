@@ -18,8 +18,10 @@ the fake container backend, so knight reconcile reaches no daemon.
 
 from __future__ import annotations
 
+import faulthandler
 import json
 import os
+import re
 import secrets
 import signal
 import sqlite3
@@ -936,3 +938,104 @@ def test_a_crash_a_second_restart_leaves_unanswered_still_needs_the_signed_conti
         assert sched("crash") == [crash]
         wait_for(lambda: counted("done") == 4, what="the call the third restart held to run")
     assert sorted(seen.ids) == sorted([*ids, last])
+
+
+# --- SIGUSR1 writes every thread's stack to knightd's log -----------------------------
+
+# What faulthandler writes for each thread: a header, then one line a frame naming the file, the line and the function.
+DUMP_LINE = (r'(Current thread|Thread) 0x[0-9a-f]+( \[[^\]\n]*\])? \(most recent call first\):'
+             r'|  File "[^"\n]+", line \d+ in [\w<>.]+'
+             r'|  <no Python frame>'
+             r'|  \.\.\.')
+
+
+def dumped(child: subprocess.Popen[bytes], out: Path, before: int, threads: int, seconds: float = 30) -> str:
+    """The text the child wrote to `out` past byte `before` once it holds `threads` thread headers. The child must
+    still run while it is waited for."""
+    found = ""
+
+    def complete() -> bool:
+        nonlocal found
+        assert child.poll() is None, f"knightd exited {child.returncode} on SIGUSR1"
+        found = out.read_bytes()[before:].decode("utf-8", errors="replace")
+        return found.count("(most recent call first):") >= threads and found.endswith("\n")
+
+    wait_for(complete, seconds, what=f"a stack dump of {threads} threads")
+    return found
+
+
+def dump(child: subprocess.Popen[bytes], out: Path, threads: int, named: tuple[str, ...]) -> str:
+    """Send the child SIGUSR1 until one dump names every function in `named`, and return that dump. The socket answers
+    a moment before the main thread reaches its loop, so a first dump may come before it does."""
+    deadline = time.monotonic() + 30
+    while True:
+        before = out.stat().st_size
+        os.kill(child.pid, signal.SIGUSR1)
+        text = dumped(child, out, before, threads)
+        if all(f" in {name}\n" in text for name in named):
+            return text
+        assert time.monotonic() < deadline, f"no dump in 30 seconds named {named}: {text}"
+        time.sleep(0.1)
+
+
+def test_sigusr1_to_a_real_knightd_writes_every_thread_stack_and_it_keeps_running(signed, tmp_path):
+    log, out = tmp_path / "held.log", tmp_path / "child.out"
+    with knightd_child("hold", log, out) as child:
+        ready(child, out)
+        held_one(signed, log)
+        # The main thread's loop, the pump, the sockets' threads and the worker the stub holds: every one is named.
+        text = dump(child, out, 4, ("serve", "execute"))
+        assert "Current thread 0x" in text and text.count("Thread 0x") >= 4, text
+        # It keeps running: it still answers status as itself, and a second signal writes a second dump.
+        assert child.poll() is None
+        assert ready(child, out)["pid"] == child.pid
+        dump(child, out, 4, ("serve", "execute"))
+        assert child.poll() is None and counted("leased") == 1
+    # The stop signals are as they were: a knightd that dumped its stacks still stops with status 0 on SIGTERM. The
+    # held call above never returns, so this one runs its calls at once.
+    done_log, done_out = tmp_path / "done.log", tmp_path / "done.out"
+    with knightd_child("done", done_log, done_out) as child:
+        ready(child, done_out)
+        dump(child, done_out, 3, ("serve",))
+        child.terminate()
+        assert child.wait(timeout=60) == 0
+    assert "Traceback" not in out.read_text(errors="replace") + done_out.read_text(errors="replace")
+
+
+def test_the_stack_dump_names_no_argument_or_target(signed, tmp_path):
+    log, out = tmp_path / "held.log", tmp_path / "child.out"
+    with knightd_child("hold", log, out) as child:
+        ready(child, out)
+        held_one(signed, log)
+        text = dump(child, out, 4, ("serve", "execute"))
+        assert child.poll() is None
+    # The held call's target, the operator's token, the scope and the home are in the process; none is in the dump.
+    for canary in ("lab.test", kf.operator_token(), str(signed[0]), str(paths.home()), lines(log)[0]):
+        assert canary not in text, canary
+    # Every line is a thread header or a frame: a file, a line number and a function name, and no value. A line of
+    # knightd's own log may fall between two threads of the dump, since both go to its standard error.
+    assert re.search(DUMP_LINE, text)
+    for line in text.splitlines():
+        if line and not line.startswith("knightd: "):
+            assert re.fullmatch(DUMP_LINE, line), line
+
+
+def test_the_handler_is_removed_when_main_returns(monkeypatch, capfd):
+    """knightd.main takes SIGUSR1 for the stack dump while it runs and gives it back as it found it, whether the start
+    fails or the daemon exits."""
+    previous = signal.getsignal(signal.SIGUSR1)
+    held: list[bool] = []
+
+    def failed_start(stop: knightd.Stop) -> knightd.Daemon:
+        # While main runs, the dump is registered: unregistering it here says so, and it is put back for main's finally.
+        held.append(faulthandler.unregister(signal.SIGUSR1))
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+        raise knightd.KnightdError("the test's start stops here")
+
+    monkeypatch.setattr(knightd, "start", failed_start)
+    assert knightd.main([]) == 2
+    assert held == [True]
+    assert "the test's start stops here" in capfd.readouterr().err
+    # Once main has returned nothing is registered for SIGUSR1, and the handler it found is back.
+    assert faulthandler.unregister(signal.SIGUSR1) is False
+    assert signal.getsignal(signal.SIGUSR1) == previous

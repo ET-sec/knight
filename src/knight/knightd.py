@@ -98,6 +98,9 @@ What this module holds:
   are unfinished, so while any are queued it does not exit idle. Once it is stopping the intake refuses a submission
   (`stopping`). The lock goes with it either way, and so do its sockets and its token file. Before that exit the pump takes no more
   calls and lets each running one finish and be recorded; every call it never took stays queued.
+- The stack dump (`_take_dump`): while `main` runs, SIGUSR1 has faulthandler write every thread's stack to standard
+  error, which is run/knightd.log, and knightd keeps running. Each frame names its file, line and function, and no
+  value, so no argument or target is written. `main` gives the signal back as it found it when it returns.
 
 `main` checks the edition first, as `knight` does, then the home (strictly, against the anchor), then the run
 folder, the lock and the sockets, and only then opens the queue. Every refusal prints one `refuse:` line and exits 2.
@@ -108,6 +111,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import faulthandler
 import fcntl
 import json
 import os
@@ -141,6 +145,8 @@ PID_FILE = "knightd.pid"
 # A fixed list, taken from nothing the caller set: Docker Desktop's and Homebrew's folders, then the system's.
 SAFE_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+# The signal that has knightd write every thread's stack to its standard error, run/knightd.log, and keep running.
+DUMP_SIGNAL = signal.SIGUSR1
 # The exit status of a knightd a second signal ended before it could stop in order.
 EXIT_AT_ONCE = 1
 # Ends the process without unwinding; a test stands a list's append in for it.
@@ -889,11 +895,25 @@ def _take_signals(stop: Stop) -> dict[int, Any]:
     return {sig: signal.signal(sig, stop.signalled) for sig in SIGNALS if signal.getsignal(sig) != signal.SIG_IGN}
 
 
+def _take_dump() -> bool:
+    """Have `DUMP_SIGNAL` write every thread's stack to standard error; return whether it does. faulthandler writes
+    each frame's file, line and function, and no value. Only the main thread takes it, as `_take_signals`; a standard
+    error with no file under it (a test's captured stream) takes none."""
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    try:
+        faulthandler.register(DUMP_SIGNAL, file=sys.stderr, all_threads=True)
+    except (AttributeError, ValueError, OSError, RuntimeError):
+        return False
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="knightd", description="The Knight daemon: one per Knight home, holding its queue.")
     parser.parse_args(sys.argv[1:] if argv is None else list(argv))
     stop = Stop()
     previous = _take_signals(stop)
+    dumping = _take_dump()
     daemon: Daemon | None = None
     try:
         passkey.edition()
@@ -920,6 +940,9 @@ def main(argv: list[str] | None = None) -> int:
         for sig, handler in previous.items():
             if handler is not None:
                 signal.signal(sig, handler)
+        # faulthandler puts back the handler SIGUSR1 had before.
+        if dumping:
+            faulthandler.unregister(DUMP_SIGNAL)
 
 
 if __name__ == "__main__":
