@@ -26,19 +26,22 @@ wrapper ends it once the harness is gone; any other tool outlives a dead harness
 traffic or reconcile removes it.
 
 The live tests opt in with KNIGHT_LAB_TESTS=1 and run in the CI `lab` job; the tests without the marker run in the
-unit suite and check the counter's program, the reading of its lines and that every crash point has its test.
+unit suite and check the counter's program, the reading of its lines, that every crash point has its test, and that
+the counter fixture runs inside a private home and anchor seams of its own.
 """
 
 from __future__ import annotations
 
 import asyncio
 import importlib.util
+import inspect
 import json
 import os
 import re
 import shutil
 import threading
 import time
+import types
 import warnings
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -51,7 +54,8 @@ from opabin import needs_opa
 
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
-from knight import audit, cli, container, daemons, decision, guard, lab, run
+import realknight
+from knight import anchor, audit, cli, container, daemons, decision, guard, lab, run
 
 ROOT = Path(__file__).resolve().parents[2]
 live = pytest.mark.skipif(
@@ -171,6 +175,49 @@ def test_the_point_3_child_lets_the_lookup_run_and_waits_for_the_tools_fire_alon
     with pytest.raises(Left) as left:
         capture(["docker", "run"], "knight-other", 60, kill=None)
     assert left.value.args == (5,) and asked == []
+
+
+def test_the_counter_fixture_composes_from_a_private_home_under_the_tripwire(tmp_path_factory, monkeypatch):
+    # A module fixture is set up before tests/conftest.py's private home, anchor seams and tripwire, so driven by hand
+    # from that state, with Docker stubbed, counter must bring its own, as tests/live/test_ipv6_live.py's families
+    # does, for its teardown too: each docker compose reaches daemons.lanes, which reads the home's knight.toml.
+    seen, verbs = [], []
+    armed_before = len(realknight._armed)
+
+    def lanes():
+        top = realknight._armed[-1:]
+        seen.append((os.environ.get("KNIGHT_HOME"), anchor.anchor_path(), anchor.STOP_AT, len(realknight._armed),
+                     top[0][0] if top else None))
+        return daemons.Daemon("test", "unix:///knight-test/docker.sock")
+
+    def docker(*args, daemon=None, **options):
+        daemon = daemon or daemons.lanes()
+        verbs.append(args[args.index(CRASH) + 1])
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    box = types.SimpleNamespace(lab_subnets=lambda: [])
+    with monkeypatch.context() as m:
+        m.delenv("KNIGHT_HOME")
+        m.setattr(anchor, "anchor_path", lambda: anchor.REAL_PATH)
+        m.setattr(anchor, "STOP_AT", None)
+        m.setattr(daemons, "lanes", lanes)
+        m.setattr(container, "backend", lambda daemon: box)
+        m.setattr(livelab, "docker", docker)
+        fixture = counter.__wrapped__
+        given = {"tmp_path_factory": tmp_path_factory}
+        up = fixture(**{name: given[name] for name in inspect.signature(fixture).parameters})
+        next(up)
+        with pytest.raises(StopIteration):
+            next(up)
+        # The fixture's own seams are gone once it is torn down.
+        assert "KNIGHT_HOME" not in os.environ and anchor.anchor_path() == anchor.REAL_PATH and anchor.STOP_AT is None
+    base = tmp_path_factory.getbasetemp()
+    assert verbs == ["up", "rm"] and len(seen) == 4
+    for knight_home, path, stop_at, armed, roots in seen:
+        assert knight_home and not realknight.under(knight_home, realknight.REAL_ROOTS)
+        assert path != anchor.REAL_PATH and realknight.under(str(path), (str(base),))
+        assert stop_at == base
+        assert armed == armed_before + 1 and roots == realknight.REAL_ROOTS
 
 
 def test_every_crash_point_of_the_table_has_a_live_test():
@@ -306,13 +353,24 @@ def _settled(c: Crash, *, fired: int) -> list[dict[str, Any]]:
 
 
 @pytest.fixture(scope="module")
-def counter():
-    """The counting service, up and healthy for this module's live tests, and removed after them."""
-    _compose("up", "--detach", "--wait", "--wait-timeout", str(lab.WAIT_SECONDS), "counter")
-    try:
-        yield
-    finally:
-        _compose("rm", "--stop", "--force", "counter")
+def counter(tmp_path_factory):
+    """The counting service, up and healthy for this module's live tests, and removed after them.
+
+    A module fixture is set up before tests/conftest.py's private home, anchor seams and tripwire, so it sets its own
+    for its run, as tests/live/test_ipv6_live.py's families does: each docker compose reaches daemons.lanes, which
+    reads the home's knight.toml, and the operator's must not decide the daemon here. Each test's own seams and
+    tripwire sit inside these while it runs.
+    """
+    base = tmp_path_factory.getbasetemp()
+    with realknight.untouched(realknight.REAL_ROOTS), pytest.MonkeyPatch.context() as m:
+        m.setenv("KNIGHT_HOME", str(tmp_path_factory.mktemp("counter-home")))
+        m.setattr(anchor, "anchor_path", lambda: base / "no-anchor" / "anchor.toml")
+        m.setattr(anchor, "STOP_AT", base)
+        _compose("up", "--detach", "--wait", "--wait-timeout", str(lab.WAIT_SECONDS), "counter")
+        try:
+            yield
+        finally:
+            _compose("rm", "--stop", "--force", "counter")
 
 
 @pytest.fixture

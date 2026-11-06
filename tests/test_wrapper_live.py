@@ -5,8 +5,9 @@ workstation by an agent. Seven of them run a wrapped call of a small test tool t
 Docker.run with a `none` spec, so the call gets the hardening every call gets (a read-only root, user 65534, every
 capability dropped, no-new-privileges, no network at all, no host mount, no shared process or interprocess communication namespace) under the
 runtime its spec names, and its control stream goes through container.control_feed and daemons.bounded. The eighth
-runs a scout nmap call against the bundled lab through run.execute. One test here is not live: it reads the probe's
-source and holds it to the attempts listed below.
+runs a scout nmap call against the bundled lab through run.execute. Two tests here are not live: one reads the
+probe's source and holds it to the attempts listed below, and one drives the probe_image fixture with Docker stubbed
+and holds it to a private home and anchor seams of its own.
 
 The test tool's image is built here from tests/live/images/wrapper-probe/: the wrapper stage of nmap/Dockerfile, with
 wrapper/ staged into the context by images.stage_wrapper, beside a POSIX sh probe. The probe acts only inside its own
@@ -74,6 +75,7 @@ import io
 import os
 import re
 import shutil
+import types
 from pathlib import Path
 from typing import Any
 
@@ -83,8 +85,9 @@ from opabin import needs_opa
 import fakebackend
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
+import realknight
 import sealed
-from knight import container, daemons, frames, images, lab, profile, run, wire
+from knight import anchor, container, daemons, frames, images, lab, profile, run, wire
 
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -121,14 +124,24 @@ SCAN: dict[str, Any] = {"run_id": "framed", "lane": "scout", "tool": "nmap", "ta
 @pytest.fixture(scope="module")
 def probe_image(tmp_path_factory: pytest.TempPathFactory) -> str:
     """The test tool image, built on the lanes daemon from a copy of its folder with wrapper/ staged in, as Knight
-    stages it for nmap and naabu (images.stage_wrapper, which stages only for a folder in images.WRAPPED)."""
-    context = tmp_path_factory.mktemp("probe") / PROBE
-    shutil.copytree(PROBE_FOLDER, context)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(images, "WRAPPED", (*images.WRAPPED, PROBE))
-        images.stage_wrapper(PROBE, livelab.ROOT, context)
-    built = livelab.docker("build", "-q", "-t", TAG, str(context), timeout=images.BUILD_SECONDS)
-    assert built.returncode == 0, built.stderr[-2000:]
+    stages it for nmap and naabu (images.stage_wrapper, which stages only for a folder in images.WRAPPED).
+
+    A module fixture is set up before tests/conftest.py's private home, anchor seams and tripwire, so it sets its own
+    for its run, as tests/live/test_ipv6_live.py's families does: daemons.lanes reads the home's knight.toml, and the
+    operator's must not decide the daemon here.
+    """
+    base = tmp_path_factory.getbasetemp()
+    with realknight.untouched(realknight.REAL_ROOTS), pytest.MonkeyPatch.context() as m:
+        m.setenv("KNIGHT_HOME", str(tmp_path_factory.mktemp("probe-home")))
+        m.setattr(anchor, "anchor_path", lambda: base / "no-anchor" / "anchor.toml")
+        m.setattr(anchor, "STOP_AT", base)
+        context = tmp_path_factory.mktemp("probe") / PROBE
+        shutil.copytree(PROBE_FOLDER, context)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(images, "WRAPPED", (*images.WRAPPED, PROBE))
+            images.stage_wrapper(PROBE, livelab.ROOT, context)
+        built = livelab.docker("build", "-q", "-t", TAG, str(context), timeout=images.BUILD_SECONDS)
+        assert built.returncode == 0, built.stderr[-2000:]
     return TAG
 
 
@@ -172,6 +185,43 @@ def test_the_probe_tries_only_what_this_module_lists() -> None:
     modes = {mode: code.split(f"\n{mode})\n", 1)[1].split("\n\t;;\n", 1)[0] for mode in ("outlive", "orphan")}
     assert code.count("setsid") == 2 and all(body.count("setsid ") == 1 for body in modes.values())
     assert "sleep 600" not in modes["orphan"]
+
+
+def test_the_probe_image_fixture_builds_from_a_private_home_under_the_tripwire(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not live: a module fixture is set up before tests/conftest.py's private home, anchor seams and tripwire, so
+    driven by hand from that state, with Docker stubbed, probe_image must bring its own, as tests/live/test_ipv6_live.py's
+    families does: the docker build reaches daemons.lanes, which reads the home's knight.toml."""
+    seen: list[tuple[str | None, Path, Path | None, int, tuple[str, ...] | None]] = []
+    armed_before = len(realknight._armed)
+
+    def lanes() -> daemons.Daemon:
+        top = realknight._armed[-1:]
+        seen.append((os.environ.get("KNIGHT_HOME"), anchor.anchor_path(), anchor.STOP_AT, len(realknight._armed),
+                     top[0][0] if top else None))
+        return daemons.Daemon("test", "unix:///knight-test/docker.sock")
+
+    def docker(*args: str, daemon: daemons.Daemon | None = None, **options: Any) -> Any:
+        daemon = daemon or daemons.lanes()
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with monkeypatch.context() as m:
+        m.delenv("KNIGHT_HOME")
+        m.setattr(anchor, "anchor_path", lambda: anchor.REAL_PATH)
+        m.setattr(anchor, "STOP_AT", None)
+        m.setattr(daemons, "lanes", lanes)
+        m.setattr(livelab, "docker", docker)
+        assert probe_image.__wrapped__(tmp_path_factory) == TAG
+        # The fixture's own seams are gone once it returns.
+        assert "KNIGHT_HOME" not in os.environ and anchor.anchor_path() == anchor.REAL_PATH and anchor.STOP_AT is None
+    base = tmp_path_factory.getbasetemp()
+    assert len(seen) == 1
+    for knight_home, path, stop_at, armed, roots in seen:
+        assert knight_home and not realknight.under(knight_home, realknight.REAL_ROOTS)
+        assert path != anchor.REAL_PATH and realknight.under(str(path), (str(base),))
+        assert stop_at == base
+        assert armed == armed_before + 1 and roots == realknight.REAL_ROOTS
 
 
 @live
