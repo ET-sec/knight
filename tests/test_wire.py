@@ -86,6 +86,8 @@ GOOD: dict[str, Any] = {"path": "/t", "args": [], "deadline_ms": 1, "members": [
     ({"deadline_ms": True}, "deadline"),
     ({"deadline_ms": -1}, "deadline"),
     ({"members": [{"name": "é", "cap": 1}]}, "name"),
+    ({"members": [{"name": "n" * (frames.MAX_NAME + 1), "cap": 1}]}, "name"),
+    ({"members": [{"name": 7, "cap": 1}]}, "name"),
     ({"members": [{"name": "o", "cap": True}]}, "cap"),
     ({"inputs": [{"name": f"w{n}", "size": 1, "sha256": "0" * 64} for n in range(wire.MAX_INPUTS + 1)]}, "inputs"),
     ({"inputs": [{"name": "W", "size": 1, "sha256": "0" * 64}]}, "inputs"),
