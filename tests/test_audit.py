@@ -1959,3 +1959,220 @@ def test_audit_show_and_verify_list_a_tool_set_entry(home, capsys):
     assert cli.main(["audit", "show", "lab-001"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 2 and lines[1].split()[0] == "1" and lines[1].split()[2] == supply.TOOL_SET
+
+
+# --- the chain lock's sidecar -----------------------------------------------------------
+# The holder of a chain's exclusive lock names itself in $KNIGHT_HOME/run/locks/<engagement>.json while it holds it,
+# so a LockTimeout can say which process held the chain, by its pid and one word from a fixed vocabulary.
+
+CANARY = "canary.lab.test"
+
+
+def sidecar(home, engagement="lab-001"):
+    return home / "run" / "locks" / f"{engagement}.json"
+
+
+def holding(start, gate):
+    """A check or a step that runs under the chain's lock: it says it got there, then waits for the test to let go."""
+    def hold(*args):
+        start.set()
+        assert gate.wait(5), "the test never let the holder go"
+        return None
+    return hold
+
+
+def timed_out(fn):
+    ended, value, _ = in_thread(fn)
+    assert ended, "still waiting for the chain lock after 5 seconds"
+    assert isinstance(value, audit.LockTimeout), value
+    return str(value)
+
+
+def test_a_lock_timeout_names_the_holder_pid_and_what(chain, home, keys, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(audit, "LOCK_SECONDS", 0.2)
+    # append: its check runs under the lock, after the sidecar is written.
+    start, gate = threading.Event(), threading.Event()
+    worker = threading.Thread(target=lambda: audit.append("lab-001", "call", {"n": 4}, check=holding(start, gate)), daemon=True)
+    worker.start()
+    try:
+        assert start.wait(5)
+        record = json.loads(sidecar(home).read_text())
+        assert sorted(record) == ["pid", "started", "v", "what"] and record["pid"] == os.getpid() and record["what"] == "append"
+        for said in (timed_out(lambda: audit.append("lab-001", "call", {"n": 5})), timed_out(lambda: audit.read_text("lab-001"))):
+            assert "still locked by another writer" in said and f"the lock's holder is process {os.getpid()} (append)" in said
+    finally:
+        gate.set()
+        worker.join(5)
+    assert not sidecar(home).exists() and audit.verify(chain) == 5
+    # repair: the second read of the torn tail runs under the lock, after the sidecar is written.
+    lab = signed_lab(tmp_path, keys)
+    tear(chain)
+    real, calls = audit._torn_tail, []
+    start, gate = threading.Event(), threading.Event()
+
+    def torn(engagement, data):
+        calls.append(engagement)
+        if len(calls) == 2:
+            holding(start, gate)()
+        return real(engagement, data)
+
+    monkeypatch.setattr(audit, "_torn_tail", torn)
+    worker = threading.Thread(target=lambda: cli.main(repair_args(lab, keys)), daemon=True)
+    worker.start()
+    try:
+        assert start.wait(5)
+        assert json.loads(sidecar(home).read_text())["what"] == "repair"
+        assert f"the lock's holder is process {os.getpid()} (repair)" in timed_out(lambda: audit.append("lab-001", "call", {"n": 6}))
+    finally:
+        gate.set()
+        worker.join(5)
+    assert not sidecar(home).exists() and audit.verify(chain) == 6 and audit.read("lab-001")[-1]["kind"] == "chain_repair"
+
+
+def test_a_timeout_with_no_sidecar_or_a_dead_pid_says_unknown(chain, home, monkeypatch):
+    monkeypatch.setattr(audit, "LOCK_SECONDS", 0.2)
+    gone = subprocess.Popen([shutil.which("true") or "/usr/bin/true"])
+    gone.wait()
+    holder = hold_chain_lock()
+    try:
+        said = timed_out(lambda: audit.append("lab-001", "call", {"n": 4}))
+        assert "the lock's holder is unknown" in said and "process" not in said
+        sidecar(home).parent.mkdir(parents=True, exist_ok=True)
+        sidecar(home).write_text(json.dumps({"v": 1, "pid": gone.pid, "started": None, "what": "append"}))
+        said = timed_out(lambda: audit.append("lab-001", "call", {"n": 4}))
+        assert "the lock's holder is unknown" in said and str(gone.pid) not in said
+    finally:
+        let_go(holder)
+    assert audit.verify(chain) == 4
+
+
+def _fifo(path):
+    os.mkfifo(path)
+
+
+def _link(path):
+    target = path.parent / "elsewhere.json"
+    target.write_text(json.dumps({"v": 1, "pid": os.getpid(), "started": None, "what": "append"}))
+    path.symlink_to(target)
+
+
+@pytest.mark.parametrize("forged", [
+    {"v": 1, "pid": os.getpid(), "started": None, "what": CANARY},
+    {"v": 1, "pid": os.getpid(), "started": None, "what": "\x1b[31mappend"},
+    {"v": 1, "pid": os.getpid(), "started": None, "what": "append", "note": CANARY},
+    {"v": 1, "pid": os.getpid(), "started": None},
+    {"v": 2, "pid": os.getpid(), "started": None, "what": "append"},
+    {"v": 1, "pid": str(os.getpid()), "started": None, "what": "append"},
+    {"v": 1, "pid": True, "started": None, "what": "append"},
+    {"v": 1, "pid": 0, "started": None, "what": "append"},
+    {"v": 1, "pid": -1, "started": None, "what": "append"},
+    {"v": 1, "pid": 2**80, "started": None, "what": "append"},
+    {"v": 1, "pid": os.getpid(), "started": CANARY, "what": "append"},
+    [CANARY],
+    "x" * 5000,
+    b"\xff\xfe" + CANARY.encode(),
+    _fifo,
+    _link,
+])
+def test_a_forged_sidecar_is_not_trusted_for_more_than_a_pid_and_a_vocabulary_word(chain, home, monkeypatch, forged):
+    monkeypatch.setattr(audit, "LOCK_SECONDS", 0.2)
+    path = sidecar(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if callable(forged):
+        forged(path)
+    elif isinstance(forged, bytes):
+        path.write_bytes(forged)
+    else:
+        path.write_text(forged if isinstance(forged, str) else json.dumps(forged))
+    holder = hold_chain_lock()
+    try:
+        said = timed_out(lambda: audit.append("lab-001", "call", {"n": 4}))
+    finally:
+        let_go(holder)
+    assert "the lock's holder is unknown" in said and CANARY not in said and "\x1b" not in said
+    # A sidecar that passes every check names its pid and its word, and nothing else the file holds.
+    path.unlink()
+    path.write_text(json.dumps({"v": 1, "pid": os.getpid(), "started": 1.5, "what": "repair"}))
+    holder = hold_chain_lock()
+    try:
+        said = timed_out(lambda: audit.append("lab-001", "call", {"n": 4}))
+    finally:
+        let_go(holder)
+    assert f"the lock's holder is process {os.getpid()} (repair)" in said and "1.5" not in said
+    assert audit.verify(chain) == 4
+
+
+def test_a_failed_sidecar_write_never_fails_an_append(chain, home, monkeypatch):
+    from knight import paths
+
+    real = paths.replace_volatile
+    tried = []
+
+    def refuse(cause):
+        def replace(path, data):
+            tried.append(path)
+            raise cause
+        return replace
+
+    # A write the system refuses, and any other exception the write raises.
+    for n, cause in enumerate((OSError(errno.ENOSPC, "No space left on device"), RuntimeError("boom")), start=4):
+        monkeypatch.setattr(paths, "replace_volatile", refuse(cause))
+        assert audit.append("lab-001", "call", {"n": n})["seq"] == n
+        assert tried[-1] == sidecar(home) and not sidecar(home).exists()
+    monkeypatch.setattr(paths, "replace_volatile", real)
+    # A remove that fails leaves a sidecar, and the append still lands.
+    locks = sidecar(home).parent
+
+    def shut(entries):
+        locks.chmod(0o500)
+        return None
+
+    locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        assert audit.append("lab-001", "call", {"n": 6}, check=shut)["seq"] == 6
+    finally:
+        locks.chmod(0o700)
+    assert sidecar(home).exists() and audit.verify(chain) == 7
+
+
+def test_the_chain_bytes_and_hashes_are_identical_with_and_without_sidecars(home, tmp_path, monkeypatch, idle_daemons):
+    from knight import paths
+
+    monkeypatch.setattr(audit, "_now", lambda: "2026-11-06T00:00:00.000000Z")
+    real = paths.replace_volatile
+    written: list[tuple[str, dict]] = []
+
+    def watch(path, data):
+        if path.parent.name == "locks":
+            written.append((path.name, json.loads(data)))
+        return real(path, data)
+
+    def refuse(path, data):
+        if path.parent.name == "locks":
+            raise OSError(errno.EACCES, "Permission denied")
+        return real(path, data)
+
+    def write(home, replace):
+        monkeypatch.setenv("KNIGHT_HOME", str(home))
+        monkeypatch.setattr(paths, "replace_volatile", replace)
+        seen = []
+        for i in range(3):
+            audit.append("lab-001", "call", {"n": i}, check=lambda entries: seen.append(sidecar(home).exists()))
+        audit.append("lab-001", "call", {"n": 3})
+        audit.read_text("lab-001")
+        audit.entries("lab-001")
+        return audit.chain_path("lab-001").read_bytes(), seen
+
+    with_bytes, with_seen = write(tmp_path / "with", watch)
+    without_bytes, without_seen = write(tmp_path / "without", refuse)
+    assert with_bytes == without_bytes and audit.verify(tmp_path / "with" / "audit" / "lab-001.jsonl") == 4
+    assert [json.loads(line)["hash"] for line in with_bytes.splitlines()] == [json.loads(line)["hash"] for line in without_bytes.splitlines()]
+    # Each append held a sidecar while it held the lock, and only the four appends wrote one: the reads wrote none.
+    assert with_seen == [True] * 3 and without_seen == [False] * 3
+    assert [name for name, _ in written] == ["lab-001.json"] * 4
+    assert all(record["what"] == "append" and record["pid"] == os.getpid() for _, record in written)
+    assert not sidecar(tmp_path / "with").exists()
+    # A halt's appends, which write past a broken tail, write no sidecar and read none.
+    monkeypatch.setattr(paths, "replace_volatile", watch)
+    audit.halt("lab-001", "drill", "operator-1")
+    assert len(written) == 4 and audit.read("lab-001")[-1]["kind"] == "halt"

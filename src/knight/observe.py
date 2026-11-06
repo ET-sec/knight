@@ -42,6 +42,15 @@ own thread, so a wedged loop leaves it old. It holds exactly `HEARTBEAT_KEYS`: `
 knightd that wrote it, and the time by `clock`. It is written, removed (`clear_heartbeat`) and read
 (`read_heartbeat`) as the pump's record is, by the same checks, and status takes it as the running knightd's on the
 same terms. docs/events.md describes it beside the event logs.
+
+A chain's lock sidecar, `$KNIGHT_HOME/run/locks/<engagement>.json`, names the process that holds the engagement's
+audit chain under its exclusive lock, so a wait that runs out can say who held it. audit.py's exclusive writers,
+`append` and `repair`, write it once they hold the lock (`hold_chain`) and remove it before they let go
+(`let_chain`); a shared reader and the halt write none. It holds exactly `LOCK_KEYS`: `v` (1), the holder's pid and
+start time and `what`, one word of `LOCK_WHAT`. It is volatile and owner-only as the pump's record is, and a write or
+remove that fails is passed over in silence, so a sidecar never fails a chain write. `chain_holder` reads it by the
+same checks and gives it back only while its pid is alive; audit.LockTimeout then names that pid and that word and
+nothing else of the file. Same-user code can forge one, which can only mislead that message.
 """
 
 from __future__ import annotations
@@ -83,6 +92,11 @@ PUMP_KEYS = ("v", "reason", "pid", "started")
 # knightd's heartbeat in the run folder, written by its loop on a healthy pass (knightd.Daemon.beat).
 HEARTBEAT_FILE = "heartbeat.json"
 HEARTBEAT_KEYS = ("v", "pid", "started", "time")
+# A chain's lock sidecar in the run folder's `locks` folder, and the fixed words for what holds the lock: audit.append
+# and audit.repair, its exclusive writers.
+LOCKS_FOLDER = "locks"
+LOCK_WHAT = ("append", "repair")
+LOCK_KEYS = ("v", "pid", "started", "what")
 
 # Wall-clock seconds for `since`; a test may replace it.
 clock: Callable[[], float] = time.time
@@ -476,3 +490,45 @@ def read_heartbeat() -> dict[str, Any] | None:
     if record is None or not _number(record["time"]):
         return None
     return record if _process(record) else None
+
+
+def hold_chain(engagement: str, what: str) -> Path | None:
+    """Write the lock sidecar of `engagement`'s chain, `$KNIGHT_HOME/run/locks/<engagement>.json`: this process's pid
+    and STARTED and `what`, which must be in LOCK_WHAT. The caller holds the chain's exclusive lock. Returns the path
+    written, or None when nothing was; never raises, so a sidecar never fails a chain write."""
+    try:
+        if type(what) is not str or what not in LOCK_WHAT or type(engagement) is not str or not paths.safe_id(engagement):
+            return None
+        record = {"v": VERSION, "pid": os.getpid(), "started": STARTED, "what": what}
+        path = paths.private_dir(paths.home() / "run" / LOCKS_FOLDER) / f"{engagement}.json"
+        paths.replace_volatile(path, json.dumps(record, sort_keys=True).encode("ascii"))
+        return path
+    except Exception:  # noqa: BLE001 - a sidecar is a hint for a message; the chain write goes on without it
+        return None
+
+
+def let_chain(path: Path | None) -> None:
+    """Remove the lock sidecar `hold_chain` wrote, before the caller lets the chain's lock go. A remove that fails is
+    passed over: `chain_holder` trusts a sidecar left behind only while its pid is alive."""
+    if path is None:
+        return
+    try:
+        os.unlink(path)
+    except Exception:  # noqa: BLE001 - see the docstring
+        pass
+
+
+def chain_holder(engagement: str) -> dict[str, Any] | None:
+    """The lock sidecar of `engagement`'s chain (`hold_chain`), or None when there is none, it fails a check or its
+    process is gone: the checks `read_pump` makes, with exactly LOCK_KEYS, `what` in LOCK_WHAT, a pid and a finite start
+    time or none, and then a pid that `os.kill(pid, 0)` finds. Never raises and never sends a signal."""
+    if type(engagement) is not str or not paths.safe_id(engagement):
+        return None
+    record = _read_record(f"{LOCKS_FOLDER}/{engagement}.json", LOCK_KEYS)
+    if record is None or type(record["what"]) is not str or record["what"] not in LOCK_WHAT or not _process(record):
+        return None
+    try:
+        os.kill(record["pid"], 0)
+    except Exception:  # noqa: BLE001 - no such process, or one of another user's: no holder this can name
+        return None
+    return record

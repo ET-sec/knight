@@ -19,7 +19,12 @@ read (`_sweep_entries`), so a broken chain never stops a kill. Every write
 and read waits at most LOCK_SECONDS for the chain's lock and then raises
 LockTimeout, class `infra_transient` (decision 0039), so a writer that hangs
 holding it stops no halt: the halt sweeps the daemons it knows and says it
-could neither read nor record the chain.
+could neither read nor record the chain. While `append` or `repair` holds the
+exclusive lock it names itself in a sidecar file (observe.py `hold_chain`),
+so a LockTimeout on the chain says which process held it, by its pid and one
+fixed word, or that the holder is unknown. The sidecar is never part of the
+chain: a write of it that fails is passed over, and the halt neither writes
+nor reads one.
 
 Durability. An append writes its line whole, in as many writes as the
 system takes, and flushes it to the drive before it returns (`paths.flush`:
@@ -187,6 +192,51 @@ def wait_lock(fd: int, operation: int, seconds: float, what: str) -> None:
         pause = min(pause * 2, 0.05)
 
 
+def _wait_chain(fd: int, operation: int, engagement: str, named: bool = True) -> None:
+    """`wait_lock` on `engagement`'s chain for LOCK_SECONDS. When `named`, a LockTimeout also says who held the lock:
+    the pid and the word of a lock sidecar that passes every check and whose process is alive (observe.py
+    `chain_holder`), and otherwise that the holder is unknown. The halt waits with named=False and reads no sidecar."""
+    try:
+        wait_lock(fd, operation, LOCK_SECONDS, f"the audit chain of {engagement!r}")
+    except LockTimeout as exc:
+        if not named:
+            raise
+        raise LockTimeout(f"{exc}; {_holder(engagement)}") from None
+
+
+def _holder(engagement: str) -> str:
+    try:
+        # Imported here, never at module level: observe.py is one of knightd's own modules.
+        from knight import observe
+
+        found = observe.chain_holder(engagement)
+    except Exception:  # noqa: BLE001 - a holder that cannot be named is unknown
+        found = None
+    return "the lock's holder is unknown" if found is None else f"the lock's holder is process {found['pid']:d} ({found['what']})"
+
+
+def _hold(engagement: str, what: str) -> Path | None:
+    """Name this process as the holder of `engagement`'s chain lock in its sidecar (observe.py `hold_chain`); never raises."""
+    try:
+        from knight import observe
+
+        return observe.hold_chain(engagement, what)
+    except Exception:  # noqa: BLE001 - a sidecar never fails a chain write
+        return None
+
+
+def _let_go(sidecar: Path | None) -> None:
+    """Remove the sidecar `_hold` wrote, before the lock is let go; never raises."""
+    if sidecar is None:
+        return
+    try:
+        from knight import observe
+
+        observe.let_chain(sidecar)
+    except Exception:  # noqa: BLE001 - a sidecar never fails a chain write
+        pass
+
+
 def _home(strict: bool = True) -> Path:
     """The Knight home the chains and halt files live in. In this module only the kill switch reads it with strict=False (paths.py `home`)."""
     return paths.home(strict=strict)
@@ -327,27 +377,32 @@ def append(
     paths.private_dir(path.parent)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "r+", encoding="utf-8") as fh:
-        wait_lock(fh.fileno(), fcntl.LOCK_EX, LOCK_SECONDS, f"the audit chain of {engagement!r}")
-        fh.seek(0)
-        text = fh.read()
-        length = os.fstat(fh.fileno()).st_size
-        if check is not None:
-            _whole(text)
-            verified = verified_entries(text)
-            refused = check(verified)
-            if refused:
-                raise AuditError(refused)
-            prev, seq = (verified[-1]["hash"], verified[-1]["seq"] + 1) if verified else (GENESIS, 0)
-        else:
-            try:
-                prev, seq = _tail(text)
-            except AuditError as exc:
-                if not follow_broken_tail:
-                    raise
-                prev, seq = _broken_tail(text, exc)
-        entry = _entry(engagement, kind, data, prev, seq)
-        # The first entry flushes the folder too, so a new chain keeps its name after a power loss.
-        _write_entry(fh.fileno(), (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"), length, path.parent if length == 0 else None)
+        # The halt names no holder and writes no sidecar, so it never reads or waits on one.
+        _wait_chain(fh.fileno(), fcntl.LOCK_EX, engagement, named=not follow_broken_tail)
+        sidecar = None if follow_broken_tail else _hold(engagement, "append")
+        try:
+            fh.seek(0)
+            text = fh.read()
+            length = os.fstat(fh.fileno()).st_size
+            if check is not None:
+                _whole(text)
+                verified = verified_entries(text)
+                refused = check(verified)
+                if refused:
+                    raise AuditError(refused)
+                prev, seq = (verified[-1]["hash"], verified[-1]["seq"] + 1) if verified else (GENESIS, 0)
+            else:
+                try:
+                    prev, seq = _tail(text)
+                except AuditError as exc:
+                    if not follow_broken_tail:
+                        raise
+                    prev, seq = _broken_tail(text, exc)
+            entry = _entry(engagement, kind, data, prev, seq)
+            # The first entry flushes the folder too, so a new chain keeps its name after a power loss.
+            _write_entry(fh.fileno(), (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"), length, path.parent if length == 0 else None)
+        finally:
+            _let_go(sidecar)
     return entry
 
 
@@ -420,7 +475,8 @@ def read_text(engagement: str, errors: str = "strict", strict: bool = True) -> s
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "r", encoding="utf-8", errors=errors) as fh:
-        wait_lock(fh.fileno(), fcntl.LOCK_SH, LOCK_SECONDS, f"the audit chain of {engagement!r}")
+        # The halt's read (strict=False) names no holder, so it never reads a sidecar.
+        _wait_chain(fh.fileno(), fcntl.LOCK_SH, engagement, named=strict)
         return fh.read()
 
 
@@ -1157,7 +1213,7 @@ def _chain_bytes(engagement: str) -> bytes | None:
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "rb") as fh:
-        wait_lock(fh.fileno(), fcntl.LOCK_SH, LOCK_SECONDS, f"the audit chain of {engagement!r}")
+        _wait_chain(fh.fileno(), fcntl.LOCK_SH, engagement)
         return fh.read()
 
 
@@ -1216,22 +1272,26 @@ def repair(
     except FileNotFoundError:
         raise AuditError(f"the audit chain of {engagement!r} was removed while this repair was signed") from None
     with os.fdopen(fd, "r+b", buffering=0) as fh:
-        wait_lock(fh.fileno(), fcntl.LOCK_EX, LOCK_SECONDS, f"the audit chain of {engagement!r}")
-        cut, now_head, now_fragment = _torn_tail(engagement, fh.read())
-        if now_head != head:
-            raise AuditError(f"the audit chain of {engagement!r} changed while this repair was signed: the torn tail now follows entry {now_head['seq']}, not entry {head['seq']}; run knight audit repair again")
-        if len(now_fragment) != length or hashlib.sha256(now_fragment).hexdigest() != sha256:
-            raise AuditError(f"the torn tail changed while this repair was signed: it is now {len(now_fragment)} bytes, not the {length} the statement names; run knight audit repair again")
-        os.ftruncate(fh.fileno(), cut)
-        paths.flush(fh.fileno())
-        entry = _entry(
-            engagement,
-            REPAIRED,
-            {"operator": operator, "head": head, "length": length, "sha256": sha256, "statement": statement.decode(), "signature": signature.hex(), "signer": signer},
-            head["hash"],
-            head["seq"] + 1,
-        )
-        _write_entry(fh.fileno(), (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"), cut, None)
+        _wait_chain(fh.fileno(), fcntl.LOCK_EX, engagement)
+        sidecar = _hold(engagement, "repair")
+        try:
+            cut, now_head, now_fragment = _torn_tail(engagement, fh.read())
+            if now_head != head:
+                raise AuditError(f"the audit chain of {engagement!r} changed while this repair was signed: the torn tail now follows entry {now_head['seq']}, not entry {head['seq']}; run knight audit repair again")
+            if len(now_fragment) != length or hashlib.sha256(now_fragment).hexdigest() != sha256:
+                raise AuditError(f"the torn tail changed while this repair was signed: it is now {len(now_fragment)} bytes, not the {length} the statement names; run knight audit repair again")
+            os.ftruncate(fh.fileno(), cut)
+            paths.flush(fh.fileno())
+            entry = _entry(
+                engagement,
+                REPAIRED,
+                {"operator": operator, "head": head, "length": length, "sha256": sha256, "statement": statement.decode(), "signature": signature.hex(), "signer": signer},
+                head["hash"],
+                head["seq"] + 1,
+            )
+            _write_entry(fh.fileno(), (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"), cut, None)
+        finally:
+            _let_go(sidecar)
     passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
     return entry
 
