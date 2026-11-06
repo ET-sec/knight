@@ -2176,3 +2176,34 @@ def test_the_chain_bytes_and_hashes_are_identical_with_and_without_sidecars(home
     monkeypatch.setattr(paths, "replace_volatile", watch)
     audit.halt("lab-001", "drill", "operator-1")
     assert len(written) == 4 and audit.read("lab-001")[-1]["kind"] == "halt"
+
+
+def test_a_halt_under_a_held_chain_lock_reads_no_sidecar(home, real_stop_containers, monkeypatch, capsys):
+    # The halt waits for the chain lock with named=False, so a LockTimeout in a halt neither reads the
+    # holder's sidecar nor names a holder, even with a sidecar there that names a live process.
+    from knight import observe
+
+    monkeypatch.setattr(audit, "LOCK_SECONDS", 0.2, raising=False)
+    desktop, re = two_daemons(monkeypatch)
+    here, there = desktop.place("lab-001", "scout"), re.place("lab-001", "re")
+    started("knight-re", RE, "re-1")
+    audit.append("lab-001", "call", {"n": 0})
+    held = observe.hold_chain("lab-001", "append")
+    assert held is not None and observe.chain_holder("lab-001") is not None
+    read: list[object] = []
+    real_holder, real_read = observe.chain_holder, observe._read_record
+    monkeypatch.setattr(observe, "chain_holder", lambda *a, **k: (read.append(("chain_holder", a)), real_holder(*a, **k))[1])
+    monkeypatch.setattr(observe, "_read_record", lambda *a, **k: (read.append(("_read_record", a)), real_read(*a, **k))[1])
+    holder = hold_chain_lock()
+    try:
+        ended, value, _ = in_thread(lambda: cli.main(["halt", "lab-001", "--reason", "drill"]))
+        direct = in_thread(lambda: audit.read_text("lab-001", strict=False))
+    finally:
+        let_go(holder)
+        observe.let_chain(held)
+    assert ended and value == 1
+    assert here.state == there.state == "killed" and audit.halted("lab-001")
+    err = capsys.readouterr().err
+    assert "INCOMPLETE: " in err and "lock" in err and "lock's holder" not in err and "holder" not in err
+    assert direct[0] and isinstance(direct[1], audit.LockTimeout) and "holder" not in str(direct[1])
+    assert read == []
