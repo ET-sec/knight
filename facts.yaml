@@ -331,7 +331,13 @@ facts:
     untagged:
       - 'cut at (\d+) (?:mebibytes? \(MiB\)|MiB)'
   # knight status --watch's interval when none is given, and how many heartbeat periods knight doctor lets pass
-  # before its heartbeat row warns.
+  # before its heartbeat row warns. The fields every event has, each always present.
+  event_fields:
+    source: {python: src/knight/events.py, name: FIELDS, len: true}
+    format: word
+    untagged:
+      - '\b(\w+) fields of an event'
+      - '(?:with|has) the same (\w+) fields'
   status_watch_seconds:
     source: {python: src/knight/cli.py, name: WATCH_SECONDS}
     untagged:

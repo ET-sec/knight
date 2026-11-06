@@ -1995,6 +1995,15 @@ def test_decision_0018_and_0022_note_ga_297() -> None:
     for number in ("0018", "0022"):
         row = next(line for line in index.splitlines() if line.startswith(f"| [{number}]("))
         assert "2026-11-06 for GA-297 pull request 1" in row, row
+def _fact_words() -> list[str]:
+    """scripts/facts.py WORDS, the words `format: word` writes a number as."""
+    spec = importlib.util.spec_from_file_location("facts_for_limitations", ROOT / "scripts" / "facts.py")
+    assert spec is not None and spec.loader is not None
+    facts = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(facts)
+    return list(facts.WORDS)
+
+
 def test_known_gaps_names_the_status_view_limits() -> None:
     """What exists today says what `knight status --json`, `--watch` and `--streamer`, the
     stack dump, the doctor rows and the chain lock's sidecar do, docs/events.md says it where operators read the logs,
@@ -2003,8 +2012,10 @@ def test_known_gaps_names_the_status_view_limits() -> None:
     holder by process id and one word only and can be forged by same-user code."""
     import signal
 
-    from knight import cli, doctor, knightd, observe
+    from knight import cli, doctor, events, knightd, observe
 
+    # The status object has `schema`, one of an event's fields, and none of the others.
+    fields = f"{_fact_words()[len(events.FIELDS)]}<!--fact:event_fields--> fields of an event it has only `schema`"
     rows = _gap_rows()
     for phrase, says, owed in (
             ("A status alias hides a name and is not secret",
@@ -2014,7 +2025,7 @@ def test_known_gaps_names_the_status_view_limits() -> None:
              ("`SIGUSR1`", "`run/knightd.log`", "file, line and function", "no value", "foreground `knight run`",
               "ends it", "runner"), "Not yet scheduled"),
             ("`knight status --json` is a snapshot and not an event",
-             (f"`{cli.STATUS_SCHEMA}`", "read from files", "none of the nine fields", "never written to the event log"),
+             (f"`{cli.STATUS_SCHEMA}`", "read from files", fields, "never written to the event log"),
              "By design"),
             ("A chain lock's sidecar names its holder by process id only and can be forged",
              ("`run/locks/<engagement>.json`", "process id", "same user", "alive", "reused",
@@ -2048,8 +2059,11 @@ def test_known_gaps_names_the_status_view_limits() -> None:
                    f"every {cli.WATCH_SECONDS}<!--fact:status_watch_seconds--> seconds", "`--streamer`", "not secret",
                    "`SIGUSR1`", "`knightd` only", "`run/locks/<engagement>.json`", "`knight doctor`",
                    f"{doctor.STALE_HEARTBEATS}<!--fact:doctor_stale_heartbeats--> heartbeat periods",
-                   "never the address"):
+                   "never the address", fields):
         assert phrase in doc, phrase
+    assert "none of the nine fields" not in doc and "none of the nine fields" not in text
+    same = f"the same {_fact_words()[len(events.FIELDS)]}<!--fact:event_fields--> fields"
+    assert doc.count(same) == 2, same
     for word in observe.LOCK_WHAT:
         assert f"`{word}`" in doc, word
     # No alias is called secret, private or anonymous anywhere the operator reads.

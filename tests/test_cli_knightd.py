@@ -1558,3 +1558,16 @@ def test_status_text_passes_a_rank_and_a_state_read_from_queue_db_through_the_te
     shown = status(capsys)
     assert "\x1b" not in shown and "\x07" not in shown
     assert ids[0][:8] in shown and "1 odd" in shown
+
+
+def test_the_status_object_shares_only_schema_with_an_event(signed, tmp_path, monkeypatch, capsys):
+    """docs/events.md and LIMITATIONS.md say the status object has, of an event's fields, only `schema`; a real view,
+    with knightd running and calls queued, holds that."""
+    from knight import events
+
+    monkeypatch.setattr(observe, "clock", lambda: 1130.5)
+    with kf.running() as daemon:
+        three_engagements(signed, tmp_path, daemon, capsys)
+        view = cli._status_view(status_args())
+    assert view["engagements"] and set(view) & set(events.FIELDS) == {"schema"}
+    assert view["schema"] == cli.STATUS_SCHEMA != events.SCHEMA

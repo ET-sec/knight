@@ -98,6 +98,7 @@ A slice pull request adds its own entry to `merged_slices` at the top of `facts.
 | `event_export_seconds` | 5 | `src/knight/knightd.py` `EXPORT_SECONDS` |
 | `event_settle_seconds` | 2 | `src/knight/eventlog.py` `SETTLE_SECONDS` |
 | `event_log_mib` | 8 | `src/knight/eventlog.py` `MAX_FILE_BYTES` |
+| `event_fields` | nine | `src/knight/events.py` `FIELDS` |
 | `status_watch_seconds` | 2 | `src/knight/cli.py` `WATCH_SECONDS` |
 | `doctor_stale_heartbeats` | 3 | `src/knight/doctor.py` `STALE_HEARTBEATS` |
 | `crawler_output_cap_mb` | 8 | `crawler/crawl.py` `MAX_OUTPUT` |

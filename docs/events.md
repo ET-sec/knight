@@ -14,7 +14,7 @@ An event that does not fit the schema, or a write that fails, never stops what l
 
 ## The schema
 
-Every line is one JSON object with the same nine fields, each always present and `null` where it does not apply: the schema's name and version, the time in Coordinated Universal Time (UTC) as RFC 3339 with six fractional digits, the category, the severity, the kind, the engagement id, the call id, the version of Knight that wrote it, and a flat `data` object. The schema is `knight.event/1`; its number rises only when a field is removed, renamed, retyped or changes meaning, or a category or a severity changes meaning, and a new key in `data` or a new kind never raises it.
+Every line is one JSON object with the same nine<!--fact:event_fields--> fields, each always present and `null` where it does not apply: the schema's name and version, the time in Coordinated Universal Time (UTC) as RFC 3339 with six fractional digits, the category, the severity, the kind, the engagement id, the call id, the version of Knight that wrote it, and a flat `data` object. The schema is `knight.event/1`; its number rises only when a field is removed, renamed, retyped or changes meaning, or a category or a severity changes meaning, and a new key in `data` or a new kind never raises it.
 
 The category is one of six: `audit`, what Knight did, mirrored from the chain; `finding`; `error`, always with the failure class and a reason code, never null; `alert`; `health`, that `knightd` is alive and has room; and `notice`, routine operation. No kind of `finding` or `alert` exists yet. The severity is its own field, an integer on the syslog scale of RFC 5424, 0 the most urgent to 7 debug.
 
@@ -32,7 +32,7 @@ On each pass of its loop whose read of the queue answered and whose pump thread 
 
 ## knight status
 
-`knight status` reads the same run folder and queue the logs come from, and prints them as a view. `knight status --json` prints that view as one JSON object on one line, ASCII with its keys sorted, of schema `knight.status/1`. It is a snapshot of the facts the text shows, read from files when it is asked for, and not an event: it has none of the nine fields, it is never written to the event log, and a collector that wants the same health reads the `heartbeat` and `capacity` events. With `--watch` status reads and prints the view again every 2<!--fact:status_watch_seconds--> seconds, or every number of seconds a whole number after the flag names, until Ctrl+C; on a terminal it clears the screen before each view, and with `--json` each view is one object on a line of its own. Neither opens a socket or writes a file.
+`knight status` reads the same run folder and queue the logs come from, and prints them as a view. `knight status --json` prints that view as one JSON object on one line, ASCII with its keys sorted, of schema `knight.status/1`. It is a snapshot of the facts the text shows, read from files when it is asked for, and not an event: of the nine<!--fact:event_fields--> fields of an event it has only `schema`, which names `knight.status/1` in place of an event's schema, it is never written to the event log, and a collector that wants the same health reads the `heartbeat` and `capacity` events. With `--watch` status reads and prints the view again every 2<!--fact:status_watch_seconds--> seconds, or every number of seconds a whole number after the flag names, until Ctrl+C; on a terminal it clears the screen before each view, and with `--json` each view is one object on a line of its own. Neither opens a socket or writes a file.
 
 With `--streamer` status shows each engagement id, in the text, the JSON and every view of `--watch`, as an alias: `eng-` and the start of a SHA-256 hash of a fixed prefix and the id. An alias is the same on every run and needs no key or file. It keeps a name off a shared screen and is not secret: anyone who can guess an engagement id can compute its alias. Call ids are shown as they are, and the logs and the audit chain keep the real ids.
 
@@ -50,4 +50,4 @@ While `append` or `repair` holds an engagement's audit chain under its exclusive
 
 ## Reading the logs
 
-Same-user code can write, edit or remove any line, so read the logs as an operator's view and never as proof. A collector can read each line as JSON and route it by `category` and `severity`; it needs no other parser, since every event of every kind has the same nine fields.
+Same-user code can write, edit or remove any line, so read the logs as an operator's view and never as proof. A collector can read each line as JSON and route it by `category` and `severity`; it needs no other parser, since every event of every kind has the same nine<!--fact:event_fields--> fields.
