@@ -11,7 +11,8 @@
 // why (frames.Kills), so the harness tells a kill at the member's cap or the deadline from one the wrapper never sent.
 //
 // Exit codes: 125 with no frame when the wrapper is not process 1, which it checks before anything else, when it
-// cannot prepare itself, or when the control header is refused or never arrives, and 125 with a final frame when it cannot make the tool's pipes; 123 with no frame when an input is
+// cannot prepare itself, or when the control header is refused or never arrives, 125 with a final frame when it cannot make the tool's pipes, and 125
+// after whatever part of the stream it wrote when a write to stdout fails; 123 with no frame when an input is
 // refused, its frames malformed or its body not the size or the hash the header pins, so the tool never starts; 126 and 127 when the tool cannot run
 // or is not there; 137, with the member withheld, when the deadline had passed before the tool could start or the
 // tool was killed for any cause (the deadline, a lost heartbeat or control stream, output over its cap, a
@@ -158,7 +159,10 @@ func run(in io.Reader, out, errs io.Writer, term <-chan os.Signal, window time.D
 		}
 	}
 	if err := frames.WriteRun(out, declared, bodies, res.Status, kill); err != nil {
+		// A stream cut partway, by a failed or short write to stdout, is the wrapper's failure: the run exits 125, so the
+		// harness classes it as Docker's and never as a tool whose output broke its manifest.
 		fmt.Fprintf(errs, "knight-wrapper: frames not written: %v\n", err)
+		return statusRefused
 	}
 	return int(res.Status)
 }

@@ -268,6 +268,54 @@ func TestARunTheWrapperDidNotKillEndsInAFinalFrameUnderVersion4(t *testing.T) {
 	}
 }
 
+// cuts is a stdout that takes the first n bytes it is given and fails every write after them, as a pipe the reader
+// closed (EPIPE) or a full nonblocking pipe (EAGAIN) does partway through a stream.
+type cuts struct {
+	n   int
+	got bytes.Buffer
+}
+
+func (c *cuts) Write(p []byte) (int, error) {
+	if room := c.n - c.got.Len(); len(p) > room {
+		c.got.Write(p[:max(room, 0)])
+		return max(room, 0), syscall.EPIPE
+	}
+	return c.got.Write(p)
+}
+
+// A stream the wrapper could not finish writing is its own failure: it exits 125 whatever the tool exited with, a
+// kill's 137 included, so the harness classes the call as Docker's and never as a tool that broke its manifest.
+func TestAStreamTheWrapperCouldNotFinishWritingExits125(t *testing.T) {
+	cases := []struct {
+		script string
+		within time.Duration
+		at     int
+	}{
+		{"echo hi", time.Minute, 0},
+		{"echo hi", time.Minute, len(frames.MagicV4) + 1},
+		{"echo hi; exit 3", time.Minute, 30},
+		{"true", time.Minute, 30},
+		{"sleep 5", 300 * time.Millisecond, 10},
+	}
+	for _, c := range cases {
+		t.Run(c.script+" cut at "+strconv.Itoa(c.at), func(t *testing.T) {
+			prepared(t, nil)
+			head := header("/bin/sh", []string{"-c", c.script}, time.Now().Add(c.within), "out", 1024)
+			out := &cuts{n: c.at}
+			var errs bytes.Buffer
+			if code := run(beats(t, head), out, &errs, nil, 5*time.Second); code != statusRefused {
+				t.Fatalf("exit %d after %d bytes of the stream, want 125", code, out.got.Len())
+			}
+			if out.got.Len() != c.at {
+				t.Fatalf("the writer took %d bytes, want the cut at %d", out.got.Len(), c.at)
+			}
+			if !strings.Contains(errs.String(), "frames not written") {
+				t.Fatalf("stderr %q does not name the cut stream", errs.String())
+			}
+		})
+	}
+}
+
 func TestAWrongInputHashIsRefusedBeforeTheToolStarts(t *testing.T) {
 	prepared(t, nil)
 	ran := filepath.Join(t.TempDir(), "ran")
