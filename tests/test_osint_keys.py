@@ -495,8 +495,26 @@ def test_key_add_under_another_engagements_scope_is_refused(signed, brokered):
         (b"K" * 4097, "longer than 4096 bytes"),
         (CANARY + b"\r\n", "outside printable ASCII"),
         (b"", "is empty"),
+        # The five characters a JSON encoder writes escaped.
+        *(
+            (
+                CANARY[:8] + c + CANARY[8:],
+                "a quote, backslash, angle bracket or ampersand",
+            )
+            for c in (b'"', b"\\", b"<", b">", b"&")
+        ),
     ],
-    ids=["past-a-line-feed", "one-over", "carriage-return", "empty"],
+    ids=[
+        "past-a-line-feed",
+        "one-over",
+        "carriage-return",
+        "empty",
+        "quote",
+        "backslash",
+        "less-than",
+        "greater-than",
+        "ampersand",
+    ],
 )
 def test_a_descriptor_key_the_store_refuses_is_refused_and_never_repeated(
     signed, brokered, monkeypatch, capsys, data, said
@@ -506,7 +524,7 @@ def test_a_descriptor_key_the_store_refuses_is_refused_and_never_repeated(
     monkeypatch.setattr(sys, "stdin", _Stdin(tty=False))
     assert cli.main(add_argv(signed, "--key-fd", str(descriptor(data)))) == 2
     err = capsys.readouterr().err
-    assert said in err and CANARY.decode() not in err and "KKKK" not in err
+    assert said in err and CANARY[8:].decode() not in err and "KKKK" not in err
     assert key_entries() == [] and not key_file().exists()
 
 

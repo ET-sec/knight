@@ -14,7 +14,8 @@ takes a body. It builds every upstream request itself, from fixed parts: its own
 own --header with the --scheme and the key, identity encoding and Connection: close. It connects only to --address on
 port 443, with Transport Layer Security (TLS) 1.2 or later, and checks the certificate against --host. It resolves no
 name and follows no redirect. It reads the whole reply, at most --max-reply bytes, scrubs the key from it raw,
-percent-encoded and in base64, and hands the tool only the status, the content type, a computed length and the body.
+percent-encoded with any of its bytes escaped in either case, and in base64 at any offset in the standard and the
+url-safe alphabets (`scrub`), and hands the tool only the status, the content type, a computed length and the body.
 It keeps the source's rate as the tool does: no upstream connection opens sooner than --interval seconds (from 0 to
 MAX_INTERVAL, in whole milliseconds at most) after the one before, and the stop or --until ends that wait with
 call_ended, with nothing dialled.
@@ -34,12 +35,14 @@ before the nth request is sent, {"refused": "<code>"} for each refusal, {"done":
 not be turned off, checked before the key is read), key_frame, key_rule, listen_failed, refusal_cap (more than 32
 refusals) or internal. No line, error or exception text holds the key or a request line. Standard library only:
 the image cannot import Knight, so the key rule of `knight.records.check_key` is written again here, and
-tests/test_broker.py holds the two to one table.
+tests/test_broker.py holds the two to one table, KEY_REFUSED included.
 """
 
 from __future__ import annotations
 
 import argparse
+import array
+import bisect
 import ctypes
 import http
 import http.client
@@ -62,6 +65,8 @@ LOOPBACK = "127.0.0.1"
 BACKLOG = 8
 UPSTREAM_PORT = 443
 KEY_MIN, KEY_MAX = 16, 4096  # knight.records TOOL_KEY_MIN and TOOL_KEY_MAX
+# knight.records TOOL_KEY_REFUSED: the bytes a JSON encoder writes escaped, which check_key refuses in a key.
+KEY_REFUSED = b'"&<>\\'
 HEAD_MAX = 16 * 1024  # bytes of a request line and its headers
 READ_SECONDS = 10.0  # for a request's head to arrive
 UPSTREAM_SECONDS = 30.0  # one socket operation upstream
@@ -89,11 +94,10 @@ PATH = re.compile(r"/[\x21-\x7e]{0,2047}")
 BAD_HEAD = re.compile(rb"[^\t\r\n\x20-\x7e]|\r[^\n]|(?<!\r)\n")
 REQUEST_LINE = re.compile(rb"([A-Z]+) ([\x21-\x7e]+) HTTP/1\.[01]")
 HEADER_LINE = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(.*?)[ \t]*")
-UNRESERVED = frozenset(
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
-)
-HEX = b"0123456789ABCDEF"
+# The value of each hex digit a percent escape may hold, upper or lower case.
+HEX_VALUE = {c: int(chr(c), 16) for c in b"0123456789ABCDEFabcdef"}
 B64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+URL_SAFE = bytes.maketrans(b"+/", b"-_")
 
 Connect = Callable[[str, float], socket.socket]
 
@@ -225,8 +229,11 @@ def zero(buf: bytearray) -> None:
 
 
 def check_key(key: bytes | bytearray) -> None:
-    """The rule of knight.records.check_key: from KEY_MIN to KEY_MAX bytes, each printable ASCII 0x21 to 0x7E."""
-    if not KEY_MIN <= len(key) <= KEY_MAX or any(b < 0x21 or b > 0x7E for b in key):
+    """The rule of knight.records.check_key: from KEY_MIN to KEY_MAX bytes, each printable ASCII 0x21 to 0x7E and none
+    of KEY_REFUSED."""
+    if not KEY_MIN <= len(key) <= KEY_MAX or any(
+        b < 0x21 or b > 0x7E or b in KEY_REFUSED for b in key
+    ):
         raise Fatal("key_rule")
 
 
@@ -275,37 +282,126 @@ def tls_context() -> ssl.SSLContext:
     return context
 
 
-def percent(key: bytearray) -> bytearray:
-    out = bytearray()
-    for b in key:
-        if b in UNRESERVED:
-            out.append(b)
+def withhold(body: bytearray, form: bytes | bytearray) -> bytearray:
+    """`body` with every copy of `form` replaced by WITHHELD, and the body it was zeroed when one was."""
+    if form not in body:
+        return body
+    scrubbed = body.replace(form, WITHHELD)
+    zero(body)
+    return scrubbed
+
+
+def escaped_spans(body: bytearray, key: bytearray) -> list[tuple[int, int]]:
+    """The spans of `body` that percent-decode to the key. Every %XX escape, its hex digits in either case, reads as
+    its byte, so the key is found whichever of its bytes the encoder escaped (Python's quote keeps a slash, for one)
+    and in whatever case it wrote the digits, upper, lower or mixed. One pass finds the escapes and writes the decoded
+    copy, one search finds the key in it, and each span found maps back to the body through the number of escapes
+    before it. The copy is the body's size, plus 4 bytes per escape, and is zeroed."""
+    escapes = array.array("I")  # where each escape's byte sits in `decoded`, in order
+    decoded = bytearray(len(body))
+    size = 0
+    try:
+        with memoryview(body) as view, memoryview(decoded) as into:
+            last, at = 0, body.find(b"%")
+            while at != -1:
+                if (
+                    at + 2 < len(body)
+                    and body[at + 1] in HEX_VALUE
+                    and body[at + 2] in HEX_VALUE
+                ):
+                    into[size : size + at - last] = view[last:at]
+                    size += at - last
+                    escapes.append(size)
+                    into[size] = HEX_VALUE[body[at + 1]] << 4 | HEX_VALUE[body[at + 2]]
+                    size += 1
+                    last = at + 3
+                    at = body.find(b"%", last)
+                else:
+                    at = body.find(b"%", at + 1)
+            if not escapes:
+                return []
+            into[size : size + len(body) - last] = view[last:]
+            size += len(body) - last
+        spans = []
+        found = decoded.find(key, 0, size)
+        while found != -1:
+            end = found + len(key)
+            spans.append(
+                (
+                    found + 2 * bisect.bisect_left(escapes, found),
+                    end + 2 * bisect.bisect_left(escapes, end),
+                )
+            )
+            found = decoded.find(key, end, size)
+        return spans
+    finally:
+        zero(decoded)
+
+
+def unescaped(body: bytearray, key: bytearray) -> bytearray:
+    """`body` with every span escaped_spans finds replaced by WITHHELD, and the body it was zeroed when one was."""
+    spans = escaped_spans(body, key)
+    if not spans:
+        return body
+    out = bytearray(
+        len(body) + sum(len(WITHHELD) - (end - start) for start, end in spans)
+    )
+    with memoryview(body) as view, memoryview(out) as into:
+        last = at = 0
+        for start, end in spans:
+            into[at : at + start - last] = view[last:start]
+            at += start - last
+            into[at : at + len(WITHHELD)] = WITHHELD
+            at += len(WITHHELD)
+            last = end
+        into[at:] = view[last:]
+    zero(body)
+    return out
+
+
+def base64_cores(key: bytearray) -> list[bytearray]:
+    """The stable core of base64(prefix + key) at each of the three offsets a prefix of any length leaves the key at,
+    in the standard alphabet and in the url-safe one (- and _ for + and /): the characters that hold bits of the key
+    alone, which are the same whatever comes before or after it, so a padded, an unpadded and an embedded copy each
+    hold one. The character before a core and the one after it also hold bits of the bytes around the key; they stay,
+    with at most 4 bits of the key's first byte and 4 of its last."""
+    cores: list[bytearray] = []
+    for offset in (0, 1, 2):
+        start, end = (8 * offset + 5) // 6, 8 * (offset + len(key)) // 6
+        core = bytearray(end - start)
+        # The offset's zero bytes stand in for the prefix: only the characters before `start` read them.
+        acc, bits, i = 0, 8 * offset, 0
+        for b in key:
+            acc = (acc << 8 | b) & 0xFFFF
+            bits += 8
+            while bits >= 6:
+                bits -= 6
+                if i >= start:
+                    core[i - start] = B64[(acc >> bits) & 63]
+                i += 1
+        cores.append(core)
+        url = core.translate(URL_SAFE)
+        if url != core:
+            cores.append(url)
         else:
-            out += b"%"
-            out.append(HEX[b >> 4])
-            out.append(HEX[b & 15])
-    return out
-
-
-def base64(key: bytearray) -> bytearray:
-    out = bytearray()
-    for i in range(0, len(key), 3):
-        part = key[i : i + 3]
-        n = int.from_bytes(part + bytes(3 - len(part)), "big")
-        for shift in (18, 12, 6, 0)[: len(part) + 1]:
-            out.append(B64[(n >> shift) & 63])
-        out += b"=" * (3 - len(part))
-        zero(part)
-    return out
+            zero(url)
+    return cores
 
 
 def scrub(body: bytearray, key: bytearray) -> bytearray:
-    """`body` with every occurrence of the key, raw, percent-encoded and in base64, replaced by WITHHELD."""
-    for form in (bytearray(key), percent(key), base64(key)):
-        if form in body:
-            scrubbed = body.replace(form, WITHHELD)
-            zero(body)
-            body = scrubbed
+    """`body` with the key replaced by WITHHELD wherever it is written raw, percent-encoded (`unescaped`) or in base64
+    (`base64_cores`). A key check_key takes is its own JSON string as Python's json and Go's encoding/json write it,
+    so the raw search covers a JSON reply as well.
+
+    The cost is linear in the reply. For a body of n bytes, the raw form and each of the at most six base64 cores take
+    one search and at most one replace, each a pass over the body in C, and CPython's search falls back to the Two-Way
+    algorithm, so no body makes one cost n times the key's length. The percent pass is one search for "%", one step
+    per escape, one search of the decoded copy and a binary search per key found. That is about two passes per form,
+    seven forms at most, with at most two copies of the body held at once."""
+    body = withhold(body, key)
+    body = unescaped(body, key)
+    for form in base64_cores(key):
+        body = withhold(body, form)
         zero(form)
     return body
 

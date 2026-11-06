@@ -26,6 +26,7 @@ import ssl
 import struct
 import sys
 import threading
+import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -701,6 +702,153 @@ def test_the_key_split_across_a_chunk_boundary_is_scrubbed(start, upstream):
     r.join()
 
 
+# --- the scrub's encodings -----------------------------
+# A key each encoding writes differently. Its plus, slash, equals and percent signs make every percent form differ from
+# it and from each other; its percent sign is followed by two hex digits, so the key raw reads as holding an escape; and
+# its run of tildes puts a 62 in its base64 at every alignment, so the standard alphabet (+) and the url-safe one (-)
+# differ wherever the key starts.
+SCRUB_KEY = b"KNIGHTSCRUBCANARY~~~~+7f3a/9c2e=d41b%Ab"
+UNRESERVED_TEST = frozenset(b"-._~")
+JSON_ESCAPED_IDS = ["quote", "backslash", "less-than", "greater-than", "ampersand"]
+
+
+def escaped(key: bytes, case: str, every: bool = False) -> bytes:
+    """`key` percent-encoded, each byte outside the unreserved set (every byte with `every`) as %XX, its hex digits
+    upper case, lower case, or alternating from upper ("mixed")."""
+    out = bytearray()
+    n = 0
+    for b in key:
+        if not every and (chr(b).isalnum() or b in UNRESERVED_TEST):
+            out.append(b)
+            continue
+        upper = case == "upper" or (case == "mixed" and n % 2 == 0)
+        out += (b"%%%02X" if upper else b"%%%02x") % b
+        n += 1
+    return bytes(out)
+
+
+PERCENT_FORMS = {
+    "raw": lambda k: k,
+    "upper": lambda k: escaped(k, "upper"),
+    "lower": lambda k: escaped(k, "lower"),
+    "mixed": lambda k: escaped(k, "mixed"),
+    # Python's own quote keeps a slash as it is.
+    "python-quote": lambda k: urllib.parse.quote(k).encode(),
+    "every-byte-lower": lambda k: escaped(k, "lower", every=True),
+}
+
+
+@pytest.mark.parametrize("form", list(PERCENT_FORMS))
+def test_the_scrub_withholds_the_key_raw_and_percent_encoded_in_either_case(
+    serve, form
+):
+    encoded = PERCENT_FORMS[form](SCRUB_KEY)
+    assert len({f(SCRUB_KEY) for f in PERCENT_FORMS.values()}) == len(PERCENT_FORMS)
+    # The key raw reads as holding the escape %Ab, so only the encoded forms decode back to it.
+    assert (urllib.parse.unquote_to_bytes(encoded) == SCRUB_KEY) == (form != "raw")
+    body = bytearray(b'{"echo": "' + encoded + b'", "next": "%41%2"}')
+    got = serve.scrub(body, bytearray(SCRUB_KEY))
+    assert got == b'{"echo": "[withheld]", "next": "%41%2"}'
+
+
+def test_the_scrub_maps_each_percent_encoded_key_back_to_its_own_bytes(serve):
+    upper, lower = escaped(SCRUB_KEY, "upper"), escaped(SCRUB_KEY, "lower")
+    body = bytearray(b"a%2F%zz" + upper + b"%%41" + lower + lower + b"%2")
+    got = serve.scrub(body, bytearray(SCRUB_KEY))
+    assert got == b"a%2F%zz[withheld]%%41[withheld][withheld]%2"
+    # A reply that only resembles the key's encoding is left as it was.
+    near = bytearray(escaped(SCRUB_KEY[:-1], "lower") + b"%42")
+    assert serve.scrub(bytearray(near), bytearray(SCRUB_KEY)) == near
+
+
+B64_ALPHABETS = {
+    "standard": base64.b64encode,
+    "url-safe": base64.urlsafe_b64encode,
+}
+# Prefixes of each length modulo 3, "Bearer " among them: base64(b"Bearer " + key) starts the key at byte 7.
+B64_PREFIXES = [b"", b"{", b'{"', b"key", b"Basic", b"Bearer ", b"Bearer: "]
+
+
+@pytest.mark.parametrize("alphabet", list(B64_ALPHABETS))
+@pytest.mark.parametrize("padding", ["padded", "unpadded"])
+@pytest.mark.parametrize("suffix", [b"", b"!}"], ids=["key-last", "more-after"])
+@pytest.mark.parametrize(
+    "prefix", B64_PREFIXES, ids=[f"offset-{len(p)}" for p in B64_PREFIXES]
+)
+def test_the_scrub_withholds_the_key_in_base64_at_every_offset(
+    serve, prefix, suffix, padding, alphabet
+):
+    encoded = B64_ALPHABETS[alphabet](prefix + SCRUB_KEY + suffix)
+    if padding == "unpadded":
+        encoded = encoded.rstrip(b"=")
+    # The characters that carry bits of the key alone; the one before them and the one after them also carry bits of
+    # what comes before or after the key, so they differ with it and stay.
+    start = (8 * len(prefix) + 5) // 6
+    end = 8 * (len(prefix) + len(SCRUB_KEY)) // 6
+    assert (b"+" if alphabet == "standard" else b"-") in encoded[start:end]
+    body = bytearray(b'{"blob": "' + encoded + b'"}')
+    got = serve.scrub(body, bytearray(SCRUB_KEY))
+    assert (
+        got == b'{"blob": "' + encoded[:start] + b"[withheld]" + encoded[end:] + b'"}'
+    )
+
+
+def go_json(text: str) -> str:
+    """A string as Go's encoding/json writes it inside its quotes, for printable ASCII: a quote and a backslash
+    escaped with a backslash, and the angle brackets and the ampersand as \\u escapes."""
+    out = []
+    for c in text:
+        if c in '"\\':
+            out.append("\\" + c)
+        elif c in "<>&":
+            out.append("\\u%04x" % ord(c))
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def test_no_key_the_broker_takes_has_a_json_string_that_differs_from_it(serve):
+    # Python's json and Go's encoding/json write a printable byte escaped exactly when it is one of the five the key
+    # rule refuses, so every key both check_key copies take is its own JSON string, and the raw search finds it.
+    assert serve.KEY_REFUSED == records.TOOL_KEY_REFUSED == b'"&<>\\'
+    for b in range(0x21, 0x7F):
+        c = chr(b)
+        changed = json.dumps(c)[1:-1] != c or go_json(c) != c
+        assert changed == (b in serve.KEY_REFUSED), c
+    body = bytearray(
+        json.dumps({"python": SCRUB_KEY.decode()}).encode()
+        + go_json(SCRUB_KEY.decode()).encode()
+    )
+    got = serve.scrub(body, bytearray(SCRUB_KEY))
+    assert got == b'{"python": "[withheld]"}[withheld]'
+
+
+def test_a_reply_with_the_key_lower_case_percent_encoded_and_in_base64_after_bearer_is_scrubbed(
+    start, upstream
+):
+    # The two encodings a reply could carry past the scrub before the fix, end to end through a running broker.
+    lower = escaped(CANARY, "lower")
+    bearer = base64.b64encode(b"Bearer " + CANARY)
+    body = b'{"url": "/x?k=' + lower + b'", "auth": "Basic ' + bearer + b'"}'
+    upstream.reply = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+        b"Connection: close\r\n\r\n%s" % (len(body), body)
+    )
+    r = start()
+    status, _, got = ask(r.port, request())
+    start_at, end_at = (8 * 7 + 5) // 6, 8 * (7 + len(CANARY)) // 6
+    assert (status, got) == (
+        200,
+        b'{"url": "/x?k=[withheld]", "auth": "Basic '
+        + bearer[:start_at]
+        + b"[withheld]"
+        + bearer[end_at:]
+        + b'"}',
+    )
+    r.close_stdin()
+    r.join()
+
+
 @pytest.mark.parametrize(
     "reply",
     [
@@ -1112,6 +1260,17 @@ def test_a_key_frame_the_broker_refuses_ends_it_before_it_listens(
         ask(r.port, request())
 
 
+@pytest.mark.parametrize("char", list(b'"\\<>&'), ids=JSON_ESCAPED_IDS)
+def test_a_key_holding_a_character_a_json_encoder_escapes_ends_the_broker_key_rule(
+    start, upstream, char
+):
+    r = start(stdin_bytes=frame(CANARY[:8] + bytes([char]) + CANARY[8:]), ready=False)
+    r.close_stdin()
+    assert r.join() == 1
+    assert r.out.lines == [{"error": "key_rule"}]
+    assert upstream.seen() == []
+
+
 def test_a_broker_that_cannot_turn_off_core_dumps_reads_no_key(serve, monkeypatch):
     def fail():
         raise OSError("prctl failed")
@@ -1172,6 +1331,8 @@ KEY_TABLE = [
     b"!" * 16,
     b"~" * 16,
     CANARY,
+    # The five characters a JSON encoder writes escaped.
+    *(CANARY[:8] + bytes([c]) + CANARY[8:] for c in b'"\\<>&'),
 ]
 
 
@@ -1181,6 +1342,7 @@ def test_the_brokers_key_rule_is_records_key_rule(serve, key):
         records.TOOL_KEY_MIN,
         records.TOOL_KEY_MAX,
     )
+    assert serve.KEY_REFUSED == records.TOOL_KEY_REFUSED
 
     def refused_by(check, error) -> bool:
         try:

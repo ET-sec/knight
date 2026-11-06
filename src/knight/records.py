@@ -619,6 +619,10 @@ TOOL_KEY_PREFIX = b"KNTK\x01"
 # The bounds of a key, in bytes. A key shorter than TOOL_KEY_MIN is no real token, and TOOL_KEY_MAX bounds what a
 # reader takes in.
 TOOL_KEY_MIN, TOOL_KEY_MAX = 16, 4096
+# Bytes inside 0x21 to 0x7E a key may not hold: a JSON encoder writes each of them escaped (Python's json the quote
+# and the backslash, Go's encoding/json those and the angle brackets and the ampersand), and an escaped copy of the key
+# in a reply would pass the broker's scrub. broker/serve.py KEY_REFUSED is this table again.
+TOOL_KEY_REFUSED = b'"&<>\\'
 # A key id as write_tool_key makes it, and a source as the scope schema names one.
 KEY_ID = re.compile(r"[0-9a-f]{16}")
 SOURCE = re.compile(r"[a-z0-9_-]{1,64}")
@@ -630,8 +634,9 @@ _TOOL_KEY_FILE_MAX = _KEY_ID_LEN + 1 + len(TOOL_KEY_PREFIX) + _QUEUE_NONCE + TOO
 
 def check_key(key: bytes | bytearray) -> None:
     """Refuse a key that is empty, shorter than TOOL_KEY_MIN or longer than TOOL_KEY_MAX bytes, or that holds any byte
-    outside printable ASCII 0x21 to 0x7E, so no space, carriage return, line feed or zero byte can reach a header. The
-    refusal names the rule and never a byte of the key."""
+    outside printable ASCII 0x21 to 0x7E, so no space, carriage return, line feed or zero byte can reach a header, or any
+    byte of TOOL_KEY_REFUSED, so Python's json and Go's encoding/json write the key as it is. The refusal names the
+    rule and never a byte of the key."""
     if not isinstance(key, (bytes, bytearray)):
         raise RecordError("an API key is not bytes")
     if not key:
@@ -643,6 +648,9 @@ def check_key(key: bytes | bytearray) -> None:
     if any(byte < 0x21 or byte > 0x7E for byte in key):
         raise RecordError("the API key holds a byte outside printable ASCII 0x21 to 0x7E: a space, a control character "
                           "or a byte past ASCII, which could break the header it is sent in")
+    if any(byte in TOOL_KEY_REFUSED for byte in key):
+        raise RecordError("the API key holds a quote, backslash, angle bracket or ampersand, which a JSON encoder writes "
+                          "escaped, so a reply could carry it past the broker's scrub")
 
 
 def toolkeys_dir(engagement: str) -> Path:
