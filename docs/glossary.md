@@ -5,6 +5,11 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Term | Meaning |
 |------|---------|
 | Knight | The red team agent in this repo |
+| WHOIS | The protocol's own name for the registry lookup that names who holds a domain or an address block |
+| RDAP | Registration Data Access Protocol, the JSON successor to WHOIS that `rdap` queries |
+| MITRE | The name of the not-for-profit that publishes ATT&CK and ATLAS |
+| HPKE | Hybrid Public Key Encryption (RFC 9180), the scheme an engagement's evidence is sealed under |
+| RFC | Request for Comments, the Internet Engineering Task Force's numbered standards series |
 | Squire | A separate defender project (an agent that works like a security operations center analyst) that Knight can be scored against; any detection tool can take its place |
 | Joust | Comparing what Knight did with what the defender detected, step by step |
 | Lane | One group of related tools (`scout`, `web`, `identity`, `ai` and so on) running in its own container, or in a disposable VM for the `re` lane, with its own identity |

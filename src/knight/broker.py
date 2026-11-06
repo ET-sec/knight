@@ -50,7 +50,7 @@ from knight import daemons, guard, profile, records
 
 PORT = 9480  # broker/serve.py PORT, the only port the broker listens on
 URL = f"http://127.0.0.1:{PORT}"
-UID = "65533:65533"  # broker/Dockerfile USER, a user no tool image runs as
+UID = "65533:65533"  # the user line of broker/Dockerfile, a user no tool image runs as
 MEMORY = "64m"  # also the broker's --memory-swap, so none of its memory reaches swap
 PIDS = "16"
 TMP = "/tmp:rw,noexec,nosuid,size=1m"
