@@ -2121,3 +2121,28 @@ def test_a_call_with_no_broker_runs_the_same_commands_as_before(cli):
     fake.answers = {"nmap.service_scan": lambda r: b"<nmaprun/>"}
     assert fake.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME).broker is None
     assert [e[1] for e in fake.events] == [GUARD_NAME, NAME, GUARD_NAME] and fake.runs[-1].broker_spec is None
+# --- Mutant pass: a capture with a consumer hands it stdout, and a stand-in capture's stdout is
+# handed on and dropped. Each test below fails on a mutant of the line it names.
+
+
+def test_a_capture_with_a_consumer_hands_it_stdout_and_keeps_none():
+    got: list[bytes] = []
+
+    def consume(stream) -> None:
+        while chunk := stream.read():
+            got.append(chunk)
+
+    proc = container._capture(["/bin/sh", "-c", "printf abc"], "c", 10, kill=lambda name: None, consume=consume)
+    assert (proc.returncode, proc.stdout, b"".join(got)) == (0, b"", b"abc")
+
+
+def test_a_stand_in_capture_that_keeps_stdout_whole_has_it_handed_on_and_left_out_of_the_outcome(monkeypatch):
+    monkeypatch.setattr(container, "_capture", lambda cmd, name, timeout, **_: subprocess.CompletedProcess(cmd, 0, b"abc", b"err"))
+    got: list[bytes] = []
+
+    def consume(stream) -> None:
+        while chunk := stream.read():
+            got.append(chunk)
+
+    proc = container._container(["x"], "c", 10, kill=lambda name: None, consume=consume)
+    assert (proc.returncode, proc.stdout, proc.stderr, b"".join(got)) == (0, b"", b"err", b"abc")
