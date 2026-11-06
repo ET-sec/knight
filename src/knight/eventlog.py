@@ -1,8 +1,10 @@
 """The event log: one line per event, of the one schema of events.py, in files outside every chain, queue and record.
 
 `emit(kind, ...)` builds an event of a kind of `events.KINDS` (`events.make`), checks it, and appends it as one line
-to `$KNIGHT_HOME/events/knightd.jsonl` for an event of knightd's own (no engagement), or to
-`$KNIGHT_HOME/events/engagements/<engagement>/events.jsonl` for an engagement's. Each folder is made owner-only and
+to `$KNIGHT_HOME/events/knightd.jsonl` for an event of no engagement, or to
+`$KNIGHT_HOME/events/engagements/<engagement>/events.jsonl` for an engagement's. Despite its name, knightd.jsonl has two
+writers: knightd logs its own events there, and `knight tools install` logs each `tool_installed` event there from the
+command's own process (cli.py `_tools_install`), whether knightd runs or not. Each folder is made owner-only and
 each file mode 0600. The folders and the file are opened one level at a time from the Knight home, each with
 `O_NOFOLLOW`, so a link planted at any part below the home is never followed, and a part that is not a folder or a
 regular file of this user, a FIFO included, is refused without waiting on it.

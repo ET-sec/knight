@@ -4,7 +4,7 @@ Status: built. Knight logs what `knightd` and a few commands do as events: lines
 
 ## Where the logs are
 
-- `$KNIGHT_HOME/events/knightd.jsonl` holds the events that belong to no engagement: `knightd`'s heartbeat and capacity, the state of its dead man's switch as it starts, a pump that stopped, and each tool `knight tools install` installed.
+- `$KNIGHT_HOME/events/knightd.jsonl` holds the events that belong to no engagement: `knightd`'s heartbeat and capacity, the state of its dead man's switch as it starts, a pump that stopped, and each tool `knight tools install` installed. The file has two writers despite its name: `knightd` logs its own events there, and `knight tools install` logs each `tool_installed` event there from its own process, whether `knightd` runs or not. A line names no process, so its kind says which of the two wrote it.
 - `$KNIGHT_HOME/events/engagements/<engagement>/events.jsonl` holds one engagement's events: a run started or ended under `knightd`, an engagement the pump held for a fault (`scope_invalid`, `scope_unrecorded`, `file_refused`, `setup_failed`, `dispatch_failed`, `payload_unreadable` or `sched_unwritten`). A hold `knightd` places as it starts or for a hold flag it cannot read, and a lane hold, logs no event.
 - `$KNIGHT_HOME/events/engagements/<engagement>/audit.jsonl` holds the mirror of the engagement's audit chain, its `chain_entry` events alone. It is a file of its own, so an export of the chain from its start never pushes the engagement's other events out.
 

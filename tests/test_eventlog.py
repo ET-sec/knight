@@ -271,6 +271,28 @@ def test_an_engagement_event_goes_to_its_own_folder_and_a_daemon_event_to_the_da
     assert added and all(p.parts[0] == "events" for p in added)
 
 
+def test_the_daemon_file_is_said_to_have_two_writers_knightd_and_knight_tools_install():
+    """`knight tools install` logs `tool_installed` to knightd.jsonl from the command's
+    own process, so docs/events.md and this module's docstring say the file has two writers and which kind the command
+    writes there. The file keeps its name."""
+    assert eventlog.DAEMON_FILE == "knightd.jsonl"
+    # The command's one emit carries no engagement, so it lands in the daemon file.
+    tree = ast.parse((REPO / "src" / "knight" / "cli.py").read_text())
+    emits = [node for node in ast.walk(tree)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "emit"
+             and isinstance(node.func.value, ast.Name) and node.func.value.id == "eventlog"]
+    assert [(n.args[0].value, [k.arg for k in n.keywords]) for n in emits] == [("tool_installed", ["tool"])]
+    doc = (REPO / "docs" / "events.md").read_text()
+    for phrase in ("The file has two writers despite its name", "`knightd` logs its own events there",
+                   "`knight tools install` logs each `tool_installed` event there from its own process"):
+        assert phrase in doc, phrase
+    module = " ".join((eventlog.__doc__ or "").split())
+    for phrase in ("knightd.jsonl has two writers", "knightd logs its own events there",
+                   "`knight tools install` logs each `tool_installed` event there from the command's own process"):
+        assert phrase in module, phrase
+    assert "knightd's own (no engagement)" not in module
+
+
 @pytest.mark.parametrize("planted", ["events", "events/engagements", "events/engagements/eng-1",
                                      "events/knightd.jsonl", "events/engagements/eng-1/events.jsonl"])
 def test_a_link_planted_at_the_folder_or_file_is_never_followed(probe, tmp_path, planted, capsys):
