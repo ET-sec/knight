@@ -324,8 +324,9 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
 
 # The signals a tool can send the in-image wrapper that the Go runtime would crash it for.
 WRAPPER_FATAL_SIGNALS = ("SIGABRT", "SIGILL", "SIGTRAP", "SIGBUS", "SIGFPE", "SIGSEGV", "SIGSTKFLT", "SIGSYS")
-# Every signal the wrapper takes itself: SIGTERM, which it passes on, and the ones it takes and drops.
-WRAPPER_TAKEN_SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2", *WRAPPER_FATAL_SIGNALS)
+# Every signal the wrapper takes itself: SIGTERM, which it passes on, and the ones it takes and drops. SIGPIPE is one of
+# them so a write to a stdout or stderr whose reader has gone returns EPIPE.
+WRAPPER_TAKEN_SIGNALS = ("SIGTERM", "SIGPIPE", "SIGINT", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2", *WRAPPER_FATAL_SIGNALS)
 
 
 def test_the_in_image_wrapper_takes_every_signal_that_would_end_it_before_its_final_frame() -> None:

@@ -316,6 +316,85 @@ func TestAStreamTheWrapperCouldNotFinishWritingExits125(t *testing.T) {
 	}
 }
 
+// The same cut on the wrapper's real stdout, a pipe whose reader has gone, as when the shim or the attach side of the
+// container's stdout goes away. A write to a closed pipe on descriptor 1 or 2 raises SIGPIPE, and the Go runtime ends
+// a program that has not asked for SIGPIPE before the write returns, so the whole process is run: it exits 125 with
+// the line that names the cut stream when the reader closed before the run or partway through a stream larger than
+// the pipe holds.
+func TestAStdoutPipeWhoseReaderClosedExits125(t *testing.T) {
+	cases := []struct {
+		name   string
+		script string
+		read   int
+	}{
+		{"closed before the run", "echo hi", 0},
+		{"closed partway", "head -c 1048576 /dev/zero", len(frames.MagicV4)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			head := header("/bin/sh", []string{"-c", c.script}, time.Now().Add(time.Minute), "out", 2<<20)
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if c.read == 0 {
+				r.Close()
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperWrapper$")
+			cmd.Env = append(os.Environ(), helperEnv+"=1")
+			cmd.Stdin = beats(t, head)
+			var errs bytes.Buffer
+			cmd.Stdout, cmd.Stderr = w, &errs
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			w.Close()
+			if c.read > 0 {
+				first := make([]byte, c.read)
+				if _, err := io.ReadFull(r, first); err != nil || string(first) != frames.MagicV4 {
+					t.Fatalf("the stream starts % x (%v), want the version 4 magic", first, err)
+				}
+				r.Close()
+			}
+			err = cmd.Wait()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != statusRefused {
+				t.Fatalf("wrapper %v, stderr %q, want exit 125", err, errs.String())
+			}
+			if !strings.Contains(errs.String(), "frames not written") {
+				t.Fatalf("stderr %q does not name the cut stream", errs.String())
+			}
+		})
+	}
+}
+
+// A stderr whose reader has gone costs the wrapper only the lines it copies there: the tool's stderr is dropped, and
+// the run still writes its whole stream and exits with the tool's status.
+func TestAStderrPipeWhoseReaderClosedLeavesTheStreamWhole(t *testing.T) {
+	head := header("/bin/sh", []string{"-c", "echo warn >&2; echo out"}, time.Now().Add(time.Minute), "out", 1024)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperWrapper$")
+	cmd.Env = append(os.Environ(), helperEnv+"=1")
+	cmd.Stdin = beats(t, head)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, w
+	runErr := cmd.Run()
+	w.Close()
+	var got []frames.Member
+	end, err := frames.Read(&out, map[string]uint64{"out": 1024}, func(m frames.Member) error {
+		got = append(got, m)
+		return nil
+	})
+	if runErr != nil || err != nil || end.Status != 0 || len(got) != 1 || string(got[0].Data) != "out\n" {
+		t.Fatalf("wrapper %v, frames %v, status %d, members %v, want exit 0 and the member out", runErr, err, end.Status, got)
+	}
+}
+
 func TestAWrongInputHashIsRefusedBeforeTheToolStarts(t *testing.T) {
 	prepared(t, nil)
 	ran := filepath.Join(t.TempDir(), "ran")
@@ -491,7 +570,9 @@ func TestTheWindowAndTheSignalListsAreTheDocumentedOnes(t *testing.T) {
 	if !reflect.DeepEqual(forwarded, []os.Signal{syscall.SIGTERM}) {
 		t.Errorf("forwarded %v, want SIGTERM only", forwarded)
 	}
-	var want []os.Signal
+	// SIGPIPE comes first: it is taken so a write to a pipe whose reader has gone returns EPIPE, and a SIGPIPE the tool
+	// sends with kill never ended a Go program, so it is not one of toolSignals.
+	want := []os.Signal{syscall.SIGPIPE}
 	for _, s := range toolSignals {
 		want = append(want, s)
 	}

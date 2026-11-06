@@ -60,13 +60,17 @@ var forwarded = []os.Signal{syscall.SIGTERM}
 // SIGSTKFLT (stackFault) would crash it with exit 2 and a stack dump; either way with no final frame, even as process
 // 1. SIGUSR1 and SIGUSR2 are dropped with them. With SIGTERM in forwarded, these are every signal the runtime ends a
 // program for when another process sends it with kill or tgkill.
+// SIGPIPE is taken for another reason. A write to stdout or stderr, descriptors 1 and 2, that fails with EPIPE because
+// the pipe's reader has gone makes the runtime end a program that has not asked for SIGPIPE before the write returns;
+// as process 1 the wrapper would exit 2 with a cut stream, which the harness reads as the tool's own exit. Asked for,
+// the write returns EPIPE, so a cut stdout reaches the 125 after frames.WriteRun and a lost stderr only drops lines.
 // They are caught on a channel that is drained, since an ignored signal would stay ignored in the tool after exec.
 // Only a signal another process sent reaches the channel: a fault in the wrapper's own code still crashes it. So does
 // SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS or SIGSTKFLT when the tool queues it with sigqueue, since the
 // runtime reads its code, SI_QUEUE, as a fault (LIMITATIONS.md, Known gaps).
-var absorbed = append([]os.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2,
-	syscall.SIGABRT, syscall.SIGILL, syscall.SIGTRAP, syscall.SIGBUS, syscall.SIGFPE, syscall.SIGSEGV, syscall.SIGSYS},
-	stackFault...)
+var absorbed = append([]os.Signal{syscall.SIGPIPE, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1,
+	syscall.SIGUSR2, syscall.SIGABRT, syscall.SIGILL, syscall.SIGTRAP, syscall.SIGBUS, syscall.SIGFPE, syscall.SIGSEGV,
+	syscall.SIGSYS}, stackFault...)
 
 func main() {
 	os.Exit(serve())
@@ -159,8 +163,9 @@ func run(in io.Reader, out, errs io.Writer, term <-chan os.Signal, window time.D
 		}
 	}
 	if err := frames.WriteRun(out, declared, bodies, res.Status, kill); err != nil {
-		// A stream cut partway, by a failed or short write to stdout, is the wrapper's failure: the run exits 125, so the
-		// harness classes it as Docker's and never as a tool whose output broke its manifest.
+		// A stream cut partway, by a failed or short write to stdout, EPIPE included since SIGPIPE is in absorbed, is the
+		// wrapper's failure: the run exits 125, so the harness classes it as Docker's and never as a tool whose output
+		// broke its manifest.
 		fmt.Fprintf(errs, "knight-wrapper: frames not written: %v\n", err)
 		return statusRefused
 	}
