@@ -455,8 +455,8 @@ def test_a_verification_row_with_an_unknown_kind_fails(tmp_path, monkeypatch):
 
 # --- A key reaches a tool through its broker or once on its standard input ------------
 # The rule: "Never environment, files in the container, argv or image config." Each test below failed before the fix:
-# check_repo had no check_key_delivery, let a profile handed a key add a capability, and let SETUID and
-# SETGID through wherever the catalog allowed them.
+# check_repo had no check_key_delivery, let a profile handed a key add a capability, and let `SETUID` and
+# `SETGID` through wherever the catalog allowed them.
 
 KEY_RULE = "a key reaches a tool only through its broker or once on its standard input (GA-297)"
 
@@ -517,7 +517,7 @@ REFUSED_DELIVERY = {
 
 def test_the_real_tree_delivers_no_key_another_way(check):
     assert _key_errors(check) == []
-    # The image ENV the tracked Dockerfiles set name no key, the Go build's GOFLAGS among them.
+    # The image ENV the tracked Dockerfiles set name no key, the Go build's `GOFLAGS` among them.
     _dockerfile(check, "FROM scratch\nENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp\nENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off\n")
     assert _key_errors(check) == []
 
@@ -532,7 +532,7 @@ def test_check_repo_refuses_every_other_key_delivery(check, case):
 
 @pytest.mark.parametrize("delivery", ["broker", "stdin"])
 def test_check_repo_refuses_a_capability_on_a_profile_handed_a_key(check, delivery):
-    # A capability such as SETUID would let the tool become the broker's user, so a profile handed a key adds none,
+    # A capability such as `SETUID` would let the tool become the broker's user, so a profile handed a key adds none,
     # even one its catalog entry allows; the same capability on a profile handed none passes.
     allow = lambda t: t[name].update(capabilities_allowed=["CHOWN"])  # noqa: E731
     name, rel = ("censys", CENSYS) if delivery == "broker" else ("rdap", "profiles/osint/rdap.yaml")

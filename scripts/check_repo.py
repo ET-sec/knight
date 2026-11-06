@@ -164,8 +164,8 @@ GRANDFATHER_CEILING = frozenset({"playwright", "garak", "pyrit", "mcp-scan", "jw
 
 # Capabilities no profile may add and no tool may be allowed (decision 0007): the raw scan and sensor runners that
 # would need them come in M6, and validation in the harness and the gate check land in slice 3.3. The guard's own
-# NET_ADMIN and NET_RAW (src/knight/guard.py) are outside this rule. SETUID and SETGID would let a tool change its user,
-# and so become the credential broker's, whose sockets alone a brokered call's guard lets out (GA-297).
+# `NET_ADMIN` and `NET_RAW` (src/knight/guard.py) are outside this rule. `SETUID` and `SETGID` would let a tool
+# change its user, and so become the credential broker's, whose sockets alone a brokered call's guard lets out (GA-297).
 NEVER_CAPS = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SETUID", "SETGID"})
 # A key reaches a tool only through its broker or once on its standard input. The owner's rule is "Never
 # environment, files in the container, argv or image config", so no profile or catalog key may name one of these, no
@@ -409,8 +409,8 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
 
 def check_profiles(errors: list[str]) -> None:
     """Every tracked profile file is for a catalog tool in one of its lanes and adds only the capabilities the
-    catalog allows that tool, never NET_ADMIN, NET_RAW, SYS_ADMIN, SETUID, SETGID or ALL, and a profile whose tool is
-    handed a key, by a broker map or `credential_delivery`, adds none at all.
+    catalog allows that tool, never `NET_ADMIN`, `NET_RAW`, `SYS_ADMIN`, `SETUID`, `SETGID` or `ALL`, and a profile
+    whose tool is handed a key, by a broker map or `credential_delivery`, adds none at all.
 
     The harness passes each name in a profile's capabilities to Docker as its own --cap-add (src/knight/container.py),
     and Docker upper-cases it and adds CAP_, so every spelling is read the way Docker reads it.
@@ -494,7 +494,7 @@ def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> Non
             words = inst.split()
             if len(words) < 2 or words[0].upper() != "ENV":
                 continue
-            # ENV NAME=value ... sets each pair; the older ENV NAME value sets one name to the rest of the line.
+            # `ENV NAME=value ...` sets each pair; the older `ENV NAME value` sets one name to the rest of the line.
             names = [w.split("=", 1)[0] for w in words[1:] if "=" in w] if "=" in words[1] else [words[1]]
             for var in names:
                 if _names_key(var):

@@ -38,6 +38,13 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Langfuse | An open source dashboard for model calls, prompts and costs |
 | CVE / CVSS / EPSS / KEV | Common Vulnerabilities and Exposures, a published vulnerability id / Common Vulnerability Scoring System, its severity score / Exploit Prediction Scoring System, the probability that exploitation of it is observed in the wild in the next 30 days / Known Exploited Vulnerabilities, the list kept by the Cybersecurity and Infrastructure Security Agency (CISA) |
 | ATT&CK / ATLAS | MITRE's catalogs of attacker techniques, for information technology (IT) systems and for artificial intelligence (AI) systems |
+| MITRE | The MITRE Corporation, the United States not-for-profit that keeps the ATT&CK and ATLAS catalogs. Its name is not expanded |
+| CBEST | The Bank of England's framework for intelligence-led red team tests of financial firms in the United Kingdom. Its name is not expanded |
+| WHOIS | The older protocol, and its records, that say who registered a domain name or an address block. The name reads "who is" |
+| RDAP | Registration Data Access Protocol, the structured successor to WHOIS for the same registration records |
+| ASN | Autonomous system number, the number that names one network operator's routing domain on the internet |
+| ISP | Internet service provider |
+| SYN | The first packet of a Transmission Control Protocol (TCP) connection, the one that asks to open it |
 | PTES | Penetration Testing Execution Standard |
 | SIEM | Security information and event management, the defender's central log and alert system |
 | REA | An open source reverse engineering toolkit used by Knight's `re` lane |

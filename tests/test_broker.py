@@ -727,7 +727,7 @@ REFUSED_IDS = [
 
 
 def escaped(key: bytes, case: str, every: bool = False) -> bytes:
-    """`key` percent-encoded, each byte outside the unreserved set (every byte with `every`) as %XX, its hex digits
+    """`key` percent-encoded, each byte outside the unreserved set (every byte with `every`) as `%XX`, its hex digits
     upper case, lower case, or alternating from upper ("mixed")."""
     out = bytearray()
     n = 0

@@ -1572,7 +1572,7 @@ def test_an_unbound_guard_start_and_drop_write_no_file(fake, monkeypatch):
 
 # --- A brokered call's guard lets only the broker's user out to the destination ------
 # The guard opened the destination address on port 443 to the whole network namespace, which the tool and the broker
-# share, so the tool could reach the API host itself. Given --owner, the OUTPUT accept to the address takes only
+# share, so the tool could reach the API host itself. Given --owner, the `OUTPUT` accept to the address takes only
 # packets of that user's sockets; without it every rule is as it was. Each test below failed before the change.
 
 OWNER = "65533"
@@ -1717,7 +1717,7 @@ def _rules(tmp_path: Path, *args: str, clock: list[int] | None = None) -> list[s
 @pytest.mark.parametrize("family", list(BROKERED))
 @pytest.mark.parametrize("until", [(), ("--until", "1000")], ids=["no-until", "until"])
 def test_a_brokered_guard_lets_only_the_brokers_user_out(tmp_path, family, until):
-    # The one rule that lets a packet out to the address takes only the broker's user; every other accept on OUTPUT is
+    # The one rule that lets a packet out to the address takes only the broker's user; every other accept on `OUTPUT` is
     # loopback or, for IPv6, Neighbor Discovery at hop limit 255, which names no address. So the tool, which runs as
     # another user in the same namespace, reaches nothing but loopback, and the broker still dials the address on 443.
     address, port = BROKERED[family]
@@ -1728,7 +1728,7 @@ def test_a_brokered_guard_lets_only_the_brokers_user_out(tmp_path, family, until
     assert {r for r in out if address not in r} <= {
         "iptables -A OUTPUT -o lo -j ACCEPT", "ip6tables -A OUTPUT -o lo -j ACCEPT", *[r for r in NDP if " OUTPUT " in r],
     }
-    # The owner match is on that rule alone: an INPUT rule cannot match a socket's owner, and none is asked to.
+    # The owner match is on that rule alone: an `INPUT` rule cannot match a socket's owner, and none is asked to.
     assert [r for r in rules if "--uid-owner" in r] == [f"{t} -A OUTPUT -d {address} -p tcp --dport {port} {OWNER_MATCH} -j ACCEPT"]
 
 
@@ -1741,7 +1741,7 @@ def test_a_guard_without_owner_writes_the_same_rules_as_before(tmp_path, mode):
     assert "\n".join(_rules(tmp_path, *args, "--until", "1000", clock=[1000])) + "\n" == BEFORE[mode]
     if not mode.endswith("-port"):
         return
-    # And the guard given --owner writes the same rules but for the one OUTPUT accept to the address, which gains the
+    # And the guard given --owner writes the same rules but for the one `OUTPUT` accept to the address, which gains the
     # owner match before its target, so nothing else a brokered call's guard sets moved.
     address, port = args
     accept = f"-A OUTPUT -d {address} -p tcp --dport {port} -j ACCEPT"

@@ -733,7 +733,7 @@ def test_a_stdin_delivery_profile_is_fully_checked(changes, message):
 
 @pytest.mark.parametrize("delivery", ["broker", "stdin"])
 def test_a_capability_is_refused_on_a_profile_handed_a_key(delivery):
-    # A capability such as SETUID would let the tool become the broker's user, or keep the key past its one read, so
+    # A capability such as `SETUID` would let the tool become the broker's user, or keep the key past its one read, so
     # a profile whose tool is handed a key, by a broker or on standard input, adds none. An empty list loads.
     base = _brokered(BROKER_MAP) if delivery == "broker" else _stdin()
     profile.validate({**base, "capabilities": []}, "osint", "rdap")

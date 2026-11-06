@@ -100,7 +100,7 @@ REQUEST_LINE = re.compile(rb"([A-Z]+) ([\x21-\x7e]+) HTTP/1\.[01]")
 HEADER_LINE = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(.*?)[ \t]*")
 # The value of each hex digit a percent escape may hold, upper or lower case.
 HEX_VALUE = {c: int(chr(c), 16) for c in b"0123456789ABCDEFabcdef"}
-# The bytes the query form writes as they are; every other byte of the key goes as %XX with upper-case hex digits.
+# The bytes the query form writes as they are; every other byte of the key goes as `%XX` with upper-case hex digits.
 UNRESERVED = frozenset(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 )
@@ -186,7 +186,7 @@ def _host(text: str) -> str:
 
 def _carries_key(text: str) -> bool:
     """Whether the query of `text` holds a parameter named `key` in any case, its name read as a server reads it: split
-    on `&` and `;`, `+` as a space, each %XX escape decoded once, and the space around it dropped. The broker appends
+    on `&` and `;`, `+` as a space, each `%XX` escape decoded once, and the space around it dropped. The broker appends
     that parameter itself in the query form, so a listed path that held one could send a second key beside it."""
     _, mark, query = text.partition("?")
     if not mark:
@@ -332,7 +332,7 @@ def withhold(body: bytearray, form: bytes | bytearray) -> bytearray:
 
 
 def escaped_spans(body: bytearray, key: bytearray) -> list[tuple[int, int]]:
-    """The spans of `body` that percent-decode to the key. Every %XX escape, its hex digits in either case, reads as
+    """The spans of `body` that percent-decode to the key. Every `%XX` escape, its hex digits in either case, reads as
     its byte, so the key is found whichever of its bytes the encoder escaped (Python's quote keeps a slash, for one)
     and in whatever case it wrote the digits, upper, lower or mixed. One pass finds the escapes and writes the decoded
     copy, one search finds the key in it, and each span found maps back to the body through the number of escapes

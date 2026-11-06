@@ -124,7 +124,7 @@ class BrokerError(Exception):
 
 def _carries_key(path: str) -> bool:
     """Whether the query of `path` holds a parameter named `key` in any case, read as broker/serve.py reads it: split on
-    `&` and `;`, `+` as a space, each %XX escape decoded once, and the space around it dropped."""
+    `&` and `;`, `+` as a space, each `%XX` escape decoded once, and the space around it dropped."""
     _, mark, query = path.partition("?")
     if not mark:
         return False

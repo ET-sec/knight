@@ -115,7 +115,7 @@ BROKER_SUBJECT_SLOT = "{subject}"
 # The one other way a tool may take its key, for a tool that speaks no HTTP: once, on its standard input, in
 # the frame the broker takes (container.key_feed). A profile naming it must promise that its tool reads the key once
 # and zeroes it, and may name no broker and no `output`, since the wrapper reads a wrapped tool's standard input as its
-# control stream. A profile whose tool is handed a key either way adds no capability: SETUID or SETGID would let the
+# control stream. A profile whose tool is handed a key either way adds no capability: `SETUID` or `SETGID` would let the
 # tool become the broker's user, whose sockets alone its guard lets out.
 CREDENTIAL_DELIVERIES = ("stdin",)
 
@@ -481,7 +481,7 @@ def _validate_family_args(family_args: Any, forbidden: set[str]) -> None:
 
 def _carries_key(path: str) -> bool:
     """broker._carries_key, written again: whether the query of `path` holds a parameter named `key` in any case, split
-    on `&` and `;`, `+` read as a space, each %XX escape decoded once, and the space around it dropped."""
+    on `&` and `;`, `+` read as a space, each `%XX` escape decoded once, and the space around it dropped."""
     _, mark, query = path.partition("?")
     if not mark:
         return False
