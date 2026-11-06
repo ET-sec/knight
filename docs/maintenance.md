@@ -83,6 +83,7 @@ A slice pull request adds its own entry to `merged_slices` at the top of `facts.
 | `call_budget_seconds` | 180 | `src/knight/commit.py` `CALL_BUDGET_SECONDS` |
 | `tool_grace_seconds` | 30 | `src/knight/commit.py` `TOOL_GRACE_SECONDS` |
 | `guard_margin_seconds` | 120 | `src/knight/commit.py` `GUARD_GRACE_SECONDS` |
+| `broker_port` | 9480 | `broker/serve.py` `PORT` |
 | `release_margin_minutes` | five | `src/knight/reconcile.py` `RELEASE_MARGIN_SECONDS` |
 | `queue_cap_default` | 1000 | `src/knight/admission.py` `QUEUE_CAP` |
 | `queue_cap_max` | 10000 | `src/knight/admission.py` `QUEUE_CAP_MAX` |

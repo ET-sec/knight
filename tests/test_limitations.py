@@ -1827,3 +1827,121 @@ def test_known_gaps_says_nothing_logs_a_settings_change_yet() -> None:
     emitting = [p.name for p in (ROOT / "src" / "knight").rglob("*.py")
                 if re.search(r"""emit\(\s*["']settings_changed""", p.read_text())]
     assert emitting == []
+
+
+def test_limitations_says_what_sealed_tool_keys_leave_open() -> None:
+    """A source's API key is sealed under a key derived under the writer card's `tool-key`
+    label, in the engagement's `toolkeys/` folder, and a call's broker holds it in memory. The Known gaps rows say who
+    can open a stored key, what the broker's memory and the Docker daemon carry for a call, and that a Censys 422 is
+    the operator's account setup; docs/tools/osint.md says how a key is kept and which token is the narrowest, and no
+    page still says the fetcher sends no key for every source or that Censys is later work."""
+    from knight import failure, osint, records
+
+    assert records.TOOL_KEY == "tool-key" and records.TOOL_KEY in records.KEY_LABELS
+    assert records.toolkeys_dir("acme").is_relative_to(records.engagements_dir())
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "A tool key opens for whoever can read the writer card")
+    for phrase in ("`keys/writer.json`", "`tool-key`", "`toolkeys/<source>.key`", "same user",
+                   "queued call documents", "Close shreds the card", "`knight osint key remove`"):
+        assert phrase in effect, phrase
+    assert "ES9" in closed and "owner question 2" in closed, closed
+    gap, effect, closed = _row_with(rows, "A brokered key sits in the broker's memory for the call")
+    for phrase in ("`--ulimit core=0`", "`PR_SET_DUMPABLE`", "`--memory-swap`", "zeroes", "Python",
+                   "attach stream", "rootless Docker", "`dockerd`", "`containerd`", "shim",
+                   "three of that user's processes", "decision 0033 item 10", "Time Machine",
+                   "no new exclusion"):
+        assert phrase in effect, phrase
+    gap, effect, closed = _row_with(rows, "A Censys 422 Missing Organization ID is the operator's setup, never the target's")
+    for phrase in ("`X-Organization-ID`", "`organization_id`", "Free account", "class `operator`", "`SETUP_STATUSES`",
+                   "never counts it", "not stopped"):
+        assert phrase in effect, phrase
+    assert "owner question 4" in closed, closed
+    assert "422 Missing Organization ID" in osint.SETUP_STATUSES["censys"][422]
+    assert failure.OPERATOR == "operator"
+    # A refusal is the one status a run credential can count, so this holds only because the class is uncounted.
+    assert not failure.counted({"status": "refused", "failure_class": failure.OPERATOR})
+    tools = (ROOT / "docs" / "tools" / "osint.md").read_text()
+    for phrase in ("### censys", "`knight osint key add`", "`knight osint key list`", "`knight osint key remove`",
+                   "`--key-fd`", "personal access token (PAT)", "Free account", "API Access role"):
+        assert phrase in tools, phrase
+    osint_doc = (ROOT / "docs" / "osint.md").read_text()
+    built = osint_doc.split("## 12. Slice 1 as built", 1)[1]
+    assert "- **Keys.**" in built
+    assert "sends no User-Agent, cookie or key" not in osint_doc
+    assert "`profiles/osint/censys.yaml`" in osint_doc and "censys.lookup.yaml" not in osint_doc
+    for page in (tools, osint_doc, (ROOT / "docs" / "roadmap.md").read_text()):
+        assert "Shodan and Censys with the operator's own key" not in page
+    threat = (ROOT / "docs" / "threat-model.md").read_text().splitlines()
+    model = next(i for i, line in enumerate(threat) if line.startswith("| Model credentials |"))
+    assert threat[model + 1].startswith("| Tool API keys |"), threat[model + 1]
+
+
+def test_limitations_says_what_the_broker_leaves_open() -> None:
+    """The broker adds the key and forwards exact GET paths with a bearer header, and the guard
+    still lets the tool itself out to the destination. The Known gaps rows say so, say the broker's counts are its own
+    word, and say a run error marks the broker's report lost; each names the pull request 2 commit that closes it.
+    Nothing claims Shodan, a key budget across calls or broker-only egress as built."""
+    from knight import osint, profile
+
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "The tool can reach the API host itself, without the key")
+    for phrase in ("network namespace", "port 443", "destination address", "without the key"):
+        assert phrase in effect, phrase
+    assert "GA-297 pull request 2 commit 1" in closed, closed
+    gap, effect, closed = _row_with(rows, "The broker's counts are its own word")
+    for phrase in ("`broker_requests`", "`broker_refused`", "undercount", "`max_requests`", "guard"):
+        assert phrase in effect, phrase
+    assert profile.BROKER_MAX_REQUESTS == 32
+    gap, effect, closed = _row_with(rows, "The broker forwards GET with a bearer header only")
+    for phrase in ("`GET`", "`Authorization: Bearer`", "query parameter", "standard input", "Shodan"):
+        assert phrase in effect, phrase
+    assert "GA-297 pull request 2 commits 3 and 4" in closed, closed
+    assert profile.BROKER_METHODS == ("GET",)
+    assert profile.BROKER_CREDENTIALS == ({"header": "Authorization", "scheme": "Bearer"},)
+    gap, effect, closed = _row_with(rows, "A brokered fetch that ends in a run error marks its broker report lost")
+    for phrase in ("`broker_report`", "`lost`", "null", "`key_id`"):
+        assert phrase in effect, phrase
+    assert "GA-297 pull request 2 commit 2" in closed and "`exc.broker`" in closed, closed
+    assert osint.BROKER_REPORT_LOST == "lost"
+    assert osint.broker_counts(None, lost=True) == {"broker_report": "lost", "broker_requests": None, "broker_refused": None}
+    assert not (ROOT / "profiles" / "osint" / "shodan.yaml").exists()
+    pages = [(ROOT / name).read_text() for name in ("LIMITATIONS.md", "docs/osint.md", "docs/tools/osint.md",
+                                                     "docs/threat-model.md", "docs/decisions/0043-credential-broker.md")]
+    for claim in ("`key_budget_spent`", "the tool reaches nothing but loopback", "only the broker can reach",
+                  "Shodan lookups run", "shodan host lookups run"):
+        for page in pages:
+            assert claim not in page, claim
+
+
+def test_decision_0018_and_0022_note_ga_297() -> None:
+    """Decision 0043 records where the broker runs and the alternatives owner question 1 named,
+    decisions 0018 and 0022 each carry a dated note of 2026-11-06 (owner decision 6 built for Censys; the `tool-key`
+    label and the `toolkeys/` folder), and the index lists 0043 and names both notes."""
+    decisions = ROOT / "docs" / "decisions"
+    notes = (decisions / "0018-osint-lane.md").read_text().split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-06:")]
+    for phrase in ("owner decision 6", "`censys`", "`knight osint key add`", "broker", "Shodan", "decision 0043"):
+        assert phrase in note, phrase
+    notes = (decisions / "0022-evidence-sealed-per-engagement.md").read_text().split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-06:")]
+    for phrase in ("`tool-key`", "`KEY_LABELS`", "`toolkeys/<source>.key`", "key id", "Close removes", "decision 0043"):
+        assert phrase in note, phrase
+    adr = (decisions / "0043-credential-broker.md").read_text()
+    assert adr.startswith("# 0043: ")
+    assert "\nStatus: proposed, 2026-11-06." in adr
+    for section in ("## Context", "## Decision", "## Alternatives considered", "## Consequences"):
+        assert f"\n{section}\n" in adr, section
+    decision = adr.split("## Decision", 1)[1].split("## Alternatives considered", 1)[0]
+    for phrase in ("`--network container:<guard>`", "standard input", "live channel", "`http://127.0.0.1:9480`",
+                   "byte for byte", "`broker_requests`", "`broker_refused`", "`tool-key`"):
+        assert phrase in decision, phrase
+    alternatives = adr.split("## Alternatives considered", 1)[1].split("## Consequences", 1)[0]
+    for phrase in ("Inside the guard container", "In the Knight process", "`NET_ADMIN`", "rootless Docker"):
+        assert phrase in alternatives, phrase
+    for answer in ("Owner answer 1", "Owner answer 2", "Owner answer 3", "Owner answer 4"):
+        assert answer in adr, answer
+    index = (decisions / "README.md").read_text()
+    assert "| [0043](0043-credential-broker.md) |" in index
+    for number in ("0018", "0022"):
+        row = next(line for line in index.splitlines() if line.startswith(f"| [{number}]("))
+        assert "2026-11-06 for GA-297 pull request 1" in row, row

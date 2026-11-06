@@ -261,6 +261,12 @@ facts:
       - '\b(\d+) seconds after (?:the|its) (?:hard )?deadline'
       - '\b(\d+) seconds after the latest'
       - '`--until` (\d+) seconds after'
+  broker_port:
+    # The loopback port a brokered call's credential broker listens on, in the call's guard network namespace (GA-297).
+    source: {python: broker/serve.py, name: PORT}
+    untagged:
+      - 'broker listens on (?:loopback )?port (\d+)'
+      - 'broker[^.|]{0,40}127\.0\.0\.1:(\d+)'
   release_margin_minutes:
     # How long after a call's hard deadline reconcile may release a slot no daemon confirmed (switched off).
     source: {python: src/knight/reconcile.py, name: RELEASE_MARGIN_SECONDS, divide_by: 60}
