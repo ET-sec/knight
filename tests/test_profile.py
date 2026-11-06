@@ -587,6 +587,7 @@ REFUSED_MAPS = {
     "a-query-key-in-another-lane": ("scout", _with(credential={"query": "key"}), r"^broker is a map for the osint lane only, and this profile is in the scout lane$"),
     "a-path-with-a-key-parameter": ("osint", _with(paths=["/v1/host/{subject}?minify=true&key=x"]), r"^broker path 1 may carry no key query parameter, since the broker adds the key itself$"),
     "a-path-with-an-escaped-key-parameter": ("osint", _with(paths=["/v1/host/{subject}?K%65Y=x"]), r"^broker path 1 may carry no key query parameter"),
+    "a-path-with-a-spaced-key-parameter": ("osint", _with(paths=["/v1/host/{subject}?minify=true&key+=x"]), r"^broker path 1 may carry no key query parameter"),
     "a-credential-with-more": ("osint", _with(credential={"header": "Authorization", "scheme": "Bearer", "env": "KEY"}), r"^broker credential must be"),
     "a-credential-as-text": ("osint", _with(credential="Bearer"), r"^broker credential must be"),
     "a-range-subject": ("osint", _with(subject="range"), r"^broker subject 'range' must be address or name$"),

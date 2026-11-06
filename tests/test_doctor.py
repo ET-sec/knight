@@ -16,7 +16,8 @@ import sealed
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 from opabin import needs_opa
 
-from knight import approval, audit, authorize, cli, doctor, gate, keystore, lab, migrate, opa, records
+from knight import approval, audit, authorize, cli, close, doctor, gate, keystore, lab, migrate, opa, records
+from test_osint import CENSYS_SOURCES, aged_key, box, brokers, censys_lookup, signed, verified  # noqa: F401 - fixtures
 
 
 def proc(stdout="", returncode=0):
@@ -1301,19 +1302,40 @@ def test_the_broker_keys_row_names_a_source_whose_brokers_refused_or_lost_a_repo
     assert f"the broker report of 1 lookup of source censys in engagement {BROKER_ENGAGEMENT} was lost" in row.detail, row
 
 
+@needs_opa
 @pytest.mark.parametrize(("days", "max_days", "status", "words"), [
     (59, None, "ok", None), (60, None, "warn", "60 days old"), (89, None, "warn", "refused from 90 days"),
     (90, None, "warn", "past its max age of 90 days"), (19, 30, "ok", None), (20, 30, "warn", "refused from 30 days"),
     (30, 30, "warn", "past its max age of 30 days"),
 ])
-def test_the_broker_keys_row_warns_of_a_key_60_days_old_or_two_thirds_of_its_max(home, monkeypatch, days, max_days, status, words):
+def test_the_broker_keys_row_warns_of_a_key_60_days_old_or_two_thirds_of_its_max(signed, box, brokers, monkeypatch, days, max_days, status, words):
     # The age runs from the chain's tool_key entry, as the lookup's refusal reads it. The max is the one the key's last
-    # brokered start was held to (its key_max_age_days), or 90 days when no start names one; the warning comes at 60
-    # days, or two thirds of a lower max.
-    key_added(monkeypatch, days=days)
+    # brokered lookup was held to: the key_max_age_days of its start, or of its key_too_old refusal when the lookup was
+    # refused before any start, and 90 days when neither names one. The warning
+    # comes at 60 days, or two thirds of a lower max. The key and the lookup are written by osint.add_key and a real
+    # censys lookup, so doctor reads the entries Knight writes (the start was written by hand).
+    doc = verified(signed, sources=CENSYS_SOURCES, **({} if max_days is None else {"key_max_age_days": max_days}))
+    key_id = aged_key(monkeypatch, doc, days)
     if max_days is not None:
-        audit.append(BROKER_ENGAGEMENT, "call_started", {"call_id": BROKER_CALL, "lane": "osint", "tool": "censys", "key_id": BROKER_KEY_ID, "key_max_age_days": max_days})
+        result = censys_lookup(box, doc)
+        assert result.status == ("refused" if days >= max_days else "done"), result.reasons
     row = doctor.broker_keys()
     assert row.status == status, row
     if words is not None:
-        assert words in row.detail and BROKER_KEY_ID in row.detail and "knight osint key add" in row.detail, row
+        assert words in row.detail and key_id in row.detail and "knight osint key add" in row.detail, row
+
+
+def test_the_broker_keys_row_skips_a_closed_engagement(signed, idle_daemons, monkeypatch):
+    # Close destroyed the engagement's keys with the rest of its store and it takes no new one, so a key that was due
+    # for replacing is never named once the engagement is closed (it was).
+    path, public = signed
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    aged_key(monkeypatch, doc, 89)
+    row = doctor.broker_keys()
+    assert row.status == doctor.WARN and "lab-001" in row.detail, row
+    sealed.key("lab-001", doc)
+    audit.halt("lab-001", "the test is over", "operator")
+    close.close("lab-001", doc["operator"], path.parent / "op.key", public, verified_scope=doc)
+    assert audit.closed_entry(audit.entries("lab-001")) is not None
+    row = doctor.broker_keys()
+    assert row.status == doctor.OK and "lab-001" not in row.detail, row

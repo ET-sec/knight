@@ -68,8 +68,9 @@ LOOPBACK = "127.0.0.1"
 BACKLOG = 8
 UPSTREAM_PORT = 443
 KEY_MIN, KEY_MAX = 16, 4096  # knight.records TOOL_KEY_MIN and TOOL_KEY_MAX
-# knight.records TOOL_KEY_REFUSED: the bytes a JSON encoder writes escaped, which check_key refuses in a key.
-KEY_REFUSED = b'"&<>\\'
+# knight.records TOOL_KEY_REFUSED: the bytes a JSON or HTML encoder writes escaped, and the brackets of WITHHELD, so no
+# key can straddle a marker the scrub wrote. check_key refuses each in a key.
+KEY_REFUSED = b"\"&'+<>[\\]"
 HEAD_MAX = 16 * 1024  # bytes of a request line and its headers
 READ_SECONDS = 10.0  # for a request's head to arrive
 UPSTREAM_SECONDS = 30.0  # one socket operation upstream
@@ -430,7 +431,8 @@ def base64_cores(key: bytearray) -> list[bytearray]:
 def scrub(body: bytearray, key: bytearray) -> bytearray:
     """`body` with the key replaced by WITHHELD wherever it is written raw, percent-encoded (`unescaped`) or in base64
     (`base64_cores`). A key check_key takes is its own JSON string as Python's json and Go's encoding/json write it,
-    so the raw search covers a JSON reply as well.
+    and its own HTML text as Python's html.escape and Go's html/template write it, so the raw search covers a JSON
+    or HTML reply as well; and it holds no bracket, so a second scrub finds nothing the first left.
 
     The cost is linear in the reply. For a body of n bytes, the raw form and each of the at most six base64 cores take
     one search and at most one replace, each a pass over the body in C, and CPython's search falls back to the Two-Way

@@ -3757,7 +3757,7 @@ def test_a_sched_unwritten_hold_is_logged_by_the_batch_thread_and_before_run_end
 
 # A censys API key: printable ASCII that records.check_key takes, and a word no other byte Knight writes holds, as
 # tests/test_osint.py KEY_CANARY is, so finding it anywhere but the broker's standard input is a leak.
-KEY_CANARY = b"KNIGHTPUMPCANARY+2f9a/c41e=7db05"
+KEY_CANARY = b"KNIGHTPUMPCANARY*2f9a/c41e=7db05"
 CENSYS_ADDRESS = "198.51.100.7"
 OSINT_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "osint"
 

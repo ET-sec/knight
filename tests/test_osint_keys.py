@@ -11,6 +11,7 @@ pins that); the other tests stand a broker map in for crtsh through `osint.broke
 
 from __future__ import annotations
 
+import contextlib
 import getpass
 import io
 import os
@@ -439,6 +440,67 @@ def test_key_add_replaces_and_names_the_replaced_key_id(signed, brokered, capsys
     assert_nowhere(SECOND, out, err, audit.chain_path(ENGAGEMENT).read_text())
 
 
+# --- a re-added identical key ------------------------
+# Each test below failed before its fix: adding the live key again wrote a second `added` entry, which restarted the
+# key's age clock and opened a fresh request budget for the same token.
+
+
+def test_key_add_of_the_live_key_again_is_refused_and_writes_nothing(
+    signed, brokered, monkeypatch, capsys
+):
+    _, _, verified, _ = signed
+    first = osint.add_key(ENGAGEMENT, SOURCE, bytearray(CANARY), verified)
+    chain, stored = (
+        audit.chain_path(ENGAGEMENT).read_bytes(),
+        key_file().read_bytes(),
+    )
+    with pytest.raises(osint.OsintError) as refused:
+        osint.add_key(ENGAGEMENT, SOURCE, bytearray(CANARY), verified)
+    message = str(refused.value)
+    assert repr(ENGAGEMENT) in message and repr(SOURCE) in message
+    assert first in message and "already" in message
+    monkeypatch.setattr(sys, "stdin", _Stdin(tty=False))
+    assert cli.main(add_argv(signed, "--key-fd", str(descriptor(CANARY)))) == 2
+    out, err = capsys.readouterr()
+    assert first in err and out == ""
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == chain
+    assert key_file().read_bytes() == stored
+    assert [e["key_id"] for e in key_entries()] == [first]
+    assert_nowhere(CANARY, message, out, err)
+    # A different token is a new key, and is taken as a replacement.
+    second = osint.add_key(ENGAGEMENT, SOURCE, bytearray(SECOND), verified)
+    assert second != first and osint.stored_keys(ENGAGEMENT) == {SOURCE: second}
+
+
+def test_key_add_compares_the_live_key_in_constant_time_and_zeroes_its_copy(
+    signed, brokered, monkeypatch
+):
+    _, _, verified, _ = signed
+    osint.add_key(ENGAGEMENT, SOURCE, bytearray(CANARY), verified)
+    opened, compared = [], []
+    real_open, real_compare = records.open_tool_key, osint.hmac.compare_digest
+
+    def open_tool_key(engagement, source):
+        key_id, key = real_open(engagement, source)
+        opened.append(key)
+        return key_id, key
+
+    def compare_digest(a, b):
+        compared.append((bytes(a), bytes(b)))
+        return real_compare(a, b)
+
+    monkeypatch.setattr(records, "open_tool_key", open_tool_key)
+    monkeypatch.setattr(osint.hmac, "compare_digest", compare_digest)
+    for given in (CANARY, SECOND):
+        with contextlib.suppress(osint.OsintError):
+            osint.add_key(ENGAGEMENT, SOURCE, bytearray(given), verified)
+    # Each add opened the live key once, compared it with the given one through compare_digest, and left the opened
+    # copy all zeroes, the refused add and the taken one alike.
+    assert compared == [(CANARY, CANARY), (CANARY, SECOND)]
+    assert [len(k) for k in opened] == [len(CANARY), len(CANARY)]
+    assert all(k == bytearray(len(k)) for k in opened)
+
+
 def test_key_remove_leaves_no_file_and_one_removed_entry(signed, brokered, capsys):
     _, _, verified, _ = signed
     key_id = osint.add_key(ENGAGEMENT, SOURCE, bytearray(CANARY), verified)
@@ -495,13 +557,14 @@ def test_key_add_under_another_engagements_scope_is_refused(signed, brokered):
         (b"K" * 4097, "longer than 4096 bytes"),
         (CANARY + b"\r\n", "outside printable ASCII"),
         (b"", "is empty"),
-        # The five characters a JSON encoder writes escaped.
+        # The five characters a JSON encoder writes escaped, the two more an HTML
+        # encoder writes escaped and the scrub marker's brackets.
         *(
             (
                 CANARY[:8] + c + CANARY[8:],
-                "a quote, backslash, angle bracket or ampersand",
+                "a quote, apostrophe, plus sign, backslash, angle bracket, square bracket or ampersand",
             )
-            for c in (b'"', b"\\", b"<", b">", b"&")
+            for c in (b'"', b"\\", b"<", b">", b"&", b"'", b"+", b"[", b"]")
         ),
     ],
     ids=[
@@ -514,6 +577,10 @@ def test_key_add_under_another_engagements_scope_is_refused(signed, brokered):
         "less-than",
         "greater-than",
         "ampersand",
+        "apostrophe",
+        "plus",
+        "left-bracket",
+        "right-bracket",
     ],
 )
 def test_a_descriptor_key_the_store_refuses_is_refused_and_never_repeated(

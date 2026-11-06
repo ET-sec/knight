@@ -112,6 +112,7 @@ import binascii
 import contextlib
 import fcntl
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -892,13 +893,15 @@ def _execute(
     # their shape.
     reported: dict[str, Any] = {}
 
-    def refuse(reasons: list[str], status: str = "refused", *, cls: str, by_gate: bool = False, run_wide: bool = False, stop_lane: bool = False, code: str | None = None, **marks: bool) -> Result:
+    def refuse(reasons: list[str], status: str = "refused", *, cls: str, by_gate: bool = False, run_wide: bool = False, stop_lane: bool = False, code: str | None = None, max_age: int | None = None, **marks: bool) -> Result:
         # A refusal that only follows a run, lane or source stop is marked as one (run_stopped, lane_stopped or
         # source_stopped), and one at a flagged decoy as `decoy`, as a call's record is, so a run credential can
         # leave it uncounted. A mark is written only when set, so every other query entry keeps its shape. The
-        # failure class is written on every refused, failed or halted query, and `code`, when given, as its reason_code.
+        # failure class is written on every refused, failed or halted query, `code`, when given, as its reason_code, and
+        # `max_age`, the key max age a key_too_old refusal was held to, as its key_max_age_days, as a start names it.
         coded = {"reason_code": code} if code is not None else {}
-        _query(call, call_id=call_id, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, **coded, **reported, failure_class=cls)
+        held_to = {"key_max_age_days": max_age} if max_age is not None else {}
+        _query(call, call_id=call_id, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, **coded, **held_to, **reported, failure_class=cls)
         result.status, result.reasons, result.queries = status, reasons, 1
         result.gate_refused, result.run_wide, result.stop_lane = by_gate, run_wide, stop_lane
         result.failure_class = cls
@@ -955,11 +958,13 @@ def _execute(
             raise OsintError("the call names no osint source in the catalog")
         src = source(call["tool"])
         # Before the gate, as a public suffix is: the gate would pass a range the scope lists, and the broker's path
-        # takes one address alone. Fixed text, so nothing of the subject is echoed.
+        # takes one address alone. Fixed text, so nothing of the subject is echoed. The source cannot answer for such a
+        # subject, which the scope may well list, so the refusal is a lookup Knight will not make, class infra_fatal,
+        # which a run credential never counts.
         if call["tool"] in ONE_ADDRESS_SOURCES and "/" in call["subject"]:
-            raise OsintError(ONE_ADDRESS)
+            return refuse([ONE_ADDRESS], cls=failure.INFRA_FATAL)
         if call["tool"] in IPV4_ONLY_SOURCES and ":" in call["subject"]:
-            raise OsintError(IPV4_ONLY)
+            return refuse([IPV4_ONLY], cls=failure.INFRA_FATAL)
         if src.get("offline"):
             raise OsintError(f"{call['tool']} is an offline source, and no offline source is built yet")
         call["destination"], url = destination(call["tool"], src, kind, call["subject"], verified_scope, via)
@@ -1047,7 +1052,7 @@ def _execute(
             return refuse([str(exc)], "failed", cls=exc.failure_class)
         aged = key_age_refusal(held_entries, call["tool"], named, key_max_days, now())
         if aged is not None:
-            return refuse([aged], cls=failure.OPERATOR, code=KEY_TOO_OLD)
+            return refuse([aged], cls=failure.OPERATOR, code=KEY_TOO_OLD, max_age=key_max_days)
         spent = budget_refusal(held_entries, call["tool"], named, prof.broker, now())
         if spent is not None:
             eventlog.emit("key_budget_spent", engagement=call["engagement"], call_id=call_id, source=call["tool"], key_id=named)
@@ -1686,11 +1691,21 @@ def add_key(engagement: str, source_name: str, key: bytes | bytearray, verified_
     the key, refuses a closed engagement and writes the file; the chain then gains one `tool_key` entry naming the
     source, the new key id and the id it replaced. A chain that refuses the entry (closed meanwhile) leaves no key
     file behind. No refusal holds a byte of the key.
+
+    A key identical to the source's live key is refused with nothing written (_live_key_again), since a second
+    `added` entry would restart the key's age and open a fresh request budget for the same token. A different token
+    for the same account is taken: Knight cannot see the account.
     """
     keyed_source(source_name)
     try:
         keystore.ensure(engagement, scope=verified_scope)
         replaced = stored_keys(engagement).get(source_name)
+        if replaced is not None:
+            again = _live_key_again(engagement, source_name, key)
+            if again is not None:
+                raise OsintError(f"engagement {engagement!r} already keeps this API key for source {source_name!r}, as "
+                                 f"key id {again}: adding it again would restart its age and its request budget, so "
+                                 "nothing is written; replace the token at the source and add the new one")
         key_id = record_store.write_tool_key(engagement, source_name, key)
     except (keystore.KeystoreError, record_store.RecordError, audit.AuditError) as exc:
         raise OsintError(str(exc)) from exc
@@ -1703,6 +1718,22 @@ def add_key(engagement: str, source_name: str, key: bytes | bytearray, verified_
             record_store.remove_tool_key(engagement, source_name)
         raise
     return key_id
+
+
+def _live_key_again(engagement: str, source_name: str, key: bytes | bytearray) -> str | None:
+    """The key id of the source's stored key when `key` is that key, else None.
+
+    The stored key is opened, compared with `key` in constant time (hmac.compare_digest) and zeroed on every path. A
+    stored key that does not open is None here, so add_key replaces it as before.
+    """
+    try:
+        key_id, current = record_store.open_tool_key(engagement, source_name)
+    except record_store.RecordError:
+        return None
+    try:
+        return key_id if hmac.compare_digest(current, key) else None
+    finally:
+        current[:] = bytes(len(current))
 
 
 def remove_key(engagement: str, source_name: str, verified_scope: dict[str, Any]) -> str:

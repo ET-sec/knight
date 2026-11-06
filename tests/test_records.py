@@ -962,19 +962,25 @@ def test_a_key_with_a_space_control_character_or_over_the_cap_is_refused(key, wh
     message = str(refused.value)
     assert repr(ENGAGEMENT) in message and repr(SOURCE) in message and TOOL_CANARY.decode() not in message
     assert not records.toolkeys_dir(ENGAGEMENT).exists() or not any(records.toolkeys_dir(ENGAGEMENT).iterdir())
-    # The bounds themselves and every printable byte but the five a JSON encoder writes escaped are kept.
-    for fine in (b"k" * 16, b"k" * 4096, bytes(b for b in range(0x21, 0x7F) if b not in b'"&<>\\')):
+    # The bounds themselves and every printable byte but the nine the key rule refuses are kept.
+    for fine in (b"k" * 16, b"k" * 4096, bytes(b for b in range(0x21, 0x7F) if b not in b"\"&'+<>[\\]")):
         records.check_key(fine)
         records.check_key(bytearray(fine))
 
 
-@pytest.mark.parametrize("char", [b'"', b"\\", b"<", b">", b"&"], ids=["quote", "backslash", "less-than", "greater-than", "ampersand"])
-def test_a_key_holding_a_character_a_json_encoder_escapes_is_refused(char):
+@pytest.mark.parametrize(
+    "char",
+    [b'"', b"\\", b"<", b">", b"&", b"'", b"+", b"[", b"]"],
+    ids=["quote", "backslash", "less-than", "greater-than", "ampersand", "apostrophe", "plus", "left-bracket", "right-bracket"],
+)
+def test_a_key_holding_a_character_a_json_or_html_encoder_escapes_or_the_scrub_marker_holds_is_refused(char):
     # Python's json writes a quote and a backslash escaped and Go's encoding/json those and the angle brackets and the
-    # ampersand, so a reply could carry such a key past the broker's scrub.
+    # ampersand, so a reply could carry such a key past the broker's scrub. An HTML
+    # encoder also writes the apostrophe and the plus sign as character references, and a key holding a bracket could
+    # straddle the scrub's [withheld] marker.
     card = sealed.key(ENGAGEMENT)
     key = TOOL_CANARY[:8] + char + TOOL_CANARY[8:]
-    why = "a quote, backslash, angle bracket or ampersand"
+    why = "a quote, apostrophe, plus sign, backslash, angle bracket, square bracket or ampersand"
     for given in (key, bytearray(key)):
         with pytest.raises(records.RecordError, match=why) as refused:
             records.check_key(given)
@@ -985,7 +991,7 @@ def test_a_key_holding_a_character_a_json_encoder_escapes_is_refused(char):
         records.write_tool_key(ENGAGEMENT, SOURCE, key)
     assert key.decode() not in str(refused.value)
     assert not records.toolkeys_dir(ENGAGEMENT).exists() or not any(records.toolkeys_dir(ENGAGEMENT).iterdir())
-    assert records.TOOL_KEY_REFUSED == b'"&<>\\'
+    assert records.TOOL_KEY_REFUSED == b"\"&'+<>[\\]"
 
 
 def test_the_tool_key_is_derived_apart_from_the_payload_key_and_the_name_key():

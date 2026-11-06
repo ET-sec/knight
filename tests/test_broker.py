@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import html
 import importlib.util
 import json
 import os
@@ -43,9 +44,9 @@ ADDRESS = "192.0.2.10"
 PATH = "/v3/global/asset/host/192.0.2.1"
 OTHER_PATH = "/v3/global/asset/host/192.0.2.2"
 ACCEPT = "application/vnd.example.host.v1+json"
-# Its plus, slash and equals sign make its percent-encoded form differ from it.
-CANARY = b"KNIGHTBROKERCANARY+7f3a/9c2e=d41b"
-SECOND = b"KNIGHTBROKERSECOND+0b6e/51ad=c7f9"
+# Its asterisk, slash and equals sign make its percent-encoded form differ from it.
+CANARY = b"KNIGHTBROKERCANARY*7f3a/9c2e=d41b"
+SECOND = b"KNIGHTBROKERSECOND*0b6e/51ad=c7f9"
 UNTIL = 2_000_000_000
 OK_BODY = b'{"ip": "192.0.2.1"}'
 OK_REPLY = (
@@ -703,13 +704,26 @@ def test_the_key_split_across_a_chunk_boundary_is_scrubbed(start, upstream):
 
 
 # --- the scrub's encodings -----------------------------
-# A key each encoding writes differently. Its plus, slash, equals and percent signs make every percent form differ from
-# it and from each other; its percent sign is followed by two hex digits, so the key raw reads as holding an escape; and
-# its run of tildes puts a 62 in its base64 at every alignment, so the standard alphabet (+) and the url-safe one (-)
-# differ wherever the key starts.
-SCRUB_KEY = b"KNIGHTSCRUBCANARY~~~~+7f3a/9c2e=d41b%Ab"
+# A key each encoding writes differently, and one the key rule takes. Its asterisk, slash, equals and percent signs make
+# every percent form differ from it and from each other; its percent sign is followed by two hex digits, so the key raw
+# reads as holding an escape; and its run of tildes puts a 62 in its base64 at every alignment, so the standard alphabet
+# (+) and the url-safe one (-) differ wherever the key starts.
+SCRUB_KEY = b"KNIGHTSCRUBCANARY~~~~*7f3a/9c2e=d41b%Ab"
 UNRESERVED_TEST = frozenset(b"-._~")
-JSON_ESCAPED_IDS = ["quote", "backslash", "less-than", "greater-than", "ampersand"]
+# Each byte the key rule refuses inside printable ASCII: the five a JSON encoder writes escaped, the two
+# more an HTML encoder writes escaped, and the scrub marker's brackets.
+REFUSED_CHARS = b'"\\<>&' + b"'+" + b"[]"
+REFUSED_IDS = [
+    "quote",
+    "backslash",
+    "less-than",
+    "greater-than",
+    "ampersand",
+    "apostrophe",
+    "plus",
+    "left-bracket",
+    "right-bracket",
+]
 
 
 def escaped(key: bytes, case: str, every: bool = False) -> bytes:
@@ -807,20 +821,73 @@ def go_json(text: str) -> str:
     return "".join(out)
 
 
-def test_no_key_the_broker_takes_has_a_json_string_that_differs_from_it(serve):
-    # Python's json and Go's encoding/json write a printable byte escaped exactly when it is one of the five the key
-    # rule refuses, so every key both check_key copies take is its own JSON string, and the raw search finds it.
-    assert serve.KEY_REFUSED == records.TOOL_KEY_REFUSED == b'"&<>\\'
+def go_html(text: str) -> str:
+    """A string as Go's html/template writes it in HTML text, for printable ASCII: the quote, apostrophe, plus sign,
+    ampersand and angle brackets as character references."""
+    refs = {'"': "&#34;", "&": "&amp;", "'": "&#39;", "+": "&#43;", "<": "&lt;", ">": "&gt;"}
+    return "".join(refs.get(c, c) for c in text)
+
+
+def test_no_key_the_broker_takes_has_a_json_or_html_string_that_differs_from_it(
+    serve,
+):
+    # Python's json, Go's encoding/json, Python's html.escape and Go's html/template write a printable byte escaped
+    # exactly when the key rule refuses it, the scrub marker's brackets aside, so every key both check_key copies take
+    # is its own JSON and HTML string, and the raw search finds it.
+    assert serve.KEY_REFUSED == records.TOOL_KEY_REFUSED == b"\"&'+<>[\\]"
+    assert sorted(serve.KEY_REFUSED) == sorted(REFUSED_CHARS)
+    assert serve.WITHHELD[:1] + serve.WITHHELD[-1:] == b"[]"
     for b in range(0x21, 0x7F):
         c = chr(b)
-        changed = json.dumps(c)[1:-1] != c or go_json(c) != c
-        assert changed == (b in serve.KEY_REFUSED), c
+        changed = (
+            json.dumps(c)[1:-1] != c
+            or go_json(c) != c
+            or html.escape(c) != c
+            or go_html(c) != c
+        )
+        assert (changed or c in "[]") == (b in serve.KEY_REFUSED), c
     body = bytearray(
         json.dumps({"python": SCRUB_KEY.decode()}).encode()
         + go_json(SCRUB_KEY.decode()).encode()
+        + html.escape(SCRUB_KEY.decode()).encode()
+        + go_html(SCRUB_KEY.decode()).encode()
     )
     got = serve.scrub(body, bytearray(SCRUB_KEY))
-    assert got == b'{"python": "[withheld]"}[withheld]'
+    assert got == b'{"python": "[withheld]"}[withheld][withheld][withheld]'
+
+
+STRADDLE_TAIL = b"KNIGHTSTRADDLE7f3a9c"
+
+
+def test_scrubbing_a_reply_twice_changes_nothing(serve):
+    # The key rule refuses the brackets of the scrub's marker, so no key the broker takes can straddle a [withheld] the
+    # scrub wrote: what one scrub leaves, a second leaves as it is, and the key is in neither.
+    serve.check_key(SCRUB_KEY)
+    key = bytearray(SCRUB_KEY)
+    bodies = [b"[withheld]" + SCRUB_KEY + b"[withheld]" + SCRUB_KEY[:-1]]
+    bodies += [b"[" + f(SCRUB_KEY) + b"]" for f in PERCENT_FORMS.values()]
+    bodies += [
+        alphabet(prefix + SCRUB_KEY + b"]")
+        for alphabet in B64_ALPHABETS.values()
+        for prefix in B64_PREFIXES
+    ]
+    for body in bodies:
+        once = serve.scrub(bytearray(body), key)
+        assert SCRUB_KEY not in once and b"[withheld]" in once, body
+        assert serve.scrub(bytearray(once), key) == once, body
+    # A key holding either bracket could straddle the marker: the scrub's own [withheld] completes it, so the reply
+    # would hand the tool the key whole. The key rule refuses both before any reply is read.
+    for straddle in (b"held]" + STRADDLE_TAIL, STRADDLE_TAIL + b"[with"):
+        body = (
+            straddle + STRADDLE_TAIL
+            if straddle.startswith(b"held]")
+            else STRADDLE_TAIL + straddle
+        )
+        assert straddle in serve.scrub(bytearray(body), bytearray(straddle))
+        with pytest.raises(serve.Fatal):
+            serve.check_key(straddle)
+        with pytest.raises(records.RecordError):
+            records.check_key(straddle)
 
 
 def test_a_reply_with_the_key_lower_case_percent_encoded_and_in_base64_after_bearer_is_scrubbed(
@@ -1295,8 +1362,8 @@ def test_a_key_frame_the_broker_refuses_ends_it_before_it_listens(
         ask(r.port, request())
 
 
-@pytest.mark.parametrize("char", list(b'"\\<>&'), ids=JSON_ESCAPED_IDS)
-def test_a_key_holding_a_character_a_json_encoder_escapes_ends_the_broker_key_rule(
+@pytest.mark.parametrize("char", list(REFUSED_CHARS), ids=REFUSED_IDS)
+def test_a_key_holding_a_character_the_key_rule_refuses_ends_the_broker_key_rule(
     start, upstream, char
 ):
     r = start(stdin_bytes=frame(CANARY[:8] + bytes([char]) + CANARY[8:]), ready=False)
@@ -1366,8 +1433,9 @@ KEY_TABLE = [
     b"!" * 16,
     b"~" * 16,
     CANARY,
-    # The five characters a JSON encoder writes escaped.
-    *(CANARY[:8] + bytes([c]) + CANARY[8:] for c in b'"\\<>&'),
+    # The five characters a JSON encoder writes escaped, the two more an HTML
+    # encoder writes escaped and the scrub marker's brackets.
+    *(CANARY[:8] + bytes([c]) + CANARY[8:] for c in REFUSED_CHARS),
 ]
 
 
@@ -2370,6 +2438,10 @@ KEY_PATHS = [
     "/a?x=1;key=b",
     "/a?key",
     "/a?%6b%65%79=1",
+    # A plus sign reads as a space and a name is stripped before it is compared.
+    "/a?+key=b",
+    "/a?key+=b",
+    "/a?%20key=b",
 ]
 NOT_KEY_PATHS = [
     "/a?monkey=1",

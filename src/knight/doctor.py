@@ -996,14 +996,16 @@ def broker_keys() -> Check:
 
     It names a source whose lookups run through a broker that the chain has asked and keeps no key for, a source whose
     brokers refused requests or lost a report, and a key old enough to replace: from osint.key_warn_days of its max age,
-    which the key's last brokered start names (osint.KEY_MAX_AGE_DAYS when none does), counted from the chain's tool_key
-    entry that added it, as a lookup's refusal counts it. A source the chain never asked is not named, since doctor reads
-    no scope. A chain that does not verify is left to the evidence row."""
+    which the key's last brokered start or key_too_old refusal names (osint.KEY_MAX_AGE_DAYS when none does), counted
+    from the chain's tool_key entry that added it, as a lookup's refusal counts it. A source the chain never asked is not
+    named, since doctor reads no scope. A chain that does not verify is left to the evidence row. A closed engagement
+    (audit.closed_entry) is skipped: close removed its keys and it takes no new one, so nothing named there could be
+    acted on."""
     at = datetime.now(UTC)
     problems: list[str] = []
     keyed: dict[str, bool] = {}
     for name, entries, _ in _chains():
-        if entries is not None:
+        if entries is not None and audit.closed_entry(entries) is None:
             problems.extend(_broker_problems(name, entries, at, keyed))
     if problems:
         return Check("broker keys", WARN, "; ".join(problems))
@@ -1034,12 +1036,12 @@ def _broker_problems(name: str, entries: list[dict[str, Any]], at: datetime, key
             continue
         if e.get("kind") == audit.CALL_STARTED and data.get("lane") == osint.LANE and _is_keyed(data.get("tool"), keyed):
             asked.add(data["tool"])
-            days = data.get("key_max_age_days")
-            if isinstance(data.get("key_id"), str) and type(days) is int and 1 <= days <= 365:
-                max_days[data["key_id"]] = days
+            _note_max_age(data, max_days)
         if e.get("kind") != osint.QUERY or not _is_keyed(data.get("source"), keyed):
             continue
         source, call_id = data["source"], data.get("call_id")
+        # A key_too_old refusal is written before any start, so it names the max age it was held to itself.
+        _note_max_age(data, max_days)
         asked.add(source)
         if not isinstance(call_id, str):
             continue
@@ -1081,3 +1083,10 @@ def _broker_problems(name: str, entries: list[dict[str, Any]], at: datetime, key
             problems.append(f"key {key_id} of source {source} in engagement {name} is {age.days} days old, and its lookups are "
                             f"refused from {limit} days; add a new one with {add}")
     return problems
+
+
+def _note_max_age(data: dict[str, Any], max_days: dict[str, int]) -> None:
+    """Keep the key max age a brokered start or a key_too_old refusal names for its key id, the later entry winning."""
+    days = data.get("key_max_age_days")
+    if isinstance(data.get("key_id"), str) and type(days) is int and 1 <= days <= 365:
+        max_days[data["key_id"]] = days

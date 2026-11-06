@@ -3307,7 +3307,7 @@ CENSYS_SOURCES = ["crtsh", "rdap", "mail_posture", "censys"]
 
 # A censys API key for the tests below: printable ASCII of the length records.check_key takes, and a word no other
 # byte Knight writes holds, so finding it anywhere but the broker's standard input is a leak.
-KEY_CANARY = b"KNIGHTOSINTCANARY+7c1e/b93d=40aa"
+KEY_CANARY = b"KNIGHTOSINTCANARY*7c1e/b93d=40aa"
 CENSYS_REPLY = "host 198.51.100.7"
 
 
@@ -3390,13 +3390,16 @@ def test_the_censys_profile_runs_through_the_broker_and_declares_no_output():
 
 def test_censys_refuses_a_range_subject(signed, box):
     # Censys answers about one address and the broker's path takes one, so a range, or one address written with a
-    # prefix length, is refused before the gate with fixed text, class policy, with nothing resolved or started.
+    # prefix length, is refused before the gate with fixed text, with nothing resolved or started. The source cannot
+    # answer for a subject the scope may list, so the refusal is class infra_fatal and a run credential never counts it
+    # (it was class policy, and counted).
     for n, subject in enumerate(("198.51.100.0/24", "198.51.100.7/32"), 1):
         result = go(box, call("censys", "ip_range", subject), verified(signed, sources=CENSYS_SOURCES))
-        assert result.status == "refused" and result.failure_class == failure.POLICY
+        assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL
         assert result.reasons == [osint.ONE_ADDRESS] and subject not in osint.ONE_ADDRESS
         q = entries(osint.QUERY)
-        assert len(q) == n and q[-1]["status"] == "refused" and q[-1]["sent"] is False and q[-1]["failure_class"] == failure.POLICY
+        assert len(q) == n and q[-1]["status"] == "refused" and q[-1]["sent"] is False
+        assert q[-1]["failure_class"] == failure.INFRA_FATAL and not failure.counted(q[-1])
     assert box.cmds == [] and box.guards == [] and "resolved" not in box.__dict__
 
 
@@ -3593,7 +3596,7 @@ def test_a_key_file_the_chain_does_not_name_is_refused(signed, box, brokers, mon
     # file holds. Either is refused as no key is, before the source's lock.
     doc = verified(signed, sources=CENSYS_SOURCES)
     named = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
-    other = records.write_tool_key("lab-001", "censys", b"KNIGHTOTHERKEY+0123456789abcdef")
+    other = records.write_tool_key("lab-001", "censys", b"KNIGHTOTHERKEY*0123456789abcdef")
     assert other != named and osint.stored_keys("lab-001") == {"censys": named}
     monkeypatch.setattr(osint, "source_lock", no_source_lock)
     for n in (1, 2):
@@ -3766,6 +3769,24 @@ def test_a_brokered_fetch_cut_off_at_its_timeout_records_the_report_the_harness_
 
 
 @needs_opa
+def test_a_brokered_fetch_whose_run_error_carries_no_report_records_the_report_lost(signed, box, brokers, monkeypatch):
+    # A RunError box.run raises before its broker starts carries no report (container.RunError.broker stays None), so
+    # the harness has no count it can vouch for and the query reads the report as lost with null counts.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+
+    def failed_with_no_report(*_, **__):
+        raise osint.container.RunError("the tool's container could not be created")
+
+    monkeypatch.setattr(type(osint.container.backend()), "run", failed_with_no_report)
+    result = censys_lookup(box, doc)
+    assert (result.status, result.failure_class) == ("failed", failure.INFRA_TRANSIENT), result.reasons
+    (q,) = entries(osint.QUERY)
+    assert q["key_id"] == key_id and (q["broker_report"], q["broker_requests"], q["broker_refused"]) == ("lost", None, None)
+    assert KEY_CANARY.decode() not in chain_text()
+
+
+@needs_opa
 def test_a_broker_that_does_not_start_beside_a_guard_left_standing_is_recorded_unsent_and_unstopped(signed, box, brokers, monkeypatch):
     # The broker never said ready, so no fetcher started and nothing was sent, and the daemon did not confirm the
     # guard's removal: box.run raises the BrokerError with the guard named in it, and the query says sent false and
@@ -3848,7 +3869,7 @@ def test_a_spent_key_budget_refuses_before_the_source_lock(signed, box, brokers,
     assert not failure.counted(q[-1]) and not any(k.startswith("broker") for k in q[-1])
     assert len(entries(audit.CALL_STARTED)) == 2 and len(brokers.handed) == 2 and len(box.cmds) == 2
     monkeypatch.setattr(osint, "source_lock", real_lock)
-    other = osint.add_key("lab-001", "censys", b"KNIGHTOTHERKEY+0123456789abcdef", doc)
+    other = osint.add_key("lab-001", "censys", b"KNIGHTOTHERKEY*0123456789abcdef", doc)
     assert censys_lookup(box, doc).status == "done"
     assert entries(audit.CALL_STARTED)[-1]["key_id"] == other != key_id
 
@@ -3969,6 +3990,21 @@ def test_a_keys_budget_counts_each_call_once_inside_its_window():
     assert osint.key_budget_used(chain, "1111111111111111", 4, at - timedelta(days=1, minutes=1)) == 3 + 4
 
 
+def test_a_keys_budget_passes_by_an_entry_with_no_call_id_and_counts_a_time_it_cannot_read():
+    # An entry whose data is no mapping, or whose call id is no string, names no call and counts nothing. A start of
+    # the key whose time Knight cannot read counts as inside the window, so it takes the whole cap.
+    since = datetime(2026, 10, 7, 12, 0, 0, tzinfo=UTC)
+    key = "1111111111111111"
+    chain = [
+        {"kind": audit.CALL_STARTED, "time": "not a time", "data": {"call_id": "u", "key_id": key}},
+        {"kind": osint.QUERY, "time": "2026-11-06T12:00:00.000000Z", "data": ["call_id", "u"]},
+        {"kind": audit.CALL_STARTED, "time": "2026-11-06T12:00:00.000000Z", "data": {"call_id": 7, "key_id": key}},
+        {"kind": osint.QUERY, "time": "2026-11-06T12:00:00.000000Z", "data": {"call_id": None, "key_id": key, "broker_requests": 9}},
+    ]
+    assert osint.key_budget_used(chain, key, 4, since) == 4
+    assert osint.key_budget_used(chain[1:], key, 4, since) == 0
+
+
 @needs_opa
 def test_a_key_replaced_after_its_check_is_refused_infra_fatal_after_its_start_and_zeroed(signed, box, brokers, monkeypatch):
     # `knight osint key add` replaced the key file after the check before the source's lock passed: the key opened
@@ -3976,11 +4012,13 @@ def test_a_key_replaced_after_its_check_is_refused_infra_fatal_after_its_start_a
     # sent, the opened key's bytes are zeroed, and no broker and no fetcher start.
     doc = verified(signed, sources=CENSYS_SOURCES)
     key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
-    other = b"KNIGHTOTHERKEY+0123456789abcdef"
+    other = b"KNIGHTOTHERKEY*0123456789abcdef"
     real_open = records.open_tool_key
     opened = []
 
     def replaced_then_opened(engagement, source):
+        # add_key opens the live key to refuse an identical one, so the real opener is put back before it runs.
+        monkeypatch.setattr(records, "open_tool_key", real_open)
         opened.append(osint.add_key(engagement, source, other, doc))
         got = real_open(engagement, source)
         opened.append(got)
@@ -4088,15 +4126,17 @@ def test_the_shodan_profile_runs_through_the_broker_and_declares_no_output():
 
 def test_shodan_refuses_an_ipv6_subject_and_a_range(signed, box):
     # Shodan's host lookup takes one IPv4 address. An IPv6 subject the scope lists, or a range, is refused before the
-    # gate with fixed text, class policy, with nothing resolved or started.
+    # gate with fixed text, with nothing resolved or started. The source cannot answer for it, so the refusal is class
+    # infra_fatal and a run credential never counts it (it was class policy).
     doc = verified(signed, sources=SHODAN_SOURCES)
     doc["osint"]["subjects"]["ip_ranges"] = ["198.51.100.0/24", "2001:db8::/32"]
     for n, (subject, reason) in enumerate((("2001:db8::20", osint.IPV4_ONLY), ("198.51.100.0/24", osint.ONE_ADDRESS)), 1):
         result = go(box, call("shodan", "ip_range", subject), doc)
-        assert result.status == "refused" and result.failure_class == failure.POLICY and result.reasons == [reason]
+        assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL and result.reasons == [reason]
         assert subject not in reason
         q = entries(osint.QUERY)
-        assert len(q) == n and q[-1]["status"] == "refused" and q[-1]["sent"] is False and q[-1]["failure_class"] == failure.POLICY
+        assert len(q) == n and q[-1]["status"] == "refused" and q[-1]["sent"] is False
+        assert q[-1]["failure_class"] == failure.INFRA_FATAL and not failure.counted(q[-1])
     # Censys takes an IPv6 address, so the rule is Shodan's alone.
     assert "censys" not in osint.IPV4_ONLY_SOURCES and "shodan" in osint.ONE_ADDRESS_SOURCES
     assert box.cmds == [] and box.guards == [] and "resolved" not in box.__dict__
@@ -4181,7 +4221,7 @@ def test_a_key_as_old_as_its_max_age_is_refused_before_the_source_lock(signed, b
     # A key's age runs from the chain's tool_key entry that added it, since the chain is signed and the event log is
     # neither signed nor kept whole. At 90 days, or the scope's osint.key_max_age_days, the lookup is refused
     # key_too_old, class operator, which no run credential counts, before the source's lock, with nothing started and
-    # nothing sent. A lookup that runs names the max age it was held to in its start entry.
+    # nothing sent. A lookup that runs names the max age it was held to in its start entry, and a refusal in its query.
     doc = verified(signed, sources=CENSYS_SOURCES, **({} if max_days is None else {"key_max_age_days": max_days}))
     key_id = aged_key(monkeypatch, doc, days)
     if outcome == "refused":
@@ -4193,6 +4233,8 @@ def test_a_key_as_old_as_its_max_age_is_refused_before_the_source_lock(signed, b
         (q,) = entries(osint.QUERY)
         assert result.failure_class == failure.OPERATOR and q["reason_code"] == osint.KEY_TOO_OLD == "key_too_old"
         assert q["sent"] is False and q["key_id"] == key_id and not failure.counted(q)
+        # The refusal names the max age it was held to, as a start entry does, so doctor reads it.
+        assert q["key_max_age_days"] == limit
         assert key_id in result.reasons[0] and f"{limit} days" in result.reasons[0]
         assert entries(audit.CALL_STARTED) == [] and brokers.handed == [] and box.guards == [] and box.cmds == []
     else:
