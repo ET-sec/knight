@@ -21,6 +21,12 @@ will make those images from a Dockerfile that only copies files the folder
 hash covers onto a base already on the daemon, so the build has nothing to
 run and nothing to fetch.
 
+The folders in WRAPPED, naabu and nmap, carry the in-image wrapper: their
+hash covers the wrapper tree under wrapper/ beside the folder's own files,
+and `stage_wrapper` copies that tree into the build context, so an edit to
+the wrapper gives both images a new tag. `bake` copies the folder alone and
+stages no wrapper tree.
+
 `knight tools scan` (imagescan.py) scans a built image with Grype and keeps
 the fixable Critical and High findings in `$KNIGHT_HOME/freshness/`, under
 the image's id. `ensure` refuses an image whose scan record lists one,

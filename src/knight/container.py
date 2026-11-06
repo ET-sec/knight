@@ -80,6 +80,18 @@ says it is ready, and the broker is closed in the `finally`, before the
 guard is removed, so it never outlives the tool. A call handed no broker
 runs exactly as before, with the same docker commands.
 
+A call runs under the in-image wrapper (wrapper/, at WRAPPER in nmap's and
+naabu's images) when `wrapped` says so: its profile declares `output` and its
+spec is not a resolve lookup, so nmap's lab name lookup runs the tool itself.
+Such a container starts with stdin open and the wrapper as its entrypoint, and
+nothing follows the image: `control_feed` writes the control header, which
+carries the tool's path, its arguments, its member caps and its deadline, then
+the input frames of any `sha256` input, then a heartbeat every
+wire.INTERVAL_SECONDS until the process ends. `consume`, the call's
+run.FramedCapture, is handed the container's stdout as it arrives, under the
+same cap and the same kill as a buffered call (daemons.bounded), so the
+outcome holds no stdout of its own.
+
 Once per call, after its images and before any container, the caller asks the
 backend who its daemon is: the name and socket Knight reaches it by, the id
 the daemon reports, whether it runs rootless, its engine version, which

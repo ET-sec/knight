@@ -112,3 +112,53 @@ def test_the_rule_set_docs_say_what_the_registry_does():
     assert "Today the only planner rule set" not in arch and "**Failed crawls.**" not in arch
     for text in (decides, arch):
         assert "knight plan --rules" not in text and "`--rules`" not in text
+
+
+def test_the_wrapper_docs_say_what_slice_3_6_built():
+    """The architecture, runtime, scout and maintenance pages and the container and images
+    docstrings say how a wrapped call runs today, and the two wrappers are never the same word."""
+    import re
+
+    from knight import container, images
+
+    # docs/architecture.md section 3: one sentence on the wrapped call, its entrypoint and its frames.
+    loop = (ROOT / "docs" / "architecture.md").read_text().split("## 3. The harness loop", 1)[1].split("\n## ", 1)[0]
+    wrapped = [s for s in loop.split(". ") if "in-image wrapper" in s]
+    assert len(wrapped) == 1, "section 3 of docs/architecture.md holds no one sentence on the in-image wrapper"
+    for phrase in ("`output`", "`--entrypoint`", "as it arrives", "final frame", "decision 0041", "lab name lookup"):
+        assert phrase in wrapped[0], f"the wrapper sentence of docs/architecture.md does not say {phrase!r}"
+    # docs/runtime.md: the shell script is the VM wrapper everywhere, defined beside the in-image wrapper it is not.
+    runtime = (ROOT / "docs" / "runtime.md").read_text()
+    assert not re.search(r"(?i)\bthe wrapper\b", runtime), "docs/runtime.md says the wrapper where it means vm/knight-re.sh"
+    assert "the VM wrapper (`vm/knight-re.sh`" in runtime and "in-image wrapper" in runtime
+    seventh = runtime.split("## 7. Operator rules", 1)[1].split("\n## ", 1)[0]
+    assert "preload" not in seventh and "knight tools bake" not in seventh
+    # docs/tools/scout.md: the builder raise names every place a Go release lives, and the output paragraph says frames
+    # arrive as the capture reads them.
+    scout = (ROOT / "docs" / "tools" / "scout.md").read_text()
+    builder = next(line for line in scout.splitlines() if line.startswith("- **The wrapper's Go builder.**"))
+    for phrase in ("`go-version`", "`wrapper/go.mod`", "`tests/fixtures/binding/exec_sha256.json`", "`knight tools scan`"):
+        assert phrase in builder, f"the wrapper builder bullet does not say {phrase!r}"
+    output = next(line for line in scout.splitlines() if line.startswith("The real nmap and naabu profiles end with"))
+    assert "as it arrives" in output and "kill frame" in output and "final frame" in output
+    # docs/maintenance.md: adding a Go module and refreshing the builder digest, with no version or digest named.
+    maintenance = (ROOT / "docs" / "maintenance.md").read_text()
+    go = maintenance.split("## The in-image wrapper's Go", 1)
+    assert len(go) == 2, "docs/maintenance.md has no section on the in-image wrapper's Go"
+    go = go[1].split("\n## ", 1)[0]
+    module = go.split("### Adding a Go module", 1)[1].split("\n### ", 1)[0]
+    for phrase in ("`check_go_sources`", "`GO_FOLDERS`", "Dependabot", "decision 0041", "`.github/CODEOWNERS`", "`import \"C\"`"):
+        assert phrase in module, f"the Go module steps do not say {phrase!r}"
+    digest = go.split("### Refreshing the builder digest", 1)[1]
+    for phrase in ("`naabu/Dockerfile`", "`nmap/Dockerfile`", "`tests/live/images/wrapper-probe/Dockerfile`",
+                   "`tests/test_images.py`", "`go-version`", "`wrapper/go.mod`", "`tests/fixtures/binding/exec_sha256.json`",
+                   "`knight tools install`", "`knight tools scan`"):
+        assert phrase in digest, f"the builder digest steps do not say {phrase!r}"
+    assert not re.search(r"\d+\.\d+\.\d+|sha256:[0-9a-f]", go), "the Go section names a version or a digest, which no fact holds"
+    # The module docstrings: a wrapped call's entrypoint, feed and consumer, and the folders that carry the wrapper.
+    doc = container.__doc__ or ""
+    for phrase in ("in-image wrapper", "`wrapped`", "`control_feed`", "wire.INTERVAL_SECONDS", "run.FramedCapture", "`consume`"):
+        assert phrase in doc, f"the container docstring does not say {phrase!r}"
+    doc = images.__doc__ or ""
+    for phrase in ("WRAPPED", "`stage_wrapper`", "in-image wrapper"):
+        assert phrase in doc, f"the images docstring does not say {phrase!r}"

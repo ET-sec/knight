@@ -299,6 +299,28 @@ Files you will touch:
 
 8. **Document.** Describe the tool on its lane page in `docs/tools/`, then run `python scripts/check_repo.py`.
 
+## The in-image wrapper's Go
+
+The in-image wrapper ([wrapper/](../wrapper/README.md)) is Knight's only Go program, built into nmap's and naabu's images, and naabu is the only tool built from Go source here. [Decision 0041](decisions/0041-framed-output-sha256-inputs-and-bake.md), item 9, carves out that much Go and no more.
+
+### Adding a Go module
+
+`python scripts/check_repo.py` (`check_go_sources`) fails a tracked `.go` file outside the folders `GO_FOLDERS` names, `wrapper/` and `naabu/`, a `go.mod` anywhere but at the top of one of them, a `require` or `toolchain` line in `wrapper/go.mod`, and a wrapper source with `import "C"` in any form. So a new Go module, or a requirement in the wrapper's, widens decision 0041's carve out: ask the owner first, and record the change as a note on that decision before any code. Once approved, the same commit:
+
+1. Adds the folder to `GO_FOLDERS` in `scripts/check_repo.py`, with a test in `tests/test_check_repo_go.py` beside the ones for the two folders it holds.
+2. Adds a Dependabot `gomod` entry for the folder to `.github/dependabot.yml`, weekly and with the cooldown the other entries carry, so its requirements get raise proposals.
+3. Adds its vet and test steps to `.github/workflows/ci.yml`, beside the wrapper's, under `GOTOOLCHAIN=local`.
+4. Checks that `.github/CODEOWNERS` names an owner for the folder, as it does for `wrapper/`.
+
+### Refreshing the builder digest
+
+One `golang` builder image, pinned by digest, builds both naabu and the wrapper. It is named on four `FROM` lines: the first line of `naabu/Dockerfile`, which builds naabu, and the `wrapper` stage of `naabu/Dockerfile`, of `nmap/Dockerfile` and of `tests/live/images/wrapper-probe/Dockerfile`, the lab job's test image. Dependabot proposes the raise for the two tool folders and never for the probe.
+
+1. Put the new digest, and the new tag beside it, on all four lines in one commit; `tests/test_images.py` fails while the probe's wrapper stage or base differs from nmap's and naabu's.
+2. When the Go release changes, raise `go-version` of the `actions/setup-go` step in `.github/workflows/ci.yml` and the release check after it, and for a new minor release the `go` line of `wrapper/go.mod`.
+3. The edit moves both folders' hashes, so their tags and the `exec_sha256` of every call built from them or resolved through nmap move with them: run `tests/test_binding.py`, record `tests/fixtures/binding/exec_sha256.json` again from what it prints, and name the moved keys in the commit.
+4. On each machine, run `knight tools install` for nmap and naabu, which builds the new images once you consent, and then `knight tools scan`, so `knight doctor` stops warning about images with no scan record. The live lab tests (`KNIGHT_LAB_TESTS=1`) build the probe again and run the wrapper under Knight's real flags.
+
 ## Running the guard by hand
 
 Knight starts every egress guard with `--rm` and `--log-driver none`, and learns it is ready only from the exit code of `guard.sh ready`. So when a guard exits before its firewall is ready, the call fails with "egress guard exited before its firewall was ready", and neither the container nor anything it printed is left to read. To see why, run the guard image yourself in the foreground, where its output goes to your terminal:

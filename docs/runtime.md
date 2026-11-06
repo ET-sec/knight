@@ -1,6 +1,6 @@
 # knight-re: the VM every artifact call runs in
 
-Status: slice 3.1 of the build plan ([06-build-review.md](research/06-build-review.md#phase-3-one-pipeline-re-can-use)) is built on macOS: the template, the sandbox profiles, the wrapper, doctor's confinement checks and the live tests. [Decision 0020](decisions/0020-knight-re-confined-vm.md) records why it is shaped this way and what it does not cover.
+Status: slice 3.1 of the build plan ([06-build-review.md](research/06-build-review.md#phase-3-one-pipeline-re-can-use)) is built on macOS: the template, the sandbox profiles, the VM wrapper (`vm/knight-re.sh`, the shell script that creates, builds, starts and stops the VM), doctor's confinement checks and the live tests. The in-image wrapper that runs inside nmap's and naabu's containers ([wrapper/](../wrapper/README.md)) is a different program, which this page does not describe. [Decision 0020](decisions/0020-knight-re-confined-vm.md) records why it is shaped this way and what it does not cover.
 
 Acronyms: reverse engineering (RE), virtual machine (VM), Internet Protocol (IP), Transmission Control Protocol (TCP), User Datagram Protocol (UDP), Domain Name System (DNS), Secure Shell (SSH), central processing unit (CPU), random access memory (RAM), gibibyte (GiB), American Fuzzy Lop plus plus (AFL++), Advanced Encryption Standard (AES), Apple File System (APFS), continuous integration (CI), architecture decision record (ADR), Common Vulnerabilities and Exposures (CVE), Kernel-based Virtual Machine (KVM), cross-process communication on macOS (XPC), Linux Unified Key Setup (LUKS), uniform resource locator (URL), JavaScript Object Notation (JSON).
 
@@ -19,7 +19,7 @@ Every call whose input is an artifact (a binary, firmware, a sample) runs in `kn
 ## 2. Requirements
 
 - An Apple silicon Mac with FileVault on, Lima 2.2.1 or later (`brew install lima`), and the CyberLab volume open (`cyberlab open`). The VM disk, its images and its Docker data live on that encrypted APFS volume (AES-256), never on the internal disk.
-- 5 GiB of the Mac's 8 GiB go to the VM. Docker Desktop's VM and `knight-re` never run together; the wrapper and doctor refuse it. Stop `knight-re` before starting another VM such as the Kali practice VM.
+- 5 GiB of the Mac's 8 GiB go to the VM. Docker Desktop's VM and `knight-re` never run together; the VM wrapper and doctor refuse it. Stop `knight-re` before starting another VM such as the Kali practice VM.
 - The Ubuntu 24.04 arm64 cloud image at `/Volumes/CyberLab/images/ubuntu/`, checked against Ubuntu's `SHA256SUMS`; the template pins its digest.
 
 ## 3. Use
@@ -38,7 +38,7 @@ Doctor's rows run by role. A reverse engineering session runs with Docker Deskto
 
 `build` stops the VM on every exit (success, failure, timeout or Ctrl-C), because the build profile allows the internet, and it refuses an instance that has booted under the run profile since it was created: a disk that ran artifact calls never gets the internet again. The record of that boot lives in `~/.knight/knight-re/`, outside every profile's reach, keyed on the instance's path. `build` also pulls the one test image, `alpine:3.24` pinned by digest, while it still has the internet. `start` refuses when Lima's shared `_config/override.yaml` or `default.yaml` exists (Lima merges them into every instance), or when the instance's config differs from `vm/knight-re.yaml`.
 
-Only the wrapper starts the VM inside a profile. `limactl start knight-re` by hand starts it unconfined, and doctor then fails `re_vm` with "its host agent is not sandboxed"; `cyberlab start knight-re` refuses and points here.
+Only the VM wrapper starts the VM inside a profile. `limactl start knight-re` by hand starts it unconfined, and doctor then fails `re_vm` with "its host agent is not sandboxed"; `cyberlab start knight-re` refuses and points here.
 
 The VM is recreated from the pinned image per engagement, and after any exploit-class call. Nothing the guest reports about itself, its Docker daemon included, counts as proof that it was not changed by an earlier call.
 
@@ -71,7 +71,7 @@ The VM is recreated from the pinned image per engagement, and after any exploit-
 | Deny preference writes, Apple Events, and the Mach services of `nsurlsessiond`, `trustd`, `ocspd`, `networkserviceproxy`, the clipboard, LaunchServices (`coreservicesd`, `quarantine-resolver`, `lsd.*`), RunningBoard and the window server | Asking something outside the profile to act for the tree: fetch a URL, launch an app under launchd (proven possible under the first profile, refused now), read the clipboard, or set another app's preferences (Terminal's shell runs outside the profile). |
 | Each profile denies reading its own marker file | Doctor names the loaded profile with `sandbox_check`. |
 
-`localhost` in a sandbox network filter means every address the Mac owns, not only `127.0.0.1`; the filter cannot name one address. So the wrapper refuses to start, and doctor fails, when anything but the host agent uses port 60022 on any address, TCP or UDP.
+`localhost` in a sandbox network filter means every address the Mac owns, not only `127.0.0.1`; the filter cannot name one address. So the VM wrapper refuses to start, and doctor fails, when anything but the host agent uses port 60022 on any address, TCP or UDP.
 
 To debug a profile change, watch the denials while the VM boots:
 
@@ -143,14 +143,14 @@ Each needs code already running in the limactl tree (a bug in its network stack,
 |---|---|---|
 | The tree can read other processes' arguments and environment, as the same macOS user; a long-running process may carry a token there | No sandbox rule stops a same-user `KERN_PROCARGS2` read without breaking `limactl` | Run the limactl tree as its own macOS user; keep tokens out of long-running processes' environments |
 | Apple's VM process (`com.apple.Virtualization.VirtualMachine`) runs outside the profile, with the networking entitlement | launchd starts it; the profile cannot follow it | A virtio device escape lands there; this rests on Apple's hypervisor boundary |
-| TCP to port 60022 on any Mac address is allowed | A sandbox filter cannot name `127.0.0.1` alone | SSH over vsock with no TCP forwarder, then deny every IP connection; until then the wrapper and doctor check the port's holders (as the user, so they cannot see another user's or root's sockets) |
+| TCP to port 60022 on any Mac address is allowed | A sandbox filter cannot name `127.0.0.1` alone | SSH over vsock with no TCP forwarder, then deny every IP connection; until then the VM wrapper and doctor check the port's holders (as the user, so they cannot see another user's or root's sockets) |
 | The markers that name the profile sit in the instance folder, which the tree may write | The tree needs that folder | Markers outside it; today the content probes catch a profile missing the common rules, but not a build profile wearing the run marker |
 | VM root can fill the volume through the console and host agent logs | Lima writes them without a cap | Doctor fails past 1 GiB; a size-capped log in Lima |
 | VM root sends unbounded replies to the docker command line on the Mac | The command line reads what the daemon returns | Bounded reads through Knight's own client |
 | VM root can change what dockerd reports about its runtimes, and write UEFI variables that persist in `vz-efi` | Anything the guest says is the guest's | Recreate after every exploit-class call; `delete` removes `vz-efi` with the disk |
 | VM root can answer a halt's `docker ps` and `docker kill` falsely, so a halt reads as complete while a container runs | A halt asks the guest's daemon, which VM root controls; ids from it are checked for shape and passed after `--`, which stops a flag, not a lie | A halt that also force-stops the VM from the Mac's side, which is not planned; until then `vm/knight-re.sh stop` after an incomplete halt |
 | The guest learns the Mac account's name, uid, full name and time zone from cloud-init | Lima's defaults | A fixed user and `UTC` in the template at the next recreate |
-| A Lima start outside the wrapper is unconfined | Lima itself has no profile | The wrapper, `cyberlab` refusing, and doctor failing an unsandboxed host agent |
+| A Lima start outside the VM wrapper is unconfined | Lima itself has no profile | The VM wrapper, `cyberlab` refusing, and doctor failing an unsandboxed host agent |
 | A guest vsock flood crashed Apple's VM process once (VM root) | An Apple bug, denial of service only | Doctor's liveness check notices; recreate |
 
 ## 11. Linux hosts

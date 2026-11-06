@@ -76,6 +76,8 @@ job = selector(candidates)   (formula score, fixed tie-break, deterministic)
 
 A job holds typed parameters only (target reference, port list, profile name), whether it came from a rule or from the advisor. No model writes command line flags, so it cannot add `--script` or redirect output. Each call names exactly one host; ranges belong in the scope, and the harness expands them into one call per host so exclusions and decoys are checked for every address.
 
+When a tool's profile declares `output`, today nmap's and naabu's scout profiles, the call starts its image with stdin open and `--entrypoint` naming the in-image wrapper at `/usr/local/bin/knight-wrapper` (built from [wrapper/](../wrapper/README.md)), which runs the tool and writes its output as frames, and the harness sends it a control header and heartbeats on stdin, hands its stdout to the frame reader as it arrives, and gives each verified member its keyed name only once the final frame matches the tool's exit ([decision 0041](decisions/0041-framed-output-sha256-inputs-and-bake.md)); the lab name lookup runs nmap unwrapped.
+
 ## 4. Trust layers for untrusted input
 
 Every byte that comes from a target is hostile. Each layer holds if the one above it fails.

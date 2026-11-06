@@ -31,7 +31,8 @@ def _row_with(rows, phrase: str) -> tuple[str, str, str]:
     return found[0]
 
 
-# The capture holds the whole stream in memory until slice 3.6 pull request 3b, so no doc may say it streams.
+# The tripwire for the claim that the capture streams. That capture is built (run.FramedCapture),
+# so the rows that describe the capture must make the claim.
 STREAMING = re.compile(
     r"(?i)capture (that )?streams|streaming capture|capture hands"
     r"|(capture|stdout|stream)[^|.]{0,40}(as it arrives|as the wrapper writes|frame by frame)"
@@ -55,7 +56,7 @@ def test_the_streaming_tripwire_catches_each_way_of_saying_it() -> None:
                   # A subject a few words before the verb, and the verb before stdout.
                   "the capture now streams", "stdout streams to the frame reader", "Knight streams stdout to the reader"):
         assert _says_the_capture_streams(claim), claim
-    for honest in ("the harness still holds the whole stream in memory before it reads the first frame",
+    for honest in ("the reader still holds one member's body whole while it verifies its hash",
                    "each sealed as a stream into a temporary file", "frames of nmap and naabu",
                    "so the tool never holds the control stream or the stream the harness reads"):
         assert not _says_the_capture_streams(honest), honest
@@ -206,20 +207,27 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
     gap, effect, closed = _row_with(rows, "slice 2.1's engagement key")
     assert "decision 0022" in effect and "stores nothing" in effect
     # The guard for a framed halt and the streamed store are built, so the row names neither as
-    # open; the capture that streams is pull request 3b.
+    # open.
     assert "halted framed call keeps nothing" in effect and "as a stream" in effect
     assert "is the exception" not in effect and "as one blob" not in effect and "no member is sealed as it arrives" not in effect
-    assert "still holds the whole stream in memory" in effect
-    assert "pull request 3b" in closed and "pull request 2" not in closed
+    # Knight has the capture that hands stdout to the frame reader as it arrives (run.FramedCapture),
+    # so the row says it, names what the reader still holds whole, and is no longer closed by a slice.
+    assert "still holds the whole stream in memory" not in effect and _says_the_capture_streams(effect)
+    for phrase in ("temporary name", "final frame", "one member's body whole", "only after the tool exits"):
+        assert phrase in effect, f"the framed members row does not say {phrase!r}"
+    assert closed.startswith("By design") and not closed.startswith("Slice")
     for _gap, row_effect, row_closed in rows:
         assert "until 2.1" not in row_effect + row_closed and "today's store" not in row_effect, _gap
-        # The capture holds the whole stream until pull request 3b, so no row says it streams.
-        assert not _says_the_capture_streams(_gap + " " + row_effect), _gap
-    # A bake fetches nothing, so its base must already be on the daemon.
+        assert "still holds the whole stream" not in row_effect, _gap
+    # A bake fetches nothing, so its base must already be on the daemon, and neither the base preload on knight-re nor
+    # `knight tools bake` is built: the row says both wait for a pinned base archive and names no path off the repository.
     gap, effect, closed = _row_with(rows, "must already be on")
-    for phrase in ("`images.bake`", "knight-re", "`RUN`", "`--pull=false`", "fetches nothing"):
+    for phrase in ("`images.bake`", "knight-re", "`RUN`", "`--pull=false`", "fetches nothing", "`knight tools bake`"):
         assert phrase in effect, f"the bake row does not say {phrase!r}"
-    assert "pull request 3b" in closed and "pull request 2" not in closed
+    assert "not built" in gap and "`knight tools bake`" in gap, gap
+    assert "pinned base archive" in effect + closed and not closed.startswith("Slice"), closed
+    for outside in ("/Volumes", "/Users", "~/", "/private", "/tmp"):
+        assert outside not in gap + effect + closed, f"the bake row names {outside!r}, a path outside the repository"
     # The in-image wrapper is built into nmap's and naabu's images only: their tools stop with
     # the harness, and every other tool still outlives one.
     gap, effect, closed = _row_with(rows, "keeps running and keeps its one approved address")
@@ -390,15 +398,15 @@ def test_threat_model_names_frames_at_b5_and_the_evidence_store() -> None:
     text = (ROOT / "docs" / "threat-model.md").read_text()
     b5 = [line for line in text.splitlines() if line.startswith("| B5 |")]
     assert len(b5) == 1 and "frames" in b5[0], "row B5 does not say frames"
-    # Row B5 describes the wrapper and the member cap path, so it may not say the capture streams either.
-    assert not _says_the_capture_streams(b5[0]), "row B5 says the capture streams"
     evidence = [line for line in text.splitlines() if line.startswith("| Evidence store and audit chain |")]
     assert len(evidence) == 1 and "frames" in evidence[0], "the evidence store row does not say frames"
     # A halted framed call keeps nothing, and members are sealed as a stream.
     assert "as one blob" not in evidence[0] and "halted framed call keeps nothing" in evidence[0]
     assert "as a stream" in evidence[0]
-    # The capture holds the whole stream until pull request 3b, so this row does not say it streams.
-    assert "still holds the whole stream in memory" in evidence[0] and not _says_the_capture_streams(evidence[0])
+    # The capture hands stdout to the frame reader as it arrives, and a member takes its keyed
+    # name only once the final frame matches the exit.
+    assert "still holds the whole stream in memory" not in evidence[0] and _says_the_capture_streams(evidence[0])
+    assert "final frame" in evidence[0] and "one member's body whole" in evidence[0]
     # The in-image wrapper writes the frames for nmap and naabu, on pipes of its own.
     assert "in-image wrapper" in evidence[0] and "nmap" in evidence[0] and "naabu" in evidence[0] and "pipes of its own" in evidence[0]
     # The one member body holds only while the tool stays behind the shared user id's defences, which
@@ -2122,3 +2130,10 @@ def test_known_gaps_says_close_names_the_event_log_and_backups_keep_it() -> None
     for part in ("names the engagement's folder of the log among what it cannot reach",
                  "outside the Time Machine exclusion"):
         assert part in doc, part
+def test_facts_lists_slice_3_6_pull_request_3b_as_merged() -> None:
+    """This branch adds its own merged_slices entry, so check_repo refuses a current doc that still speaks of
+    slice 3.6 pull request 3b as to come, such as a Known gaps row it closes."""
+    merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
+    assert "3.6 pull request 3b" in merged and "3.6" not in merged
+    for gap, _effect, closed in _gap_rows():
+        assert not closed.startswith("Slice 3.6 pull request 3b"), gap
