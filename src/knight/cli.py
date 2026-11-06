@@ -1585,22 +1585,56 @@ def _status_watch(args: argparse.Namespace, sleep: Callable[[float], None] = tim
     `main` turns into it, ends the watch with exit 0. Each view is read from files as status reads it, so the watch
     asks no socket and writes nothing. On a terminal each view starts with CLEAR_SCREEN, so the view is drawn again in
     place; without one, as when piped to a file, the views follow each other with a blank line between them. With
-    --json each view is one JSON object on a line of its own and the screen is never cleared."""
+    --json each view is one JSON object on a line of its own and the screen is never cleared.
+
+    A view that is refused (KNIGHTD_REFUSALS), as while knightd is still creating queue.db, does not end the watch:
+    its `refuse:` line, STREAMER_REFUSAL under --streamer, is printed in the view's place, on standard error with
+    --json so standard output keeps one object per line, and the next view is read at the next interval. An engagement
+    status cannot name is refused before the first view. A reader that has gone, as `head` at the other end of a pipe,
+    ends the watch quietly with exit 0, with standard output pointed at the null device so nothing more is written."""
+    if args.engagement is not None:
+        control.pause_path(args.engagement)
     clear = not args.json and sys.stdout.isatty()
     first = True
     try:
         while True:
-            shown = _status_shown(_status_view(args), args.json)
+            try:
+                shown = _status_shown(_status_view(args), args.json)
+            except KNIGHTD_REFUSALS as exc:
+                refused = f"refuse: {STREAMER_REFUSAL if args.streamer else t(exc)}\n"
+                if args.json:
+                    print(refused, end="", file=sys.stderr, flush=True)
+                    shown = ""
+                else:
+                    shown = refused
             if clear:
                 shown = CLEAR_SCREEN + shown
             elif not first and not args.json:
                 shown = "\n" + shown
             # Flushed at once, so a reader at the other end of a pipe gets each view as it is drawn.
-            print(shown, end="", flush=True)
+            try:
+                print(shown, end="", flush=True)
+            except BrokenPipeError:
+                _quiet_stdout()
+                return 0
             first = False
             sleep(args.watch)
     except KeyboardInterrupt:
         return 0
+
+
+def _quiet_stdout() -> None:
+    """Point standard output's descriptor at the null device, so a write or the flush at exit after its reader has
+    gone raises nothing more. A standard output with no descriptor is left as it is."""
+    try:
+        target = sys.stdout.fileno()
+    except (OSError, ValueError, AttributeError):
+        return
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(devnull, target)
+    finally:
+        os.close(devnull)
 
 
 # knight sched explain and replay. Both read the engagement's chain and the scheduler journal, and explain opens

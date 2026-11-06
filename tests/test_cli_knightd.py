@@ -1424,3 +1424,102 @@ def test_streamer_writes_no_file(signed, tmp_path, monkeypatch, capsys):
     assert not tried
     assert shown.count("eng-") == 3 and ENG not in shown
     assert home_files() == files
+
+
+
+
+def half_made_queue() -> Path:
+    """queue.db as knightd leaves it between creating the file and creating its tables: empty, so a reader is refused
+    with `it has no meta table`."""
+    path = queuestore.queue_path()
+    paths.private_dir(path.parent)
+    path.write_bytes(b"")
+    path.chmod(0o600)
+    return path
+
+
+def test_a_watch_prints_a_refused_view_in_its_place_and_goes_on(capsys, monkeypatch):
+    """Failed before its change: a view the queue refused, as while knightd creates queue.db, ended
+    the watch with `refuse:` and exit 2. The refusal now takes that view's place, the next view is read at the next
+    interval, and only Ctrl+C ends the watch, with exit 0. Under --streamer the refusal is the fixed line; with --json
+    stdout keeps one JSON object per line and the refusal goes to standard error. An engagement the watch cannot name
+    is still refused before any view, with exit 2."""
+    path = half_made_queue()
+
+    def made(n: int) -> None:
+        if n == 1:
+            path.unlink()
+
+    slept, out = watching(capsys, monkeypatch, between=made)
+    view = cli._status_text(cli._status_view(status_args()))
+    first, rest = out.split("\n", 1)
+    assert first.startswith("refuse: ") and "is not a Knight queue: it has no meta table" in first
+    assert slept == [2, 2, 2] and rest == "\n" + view + "\n" + view
+    half_made_queue()
+    slept, out = watching(capsys, monkeypatch, "--streamer", between=made, passes=2, terminal=True)
+    assert out == f"{CLEAR}refuse: {cli.STREAMER_REFUSAL}\n{CLEAR}{view}"
+    half_made_queue()
+    passed: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        passed.append(seconds)
+        if len(passed) == 2:
+            raise KeyboardInterrupt
+        made(1)
+
+    real = cli._status_watch
+    with monkeypatch.context() as m:
+        m.setattr(cli, "_status_watch", lambda args: real(args, sleep=sleep))
+        m.setattr(sys.stdout, "isatty", lambda: True)
+        assert cli.main(["status", "--watch", "--json"]) == 0
+    caught = capsys.readouterr()
+    assert [json.loads(line)["queue"] for line in caught.out.splitlines()] == [False] and CLEAR not in caught.out
+    assert caught.err.startswith("refuse: ") and "no meta table" in caught.err and caught.err.count("\n") == 1
+    monkeypatch.setattr(cli, "_status_view", lambda args: pytest.fail("a refused engagement read the view"))
+    assert cli.main(["status", "../x", "--watch"]) == 2
+    assert capsys.readouterr().err.startswith("refuse: ")
+
+
+class BrokenStdout:
+    """Standard output whose reader has gone, as when a watch is piped to head: every write raises BrokenPipeError.
+    Its descriptor is the write end of a pipe the test owns."""
+
+    def __init__(self) -> None:
+        self.read_end, self.write_end = os.pipe()
+        self.writes = 0
+
+    def write(self, text: str) -> int:
+        self.writes += 1
+        raise BrokenPipeError(32, "Broken pipe")
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+    def fileno(self) -> int:
+        return self.write_end
+
+    def close(self) -> None:
+        os.close(self.read_end)
+        os.close(self.write_end)
+
+
+def test_a_watch_whose_reader_is_gone_ends_quietly_with_exit_0(capsys, monkeypatch):
+    """Failed before its change: a print to a pipe whose reader had gone raised BrokenPipeError, an
+    OSError, which the watch reported as a refusal with exit 2. It now ends at once with exit 0 and nothing on
+    standard error, and points standard output at the null device, so the exit flushes nothing to the closed pipe."""
+    out = BrokenStdout()
+    try:
+        real = cli._status_watch
+        with monkeypatch.context() as m:
+            m.setattr(sys, "stdout", out)
+            m.setattr(cli, "_status_watch", lambda args: real(args, sleep=lambda s: pytest.fail("the watch went on")))
+            assert cli.main(["status", "--watch"]) == 0
+        assert out.writes == 1
+        assert capsys.readouterr().err == ""
+        assert os.fstat(out.write_end).st_rdev == os.stat(os.devnull).st_rdev
+        assert stat.S_ISCHR(os.fstat(out.write_end).st_mode)
+    finally:
+        out.close()
