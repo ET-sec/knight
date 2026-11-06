@@ -915,6 +915,21 @@ def _descriptor_number(value: str) -> int:
     return number
 
 
+class _KeyParser(argparse.ArgumentParser):
+    """The parser of each `knight osint key` command: words it does not take are refused with text that repeats none.
+
+    argparse's own refusal names every word it did not take, so `knight osint key add --key VALUE` would print the
+    key on standard error, where a terminal or a continuous integration (CI) log keeps it.
+    """
+
+    def parse_known_args(self, args: Any = None, namespace: Any = None) -> Any:
+        parsed, extras = super().parse_known_args(args, namespace)
+        if extras:
+            self.error("it does not take one or more of the words given, which are not repeated here since one may be "
+                       "an API key; a key is read on a terminal or from --key-fd N")
+        return parsed, extras
+
+
 def _personal_fields(fd: int | None) -> dict[str, Any]:
     """The phone callback's personal fields (callback.PERSONAL), never from the command line, where shell history and
     process listings would keep them: one JSON object holding exactly those keys read from file descriptor `fd`, which
@@ -2923,7 +2938,8 @@ def build_parser() -> argparse.ArgumentParser:
     _passphrase_option(oq)
     oq.set_defaults(func=_osint_queries)
     okey = osint_sub.add_parser("key", help="keep one sealed API key per source for an engagement, for a source whose lookups run through the broker")
-    okey_sub = okey.add_subparsers(dest="key_cmd", required=True)
+    # Each key command refuses a word it does not take without repeating it (_KeyParser), since that word may be a key.
+    okey_sub = okey.add_subparsers(dest="key_cmd", required=True, parser_class=_KeyParser)
     # No option takes the key itself: a key on the command line or in the environment stays in shell history and process listings.
     # allow_abbrev is off so a mistyped --key is never taken as --key-fd, whose refusal would repeat the value.
     kadd = okey_sub.add_parser("add", allow_abbrev=False, help="store a source's API key sealed in the engagement the scope names, replacing an earlier one; "

@@ -288,6 +288,9 @@ class Running:
                 )
             ),
             name="test-broker",
+            # A broker that never stops at end of file then fails its test on the join below and on the thread check
+            # when its test ends, instead of holding pytest open at exit for as long as its --until allows.
+            daemon=True,
         )
         self._thread.start()
 
@@ -803,13 +806,33 @@ def test_the_broker_refuses_every_request_once_its_call_ends(start, upstream):
 
 
 def test_a_request_parked_on_an_open_connection_when_stdin_closes_is_refused_call_ended(
-    start, upstream
+    start, upstream, serve, monkeypatch
 ):
+    # Standard input closes only once the broker holds the connection and reads its request, and the last bytes go
+    # only once its stdin watcher has seen end of file and set its stop, so the request is parked in the broker's
+    # hand when the call ends and is finished after the stop, never before it: no wall clock decides the order.
+    parked, watched = threading.Event(), threading.Event()
+    real_read, real_watch = serve.Broker.read_request, serve._watch
+
+    def read_request(self, conn):
+        parked.set()
+        return real_read(self, conn)
+
+    def watch(stdin, stop, wake):
+        try:
+            real_watch(stdin, stop, wake)
+        finally:
+            watched.set()
+
+    monkeypatch.setattr(serve.Broker, "read_request", read_request)
+    monkeypatch.setattr(serve, "_watch", watch)
     r = start()
     with socket.create_connection(("127.0.0.1", r.port), timeout=15) as s:
         head = request()
         s.sendall(head[:-2])
+        assert parked.wait(15), "the broker never took the connection"
         r.close_stdin()
+        assert watched.wait(15), "the broker's stdin watcher never saw end of file"
         s.sendall(head[-2:])
         data = b""
         while chunk := s.recv(65536):
@@ -1286,6 +1309,8 @@ take(int.from_bytes(head, "big") if len(head) == 4 else 0)
 if mode == "error":
     say('{{"error": "key_rule"}}')
     sys.exit(1)
+if mode == "exit":
+    sys.exit(0)
 if mode == "silent":
     to_end()
     sys.exit(0)
@@ -1531,6 +1556,42 @@ def test_a_broker_that_ends_before_it_is_ready_is_refused_with_its_code(
     with pytest.raises(kb.BrokerError) as info:
         launch(kb)
     assert "key_rule" in str(info.value) and KEY_ID in str(info.value)
+
+
+def test_a_broker_that_ends_saying_nothing_before_it_is_ready_is_refused_as_ended(
+    kb, fake_docker
+):
+    # Its docker command line took the key and exited with no line at all: the broker ended, and its error says so
+    # rather than that it ran out the READY_SECONDS wait.
+    fake_docker.set("mode", "exit")
+    with pytest.raises(kb.BrokerError) as info:
+        launch(kb)
+    said = str(info.value)
+    assert "ended before it was ready" in said and KEY_ID in said, said
+    assert "within" not in said and CANARY.decode() not in said
+    assert info.value.left is None
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_a_broker_error_names_why_its_broker_may_still_run(
+    kb, fake_docker, monkeypatch, confirmed
+):
+    # A broker that never said ready is killed by name. When the daemon does not confirm that kill, the error carries
+    # why on `left`, so the call that raised it can keep its start open for a halt or knight reconcile to find.
+    fake_docker.set("mode", "silent")
+    fake_docker.set("kill_exit", "0" if confirmed else "1")
+    fake_docker.set("ps", "" if confirmed else "0123456789ab\n")
+    monkeypatch.setattr(kb, "READY_SECONDS", 0.5)
+    with pytest.raises(kb.BrokerError) as info:
+        launch(kb)
+    if confirmed:
+        assert info.value.left is None and "may still run" not in str(info.value)
+    else:
+        left = info.value.left
+        assert left == "docker kill exited with 1, and docker ps still lists it"
+        said = str(info.value)
+        assert f"{left}, so its container {BROKER_NAME} may still run" in said
+    assert CANARY.decode() not in str(info.value) + repr(info.value.left)
 
 
 @pytest.mark.parametrize("ps, unstopped", [("", False), ("0123456789ab\n", True)])

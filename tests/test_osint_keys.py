@@ -253,7 +253,7 @@ def test_key_add_has_no_option_that_takes_the_key(
         assert exc.value.code == 2
         # --key is no abbreviation of --key-fd: it is refused as unknown and never read as a descriptor number.
         err = capsys.readouterr().err
-        assert "unrecognized arguments" in err and "--key-fd: invalid" not in err
+        assert UNKNOWN_WORDS in err and "--key-fd: invalid" not in err
     # A key in the environment is never read: with no terminal and no descriptor the command is refused.
     for name in (
         "KNIGHT_API_KEY",
@@ -264,6 +264,47 @@ def test_key_add_has_no_option_that_takes_the_key(
     ):
         monkeypatch.setenv(name, CANARY.decode())
     assert cli.main(add_argv(signed)) == 2
+    assert key_entries() == [] and not key_file().exists()
+
+
+# What a key command says of words it does not take, which it never repeats (cli._KeyParser).
+UNKNOWN_WORDS = "does not take one or more of the words given"
+
+
+def test_a_key_given_as_a_word_a_key_command_does_not_take_is_never_repeated(
+    signed, brokered, monkeypatch, capsys
+):
+    # Argparse's own refusal of unknown words repeats them, so
+    # `knight osint key add --key VALUE` printed the key on standard error, where a terminal log or a CI log keeps it.
+    # Failed before its change: the refusal named the canary.
+    path, public, _, _ = signed
+    monkeypatch.setattr(sys, "stdin", _Stdin(tty=False))
+    monkeypatch.setattr(getpass, "getpass", _never_getpass)
+    for argv in (
+        add_argv(signed, "--key", CANARY.decode()),
+        add_argv(signed, f"--key={CANARY.decode()}"),
+        add_argv(signed, CANARY.decode()),
+        ["osint", "key", "list", ENGAGEMENT, CANARY.decode()],
+        [
+            "osint",
+            "key",
+            "remove",
+            "--scope",
+            str(path),
+            "--pub",
+            str(public),
+            "--source",
+            "censys",
+            "--key",
+            CANARY.decode(),
+        ],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(argv)
+        assert exc.value.code == 2
+        captured = capsys.readouterr()
+        assert UNKNOWN_WORDS in captured.err, captured.err
+        assert CANARY.decode() not in captured.err + captured.out
     assert key_entries() == [] and not key_file().exists()
 
 

@@ -834,8 +834,9 @@ def _execute(
     call = _check_call(call)
     kind = call["subject_kind"]
     result = Result("refused", call)
-    # What a brokered lookup's queries say of its broker, set once box.run returns or raises (broker_counts); empty before that
-    # and for every lookup with no broker, so their queries keep their shape.
+    # What a brokered lookup's queries say of its broker, set once box.run returns or raises a RunError (broker_counts);
+    # empty before that, when box.run raises a BrokerError, and for every lookup with no broker, so their queries keep
+    # their shape.
     reported: dict[str, Any] = {}
 
     def refuse(reasons: list[str], status: str = "refused", *, cls: str, by_gate: bool = False, run_wide: bool = False, stop_lane: bool = False, code: str | None = None, **marks: bool) -> Result:
@@ -1136,22 +1137,39 @@ def _execute(
         try:
             # No fetch runs past its hard deadline, as run.execute caps a tool: box.run cuts the profile's timeout to the
             # seconds left before it, measured once the guard is up, and starts no fetch once it has passed. The
-            # container ran, so questions may have gone out, whatever came of it: `ran` stamps the send. A brokered
-            # lookup's broker starts after its guard and before the fetcher, and is closed before the guard is removed.
+            # container ran, so questions may have gone out, whatever came of it: `ran` stamps the send and notes that
+            # the fetcher started. A brokered lookup's broker starts after its guard and before the fetcher, and is
+            # closed before the guard is removed.
+            fetched: list[bool] = []
+
+            def ran() -> None:
+                fetched.append(True)
+                lock.sent(now().timestamp())
+
             outcome = box.run(
                 prof, argv, image, isolation, name=f"knight-{call_id}-{ATTEMPT}", timeout=prof.timeout_seconds, stopped=stopped,
-                ran=lambda: lock.sent(now().timestamp()), deadline=hard, clock=now, broker=launch,
+                ran=ran, deadline=hard, clock=now, broker=launch,
             )
         except (guard.GuardError, daemons.DaemonError) as exc:
             return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)
         except brokers.BrokerError as exc:
             # The broker did not say it was ready, so no fetcher started and nothing was sent; its text names the key id
-            # alone, and its key was zeroed.
-            return refuse([f"the call's broker did not start, so no fetch ran: {exc}"], "failed", cls=failure.INFRA_TRANSIENT)
+            # alone, and its key was zeroed. A broker whose kill its daemon did not confirm may still run holding the
+            # key, so its query keeps the start open (audit.open_starts) for a halt or knight reconcile to find.
+            gone = {"unstopped": True} if exc.left is not None else {}
+            # A halt or a lane stop during its ready wait kills the lane's containers, the broker's among them, so its
+            # error follows the stop and the lookup reads halted, as a fetch killed by one does below.
+            killed = lane_stopped() if lane_stopped else None
+            if audit.halted(call["engagement"]) or killed:
+                said = f"{killed}; the call's broker was killed before it was ready, so no fetch ran: {exc}" if killed else f"the engagement was halted while the call's broker started, so no fetch ran: {exc}"
+                return refuse([said], "halted", cls=failure.DECOY if killed else failure.POLICY, **gone)
+            return refuse([f"the call's broker did not start, so no fetch ran: {exc}"], "failed", cls=failure.INFRA_TRANSIENT, **gone)
         except container.RunError as exc:
             # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.
             # A fetch whose only failure was its guard's removal finished; one whose kill or guard removal its daemon
-            # did not confirm keeps its start open (audit.open_starts).
+            # did not confirm keeps its start open (audit.open_starts). A broker that never said ready beside a guard
+            # whose removal was not confirmed raises here too (container.ended), with no fetcher started: that query
+            # says nothing was sent and no fetch ran.
             unstopped = {"unstopped": True} if isinstance(exc, container.UnstoppedError) else {}
             if prof.broker is not None:
                 # A broker box.run started is closed and its report read before box.run raises, and the RunError
@@ -1161,13 +1179,18 @@ def _execute(
                 # The fetch ran into the window end and was killed there: the window stopped it, as a halt would. A cut
                 # at a hard deadline before the window end is the fetcher's own timeout, as the profile's would be.
                 said = f"the engagement window ended at {verified_scope['window']['end']} while the fetch ran: {exc}"
-                _query(call, call_id=call_id, sent=True, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **unstopped, **reported, failure_class=failure.POLICY)
+                _query(call, call_id=call_id, sent=bool(fetched), status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **unstopped, **reported, failure_class=failure.POLICY)
                 result.status, result.reasons, result.queries, result.failure_class = "halted", [said], 1, failure.POLICY
                 return result
-            said = f"the fetch ran, but {exc}" if isinstance(exc.__cause__, guard.GuardError) else f"the fetch was cut off: {exc}"
+            if not fetched:
+                said = f"no fetch ran: {exc}"
+            elif isinstance(exc.__cause__, guard.GuardError):
+                said = f"the fetch ran, but {exc}"
+            else:
+                said = f"the fetch was cut off: {exc}"
             # Cut off at its timeout is the fetcher's own failure, as a tool's is; anything else is the guard or the daemon.
             cls = failure.TOOL if isinstance(exc.__cause__, subprocess.TimeoutExpired) else failure.INFRA_TRANSIENT
-            _query(call, call_id=call_id, sent=True, status="failed", reasons=[said], **unstopped, **reported, failure_class=cls)
+            _query(call, call_id=call_id, sent=bool(fetched), status="failed", reasons=[said], **unstopped, **reported, failure_class=cls)
             result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], 1, cls
             return result
         if prof.broker is not None:
@@ -1421,11 +1444,12 @@ def _broker_image(box: container.Backend, engagement: str) -> str:
 
 
 def broker_counts(report: brokers.Report | None, *, lost: bool = False) -> dict[str, Any]:
-    """What a brokered lookup's queries say of its broker once box.run returned or raised.
+    """What a brokered lookup's queries say of its broker once box.run returned or raised a RunError.
 
-    The requests it forwarded and its refusals by code; none of either when no broker started (a lookup stopped before
-    its broker); and `broker_report: lost` with null counts when its report was incomplete, or `lost` is set because
-    box.run raised a RunError that dropped the report, since Knight cannot vouch for a count it never got whole.
+    The requests it forwarded and its refusals by code; zero requests and no refusals when no broker started (a lookup
+    stopped before its broker); and `broker_report: lost` with null counts when its report was incomplete, or `lost` is
+    set because box.run raised a RunError that dropped the report, since Knight cannot vouch for a count it never got
+    whole. A broker that never said ready (BrokerError) gets nothing from here, so its query carries no count.
     """
     if lost or (report is not None and not report.complete):
         return {"broker_report": BROKER_REPORT_LOST, "broker_requests": None, "broker_refused": None}

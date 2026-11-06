@@ -3146,14 +3146,16 @@ class Brokers:
     """broker.start as container.Docker calls it, stubbed, and what each broker it started was handed.
 
     It keeps the spec, the key's bytes as they were handed (the stand-in for the broker's standard input) and the
-    image, zeroes the credential as the real start does, raises BrokerError with `fails` when set, and returns a handle
-    whose close gives `report`. `on_start`, when set, is called as the launch arrives.
+    image, zeroes the credential as the real start does, raises BrokerError with `fails` when set, its `left` set to
+    `left` (why a broker whose kill was not confirmed may still run), and returns a handle whose close gives `report`.
+    `on_start`, when set, is called as the launch arrives.
     """
 
     def __init__(self):
         self.handed = []
         self.report = kbroker.Report(requests=1, refused={}, complete=True, unstopped=False)
         self.fails = None
+        self.left = None
         self.on_start = None
 
     def start(self, spec, credential, *, daemon, name, image, guard_name, **_):
@@ -3162,7 +3164,9 @@ class Brokers:
         self.handed.append((spec, bytes(credential.key), image))
         credential.zero()
         if self.fails is not None:
-            raise kbroker.BrokerError(self.fails)
+            exc = kbroker.BrokerError(self.fails)
+            exc.left = self.left
+            raise exc
         report = self.report
 
         class Handle:
@@ -3458,6 +3462,70 @@ def test_a_broker_that_does_not_start_fails_the_lookup_with_nothing_sent(signed,
     assert result.status == "failed" and result.failure_class == failure.INFRA_TRANSIENT
     (q,) = entries(osint.QUERY)
     assert q["sent"] is False and q["key_id"] == key_id and brokers.fails in q["reasons"][0]
+    assert "unstopped" not in q and audit.open_starts(audit.read("lab-001")) == []
+    assert box.cmds == [] and len(brokers.handed) == 1
+
+
+# --- A broker that never said ready ----------------------------------------
+# Each test below failed before its change.
+
+
+@needs_opa
+def test_a_broker_whose_kill_was_not_confirmed_keeps_its_start_open(signed, box, brokers):
+    # The broker never said ready and its kill was not confirmed, so it may still run holding the key: its query is
+    # marked unstopped, so the start stays open for a halt or knight reconcile to find (audit.open_starts).
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    brokers.left = "docker kill exited with 1, and docker ps still lists it"
+    brokers.fails = f"the broker for censys key {key_id} did not say it was ready within 15 seconds and was killed; {brokers.left}"
+    result = censys_lookup(box, doc)
+    assert result.status == "failed" and result.failure_class == failure.INFRA_TRANSIENT
+    (q,) = entries(osint.QUERY)
+    assert q["sent"] is False and q.get("unstopped") is True and brokers.fails in q["reasons"][0]
+    assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [q["start_entry"]]
+    assert box.cmds == [] and KEY_CANARY.decode() not in chain_text()
+
+
+@needs_opa
+def test_a_broker_that_did_not_start_beside_a_guard_that_may_stand_says_no_fetch_ran(signed, box, brokers, monkeypatch):
+    # The broker never said ready and the guard's removal was not confirmed, so box.run raised an UnstoppedError
+    # (container.ended): no fetcher started, so the query says nothing was sent and no fetch ran, keeps its start
+    # open for the guard and says the broker's report was lost.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    brokers.fails = f"the broker for censys key {key_id} did not say it was ready within 15 seconds and was killed"
+
+    def stuck(name, **_):
+        raise osint.guard.GuardError(f"egress guard {name} may not have been removed: docker rm did not finish in 60 seconds")
+
+    monkeypatch.setattr(osint.guard, "stop", stuck)
+    result = censys_lookup(box, doc)
+    assert result.status == "failed" and result.failure_class == failure.INFRA_TRANSIENT
+    (q,) = entries(osint.QUERY)
+    assert q["sent"] is False and q.get("unstopped") is True and q["broker_report"] == "lost"
+    assert q["reasons"][0].startswith("no fetch ran: ") and brokers.fails in q["reasons"][0], q["reasons"]
+    assert "the fetch ran" not in q["reasons"][0]
+    assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [q["start_entry"]]
+    assert box.cmds == [] and len(brokers.handed) == 1
+
+
+@needs_opa
+@pytest.mark.parametrize("stop", ["halt", "lane"])
+def test_a_broker_killed_by_a_halt_or_a_lane_stop_before_it_was_ready_reads_halted(signed, box, brokers, idle_daemons, stop):
+    # A halt or a lane stop during the broker's ready wait kills the lane's containers, the broker's among them, so
+    # its BrokerError follows the stop: the lookup reads halted, as a fetch killed by one does, with nothing sent.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    lane = []
+    brokers.fails = f"the broker for censys key {key_id} ended before it was ready"
+    brokers.on_start = (lambda: audit.halt("lab-001", "drill", "tester")) if stop == "halt" else (lambda: lane.append(True))
+    result = censys_lookup(box, doc, lane_stopped=lambda: LANE_STOP if lane else None)
+    cls = failure.POLICY if stop == "halt" else failure.DECOY
+    assert (result.status, result.failure_class) == ("halted", cls), result.reasons
+    (q,) = entries(osint.QUERY)
+    assert q["sent"] is False and q["status"] == "halted" and q["failure_class"] == cls
+    assert brokers.fails in q["reasons"][0] and (stop == "halt" or LANE_STOP in q["reasons"][0])
+    assert "unstopped" not in q and audit.open_starts(audit.read("lab-001")) == []
     assert box.cmds == [] and len(brokers.handed) == 1
 
 
@@ -3579,9 +3647,18 @@ def test_crtsh_rdap_and_mail_posture_entries_keep_their_shape(signed, box, broke
     ]
     for c in (call(), call(tool="rdap"), call(tool="mail_posture")):
         assert go(box, c, verified(signed)).status == "done"
-    starts, queries = entries(audit.CALL_STARTED), entries(osint.QUERY)
-    assert len(starts) == 3 and len(queries) == 8
+    starts, queries, facts = entries(audit.CALL_STARTED), entries(osint.QUERY), entries(osint.FACTS)
+    assert len(starts) == 3 and len(queries) == 8 and len(facts) == 3
     for data in starts + queries:
         assert not [k for k in data if k == "key_id" or k.startswith("broker")], data
+    # Each entry's whole key set, as main writes it for these sources, so a key added to or dropped from every entry
+    # fails here as well as a broker key does.
+    start_keys = ("address", "call_id", "daemon", "deadline", "lane", "plan", "run_id", "tool")
+    query_keys = ("call_id", "daemon", "destination", "destination_address", "http_status", "question", "reasons", "request_bytes", "response_bytes", "response_sha256", "run_id", "sent", "source", "start_entry", "started", "status", "subject", "subject_kind")
+    facts_keys = ("candidates", "evidence_sha256", "facts", "people", "record", "record_sha256", "run_id", "source", "subject", "subject_kind")
+    sources = ("crtsh", "rdap", "mail_posture")
+    assert {(s["tool"], tuple(sorted(s))) for s in starts} == {(tool, start_keys) for tool in sources}
+    assert {(q["source"], q["status"], tuple(sorted(q))) for q in queries} == {(source, "done", query_keys) for source in sources}
+    assert {(f["source"], tuple(sorted(f))) for f in facts} == {(source, facts_keys) for source in sources}
     assert brokers.handed == []
     assert not any("--broker" in cmd for cmd in box.cmds)

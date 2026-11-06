@@ -18,8 +18,8 @@ lines of at most LINE_MAX bytes, each of which must be one the broker prints, in
 request by its number and each refusal by its code, then done or one error code. Anything else marks the report
 garbled and kills the broker by name, since a broker that says something else is no longer the program Knight
 built. Standard error is read and dropped, so nothing the docker command line or the container writes there is kept.
-A broker that does not say it is ready within READY_SECONDS is killed by name and the call is refused before its tool
-starts. `Handle.close` closes the broker's standard input, waits for its done, kills it by name when that does not
+A broker that ends or does not say it is ready within READY_SECONDS is killed by name and the call is refused before
+its tool starts; the BrokerError says why it may still run when the daemon does not confirm that kill. `Handle.close` closes the broker's standard input, waits for its done, kills it by name when that does not
 come, and marks the report unstopped when the daemon does not confirm the kill.
 
 A `Credential` never shows its key: its repr and str name the key id alone, and it cannot be pickled or copied. No
@@ -102,7 +102,16 @@ SLOT = "{subject}"
 
 
 class BrokerError(Exception):
-    """A call's broker cannot be built or started, or did not say it was ready. Its text names the key id, never the key."""
+    """A call's broker cannot be built or started, or did not say it was ready. Its text names the key id, never the key.
+
+    `left` says why a broker that was started and then killed by name may still run, holding its key, when the daemon
+    did not confirm that kill; it is None when the kill was confirmed or no broker ran. The call that raised it keeps
+    its start open while it is set, so a halt or knight reconcile still looks for that broker.
+    """
+
+    def __init__(self, *args: object, left: str | None = None) -> None:
+        super().__init__(*args)
+        self.left = left
 
 
 def path_refused(path: str) -> bool:
@@ -699,8 +708,8 @@ def start(
 
     Returns once the broker says it is ready. Raises BrokerError, with nothing started, when the key would show in its
     command line or environment or the command cannot run; and, with the broker killed by name, when it ends or says
-    something else before it is ready or does not say it within READY_SECONDS. The credential's buffer is zeroed
-    before this returns or raises.
+    something else before it is ready or does not say it within READY_SECONDS, with its `left` set when the daemon
+    did not confirm that kill. The credential's buffer is zeroed before this returns or raises.
     """
     shown = f"the broker for {spec.source} key {credential.key_id}"
     try:
@@ -746,21 +755,32 @@ def start(
         except OSError:
             left = handle._finish(0)
             raise BrokerError(
-                f"{shown} closed its standard input before it took the key{_still(left, handle.name)}"
+                f"{shown} closed its standard input before it took the key{_still(left, handle.name)}",
+                left=left,
             ) from None
         if not handle._settled.wait(READY_SECONDS) or not handle.ready:
-            said, garbled = handle._error, handle._garbled
+            with handle._lock:
+                said, garbled, eof = handle._error, handle._garbled, handle._eof
             left = handle._finish(0 if said is None else CLOSE_SECONDS)
             if said is not None:
                 raise BrokerError(
-                    f"{shown} ended before it was ready: {said}{_still(left, handle.name)}"
+                    f"{shown} ended before it was ready: {said}{_still(left, handle.name)}",
+                    left=left,
                 )
             if garbled:
                 raise BrokerError(
-                    f"{shown} said something a broker never prints before it was ready and was killed{_still(left, handle.name)}"
+                    f"{shown} said something a broker never prints before it was ready and was killed{_still(left, handle.name)}",
+                    left=left,
+                )
+            if eof:
+                # Its output ended with no line at all: the docker command line or the broker exited before it was ready.
+                raise BrokerError(
+                    f"{shown} ended before it was ready{_still(left, handle.name)}",
+                    left=left,
                 )
             raise BrokerError(
-                f"{shown} did not say it was ready within {READY_SECONDS:g} seconds and was killed{_still(left, handle.name)}"
+                f"{shown} did not say it was ready within {READY_SECONDS:g} seconds and was killed{_still(left, handle.name)}",
+                left=left,
             )
         return handle
     finally:
