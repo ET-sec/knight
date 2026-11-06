@@ -1303,3 +1303,124 @@ def test_watch_refuses_an_interval_under_one_second(seconds, capsys, monkeypatch
     assert exc.value.code == 2
     err = capsys.readouterr().err
     assert "--watch" in err and "whole number of seconds from 1 to 3600" in err
+
+
+# --- knight status --streamer shows an alias in place of each engagement id ---------------
+CANARY_ENG = "acme-canary-q4"
+LANE_ENG = "zeta-canary-q4"
+
+
+def alias_of(engagement: str) -> str:
+    """The alias the plan names: eng- and the first 8 hexadecimal digits of SHA-256 over a fixed prefix and the id."""
+    return "eng-" + hashlib.sha256(b"knight-alias/1\n" + engagement.encode("utf-8")).hexdigest()[:8]
+
+
+def three_engagements(signed: tuple[Path, Path], tmp_path: Path, daemon: knightd.Daemon, capsys) -> list[str]:
+    """ENG with three queued calls, one in flight, one at a stage and one stale; CANARY_ENG paused by its flag alone;
+    LANE_ENG with a held lane and no pause. Give ENG's call ids."""
+    ids = queued(signed, tmp_path, daemon, 3, capsys)
+    place(ids[0])
+    place(ids[1], label=None, stage="prepare", since=1129.0)
+    place(ids[2], pid=os.getppid())
+    control.write_pause(CANARY_ENG, control.DEFAULT_REASON, "operator", os.getpid())
+    control.write_lanes(LANE_ENG, {"exploit": control.DECOY_STOP})
+    return ids
+
+
+def test_streamer_replaces_every_engagement_id_in_text_json_and_watch(signed, tmp_path, monkeypatch, capsys):
+    """Failed before its change: knight status had no --streamer. With it, every engagement id status prints, in the
+    text, in the JSON object and in each view of the watch, is its alias, and the engagements are listed in the order
+    of their aliases, so their order gives no name away; the call ids, cut to 8 characters in the text and whole in
+    the JSON, are as they are without the switch. A refusal that would name an engagement, here one differing only by
+    case from a paused one, names none."""
+    monkeypatch.setattr(observe, "clock", lambda: 1130.5)
+    names = (ENG, CANARY_ENG, LANE_ENG)
+    with kf.running() as daemon:
+        ids = three_engagements(signed, tmp_path, daemon, capsys)
+        plain = status(capsys)
+        text = status(capsys, "--streamer")
+        one = status(capsys, ENG, "--streamer")
+        view = status_json(capsys, "--streamer")
+        slept, watched = watching(capsys, monkeypatch, "--streamer", passes=2)
+        slept, watched_json = watching(capsys, monkeypatch, "--json", "--streamer", passes=2)
+    aliases = sorted(alias_of(n) for n in names)
+    for out in (text, one, watched, watched_json, json.dumps(view)):
+        for name in names:
+            assert name not in out and name.upper() not in out.upper()
+    assert [e["engagement"] for e in view["engagements"]] == aliases
+    heads = [line.split(":")[0] for line in text.splitlines() if line.startswith("eng-")]
+    assert heads == aliases
+    assert [line.split(":")[0] for line in one.splitlines() if line.startswith("eng-")] == [alias_of(ENG)]
+    [eng] = [e for e in view["engagements"] if e["engagement"] == alias_of(ENG)]
+    assert [c["call_id"] for c in eng["calls"]] == ids
+    assert [f["call_id"] for f in eng["in_flight"]] == ids
+    for call_id in ids:
+        assert call_id[:8] in text and call_id[:8] in watched
+    assert watched == text + "\n" + text
+    assert [json.loads(line) for line in watched_json.splitlines()] == [view, view]
+    assert len(plain.splitlines()) == len(text.splitlines())
+    capsys.readouterr()
+    assert cli.main(["status", CANARY_ENG.upper(), "--streamer"]) == 2
+    caught = capsys.readouterr()
+    assert caught.err.startswith("refuse: ") and caught.out == ""
+    assert CANARY_ENG not in caught.err.lower()
+    assert cli.main(["status", CANARY_ENG.upper()]) == 2
+    assert CANARY_ENG in capsys.readouterr().err
+
+
+def test_an_alias_is_stable_and_differs_per_engagement():
+    """Failed before its change: cli had no _alias. An alias is eng- and 8 lowercase hexadecimal digits of SHA-256
+    over knight-alias/1, a newline and the id, so it is the same on every run with no file to keep, and two
+    engagements, even ids that differ only by case, get different aliases."""
+    names = [ENG, CANARY_ENG, LANE_ENG, "Lab-001", "lab-0010", "x"]
+    shown = [cli._alias(name) for name in names]
+    assert shown == [alias_of(name) for name in names] == [cli._alias(name) for name in names]
+    assert all(len(a) == 12 and a.startswith("eng-") and all(c in "0123456789abcdef" for c in a[4:]) for a in shown)
+    assert len(set(shown)) == len(names)
+    assert cli._alias(ENG) == "eng-" + hashlib.sha256(b"knight-alias/1\nlab-001").hexdigest()[:8]
+
+
+def test_without_streamer_output_is_unchanged(signed, tmp_path, monkeypatch, capsys):
+    """Without --streamer, status, status --json and status --watch print the real engagement ids, as before the
+    switch existed; with it, the text differs from that only in each engagement's id, which is its alias."""
+    monkeypatch.setattr(observe, "clock", lambda: 1130.5)
+    assert cli.build_parser().parse_args(["status"]).streamer is False
+    with kf.running() as daemon:
+        ids = queued(signed, tmp_path, daemon, 2, capsys)
+        place(ids[0])
+        plain = status(capsys)
+        view = status_json(capsys)
+        text = status(capsys, "--streamer")
+        slept, watched = watching(capsys, monkeypatch, passes=1)
+    assert f"{ENG}: paused (operator)" in plain.splitlines()
+    assert [e["engagement"] for e in view["engagements"]] == [ENG]
+    assert plain == cli._status_text(view) and watched == plain
+    assert text == plain.replace(f"{ENG}:", f"{alias_of(ENG)}:")
+    assert alias_of(ENG) not in plain and ENG not in text
+
+
+def test_streamer_writes_no_file(signed, tmp_path, monkeypatch, capsys):
+    """status --streamer, with --json and with --watch, leaves every file in the Knight home as it was and adds none:
+    no key, salt or alias file, nothing through the private or volatile writers, nothing to the event log."""
+    tried: list[Any] = []
+
+    def no_write(*args: Any, **kwargs: Any) -> Any:
+        tried.append(args)
+        raise AssertionError(f"knight status --streamer wrote: {args!r}")
+
+    with kf.running() as daemon:
+        three_engagements(signed, tmp_path, daemon, capsys)
+    assert not lock_held()
+    status(capsys)
+    files = home_files()
+    with monkeypatch.context() as m:
+        for name in ("write_private", "replace_private", "replace_volatile", "private_dir"):
+            m.setattr(paths, name, no_write)
+        m.setattr(cli.eventlog, "emit", no_write)
+        shown = status(capsys, "--streamer")
+        status(capsys, "--json", "--streamer")
+        watching(capsys, monkeypatch, "--streamer", passes=2)
+        watching(capsys, monkeypatch, "--json", "--streamer", passes=2)
+    assert not tried
+    assert shown.count("eng-") == 3 and ENG not in shown
+    assert home_files() == files

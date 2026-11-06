@@ -1071,6 +1071,11 @@ KNIGHTD_START_SECONDS: float = 5
 STATUS_ROWS = 50
 
 
+# The errors a knightd command refuses with (_knightd_errors), exit 2.
+KNIGHTD_REFUSALS = (intake.ClientError, knightd.KnightdError, control.ControlError, queuestore.QueueError,
+                    tokens.TokenError, OSError)
+
+
 def _knightd_errors(func: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
     """Print a knightd command's refusal as `main` prints the others, and exit 2."""
 
@@ -1078,8 +1083,7 @@ def _knightd_errors(func: Callable[[argparse.Namespace], int]) -> Callable[[argp
     def refused(args: argparse.Namespace) -> int:
         try:
             return func(args)
-        except (intake.ClientError, knightd.KnightdError, control.ControlError, queuestore.QueueError, tokens.TokenError,
-                OSError) as exc:
+        except KNIGHTD_REFUSALS as exc:
             print(f"refuse: {t(exc)}", file=sys.stderr)
             return 2
 
@@ -1219,6 +1223,14 @@ WATCH_LEAST = 1
 WATCH_MOST = 3600
 # What a watch on a terminal prints before each view: the cursor to the top left, then the screen cleared.
 CLEAR_SCREEN = "\x1b[H\x1b[2J"
+# knight status --streamer shows each engagement as ALIAS_START and the first ALIAS_DIGITS hexadecimal digits of
+# SHA-256 over ALIAS_PREFIX and the engagement id (_alias). It keeps a name off a shared screen; with no key, anyone who
+# can guess an engagement id can compute its alias, so an alias hides a name from a viewer and keeps nothing secret.
+ALIAS_PREFIX = b"knight-alias/1\n"
+ALIAS_START = "eng-"
+ALIAS_DIGITS = 8
+# What status --streamer prints in place of a refusal, whose text may name an engagement.
+STREAMER_REFUSAL = "knight status could not read its view; run it without --streamer to see why"
 # Whose a record status reads is, by the lock holder's pid and that process's start time: the running knightd's, a
 # stale one's (knightd down, or a record another process left), or not known (the lock file cannot be read).
 WHOSE_RUNNING = "running_knightd"
@@ -1443,6 +1455,20 @@ def _switch_text(switch: dict[str, Any]) -> str:
     return str(switch["state"])
 
 
+def _alias(engagement: str) -> str:
+    """The name knight status --streamer shows for `engagement`: the same on every run, with no file to keep."""
+    digest = hashlib.sha256(ALIAS_PREFIX + engagement.encode("utf-8")).hexdigest()
+    return ALIAS_START + digest[:ALIAS_DIGITS]
+
+
+def _streamed(view: dict[str, Any]) -> dict[str, Any]:
+    """`view` (_status_view) with each engagement id replaced by its alias (_alias) and the engagements in the order
+    of their aliases, so their order names none of them. Call ids are left as they are; no other field of the view
+    holds an engagement id."""
+    engagements = [{**entry, "engagement": _alias(entry["engagement"])} for entry in view["engagements"]]
+    return {**view, "engagements": sorted(engagements, key=lambda entry: entry["engagement"])}
+
+
 def _status_view(args: argparse.Namespace) -> dict[str, Any]:
     """What knight status knows, as one object of schema STATUS_SCHEMA: knightd's state (_knightd_state), the pump's
     stop (_pump_state) and the heartbeat (_heartbeat_state), each None when there is none, the dead man's switch
@@ -1450,7 +1476,7 @@ def _status_view(args: argparse.Namespace) -> dict[str, Any]:
     STATUS_ROWS unfinished calls with how many more, and the in-flight record of every unfinished call, listed or not.
     All of it is read from queue.db read only, the lock file, the pause and lane flags and the records in the run
     folder; it opens no socket, so it works, and says the same, with knightd down. A call holds its id, rank, lane,
-    tool, state and wait reason, never its document."""
+    tool, state and wait reason, never its document. With --streamer each engagement id is its alias (_streamed)."""
     if args.engagement is not None:
         control.pause_path(args.engagement)
     path = queuestore.queue_path()
@@ -1482,7 +1508,7 @@ def _status_view(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         if store is not None:
             store.close()
-    return view
+    return _streamed(view) if args.streamer else view
 
 
 def _status_text(view: dict[str, Any]) -> str:
@@ -1540,11 +1566,18 @@ def _watch_seconds(value: str) -> int:
 @_knightd_errors
 def _status(args: argparse.Namespace) -> int:
     """knight status: the view (_status_view) printed as text (_status_text), or with --json as one JSON object on
-    one line, ASCII with its keys sorted, holding the same facts; with --watch, again every interval (_status_watch)."""
-    if args.watch is not None:
-        return _status_watch(args)
-    print(_status_shown(_status_view(args), args.json), end="")
-    return 0
+    one line, ASCII with its keys sorted, holding the same facts; with --watch, again every interval (_status_watch).
+    With --streamer a refusal, whose text may name an engagement or a path holding one, is STREAMER_REFUSAL."""
+    try:
+        if args.watch is not None:
+            return _status_watch(args)
+        print(_status_shown(_status_view(args), args.json), end="")
+        return 0
+    except KNIGHTD_REFUSALS:
+        if not args.streamer:
+            raise
+        print(f"refuse: {STREAMER_REFUSAL}", file=sys.stderr)
+        return 2
 
 
 def _status_watch(args: argparse.Namespace, sleep: Callable[[float], None] = time.sleep) -> int:
@@ -2982,6 +3015,7 @@ def build_parser() -> argparse.ArgumentParser:
     status_cmd.add_argument("engagement", nargs="?")
     status_cmd.add_argument("--json", action="store_true", help="print the same facts as one JSON object on one line, schema knight.status/1: a snapshot read from files, not an event")
     status_cmd.add_argument("--watch", nargs="?", const=WATCH_SECONDS, type=_watch_seconds, metavar="SECONDS", help=f"read and print the view again every SECONDS seconds, {WATCH_SECONDS} when none are given, whole seconds from {WATCH_LEAST} to {WATCH_MOST}, until Ctrl+C; on a terminal the screen is cleared before each view, and with --json each view is one JSON object on a line of its own. Put an engagement before --watch, or --watch takes it as SECONDS")
+    status_cmd.add_argument("--streamer", action="store_true", help=f"show each engagement as an alias, {ALIAS_START} and {ALIAS_DIGITS} hexadecimal digits of a hash of its id, the same on every run, in the text, the JSON and every view of --watch; call ids are shown as they are, and a refusal names no engagement. It keeps a name off a shared screen; anyone who can guess an engagement id can compute its alias, so it is not secret. Logs and chains keep the real ids")
     status_cmd.set_defaults(func=_status)
 
     pause_cmd = sub.add_parser("pause", help="pause an engagement: knightd starts no new call of it and lets running ones finish; works with knightd down")
