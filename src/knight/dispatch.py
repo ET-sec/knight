@@ -121,7 +121,9 @@ again once it holds that slot, the decoy stop, the pause count and
 `on_result`. So a call picked in a lane a decoy stopped is refused for the
 lane and never run. `on_died` is told why, each time a worker dies, once
 the death stops every worker, so a caller whose `pick` blocks may stop
-blocking; one that raises is ignored. `lane_stop` is the caller's own
+blocking; one that raises is ignored. It is told too when a worker thread
+cannot start: the run stops, every worker already started finishes its
+call, and only then does the error go up. `lane_stop` is the caller's own
 stop for a lane, read after the batch's own wherever a call reads its lane
 stop (after `on_take`, once its target's slot is held, and in the lane up
 to the tool's start): a call in a lane it names is refused for that lane,
@@ -519,8 +521,25 @@ def execute_many(
         # Each worker says when it is done. Thread.join is not used: an interrupt that lands in a join marks the
         # joined thread finished while it still runs, so a second join would not wait for it.
         finished = [threading.Event() for _ in range(min(workers, len(calls)))]
-        for done in finished:
-            threading.Thread(target=worker, args=(done,), daemon=True).start()
+        for started, done in enumerate(finished):
+            try:
+                threading.Thread(target=worker, args=(done,), daemon=True).start()
+            except RuntimeError as exc:
+                # The host gave no thread. The run stops and no worker takes another call, so a worker blocked in the
+                # caller's pick is told, as of a death; the error goes up only once every worker already started has
+                # finished its call, so the caller never frees a slot or settles a row while its tool still runs.
+                why = f"a worker thread could not start ({exc})"
+                with guard:
+                    interrupted.append(f"run stopped: {why}")
+                    died.append(why)
+                if on_died is not None:
+                    try:
+                        on_died(why)
+                    except Exception:  # noqa: BLE001 - the run is stopped either way, and the error goes up below
+                        pass
+                for begun in finished[:started]:
+                    begun.wait()
+                raise
         try:
             for done in finished:
                 done.wait()

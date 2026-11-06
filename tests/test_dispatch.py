@@ -302,6 +302,53 @@ def test_a_worker_that_dies_leaves_no_call_unanswered(monkeypatch, home):
     assert len(results) == 2
     assert results[1].reasons == ["not run: the dispatcher stopped (OSError: disk full)"]
 
+def test_a_worker_thread_that_cannot_start_stops_the_run_and_waits_for_the_started_workers(monkeypatch):
+    # M6: the third worker thread cannot start. The two already started each hold a call that runs until the run
+    # stops; the error reaches the caller only once both have finished, so no slot is freed under a running tool.
+    cond = threading.Condition()
+    running = []
+    release = threading.Event()
+
+    def held_call(c, *a, **kw):
+        with cond:
+            running.append(c["run_id"])
+            cond.notify_all()
+        try:
+            deadline = time.monotonic() + 10
+            while kw["run_stopped"]() is None and not release.is_set() and time.monotonic() < deadline:
+                release.wait(0.01)
+            return run.Result("refused", dict(c), reasons=["stopped"])
+        finally:
+            with cond:
+                running.remove(c["run_id"])
+
+    real_start = threading.Thread.start
+    starts = []
+
+    def start(self):
+        if getattr(self, "_target", None) is not None and self._target.__name__ == "worker":
+            starts.append(self)
+            if len(starts) == 3:
+                with cond:
+                    # Both started workers are inside their calls before this thread fails to start.
+                    assert cond.wait_for(lambda: len(running) == 2, timeout=10)
+                raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    told = []
+    monkeypatch.setattr(run, "execute", held_call)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    calls = [call(f"h{i}.lab.test", i) for i in range(3)]
+    try:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            dispatch.execute_many(calls, {}, Path("x"), workers=3, on_died=told.append)
+        with cond:
+            still = list(running)
+    finally:
+        release.set()
+    assert still == []
+    assert len(told) == 1 and "could not start" in told[0]
+
 
 def test_stop_containers_can_filter_by_lane(real_stop_containers, monkeypatch):
     seen = []
