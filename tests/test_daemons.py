@@ -20,9 +20,12 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -907,3 +910,113 @@ def test_a_consumer_that_stops_early_leaves_the_rest_drained_and_what_it_raised_
 
     with pytest.raises(ValueError, match="gave up"):
         daemons.bounded(["/bin/sh", "-c", "head -c 200000 /dev/zero"], 10, (400000, 100), lambda p: pytest.fail("under the cap"), None, consume=consume)
+
+
+# --- Mutant pass: hand and Handed on their own, the buffer reader's single `over`, and readers
+# that never keep the interpreter from exiting. Each test below fails on a mutant of the line it names.
+
+
+def test_a_handed_stream_is_cut_once_by_the_time_its_consumer_reads_the_end():
+    # The pull at the limit tells the consumer's end from a stream over the cap (Handed.read), the cut is called once
+    # however much the drain reads past it (Handed._pull), and hand returns the Handed so its count can be read.
+    cuts: list[int] = []
+    at_end: list[int] = []
+
+    def consume(stream) -> None:
+        while stream.read(7):
+            pass
+        at_end.append(len(cuts))
+
+    handed = daemons.hand(io.BytesIO(b"x" * (3 * daemons.HAND_CHUNK)), 100, lambda: cuts.append(1), consume)
+    assert at_end == [1] and cuts == [1]
+    assert handed.seen == 3 * daemons.HAND_CHUNK
+
+
+class _Asked(io.BytesIO):
+    """A stream that keeps the size of every read asked of it."""
+
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data)
+        self.asked: list[int | None] = []
+
+    def read(self, n: int | None = -1) -> bytes:
+        self.asked.append(n)
+        return super().read(n)
+
+
+def test_a_read_past_the_end_of_a_cut_stream_never_reads_the_pipe_again():
+    # Once the stream is over its cap the consumer reads its end at once: a read then would wait on a pipe the cut is
+    # still closing.
+    stream = _Asked(b"x" * 1000)
+
+    def consume(handed) -> None:
+        while handed.read():
+            pass
+        asked = len(stream.asked)
+        assert handed.read() == b"" and handed.read(5) == b""
+        assert len(stream.asked) == asked
+
+    daemons.hand(stream, 100, lambda: None, consume)
+
+
+def test_a_read_of_no_size_or_none_hands_one_chunk_at_most():
+    sizes: list[int] = []
+
+    def consume(handed) -> None:
+        sizes.append(len(handed.read(None)))
+        while chunk := handed.read():
+            sizes.append(len(chunk))
+
+    daemons.hand(io.BytesIO(b"x" * (3 * daemons.HAND_CHUNK)), 4 * daemons.HAND_CHUNK, lambda: pytest.fail("under the limit"), consume)
+    assert sizes == [daemons.HAND_CHUNK] * 3
+
+
+class _Generous(io.BytesIO):
+    """A stream that gives all it holds whatever size is asked."""
+
+    def read(self, n: int | None = -1) -> bytes:
+        return super().read()
+
+
+def test_a_stream_that_gives_more_than_it_is_asked_for_hands_nothing_past_the_limit():
+    got: list[bytes] = []
+    cuts: list[int] = []
+
+    def consume(handed) -> None:
+        while chunk := handed.read(10):
+            got.append(chunk)
+
+    handed = daemons.hand(_Generous(b"x" * 500), 100, lambda: cuts.append(1), consume)
+    assert (got, cuts, handed.seen) == ([], [1], 500)
+
+
+def test_the_buffer_reader_calls_over_once_when_over_leaves_the_process_running():
+    # An `over` whose kill does not take leaves the command writing; the chunks after the cap call no second `over`.
+    calls: list = []
+    proc = daemons.bounded(["/bin/sh", "-c", "head -c 300000 /dev/zero"], 10, (10, 100), calls.append, None)
+    assert len(calls) == 1
+    assert (proc.returncode, proc.stdout) == (0, b"\x00" * 10)
+
+
+def test_a_timed_out_call_whose_pipes_a_child_holds_open_never_keeps_python_from_exiting(tmp_path):
+    # bounded raises on its timeout without joining its readers. A child the kill missed still holds stdout and stderr
+    # open, and a reader that was not a daemon thread would keep the interpreter from exiting until that child ended.
+    code = (
+        "import subprocess, sys\n"
+        "from knight import daemons\n"
+        "try:\n"
+        "    daemons.bounded(['/bin/sh', '-c', 'sleep 60 & sleep 60'], 0.5, (100, 100), lambda p: None, None)\n"
+        "except subprocess.TimeoutExpired:\n"
+        "    sys.exit(0)\n"
+        "sys.exit(3)\n"
+    )
+    env = dict(os.environ, PYTHONPATH=str(Path(daemons.__file__).resolve().parents[1]))
+    proc = subprocess.Popen([sys.executable, "-c", code], cwd=tmp_path, env=env, start_new_session=True)
+    try:
+        assert proc.wait(timeout=20) == 0
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
