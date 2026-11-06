@@ -530,6 +530,7 @@ BROKER_MAP = {
     "credential": {"header": "Authorization", "scheme": "Bearer"},
     "accept": "application/json",
     "max_requests": 1,
+    "budget": {"requests": 100, "per_days": 30},
     "subject": "address",
 }
 
@@ -557,7 +558,8 @@ def _without(key: str) -> dict:
 
 REFUSED_MAPS = {
     "another-lane": ("scout", BROKER_MAP, r"^broker is a map for the osint lane only, and this profile is in the scout lane$"),
-    "not-a-map": ("osint", ["api.example.com"], r"^broker must be a map with exactly the keys accept, credential, host, max_requests, method, paths and subject$"),
+    "not-a-map": ("osint", ["api.example.com"], r"^broker must be a map with exactly the keys accept, budget, credential, host, max_requests, method, paths and subject$"),
+    "no-budget": ("osint", _without("budget"), r"^broker must be a map with exactly the keys"),
     "an-unknown-key": ("osint", _with(proxy="http://192.0.2.1"), r"^broker must be a map with exactly the keys"),
     "a-missing-key": ("osint", _without("accept"), r"^broker must be a map with exactly the keys"),
     "a-slot-other-than-subject": ("osint", _with(paths=["/v1/host/{target}"]), r"^broker path 1 may hold no slot but the whole \{subject\}$"),
@@ -590,6 +592,16 @@ REFUSED_MAPS = {
     "a-slot-as-host": ("osint", _with(host="{subject}"), r"^broker host '\{subject\}' must be a lower-case DNS name$"),
     "two-media-types": ("osint", _with(accept="application/json, text/html"), r"^broker accept 'application/json, text/html' must be one media type$"),
     "no-media-type": ("osint", _with(accept=""), r"^broker accept '' must be one media type$"),
+    "a-budget-as-a-number": ("osint", _with(budget=100), r"^broker budget must be a map with exactly the keys per_days and requests$"),
+    "a-budget-with-more": ("osint", _with(budget={"requests": 100, "per_days": 30, "per_key": True}), r"^broker budget must be a map with exactly the keys"),
+    "a-budget-without-days": ("osint", _with(budget={"requests": 100}), r"^broker budget must be a map with exactly the keys"),
+    "a-budget-below-the-cap": ("osint", _with(max_requests=4, budget={"requests": 3, "per_days": 30}), r"^broker budget requests 3 must be a whole number from max_requests, 4, to 1000000$"),
+    "a-budget-over-the-bound": ("osint", _with(budget={"requests": 1_000_001, "per_days": 30}), r"^broker budget requests 1000001 must be a whole number"),
+    "a-budget-as-a-bool": ("osint", _with(budget={"requests": True, "per_days": 30}), r"^broker budget requests True must be a whole number"),
+    "a-budget-as-text": ("osint", _with(budget={"requests": "100", "per_days": 30}), r"^broker budget requests '100' must be a whole number"),
+    "a-window-of-no-days": ("osint", _with(budget={"requests": 100, "per_days": 0}), r"^broker budget per_days 0 must be a whole number from 1 to 366$"),
+    "a-window-over-a-year": ("osint", _with(budget={"requests": 100, "per_days": 367}), r"^broker budget per_days 367 must be a whole number from 1 to 366$"),
+    "a-window-that-is-a-bool": ("osint", _with(budget={"requests": 100, "per_days": True}), r"^broker budget per_days True must be a whole number"),
 }
 
 
@@ -642,5 +654,5 @@ def test_a_broker_map_that_loads_gives_a_spec_the_broker_takes():
         data = _brokered(_with(subject=shape, paths=["/v1/host/{subject}", "/v1/fixed"], max_requests=32), slot=True)
         profile.validate(data, "osint", "rdap")
         call = {"tool": "rdap", "subject": subject, "destination_address": "192.0.2.20"}
-        spec = broker.spec_for(profile.Profile(data), call, "0" * 16, datetime(2026, 11, 5, tzinfo=UTC))
+        spec = broker.spec_for(profile.Profile(data), call, "0" * 16, datetime(2026, 11, 5, tzinfo=UTC), interval=1.0)
         assert spec.paths == (f"/v1/host/{subject}", "/v1/fixed") and spec.host == "api.example.com" and spec.max_requests == 32

@@ -1868,8 +1868,10 @@ def test_the_broker_is_closed_before_the_guard_is_removed_and_never_outlives_the
     if tool == "hangs":
         hang()
         middle.append(("kill_name", NAME))
-        with pytest.raises(container.RunError, match=r"^tool did not finish in 7 seconds and was killed$"):
+        with pytest.raises(container.RunError, match=r"^tool did not finish in 7 seconds and was killed$") as info:
             box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7, ran=lambda: log.append(("ran",)), broker=a_launch())
+        # The broker was closed and its report read before the run raised, so the RunError carries that report.
+        assert info.value.broker == REPORT
     else:
         outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7, ran=lambda: log.append(("ran",)), broker=a_launch())
         assert outcome.broker == REPORT
@@ -1884,10 +1886,16 @@ def test_a_broker_that_fails_to_start_runs_no_tool_and_removes_the_guard(backend
     if guard_stays:
         switch.remove_fails("the daemon did not answer")
     launch = a_launch()
-    raised = container.UnstoppedError if guard_stays else kbroker.BrokerError
-    with pytest.raises(raised) as info:
+    # A guard whose removal the daemon did not confirm is named in the BrokerError itself, in its text and its
+    # `left`, so the caller still reads that no tool started, and marks the call unstopped.
+    with pytest.raises(kbroker.BrokerError) as info:
         box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, ran=lambda: log.append(("ran",)), broker=launch)
+    assert type(info.value) is kbroker.BrokerError
     assert str(info.value).startswith(said) and CANARY.decode() not in str(info.value)
+    if guard_stays:
+        assert "the daemon did not answer" in info.value.left and str(info.value).endswith(info.value.left)
+    else:
+        assert info.value.left is None and str(info.value) == said
     # No tool started, `ran` was never called, no broker is left to close, and the guard was removed as today.
     assert log == [("start", GUARD_NAME), ("start", BROKER_NAME), ("remove", GUARD_NAME)]
     assert launch.credential.key == bytearray(len(CANARY))

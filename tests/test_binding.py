@@ -506,6 +506,7 @@ BROKER_MAP = {
     "credential": {"header": "Authorization", "scheme": "Bearer"},
     "accept": "application/json",
     "max_requests": 1,
+    "budget": {"requests": 100, "per_days": 30},
     "subject": "address",
 }
 
@@ -540,7 +541,7 @@ def test_a_broker_map_and_the_broker_image_move_exec_sha256(root):
     assert rebuilt["broker"]["map"] == BROKER_MAP and rebuilt["broker"]["image"] != bound["broker"]["image"]
     # Each value of the map moves it too.
     seen = {binding.digest(bound), binding.digest(rebuilt)}
-    for key, value in (("max_requests", 2), ("paths", ["/v2/host/{subject}"]), ("accept", "application/xml"), ("subject", "name"), ("host", "api.example.org")):
+    for key, value in (("max_requests", 2), ("paths", ["/v2/host/{subject}"]), ("accept", "application/xml"), ("subject", "name"), ("host", "api.example.org"), ("budget", {"requests": 50, "per_days": 30})):
         brokered_rdap(root, {**BROKER_MAP, key: value})
         moved = rdap(root)
         assert moved["broker"]["map"][key] == value

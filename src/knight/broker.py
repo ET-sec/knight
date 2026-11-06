@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import re
 import struct
@@ -59,6 +60,7 @@ CLOSE_SECONDS = 10.0
 KILL_SECONDS = 10  # container.KILL_SECONDS: how long one docker kill may take
 MAX_PATHS = 16  # broker/serve.py MAX_PATHS
 MAX_REQUESTS = 32  # broker/serve.py MAX_REQUESTS
+MAX_INTERVAL = 3600  # broker/serve.py MAX_INTERVAL: seconds between two upstream connections, at most
 # The most of one reply the broker reads. serve.py takes up to 16 MiB, but it buffers the whole body and scrubbing
 # copies it, inside a container with MEMORY, so the harness asks for a quarter of that.
 MAX_REPLY = 4 * 1024 * 1024
@@ -104,9 +106,11 @@ SLOT = "{subject}"
 class BrokerError(Exception):
     """A call's broker cannot be built or started, or did not say it was ready. Its text names the key id, never the key.
 
-    `left` says why a broker that was started and then killed by name may still run, holding its key, when the daemon
-    did not confirm that kill; it is None when the kill was confirmed or no broker ran. The call that raised it keeps
-    its start open while it is set, so a halt or knight reconcile still looks for that broker.
+    `left` says what of the call may still run once the broker did not start: why a broker that was started and then
+    killed by name may still run, holding its key, when the daemon did not confirm that kill, and the call's guard,
+    which container.Docker.run and tests/fakebackend.py add, to the text too, when the daemon did not confirm its
+    removal. It is None when nothing is left. The call that raised it keeps its start open while it is set, so a halt
+    or knight reconcile still looks for what it names.
     """
 
     def __init__(self, *args: object, left: str | None = None) -> None:
@@ -162,6 +166,8 @@ class Spec:
     max_requests: int
     max_reply: int
     until: int  # seconds since the epoch: the guard's own until, past which the broker serves nothing
+    # Seconds the broker keeps between two upstream connections: the source's catalog interval (osint.interval_seconds).
+    interval: float = 0.0
 
     def __post_init__(self) -> None:
         why = self._refusal()
@@ -212,6 +218,14 @@ class Spec:
             return f"its reply cap is not from 1 to {MAX_REPLY} bytes"
         if not _whole(self.until, 1, 2**53):
             return "its deadline is not a whole number of seconds since the epoch"
+        interval = self.interval
+        if (
+            not isinstance(interval, (int, float))
+            or isinstance(interval, bool)
+            or not math.isfinite(interval)
+            or not 0 <= interval <= MAX_INTERVAL
+        ):
+            return f"its interval is not from 0 to {MAX_INTERVAL} seconds"
         return None
 
 
@@ -222,13 +236,19 @@ def _epoch(until: datetime) -> int:
 
 
 def spec_for(
-    prof: profile.Profile, call: Mapping[str, Any], key_id: str, until: datetime
+    prof: profile.Profile,
+    call: Mapping[str, Any],
+    key_id: str,
+    until: datetime,
+    *,
+    interval: float,
 ) -> Spec:
     """The spec for `call`'s broker: the profile's broker map, each path template filled from the subject alone.
 
     The subject goes in as written and nothing is percent-encoded, so a subject that is not one path segment
     (SEGMENT) is refused, and so is a template with any slot but `{subject}` or a filled path the broker would refuse.
-    The address is the one the gate passed for the call's destination, and `until` the guard's own until.
+    The address is the one the gate passed for the call's destination, `until` the guard's own until, and `interval`
+    the source's catalog interval, which the broker keeps between the requests it forwards.
     """
     tool = call.get("tool")
     mapping = prof.data.get("broker")
@@ -272,6 +292,7 @@ def spec_for(
         max_requests=form.get("max_requests", 0),
         max_reply=MAX_REPLY,
         until=_epoch(until),
+        interval=interval,
     )
 
 
@@ -300,6 +321,9 @@ def broker_args(spec: Spec) -> list[str]:
         str(spec.max_requests),
         "--max-reply",
         str(spec.max_reply),
+        # In whole milliseconds, rounded up, so the broker never keeps less than the source's interval.
+        "--interval",
+        f"{math.ceil(round(spec.interval * 1000, 6)) / 1000:.3f}",
         "--until",
         str(spec.until),
     ]

@@ -15,12 +15,16 @@ own --header with the --scheme and the key, identity encoding and Connection: cl
 port 443, with Transport Layer Security (TLS) 1.2 or later, and checks the certificate against --host. It resolves no
 name and follows no redirect. It reads the whole reply, at most --max-reply bytes, scrubs the key from it raw,
 percent-encoded and in base64, and hands the tool only the status, the content type, a computed length and the body.
+It keeps the source's rate as the tool does: no upstream connection opens sooner than --interval seconds (from 0 to
+MAX_INTERVAL, in whole milliseconds at most) after the one before, and the stop or --until ends that wait with
+call_ended, with nothing dialled.
 
 Every refusal is answered HTTP 421 (502 when upstream failed) with header `X-Knight-Broker: <code>`, and a refusal
 sends nothing upstream. The codes: call_ended (standard input closed or --until passed), malformed, target (absolute,
 authority or asterisk form), method, path, body (a Content-Length other than 0, any Transfer-Encoding, or bytes after
 the head), rate_cap (past --max-requests) and upstream. The stop and the deadline are checked after a request is
-parsed, immediately before the upstream connection, and again before the request is sent. At the stop the listener
+parsed, through the wait for --interval, immediately before the upstream connection, and again before the request
+is sent. At the stop the listener
 is closed, the connection in hand and every connection queued on the listener are answered call_ended, and nothing
 more is dialled.
 
@@ -68,6 +72,7 @@ LINGER_MAX = 64 * 1024  # bytes read and dropped while lingering
 MAX_PATHS = 16
 MAX_REQUESTS = 32
 MAX_REPLY = 16 * 1024 * 1024
+MAX_INTERVAL = 3600  # seconds between two upstream connections, at most
 REFUSAL_CAP = 32
 PR_SET_DUMPABLE = 4
 WITHHELD = b"[withheld]"
@@ -96,6 +101,13 @@ Connect = Callable[[str, float], socket.socket]
 def now() -> float:
     """The clock --until is read against, in seconds since the epoch."""
     return time.time()
+
+
+def pause(wake: socket.socket, seconds: float) -> None:
+    """Wait at most `seconds`, and no longer once the stop has made `wake` readable."""
+    with selectors.DefaultSelector() as sel:
+        sel.register(wake, selectors.EVENT_READ)
+        sel.select(seconds)
 
 
 class Fatal(Exception):
@@ -165,6 +177,13 @@ def _path(text: str) -> str:
     return text
 
 
+def _interval(text: str) -> float:
+    """Seconds from 0 to MAX_INTERVAL, written as digits with at most three after the point."""
+    if not re.fullmatch(r"[0-9]{1,4}(\.[0-9]{1,3})?", text) or float(text) > MAX_INTERVAL:
+        raise ValueError(text)
+    return float(text)
+
+
 def _until(text: str) -> float:
     value = float(text)
     if not math.isfinite(value):
@@ -184,6 +203,7 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--accept", required=True, type=_matching(MEDIA))
     ap.add_argument("--max-requests", required=True, type=_whole(1, MAX_REQUESTS))
     ap.add_argument("--max-reply", required=True, type=_whole(1, MAX_REPLY))
+    ap.add_argument("--interval", required=True, type=_interval)
     ap.add_argument("--until", required=True, type=_until)
     a = ap.parse_args(argv)
     if not 1 <= len(a.path) <= MAX_PATHS:
@@ -339,9 +359,24 @@ class Broker:
         self.paths = {p.encode("ascii") for p in a.path}
         self.forwarded = 0
         self.refusals = 0
+        # When the last upstream connection was dialled, by now(); None before the first.
+        self.dialled: float | None = None
 
     def ended(self) -> bool:
         return self.stop.is_set() or now() >= self.a.until
+
+    def space(self) -> None:
+        """Wait until --interval seconds have passed since the last upstream connection, reading the stop and the
+        deadline at least every POLL_SECONDS; either ends the wait with call_ended."""
+        if self.dialled is None:
+            return
+        while True:
+            if self.ended():
+                raise Refused("call_ended")
+            left = self.dialled + self.a.interval - now()
+            if left <= 0:
+                return
+            pause(self.wake, min(left, POLL_SECONDS, max(0.0, self.a.until - now())))
 
     def serve(self) -> None:
         self.listener.setblocking(False)
@@ -469,6 +504,10 @@ class Broker:
     def forward(self, conn: socket.socket, target: bytes) -> None:
         if self.ended():
             raise Refused("call_ended")
+        self.space()
+        if self.ended():
+            raise Refused("call_ended")
+        self.dialled = now()
         try:
             raw = self.connect(self.a.address, UPSTREAM_SECONDS)
         except OSError:

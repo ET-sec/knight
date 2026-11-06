@@ -30,6 +30,12 @@ broker:
   credential: {header: Authorization, scheme: Bearer}
   accept: application/vnd.censys.api.v3.host.v1+json
   max_requests: 1
+  # The key's budget across calls, counted from the audit chain per key id:
+  # 100 requests per 30 days stands for Censys Free's 100 credits a month
+  # (owner question 5). That figure was not checked again against Censys; the
+  # operator lowers this to their own plan's credits. Raising it moves the
+  # profile's exec_sha256.
+  budget: {requests: 100, per_days: 30}
   subject: address
 forbidden_flags: []
 capabilities: []

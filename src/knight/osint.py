@@ -20,8 +20,14 @@ for one call, failing closed at every step:
    needs a key the audit chain names, in a key file whose clear id is that
    one, and a broker host that is the destination the gate passed; a lookup
    without that key is refused `tool_key_missing`, class `operator`, with
-   nothing sent. Then make the fetcher's images ready, the guard's and, for
-   a brokered lookup, the broker's, and ask the
+   nothing sent. Its key id has a budget across calls (the broker map's
+   `budget`): the requests the chain says its brokers forwarded in the last
+   `per_days` days, each call counted once and a call whose report was lost,
+   or whose start no query settles, at the whole cap, plus this lookup's cap
+   must fit it, or the lookup is refused `key_budget_spent`, class
+   `operator`, with nothing sent (key_budget_used); it is read again under
+   the source's lock. Then make the fetcher's images ready, the guard's and,
+   for a brokered lookup, the broker's, and ask the
    Docker daemon that will run it who it is, as run.execute does: a daemon
    that does not answer fails the lookup, every query recorded after that
    names the daemon, and an exploit or capture class source on a rootful
@@ -49,15 +55,17 @@ for one call, failing closed at every step:
    after the start is its key opened (records.open_tool_key) and handed to
    the call's broker (broker.py), which starts in the guard's network after
    the guard and before the fetcher, takes the key on its standard input
-   alone, and adds it to the one request it forwards; the fetcher asks the
-   broker on loopback and never holds the key.
+   alone, and adds it to each request it forwards, at most the profile's
+   `max_requests` and no sooner than the source's catalog interval after the
+   one before; the fetcher asks the broker on loopback and never holds the
+   key.
 4. Record every query in the audit chain: source, subject, time, bytes sent
    and received and the SHA-256 of the reply, and refused, skipped and failed
    ones too. A brokered lookup's queries name its key id, and those written
    once the run returns the broker's counts (`broker_requests`,
-   `broker_refused`), or `broker_report: lost` when its report was
-   incomplete or the run ended in a run error. A 403 or 429 stops the
-   source for the rest of the run. A halt or a lane stop while the fetch
+   `broker_refused`), also when the run ended in a run error once the
+   report was read, or `broker_report: lost` when it was not read whole. A
+   403 or 429 stops the source for the rest of the run. A halt or a lane stop while the fetch
    runs kills the fetcher: its queries are
    recorded, the call reads as halted, and nothing it found is kept. A run
    stop lets a fetch already under way finish. The fetcher's timeout is cut
@@ -110,7 +118,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -157,6 +165,8 @@ QUERY, FACTS, STOPPED = "osint_query", record_store.OSINT_FACTS, "osint_source_s
 FETCH_ERROR, FETCH_SKIPPED = "fetch_error", "fetch_skipped"
 # The code of a brokered lookup refused because the engagement keeps no key for its source that the chain names.
 TOOL_KEY_MISSING = "tool_key_missing"
+# The code of a brokered lookup refused because its key id's budget across calls (the broker map's `budget`) is spent.
+KEY_BUDGET_SPENT = "key_budget_spent"
 # What a brokered lookup's queries say in `broker_report` when the broker's report was incomplete; its counts are null.
 BROKER_REPORT_LOST = "lost"
 # The gate's hostname() rule, so a subject the gate could never match is refused before anything is recorded.
@@ -978,6 +988,14 @@ def _execute(
         host = prof.broker.get("host")
         if host not in (src.get("endpoints") or []) or host != call["destination"]:
             return refuse([f"the broker map of source {call['tool']} names host {host!r}, which is not {call['destination']}, the catalog endpoint the gate passed for this lookup"], cls=failure.INFRA_FATAL)
+        # The key's budget across calls, read from the chain before any image, the source's lock and the rate wait,
+        # with nothing sent and nothing opened: a spent budget is the operator's to raise or wait out, never counted.
+        try:
+            spent = budget_refusal(chain(call["engagement"]), call["tool"], named, prof.broker, now())
+        except audit.LockTimeout as exc:
+            return refuse([str(exc)], "failed", cls=exc.failure_class)
+        if spent is not None:
+            return refuse([spent], cls=failure.OPERATOR, code=KEY_BUDGET_SPENT)
     broker_image = ""
     try:
         argv = prof.argv({}, {
@@ -1055,6 +1073,11 @@ def _execute(
         halted_status = stopped_by(entries, call["run_id"], call["tool"])
         if halted_status is not None:
             return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], cls=failure.TOOL, source_stopped=True)
+        if prof.broker is not None:
+            # Read again under the lock, so a lookup of the same key that took it first and spent the budget is counted.
+            spent = budget_refusal(entries, call["tool"], call["key_id"], prof.broker, now())
+            if spent is not None:
+                return refuse([spent], cls=failure.OPERATOR, code=KEY_BUDGET_SPENT)
         # The longer of two waits: from this engagement's last query, and from the last send by any engagement.
         at = now()
         wait = wait_needed(entries, call["tool"], interval, at)
@@ -1129,7 +1152,7 @@ def _execute(
             try:
                 if key_id != call["key_id"]:
                     raise brokers.BrokerError(f"the API key file of source {call['tool']} now holds key id {key_id}, and this lookup started with {call['key_id']}")
-                spec = brokers.spec_for(prof, call, key_id, until=until)
+                spec = brokers.spec_for(prof, call, key_id, until=until, interval=interval)
                 launch = brokers.Launch(spec, brokers.Credential(key_id, key), broker_image)
             except brokers.BrokerError as exc:
                 key[:] = bytes(len(key))
@@ -1155,7 +1178,8 @@ def _execute(
         except brokers.BrokerError as exc:
             # The broker did not say it was ready, so no fetcher started and nothing was sent; its text names the key id
             # alone, and its key was zeroed. A broker whose kill its daemon did not confirm may still run holding the
-            # key, so its query keeps the start open (audit.open_starts) for a halt or knight reconcile to find.
+            # key, and when the daemon did not confirm the guard gone its text says so too (BrokerError.left); either
+            # way its query keeps the start open (audit.open_starts) for a halt or knight reconcile to find.
             gone = {"unstopped": True} if exc.left is not None else {}
             # A halt or a lane stop during its ready wait kills the lane's containers, the broker's among them, so its
             # error follows the stop and the lookup reads halted, as a fetch killed by one does below.
@@ -1167,14 +1191,12 @@ def _execute(
         except container.RunError as exc:
             # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.
             # A fetch whose only failure was its guard's removal finished; one whose kill or guard removal its daemon
-            # did not confirm keeps its start open (audit.open_starts). A broker that never said ready beside a guard
-            # whose removal was not confirmed raises here too (container.ended), with no fetcher started: that query
-            # says nothing was sent and no fetch ran.
+            # did not confirm keeps its start open (audit.open_starts).
             unstopped = {"unstopped": True} if isinstance(exc, container.UnstoppedError) else {}
             if prof.broker is not None:
-                # A broker box.run started is closed and its report read before box.run raises, and the RunError
-                # carries no report (container.Docker.run), so the counts are unknown: the query says the report was lost.
-                reported.update(broker_counts(None, lost=True))
+                # A broker box.run started is closed and its report read before box.run raises, and the RunError carries
+                # that report (container.RunError.broker); with none read the counts are unknown and the report is lost.
+                reported.update(broker_counts(exc.broker, lost=exc.broker is None))
             if exc.window_cut and window_bound:
                 # The fetch ran into the window end and was killed there: the window stopped it, as a halt would. A cut
                 # at a hard deadline before the window end is the fetcher's own timeout, as the profile's would be.
@@ -1448,14 +1470,65 @@ def broker_counts(report: brokers.Report | None, *, lost: bool = False) -> dict[
 
     The requests it forwarded and its refusals by code; zero requests and no refusals when no broker started (a lookup
     stopped before its broker); and `broker_report: lost` with null counts when its report was incomplete, or `lost` is
-    set because box.run raised a RunError that dropped the report, since Knight cannot vouch for a count it never got
-    whole. A broker that never said ready (BrokerError) gets nothing from here, so its query carries no count.
+    set because box.run raised a RunError that carries no report (RunError.broker), since Knight cannot vouch for a
+    count it never got whole. A broker that never said ready (BrokerError) gets nothing from here, so its query carries
+    no count.
     """
     if lost or (report is not None and not report.complete):
         return {"broker_report": BROKER_REPORT_LOST, "broker_requests": None, "broker_refused": None}
     if report is None:
         return {"broker_requests": 0, "broker_refused": {}}
     return {"broker_requests": report.requests, "broker_refused": dict(report.refused)}
+
+
+def key_budget_used(entries: list[dict[str, Any]], key_id: str, cap: int, since: datetime) -> int:
+    """The requests the chain says the brokers of `key_id` forwarded since `since`, counted once per call.
+
+    A call is counted when its start or one of its queries names the key id at or after `since`; a time Knight cannot
+    read counts as inside the window. All of a call's queries carry the same counts, so it counts their largest
+    `broker_requests`. A call that may have forwarded requests no query counts takes the whole `cap`, the profile's
+    `max_requests` now: one whose report was lost, one whose start no query settles yet (in flight, or its process
+    died), and one knight reconcile settled as abandoned. A call refused before its broker forwarded nothing.
+    """
+    calls: set[str] = set()
+    queries: dict[str, list[dict[str, Any]]] = {}
+    for e in entries:
+        data = e.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("call_id"), str):
+            continue
+        if e.get("kind") == QUERY:
+            queries.setdefault(data["call_id"], []).append(data)
+        if e.get("kind") not in (QUERY, audit.CALL_STARTED) or data.get("key_id") != key_id:
+            continue
+        try:
+            at = datetime.strptime(e.get("time") or "", "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
+        except (TypeError, ValueError):
+            at = since
+        if at >= since:
+            calls.add(data["call_id"])
+    used = 0
+    for call_id in calls:
+        said = queries.get(call_id, [])
+        counts = [d["broker_requests"] for d in said if type(d.get("broker_requests")) is int]
+        if any(d.get("broker_report") == BROKER_REPORT_LOST for d in said):
+            used += cap
+        elif counts:
+            used += max(counts)
+        elif not said or any(d.get("status") == reconcile.ABANDONED for d in said):
+            used += cap
+    return used
+
+
+def budget_refusal(entries: list[dict[str, Any]], tool: str, key_id: str, broker: dict[str, Any], at: datetime) -> str | None:
+    """Why a lookup of `tool` with `key_id` would spend past its key's budget (key_budget_used), or None when it fits."""
+    budget, cap = broker["budget"], broker["max_requests"]
+    used = key_budget_used(entries, key_id, cap, at - timedelta(days=budget["per_days"]))
+    if used + cap <= budget["requests"]:
+        return None
+    return (
+        f"key {key_id} of source {tool} has forwarded {used} of the {budget['requests']} requests its budget allows "
+        f"in {budget['per_days']} days, and this lookup may forward {cap} more, so nothing is sent"
+    )
 
 
 def add_key(engagement: str, source_name: str, key: bytes | bytearray, verified_scope: dict[str, Any]) -> str:

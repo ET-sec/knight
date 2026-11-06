@@ -93,7 +93,10 @@ ESTIMATE_KEYS = {"requests_at_least", "requests_at_most", "more_when", "bytes_ou
 # it is one of the source's catalog endpoints and the destination the gate passed is the harness's check (osint.py).
 BROKER_SLOT = "broker.url"
 BROKER_URL = "http://127.0.0.1:9480"  # broker.URL
-BROKER_KEYS = ("accept", "credential", "host", "max_requests", "method", "paths", "subject")
+BROKER_KEYS = ("accept", "budget", "credential", "host", "max_requests", "method", "paths", "subject")
+BROKER_BUDGET_KEYS = ("per_days", "requests")
+BROKER_MAX_BUDGET = 1_000_000  # requests one key may forward in a budget's window, at most
+BROKER_MAX_BUDGET_DAYS = 366
 BROKER_METHODS = ("GET",)
 BROKER_CREDENTIALS = ({"header": "Authorization", "scheme": "Bearer"},)
 BROKER_SUBJECTS = ("address", "name")  # the canonical subject shape the paths take
@@ -461,7 +464,9 @@ def _validate_broker(broker: Any, lane: str) -> None:
     origin form whose only slot is the whole `{subject}`, `credential` the form the broker adds the key in (an
     Authorization header with the Bearer scheme, the only one), `accept` one media type, `max_requests` the most
     requests it forwards in one call, and `subject` the canonical subject shape the paths take, an address or a name.
-    The broker refuses anything else (broker/serve.py), so a map it would refuse never loads.
+    The broker refuses anything else (broker/serve.py), so a map it would refuse never loads. `budget` is the key's
+    across calls, `{requests, per_days}`: the most requests the brokers of one key id may forward in any `per_days`
+    days, which osint.py reads from the chain before each lookup; it is at least `max_requests`, so one call fits.
     """
     if lane != "osint":
         raise ProfileError(f"broker is a map for the osint lane only, and this profile is in the {lane} lane")
@@ -489,6 +494,14 @@ def _validate_broker(broker: Any, lane: str) -> None:
     cap = broker["max_requests"]
     if type(cap) is not int or not 1 <= cap <= BROKER_MAX_REQUESTS:
         raise ProfileError(f"broker max_requests {cap!r} must be a whole number from 1 to {BROKER_MAX_REQUESTS}")
+    budget = broker["budget"]
+    if not isinstance(budget, dict) or set(budget) != set(BROKER_BUDGET_KEYS):
+        raise ProfileError("broker budget must be a map with exactly the keys per_days and requests")
+    requests, days = budget["requests"], budget["per_days"]
+    if type(requests) is not int or not cap <= requests <= BROKER_MAX_BUDGET:
+        raise ProfileError(f"broker budget requests {requests!r} must be a whole number from max_requests, {cap}, to {BROKER_MAX_BUDGET}")
+    if type(days) is not int or not 1 <= days <= BROKER_MAX_BUDGET_DAYS:
+        raise ProfileError(f"broker budget per_days {days!r} must be a whole number from 1 to {BROKER_MAX_BUDGET_DAYS}")
     if broker["subject"] not in BROKER_SUBJECTS:
         raise ProfileError(f"broker subject {broker['subject']!r} must be {' or '.join(BROKER_SUBJECTS)}")
 

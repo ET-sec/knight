@@ -647,10 +647,12 @@ class FakeBackend:
                 report = self.broker_report
             left = self._remove(run.guard_box) if run.guard_box is not None else None
         left = container.broker_left(report, run.name, left)
+        container.broker_unstarted(failed, left)
         try:
             outcome = container.ended(why, proc, failed, left, round(time.monotonic() - started, 3))
         except container.RunError as exc:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
+            exc.broker = report
             raise
         outcome.closed, outcome.guarded, outcome.broker = closed, guarded, report
         return outcome

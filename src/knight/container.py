@@ -165,6 +165,9 @@ class RunError(Exception):
 
     # Set by Backend.run when the tool was killed at a timeout its deadline, the window end, had cut short.
     window_cut = False
+    # Set by Backend.run to the call's broker report when its close read one, so a fetch that ended in a run error
+    # still records what its broker forwarded; None when the call had no broker or its report was not read.
+    broker: brokers.Report | None = None
 
 
 class UnstoppedError(RunError):
@@ -733,6 +736,20 @@ def broker_left(report: brokers.Report | None, name: str, left: Exception | None
     return both
 
 
+def broker_unstarted(failed: Exception | None, left: Exception | None) -> None:
+    """Raise `failed`, a broker that did not start, with `left` added when its guard's removal was not confirmed.
+
+    No tool started beside it and no request went out, so the call stays a broker that did not start, with nothing
+    sent, rather than a run error, and BrokerError.left says what may still stand so the call is marked unstopped.
+    Docker.run and tests/fakebackend.py both call this before ended(); it returns for any other run.
+    """
+    if not isinstance(failed, brokers.BrokerError) or left is None:
+        return
+    failed.left = f"{failed.left}; {left}" if failed.left else str(left)
+    failed.args = (f"{failed}; {left}",)
+    raise failed
+
+
 class Docker:
     """Containers on one local Docker daemon, each tool behind a guard container of its own, except a `none` spec's, which has no network and no guard."""
 
@@ -997,11 +1014,13 @@ class Docker:
             if not why and launch is not None:
                 # The broker starts last before the tool, in the guard's network, and returns only once it says it is
                 # ready; a BrokerError lands in `failed` below, so no tool starts beside a broker that is not ready.
-                handle = brokers.start(
-                    launch.spec, launch.credential, daemon=self.daemon, name=name, image=launch.image, guard_name=guard_name,
-                    run_id=isolation.run_id, engagement=isolation.engagement, lane=isolation.lane,
-                    call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
-                )
+                # It can take broker.READY_SECONDS, so a bound call names it as its docker run in flight, in its start stage.
+                with observe.stage("start"), observe.in_flight("docker run"):
+                    handle = brokers.start(
+                        launch.spec, launch.credential, daemon=self.daemon, name=name, image=launch.image, guard_name=guard_name,
+                        run_id=isolation.run_id, engagement=isolation.engagement, lane=isolation.lane,
+                        call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
+                    )
                 # Its start can take up to broker.READY_SECONDS, so a halt or a stop in that time, or the window's
                 # end, still keeps the tool from starting, as for the guard's start.
                 why = stopped(True) if stopped else None
@@ -1040,15 +1059,20 @@ class Docker:
             failed = exc
         finally:
             try:
-                # The broker never outlives the tool: closed first, while its guard still stands.
-                report = handle.close() if handle is not None else None
+                # The broker never outlives the tool: closed first, while its guard still stands. Its close can take
+                # broker.CLOSE_SECONDS, so it is named as its start is.
+                if handle is not None:
+                    with observe.stage("start"), observe.in_flight("docker run"):
+                        report = handle.close()
             finally:
                 left = self._remove(guard_name) if guarded else None
         left = broker_left(report, name, left)
+        broker_unstarted(failed, left)
         try:
             outcome = ended(why, proc, failed, left, round(time.monotonic() - started, 3))
         except RunError as exc:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
+            exc.broker = report
             raise
         outcome.closed, outcome.guarded, outcome.broker = closed, guarded, report
         return outcome

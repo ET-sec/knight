@@ -3203,6 +3203,8 @@ def test_the_censys_profile_runs_through_the_broker_and_declares_no_output():
         "host": "api.platform.censys.io", "method": "GET", "paths": ["/v3/global/asset/host/{subject}"],
         "credential": {"header": "Authorization", "scheme": "Bearer"}, "accept": "application/vnd.censys.api.v3.host.v1+json",
         "max_requests": 1, "subject": "address",
+        # Censys Free's 100 credits a month as 100 requests per 30 days (owner question 5), until the operator lowers it.
+        "budget": {"requests": 100, "per_days": 30},
     }
     # The broker's host is the source's one catalog endpoint, and the fetcher is handed the broker's address alone.
     assert osint.source("censys")["endpoints"] == [prof.broker["host"]]
@@ -3212,7 +3214,7 @@ def test_the_censys_profile_runs_through_the_broker_and_declares_no_output():
     assert fetcher().BROKER == broker.URL == profile.BROKER_URL
     assert prof.data["parser"] == osint.parser_name("censys") == "censys_host_v1"
     # The path the fetcher asks is the one path the call's broker forwards, with the Accept value the fetcher sends.
-    spec = broker.spec_for(prof, {"tool": "censys", "subject": "198.51.100.7", "destination_address": PUBLIC}, "0123456789abcdef", until=datetime.now(UTC) + timedelta(minutes=5))
+    spec = broker.spec_for(prof, {"tool": "censys", "subject": "198.51.100.7", "destination_address": PUBLIC}, "0123456789abcdef", until=datetime.now(UTC) + timedelta(minutes=5), interval=10.0)
     asked = fetcher().questions("censys", "/", "ip_range", "198.51.100.7", [])
     assert spec.paths == tuple(q["path"] for q in asked) and {q["accept"] for q in asked} == {spec.accept}
 
@@ -3373,6 +3375,8 @@ def test_the_record_holds_the_key_id_and_the_broker_counts_only(signed, box, bro
     assert (spec.key_id, spec.address, spec.host, spec.paths) == (key_id, PUBLIC, "api.platform.censys.io", ("/v3/global/asset/host/198.51.100.7",))
     hard = datetime.strptime(start["deadline"], commit.DEADLINE_FORMAT).replace(tzinfo=UTC)
     assert spec.until == int(commit.guard_until(hard, credential.window_end(doc)).timestamp())
+    # The broker keeps the source's catalog interval between the requests it forwards, as the fetcher does.
+    assert spec.interval == osint.interval_seconds(osint.source("censys")) == 10.0
 
 
 @needs_opa
@@ -3487,29 +3491,6 @@ def test_a_broker_whose_kill_was_not_confirmed_keeps_its_start_open(signed, box,
 
 
 @needs_opa
-def test_a_broker_that_did_not_start_beside_a_guard_that_may_stand_says_no_fetch_ran(signed, box, brokers, monkeypatch):
-    # The broker never said ready and the guard's removal was not confirmed, so box.run raised an UnstoppedError
-    # (container.ended): no fetcher started, so the query says nothing was sent and no fetch ran, keeps its start
-    # open for the guard and says the broker's report was lost.
-    doc = verified(signed, sources=CENSYS_SOURCES)
-    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
-    brokers.fails = f"the broker for censys key {key_id} did not say it was ready within 15 seconds and was killed"
-
-    def stuck(name, **_):
-        raise osint.guard.GuardError(f"egress guard {name} may not have been removed: docker rm did not finish in 60 seconds")
-
-    monkeypatch.setattr(osint.guard, "stop", stuck)
-    result = censys_lookup(box, doc)
-    assert result.status == "failed" and result.failure_class == failure.INFRA_TRANSIENT
-    (q,) = entries(osint.QUERY)
-    assert q["sent"] is False and q.get("unstopped") is True and q["broker_report"] == "lost"
-    assert q["reasons"][0].startswith("no fetch ran: ") and brokers.fails in q["reasons"][0], q["reasons"]
-    assert "the fetch ran" not in q["reasons"][0]
-    assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [q["start_entry"]]
-    assert box.cmds == [] and len(brokers.handed) == 1
-
-
-@needs_opa
 @pytest.mark.parametrize("stop", ["halt", "lane"])
 def test_a_broker_killed_by_a_halt_or_a_lane_stop_before_it_was_ready_reads_halted(signed, box, brokers, idle_daemons, stop):
     # A halt or a lane stop during the broker's ready wait kills the lane's containers, the broker's among them, so
@@ -3582,15 +3563,16 @@ def test_a_lost_broker_report_is_recorded_as_lost(signed, box, brokers):
 
 
 @needs_opa
+@pytest.mark.parametrize("complete", [True, False], ids=["report-read", "report-incomplete"])
 @pytest.mark.parametrize("at_window_end", [False, True])
-def test_a_brokered_fetch_cut_off_at_its_timeout_marks_its_broker_report_lost(signed, box, brokers, monkeypatch, at_window_end):
+def test_a_brokered_fetch_cut_off_at_its_timeout_records_the_report_the_harness_read(signed, box, brokers, monkeypatch, at_window_end, complete):
     # The fetcher timed out after its broker forwarded the request: box.run closed the broker and read its report,
-    # then raised the RunError the timeout caused, which carries no report (container.Docker.run). The query was sent
-    # and names the key id; Knight cannot vouch for a count it never got, so it says the report was lost and gives
-    # none. The same holds for a fetch killed at the window end, which reads as halted.
+    # then raised the RunError the timeout caused, carrying that report (container.Docker.run sets `broker` on it).
+    # The query was sent, names the key id and gives the broker's own counts; only a report that was not whole reads
+    # as lost. The same holds for a fetch killed at the window end, which reads as halted.
     doc = verified(signed, sources=CENSYS_SOURCES)
     key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
-    brokers.report = kbroker.Report(requests=1, refused={}, complete=True, unstopped=False)
+    brokers.report = kbroker.Report(requests=1, refused={"path": 1}, complete=complete, unstopped=False)
 
     def timed_out(cmd, name, timeout, **_):
         box.cmds.append(cmd)
@@ -3602,9 +3584,151 @@ def test_a_brokered_fetch_cut_off_at_its_timeout_marks_its_broker_report_lost(si
     assert (result.status, result.failure_class) == (("halted", failure.POLICY) if at_window_end else ("failed", failure.TOOL)), result.reasons
     (q,) = entries(osint.QUERY)
     assert q["sent"] is True and q["status"] == result.status and q["key_id"] == key_id
-    assert (q["broker_report"], q["broker_requests"], q["broker_refused"]) == ("lost", None, None)
-    assert {k for k in q if k.startswith(("broker", "key"))} == {"key_id", "broker_report", "broker_requests", "broker_refused"}
+    if complete:
+        assert (q["broker_requests"], q["broker_refused"]) == (1, {"path": 1})
+        assert {k for k in q if k.startswith(("broker", "key"))} == {"key_id", "broker_requests", "broker_refused"}
+    else:
+        assert (q["broker_report"], q["broker_requests"], q["broker_refused"]) == ("lost", None, None)
+        assert {k for k in q if k.startswith(("broker", "key"))} == {"key_id", "broker_report", "broker_requests", "broker_refused"}
     assert len(brokers.handed) == 1 and len(box.cmds) == 1 and KEY_CANARY.decode() not in chain_text()
+
+
+@needs_opa
+def test_a_broker_that_does_not_start_beside_a_guard_left_standing_is_recorded_unsent_and_unstopped(signed, box, brokers, monkeypatch):
+    # The broker never said ready, so no fetcher started and nothing was sent, and the daemon did not confirm the
+    # guard's removal: box.run raises the BrokerError with the guard named in it, and the query says sent false and
+    # unstopped, so its start stays open for a halt or knight reconcile to find the guard.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    brokers.fails = f"the broker for censys key {key_id} did not say it was ready within 15 seconds and was killed"
+
+    def stays(name, **_):
+        box.guards.append(("stopped", name))
+        raise osint.guard.GuardError(f"egress guard {name} may not have been removed: the daemon did not answer")
+
+    monkeypatch.setattr(osint.guard, "stop", stays)
+    result = censys_lookup(box, doc)
+    assert result.status == "failed" and result.failure_class == failure.INFRA_TRANSIENT, result.reasons
+    (q,) = entries(osint.QUERY)
+    assert q["sent"] is False and q["unstopped"] is True and q["key_id"] == key_id and q["status"] == "failed"
+    assert brokers.fails in q["reasons"][0] and "the daemon did not answer" in q["reasons"][0]
+    assert not any(k.startswith("broker") for k in q)
+    assert [s["seq"] for s in audit.open_starts(audit.read("lab-001"))] == [result.call["start_entry"]]
+    assert box.cmds == [] and len(brokers.handed) == 1
+
+
+@needs_opa
+def test_a_censys_lookups_broker_start_and_close_are_named_in_its_start_stage(signed, box, brokers, monkeypatch):
+    # The broker's start can take broker.READY_SECONDS and its close broker.CLOSE_SECONDS, so a bound brokered lookup
+    # names both as its docker run in flight, in its start stage, as it names the fetcher's run between them.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    writes = inflight_writes(monkeypatch)
+    observe.bind(INFLIGHT_CALL, "lab-001")
+    try:
+        result = censys_lookup(box, doc)
+        assert observe.read() == observe.Found([], 0)
+    finally:
+        observe.unbind()
+    assert result.status == "done", result.reasons
+    run = [("start", None), ("start", "docker run"), ("start", None)]
+    assert writes == [
+        ("qualify", None), ("qualify", "opa eval"), ("qualify", None),
+        ("qualify", None), ("qualify", "opa eval"), ("qualify", None),
+        ("prepare", None),
+        ("commit", None), ("commit", "chain lock wait"), ("commit", None),
+        *run, *run, *run,
+        ("collect", None),
+    ]
+
+
+def budgeted(monkeypatch, requests, per_days=30, cap=None):
+    """The censys profile's broker map with the budget given, and its request cap when `cap` is set."""
+
+    def broker(self):
+        if "broker" not in self.data:
+            return None
+        mapping = {**self.data["broker"], "budget": {"requests": requests, "per_days": per_days}}
+        return mapping if cap is None else {**mapping, "max_requests": cap}
+
+    monkeypatch.setattr(profile.Profile, "broker", property(broker))
+
+
+@needs_opa
+def test_a_spent_key_budget_refuses_before_the_source_lock(signed, box, brokers, monkeypatch):
+    # A key's budget across calls is read from the chain: the requests its brokers forwarded inside the budget's
+    # window, counted once per call, plus this lookup's cap, must fit it. Past that the lookup is refused
+    # key_budget_spent, class operator, which no run credential counts, before the source's lock and the rate wait,
+    # with nothing started and nothing sent. The budget is the key id's: a new key starts with all of it.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    budgeted(monkeypatch, requests=2)
+    for _ in range(2):
+        assert censys_lookup(box, doc).status == "done"
+    real_lock = osint.source_lock
+    monkeypatch.setattr(osint, "source_lock", no_source_lock)
+    result = censys_lookup(box, doc)
+    assert result.status == "refused" and result.failure_class == failure.OPERATOR, result.reasons
+    assert key_id in result.reasons[0] and "2 of the 2 requests" in result.reasons[0]
+    q = entries(osint.QUERY)
+    assert len(q) == 3 and q[-1]["reason_code"] == osint.KEY_BUDGET_SPENT == "key_budget_spent"
+    assert q[-1]["sent"] is False and q[-1]["failure_class"] == failure.OPERATOR and q[-1]["key_id"] == key_id
+    assert not failure.counted(q[-1]) and not any(k.startswith("broker") for k in q[-1])
+    assert len(entries(audit.CALL_STARTED)) == 2 and len(brokers.handed) == 2 and len(box.cmds) == 2
+    monkeypatch.setattr(osint, "source_lock", real_lock)
+    other = osint.add_key("lab-001", "censys", b"KNIGHTOTHERKEY+0123456789abcdef", doc)
+    assert censys_lookup(box, doc).status == "done"
+    assert entries(audit.CALL_STARTED)[-1]["key_id"] == other != key_id
+
+
+@needs_opa
+def test_a_lost_report_counts_the_whole_cap(signed, box, brokers, monkeypatch):
+    # A lookup whose broker report was lost may have forwarded every request its cap allows, so the budget counts
+    # it at the cap: here 2 of a budget of 3, and the next lookup, which may forward 2 more, is refused.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    budgeted(monkeypatch, requests=3, cap=2)
+    brokers.report = kbroker.Report(requests=0, refused={}, complete=False, unstopped=False, garbled=True)
+    assert censys_lookup(box, doc).status == "done"
+    assert [q["broker_report"] for q in entries(osint.QUERY)] == ["lost"]
+    monkeypatch.setattr(osint, "source_lock", no_source_lock)
+    result = censys_lookup(box, doc)
+    assert result.status == "refused" and result.failure_class == failure.OPERATOR, result.reasons
+    assert key_id in result.reasons[0] and "2 of the 3 requests" in result.reasons[0]
+    assert entries(osint.QUERY)[-1]["reason_code"] == osint.KEY_BUDGET_SPENT and len(brokers.handed) == 1
+
+
+def test_a_keys_budget_counts_each_call_once_inside_its_window():
+    # Every query of a brokered call carries the same counts, so a call is counted once. A call whose report was
+    # lost, a start no query names yet (in flight, or its process died) and a start knight reconcile abandoned may
+    # each have forwarded the whole cap. A call refused before its broker forwarded nothing. Queries and starts
+    # older than the window, and another key's, are not counted.
+    at = datetime(2026, 11, 6, 12, 0, 0, tzinfo=UTC)
+
+    def stamp(days):
+        return (at - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    def query(call_id, days, key="1111111111111111", **data):
+        return {"kind": osint.QUERY, "time": stamp(days), "data": {"call_id": call_id, **({"key_id": key} if key else {}), **data}}
+
+    def start(call_id, days, key="1111111111111111"):
+        return {"kind": audit.CALL_STARTED, "time": stamp(days), "data": {"call_id": call_id, "key_id": key}}
+
+    counted = {"broker_refused": {}}
+    lost = {"broker_report": "lost", "broker_requests": None, "broker_refused": None}
+    chain = [
+        start("a", 1), query("a", 1, broker_requests=3, **counted), query("a", 1, broker_requests=3, **counted),
+        start("b", 2), query("b", 2, **lost),
+        start("c", 31), query("c", 31, broker_requests=5, **counted),
+        start("d", 1, key="2222222222222222"), query("d", 1, key="2222222222222222", broker_requests=7, **counted),
+        start("e", 1), query("e", 1, sent=False, status="refused"),
+        query("f", 0, sent=False, status="refused", reason_code=osint.KEY_BUDGET_SPENT),
+        start("g", 0),
+        start("h", 3), query("h", 3, key=None, status=reconcile.ABANDONED, sent=None),
+    ]
+    assert osint.key_budget_used(chain, "1111111111111111", 4, at - timedelta(days=30)) == 3 + 4 + 4 + 4
+    assert osint.key_budget_used(chain, "2222222222222222", 4, at - timedelta(days=30)) == 7
+    assert osint.key_budget_used(chain, "1111111111111111", 4, at - timedelta(days=1, minutes=1)) == 3 + 4
 
 
 @needs_opa
