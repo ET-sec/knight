@@ -21,7 +21,7 @@ dependencies = [
 passkey = ["fido2>=2.2.0"]
 # The linters are pinned: CI runs the versions the lock holds, and a new release can add findings.
 # jsonschema checks the SARIF export against the vendored official schema in tests/fixtures/sarif/.
-dev = ["pytest>=8", "fido2>=2.2.0", "ruff==0.17.1", "mypy==2.4.0", "types-PyYAML==6.0.12.20260906", "hypothesis==6.170.8", "pytest-xdist==3.8.0", "markdown-it-py>=3", "jsonschema==4.26.0"]
+dev = ["pytest>=8", "fido2>=2.2.0", "ruff==0.17.3", "mypy==2.4.1", "types-PyYAML==6.0.12.20260906", "hypothesis==6.170.13", "pytest-xdist==3.8.0", "markdown-it-py>=3", "jsonschema==4.26.0"]
 
 [project.scripts]
 knight = "knight.cli:main"
