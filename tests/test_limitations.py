@@ -1879,10 +1879,12 @@ def test_known_gaps_names_the_event_log_limits() -> None:
     gap, effect, closed = _row_with(rows, "The in-flight record names only the waits Knight wraps")
     for name in (*observe.STAGES, *observe.LABELS):
         assert f"`{name}`" in effect, name
-    for part in ("system resolver", "without `--detach`", "its broker's start and its broker's close run outside any stage",
-                 "up to 15 seconds as its broker starts", "20 seconds or more as its broker closes"):
+    # The broker's start and close stand in the start stage; its key check and key
+    # opening still run outside any stage.
+    for part in ("system resolver", "without `--detach`", "key check and key opening run outside any stage",
+                 "its broker's start and close run in the `start` stage, waiting on `docker run`"):
         assert part in effect, part
-    assert "GA-297 pull request 2 commit 2" in closed, closed
+    assert "Not yet scheduled" in closed and "GA-297" not in closed, closed
     from knight import broker
     # The close waits CLOSE_SECONDS for the broker's done, then up to KILL_SECONDS for its kill by name.
     assert (broker.READY_SECONDS, broker.CLOSE_SECONDS + broker.KILL_SECONDS) == (15, 20)
@@ -2009,18 +2011,20 @@ def test_limitations_says_what_sealed_tool_keys_leave_open() -> None:
 
 
 def test_limitations_says_what_the_broker_leaves_open(tmp_path: Path) -> None:
-    """The broker adds the key and forwards exact GET paths with a bearer header. The Known gaps
-    rows say the broker's counts are its own word and a run error marks the broker's report lost; each names the pull
-    request 2 commit that closes it. Pull request 2 commit 1 closed the row that said the tool itself could reach the
-    API host: a brokered call's guard lets only the broker's user out to the destination, so the row is gone and the
-    guard's own rules name the owner match. Pull request 2 commit 3b turned the Shodan pins (the query credential form
-    and the shodan profile exist); the rows and the phrases below wait for commit 7."""
+    """The broker adds the key and forwards exact GET paths. Three rows are closed, so they
+    are gone and the code that closed each is pinned here instead: the guard lets only the broker's user out to
+    the destination (the tool can no longer reach the API host), the broker gives a key the query string form and
+    a tool that speaks no HTTP its standard input (no longer GET with a bearer header only), and Knight has a run
+    error carry the broker's report (no longer marked lost). The counts row stays, narrowed to what was added since:
+    shodan's cap, the owner rule, and a budget that reads these counts and fails closed on a forged one."""
     from test_guard import _guard_sh
 
-    from knight import broker, osint, profile
+    from knight import broker, container, osint, profile
 
     rows = _gap_rows()
-    assert not [row for row in rows if "The tool can reach the API host itself" in " ".join(row)]
+    for closed_row in ("The tool can reach the API host itself", "The broker forwards GET with a bearer header only",
+                       "A brokered fetch that ends in a run error marks its broker report lost"):
+        assert not [row for row in rows if closed_row in " ".join(row)], closed_row
     proc, rules = _guard_sh(tmp_path, "192.0.2.7", "443", "--owner", broker.UID.split(":")[0])
     assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
     owner = f"-m owner --uid-owner {broker.UID.split(':')[0]}"
@@ -2028,29 +2032,32 @@ def test_limitations_says_what_the_broker_leaves_open(tmp_path: Path) -> None:
         f"iptables -A OUTPUT -d 192.0.2.7 -p tcp --dport 443 {owner} -j ACCEPT"
     ]
     gap, effect, closed = _row_with(rows, "The broker's counts are its own word")
-    for phrase in ("`broker_requests`", "`broker_refused`", "undercount", "`max_requests`", "guard"):
+    for phrase in ("`broker_requests`", "`broker_refused`", "undercount", "`max_requests`", "guard",
+                   "1 for censys and for shodan", "`--uid-owner 65533`", "budget", "fails closed"):
         assert phrase in effect, phrase
     assert "no count kept by the guard is planned" in closed, closed
+    assert "GA-297 pull request 1" not in closed and "pull requests 1 and 2" in closed, closed
     assert profile.BROKER_MAX_REQUESTS == 32
-    gap, effect, closed = _row_with(rows, "The broker forwards GET with a bearer header only")
-    for phrase in ("`GET`", "`Authorization: Bearer`", "query parameter", "standard input", "Shodan"):
-        assert phrase in effect, phrase
-    assert "GA-297 pull request 2 commits 3 and 4" in closed, closed
+    # A forged count is read as the whole cap.
+    assert osint._forwarded({"broker_requests": -1}, 1) == 1 and osint._forwarded({"broker_requests": True}, 1) == 1
+    # The closed GET row: the query form and standard input delivery exist, and GET is the one method both sources use.
     assert profile.BROKER_METHODS == ("GET",)
-    # Pull request 2 commit 3b added the query form for Shodan; the row itself goes in commit 7, with the docs.
     assert profile.BROKER_CREDENTIALS == ({"header": "Authorization", "scheme": "Bearer"}, {"query": "key"})
-    gap, effect, closed = _row_with(rows, "A brokered fetch that ends in a run error marks its broker report lost")
-    for phrase in ("`broker_report`", "`lost`", "null", "`key_id`"):
-        assert phrase in effect, phrase
-    assert "GA-297 pull request 2 commit 2" in closed and "`exc.broker`" in closed, closed
+    shodan = profile.load("osint", "shodan")
+    assert shodan.broker is not None and shodan.broker["credential"] == {"query": "key"}
+    assert callable(container.key_feed) and "credential_delivery" in profile.__doc__
+    # The closed run error row: the run error carries the report, and a query keeps lost only when none was read.
+    assert "broker" in vars(container.RunError)
     assert osint.BROKER_REPORT_LOST == "lost"
     assert osint.broker_counts(None, lost=True) == {"broker_report": "lost", "broker_requests": None, "broker_refused": None}
-    assert (ROOT / "profiles" / "osint" / "shodan.yaml").exists()
-    pages = [(ROOT / name).read_text() for name in ("LIMITATIONS.md", "docs/osint.md", "docs/tools/osint.md",
-                                                     "docs/threat-model.md", "docs/decisions/0043-credential-broker.md")]
-    for claim in ("`key_budget_spent`", "Shodan lookups run", "shodan host lookups run"):
-        for page in pages:
-            assert claim not in page, claim
+    read = broker.Report(requests=1, refused={"path": 2}, complete=True, unstopped=False)
+    assert osint.broker_counts(read) == {"broker_requests": 1, "broker_refused": {"path": 2}}
+    pages = {name: (ROOT / name).read_text() for name in ("LIMITATIONS.md", "docs/osint.md", "docs/tools/osint.md",
+                                                           "docs/threat-model.md", "docs/decisions/0043-credential-broker.md")}
+    assert "`key_budget_spent`" in pages["docs/tools/osint.md"] and "`key_budget_spent`" in pages["LIMITATIONS.md"]
+    for page in pages.values():
+        assert "or the fetch ended in a run error" not in page
+        assert "until GA-297 pull request 2" not in page and "until pull request 2" not in page
 
 
 def test_decision_0018_and_0022_note_ga_297() -> None:
@@ -2059,7 +2066,9 @@ def test_decision_0018_and_0022_note_ga_297() -> None:
     label and the `toolkeys/` folder), and the index lists 0043 and names both notes."""
     decisions = ROOT / "docs" / "decisions"
     notes = (decisions / "0018-osint-lane.md").read_text().split("## Notes", 1)[1]
-    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-06:")]
+    # Pull request 2 adds a second note of the same date (test_decision_0043_records_pull_request_2), so this one is
+    # picked by its opening words.
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-06: owner decision 6 is built")]
     for phrase in ("owner decision 6", "`censys`", "`knight osint key add`", "broker", "Shodan", "decision 0043"):
         assert phrase in note, phrase
     notes = (decisions / "0022-evidence-sealed-per-engagement.md").read_text().split("## Notes", 1)[1]
@@ -2205,3 +2214,163 @@ def test_facts_lists_slice_3_6_pull_request_3b_as_merged() -> None:
     assert "3.6 pull request 3b" in merged and "3.6" not in merged
     for gap, _effect, closed in _gap_rows():
         assert not closed.startswith("Slice 3.6 pull request 3b"), gap
+
+
+
+
+
+
+def test_limitations_says_what_shodan_has_not_shown() -> None:
+    """The statuses Knight gives Shodan's bad key, plan refusal, missing record and
+    rate limit, whether an error echoes the key, and whether a reply is ever compressed come from no Shodan page and
+    no live reply. One row says so, and a live check the owner runs closes it."""
+    from knight import osint
+
+    gap, effect, closed = _row_with(_gap_rows(), "Shodan's error statuses, a key echo and compression are read from no live reply")
+    for phrase in ("only 200 and 404", "401", "403", "404", "429", "class `operator`", "class `infra_transient`",
+                   "`SETUP_STATUSES`", "`TRANSIENT_SOURCES`", "echo", "compressed", "`upstream`", "identity encoding"):
+        assert phrase in effect, phrase
+    for phrase in ("owner", "throwaway", "never by an agent"):
+        assert phrase in closed, phrase
+    assert set(osint.SETUP_STATUSES["shodan"]) == {401, 403, 404}
+    assert "shodan" in osint.TRANSIENT_SOURCES and set(osint.STOP_STATUSES) == {403, 429}
+    serve = (ROOT / "broker" / "serve.py").read_text()
+    assert 'b"Accept-Encoding: identity' in serve and 'getheader("Content-Encoding")' in serve
+
+
+def test_limitations_says_doctor_names_only_sources_the_chain_has_asked() -> None:
+    """Doctor reads each engagement's verified chain and no scope, so its
+    broker keys row names a keyed source with no key only once the chain has asked that source."""
+    from knight import doctor
+
+    gap, effect, closed = _row_with(_gap_rows(), "`knight doctor` names only the keyed sources a chain has asked")
+    for phrase in ("broker keys", "verified audit chain", "no scope", "`osint_query`", "`call_started`",
+                   "no lookup has asked", "`tool_key_missing`"):
+        assert phrase in effect, phrase
+    assert "`knight doctor --scope`" in closed and "M3" in closed, closed
+    assert (doctor.MACHINE, "broker keys", "broker_keys") in doctor.ROWS
+    assert "A source the chain never asked is not named" in " ".join((doctor.broker_keys.__doc__ or "").split())
+
+
+def test_limitations_says_a_key_budget_is_per_engagement() -> None:
+    """A key's budget is counted from the engagement's own chain per random key id, so
+    one token added to two engagements has two key ids and two budgets."""
+    from datetime import UTC, datetime, timedelta
+
+    from knight import osint
+
+    gap, effect, closed = _row_with(_gap_rows(), "A key's budget is counted per engagement and key id")
+    for phrase in ("`budget`", "100 requests in 30 days", "own audit chain", "random key id", "two engagements",
+                   "two key ids and two budgets", "twice"):
+        assert phrase in effect, phrase
+    assert "By design" in closed and "derives nothing from the key" in closed, closed
+    now = datetime.now(UTC)
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    one, other = "1" * 16, "2" * 16
+    chain = [
+        {"kind": "call_started", "time": stamp, "data": {"call_id": "c1", "key_id": one}},
+        {"kind": osint.QUERY, "time": stamp, "data": {"call_id": "c1", "key_id": one, "broker_requests": 1, "sent": True}},
+    ]
+    since = now - timedelta(days=30)
+    assert osint.key_budget_used(chain, one, 1, since) == 1
+    # The same chain says nothing of another key id, which is what a second engagement's key of the same token gets.
+    assert osint.key_budget_used(chain, other, 1, since) == 0
+
+
+def test_limitations_says_rootless_dockers_owner_match_is_unread() -> None:
+    """The live test that a brokered call's tool cannot reach the destination passed
+    on a rootful Docker daemon only; no rootless daemon has run it yet."""
+    from knight import broker
+
+    gap, effect, closed = _row_with(_gap_rows(), "Rootless Docker's reading of the broker's owner match is not yet taken")
+    for phrase in ("`-m owner --uid-owner 65533`", "rootful", "rootless", "user namespace", "subordinate",
+                   "`tests/live/test_broker_live.py`", "fails the guard's rule"):
+        assert phrase in effect, phrase
+    assert "CI lab job" in closed and "rootless daemon" in closed, closed
+    assert broker.UID.split(":")[0] == "65533"
+    live = (ROOT / "tests" / "live" / "test_broker_live.py").read_text()
+    assert "def test_the_tool_of_a_brokered_call_cannot_reach_the_destination(" in live
+
+
+def test_decision_0043_records_pull_request_2() -> None:
+    """Decision 0043 gains a dated section for what was built since, its stale consequence
+    lines are written as built, its Editions section says how standard input delivery and the budget differ by mode,
+    decision 0018 carries a dated note that corrects Shodan's plan, and the index names both."""
+    decisions = ROOT / "docs" / "decisions"
+    adr = (decisions / "0043-credential-broker.md").read_text()
+    assert "\nStatus: proposed, 2026-11-06. GA-297 pull requests 1 and 2 built" in adr
+    section = adr.split("\n## Pull request 2, 2026-11-06\n", 1)[1].split("\n## Consequences\n", 1)[0]
+    for phrase in (
+        # The guard's owner rule.
+        "`--owner 65533`", "`-m owner --uid-owner 65533`", "1 to 4294967294",
+        # Interval and budget.
+        "10 seconds for censys", "2 for shodan", "`budget`", "`key_budget_spent`", "again under it",
+        # The scrub forms covered, and the four not covered.
+        "upper, lower or mixed case", "Python's `quote`", "offsets 0, 1 and 2", "URL-safe", "padded or not",
+        "4 bits", "`\\/`", "Multipurpose Internet Mail Extensions (MIME)", "an encoding of an encoding", "stray `%`",
+        # The query parameter form.
+        "`{query: key}`", "`?minify=true`", "`key` parameter of its own", "request line",
+        # Standard input delivery.
+        "`credential_delivery: stdin`", "`reads_key_once: true`", "Never environment", "`SETUID`", "control stream",
+        # Events and key age.
+        "`key_opened`", "`broker_refused`", "`broker_report_lost`", "`osint.key_max_age_days`", "`key_too_old`",
+        "`tool_key` entry", "never the event log", "60 days",
+        # Shodan and its plan.
+        "`shodan_host_v1`", "IPv4", "at least a Shodan Membership", "Freelancer or higher",
+    ):
+        assert phrase in section, phrase
+    consequences = adr.split("\n## Consequences\n", 1)[1]
+    assert "The guard still lets the tool itself out" not in consequences
+    assert "The broker forwards `GET` with a bearer header only" not in consequences
+    assert "no budget is kept across calls" not in adr
+    editions = adr.split("\n## Editions\n", 1)[1].split("\n## Alternatives considered\n", 1)[0]
+    assert "| Mode | Standard input delivery and the key budget |" in editions
+    for mode in ("| Solo (built in GA-297 pull request 2) |", "| Team (design only, not built) |",
+                 "| Enterprise (design only, not built) |"):
+        assert editions.count(mode) == (2 if "pull request 2" not in mode else 1), mode
+    notes = (decisions / "0018-osint-lane.md").read_text().split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-06: owner decision 6's")]
+    for phrase in ("Freelancer or higher", "at least a Shodan Membership", "research-shodan.md", "point 7",
+                   "`shodan`", "GA-297 pull request 2", "decision 0043"):
+        assert phrase in note, phrase
+    index = (decisions / "README.md").read_text().splitlines()
+    row = next(line for line in index if line.startswith("| [0018]("))
+    assert "2026-11-06 for GA-297 pull request 2" in row, row
+    row = next(line for line in index if line.startswith("| [0043]("))
+    assert row.endswith("| Proposed, GA-297 pull requests 1 and 2 built |"), row
+
+
+def test_the_osint_pages_say_what_pull_request_2_built() -> None:
+    """docs/tools/osint.md and docs/osint.md say how shodan runs, each keyed source's interval
+    and budget, the key's max age, the scrub's forms, standard input delivery, what `knight osint queries`, `knight
+    status` and `knight doctor` show, and that GitHub is a slice of its own; docs/scope.md lists `key_max_age_days`;
+    the threat model's tool key row names the controls built since."""
+    tools = (ROOT / "docs" / "tools" / "osint.md").read_text()
+    for phrase in (
+        "`GET /shodan/host/<address>?minify=true`", "IPv4", "at least a Shodan Membership", "one every 2 seconds",
+        "one every 10 seconds", "100 requests in 30 days", "`key_budget_spent`", "`osint.key_max_age_days`",
+        "90 days", "60 days", "`key_too_old`", "upper, lower or mixed case", "URL-safe", "`\\/`", "(MIME)",
+        "`credential_delivery: stdin`", "`reads_key_once: true`", "`knight osint queries`", "broker keys",
+        "`knight status`", "Internet service provider (ISP)",
+    ):
+        assert phrase in tools, phrase
+    later = tools.split("\n## Not in slice 1\n", 1)[1].split("\n## ", 1)[0]
+    for phrase in ("GitHub", "slice of its own", "commit authors", "User-Agent"):
+        assert phrase in later, phrase
+    design = (ROOT / "docs" / "osint.md").read_text()
+    assert "`profiles/osint/shodan.yaml`" in design and "shodan.host.yaml" not in design
+    assert "five sources" in design.split("\n", 3)[2] and "`shodan`" in design.split("\n", 3)[2]
+    built = design.split("## 12. Slice 1 as built", 1)[1].split("\n## ", 1)[0]
+    for phrase in ("`shodan`", "query string", "`key_budget_spent`", "`key_too_old`", "60 days", "broker keys",
+                   "GitHub", "commit authors", "User-Agent"):
+        assert phrase in built, phrase
+    roadmap = (ROOT / "docs" / "roadmap.md").read_text()
+    assert "Shodan with the operator's own key" not in roadmap
+    scope = (ROOT / "docs" / "scope.md").read_text()
+    [row] = [line for line in scope.splitlines() if line.startswith("| `key_max_age_days` |")]
+    for phrase in ("1 to 365", "90", "60", "`key_too_old`", "`tool_key`", "signed"):
+        assert phrase in row, phrase
+    threat = next(line for line in (ROOT / "docs" / "threat-model.md").read_text().splitlines()
+                  if line.startswith("| Tool API keys |"))
+    for phrase in ("Shodan", "broker's user", "budget", "`key_too_old`", "standard input", "broker keys"):
+        assert phrase in threat, phrase
