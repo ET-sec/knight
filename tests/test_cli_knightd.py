@@ -1523,3 +1523,26 @@ def test_a_watch_whose_reader_is_gone_ends_quietly_with_exit_0(capsys, monkeypat
         assert stat.S_ISCHR(os.fstat(out.write_end).st_mode)
     finally:
         out.close()
+
+
+def test_status_text_passes_a_rank_and_a_state_read_from_queue_db_through_the_terminal_filter(signed, tmp_path,
+                                                                                              capsys):
+    """queue.db is a file on disk, so its rank and state columns may hold what Knight never wrote: a rank stored as
+    text, or a state outside queuestore.STATES once its CHECK is set aside. knight status prints both through the
+    terminal filter, so an escape byte in either never reaches the terminal."""
+    import sqlite3
+
+    with kf.running() as daemon:
+        ids = queued(signed, tmp_path, daemon, 2, capsys)
+    canary = "\x1b]0;owned\x07\x1b[2J"
+    db = sqlite3.connect(queuestore.queue_path())
+    try:
+        db.execute("PRAGMA ignore_check_constraints = ON")
+        db.execute("UPDATE calls SET rank = ? WHERE call_id = ?", (f"7{canary}", ids[0]))
+        db.execute("UPDATE calls SET state = ? WHERE call_id = ?", (f"odd{canary}", ids[1]))
+        db.commit()
+    finally:
+        db.close()
+    shown = status(capsys)
+    assert "\x1b" not in shown and "\x07" not in shown
+    assert ids[0][:8] in shown and "1 odd" in shown

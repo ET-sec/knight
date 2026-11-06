@@ -1538,12 +1538,12 @@ def _status_text(view: dict[str, Any]) -> str:
             continue
         # queue.db's order of states, whatever order the view's keys came in.
         order = [s for s in queuestore.STATES if s in counts] + [s for s in counts if s not in queuestore.STATES]
-        lines.append("  " + ", ".join(f"{counts[state]} {state}" for state in order))
+        lines.append("  " + ", ".join(f"{counts[state]} {t(state)}" for state in order))
         if entry["calls"] or entry["more_calls"]:
             lines.append(f"  {'call':<8}  {'rank':>5}  {'lane':<8}  {'tool':<12}  {'state':<8}  wait")
         for call in entry["calls"]:
             rank = "-" if call["rank"] is None else str(call["rank"])
-            lines.append(f"  {t(call['call_id'][:8]):<8}  {rank:>5}  {t(call['lane']):<8}  {t(call['tool']):<12}  "
+            lines.append(f"  {t(call['call_id'][:8]):<8}  {t(rank):>5}  {t(call['lane']):<8}  {t(call['tool']):<12}  "
                          f"{t(call['state']):<8}  {t(call['wait'] or '-')}")
         if entry["more_calls"]:
             lines.append(f"  and {entry['more_calls']} more waiting calls")
