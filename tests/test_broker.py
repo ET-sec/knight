@@ -1095,6 +1095,41 @@ def test_the_broker_spaces_forwarded_requests(start, upstream, serve, monkeypatc
     assert upstream.seen() == [expected_upstream()] * 3
 
 
+def test_a_refused_request_does_not_move_the_brokers_interval(
+    start, upstream, serve, monkeypatch
+):
+    # Only an upstream connection sets the interval's start: a request the broker refuses dials nothing, so neither
+    # one before the first forward nor one between two forwards holds the next forward any longer. The second forward
+    # still waits out the interval measured from the first dial.
+    clock = [UNTIL - 1000.0]
+    waits = spaced(serve, monkeypatch, clock)
+    times: list[float] = []
+
+    def dial(address, timeout):
+        times.append(clock[0])
+        return socket.create_connection(("127.0.0.1", upstream.port), timeout)
+
+    r = start(argv(max_requests=2, interval="10"), connect=dial)
+    status, headers, _ = ask(r.port, request(OTHER_PATH))
+    assert (status, headers.get("x-knight-broker")) == (421, "path")
+    assert ask(r.port, request())[0] == 200
+    clock[0] += 3.0
+    status, headers, _ = ask(r.port, request(OTHER_PATH))
+    assert (status, headers.get("x-knight-broker")) == (421, "path")
+    assert ask(r.port, request())[0] == 200
+    r.close_stdin()
+    assert r.join() == 0
+    start_at = UNTIL - 1000.0
+    assert times == [start_at, start_at + 10.0]
+    assert waits == [serve.POLL_SECONDS, 7.0 - serve.POLL_SECONDS]
+    assert refused(r, "path") == 2
+    assert [line for line in r.out.lines if "request" in line] == [
+        {"request": 1},
+        {"request": 2},
+    ]
+    assert upstream.seen() == [expected_upstream()] * 2
+
+
 def test_a_wait_for_the_interval_that_reaches_the_deadline_sends_nothing(
     start, upstream, serve, monkeypatch
 ):
@@ -2022,11 +2057,23 @@ def test_spec_for_fills_only_the_subject_and_refuses_a_path_the_broker_would_ref
         10.0,
     )
     # An interval is written in whole milliseconds, rounded up, so the broker never waits less than the source's.
-    for interval, word in [(0.0, "0.000"), (12, "12.000"), (0.1, "0.100"), (2 / 3, "0.667")]:
+    for interval, word in [
+        (0.0, "0.000"),
+        (12, "12.000"),
+        (0.1, "0.100"),
+        (2 / 3, "0.667"),
+    ]:
         args = kb.broker_args(a_spec(kb, interval=interval))
         assert args[args.index("--interval") + 1] == word
         assert serve.arguments(args).interval >= interval
-    for interval in (-1.0, float("nan"), float("inf"), kb.MAX_INTERVAL + 0.001, True, "10"):
+    for interval in (
+        -1.0,
+        float("nan"),
+        float("inf"),
+        kb.MAX_INTERVAL + 0.001,
+        True,
+        "10",
+    ):
         with pytest.raises(kb.BrokerError):
             a_spec(kb, interval=interval)
     for prof, call in [
@@ -2122,7 +2169,7 @@ def test_the_harness_bounds_and_codes_are_the_brokers(kb, serve):
     )
     assert kb.MAX_REPLY <= serve.MAX_REPLY
     assert kb.MAX_INTERVAL == serve.MAX_INTERVAL == 3600
-    text =(ROOT / "broker" / "serve.py").read_text()
+    text = (ROOT / "broker" / "serve.py").read_text()
     refusals = set(re.findall(r'Refused\("([a-z_]+)"\)', text)) | set(
         re.findall(r'self\.refuse\(conn, "([a-z_]+)"\)', text)
     )

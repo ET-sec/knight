@@ -212,7 +212,10 @@ def _path(text: str) -> str:
 
 def _interval(text: str) -> float:
     """Seconds from 0 to MAX_INTERVAL, written as digits with at most three after the point."""
-    if not re.fullmatch(r"[0-9]{1,4}(\.[0-9]{1,3})?", text) or float(text) > MAX_INTERVAL:
+    if (
+        not re.fullmatch(r"[0-9]{1,4}(\.[0-9]{1,3})?", text)
+        or float(text) > MAX_INTERVAL
+    ):
         raise ValueError(text)
     return float(text)
 

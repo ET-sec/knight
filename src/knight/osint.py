@@ -1514,10 +1514,11 @@ def key_budget_used(entries: list[dict[str, Any]], key_id: str, cap: int, since:
     """The requests the chain says the brokers of `key_id` forwarded since `since`, counted once per call.
 
     A call is counted when its start or one of its queries names the key id at or after `since`; a time Knight cannot
-    read counts as inside the window. All of a call's queries carry the same counts, so it counts their largest
-    `broker_requests`. A call that may have forwarded requests no query counts takes the whole `cap`, the profile's
-    `max_requests` now: one whose report was lost, one whose start no query settles yet (in flight, or its process
-    died), and one knight reconcile settled as abandoned. A call refused before its broker forwarded nothing.
+    read counts as inside the window. All of a call's queries carry the same counts, so it counts the largest any of
+    them says (_forwarded). A call that may have forwarded requests no query counts takes the whole `cap`, the
+    profile's `max_requests` now: one whose report was lost, one whose start no query settles yet (in flight, or its
+    process died), one knight reconcile settled as abandoned, and one whose `broker_requests` is anything but a whole
+    number of 0 or more, so a forged count fails closed. A call refused before its broker forwarded nothing.
     """
     calls: set[str] = set()
     queries: dict[str, list[dict[str, Any]]] = {}
@@ -1535,17 +1536,23 @@ def key_budget_used(entries: list[dict[str, Any]], key_id: str, cap: int, since:
             at = since
         if at >= since:
             calls.add(data["call_id"])
-    used = 0
-    for call_id in calls:
-        said = queries.get(call_id, [])
-        counts = [d["broker_requests"] for d in said if type(d.get("broker_requests")) is int]
-        if any(d.get("broker_report") == BROKER_REPORT_LOST for d in said):
-            used += cap
-        elif counts:
-            used += max(counts)
-        elif not said or any(d.get("status") == reconcile.ABANDONED for d in said):
-            used += cap
-    return used
+    return sum(max((_forwarded(d, cap) for d in queries.get(call_id, [])), default=cap) for call_id in calls)
+
+
+def _forwarded(query: dict[str, Any], cap: int) -> int:
+    """The requests one query of a brokered call says its broker forwarded, or `cap` when it cannot vouch for fewer.
+
+    A lost report and an abandoned call count the cap. A query with no `broker_requests` was written before box.run
+    returned, so one that says nothing was sent is a refusal before the broker and counts 0, and any other counts the
+    cap. A `broker_requests` counts as itself only when it is a whole number of 0 or more (bool refused); a negative or
+    fractional number, a boolean, text or null counts the cap.
+    """
+    if query.get("broker_report") == BROKER_REPORT_LOST or query.get("status") == reconcile.ABANDONED:
+        return cap
+    if "broker_requests" not in query:
+        return 0 if query.get("sent") is False else cap
+    n = query["broker_requests"]
+    return n if type(n) is int and n >= 0 else cap
 
 
 def budget_refusal(entries: list[dict[str, Any]], tool: str, key_id: str, broker: dict[str, Any], at: datetime) -> str | None:

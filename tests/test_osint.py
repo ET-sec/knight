@@ -9,6 +9,7 @@ crt.sh, a registry or a resolver fails instead of asking it.
 from __future__ import annotations
 
 import base64
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
@@ -3866,11 +3867,74 @@ def test_a_lost_report_counts_the_whole_cap(signed, box, brokers, monkeypatch):
     assert entries(osint.QUERY)[-1]["reason_code"] == osint.KEY_BUDGET_SPENT and len(brokers.handed) == 1
 
 
+@needs_opa
+@pytest.mark.parametrize(("requests", "outcome"), [(1, "refused"), (2, "done")])
+def test_a_lookup_of_the_same_key_that_spends_the_budget_first_is_counted_under_the_source_lock(signed, box, brokers, monkeypatch, requests, outcome):
+    # Two lookups of one key can both pass the budget's first read, before the source's lock. Here a whole lookup of
+    # the same key runs while the outer one waits for the lock, so the budget is read again under the lock from the
+    # chain the rate wait reads: with a budget of 1 the outer lookup is refused key_budget_spent with nothing started,
+    # and with a budget of 2 it runs and the inner call is counted once, so the key has spent 2.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    budgeted(monkeypatch, requests=requests)
+    real_lock = osint.source_lock
+    entered: list[str] = []
+    inner: list[osint.Result] = []
+
+    @contextlib.contextmanager
+    def raced(tool):
+        # On its first entry, a whole lookup of the same key runs, taking this lock (its second entry) for itself.
+        entered.append(tool)
+        if len(entered) == 1:
+            inner.append(go(box, call("censys", "ip_range", "198.51.100.7"), doc))
+        with real_lock(tool) as held:
+            yield held
+
+    monkeypatch.setattr(osint, "source_lock", raced)
+    box.outputs = [envelope(CENSYS_REPLY, fixture("censys_host_example.json"))] * 2
+    result = go(box, call("censys", "ip_range", "198.51.100.7"), doc)
+    assert [r.status for r in inner] == ["done"] and entered == ["censys", "censys"]
+    assert result.status == outcome, result.reasons
+    starts = entries(audit.CALL_STARTED)
+    assert len(starts) == len(brokers.handed) == len(box.cmds) == requests and {s["key_id"] for s in starts} == {key_id}
+    if outcome == "refused":
+        assert result.failure_class == failure.OPERATOR and key_id in result.reasons[0] and "1 of the 1 requests" in result.reasons[0]
+        assert entries(osint.QUERY)[-1]["reason_code"] == osint.KEY_BUDGET_SPENT and entries(osint.QUERY)[-1]["sent"] is False
+    since = datetime.now(UTC) - timedelta(days=30)
+    assert osint.key_budget_used(audit.read("lab-001"), key_id, 1, since) == (1 if outcome == "refused" else 2)
+
+
+MISSING = object()
+
+
+@needs_opa
+@pytest.mark.parametrize(("forged", "outcome"), [(-100, "refused"), (1.5, "refused"), (True, "refused"), ("1", "refused"), (None, "refused"), (MISSING, "refused"), (0, "done")], ids=["negative", "fraction", "boolean", "text", "null", "missing", "zero"])
+def test_a_forged_broker_count_counts_the_whole_cap(signed, box, brokers, monkeypatch, forged, outcome):
+    # Only a whole number of 0 or more counts as the requests a call's broker forwarded. A query that says it was
+    # sent and carries any other broker_requests, a negative or fractional number, a boolean, text, null with no lost
+    # report, or none at all, counts the call's whole cap, so a near-spent budget is refused and never reopened.
+    # The forged query is written through the lane's own query writer. The cap is 2, so a boolean read as the
+    # number 1 would fit where the cap does not.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    budgeted(monkeypatch, requests=4, cap=2)
+    assert censys_lookup(box, doc).status == "done"
+    assert [q["broker_requests"] for q in entries(osint.QUERY)] == [1]
+    counts = {} if forged is MISSING else {"broker_requests": forged}
+    osint._query({**call("censys", "ip_range", "198.51.100.7"), "key_id": key_id}, call_id="forged", sent=True, status="done", broker_refused={}, **counts)
+    monkeypatch.setattr(osint, "source_lock", no_source_lock if outcome == "refused" else osint.source_lock)
+    result = censys_lookup(box, doc)
+    assert result.status == outcome, result.reasons
+    if outcome == "refused":
+        assert result.failure_class == failure.OPERATOR and "3 of the 4 requests" in result.reasons[0]
+        assert entries(osint.QUERY)[-1]["reason_code"] == osint.KEY_BUDGET_SPENT and len(brokers.handed) == 1
+
+
 def test_a_keys_budget_counts_each_call_once_inside_its_window():
     # Every query of a brokered call carries the same counts, so a call is counted once. A call whose report was
     # lost, a start no query names yet (in flight, or its process died) and a start knight reconcile abandoned may
     # each have forwarded the whole cap. A call refused before its broker forwarded nothing. Queries and starts
-    # older than the window, and another key's, are not counted.
+    # older than the window, and another key's, are not counted; one exactly as old as the window is inside it.
     at = datetime(2026, 11, 6, 12, 0, 0, tzinfo=UTC)
 
     def stamp(days):
@@ -3893,8 +3957,9 @@ def test_a_keys_budget_counts_each_call_once_inside_its_window():
         query("f", 0, sent=False, status="refused", reason_code=osint.KEY_BUDGET_SPENT),
         start("g", 0),
         start("h", 3), query("h", 3, key=None, status=reconcile.ABANDONED, sent=None),
+        start("i", 30), query("i", 30, broker_requests=2, **counted),
     ]
-    assert osint.key_budget_used(chain, "1111111111111111", 4, at - timedelta(days=30)) == 3 + 4 + 4 + 4
+    assert osint.key_budget_used(chain, "1111111111111111", 4, at - timedelta(days=30)) == 3 + 4 + 4 + 4 + 2
     assert osint.key_budget_used(chain, "2222222222222222", 4, at - timedelta(days=30)) == 7
     assert osint.key_budget_used(chain, "1111111111111111", 4, at - timedelta(days=1, minutes=1)) == 3 + 4
 
