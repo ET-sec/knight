@@ -307,6 +307,86 @@ def test_censys_refuses_a_reply_about_another_address():
         osint_parse.censys_host_v1(b"\xff" + body, "198.51.100.7", red)
 
 
+# --- Shodan ----------------------------------------------------------
+
+SHODAN_SUBJECT = "198.51.100.20"
+
+
+def test_shodan_host_keeps_ports_asn_and_country_and_drops_every_name_and_banner():
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.shodan_host_v1(fixture("shodan_host_example.json"), SHODAN_SUBJECT, red)
+    host = out["facts"][0]
+    # A scan database's record: every fact is inferred, as Censys's are.
+    assert [f["basis"] for f in out["facts"]] == ["inferred"] and host["kind"] == "host" and host["value"] == SHODAN_SUBJECT
+    # The fixture keeps data[] although the path asks minify=true, so the banners are dropped even when Shodan sends
+    # them. A service keeps its port, its transport and its `_shodan.module` as the service name; a module that is not a
+    # plain module name keeps its port and loses its name, a port from ports[] alone has neither, and a service for
+    # another address, a port no transport has and an entry that is no object are counted and kept nowhere.
+    assert host["services"] == [
+        {"port": 22, "transport": "tcp", "service": "ssh"},
+        {"port": 53, "transport": "udp", "service": "dns-udp"},
+        {"port": 80, "transport": "tcp", "service": None},
+        {"port": 443, "transport": "tcp", "service": "https"},
+        {"port": 9999, "transport": None, "service": None},
+    ]
+    assert host["asn"] == "AS64500" and host["country"] == "NL"
+    assert set(host) == {"kind", "value", "basis", "services", "asn", "country"}
+    assert out["counts"] == {
+        "ports": 6, "services": 7, "services_unreadable": 4, "service_names_dropped": 1, "banners_dropped": 4,
+        "service_fields_dropped": 8, "names_dropped": 8, "free_text_dropped": 3, "location_fields_dropped": 7, "tags_dropped": 2,
+    }
+    # Nothing that names or places the host, and no banner, reaches the facts; nor does anything planted.
+    text = dumped(out) + dumped(red.summary())
+    assert_clean(text)
+    for gone in ("jane.doe.example.com", "host-20.example.net", "example.net", "Example ISP", "Exampleville", "Netherlands", "NLD",
+                 "1000 EX", "52.1", "self-signed", "cloud", "SSH-2.0", "OpenSSH", "HTTP/1.1", "recursion", "John Smith", "203.0.113.21",
+                 "00000000-0000", "last_update", "2026-11-01"):
+        assert gone not in text, gone
+    # A reply with no data[], as minify=true asks, keeps its ports alone; an ASN Shodan writes as a number is read too.
+    doc = json.loads(fixture("shodan_host_example.json"))
+    del doc["data"]
+    doc["asn"], doc["ports"] = 64500, [443, 22]
+    lean = osint_parse.shodan_host_v1(json.dumps(doc).encode(), SHODAN_SUBJECT, red)
+    assert lean["facts"][0]["services"] == [{"port": 22, "transport": None, "service": None}, {"port": 443, "transport": None, "service": None}]
+    assert lean["facts"][0]["asn"] == "AS64500" and lean["counts"]["services"] == 0 and lean["counts"]["banners_dropped"] == 0
+    # An ASN or a country that is not one is kept as nothing.
+    for asn in ("AS0", "AS4294967296", "64500", "AS64500 Example", True, None):
+        doc["asn"] = asn
+        assert osint_parse.shodan_host_v1(json.dumps(doc).encode(), SHODAN_SUBJECT, red)["facts"][0]["asn"] is None, asn
+    doc["country_code"] = "Netherlands"
+    assert osint_parse.shodan_host_v1(json.dumps(doc).encode(), SHODAN_SUBJECT, red)["facts"][0]["country"] is None
+    # No field of a Shodan host record is person data the parser keeps, so the redactor tokenizes nothing.
+    assert red.summary()["people_by_category"] == {}
+
+
+def test_shodan_refuses_a_reply_about_another_address():
+    red = osint_parse.Redactor(KEY, "redact")
+    body = fixture("shodan_host_example.json")
+    with pytest.raises(parse.ParseError, match="different address"):
+        osint_parse.shodan_host_v1(body, "198.51.100.21", red)
+    doc = json.loads(body)
+    doc["ip_str"] = "203.0.113.7"
+    with pytest.raises(parse.ParseError, match="different address"):
+        osint_parse.shodan_host_v1(json.dumps(doc).encode(), SHODAN_SUBJECT, red)
+    # ip_str is the one field read for the address, written as Shodan writes it.
+    for wrong in (3325256724, None, "198.51.100.020", ""):
+        doc["ip_str"] = wrong
+        with pytest.raises(parse.ParseError):
+            osint_parse.shodan_host_v1(json.dumps(doc).encode(), SHODAN_SUBJECT, red)
+    # IPv4 only: an IPv6 subject is refused, and so is a reply naming one.
+    doc["ip_str"] = "2001:db8::20"
+    for subject in ("2001:db8::20", "198.51.100.0/24"):
+        with pytest.raises(parse.ParseError, match="one IPv4 address"):
+            osint_parse.shodan_host_v1(json.dumps(doc).encode(), subject, red)
+    with pytest.raises(parse.ParseError):
+        osint_parse.shodan_host_v1(json.dumps(doc).encode(), SHODAN_SUBJECT, red)
+    for bad in (b"[]", b"{}", b'{"ip_str": 7}', b'{"error": "Invalid IP"}'):
+        with pytest.raises(parse.ParseError):
+            osint_parse.shodan_host_v1(bad, SHODAN_SUBJECT, red)
+    with pytest.raises(parse.ParseError, match="Shodan reply"):
+        osint_parse.shodan_host_v1(b"\xff" + body, SHODAN_SUBJECT, red)
+
+
 # --- mail posture ----------------------------------------------------------------------
 
 
@@ -526,6 +606,94 @@ def test_the_fetcher_refuses_censys_arguments_it_does_not_take(extra):
     f = fetcher()
     assert f.arguments(CENSYS_ARGS).source == "censys"
     base = dict(zip(CENSYS_ARGS[::2], CENSYS_ARGS[1::2], strict=True))
+    for i in range(0, len(extra), 2):
+        base[extra[i]] = extra[i + 1]
+    with pytest.raises(SystemExit):
+        f.arguments([x for kv in base.items() for x in kv])
+
+
+SHODAN_ARGS = ["--source", "shodan", "--broker", "http://127.0.0.1:9480", "--kind", "ip_range", "--subject", "198.51.100.20", "--interval", "2"]
+
+
+def test_the_fetcher_asks_shodan_only_through_the_loopback_broker(monkeypatch, capsys):
+    # As for censys: no key in the fetcher, one plain HTTP question to the broker on loopback. The path is the one the
+    # broker lists, minify=true included, and holds no key: the broker appends the key parameter on its own side.
+    f = fetcher()
+    reply = fixture("shodan_host_example.json")
+    seen, heads, served = [], [], []
+
+    def connect(addr, timeout):
+        seen.append(addr)
+        ours, theirs = socket.socketpair()
+
+        def serve():
+            buf = b""
+            while b"\r\n\r\n" not in buf and (chunk := theirs.recv(65536)):
+                buf += chunk
+            heads.append(buf)
+            theirs.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(reply) + reply)
+            theirs.close()
+
+        served.append(threading.Thread(target=serve, daemon=True))
+        served[-1].start()
+        return ours
+
+    def no_tls(*args, **kwargs):
+        raise AssertionError("the fetcher wrapped its broker connection in TLS")
+
+    monkeypatch.setattr(f.socket, "create_connection", connect)
+    monkeypatch.setattr(f.ssl.SSLContext, "wrap_socket", no_tls)
+    assert f.main(SHODAN_ARGS) == 0
+    for t in served:
+        t.join(5)
+    assert seen == [("127.0.0.1", 9480)] and len(heads) == 1
+    lines = heads[0].decode("ascii").split("\r\n")
+    assert lines[0] == "GET /shodan/host/198.51.100.20?minify=true HTTP/1.1"
+    headers = {k.lower(): v for k, _, v in (h.partition(": ") for h in lines[1:] if h)}
+    assert headers["accept"] == "application/json" and headers["host"] == "127.0.0.1:9480"
+    assert not {"authorization", "cookie", "user-agent", "content-length"} & set(headers)
+    assert b"key" not in heads[0].lower()
+    out = capsys.readouterr().out
+    line = json.loads(out)
+    assert line["question"] == "host 198.51.100.20" and line["path"] == "/shodan/host/198.51.100.20?minify=true"
+    assert line["status"] == 200 and base64.b64decode(line["body_b64"]) == reply
+
+
+@pytest.mark.parametrize("broker", [
+    "http://127.0.0.2:9480",
+    "http://localhost:9480",
+    "https://127.0.0.1:9480",
+    "http://127.0.0.1:9481",
+    "http://127.0.0.1:9480/",
+    "http://[::1]:9480",
+    "http://203.0.113.5:9480",
+    "https://api.shodan.io",
+])
+def test_the_fetcher_refuses_a_shodan_broker_off_loopback(broker):
+    f = fetcher()
+    assert f.arguments(SHODAN_ARGS).broker == "http://127.0.0.1:9480"
+    args = list(SHODAN_ARGS)
+    args[args.index("--broker") + 1] = broker
+    with pytest.raises(SystemExit):
+        f.arguments(args)
+
+
+@pytest.mark.parametrize("extra", [
+    ["--address", "203.0.113.5"],
+    ["--url", "https://api.shodan.io/"],
+    ["--dkim-selectors", "."],
+    ["--subject", "198.51.100.0/24"],
+    ["--subject", "198.51.100.20/32"],
+    # Shodan's host lookup takes one IPv4 address, so an IPv6 one is refused however it is written.
+    ["--subject", "2001:db8::20"],
+    ["--subject", "2001:DB8::20"],
+    ["--subject", "::ffff:198.51.100.20"],
+    ["--kind", "domain", "--subject", "example.com"],
+])
+def test_the_fetcher_refuses_shodan_arguments_it_does_not_take(extra):
+    f = fetcher()
+    assert f.arguments(SHODAN_ARGS).source == "shodan"
+    base = dict(zip(SHODAN_ARGS[::2], SHODAN_ARGS[1::2], strict=True))
     for i in range(0, len(extra), 2):
         base[extra[i]] = extra[i + 1]
     with pytest.raises(SystemExit):
@@ -3812,3 +3980,101 @@ def test_crtsh_rdap_and_mail_posture_entries_keep_their_shape(signed, box, broke
     assert {(f["source"], tuple(sorted(f))) for f in facts} == {(source, facts_keys) for source in sources}
     assert brokers.handed == []
     assert not any("--broker" in cmd for cmd in box.cmds)
+
+
+# --- Shodan host lookups through the call's broker, the key as its query parameter ----------
+
+SHODAN_SOURCES = ["crtsh", "rdap", "mail_posture", "shodan"]
+SHODAN_REPLY = "host 198.51.100.20"
+# Text a Shodan error body may carry; the lane copies none of it into the chain.
+SHODAN_ERROR = b'{"error": "No information available for that IP. KNIGHTSHODANERRORTEXT"}'
+
+
+def test_the_shodan_profile_runs_through_the_broker_and_declares_no_output():
+    from knight import broker
+
+    prof = profile.load("osint", "shodan")
+    assert "output" not in prof.data
+    assert prof.broker == {
+        "host": "api.shodan.io", "method": "GET", "paths": ["/shodan/host/{subject}?minify=true"],
+        "credential": {"query": "key"}, "accept": "application/json", "max_requests": 1, "subject": "address",
+        "budget": {"requests": 100, "per_days": 30},
+    }
+    assert osint.source("shodan")["endpoints"] == [prof.broker["host"]]
+    # One request every two seconds, under Shodan's stated one a second.
+    assert osint.source("shodan")["rate"] == {"requests": 1, "per_seconds": 2}
+    argv = prof.argv({}, {"broker.url": profile.BROKER_URL, "subject": SHODAN_SUBJECT, "subject_kind": "ip_range", "osint.interval_seconds": "2"})
+    assert argv == ["shodan", *SHODAN_ARGS]
+    assert prof.data["parser"] == osint.parser_name("shodan") == "shodan_host_v1"
+    # The path the fetcher asks is the one path the broker forwards, and the broker, never the fetcher, adds the key.
+    spec = broker.spec_for(prof, {"tool": "shodan", "subject": SHODAN_SUBJECT, "destination_address": PUBLIC}, "0123456789abcdef", until=datetime.now(UTC) + timedelta(minutes=5), interval=2.0)
+    asked = fetcher().questions("shodan", "/", "ip_range", SHODAN_SUBJECT, [])
+    assert spec.paths == tuple(q["path"] for q in asked) == ("/shodan/host/198.51.100.20?minify=true",)
+    assert {q["accept"] for q in asked} == {spec.accept}
+    assert (spec.query, spec.header, spec.scheme) == ("key", "", "")
+    words = broker.broker_args(spec)
+    assert words[words.index("--query") + 1] == "key" and "--header" not in words and "--scheme" not in words
+
+
+def test_shodan_refuses_an_ipv6_subject_and_a_range(signed, box):
+    # Shodan's host lookup takes one IPv4 address. An IPv6 subject the scope lists, or a range, is refused before the
+    # gate with fixed text, class policy, with nothing resolved or started.
+    doc = verified(signed, sources=SHODAN_SOURCES)
+    doc["osint"]["subjects"]["ip_ranges"] = ["198.51.100.0/24", "2001:db8::/32"]
+    for n, (subject, reason) in enumerate((("2001:db8::20", osint.IPV4_ONLY), ("198.51.100.0/24", osint.ONE_ADDRESS)), 1):
+        result = go(box, call("shodan", "ip_range", subject), doc)
+        assert result.status == "refused" and result.failure_class == failure.POLICY and result.reasons == [reason]
+        assert subject not in reason
+        q = entries(osint.QUERY)
+        assert len(q) == n and q[-1]["status"] == "refused" and q[-1]["sent"] is False and q[-1]["failure_class"] == failure.POLICY
+    # Censys takes an IPv6 address, so the rule is Shodan's alone.
+    assert "censys" not in osint.IPV4_ONLY_SOURCES and "shodan" in osint.ONE_ADDRESS_SOURCES
+    assert box.cmds == [] and box.guards == [] and "resolved" not in box.__dict__
+
+
+@needs_opa
+def test_a_shodan_lookup_runs_through_the_broker_and_keeps_its_facts(signed, box, brokers):
+    doc = verified(signed, sources=SHODAN_SOURCES)
+    key_id = osint.add_key("lab-001", "shodan", KEY_CANARY, doc)
+    box.outputs = [envelope(SHODAN_REPLY, fixture("shodan_host_example.json"))]
+    result = go(box, call("shodan", "ip_range", SHODAN_SUBJECT), doc)
+    assert result.status == "done" and result.facts == 1, result.reasons
+    ((spec, handed, _),) = brokers.handed
+    assert handed == KEY_CANARY and spec.source == "shodan" and spec.host == "api.shodan.io"
+    assert spec.paths == ("/shodan/host/198.51.100.20?minify=true",) and (spec.query, spec.header) == ("key", "")
+    q = entries(osint.QUERY)[-1]
+    assert q["status"] == "done" and q["key_id"] == key_id and q["destination"] == "api.shodan.io"
+    assert KEY_CANARY.decode() not in chain_text()
+
+
+@needs_opa
+@pytest.mark.parametrize("status, cls, stopped", [
+    (401, failure.OPERATOR, None),
+    (403, failure.OPERATOR, 403),
+    (404, failure.OPERATOR, None),
+    (429, failure.INFRA_TRANSIENT, 429),
+    (500, failure.INFRA_TRANSIENT, None),
+    (503, failure.INFRA_TRANSIENT, None),
+    (599, failure.INFRA_TRANSIENT, None),
+    (418, None, None),
+])
+def test_each_shodan_status_is_classed_by_who_caused_it(signed, box, brokers, status, cls, stopped):
+    # 401 and 403 are the operator's key or plan, 404 is a record Shodan does not hold: class operator, which a run
+    # credential never counts. 429 and 5xx are Shodan's own load: infra_transient. Any other status fails as every
+    # source's does. 403 and 429 still stop the source for the run, as they stop every source. The error text Shodan
+    # sends is never copied into the chain.
+    doc = verified(signed, sources=SHODAN_SOURCES)
+    osint.add_key("lab-001", "shodan", KEY_CANARY, doc)
+    box.outputs = [envelope(SHODAN_REPLY, SHODAN_ERROR, status=status)]
+    result = go(box, call("shodan", "ip_range", SHODAN_SUBJECT), doc)
+    assert result.status == "failed" and result.failure_class == cls and result.stopped == stopped
+    q = entries(osint.QUERY)[-1]
+    assert q["sent"] is True and q["http_status"] == status and q["status"] == "failed"
+    assert q.get("failure_class") == cls and not failure.counted(q)
+    if status in (401, 403, 404):
+        assert result.reasons == q["reasons"] == [osint.SETUP_STATUSES["shodan"][status]]
+        assert f"HTTP {status}" in result.reasons[0]
+    else:
+        assert result.reasons == [f"{SHODAN_REPLY}: HTTP {status}"]
+    assert set(osint.SETUP_STATUSES["shodan"]) == {401, 403, 404}
+    assert "KNIGHTSHODANERRORTEXT" not in chain_text() and "No information" not in chain_text()

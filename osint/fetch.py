@@ -11,11 +11,14 @@ One run asks one outside source a fixed set of questions about one subject:
   the DKIM selectors the scope lists) through one DNS over HTTPS resolver
 - censys: one address's host record from the Censys Platform API, asked
   through the call's credential broker
+- shodan: one IPv4 address's host record from the Shodan API, asked through
+  the call's credential broker, which adds the key as the `key` query
+  parameter
 
 For crtsh, rdap and doh it connects only to --address, the address the gate
 approved for the endpoint, and checks the endpoint's certificate against the
 endpoint's name; the egress guard drops traffic to any other address anyway.
-For censys it takes no address and no URL: it asks the call's broker at
+For censys and shodan it takes no address and no URL: it asks the call's broker at
 --broker, which must be http://127.0.0.1:9480, in plain HTTP on loopback, and
 the broker adds the key and asks the source over TLS. It follows no redirect
 and sends no cookie, no API key and no User-Agent. Questions are
@@ -62,7 +65,13 @@ BROKER_ADDRESS, BROKER_PORT = "127.0.0.1", 9480
 # The host path and the media type the censys profile's broker map names; the broker forwards that path alone.
 CENSYS_PATH = "/v3/global/asset/host/"
 CENSYS_ACCEPT = "application/vnd.censys.api.v3.host.v1+json"
-BROKERED = ("censys",)
+# Shodan's host lookup with minify=true, which returns the ports and general host information without banners, and
+# history left off. The shodan profile's broker map lists that path, query included, and the broker appends the key.
+SHODAN_PATH = "/shodan/host/"
+SHODAN_QUERY = "?minify=true"
+SHODAN_ACCEPT = "application/json"
+BROKERED = ("censys", "shodan")
+IPV4_ONLY = ("shodan",)  # Shodan's host lookup takes an IPv4 address
 
 
 class Loopback(http.client.HTTPConnection):
@@ -111,6 +120,8 @@ def questions(source: str, base: str, kind: str, subject: str, selectors: list[s
         return [{"question": f"{what} {subject}", "method": "GET", "path": f"{base}{what}/{subject}", "accept": "application/rdap+json"}]
     if source == "censys":
         return [{"question": f"host {subject}", "method": "GET", "path": f"{CENSYS_PATH}{subject}", "accept": CENSYS_ACCEPT}]
+    if source == "shodan":
+        return [{"question": f"host {subject}", "method": "GET", "path": f"{SHODAN_PATH}{subject}{SHODAN_QUERY}", "accept": SHODAN_ACCEPT}]
     asked = [("MX", subject), ("TXT", subject), ("TXT", f"_dmarc.{subject}"), ("TXT", f"_mta-sts.{subject}")]
     asked += [("TXT", f"{s}._domainkey.{subject}") for s in selectors]
     return [
@@ -236,6 +247,8 @@ def _brokered(ap: argparse.ArgumentParser, a: argparse.Namespace, direct: list[s
         ap.error(f"{a.source} takes one address as --subject, written with no prefix length")
     if str(one) != a.subject:
         ap.error("--subject must be the address in its canonical form")
+    if a.source in IPV4_ONLY and one.version != 4:
+        ap.error(f"{a.source} takes one IPv4 address")
     if not 0 <= a.interval <= 120:
         ap.error("--interval must be from 0 to 120 seconds")
     a.selectors, a.host, a.base = [], f"{BROKER_ADDRESS}:{BROKER_PORT}", "/"

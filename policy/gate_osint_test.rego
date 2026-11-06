@@ -737,3 +737,29 @@ test_censys_is_refused_at_another_endpoint if {
 	"destination \"search.censys.io\" is not an endpoint the catalog lists for source \"censys\"" in D_with(i, censys_listed)
 	not A_with(object.union(censys, {"destination": "rdap.arin.net"}), censys_listed)
 }
+
+# --- shodan: one IPv4 address's host record, asked through the call's broker -------------
+
+shodan := object.union(ct, {"tool": "shodan", "subject_kind": "ip_range", "subject": "198.51.100.20", "destination": "api.shodan.io"})
+
+shodan_listed := with_block(object.union(block, {"sources": ["crtsh", "rdap", "mail_posture", "shodan"]}))
+
+test_shodan_lookup_is_allowed_when_listed if {
+	A_with(shodan, shodan_listed)
+	count(D_with(shodan, shodan_listed)) == 0
+}
+
+test_shodan_is_refused_when_not_listed_and_under_offline_only if {
+	not A(shodan)
+	"source \"shodan\" is not listed under osint.sources in the signed scope" in D(shodan)
+	offline := with_block(object.union(shodan_listed.osint, {"third_party_lookups": "offline_only"}))
+	not A_with(shodan, offline)
+	"third_party_lookups is offline_only, so source \"shodan\", which asks an outside service, is refused" in D_with(shodan, offline)
+}
+
+test_shodan_is_refused_at_another_endpoint if {
+	i := object.union(shodan, {"destination": "www.shodan.io"})
+	not A_with(i, shodan_listed)
+	"destination \"www.shodan.io\" is not an endpoint the catalog lists for source \"shodan\"" in D_with(i, shodan_listed)
+	not A_with(object.union(shodan, {"destination": "api.platform.censys.io"}), shodan_listed)
+}

@@ -20,11 +20,12 @@ withheld and never tokenized.
 Every fact carries a basis: `derived` for what a third party's authoritative
 record says (a certificate log entry, registry data, a DNS record), which is
 everything but a scan database's answer; `inferred` for what a scan database
-saw, which is what the Censys host parser reads. New names and address ranges
-are candidates. They never become targets.
+saw, which is what the Censys and Shodan host parsers read. A Shodan host record
+keeps no person data: its names, banners and free text are dropped and counted.
+New names and address ranges are candidates. They never become targets.
 
-These parsers are not in the registry (parsers.py) yet; the crt.sh, RDAP and
-Censys parsers decode a reply with parse.utf8, the strict UTF-8 check the tool
+These parsers are not in the registry (parsers.py) yet; the crt.sh, RDAP, Censys
+and Shodan parsers decode a reply with parse.utf8, the strict UTF-8 check the tool
 parsers use, before reading it as JSON.
 """
 
@@ -584,6 +585,116 @@ def censys_host_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
         "asn": f"AS{asn}" if type(asn) is int and 0 < asn < 2**32 else None,
         "country": country.upper() if isinstance(country, str) and re.fullmatch(r"[A-Za-z]{2}", country) else None,
         "contacts": people,
+    }
+    return {"facts": [fact], "counts": counts}
+
+
+# --- Shodan ----------------------------------------------------------------------
+
+# A service name as Shodan writes it in a service's `_shodan.module` (ssh, https, dns-udp): any other value is counted,
+# never kept.
+SHODAN_MODULE = re.compile(r"[a-z0-9][a-z0-9_.+-]{0,31}")
+SHODAN_TRANSPORTS = frozenset({"tcp", "udp"})
+SHODAN_ASN = re.compile(r"AS([0-9]{1,10})")
+# The fields of a service the parser reads or counts on their own; every other field of a service is dropped and counted.
+SHODAN_SERVICE_READ = frozenset({"port", "transport", "_shodan", "data", "hostnames", "domains", "ip", "ip_str"})
+SHODAN_FREE_TEXT = ("org", "isp", "os")
+SHODAN_LOCATION = ("country_name", "country_code3", "city", "region_code", "postal_code", "area_code", "dma_code", "latitude", "longitude")
+
+
+def _names(*lists: Any) -> int:
+    return sum(len(x) for x in lists if isinstance(x, list))
+
+
+def _shodan_services(doc: dict[str, Any], asked: ipaddress.IPv4Address) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    services: dict[tuple[int, str | None, str | None], dict[str, Any]] = {}
+    counts = {"ports": 0, "services": 0, "services_unreadable": 0, "service_names_dropped": 0, "banners_dropped": 0, "service_fields_dropped": 0, "names_dropped": 0}
+    raw = doc.get("data")
+    for s in raw[:MAX_ITEMS] if isinstance(raw, list) else []:
+        counts["services"] += 1
+        if not isinstance(s, dict):
+            counts["services_unreadable"] += 1
+            continue
+        # The banner, the service's names and every field the parser does not read are dropped and counted, whatever
+        # else the service holds.
+        counts["banners_dropped"] += isinstance(s.get("data"), str)
+        counts["names_dropped"] += _names(s.get("hostnames"), s.get("domains"))
+        counts["service_fields_dropped"] += len([k for k in s if k not in SHODAN_SERVICE_READ])
+        port = s.get("port")
+        where = s.get("ip_str")
+        try:
+            other = where is not None and ipaddress.ip_address(where) != asked
+        except (TypeError, ValueError):
+            other = True
+        # A port no transport has, or a service Shodan reports for another address, is counted and kept nowhere.
+        if type(port) is not int or not 1 <= port <= 65535 or other:
+            counts["services_unreadable"] += 1
+            continue
+        name = _obj(s.get("_shodan")).get("module")
+        service = name if isinstance(name, str) and SHODAN_MODULE.fullmatch(name) else None
+        if name is not None and service is None:
+            counts["service_names_dropped"] += 1
+        transport = s.get("transport")
+        kept = transport.lower() if isinstance(transport, str) and transport.lower() in SHODAN_TRANSPORTS else None
+        services[(port, kept, service)] = {"port": port, "transport": kept, "service": service}
+    seen = {k[0] for k in services}
+    ports = doc.get("ports")
+    for port in ports[:MAX_ITEMS] if isinstance(ports, list) else []:
+        counts["ports"] += 1
+        if type(port) is not int or not 1 <= port <= 65535:
+            counts["services_unreadable"] += 1
+        elif port not in seen:
+            # A port Shodan lists with no service it describes keeps its number alone.
+            services[(port, None, None)] = {"port": port, "transport": None, "service": None}
+            seen.add(port)
+    return [services[k] for k in sorted(services, key=lambda k: (k[0], k[1] or "", k[2] or ""))], counts
+
+
+def shodan_host_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
+    """One IPv4 address's host record from the Shodan API: what Shodan's crawlers saw there, as `inferred` facts.
+
+    Kept: the address, the ports Shodan lists, each described service's port, transport and service name (the reply's
+    `_shodan.module`), the autonomous system number and the country code. Dropped and counted: every host name and
+    domain, the organization, the ISP and the operating system as free text, the location below the country, the tags,
+    and in each service its banner, its names and every other field. The path asks `minify=true`, which leaves the
+    services out, so data[] is read only when Shodan sends it anyway. Nothing the parser keeps names a person, so `red`
+    tokenizes nothing. A reply about another address is refused, as censys_host_v1 refuses one, and an IPv6 subject is
+    refused, since Shodan does not document IPv6 for the host lookup. The `error` text of a reply is never read.
+    """
+    del red
+    doc = _json(body, "Shodan")
+    if not isinstance(doc, dict):
+        raise ParseError("the Shodan reply is not one object")
+    try:
+        asked = ipaddress.IPv4Address(subject)
+    except (TypeError, ValueError) as exc:
+        raise ParseError("the subject of a Shodan host lookup is not one IPv4 address") from exc
+    written = doc.get("ip_str")
+    try:
+        found = ipaddress.ip_address(written) if isinstance(written, str) else None
+    except ValueError:
+        found = None
+    if found is None or str(found) != written:
+        raise ParseError("the Shodan reply names no address in ip_str, or names it in a form Shodan does not write")
+    if found != asked:
+        raise ParseError("the Shodan reply is about a different address than the one asked about")
+    services, counts = _shodan_services(doc, asked)
+    asn, country = doc.get("asn"), doc.get("country_code")
+    number = int(m.group(1)) if isinstance(asn, str) and (m := SHODAN_ASN.fullmatch(asn)) else asn if type(asn) is int else None
+    tags = doc.get("tags")
+    counts |= {
+        "names_dropped": counts["names_dropped"] + _names(doc.get("hostnames"), doc.get("domains")),
+        "free_text_dropped": sum(isinstance(doc.get(k), str) for k in SHODAN_FREE_TEXT),
+        "location_fields_dropped": sum(doc.get(k) is not None for k in SHODAN_LOCATION),
+        "tags_dropped": len(tags) if isinstance(tags, list) else 0,
+    }
+    fact = {
+        "kind": "host",
+        "value": str(asked),
+        "basis": "inferred",
+        "services": services,
+        "asn": f"AS{number}" if number is not None and 0 < number < 2**32 else None,
+        "country": country.upper() if isinstance(country, str) and re.fullmatch(r"[A-Za-z]{2}", country) else None,
     }
     return {"facts": [fact], "counts": counts}
 

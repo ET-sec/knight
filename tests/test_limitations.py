@@ -1992,7 +1992,7 @@ def test_limitations_says_what_sealed_tool_keys_leave_open() -> None:
     for phrase in ("### censys", "`knight osint key add`", "`knight osint key list`", "`knight osint key remove`",
                    "`--key-fd`", "personal access token (PAT)", "Free account", "API Access role",
                    "a 403 means the role is missing", "recorded as a refused query that sent nothing",
-                   "HTTP 421 (502 when Censys could not be reached or answered badly)"):
+                   "HTTP 421 (502 when the source could not be reached or answered badly)"):
         assert phrase in tools, phrase
     # API Access is a permission added to a user's account, never a role held alone (docs.censys.com, 2026-10-16).
     assert "holds only the API Access role" not in tools
@@ -2013,7 +2013,8 @@ def test_limitations_says_what_the_broker_leaves_open(tmp_path: Path) -> None:
     rows say the broker's counts are its own word and a run error marks the broker's report lost; each names the pull
     request 2 commit that closes it. Pull request 2 commit 1 closed the row that said the tool itself could reach the
     API host: a brokered call's guard lets only the broker's user out to the destination, so the row is gone and the
-    guard's own rules name the owner match. Nothing claims Shodan or a key budget across calls as built."""
+    guard's own rules name the owner match. Pull request 2 commit 3b turned the Shodan pins (the query credential form
+    and the shodan profile exist); the rows and the phrases below wait for commit 7."""
     from test_guard import _guard_sh
 
     from knight import broker, osint, profile
@@ -2036,14 +2037,15 @@ def test_limitations_says_what_the_broker_leaves_open(tmp_path: Path) -> None:
         assert phrase in effect, phrase
     assert "GA-297 pull request 2 commits 3 and 4" in closed, closed
     assert profile.BROKER_METHODS == ("GET",)
-    assert profile.BROKER_CREDENTIALS == ({"header": "Authorization", "scheme": "Bearer"},)
+    # Pull request 2 commit 3b added the query form for Shodan; the row itself goes in commit 7, with the docs.
+    assert profile.BROKER_CREDENTIALS == ({"header": "Authorization", "scheme": "Bearer"}, {"query": "key"})
     gap, effect, closed = _row_with(rows, "A brokered fetch that ends in a run error marks its broker report lost")
     for phrase in ("`broker_report`", "`lost`", "null", "`key_id`"):
         assert phrase in effect, phrase
     assert "GA-297 pull request 2 commit 2" in closed and "`exc.broker`" in closed, closed
     assert osint.BROKER_REPORT_LOST == "lost"
     assert osint.broker_counts(None, lost=True) == {"broker_report": "lost", "broker_requests": None, "broker_refused": None}
-    assert not (ROOT / "profiles" / "osint" / "shodan.yaml").exists()
+    assert (ROOT / "profiles" / "osint" / "shodan.yaml").exists()
     pages = [(ROOT / name).read_text() for name in ("LIMITATIONS.md", "docs/osint.md", "docs/tools/osint.md",
                                                      "docs/threat-model.md", "docs/decisions/0043-credential-broker.md")]
     for claim in ("`key_budget_spent`", "Shodan lookups run", "shodan host lookups run"):

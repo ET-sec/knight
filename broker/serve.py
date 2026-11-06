@@ -10,8 +10,11 @@ the harness's own close does.
 It serves on 127.0.0.1 port 9480, in the guard's network namespace, which the tool shares, one connection at a time
 and one request per connection, each with a 10 second read deadline and a 16 KiB head cap. It forwards a request
 only when the method is --method and the target is byte for byte one of the --path values, query included; it never
-takes a body. It builds every upstream request itself, from fixed parts: its own Host, the --accept media type, its
-own --header with the --scheme and the key, identity encoding and Connection: close. It connects only to --address on
+takes a body. No --path may carry a query parameter named `key` (`_carries_key`). It builds every upstream request
+itself, from fixed parts: its own Host, the --accept media type, the key, identity encoding and Connection: close. The
+key goes in one of two forms, chosen by the arguments: its own --header with the --scheme and the key, or, with
+--query key in place of both, a `key` query parameter it appends to the listed path, after `&` when the path has a
+query and after `?` when it has none, the key percent-encoded (Shodan's form). It connects only to --address on
 port 443, with Transport Layer Security (TLS) 1.2 or later, and checks the certificate against --host. It resolves no
 name and follows no redirect. It reads the whole reply, at most --max-reply bytes, scrubs the key from it raw,
 percent-encoded with any of its bytes escaped in either case, and in base64 at any offset in the standard and the
@@ -96,6 +99,11 @@ REQUEST_LINE = re.compile(rb"([A-Z]+) ([\x21-\x7e]+) HTTP/1\.[01]")
 HEADER_LINE = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(.*?)[ \t]*")
 # The value of each hex digit a percent escape may hold, upper or lower case.
 HEX_VALUE = {c: int(chr(c), 16) for c in b"0123456789ABCDEFabcdef"}
+# The bytes the query form writes as they are; every other byte of the key goes as %XX with upper-case hex digits.
+UNRESERVED = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+)
+HEX = b"0123456789ABCDEF"
 B64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 URL_SAFE = bytes.maketrans(b"+/", b"-_")
 
@@ -175,8 +183,29 @@ def _host(text: str) -> str:
     return text
 
 
+def _carries_key(text: str) -> bool:
+    """Whether the query of `text` holds a parameter named `key` in any case, its name read as a server reads it: split
+    on `&` and `;`, `+` as a space, each %XX escape decoded once, and the space around it dropped. The broker appends
+    that parameter itself in the query form, so a listed path that held one could send a second key beside it."""
+    _, mark, query = text.partition("?")
+    if not mark:
+        return False
+    for part in re.split(r"[&;]", query):
+        name = part.partition("=")[0].replace("+", " ")
+        name = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), name)
+        if name.strip().lower() == "key":
+            return True
+    return False
+
+
 def _path(text: str) -> str:
-    if not PATH.fullmatch(text) or "#" in text or "\\" in text or "%00" in text:
+    if (
+        not PATH.fullmatch(text)
+        or "#" in text
+        or "\\" in text
+        or "%00" in text
+        or _carries_key(text)
+    ):
         raise ValueError(text)
     return text
 
@@ -202,8 +231,9 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--address", required=True, type=_address)
     ap.add_argument("--method", required=True, choices=("GET",))
     ap.add_argument("--path", required=True, action="append", type=_path)
-    ap.add_argument("--header", required=True, choices=("Authorization",))
-    ap.add_argument("--scheme", required=True, choices=("Bearer",))
+    ap.add_argument("--header", choices=("Authorization",))
+    ap.add_argument("--scheme", choices=("Bearer",))
+    ap.add_argument("--query", choices=("key",))
     ap.add_argument("--accept", required=True, type=_matching(MEDIA))
     ap.add_argument("--max-requests", required=True, type=_whole(1, MAX_REQUESTS))
     ap.add_argument("--max-reply", required=True, type=_whole(1, MAX_REPLY))
@@ -211,6 +241,12 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--until", required=True, type=_until)
     a = ap.parse_args(argv)
     if not 1 <= len(a.path) <= MAX_PATHS:
+        raise Fatal("arguments")
+    # One credential form, never both and never neither: the header with its scheme, or the query parameter.
+    if (a.header, a.scheme, a.query) not in (
+        ("Authorization", "Bearer", None),
+        (None, None, "key"),
+    ):
         raise Fatal("arguments")
     return a
 
@@ -587,14 +623,32 @@ class Broker:
     def upstream_request(self, target: bytes) -> bytearray:
         """The one request the broker sends, built from fixed parts; the key goes in as bytes, never through a str."""
         req = bytearray()
-        req += self.a.method.encode("ascii") + b" " + target + b" HTTP/1.1\r\n"
+        req += self.a.method.encode("ascii") + b" " + target
+        if self.a.query is not None:
+            req += (
+                (b"&" if b"?" in target else b"?") + self.a.query.encode("ascii") + b"="
+            )
+            for b in self.key:
+                if b in UNRESERVED:
+                    req.append(b)
+                else:
+                    # "%", then two hex digits, each appended as an int so no bytes object holds them.
+                    req.append(0x25)
+                    req.append(HEX[b >> 4])
+                    req.append(HEX[b & 15])
+        req += b" HTTP/1.1\r\n"
         req += b"Host: " + self.a.host.encode("ascii") + b"\r\n"
         req += b"Accept: " + self.a.accept.encode("ascii") + b"\r\n"
-        req += (
-            self.a.header.encode("ascii") + b": " + self.a.scheme.encode("ascii") + b" "
-        )
-        req += self.key
-        req += b"\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        if self.a.query is None:
+            req += (
+                self.a.header.encode("ascii")
+                + b": "
+                + self.a.scheme.encode("ascii")
+                + b" "
+            )
+            req += self.key
+            req += b"\r\n"
+        req += b"Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
         return req
 
     def forward(self, conn: socket.socket, target: bytes) -> None:

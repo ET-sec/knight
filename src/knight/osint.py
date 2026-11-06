@@ -16,7 +16,7 @@ for one call, failing closed at every step:
    with the address. The gate checks the subject against the scope's
    `osint` block and the destination against the catalog, separately. A run
    paused or a lane stopped is asked about after the first gate check, before
-   the name is resolved. A source whose profile names a broker map (censys)
+   the name is resolved. A source whose profile names a broker map (censys, shodan)
    needs a key the audit chain names, in a key file whose clear id is that
    one, and a broker host that is the destination the gate passed; a lookup
    without that key is refused `tool_key_missing`, class `operator`, with
@@ -138,14 +138,29 @@ KINDS = ("domain", "hostname", "organization", "asn", "ip_range", "code_org", "c
 STOP_STATUSES = (403, 429)
 REDIRECTS = (301, 302, 303, 307, 308)
 # Sources that look up one address and take no range (GA-297): their broker's path holds one address as written.
-ONE_ADDRESS_SOURCES = ("censys",)
+ONE_ADDRESS_SOURCES = ("censys", "shodan")
 ONE_ADDRESS = "this source looks up one address, written with no prefix length, so a subject of a range is refused"
+# Sources whose host lookup takes an IPv4 address alone: Shodan documents no IPv6 subject for it, so one is refused
+# before the gate with this fixed text until it does.
+IPV4_ONLY_SOURCES = ("shodan",)
+IPV4_ONLY = "this source looks up one IPv4 address, so an IPv6 subject is refused"
 # A status a source answers that its own reference says is the operator's account setup, never the subject's doing:
-# the lookup fails class operator, which a run credential never counts, and the source is not stopped for the run.
+# the lookup fails class operator with this fixed text, which a run credential never counts, and the reply's own
+# text is never copied. A 403 or 429 among them still stops the source for the run (STOP_STATUSES).
 # Censys lists 422 Missing Organization ID without saying when it fires; a Free account's token needs no id.
+# Shodan documents no code for a bad key or a plan refusal, so 401 and 403 are taken as those; it names 404 only for
+# an invalid address, which Knight never sends, so a 404 is a record Shodan does not hold.
 SETUP_STATUSES: dict[str, dict[int, str]] = {
     "censys": {422: "censys answered HTTP 422, which its reference lists as 422 Missing Organization ID: the operator's Censys account setup, never the address asked about"},
+    "shodan": {
+        401: "shodan answered HTTP 401: the operator's Shodan key was not accepted, never the address asked about",
+        403: "shodan answered HTTP 403: the operator's Shodan plan does not allow the host lookup, never the address asked about",
+        404: "shodan answered HTTP 404: Shodan holds no record of the address, and the text of its reply is dropped",
+    },
 }
+# Sources whose 429 and 5xx answers are the source's own load: the lookup fails class infra_transient, which a run
+# credential never counts.
+TRANSIENT_SOURCES = ("shodan",)
 # Fields a call may carry. The destination and its address are the harness's to fill.
 CALL_FIELDS = {"engagement", "run_id", "lane", "tool", "subject_kind", "subject"}
 MAX_SUBJECT = 253
@@ -692,7 +707,7 @@ def _listed_names(scope: dict[str, Any]) -> list[str]:
 
 def parser_name(tool: str) -> str:
     """The name of the osint_parse function that reads a source's replies: _facts runs it and the OSINT record names it."""
-    return {"mail_posture": "mail_posture_v1", "crtsh": "crtsh_json_v1", "censys": "censys_host_v1"}.get(tool, "rdap_json_v1")
+    return {"mail_posture": "mail_posture_v1", "crtsh": "crtsh_json_v1", "censys": "censys_host_v1", "shodan": "shodan_host_v1"}.get(tool, "rdap_json_v1")
 
 
 def _facts(tool: str, envs: list[dict[str, Any]], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor, under: list[str] | None = None) -> dict[str, Any]:
@@ -708,6 +723,8 @@ def _facts(tool: str, envs: list[dict[str, Any]], subject: str, kind: str, selec
         return osint_parse.crtsh_json_v1(body, subject, red, under or [subject])
     if name == "censys_host_v1":
         return osint_parse.censys_host_v1(body, subject, red)
+    if name == "shodan_host_v1":
+        return osint_parse.shodan_host_v1(body, subject, red)
     return osint_parse.rdap_json_v1(body, subject, kind, red)
 
 
@@ -915,6 +932,8 @@ def _execute(
         # takes one address alone. Fixed text, so nothing of the subject is echoed.
         if call["tool"] in ONE_ADDRESS_SOURCES and "/" in call["subject"]:
             raise OsintError(ONE_ADDRESS)
+        if call["tool"] in IPV4_ONLY_SOURCES and ":" in call["subject"]:
+            raise OsintError(IPV4_ONLY)
         if src.get("offline"):
             raise OsintError(f"{call['tool']} is an offline source, and no offline source is built yet")
         call["destination"], url = destination(call["tool"], src, kind, call["subject"], verified_scope, via)
@@ -1313,6 +1332,8 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
             detail = {"question": env["question"], "error": env["error"], "skipped": env["skipped"]}
             coded["detail_sha256"] = record_store.store_evidence(engagement, (json.dumps(detail, indent=2, sort_keys=True) + "\n").encode())
         classed = {"failure_class": failure.OPERATOR} if setup is not None else {}
+        if setup is None and status == "failed" and not coded and _transient(call["tool"], env["status"]):
+            classed = {"failure_class": failure.INFRA_TRANSIENT}
         entry = _query(call, question=env["question"], sent=not env["skipped"], status=status, http_status=env["status"], started=env["started"],
                        request_bytes=env["request_bytes"], response_bytes=env["response_bytes"], response_sha256=digest, reasons=reasons, **coded, **classed, **after)
         hashes[env["question"]] = {"response_sha256": digest, "audit_seq": entry["seq"]}
@@ -1323,6 +1344,11 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
         audit.append(engagement, STOPPED, {"run_id": call["run_id"], "source": call["tool"], "http_status": stop})
         result.stopped = stop
     return envs, hashes
+
+
+def _transient(tool: str, status: Any) -> bool:
+    """Whether `status` is a 429 or 5xx answer from a source whose such answers are its own load (TRANSIENT_SOURCES)."""
+    return tool in TRANSIENT_SOURCES and type(status) is int and (status == 429 or 500 <= status <= 599)
 
 
 def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str, Any]], hashes: dict[str, dict[str, Any]], kind: str, selectors: list[str], result: Result) -> Result:
@@ -1336,6 +1362,9 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
             result.reasons, result.failure_class = setup[:1], failure.OPERATOR
             return result
         result.reasons = [f"{e['question']}: {e['skipped'] or e['error'] or ('HTTP ' + str(e['status']))}" for e in envs]
+        if any(not e["skipped"] and not e["error"] and _transient(call["tool"], e["status"]) for e in envs):
+            # The source's own load, never the subject's doing (TRANSIENT_SOURCES).
+            result.failure_class = failure.INFRA_TRANSIENT
         return result
     red = osint_parse.Redactor(token_key(engagement), block.get("personal_data", "redact"))
     try:
@@ -1410,7 +1439,7 @@ def broker_map(tool: str) -> dict[str, Any] | None:
     """The `broker` map the source's profile names, or None when it names none.
 
     Only a source whose lookups run through a call's broker takes a key, since the broker is the one place a key is
-    handed to. The profile loader checks the map (profile.validate); censys is the one shipped profile that names one.
+    handed to. The profile loader checks the map (profile.validate); censys and shodan are the shipped profiles that name one.
     """
     try:
         found = profile.load(LANE, tool).data.get("broker")

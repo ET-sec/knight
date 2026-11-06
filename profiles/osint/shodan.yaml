@@ -1,0 +1,48 @@
+# Shodan host lookup for the osint lane. Field reference:
+# docs/tools/osint.md. Design: docs/osint.md and decision 0018.
+#
+# Built by Knight from osint/. One question per call: the host record of one
+# IPv4 address the signed scope lists, from the Shodan API, with minify=true
+# so Shodan sends the ports and general host information without banners.
+# The fetcher holds no key and reaches no outside host: it asks the call's
+# credential broker on loopback in plain HTTP for the one path below, and the
+# broker appends the operator's key as the `key` query parameter and asks
+# api.shodan.io over TLS. Shodan takes the key in the query string alone, so
+# the broker never logs a URL. The parser shodan_host_v1 reads the reply.
+# Shodan sees the address, the operator's address and the operator's account.
+id: shodan.host
+tool: shodan
+lane: osint
+class: recon
+build: osint
+binary: /opt/knight/fetch.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1596.005]
+mode_input: mode
+inputs:
+  mode: {type: enum, values: [host], default: host}
+argv_by_profile:
+  host: [shodan, --source, shodan, --broker, "{broker.url}", --kind, "{subject_kind}", --subject, "{subject}", --interval, "{osint.interval_seconds}"]
+broker:
+  host: api.shodan.io
+  method: GET
+  paths: ["/shodan/host/{subject}?minify=true"]
+  credential: {query: key}
+  accept: application/json
+  max_requests: 1
+  # The key's budget across calls, counted from the audit chain per key id.
+  # Shodan does not document how many query credits a host lookup spends, so
+  # 100 requests per 30 days is a placeholder: the operator sets it to their
+  # own plan. Changing it moves the profile's exec_sha256.
+  budget: {requests: 100, per_days: 30}
+  subject: address
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 300
+memory: 256m
+pids: 32
+parser: shodan_host_v1
+evidence: [stdout_jsonl]
+estimate:
+  requests_at_least: {host: 1}

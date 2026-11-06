@@ -98,7 +98,8 @@ BROKER_BUDGET_KEYS = ("per_days", "requests")
 BROKER_MAX_BUDGET = 1_000_000  # requests one key may forward in a budget's window, at most
 BROKER_MAX_BUDGET_DAYS = 366
 BROKER_METHODS = ("GET",)
-BROKER_CREDENTIALS = ({"header": "Authorization", "scheme": "Bearer"},)
+# broker.CREDENTIAL_FORMS: the key in an Authorization header with the Bearer scheme, or as the `key` query parameter
+BROKER_CREDENTIALS = ({"header": "Authorization", "scheme": "Bearer"}, {"query": "key"})
 BROKER_SUBJECTS = ("address", "name")  # the canonical subject shape the paths take
 BROKER_MAX_PATHS = 16  # broker.MAX_PATHS
 BROKER_MAX_REQUESTS = 32  # broker.MAX_REQUESTS
@@ -457,12 +458,27 @@ def _validate_family_args(family_args: Any, forbidden: set[str]) -> None:
                 raise ProfileError(f"family_args {family} argument {arg} is a forbidden flag")
 
 
+def _carries_key(path: str) -> bool:
+    """broker._carries_key, written again: whether the query of `path` holds a parameter named `key` in any case, split
+    on `&` and `;`, `+` read as a space, each %XX escape decoded once, and the space around it dropped."""
+    _, mark, query = path.partition("?")
+    if not mark:
+        return False
+    for part in re.split(r"[&;]", query):
+        name = part.partition("=")[0].replace("+", " ")
+        name = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), name)
+        if name.strip().lower() == "key":
+            return True
+    return False
+
+
 def _validate_broker(broker: Any, lane: str) -> None:
     """`broker`: what the call's credential broker forwards for an osint source (GA-297), every key required.
 
     `host` is the endpoint as a lower-case DNS name, `method` GET, `paths` from 1 to BROKER_MAX_PATHS request paths in
     origin form whose only slot is the whole `{subject}`, `credential` the form the broker adds the key in (an
-    Authorization header with the Bearer scheme, the only one), `accept` one media type, `max_requests` the most
+    Authorization header with the Bearer scheme, or the `key` query parameter the broker appends to the path, so no
+    path may carry a `key` parameter of its own), `accept` one media type, `max_requests` the most
     requests it forwards in one call, and `subject` the canonical subject shape the paths take, an address or a name.
     The broker refuses anything else (broker/serve.py), so a map it would refuse never loads. `budget` is the key's
     across calls, `{requests, per_days}`: the most requests the brokers of one key id may forward in any `per_days`
@@ -483,11 +499,13 @@ def _validate_broker(broker: Any, lane: str) -> None:
     for n, path in enumerate(paths, 1):
         if not (isinstance(path, str) and BROKER_PATH.fullmatch(path)) or any(bad in path for bad in ("#", "\\", "%00")):
             raise ProfileError(f"broker path {n} must start with / and hold printable ASCII with no space, #, \\ or %00")
+        if _carries_key(path):
+            raise ProfileError(f"broker path {n} may carry no key query parameter, since the broker adds the key itself")
         rest = path.replace(BROKER_SUBJECT_SLOT, "")
         if "{" in rest or "}" in rest:
             raise ProfileError(f"broker path {n} may hold no slot but the whole {BROKER_SUBJECT_SLOT}")
     if broker["credential"] not in BROKER_CREDENTIALS:
-        raise ProfileError("broker credential must be {header: Authorization, scheme: Bearer}")
+        raise ProfileError("broker credential must be {header: Authorization, scheme: Bearer} or {query: key}")
     accept = broker["accept"]
     if not (isinstance(accept, str) and BROKER_ACCEPT.fullmatch(accept)):
         raise ProfileError(f"broker accept {accept!r} must be one media type")

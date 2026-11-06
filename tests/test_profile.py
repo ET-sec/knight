@@ -579,9 +579,14 @@ REFUSED_MAPS = {
     "a-cap-over-32": ("osint", _with(max_requests=33), r"^broker max_requests 33 must be a whole number from 1 to 32$"),
     "a-cap-that-is-a-bool": ("osint", _with(max_requests=True), r"^broker max_requests True must be a whole number"),
     "a-cap-that-is-text": ("osint", _with(max_requests="1"), r"^broker max_requests '1' must be a whole number"),
-    "another-header": ("osint", _with(credential={"header": "X-Api-Key", "scheme": "Bearer"}), r"^broker credential must be \{header: Authorization, scheme: Bearer\}$"),
+    "another-header": ("osint", _with(credential={"header": "X-Api-Key", "scheme": "Bearer"}), r"^broker credential must be \{header: Authorization, scheme: Bearer\} or \{query: key\}$"),
     "another-scheme": ("osint", _with(credential={"header": "Authorization", "scheme": "Basic"}), r"^broker credential must be"),
-    "a-query-key": ("osint", _with(credential={"query": "key"}), r"^broker credential must be"),
+    "a-query-of-another-name": ("osint", _with(credential={"query": "apikey"}), r"^broker credential must be"),
+    "a-query-key-upper-case": ("osint", _with(credential={"query": "KEY"}), r"^broker credential must be"),
+    "a-query-key-with-a-header": ("osint", _with(credential={"query": "key", "header": "Authorization", "scheme": "Bearer"}), r"^broker credential must be"),
+    "a-query-key-in-another-lane": ("scout", _with(credential={"query": "key"}), r"^broker is a map for the osint lane only, and this profile is in the scout lane$"),
+    "a-path-with-a-key-parameter": ("osint", _with(paths=["/v1/host/{subject}?minify=true&key=x"]), r"^broker path 1 may carry no key query parameter, since the broker adds the key itself$"),
+    "a-path-with-an-escaped-key-parameter": ("osint", _with(paths=["/v1/host/{subject}?K%65Y=x"]), r"^broker path 1 may carry no key query parameter"),
     "a-credential-with-more": ("osint", _with(credential={"header": "Authorization", "scheme": "Bearer", "env": "KEY"}), r"^broker credential must be"),
     "a-credential-as-text": ("osint", _with(credential="Bearer"), r"^broker credential must be"),
     "a-range-subject": ("osint", _with(subject="range"), r"^broker subject 'range' must be address or name$"),
@@ -640,7 +645,11 @@ def test_the_profiles_broker_bounds_are_the_brokers():
 
     assert (profile.BROKER_URL, profile.BROKER_MAX_PATHS, profile.BROKER_MAX_REQUESTS) == (broker.URL, broker.MAX_PATHS, broker.MAX_REQUESTS)
     assert (profile.BROKER_HOST.pattern, profile.BROKER_ACCEPT.pattern, profile.BROKER_PATH.pattern) == (broker.NAME.pattern, broker.MEDIA.pattern, broker.PATH.pattern)
-    assert profile.BROKER_CREDENTIALS == ({"header": "Authorization", "scheme": "Bearer"},)
+    assert profile.BROKER_CREDENTIALS == ({"header": "Authorization", "scheme": "Bearer"}, {"query": "key"})
+    assert [(c.get("header", ""), c.get("scheme", ""), c.get("query", "")) for c in profile.BROKER_CREDENTIALS] == list(broker.CREDENTIAL_FORMS)
+    # The key parameter rule, written in both: a path carrying one is refused by each.
+    for path in ("/a?key=b", "/a?x=1&KEY=b", "/a?k%65y=b", "/a?x;key", "/a?monkey=1", "/a?keys=b", "/a?x=key", "/key"):
+        assert profile._carries_key(path) == broker._carries_key(path), path
 
 
 def test_a_broker_map_that_loads_gives_a_spec_the_broker_takes():
@@ -656,3 +665,19 @@ def test_a_broker_map_that_loads_gives_a_spec_the_broker_takes():
         call = {"tool": "rdap", "subject": subject, "destination_address": "192.0.2.20"}
         spec = broker.spec_for(profile.Profile(data), call, "0" * 16, datetime(2026, 11, 5, tzinfo=UTC), interval=1.0)
         assert spec.paths == (f"/v1/host/{subject}", "/v1/fixed") and spec.host == "api.example.com" and spec.max_requests == 32
+
+
+def test_a_broker_map_may_send_the_key_as_the_key_query_parameter_in_the_osint_lane_alone():
+    # Shodan takes its key only as the `key` query parameter, so `credential: {query: key}` is
+    # the map's second form. It loads in the osint lane, with a path whose own query holds no key; it is refused in any
+    # other lane, as every broker map is, and for a parameter of any other name.
+    query = _with(credential={"query": "key"}, paths=["/v1/host/{subject}?minify=true"])
+    good = _brokered(query, slot=True)
+    profile.validate(good, "osint", "rdap")
+    assert profile.Profile(good).broker == query
+    data = _brokered(query, lane="scout")
+    with pytest.raises(profile.ProfileError, match=r"^broker is a map for the osint lane only, and this profile is in the scout lane$"):
+        profile.validate(data, "scout", data["tool"])
+    for name in ("apikey", "Key", "key ", "token", ""):
+        with pytest.raises(profile.ProfileError, match=r"^broker credential must be"):
+            profile.validate(_brokered(_with(credential={"query": name})), "osint", "rdap")

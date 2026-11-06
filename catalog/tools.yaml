@@ -484,3 +484,20 @@ catalog:
         rate: {requests: 1, per_seconds: 10}
         sees: the address asked about, the operator's IP address and the operator's Censys account, through the key the broker adds
       notes: one address's host record (services, autonomous system, country) from the Censys Platform API, asked through the call's broker, which adds the operator's personal access token; each lookup spends account credits (docs/osint.md section 4 gives the Free tier's credit figures, not rechecked since), and a Free account's personal access token can call host, web property and certificate lookups only, the narrowest token Knight recommends
+    shodan:
+      lanes: [osint]
+      class: recon
+      status: current
+      origin: in_house
+      code: osint/
+      license: Apache-2.0
+      upstream: https://github.com/ET-sec/knight
+      last_reviewed: 2026-11-06
+      osint:
+        subject_kinds: [ip_range]
+        endpoints: [api.shodan.io]
+        offline: false
+        egress_port: 443
+        rate: {requests: 1, per_seconds: 2}
+        sees: the address asked about, the operator's IP address and the operator's Shodan account, through the key the broker adds
+      notes: one IPv4 address's host record (ports, autonomous system, country) from the Shodan API, asked through the call's broker, which appends the operator's key as the key query parameter, since Shodan takes the key in the query string alone and the broker never logs a URL; the host lookup needs at least a Shodan Membership, and Knight keeps one request every two seconds, half of Shodan's stated limit of one a second

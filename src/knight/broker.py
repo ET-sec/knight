@@ -2,7 +2,8 @@
 
 A source whose profile names a broker map sends its application programming interface (API) key through a broker of
 its own call, `broker/serve.py`, which runs in a container of its own in the call's egress guard network namespace,
-as the tool does, and adds the key to each request it forwards. This module builds that container from the profile
+as the tool does, and adds the key to each request it forwards, as an Authorization header with the Bearer scheme or
+as the `key` query parameter (CREDENTIAL_FORMS). This module builds that container from the profile
 and the call's subject (`spec_for`, `argv`), starts it (`start`), and reads back only its counts (`Handle.close`).
 
 The key goes one way only. `start` refuses before anything runs when the key's bytes appear in any word of the docker
@@ -101,6 +102,9 @@ PATH = re.compile(r"/[\x21-\x7e]{0,2047}")
 # end the path, start a query or fragment, climb a folder or carry an escape: an address or a name.
 SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}")
 SLOT = "{subject}"
+# The credential forms the broker takes, as (header, scheme, query): an Authorization header with the Bearer scheme, or
+# the key as the `key` query parameter, which the broker appends to the listed path (Shodan's form).
+CREDENTIAL_FORMS = (("Authorization", "Bearer", ""), ("", "", "key"))
 
 
 class BrokerError(Exception):
@@ -118,9 +122,30 @@ class BrokerError(Exception):
         self.left = left
 
 
+def _carries_key(path: str) -> bool:
+    """Whether the query of `path` holds a parameter named `key` in any case, read as broker/serve.py reads it: split on
+    `&` and `;`, `+` as a space, each %XX escape decoded once, and the space around it dropped."""
+    _, mark, query = path.partition("?")
+    if not mark:
+        return False
+    for part in re.split(r"[&;]", query):
+        name = part.partition("=")[0].replace("+", " ")
+        name = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), name)
+        if name.strip().lower() == "key":
+            return True
+    return False
+
+
 def path_refused(path: str) -> bool:
-    """Whether broker/serve.py refuses `path` as a --path: origin form, printable ASCII, no `#`, `\\` or `%00`."""
-    return not PATH.fullmatch(path) or "#" in path or "\\" in path or "%00" in path
+    """Whether broker/serve.py refuses `path` as a --path: origin form, printable ASCII, no `#`, `\\` or `%00`, and no
+    query parameter named `key`, since the broker appends that one itself in the query form."""
+    return (
+        not PATH.fullmatch(path)
+        or "#" in path
+        or "\\" in path
+        or "%00" in path
+        or _carries_key(path)
+    )
 
 
 def _host_refused(host: str) -> bool:
@@ -168,6 +193,8 @@ class Spec:
     until: int  # seconds since the epoch: the guard's own until, past which the broker serves nothing
     # Seconds the broker keeps between two upstream connections: the source's catalog interval (osint.interval_seconds).
     interval: float = 0.0
+    # The query parameter the key goes in, "key", with header and scheme empty; empty when the key goes in the header.
+    query: str = ""
 
     def __post_init__(self) -> None:
         why = self._refusal()
@@ -187,6 +214,7 @@ class Spec:
             "header",
             "scheme",
             "accept",
+            "query",
         )
         for name in texts:
             if not isinstance(getattr(self, name), str):
@@ -206,10 +234,8 @@ class Spec:
         for n, path in enumerate(self.paths, 1):
             if not isinstance(path, str) or path_refused(path):
                 return f"path {n} is one the broker refuses"
-        if (self.header, self.scheme) != ("Authorization", "Bearer"):
-            return (
-                "its credential is not an Authorization header with the Bearer scheme"
-            )
+        if (self.header, self.scheme, self.query) not in CREDENTIAL_FORMS:
+            return "its credential is neither an Authorization header with the Bearer scheme nor the key query parameter"
         if not MEDIA.fullmatch(self.accept):
             return "its accept value is not one media type"
         if not _whole(self.max_requests, 1, MAX_REQUESTS):
@@ -288,6 +314,7 @@ def spec_for(
         paths=tuple(paths),
         header=sent.get("header", ""),
         scheme=sent.get("scheme", ""),
+        query=sent.get("query", ""),
         accept=form.get("accept", ""),
         max_requests=form.get("max_requests", 0),
         max_reply=MAX_REPLY,
@@ -310,11 +337,11 @@ def broker_args(spec: Spec) -> list[str]:
     ]
     for path in spec.paths:
         words += ["--path", path]
+    if spec.query:
+        words += ["--query", spec.query]
+    else:
+        words += ["--header", spec.header, "--scheme", spec.scheme]
     return words + [
-        "--header",
-        spec.header,
-        "--scheme",
-        spec.scheme,
         "--accept",
         spec.accept,
         "--max-requests",

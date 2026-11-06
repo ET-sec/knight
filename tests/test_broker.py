@@ -2087,6 +2087,15 @@ PATH_TABLE = [
     "/" + "a" * 2048,
     "/a%2F",
     "/é",
+    "/a?key=b",
+    "/a?x=1&KEY=2",
+    "/a?k%65y=1",
+    "/a?x=1;key=2",
+    "/a?keys=1",
+    "/a?monkey=1",
+    "/a?k+ey=1",
+    "/a?%20key=1",
+    "/a?key%=1",
 ]
 
 
@@ -2147,3 +2156,244 @@ def test_the_harness_reads_no_environment_variable():
             assert node.attr not in ("environ", "getenv", "environb", "putenv"), (
                 node.attr
             )
+
+
+# --- the key as a query parameter -----------------------------
+# Shodan takes its key only as the `key` query parameter. With `--query key` in place of `--header` and `--scheme`, the
+# broker appends `key=<the key, percent-encoded>` to the listed path itself, on its own side; the tool asks for the
+# listed path, query and all, byte for byte, and a path that holds a `key` parameter of its own is never listed.
+QPATH = "/shodan/host/192.0.2.1?minify=true"
+BARE_PATH = "/shodan/host/192.0.2.2"
+
+
+def query_argv(paths=(QPATH,), **kw) -> list[str]:
+    args = argv(paths=paths, **kw)
+    at = args.index("--header")
+    return args[:at] + ["--query", "key"] + args[at + 4 :]
+
+
+def expected_query_upstream(path: str = QPATH, key: bytes = CANARY) -> bytes:
+    joined = b"&" if "?" in path else b"?"
+    return (
+        b"GET "
+        + path.encode()
+        + joined
+        + b"key="
+        + percent(key)
+        + f" HTTP/1.1\r\nHost: {HOST}\r\nAccept: {ACCEPT}\r\n".encode()
+        + b"Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    )
+
+
+def test_a_query_key_is_added_by_the_broker_and_never_by_the_tool(
+    start, upstream, serve, capsys
+):
+    r = start(query_argv(paths=(QPATH, BARE_PATH)))
+    # The tool asks for each listed path as it is listed, with no key, and gets the reply.
+    assert ask(r.port, request(QPATH))[0] == 200
+    assert ask(r.port, request(BARE_PATH))[0] == 200
+    # A target with a key parameter of its own is no listed path, so the tool can never choose or replace the key.
+    for target in (
+        QPATH + "&key=" + CANARY.decode(),
+        QPATH + "&key=",
+        BARE_PATH + "?key=x",
+        "/shodan/host/192.0.2.1?key=x&minify=true",
+    ):
+        status, headers, _ = ask(r.port, request(target))
+        assert (status, headers.get("x-knight-broker")) == (421, "path"), target
+    r.close_stdin()
+    assert r.join() == 0
+    # Upstream, the key goes after the listed query with `&`, or after `?` when the path has none, percent-encoded,
+    # and no Authorization header is sent.
+    sent = upstream.seen()
+    assert sent == [expected_query_upstream(QPATH), expected_query_upstream(BARE_PATH)]
+    assert all(b"authorization" not in s.lower() and CANARY not in s for s in sent)
+    assert r.dialled == [ADDRESS, ADDRESS] and refused(r, "path") == 4
+    # Nothing the broker prints holds the key in any form, nor the upstream request line.
+    printed = _printed(r, capsys)
+    for form in forms(CANARY):
+        assert form.decode() not in printed
+    assert "key=" not in printed and "minify" not in printed
+
+
+def test_the_key_is_scrubbed_raw_percent_encoded_and_base64(start, upstream):
+    # A reply that echoes the key parameter as the broker sent it, and the key raw, lower-case percent-encoded and in
+    # base64 in both alphabets, reaches the tool with every one withheld, the status line and headers included.
+    raw, pct, b64 = forms(CANARY)
+    lower, url_b64 = escaped(CANARY, "lower"), base64.urlsafe_b64encode(CANARY)
+    echoed = expected_query_upstream().split(b" ")[1]
+    body = (
+        b'{"echo": "'
+        + echoed
+        + b'", "raw": "key='
+        + raw
+        + b'", "pct": "key='
+        + pct
+        + b'", "lower": "key='
+        + lower
+        + b'", "b64": "key='
+        + b64
+        + b'", "url": "key='
+        + url_b64
+        + b'"}'
+    )
+    upstream.reply = (
+        b"HTTP/1.1 401 key="
+        + raw
+        + b"\r\nContent-Type: application/"
+        + pct
+        + b"\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body)
+        + body
+    )
+    r = start(query_argv())
+    with socket.create_connection(("127.0.0.1", r.port), timeout=15) as s:
+        s.sendall(request(QPATH))
+        answer = b""
+        while chunk := s.recv(65536):
+            answer += chunk
+    head, _, got = answer.partition(b"\r\n\r\n")
+    for form in (raw, pct, lower, b64, url_b64):
+        assert form not in answer
+    assert got == (
+        b'{"echo": "/shodan/host/192.0.2.1?minify=true&key=[withheld]", "raw": "key=[withheld]", "pct": "key=[withheld]",'
+        b' "lower": "key=[withheld]", "b64": "key=[withheld]", "url": "key=[withheld]"}'
+    )
+    assert (
+        head
+        == b"HTTP/1.1 401 Unauthorized\r\nContent-Length: %d\r\nConnection: close"
+        % len(got)
+    )
+    r.close_stdin()
+    r.join()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        # The parameter is `key`, Shodan's, and no other.
+        [w if w != "key" else "apikey" for w in query_argv()],
+        [w if w != "key" else "KEY" for w in query_argv()],
+        # One credential form at a time, and one of them always.
+        query_argv() + ["--header", "Authorization", "--scheme", "Bearer"],
+        query_argv() + ["--header", "Authorization"],
+        query_argv() + ["--scheme", "Bearer"],
+        argv()[: argv().index("--header")] + argv()[argv().index("--header") + 4 :],
+        argv()[: argv().index("--scheme")] + argv()[argv().index("--scheme") + 2 :],
+        # No listed path may carry a key parameter, whichever form the credential takes.
+        query_argv(paths=("/shodan/host/192.0.2.1?key=x",)),
+        query_argv(paths=("/shodan/host/192.0.2.1?minify=true&KEY=x",)),
+        argv(paths=("/v3/host?k%65y=x",)),
+    ],
+    ids=[
+        "another-name",
+        "upper-case",
+        "both-forms",
+        "query-and-header",
+        "query-and-scheme",
+        "no-form",
+        "header-alone",
+        "a-key-path",
+        "an-upper-case-key-path",
+        "an-escaped-key-path",
+    ],
+)
+def test_the_query_credential_is_key_alone_and_never_with_a_header(serve, args):
+    class Unread:
+        def readinto(self, buf):
+            raise AssertionError("the key was read")
+
+        read = readinto
+
+    assert (
+        serve.arguments(query_argv()).query == "key"
+        and serve.arguments(argv()).query is None
+    )
+    out = Out()
+    assert serve.main(args, Unread(), out) == 1
+    assert out.lines == [{"error": "arguments"}]
+
+
+KEY_PATHS = [
+    "/a?key=b",
+    "/a?x=1&key=b",
+    "/a?KEY=b",
+    "/a?Key",
+    "/a?k%65y=b",
+    "/a?K%45Y=b",
+    "/a?x=1;key=b",
+    "/a?key",
+    "/a?%6b%65%79=1",
+]
+NOT_KEY_PATHS = [
+    "/a?monkey=1",
+    "/a?keys=1",
+    "/a?x=key",
+    "/a?x=1&key2=b",
+    "/key/a",
+    "/a?minify=true",
+]
+
+
+def test_no_listed_path_may_carry_a_key_parameter(kb, serve):
+    # The broker adds the key parameter itself, so a listed path that held one could send a key of the profile's own
+    # beside it; each copy of the path rule refuses the parameter by name, in any case and percent-encoded.
+    for path in KEY_PATHS:
+        with pytest.raises(ValueError):
+            serve._path(path)
+        assert kb.path_refused(path), path
+    for path in NOT_KEY_PATHS:
+        assert serve._path(path) == path and not kb.path_refused(path), path
+
+
+def test_spec_for_takes_the_query_form_and_the_broker_takes_its_arguments(kb, serve):
+    until = datetime.fromtimestamp(UNTIL, UTC)
+    prof = broker_profile(
+        credential={"query": "key"},
+        paths=["/shodan/host/{subject}?minify=true"],
+        accept="application/json",
+    )
+    spec = kb.spec_for(prof, a_call(), KEY_ID, until, interval=2.0)
+    assert (spec.query, spec.header, spec.scheme) == ("key", "", "")
+    assert spec.paths == ("/shodan/host/192.0.2.1?minify=true",)
+    words = kb.broker_args(spec)
+    parsed = serve.arguments(words)
+    assert (parsed.query, parsed.header, parsed.scheme, parsed.path) == (
+        "key",
+        None,
+        None,
+        list(spec.paths),
+    )
+    assert "--header" not in words and "--scheme" not in words
+    # The header form keeps its arguments and takes no --query.
+    words = kb.broker_args(a_spec(kb))
+    assert "--query" not in words and serve.arguments(words).query is None
+    for credential in (
+        {"query": "apikey"},
+        {"query": "key", "header": "Authorization", "scheme": "Bearer"},
+        {"query": ""},
+        {},
+    ):
+        with pytest.raises(kb.BrokerError):
+            kb.spec_for(
+                broker_profile(credential=credential),
+                a_call(),
+                KEY_ID,
+                until,
+                interval=2.0,
+            )
+    with pytest.raises(kb.BrokerError):
+        kb.spec_for(
+            broker_profile(credential={"query": "key"}, paths=["/h/{subject}?key=x"]),
+            a_call(),
+            KEY_ID,
+            until,
+            interval=2.0,
+        )
+    for fields in (
+        {"query": "key"},
+        {"query": "apikey", "header": "", "scheme": ""},
+        {"query": "key", "header": "", "scheme": "Bearer"},
+    ):
+        with pytest.raises(kb.BrokerError):
+            a_spec(kb, **fields)
+    assert a_spec(kb, query="key", header="", scheme="").query == "key"
