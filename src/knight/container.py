@@ -957,10 +957,13 @@ class Docker:
         # A none spec has no network, so no guard: the tool runs on Docker's none network and nothing is removed after it.
         guarded = isolation.mode != NONE
         if guarded:
+            # A brokered call's tool shares the guard's namespace with its broker, so the guard opens the destination
+            # to the broker's user alone. Every other call's guard is started with no owner, as before.
+            owner: dict[str, Any] = {"owner": int(brokers.UID.split(":")[0])} if launch is not None else {}
             guard.start(
                 isolation.allowed, isolation.network, guard_name, isolation.run_id, isolation.engagement, isolation.lane,
                 port=isolation.port, image=isolation.guard_image, daemon=self.daemon, resolve=isolation.mode == RESOLVE,
-                call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline, until=isolation.until, step=step,
+                call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline, until=isolation.until, step=step, **owner,
             )
         why: str | None = None
         closed = window_cut = False

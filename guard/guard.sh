@@ -1,7 +1,9 @@
 #!/bin/sh
-# guard.sh ADDRESS [PORT] [--until EPOCH]: allow loopback and traffic to and
-# from ADDRESS, or only TCP to and from PORT on ADDRESS when PORT is given;
-# drop the rest.
+# guard.sh ADDRESS [PORT [--owner UID]] [--until EPOCH]: allow loopback and
+# traffic to and from ADDRESS, or only TCP to and from PORT on ADDRESS when
+# PORT is given; drop the rest. With --owner, only the sockets of user UID may
+# open a connection to ADDRESS: a brokered call's guard, where the tool and the
+# broker share this namespace and the broker alone dials out.
 # guard.sh resolve 127.0.0.11 [--until EPOCH]: a name lookup's guard on the
 # internal lab network; allow loopback, where Docker's resolver listens, and
 # nothing else.
@@ -26,7 +28,8 @@
 # error RELATED only when the header it carries matches a flow the guard
 # tracks. Router solicitation,
 # router advertisement and redirects meet the DROP policy. A kernel without
-# the rt, u32 or hl match fails a rule under set -eu, before the ready file.
+# the rt, u32, hl or owner match fails a rule under set -eu, before the ready
+# file.
 # guard.sh ready: exec'd by the harness while the guard starts; exits 0 once
 # the ready file exists, so every rule is in place, and 1 before. Knight reads
 # only that exit code, never the guard's output or its container log. The
@@ -57,9 +60,24 @@ fi
 addr="${1:-}"
 if [ "$#" -gt 0 ]; then shift; fi
 port=""
-if [ "$#" -gt 0 ] && [ "$1" != "--until" ]; then
+if [ "$#" -gt 0 ] && [ "$1" != "--until" ] && [ "$1" != "--owner" ]; then
   port="$1"
   shift
+fi
+owner=""
+if [ "$#" -gt 0 ] && [ "$1" = "--owner" ]; then
+  # The one user whose sockets may reach the address, checked before any rule.
+  # iptables reads a number with a leading zero as octal, so only a plain
+  # whole number up to the largest user id it takes is accepted.
+  case "${2:-}" in
+    "" | *[!0-9]* | 0?* | ???????????*) owner="bad" ;;
+    *) owner="$2" ;;
+  esac
+  if [ "$owner" != bad ] && [ "$owner" -gt 4294967294 ]; then owner="bad"; fi
+  if [ "$owner" = bad ]; then
+    echo "--owner takes one whole number from 0 to 4294967294 written without a leading zero: the user the guard lets out to its address" >&2; exit 2
+  fi
+  shift 2
 fi
 until=""
 if [ "$#" -gt 0 ]; then
@@ -78,9 +96,13 @@ if [ "$mode" = resolve ]; then
   # Checked before any rule, so a guard asked to open more than Docker's
   # resolver exits before it is ready and its lookup never starts.
   if [ -n "$port" ]; then echo "a resolve guard takes no port" >&2; exit 2; fi
+  if [ -n "$owner" ]; then echo "a resolve guard takes no owner" >&2; exit 2; fi
   if [ "$addr" != 127.0.0.11 ]; then echo "a resolve guard opens only Docker's resolver 127.0.0.11, not $addr" >&2; exit 2; fi
 elif [ -z "$addr" ]; then
   echo "a guard needs the one address it opens" >&2; exit 2
+fi
+if [ -n "$owner" ] && [ -z "$port" ]; then
+  echo "a guard lets one user alone out only to one port; --owner needs the port" >&2; exit 2
 fi
 case "$port" in
   "") ;;
@@ -162,7 +184,15 @@ if [ "$mode" = address ]; then
       errors="destination-unreachable time-exceeded parameter-problem"
       ;;
   esac
-  if [ -n "$port" ]; then
+  if [ -n "$owner" ]; then
+    # A brokered call: the tool and the broker share this namespace, so the
+    # address is opened to the broker's user alone. The owner match reads
+    # only on OUTPUT, where the socket that sends a packet is known; the
+    # answers come back on the ESTABLISHED rule, to the broker's
+    # connections only, since no other socket here could open one.
+    $t -A OUTPUT -d "$addr" -p tcp --dport "$port" -m owner --uid-owner "$owner" -j ACCEPT
+    $t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED -j ACCEPT
+  elif [ -n "$port" ]; then
     $t -A OUTPUT -d "$addr" -p tcp --dport "$port" -j ACCEPT
     $t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED -j ACCEPT
   else

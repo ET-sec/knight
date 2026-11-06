@@ -1568,3 +1568,291 @@ def test_an_unbound_guard_start_and_drop_write_no_file(fake, monkeypatch):
     guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes())
     guard.stop("g", daemon=daemons.lanes())
     assert writes == []
+
+
+# --- A brokered call's guard lets only the broker's user out to the destination ------
+# The guard opened the destination address on port 443 to the whole network namespace, which the tool and the broker
+# share, so the tool could reach the API host itself. Given --owner, the OUTPUT accept to the address takes only
+# packets of that user's sockets; without it every rule is as it was. Each test below failed before the change.
+
+OWNER = "65533"
+OWNER_MATCH = f"-m owner --uid-owner {OWNER}"
+
+# Every rule a guard wrote before --owner existed, in order, as the stand-ins log them, written out in full from the
+# guard of PR1's head (3d0a6ebc): the pin that every guard given no --owner still writes these bytes.
+BEFORE = {
+    "ipv4": """\
+iptables -P OUTPUT DROP
+iptables -P INPUT DROP
+iptables -P FORWARD DROP
+iptables -F
+ip6tables -P OUTPUT DROP
+ip6tables -P INPUT DROP
+ip6tables -P FORWARD DROP
+ip6tables -F
+ip6tables -A OUTPUT -m rt -j DROP
+iptables -A OUTPUT -m u32 --u32 0>>24&0x0F=6:15 -j DROP
+iptables -A OUTPUT -d 127.0.0.11 -j DROP
+iptables -A OUTPUT -o lo -j ACCEPT
+iptables -A INPUT -i lo -j ACCEPT
+ip6tables -A OUTPUT -o lo -j ACCEPT
+ip6tables -A INPUT -i lo -j ACCEPT
+iptables -A OUTPUT -d 192.0.2.7 -j ACCEPT
+iptables -A INPUT -s 192.0.2.7 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+iptables -A INPUT -s 192.0.2.7 -p icmp --icmp-type destination-unreachable -m conntrack --ctstate RELATED -j ACCEPT
+iptables -A INPUT -s 192.0.2.7 -p icmp --icmp-type time-exceeded -m conntrack --ctstate RELATED -j ACCEPT
+iptables -A INPUT -s 192.0.2.7 -p icmp --icmp-type parameter-problem -m conntrack --ctstate RELATED -j ACCEPT
+iptables -A INPUT -p icmp --icmp-type fragmentation-needed -m conntrack --ctstate RELATED -j ACCEPT
+""",
+    "ipv4-port": """\
+iptables -P OUTPUT DROP
+iptables -P INPUT DROP
+iptables -P FORWARD DROP
+iptables -F
+ip6tables -P OUTPUT DROP
+ip6tables -P INPUT DROP
+ip6tables -P FORWARD DROP
+ip6tables -F
+ip6tables -A OUTPUT -m rt -j DROP
+iptables -A OUTPUT -m u32 --u32 0>>24&0x0F=6:15 -j DROP
+iptables -A OUTPUT -d 127.0.0.11 -j DROP
+iptables -A OUTPUT -o lo -j ACCEPT
+iptables -A INPUT -i lo -j ACCEPT
+ip6tables -A OUTPUT -o lo -j ACCEPT
+ip6tables -A INPUT -i lo -j ACCEPT
+iptables -A OUTPUT -d 192.0.2.7 -p tcp --dport 443 -j ACCEPT
+iptables -A INPUT -s 192.0.2.7 -p tcp --sport 443 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+iptables -A INPUT -s 192.0.2.7 -p icmp --icmp-type destination-unreachable -m conntrack --ctstate RELATED -j ACCEPT
+iptables -A INPUT -s 192.0.2.7 -p icmp --icmp-type time-exceeded -m conntrack --ctstate RELATED -j ACCEPT
+iptables -A INPUT -s 192.0.2.7 -p icmp --icmp-type parameter-problem -m conntrack --ctstate RELATED -j ACCEPT
+iptables -A INPUT -p icmp --icmp-type fragmentation-needed -m conntrack --ctstate RELATED -j ACCEPT
+""",
+    "ipv6": """\
+iptables -P OUTPUT DROP
+iptables -P INPUT DROP
+iptables -P FORWARD DROP
+iptables -F
+ip6tables -P OUTPUT DROP
+ip6tables -P INPUT DROP
+ip6tables -P FORWARD DROP
+ip6tables -F
+ip6tables -A OUTPUT -m rt -j DROP
+iptables -A OUTPUT -m u32 --u32 0>>24&0x0F=6:15 -j DROP
+ip -6 route get 2001:db8::7
+iptables -A OUTPUT -d 127.0.0.11 -j DROP
+iptables -A OUTPUT -o lo -j ACCEPT
+iptables -A INPUT -i lo -j ACCEPT
+ip6tables -A OUTPUT -o lo -j ACCEPT
+ip6tables -A INPUT -i lo -j ACCEPT
+ip6tables -A OUTPUT -p ipv6-icmp --icmpv6-type neighbour-solicitation -m hl --hl-eq 255 -j ACCEPT
+ip6tables -A INPUT -p ipv6-icmp --icmpv6-type neighbour-solicitation -m hl --hl-eq 255 -j ACCEPT
+ip6tables -A OUTPUT -p ipv6-icmp --icmpv6-type neighbour-advertisement -m hl --hl-eq 255 -j ACCEPT
+ip6tables -A INPUT -p ipv6-icmp --icmpv6-type neighbour-advertisement -m hl --hl-eq 255 -j ACCEPT
+ip6tables -A OUTPUT -d 2001:db8::7 -j ACCEPT
+ip6tables -A INPUT -s 2001:db8::7 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+ip6tables -A INPUT -s 2001:db8::7 -p ipv6-icmp --icmpv6-type destination-unreachable -m conntrack --ctstate RELATED -j ACCEPT
+ip6tables -A INPUT -s 2001:db8::7 -p ipv6-icmp --icmpv6-type time-exceeded -m conntrack --ctstate RELATED -j ACCEPT
+ip6tables -A INPUT -s 2001:db8::7 -p ipv6-icmp --icmpv6-type parameter-problem -m conntrack --ctstate RELATED -j ACCEPT
+ip6tables -A INPUT -p ipv6-icmp --icmpv6-type packet-too-big -m conntrack --ctstate RELATED -j ACCEPT
+""",
+    "ipv6-port": """\
+iptables -P OUTPUT DROP
+iptables -P INPUT DROP
+iptables -P FORWARD DROP
+iptables -F
+ip6tables -P OUTPUT DROP
+ip6tables -P INPUT DROP
+ip6tables -P FORWARD DROP
+ip6tables -F
+ip6tables -A OUTPUT -m rt -j DROP
+iptables -A OUTPUT -m u32 --u32 0>>24&0x0F=6:15 -j DROP
+ip -6 route get 2001:db8::7
+iptables -A OUTPUT -d 127.0.0.11 -j DROP
+iptables -A OUTPUT -o lo -j ACCEPT
+iptables -A INPUT -i lo -j ACCEPT
+ip6tables -A OUTPUT -o lo -j ACCEPT
+ip6tables -A INPUT -i lo -j ACCEPT
+ip6tables -A OUTPUT -p ipv6-icmp --icmpv6-type neighbour-solicitation -m hl --hl-eq 255 -j ACCEPT
+ip6tables -A INPUT -p ipv6-icmp --icmpv6-type neighbour-solicitation -m hl --hl-eq 255 -j ACCEPT
+ip6tables -A OUTPUT -p ipv6-icmp --icmpv6-type neighbour-advertisement -m hl --hl-eq 255 -j ACCEPT
+ip6tables -A INPUT -p ipv6-icmp --icmpv6-type neighbour-advertisement -m hl --hl-eq 255 -j ACCEPT
+ip6tables -A OUTPUT -d 2001:db8::7 -p tcp --dport 443 -j ACCEPT
+ip6tables -A INPUT -s 2001:db8::7 -p tcp --sport 443 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+ip6tables -A INPUT -s 2001:db8::7 -p ipv6-icmp --icmpv6-type destination-unreachable -m conntrack --ctstate RELATED -j ACCEPT
+ip6tables -A INPUT -s 2001:db8::7 -p ipv6-icmp --icmpv6-type time-exceeded -m conntrack --ctstate RELATED -j ACCEPT
+ip6tables -A INPUT -s 2001:db8::7 -p ipv6-icmp --icmpv6-type parameter-problem -m conntrack --ctstate RELATED -j ACCEPT
+ip6tables -A INPUT -p ipv6-icmp --icmpv6-type packet-too-big -m conntrack --ctstate RELATED -j ACCEPT
+""",
+    "resolve": """\
+iptables -P OUTPUT DROP
+iptables -P INPUT DROP
+iptables -P FORWARD DROP
+iptables -F
+ip6tables -P OUTPUT DROP
+ip6tables -P INPUT DROP
+ip6tables -P FORWARD DROP
+ip6tables -F
+ip6tables -A OUTPUT -m rt -j DROP
+iptables -A OUTPUT -m u32 --u32 0>>24&0x0F=6:15 -j DROP
+iptables -A OUTPUT -o lo -j ACCEPT
+iptables -A INPUT -i lo -j ACCEPT
+ip6tables -A OUTPUT -o lo -j ACCEPT
+ip6tables -A INPUT -i lo -j ACCEPT
+""",
+}
+BEFORE_ARGS = {"ipv4": ("192.0.2.7",), "ipv4-port": ("192.0.2.7", "443"), "ipv6": (V6,), "ipv6-port": (V6, "443"), "resolve": ("resolve", "127.0.0.11")}
+# The guards a broker stands behind: one address and port 443, the only port the broker dials, in either family.
+BROKERED = {"ipv4": ("192.0.2.7", "443"), "ipv6": (V6, "443")}
+
+
+def _rules(tmp_path: Path, *args: str, clock: list[int] | None = None) -> list[str]:
+    """The rules a guard run with `args` writes before it says ready, in a folder of their own under `tmp_path`."""
+    folder = tmp_path / "-".join(a.replace(":", "_") for a in args)
+    folder.mkdir()
+    proc, rules = _guard_sh(folder, *args, clock=clock)
+    assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
+    return [r for r in rules if not r.endswith(" after ready")]
+
+
+@pytest.mark.parametrize("family", list(BROKERED))
+@pytest.mark.parametrize("until", [(), ("--until", "1000")], ids=["no-until", "until"])
+def test_a_brokered_guard_lets_only_the_brokers_user_out(tmp_path, family, until):
+    # The one rule that lets a packet out to the address takes only the broker's user; every other accept on OUTPUT is
+    # loopback or, for IPv6, Neighbor Discovery at hop limit 255, which names no address. So the tool, which runs as
+    # another user in the same namespace, reaches nothing but loopback, and the broker still dials the address on 443.
+    address, port = BROKERED[family]
+    rules = _rules(tmp_path, address, port, "--owner", OWNER, *until, clock=[1000] if until else None)
+    t = "ip6tables" if ":" in address else "iptables"
+    out = [r for r in _accepts(rules) if " OUTPUT " in r]
+    assert [r for r in out if address in r] == [f"{t} -A OUTPUT -d {address} -p tcp --dport {port} {OWNER_MATCH} -j ACCEPT"]
+    assert {r for r in out if address not in r} <= {
+        "iptables -A OUTPUT -o lo -j ACCEPT", "ip6tables -A OUTPUT -o lo -j ACCEPT", *[r for r in NDP if " OUTPUT " in r],
+    }
+    # The owner match is on that rule alone: an INPUT rule cannot match a socket's owner, and none is asked to.
+    assert [r for r in rules if "--uid-owner" in r] == [f"{t} -A OUTPUT -d {address} -p tcp --dport {port} {OWNER_MATCH} -j ACCEPT"]
+
+
+@pytest.mark.parametrize("mode", list(BEFORE))
+def test_a_guard_without_owner_writes_the_same_rules_as_before(tmp_path, mode):
+    # Pin: a guard given no --owner, every guard of a call with no broker, writes byte for byte the rules it wrote
+    # before --owner existed, with and without a deadline.
+    args = BEFORE_ARGS[mode]
+    assert "\n".join(_rules(tmp_path, *args)) + "\n" == BEFORE[mode]
+    assert "\n".join(_rules(tmp_path, *args, "--until", "1000", clock=[1000])) + "\n" == BEFORE[mode]
+    if not mode.endswith("-port"):
+        return
+    # And the guard given --owner writes the same rules but for the one OUTPUT accept to the address, which gains the
+    # owner match before its target, so nothing else a brokered call's guard sets moved.
+    address, port = args
+    accept = f"-A OUTPUT -d {address} -p tcp --dport {port} -j ACCEPT"
+    owned = _rules(tmp_path, address, port, "--owner", OWNER)
+    expected = [r.replace(accept, accept.replace(" -j ACCEPT", f" {OWNER_MATCH} -j ACCEPT")) for r in BEFORE[mode].splitlines()]
+    assert owned == expected
+    assert sum(a != b for a, b in zip(owned, BEFORE[mode].splitlines(), strict=True)) == 1
+
+
+OWNER_WHY = "--owner takes one whole number from 0 to 4294967294 written without a leading zero: the user the guard lets out to its address"
+
+
+@pytest.mark.parametrize(("args", "why"), [
+    (("192.0.2.7", "443", "--owner"), OWNER_WHY),
+    (("192.0.2.7", "443", "--owner", ""), OWNER_WHY),
+    (("192.0.2.7", "443", "--owner", "nobody"), OWNER_WHY),
+    (("192.0.2.7", "443", "--owner", "-1"), OWNER_WHY),
+    (("192.0.2.7", "443", "--owner", "65533:65533"), OWNER_WHY),
+    (("192.0.2.7", "443", "--owner", " 65533"), OWNER_WHY),
+    # iptables reads a number with a leading zero as octal, so 065533 would let another user out.
+    (("192.0.2.7", "443", "--owner", "065533"), OWNER_WHY),
+    (("192.0.2.7", "443", "--owner", "4294967295"), OWNER_WHY),
+    (("192.0.2.7", "443", "--owner", "99999999999999999999"), OWNER_WHY),
+    (("192.0.2.7", "--owner", OWNER), "a guard lets one user alone out only to one port; --owner needs the port"),
+    ((V6, "--owner", OWNER), "a guard lets one user alone out only to one port; --owner needs the port"),
+    (("resolve", "127.0.0.11", "--owner", OWNER), "a resolve guard takes no owner"),
+], ids=["missing", "empty", "name", "negative", "pair", "space", "octal", "too-big", "huge", "ipv4-no-port", "ipv6-no-port", "resolve"])
+def test_guard_sh_refuses_an_owner_it_cannot_read_before_any_rule(tmp_path, args, why):
+    # A user the script misread would let another user out, so the owner is checked before the first rule, and a guard
+    # given one it cannot use exits 2 without saying ready: its call never starts.
+    proc, rules = _guard_sh(tmp_path, *args)
+    assert proc.returncode == 2 and "ready" not in proc.stdout
+    assert proc.stderr == f"{why}\n"
+    assert rules == []
+
+
+@pytest.mark.parametrize("tail", [("--owner", OWNER, "--owner", "65534"), ("--until", "1000", "--owner", OWNER), ("--owner", OWNER, "--until")])
+def test_guard_sh_takes_the_owner_once_and_before_the_deadline(tmp_path, tail):
+    # The words after the port are --owner and its number, then --until and its number, in that order, each once.
+    proc, rules = _guard_sh(tmp_path, "192.0.2.7", "443", *tail, clock=[990])
+    assert proc.returncode == 2 and "ready" not in proc.stdout
+    assert proc.stderr == "after the address and port a guard takes only --until and a whole number of seconds since 1970\n"
+    assert rules == []
+
+
+def test_a_guard_given_an_owner_passes_it_between_the_port_and_the_deadline(fake):
+    f = fake()
+    until = datetime(2026, 10, 29, 12, 30, 5, tzinfo=UTC)
+    guard.start("192.0.2.7", "knight-lab", "g", "r1", "lab-001", "osint", port=443, daemon=daemons.lanes(), owner=65533, until=until)
+    guard.start("192.0.2.7", "knight-lab", "h", "r1", "lab-001", "osint", port=443, daemon=daemons.lanes(), until=until)
+    owned, plain = [c for c in f.calls if dockerargv.sub(c) == "run"]
+    assert owned[-7:] == ["knight-guard:test", "192.0.2.7", "443", "--owner", "65533", "--until", "1793277005"]
+    assert plain[-5:] == ["knight-guard:test", "192.0.2.7", "443", "--until", "1793277005"]
+    assert "--owner" not in plain
+
+
+@pytest.mark.parametrize(("address", "kw", "why"), [
+    ("192.0.2.7", {"port": 443, "owner": True}, "is not a whole number from 0 to 4294967294"),
+    ("192.0.2.7", {"port": 443, "owner": -1}, "is not a whole number from 0 to 4294967294"),
+    ("192.0.2.7", {"port": 443, "owner": 4294967295}, "is not a whole number from 0 to 4294967294"),
+    ("192.0.2.7", {"port": 443, "owner": "65533"}, "is not a whole number from 0 to 4294967294"),
+    ("192.0.2.7", {"owner": 65533}, "only to one port"),
+    (guard.EMBEDDED_RESOLVER, {"resolve": True, "owner": 65533}, "a resolve guard takes no owner"),
+], ids=["bool", "negative", "too-big", "text", "no-port", "resolve"])
+def test_guard_start_refuses_an_owner_the_script_would_refuse(fake, address, kw, why):
+    f = fake()
+    with pytest.raises(guard.GuardError, match=why):
+        guard.start(address, "knight-lab", "g", "r1", "lab-001", "osint", daemon=daemons.lanes(), **kw)
+    assert f.calls == []
+
+
+def test_only_a_brokered_call_starts_its_guard_with_the_brokers_user(monkeypatch):
+    # container.Docker.run hands guard.start the broker's user only for a call handed a broker, and no owner keyword
+    # at all for any other call, so every other guard starts with the arguments it had.
+    from knight import broker as kbroker
+    from knight import container
+
+    starts = []
+    monkeypatch.setattr(shutil, "which", lambda n, *a, **k: "/usr/bin/docker")
+    monkeypatch.setattr(guard, "start", lambda *a, **k: starts.append(k) or a[2])
+    monkeypatch.setattr(guard, "stop", lambda name, **_: None)
+    monkeypatch.setattr(container, "_capture", lambda cmd, name, timeout, **_: subprocess.CompletedProcess(cmd, 0, b"<nmaprun/>", b""))
+
+    class Handle:
+        def close(self, seconds=kbroker.CLOSE_SECONDS):
+            return kbroker.Report(requests=0, refused={}, complete=True, unstopped=False)
+
+    def start(spec, credential, **_):
+        credential.zero()
+        return Handle()
+
+    monkeypatch.setattr(kbroker, "start", start)
+    prof = profile.load("scout", "nmap")
+    isolation = container_isolation()
+    spec = kbroker.Spec(
+        source="censys", key_id="0123456789abcdef", host="api.example.test", address=isolation.allowed, method="GET",
+        paths=("/v3/global/asset/host/192.0.2.1",), header="Authorization", scheme="Bearer", accept="application/json",
+        max_requests=1, max_reply=1 << 20, until=2_000_000_000,
+    )
+    box = container.Docker(daemons.lanes())
+    box.run(prof, ["nmap", "192.0.2.7"], "knight-nmap:test", isolation, name="knight-owner")
+    launch = kbroker.Launch(spec, kbroker.Credential("0123456789abcdef", bytearray(b"KNIGHTGUARDCANARY0123456789")), "knight-broker:test")
+    box.run(prof, ["nmap", "192.0.2.7"], "knight-nmap:test", isolation, name="knight-owner", broker=launch)
+    plain, brokered = starts
+    assert "owner" not in plain
+    assert brokered.pop("owner") == 65533 == int(kbroker.UID.split(":")[0])
+    assert brokered == plain
+    assert re.search(r"(?m)^USER 65533:65533$", (Path(__file__).resolve().parents[1] / "broker" / "Dockerfile").read_text())
+
+
+def container_isolation():
+    from knight import container
+
+    return container.Isolation("knight-lab", "r1", "lab-001", "osint", allowed="192.0.2.7", port=443, guard_image="knight-guard:test")

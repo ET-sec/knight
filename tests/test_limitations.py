@@ -2008,18 +2008,24 @@ def test_limitations_says_what_sealed_tool_keys_leave_open() -> None:
     assert threat[model + 1].startswith("| Tool API keys |"), threat[model + 1]
 
 
-def test_limitations_says_what_the_broker_leaves_open() -> None:
-    """The broker adds the key and forwards exact GET paths with a bearer header, and the guard
-    still lets the tool itself out to the destination. The Known gaps rows say so, say the broker's counts are its own
-    word, and say a run error marks the broker's report lost; each names the pull request 2 commit that closes it.
-    Nothing claims Shodan, a key budget across calls or broker-only egress as built."""
-    from knight import osint, profile
+def test_limitations_says_what_the_broker_leaves_open(tmp_path: Path) -> None:
+    """The broker adds the key and forwards exact GET paths with a bearer header. The Known gaps
+    rows say the broker's counts are its own word and a run error marks the broker's report lost; each names the pull
+    request 2 commit that closes it. Pull request 2 commit 1 closed the row that said the tool itself could reach the
+    API host: a brokered call's guard lets only the broker's user out to the destination, so the row is gone and the
+    guard's own rules name the owner match. Nothing claims Shodan or a key budget across calls as built."""
+    from test_guard import _guard_sh
+
+    from knight import broker, osint, profile
 
     rows = _gap_rows()
-    gap, effect, closed = _row_with(rows, "The tool can reach the API host itself, without the key")
-    for phrase in ("network namespace", "port 443", "destination address", "without the key"):
-        assert phrase in effect, phrase
-    assert "GA-297 pull request 2 commit 1" in closed, closed
+    assert not [row for row in rows if "The tool can reach the API host itself" in " ".join(row)]
+    proc, rules = _guard_sh(tmp_path, "192.0.2.7", "443", "--owner", broker.UID.split(":")[0])
+    assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
+    owner = f"-m owner --uid-owner {broker.UID.split(':')[0]}"
+    assert [r for r in rules if " OUTPUT " in r and "192.0.2.7" in r] == [
+        f"iptables -A OUTPUT -d 192.0.2.7 -p tcp --dport 443 {owner} -j ACCEPT"
+    ]
     gap, effect, closed = _row_with(rows, "The broker's counts are its own word")
     for phrase in ("`broker_requests`", "`broker_refused`", "undercount", "`max_requests`", "guard"):
         assert phrase in effect, phrase
@@ -2040,8 +2046,7 @@ def test_limitations_says_what_the_broker_leaves_open() -> None:
     assert not (ROOT / "profiles" / "osint" / "shodan.yaml").exists()
     pages = [(ROOT / name).read_text() for name in ("LIMITATIONS.md", "docs/osint.md", "docs/tools/osint.md",
                                                      "docs/threat-model.md", "docs/decisions/0043-credential-broker.md")]
-    for claim in ("`key_budget_spent`", "the tool reaches nothing but loopback", "only the broker can reach",
-                  "Shodan lookups run", "shodan host lookups run"):
+    for claim in ("`key_budget_spent`", "Shodan lookups run", "shodan host lookups run"):
         for page in pages:
             assert claim not in page, claim
 

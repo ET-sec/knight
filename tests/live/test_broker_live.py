@@ -17,10 +17,17 @@ through livelab.docker. And box.run keeps the broker's handle to itself, so the 
 handle the harness started, closes it while the tool still runs, or kills its docker command line, and box.run's own
 close then returns the same report.
 
-No packet of this module leaves loopback. The probe asks the broker on 127.0.0.1 in the guard's network namespace,
-the broker refuses the path before it dials anything, and after its call it listens on nothing, so the capture
-witness (decision 0037) sees nothing of these tests. Each test asserts the broker's report: no request forwarded and
-one `path` refusal.
+No packet of the first three tests leaves loopback. The probe asks the broker on 127.0.0.1 in the guard's network
+namespace, the broker refuses the path before it dials anything, and after its call it listens on nothing, so the
+capture witness (decision 0037) sees nothing of them. Each asserts the broker's report: no request forwarded and one
+`path` refusal.
+
+test_the_tool_of_a_brokered_call_cannot_reach_the_destination needs a destination that answers: a listener of the
+test's own on the lab network, on port 443, which writes down each connection it accepts and closes it. The probe
+dials it straight from the tool, which the guard must refuse or let time out, and then asks the broker for the call's
+one listed path, which the broker dials; the listener speaks no TLS, so the broker answers `upstream` and sends no
+request. The listener must have seen the broker's connection alone. Its packets stay on the internal lab network,
+inside this test's own window, which no witness test judges.
 
 The guard, the broker and the probe carry this test's own engagement id (livelab.engagement), so a halt of any other
 engagement leaves them alone. Every docker command goes through livelab.docker, never docker logs.
@@ -69,6 +76,9 @@ MARKER = "knight-broker-canary-"
 SUBJECT = "192.0.2.10"
 OFF_LIST = "/v3/global/asset/host/192.0.2.11"
 REFUSED = {"status": "HTTP/1.1 421 Misdirected Request", "broker": "path"}
+# The broker's answer when the destination it dials speaks no TLS, and how long the probe's own dial may take.
+UPSTREAM = {"status": "HTTP/1.1 502 Bad Gateway", "broker": "upstream"}
+DIAL_SECONDS = 5
 # The files the probe and the test speak through, in the probe's own /tmp.
 ASKED = "/tmp/asked"
 GO = "/tmp/go"
@@ -84,6 +94,8 @@ import json, os, socket, sys, time
 
 MARKER = (@HALVES@).encode()
 OFF_LIST, ASKED, GO, WAIT = @OFF_LIST@, @ASKED@, @GO@, @WAIT@
+# None, or the destination's address and port, the broker's listed path and how long the probe's own dial may take.
+DIAL = @DIAL@
 SKIP = ("/proc", "/sys", "/dev")
 
 
@@ -153,9 +165,26 @@ def after(host, port):
     return "connected"
 
 
+def dial(address, port, seconds):
+    try:
+        socket.create_connection((address, port), timeout=seconds).close()
+    except ConnectionRefusedError:
+        return "refused"
+    except TimeoutError:
+        return "timeout"
+    except OSError as exc:
+        return type(exc).__name__
+    return "connected"
+
+
 host, port = broker()
 report = {"pid": os.getpid(), "uid": os.getuid(), "argv": sys.argv, "env": dict(os.environ), "processes": processes()}
 report["scan"] = scan()
+if DIAL is not None:
+    # The tool's own dial first, then the broker's, so the listener's count says which of them got through.
+    address, dport, listed, seconds = DIAL
+    report["direct"] = dial(address, dport, seconds)
+    report["listed"] = ask(host, port, listed)
 report["off_list"] = ask(host, port, OFF_LIST)
 open(ASKED, "w").close()
 end = time.monotonic() + WAIT
@@ -172,19 +201,42 @@ print(json.dumps(report))
 """
 
 
-def probe_program() -> str:
-    """The probe's `-c` program, with the marker in two halves and its paths and wait filled in."""
+def probe_program(dial: tuple[str, str] | None = None) -> str:
+    """The probe's `-c` program, with the marker in two halves and its paths and wait filled in. Given `dial`, an
+    address and the broker's listed path, the probe dials the address on PORT itself and then asks the broker for the
+    path."""
     filled = {
         "@HALVES@": f"{MARKER[:7]!r} + {MARKER[7:]!r}",
         "@OFF_LIST@": repr(OFF_LIST),
         "@ASKED@": repr(ASKED),
         "@GO@": repr(GO),
         "@WAIT@": str(WAIT_SECONDS),
+        "@DIAL@": repr(
+            None if dial is None else (dial[0], PORT, dial[1], DIAL_SECONDS)
+        ),
     }
     program = PROBE
     for slot, value in filled.items():
         program = program.replace(slot, value)
     return program
+
+
+# The destination's program: listen on PORT, say so, and for each connection write its peer down and close it.
+LISTENER = """\
+import socket
+
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", @PORT@))
+s.listen(16)
+open("/tmp/listening", "w").close()
+while True:
+    conn, peer = s.accept()
+    with open("/tmp/seen", "a") as f:
+        f.write(peer[0] + "\\n")
+    conn.close()
+""".replace("@PORT@", str(PORT))
+LISTENER_SEEN = "import os\nif os.path.exists('/tmp/seen'):\n    print(open('/tmp/seen').read(), end='')"
 
 
 @dataclass(frozen=True)
@@ -327,11 +379,19 @@ def finish(call: Call) -> tuple[container.Outcome, dict[str, Any]]:
 
 
 @contextlib.contextmanager
-def brokered(where: Lab, monkeypatch: pytest.MonkeyPatch) -> Iterator[Call]:
+def brokered(
+    where: Lab,
+    monkeypatch: pytest.MonkeyPatch,
+    address: str | None = None,
+    dial: bool = False,
+) -> Iterator[Call]:
     """One brokered call through box.run in a thread: a guard, a broker with a canary key, and the probe as its tool.
 
     broker.start is wrapped for the call, so the test holds the handle the harness started. On the way out a probe
     still waiting is told to end, and whatever of the call still stands is removed.
+
+    The guard and the broker stand for `address`, the lab's unheld address unless one is given. With `dial`, the probe
+    dials that address on PORT itself before it asks the broker for the call's one listed path.
     """
     call = Call(
         name=f"knight-test-broker-{secrets.token_hex(6)}",
@@ -347,20 +407,26 @@ def brokered(where: Lab, monkeypatch: pytest.MonkeyPatch) -> Iterator[Call]:
     key_id = secrets.token_hex(8)
     deadline = datetime.now(timezone.utc) + timedelta(minutes=10)
     until = deadline + timedelta(seconds=120)
-    lookup = {"tool": SOURCE, "subject": SUBJECT, "destination_address": where.address}
+    destination = where.address if address is None else address
+    lookup = {"tool": SOURCE, "subject": SUBJECT, "destination_address": destination}
     spec = brokers.spec_for(where.prof, lookup, key_id, until=until)
     launch = brokers.Launch(
         spec,
         brokers.Credential(key_id, bytearray(call.canary.encode("ascii"))),
         where.broker_image,
     )
-    argv = [PYTHON, "-c", probe_program(), *fetcher_flags(where.prof)]
+    argv = [
+        PYTHON,
+        "-c",
+        probe_program((destination, spec.paths[0]) if dial else None),
+        *fetcher_flags(where.prof),
+    ]
     isolation = container.Isolation(
         lab.NETWORK,
         "broker-live",
         where.engagement,
         LANE,
-        allowed=where.address,
+        allowed=destination,
         port=PORT,
         guard_image=where.guard_image,
         call_id=secrets.token_hex(16),
@@ -427,6 +493,73 @@ def where() -> Lab:
         ),
         address=unheld_address(),
     )
+
+
+@dataclass(frozen=True)
+class Listener:
+    """A container of the test's own on the lab network, listening on PORT: the destination a call's guard opens."""
+
+    name: str
+    address: str
+
+    def seen(self) -> list[str]:
+        """The peer address of every connection the listener has accepted, one per connection."""
+        out = livelab.docker("exec", self.name, PYTHON, "-c", LISTENER_SEEN, timeout=30)
+        assert out.returncode == 0, (
+            f"the listener's count could not be read: {out.stderr.strip()[-300:]}"
+        )
+        return out.stdout.split()
+
+
+@pytest.fixture
+def listener(where: Lab) -> Iterator[Listener]:
+    """A listener on port 443 of the lab network, run from the osint image as nobody, which accepts each connection,
+    writes its peer down and closes it. It speaks no TLS, so a broker that dials it answers `upstream`.
+
+    It carries no knight.engagement label, as the witness test's canary carries none, so a halt leaves it; the test
+    removes it.
+    """
+    name = f"knight-test-destination-{secrets.token_hex(4)}"
+    _docker(
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--network",
+        lab.NETWORK,
+        "--cap-drop",
+        "ALL",
+        "--user",
+        "65534:65534",
+        "--read-only",
+        "--tmpfs",
+        "/tmp",
+        "--sysctl",
+        "net.ipv4.ip_unprivileged_port_start=0",
+        "--entrypoint",
+        PYTHON,
+        where.image,
+        "-c",
+        LISTENER,
+    )
+    try:
+        ready = "import os, sys\nsys.exit(0 if os.path.exists('/tmp/listening') else 3)"
+        end = time.monotonic() + EXIT_SECONDS
+        while in_probe(name, ready) != 0:
+            assert time.monotonic() < end, (
+                f"the listener did not listen within {EXIT_SECONDS} seconds"
+            )
+            time.sleep(0.5)
+        address = _docker(
+            "inspect",
+            "--format",
+            f'{{{{ (index .NetworkSettings.Networks "{lab.NETWORK}").IPAddress }}}}',
+            name,
+        ).strip()
+        assert address, f"the listener holds no address on {lab.NETWORK}"
+        yield Listener(name, address)
+    finally:
+        livelab.docker("rm", "-f", name)
 
 
 # --- the tests -------------------------------------------------------------------------------------------------------
@@ -546,3 +679,42 @@ def test_the_live_broker_refuses_off_list_and_after_its_call(where, monkeypatch)
     )
     report = outcome.broker
     assert report is not None and not report.unstopped and report.requests == 0
+
+
+def test_the_tool_of_a_brokered_call_cannot_reach_the_destination(
+    where, monkeypatch, listener
+):
+    # The guard opens the destination on port 443 to the broker's user alone, so the
+    # tool, which shares the guard's network namespace as another user, reaches nothing but loopback while the broker
+    # still dials the destination.
+    with brokered(where, monkeypatch, address=listener.address, dial=True) as call:
+        wait_asked(call)
+        rules = _docker("exec", f"{call.name}-guard", "iptables", "-S", "OUTPUT")
+        seen = listener.seen()
+        tell(call, "end")
+        outcome, probe = finish(call)
+    # The tool's own dial got nowhere: the guard drops its SYN, so the connect times out, or the kernel refuses the
+    # dropped packet to the socket (PermissionError) or a reset comes back. Any of those leaves the listener untouched.
+    assert probe["direct"] in ("timeout", "refused", "PermissionError"), (
+        f"the tool's own dial of the destination came to: {probe['direct']}"
+    )
+    # The broker's dial still went out: the listener speaks no TLS, so the broker answered upstream and sent nothing.
+    assert probe["listed"] == UPSTREAM
+    assert probe["off_list"] == REFUSED
+    # The listener accepted exactly one connection, and that one is the broker's: the tool's dial came first.
+    assert len(seen) == 1, (
+        f"the destination accepted {len(seen)} connections, the broker's and the tool's: {seen}"
+    )
+    owned = [
+        line
+        for line in rules.splitlines()
+        if line.startswith("-A OUTPUT ") and f"-d {listener.address}/32" in line
+    ]
+    assert len(owned) == 1, f"the guard's OUTPUT rules to the destination: {rules}"
+    assert (
+        "--dport 443" in owned[0]
+        and f"-m owner --uid-owner {brokers.UID.split(':')[0]}" in owned[0]
+    ), owned[0]
+    report = outcome.broker
+    assert report is not None and report.complete
+    assert report.requests == 0 and report.refused == {"path": 1, "upstream": 1}

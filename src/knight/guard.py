@@ -111,6 +111,8 @@ START_SECONDS = 60
 # Docker's resolver inside every container on a user-defined network, and the port a lookup asks it on.
 EMBEDDED_RESOLVER = "127.0.0.11"
 DNS_PORT = 53
+# The largest user id iptables' owner match takes; guard.sh refuses any above it.
+MAX_OWNER = 4294967294
 # How long a halt's guard drops may take on one daemon before its kill goes ahead, and how many run at once.
 DROP_SECONDS = 5.0
 DROP_WORKERS = 16
@@ -247,6 +249,7 @@ def start(
     deadline: datetime | None = None,
     until: datetime | None = None,
     step: Callable[[float], float] | None = None,
+    owner: int | None = None,
 ) -> str:
     """Start a guard open only to `address`, and only to TCP `port` there when one is given; return its name once its firewall is in place.
 
@@ -257,6 +260,8 @@ def start(
     `attempt` and `deadline` label the guard with the call it guards (call_labels); container.check_isolation has
     checked their shape. With `until` the guard drops all traffic and exits at that time (guard.sh --until), and
     `step`, given a docker command's own limit, returns how long it may wait, raising once the call's budget is spent.
+    With `owner`, a user id, only that user's sockets may open a connection to `address` (guard.sh --owner): the
+    guard of a brokered call, whose tool shares the namespace with the broker that alone dials out. It needs `port`.
     """
     limit = step or _own
     if resolve:
@@ -266,6 +271,13 @@ def start(
             raise GuardError(f"a resolve guard opens only Docker's resolver {EMBEDDED_RESOLVER!r}, not {address!r}")
     elif port is not None and (type(port) is not int or not 1 <= port <= 65535):
         raise GuardError(f"egress port {port!r} is not a whole number from 1 to 65535")
+    if owner is not None:
+        if resolve:
+            raise GuardError("a resolve guard takes no owner")
+        if port is None:
+            raise GuardError("a guard lets one user alone out only to one port; an owner needs the port")
+        if type(owner) is not int or not 0 <= owner <= MAX_OWNER:
+            raise GuardError(f"guard owner {owner!r} is not a whole number from 0 to {MAX_OWNER}")
     env = daemon.env()
     tag = image or ensure_image(daemon=daemon)
     if network == EGRESS_NETWORK and not network_ready:
@@ -285,6 +297,7 @@ def start(
         "--read-only", "--tmpfs", "/run:rw,noexec,nosuid,size=1m",
         "--memory", "32m", "--pids-limit", "16",
         tag, *(["resolve"] if resolve else []), address, *([str(port)] if port is not None else []),
+        *(["--owner", str(owner)] if owner is not None else []),
         *(["--until", str(int(until.timestamp()))] if until is not None else []),
     )
     seconds = limit(START_SECONDS)
