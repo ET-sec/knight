@@ -1447,10 +1447,12 @@ def test_known_gaps_names_the_observability_limits() -> None:
             ("A sleeping machine stops the pings", ("no sleep or wake detection",), "Not scheduled"),
             ("The ping tells the receiver that a Knight home is active", ("when", "owner's network address"),
              "Accepted"),
+            # The doctor row for the receiver, and status --json and --watch, are built.
             ("The receiver address lives only in `alerts.toml`",
-             ("environment variable", "`knight.toml`", "group or other bits", "turns the switch off"), "pull request 2"),
-            ("No reason-coded alert, `--json` or `--watch` yet",
-             ("reason code", "`--json`", "`--watch`", "[docs/events.md](docs/events.md)"), "pull requests 2 and 3")):
+             ("environment variable", "`knight.toml`", "group or other bits", "turns the switch off",
+              "`knight doctor`"), "By design"),
+            ("No reason-coded alert yet",
+             ("reason code", "`--json`", "`--watch`", "[docs/events.md](docs/events.md)"), "pull request 3")):
         gap, effect, closed = _row_with(rows, phrase)
         for part in says:
             assert part in effect, (phrase, part)
@@ -1993,3 +1995,83 @@ def test_decision_0018_and_0022_note_ga_297() -> None:
     for number in ("0018", "0022"):
         row = next(line for line in index.splitlines() if line.startswith(f"| [{number}]("))
         assert "2026-11-06 for GA-297 pull request 1" in row, row
+def test_known_gaps_names_the_status_view_limits() -> None:
+    """What exists today says what `knight status --json`, `--watch` and `--streamer`, the
+    stack dump, the doctor rows and the chain lock's sidecar do, docs/events.md says it where operators read the logs,
+    and a Known gaps row says each thing they leave open, held to the code it describes: an alias hides a name and is
+    not secret, the stack dump covers knightd only, `--json` is a snapshot and not an event, and a sidecar names its
+    holder by process id and one word only and can be forged by same-user code."""
+    import signal
+
+    from knight import cli, doctor, knightd, observe
+
+    rows = _gap_rows()
+    for phrase, says, owed in (
+            ("A status alias hides a name and is not secret",
+             ("`knight status --streamer`", f"`{cli.ALIAS_START}`", "SHA-256", "no key", "guess", "not secret",
+              "Call ids are shown as they are", "the event logs and the audit chain keep the real ids"), "Accepted"),
+            ("The stack dump covers `knightd` only",
+             ("`SIGUSR1`", "`run/knightd.log`", "file, line and function", "no value", "foreground `knight run`",
+              "ends it", "runner"), "Not yet scheduled"),
+            ("`knight status --json` is a snapshot and not an event",
+             (f"`{cli.STATUS_SCHEMA}`", "read from files", "none of the nine fields", "never written to the event log"),
+             "By design"),
+            ("A chain lock's sidecar names its holder by process id only and can be forged",
+             ("`run/locks/<engagement>.json`", "process id", "same user", "alive", "reused",
+              "only mislead", "never a chain entry"), "Accepted"),
+            ("No reason-coded alert yet", ("reason code", "`--json`", "`--watch`", "`knight status`",
+                                           "[docs/events.md](docs/events.md)"), "pull request 3")):
+        gap, effect, closed = _row_with(rows, phrase)
+        for part in says:
+            assert part in effect, (phrase, part)
+        assert owed in closed, (phrase, closed)
+    # Each row is held to the code: the sidecar's words, the dump's signal, which only knightd takes.
+    gap, effect, closed = _row_with(rows, "A chain lock's sidecar names its holder by process id only")
+    for word in observe.LOCK_WHAT:
+        assert f"`{word}`" in effect, word
+    assert knightd.DUMP_SIGNAL == signal.SIGUSR1
+    takers = sorted(p.name for p in (ROOT / "src" / "knight").rglob("*.py") if "faulthandler.register" in p.read_text())
+    assert takers == ["knightd.py"], "another process takes the stack dump now: change the row"
+    # The rows the pull request closed say so: status has --json and --watch now.
+    assert not [row for row in rows if "`--json` or `--watch` yet" in row[0]]
+    gap, effect, closed = _row_with(rows, "`knight status` reads only files")
+    assert "It has no `--json` output" not in effect and "`--json`" not in closed
+    text = (ROOT / "LIMITATIONS.md").read_text()
+    today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+    for phrase in ("`knight status --json`", f"`{cli.STATUS_SCHEMA}`", "not an event", "`--watch`",
+                   f"every {cli.WATCH_SECONDS}<!--fact:status_watch_seconds--> seconds", "`--streamer`",
+                   "`kill -USR1 <pid>`", "`run/knightd.log`", "`run/locks/<engagement>.json`", "`knight doctor`",
+                   "never the address"):
+        assert phrase in today, phrase
+    doc = (ROOT / "docs" / "events.md").read_text()
+    for phrase in ("`knight status --json`", f"`{cli.STATUS_SCHEMA}`", "not an event", "`--watch`",
+                   f"every {cli.WATCH_SECONDS}<!--fact:status_watch_seconds--> seconds", "`--streamer`", "not secret",
+                   "`SIGUSR1`", "`knightd` only", "`run/locks/<engagement>.json`", "`knight doctor`",
+                   f"{doctor.STALE_HEARTBEATS}<!--fact:doctor_stale_heartbeats--> heartbeat periods",
+                   "never the address"):
+        assert phrase in doc, phrase
+    for word in observe.LOCK_WHAT:
+        assert f"`{word}`" in doc, word
+    # No alias is called secret, private or anonymous anywhere the operator reads.
+    for claim in ("alias is secret", "aliases are secret", "anonymous", "anonymises", "anonymizes"):
+        assert claim not in doc and claim not in " ".join(" ".join(row) for row in rows), claim
+
+
+def test_known_gaps_says_close_names_the_event_log_and_backups_keep_it() -> None:
+    """`knight engagement close` names the engagement's folder of the event log among
+    what it cannot reach (close.UNREACHED), and the folder sits outside the Time Machine exclusion the sealed store
+    has; the row on an event log outliving its engagement and docs/events.md say both."""
+    from knight import close
+
+    named = [row for row in close.UNREACHED if "events/engagements/<engagement>/" in row]
+    assert len(named) == 1 and "Time Machine" in named[0]
+    gap, effect, closed = _row_with(_gap_rows(), "An event log is cut by size and outlives its engagement")
+    for part in ("`knight engagement close` purges no event log", "names the engagement's folder of the log",
+                 "`events/engagements/<engagement>/`", "among what it cannot reach", "`engagement_closed`",
+                 "outside the Time Machine exclusion", "a backup keeps"):
+        assert part in effect, part
+    assert "Not yet scheduled" in closed
+    doc = " ".join((ROOT / "docs" / "events.md").read_text().split())
+    for part in ("names the engagement's folder of the log among what it cannot reach",
+                 "outside the Time Machine exclusion"):
+        assert part in doc, part

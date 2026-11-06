@@ -21,7 +21,7 @@
 # (docs/maintenance.md, "Facts in the docs").
 merged_slices: [
   "1.1a", "1.1b", "1.2a", "1.2b", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8",
-  "2.1 pull request 1", "2.2 pull request 1", "2.3 pull request 1", "2.3 pull request 2", "2.4 pull request 1", "2.5 pull request 1", "2.5 pull request 2a",
+  "2.1 pull request 1", "2.2 pull request 1", "2.3 pull request 1", "2.3 pull request 2", "2.4 pull request 1", "2.5 pull request 1", "2.5 pull request 2a", "2.5 pull request 2b",
   "3.3 pull request 1", "3.4 pull request 1", "3.4 pull request 2", "3.5 pull request 1",
   "3.6 pull request 1", "3.6 pull request 2", "3.6 pull request 3a",
   "3.7a pull request 1", "3.7a pull request 2", "3.10 pull request 1",
@@ -330,6 +330,16 @@ facts:
     source: {python: src/knight/eventlog.py, name: MAX_FILE_BYTES, divide_by: 1048576}
     untagged:
       - 'cut at (\d+) (?:mebibytes? \(MiB\)|MiB)'
+  # knight status --watch's interval when none is given, and how many heartbeat periods knight doctor lets pass
+  # before its heartbeat row warns.
+  status_watch_seconds:
+    source: {python: src/knight/cli.py, name: WATCH_SECONDS}
+    untagged:
+      - 'view again every (\d+) seconds'
+  doctor_stale_heartbeats:
+    source: {python: src/knight/doctor.py, name: STALE_HEARTBEATS}
+    untagged:
+      - 'older than (\d+) heartbeat periods'
 
   # Crawler
   crawler_output_cap_mb:
