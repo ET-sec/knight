@@ -668,6 +668,17 @@ def test_a_line_of_many_short_acronyms_takes_time_in_line_with_its_length():
     assert ratio < 8, f"four times the words took {ratio:.1f} times as long"
 
 
+# The Markdown link and comment patterns read from every "<", "<!--" and "](" to the end of the line,
+# and explained() read the words in a parenthesis again before each acronym in it, so each took time in the square
+# of its length too: at 16,000 characters a run of "<" took 0.95 s and a parenthesis of two-letter words 1.3 s.
+@pytest.mark.parametrize("text", [lambda n: "<" * n + "\n", lambda n: "<!--" * (n // 4) + "\n",
+                                  lambda n: "](" * (n // 2) + "\n", lambda n: "(" + "AB " * (n // 3) + ")\n"],
+                         ids=["angle-brackets", "comment-openers", "link-openers", "parenthesised-acronyms"])
+def test_a_line_of_markup_or_a_long_parenthesis_takes_time_in_line_with_its_length(text):
+    ratio = _growth(text)
+    assert ratio < 8, f"four times the text took {ratio:.1f} times as long"
+
+
 # The two scans as they were before the fix above, kept here only to show the new ones give the same answer.
 OLD_TOKEN_FIRST = re.compile(r"\b([A-Z][A-Z0-9]*[A-Z][A-Z0-9]*)s?\s+\(\s*([A-Za-z])")
 OLD_NAMED_IN = re.compile(r"(?:\.py|\x00) $")
@@ -701,3 +712,43 @@ def test_the_linear_scans_find_what_the_old_ones_found():
         assert [(m.span(), m.groups()) for m in mod.TOKEN_FIRST.finditer(text)] == old, repr(text)
         assert list(mod.tokens(text)) == _old_tokens(mod, text), repr(text)
     assert mod.explained("A (BC (Big Cat") == {"BC": 3}
+
+
+# The comment and parenthesis scans as they were before their linear forms, kept only to show the new
+# ones give the same answer. The link and tag pattern stops at the next "(" or "<" now, so it is not compared.
+OLD_COMMENT = re.compile(r"<!--.*?-->")
+
+
+def _old_uncommented(line: str) -> tuple[str, bool]:
+    line = OLD_COMMENT.sub(" ", line)
+    return (line.split("<!--", 1)[0], True) if "<!--" in line else (line, False)
+
+
+def _old_explained(mod, text: str) -> dict[str, int]:
+    first: dict[str, int] = {}
+    for m in mod.PAREN.finditer(text):
+        parts = re.split(r"[\s/,]+", m.group(1).strip())
+        if not parts or not all(mod.ABBREVIATION.fullmatch(p) for p in parts):
+            continue
+        before = mod.WORD.findall(mod.CLAUSE_END.split(text[max(0, m.start() - 200):m.start()])[-1])
+        for offset, base in mod.tokens(m.group(1)):
+            words = before + mod.WORD.findall(m.group(1)[:offset])
+            if len(words) >= len(base) or mod._initial(words, base):
+                first.setdefault(base, m.start(1) + offset)
+    for m in mod.TOKEN_FIRST.finditer(text):
+        base = mod._base(m.group(1))
+        if mod._initial([m.group(2)], base):
+            first.setdefault(base, m.start(1))
+    return first
+
+
+def test_the_linear_comment_and_parenthesis_scans_find_what_the_old_ones_found():
+    mod = acronyms()
+    pieces = ["<!--", "-->", "<!-", "->", "<", ">", "-", "!", "(", ")", "AB", "ABC", "A", "Big", "cat", "be", "s", " ",
+              " ", ",", "/", ".", "\n", "x"]
+    rng = random.Random(1581)
+    for _ in range(20_000):
+        text = "".join(rng.choices(pieces, k=rng.randint(1, 24)))
+        line = text.replace("\n", " ")
+        assert mod._uncommented(line) == _old_uncommented(line), repr(line)
+        assert mod.explained(text) == _old_explained(mod, text), repr(text)

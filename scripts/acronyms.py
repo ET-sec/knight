@@ -71,8 +71,10 @@ TOKEN_FIRST = re.compile(r"\b([A-Z][0-9]*+[A-Z][A-Z0-9]*+)s?\s+\(\s*([A-Za-z])")
 CLAUSE_END = re.compile(r"[.!?;|](?:\s|$)|\(|\n\s*\n")
 FENCE = re.compile(r"^\s*(```|~~~)")
 INLINE_CODE = re.compile(r"`[^`]*`")
-COMMENT = re.compile(r"<!--.*?-->")
-LINK_TARGET = re.compile(r"\]\([^)]*\)|\bhttps?://\S+|<[^>\s]+>")
+COMMENT_OPEN, COMMENT_CLOSE = "<!--", "-->"
+# A link target or a tag stops at the next "(" or "<", so a long run of them is read once: `\]\([^)]*\)` and
+# `<[^>\s]+>` read from each one to the end of the line, which took time in the square of its length.
+LINK_TARGET = re.compile(r"\]\([^()]*\)|\bhttps?://\S+|<[^<>\s]+>")
 NOT_COMMA = re.compile(r"(?<!or )\bnot (?:just |only |merely )?(?:a|an|the)\b[^,.;:]{1,60}, (?:but |it is |it's )?(?:a|an|the)\b",
                        re.IGNORECASE)
 NOT_SENTENCE = re.compile(r"(?:^|[.!?]\s+)Not [^.!?]{1,60}\.\s+[A-Z]")
@@ -101,11 +103,6 @@ def _initial(words: list[str], base: str) -> bool:
     return any(w[0].lower() == base[0].lower() for w in words)
 
 
-def _spelled(words: list[str], base: str) -> bool:
-    """Whether `words` can spell the acronym `base` out: as many words as it has letters, or one with its initial."""
-    return len(words) >= len(base) or _initial(words, base)
-
-
 def explained(text: str) -> dict[str, int]:
     """Each acronym `text` spells out, and the offset of its first spelling out.
 
@@ -119,8 +116,18 @@ def explained(text: str) -> dict[str, int]:
         if not parts or not all(ABBREVIATION.fullmatch(p) for p in parts):
             continue
         before = WORD.findall(CLAUSE_END.split(text[max(0, m.start() - 200):m.start()])[-1])
+        # The words before each acronym in the parentheses, read once as the acronyms come: they can spell it out
+        # when they are as many as its letters or one starts with its first letter. Reading the text before each one
+        # again took time in the square of its length.
+        inside = WORD.finditer(m.group(1))
+        count, initials = len(before), {w[0].lower() for w in before}
+        word = next(inside, None)
         for offset, base in tokens(m.group(1)):
-            if _spelled(before + WORD.findall(m.group(1)[:offset]), base):
+            while word is not None and word.start() < offset:
+                count += 1
+                initials.add(word.group(0)[0].lower())
+                word = next(inside, None)
+            if count >= len(base) or base[0].lower() in initials:
                 first.setdefault(base, m.start(1) + offset)
     for m in TOKEN_FIRST.finditer(text):
         base = _base(m.group(1))
@@ -156,14 +163,29 @@ def _markdown_prose(lines: list[str]) -> dict[int, str]:
         if fenced:
             continue
         if commented:
-            if "-->" not in line:
+            if COMMENT_CLOSE not in line:
                 continue
-            line, commented = line.split("-->", 1)[1], False
-        line = COMMENT.sub(" ", line)
-        if "<!--" in line:
-            line, commented = line.split("<!--", 1)[0], True
+            line, commented = line.split(COMMENT_CLOSE, 1)[1], False
+        line, commented = _uncommented(line)
         prose[number] = LINK_TARGET.sub(" ", INLINE_CODE.sub(CODE_MARK, line))
     return prose
+
+
+def _uncommented(line: str) -> tuple[str, bool]:
+    """`line` with each HTML comment in it made a space, and whether a comment it opens runs past its end. Each search
+    starts where the last one ended, so a long run of "<!--" is read once, where `<!--.*?-->` read from each to the end
+    of the line."""
+    kept: list[str] = []
+    at = 0
+    while (start := line.find(COMMENT_OPEN, at)) >= 0:
+        end = line.find(COMMENT_CLOSE, start + len(COMMENT_OPEN))
+        kept.append(line[at:start])
+        if end < 0:
+            return "".join(kept), True
+        kept.append(" ")
+        at = end + len(COMMENT_CLOSE)
+    kept.append(line[at:])
+    return "".join(kept), False
 
 
 def _python_prose(text: str) -> tuple[dict[int, str], set[str]]:
