@@ -1627,6 +1627,8 @@ def fed(monkeypatch, out: bytes):
 
 
 def test_a_wrapped_call_runs_with_stdin_open_and_the_wrapper_as_entrypoint(monkeypatch):
+    # The argv names the docker command line, so it is looked up where other_daemon puts it, whatever PATH holds.
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
     assert container.wrapped(WRAPPED, GUARDED)
     plain = container_argv_words(daemons.lanes())
     words = dockerargv.args(container.container_argv(WRAPPED, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes(), wrapped=True))
@@ -1705,6 +1707,7 @@ def test_a_resolve_lookup_keeps_the_tool_as_its_entrypoint(monkeypatch):
 def test_an_unwrapped_call_argv_is_unchanged(monkeypatch):
     # A profile with no `output` key keeps today's argv byte for byte, and the bounded reader gets no feed, so its
     # Popen keeps no stdin pipe (tests/test_daemons.py pins that call).
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
     assert not container.wrapped(UNWRAPPED, GUARDED)
     for spec in (GUARDED, none_spec()):
         assert not container.wrapped(UNWRAPPED, spec)
