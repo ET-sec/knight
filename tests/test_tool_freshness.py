@@ -434,7 +434,7 @@ def test_a_dropped_alpine_revision_is_reported(tmp_path, monkeypatch):
     # Failed before its fix: the freshness check read no apk pin, so a revision Alpine had replaced went unreported
     # until a build failed.
     cdn = "https://dl-cdn.alpinelinux.org/alpine/v3.24"
-    served = {f"{cdn}/main/x86_64/APKINDEX.tar.gz": apkindex(("iptables", "1.8.13-r1"), ("zlib", "1.3.2-r1")),
+    served = {f"{cdn}/main/x86_64/APKINDEX.tar.gz": apkindex(("iptables", "1.8.13-r1"), ("zlib", "1.4-r0")),
               f"{cdn}/community/x86_64/APKINDEX.tar.gz": apkindex(("nmap", "7.99-r0"))}
     asked = []
 
@@ -444,13 +444,13 @@ def test_a_dropped_alpine_revision_is_reported(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tf, "http", fake_http)
     monkeypatch.setattr(tf, "find_pins", StubPins([], apk=[
-        apk_pin("iptables", "1.8.13-r0", 11), apk_pin("zlib", "1.3.2-r1", 11), apk_pin("zlib", "1.3.2-r1", 30),
+        apk_pin("iptables", "1.8.13-r0", 11), apk_pin("zlib", "1.4-r0", 11), apk_pin("zlib", "1.4-r0", 30),
         apk_pin("gone", "1.0-r0", 11)]))
     r = tf.finish(tf.lookups(TODAY), tmp_path)
     got = [(x["name"], x["kind"], x["pinned"], x["latest"], x["behind"], x["used_in"]) for x in r["rows"]]
     assert got == [
         ("iptables (Alpine v3.24)", "apk", "1.8.13-r0", "1.8.13-r1 (1.8.13-r0 dropped)", True, ["guard/Dockerfile:11"]),
-        ("zlib (Alpine v3.24)", "apk", "1.3.2-r1", "1.3.2-r1", False, ["guard/Dockerfile:11", "guard/Dockerfile:30"]),
+        ("zlib (Alpine v3.24)", "apk", "1.4-r0", "1.4-r0", False, ["guard/Dockerfile:11", "guard/Dockerfile:30"]),
         ("gone (Alpine v3.24)", "apk", "1.0-r0", "not in the index (1.0-r0 dropped)", True, ["guard/Dockerfile:11"])]
     assert r["errors"] == [] and r["findings"] is True
     assert sorted(asked) == sorted(served)  # each index is read once, however many pins it serves

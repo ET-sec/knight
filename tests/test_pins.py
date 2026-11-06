@@ -404,7 +404,7 @@ def test_an_apk_add_with_an_exact_revision_is_a_pin(tmp_path):
         "RUN apk add --no-cache --virtual .deps build-base=0.5-r4 \\\n"
         "      libpcap-dev=1.10.7-r0 && make\n"
         "FROM build AS more\n"
-        "RUN apk add --no-cache zlib-dev=1.3.2-r1\n"
+        "RUN apk add --no-cache zlib-dev=1.4-r0\n"
         f"FROM alpine:3.24.2@{D2}\n"
         'RUN ["apk", "add", "--no-cache", "--upgrade", "libstdc++=15.2.0-r5", "curl", "zlib>=1.3"]\n'
         'RUN ["apk", "del", "--purge", "busybox"]\n'
@@ -416,7 +416,7 @@ def test_an_apk_add_with_an_exact_revision_is_a_pin(tmp_path):
         ("tool/Dockerfile", 3, "build-base", "0.5-r4", "v3.24", ""),
         ("tool/Dockerfile", 3, "libpcap-dev", "1.10.7-r0", "v3.24", ""),
         # A stage built from an earlier stage keeps that stage's Alpine branch.
-        ("tool/Dockerfile", 6, "zlib-dev", "1.3.2-r1", "v3.24", ""),
+        ("tool/Dockerfile", 6, "zlib-dev", "1.4-r0", "v3.24", ""),
         ("tool/Dockerfile", 8, "libstdc++", "15.2.0-r5", "v3.24", ""),
         ("tool/Dockerfile", 8, "curl", "", "v3.24", loose),
         ("tool/Dockerfile", 8, "zlib", "", "v3.24", loose),
