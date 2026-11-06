@@ -19,7 +19,9 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
+import sys
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -34,7 +36,8 @@ import dockerinfo
 import fakebackend
 import gitrepo
 import sealed
-from knight import audit, cli, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, images, keystore, observe, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope, supply
+from knight import audit, cli, commit, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, images, keystore, observe, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope, supply
+from knight import broker as kbroker
 from test_observe import inflight_writes
 from knight.schema import check_scope
 
@@ -3132,6 +3135,57 @@ def test_an_unbound_lookup_writes_no_file(signed, box, monkeypatch):
 
 CENSYS_SOURCES = ["crtsh", "rdap", "mail_posture", "censys"]
 
+# A censys API key for the tests below: printable ASCII of the length records.check_key takes, and a word no other
+# byte Knight writes holds, so finding it anywhere but the broker's standard input is a leak.
+KEY_CANARY = b"KNIGHTOSINTCANARY+7c1e/b93d=40aa"
+CENSYS_REPLY = "host 198.51.100.7"
+
+
+class Brokers:
+    """broker.start as container.Docker calls it, stubbed, and what each broker it started was handed.
+
+    It keeps the spec, the key's bytes as they were handed (the stand-in for the broker's standard input) and the
+    image, zeroes the credential as the real start does, raises BrokerError with `fails` when set, and returns a handle
+    whose close gives `report`. `on_start`, when set, is called as the launch arrives.
+    """
+
+    def __init__(self):
+        self.handed = []
+        self.report = kbroker.Report(requests=1, refused={}, complete=True, unstopped=False)
+        self.fails = None
+        self.on_start = None
+
+    def start(self, spec, credential, *, daemon, name, image, guard_name, **_):
+        if self.on_start is not None:
+            self.on_start()
+        self.handed.append((spec, bytes(credential.key), image))
+        credential.zero()
+        if self.fails is not None:
+            raise kbroker.BrokerError(self.fails)
+        report = self.report
+
+        class Handle:
+            def close(self, seconds=kbroker.CLOSE_SECONDS):
+                return report
+
+        return Handle()
+
+
+@pytest.fixture
+def brokers(box, monkeypatch):
+    stub = Brokers()
+    monkeypatch.setattr(kbroker, "start", stub.start)
+    return stub
+
+
+def censys_lookup(box, doc, **stops):
+    box.outputs = [envelope(CENSYS_REPLY, fixture("censys_host_example.json"))]
+    return go(box, call("censys", "ip_range", "198.51.100.7"), doc, **stops)
+
+
+def no_source_lock(tool):
+    pytest.fail(f"the lookup took the {tool} source lock")
+
 
 def test_the_censys_profile_runs_through_the_broker_and_declares_no_output():
     from knight import broker
@@ -3171,11 +3225,13 @@ def test_censys_refuses_a_range_subject(signed, box):
 
 
 @needs_opa
-def test_a_censys_422_is_the_operators_setup_and_never_target_caused(signed, box):
+def test_a_censys_422_is_the_operators_setup_and_never_target_caused(signed, box, brokers):
     # Censys's reference lists 422 Missing Organization ID and does not say when it fires: a paid account's key with
     # no organization id is the likeliest cause, which is the operator's setup, so the lookup fails class operator,
     # which a run credential never counts, and the source is not stopped for the run.
     doc = verified(signed, sources=CENSYS_SOURCES)
+    # A censys lookup runs only with the engagement's key, through the call's broker (stubbed here).
+    osint.add_key("lab-001", "censys", KEY_CANARY, doc)
     box.outputs = [envelope("host 198.51.100.7", b'{"error": "Missing Organization ID"}', status=422)]
     result = go(box, call("censys", "ip_range", "198.51.100.7"), doc)
     assert result.status == "failed" and result.failure_class == failure.OPERATOR
@@ -3189,3 +3245,274 @@ def test_a_censys_422_is_the_operators_setup_and_never_target_caused(signed, box
     result = go(box, call("censys", "ip_range", "198.51.100.7"), doc)
     assert result.status == "failed" and result.failure_class is None and result.reasons == ["host 198.51.100.7: HTTP 404"]
     assert "failure_class" not in entries(osint.QUERY)[-1]
+
+
+# --- GA-297: a brokered lookup opens its key after its start and hands it to the call's broker alone -------------
+
+# A docker command line for the end-to-end test below: it answers the broker's `docker run -i` as the broker does,
+# keeping what came on its standard input, and logs every command it was given with its environment. guard.start and
+# guard.stop are the box fixture's stubs, and the fetcher's own run is recorded by the test.
+FAKE_DOCKER = """#!{python}
+import json, os, sys
+HERE = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+while args and args[0] == "--host":
+    args = args[2:]
+with open(os.path.join(HERE, "log.jsonl"), "a") as f:
+    f.write(json.dumps({{"argv": sys.argv, "env": dict(os.environ)}}) + "\\n")
+def take(n):
+    got = b""
+    while len(got) < n:
+        chunk = os.read(0, n - len(got))
+        if not chunk:
+            break
+        got += chunk
+    return got
+def keep(data):
+    with open(os.path.join(HERE, "broker_stdin.bin"), "ab") as f:
+        f.write(data)
+if args[:1] in (["kill"], ["ps"]):
+    sys.exit(0)
+if args[:1] != ["run"] or "knight.role=broker" not in args:
+    sys.exit(125)
+head = take(4)
+keep(head + take(int.from_bytes(head, "big") if len(head) == 4 else 0))
+os.write(1, b'{{"ready": true}}\\n')
+while chunk := os.read(0, 65536):
+    keep(chunk)
+os.write(1, b'{{"request": 1}}\\n{{"done": true}}\\n')
+"""
+
+
+@needs_opa
+def test_a_censys_lookup_runs_through_the_broker_and_the_key_reaches_only_the_brokers_stdin(signed, box, monkeypatch, tmp_path, capfd):
+    # The real broker.start, on a docker command line that answers as the broker does: the key added through
+    # `knight osint key add` is opened after the lookup's start and written to the broker's standard input, and to
+    # nothing else Knight writes, logs, prints or hands a container.
+    folder = tmp_path / "cli"
+    folder.mkdir()
+    script = folder / "docker"
+    script.write_text(FAKE_DOCKER.format(python=sys.executable))
+    script.chmod(0o755)
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: str(script) if name == "docker" else REAL_WHICH(name, *a, **k))
+    fetched = []
+
+    def fetcher_run(cmd, name, timeout, **kw):
+        fetched.append({"argv": cmd, "env": kw.get("env")})
+        return subprocess.CompletedProcess(cmd, 0, envelope(CENSYS_REPLY, fixture("censys_host_example.json")), b"")
+
+    monkeypatch.setattr(osint.container, "_container", fetcher_run)
+    seen = []
+    real_run = osint.container.Docker.run
+
+    def run_seen(self, prof, argv, image, isolation, **kw):
+        seen.append({"argv": list(argv), "isolation": repr(isolation)})
+        outcome = real_run(self, prof, argv, image, isolation, **kw)
+        seen[-1]["outcome"] = repr(outcome)
+        return outcome
+
+    monkeypatch.setattr(osint.container.Docker, "run", run_seen)
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    result = go(box, call("censys", "ip_range", "198.51.100.7"), doc)
+    assert result.status == "done", result.reasons
+    assert result.facts >= 1 and result.record is not None
+    # The fetcher is handed the broker's loopback address, filled from the broker module's constant, and no slot text.
+    (ran,) = seen
+    assert ran["argv"][ran["argv"].index("--broker") + 1] == kbroker.URL and not any("{" in word for word in ran["argv"])
+    canary = KEY_CANARY.decode()
+    # The broker's standard input took the key in its one frame; nothing else did.
+    assert (folder / "broker_stdin.bin").read_bytes() == struct.pack(">I", len(KEY_CANARY)) + KEY_CANARY
+    logged = [json.loads(line) for line in (folder / "log.jsonl").read_text().splitlines()]
+    assert any("knight.role=broker" in e["argv"] for e in logged)
+    for e in logged:
+        assert canary not in json.dumps(e)
+    assert fetched and canary not in json.dumps(fetched)
+    assert canary not in json.dumps(box.guards) and canary not in json.dumps(seen)
+    assert canary not in chain_text() and canary not in sealed.text(result.record)
+    for path in Path(os.environ["KNIGHT_HOME"]).rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            assert KEY_CANARY not in path.read_bytes(), path
+    out, err = capfd.readouterr()
+    assert canary not in out + err
+    (start,) = entries(audit.CALL_STARTED)
+    assert start["key_id"] == key_id and [q["broker_requests"] for q in entries(osint.QUERY)] == [1]
+
+
+@needs_opa
+def test_the_record_holds_the_key_id_and_the_broker_counts_only(signed, box, brokers):
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    brokers.report = kbroker.Report(requests=1, refused={"path": 2}, complete=True, unstopped=False)
+    result = censys_lookup(box, doc)
+    assert result.status == "done", result.reasons
+    (start,) = entries(audit.CALL_STARTED)
+    assert start["key_id"] == key_id
+    queries = entries(osint.QUERY)
+    assert queries and all(q["key_id"] == key_id and q["broker_requests"] == 1 and q["broker_refused"] == {"path": 2} for q in queries)
+    # Of the broker the chain holds the key id and the counts alone: no spec, no path, no image, no key.
+    assert {k for q in queries for k in q if k.startswith(("broker", "key"))} == {"key_id", "broker_requests", "broker_refused"}
+    assert KEY_CANARY.decode() not in chain_text() + sealed.text(result.record)
+    # The broker was handed the key, the call's own address and path, and the guard's until.
+    ((spec, key, image),) = brokers.handed
+    assert key == KEY_CANARY and image == "knight-broker:test"
+    assert (spec.key_id, spec.address, spec.host, spec.paths) == (key_id, PUBLIC, "api.platform.censys.io", ("/v3/global/asset/host/198.51.100.7",))
+    hard = datetime.strptime(start["deadline"], commit.DEADLINE_FORMAT).replace(tzinfo=UTC)
+    assert spec.until == int(commit.guard_until(hard, credential.window_end(doc)).timestamp())
+
+
+@needs_opa
+def test_a_brokered_lookup_with_no_key_is_refused_operator_before_the_source_lock(signed, box, brokers, monkeypatch):
+    # A censys lookup in an engagement that keeps no censys key is the operator's setup: refused class operator, which
+    # no run credential counts, before the source's lock and the rate wait, with nothing started and nothing sent.
+    monkeypatch.setattr(osint, "source_lock", no_source_lock)
+    result = censys_lookup(box, verified(signed, sources=CENSYS_SOURCES))
+    assert result.status == "refused" and result.failure_class == failure.OPERATOR
+    assert "add one with knight osint key add" in result.reasons[0]
+    (q,) = entries(osint.QUERY)
+    assert q["reason_code"] == osint.TOOL_KEY_MISSING == "tool_key_missing" and q["sent"] is False and q["failure_class"] == failure.OPERATOR
+    assert not failure.counted(q) and "key_id" not in q
+    assert entries(audit.CALL_STARTED) == [] and box.guards == [] and box.cmds == [] and brokers.handed == []
+
+
+@needs_opa
+def test_the_key_is_opened_only_after_the_start_entry(signed, box, brokers, monkeypatch):
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    real_open = records.open_tool_key
+    opened = []
+
+    def started_with_key():
+        return [s for s in entries(audit.CALL_STARTED) if s.get("key_id") == key_id]
+
+    def open_after_start(engagement, source):
+        assert started_with_key(), "the key was opened before the lookup's start entry"
+        opened.append(source)
+        return real_open(engagement, source)
+
+    def launch_after_start():
+        assert started_with_key(), "the broker's launch arrived before the lookup's start entry"
+
+    monkeypatch.setattr(records, "open_tool_key", open_after_start)
+    brokers.on_start = launch_after_start
+    assert censys_lookup(box, doc).status == "done"
+    assert opened == ["censys"] and len(brokers.handed) == 1
+
+
+@needs_opa
+def test_a_key_file_the_chain_does_not_name_is_refused(signed, box, brokers, monkeypatch):
+    # The chain is the record of which key a source uses: a key file written behind its back (copied in, or written
+    # with no `tool_key` entry) holds an id the chain does not name, and a chain whose key file is gone names one no
+    # file holds. Either is refused as no key is, before the source's lock.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    named = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    other = records.write_tool_key("lab-001", "censys", b"KNIGHTOTHERKEY+0123456789abcdef")
+    assert other != named and osint.stored_keys("lab-001") == {"censys": named}
+    monkeypatch.setattr(osint, "source_lock", no_source_lock)
+    for n in (1, 2):
+        result = censys_lookup(box, doc)
+        assert result.status == "refused" and result.failure_class == failure.OPERATOR
+        assert "add one with knight osint key add" in result.reasons[0]
+        q = entries(osint.QUERY)
+        assert len(q) == n and q[-1]["reason_code"] == osint.TOOL_KEY_MISSING and q[-1]["sent"] is False and "key_id" not in q[-1]
+        if n == 1:
+            records.remove_tool_key("lab-001", "censys")
+    assert entries(audit.CALL_STARTED) == [] and box.guards == [] and brokers.handed == []
+
+
+@needs_opa
+def test_a_key_that_does_not_open_is_refused_infra_fatal_after_its_start(signed, box, brokers):
+    # The file's clear id matches the chain's, so the check before the lock passes; its sealed bytes were changed, so
+    # it does not open. The start was written, so the refused query names it and closes it, with nothing sent.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    path = records.toolkeys_dir("lab-001") / "censys.key"
+    raw = bytearray(path.read_bytes())
+    raw[-1] ^= 1
+    path.write_bytes(bytes(raw))
+    result = censys_lookup(box, doc)
+    assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL
+    (start,) = entries(audit.CALL_STARTED)
+    (q,) = entries(osint.QUERY)
+    assert q["start_entry"] == result.call["start_entry"] and q["sent"] is False and q["key_id"] == key_id and q["failure_class"] == failure.INFRA_FATAL
+    assert start["key_id"] == key_id and audit.open_starts(audit.read("lab-001")) == []
+    assert box.guards == [] and brokers.handed == []
+
+
+@needs_opa
+def test_a_broker_that_does_not_start_fails_the_lookup_with_nothing_sent(signed, box, brokers):
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    brokers.fails = f"the broker for censys key {key_id} did not say it was ready within 20 seconds and was killed"
+    result = censys_lookup(box, doc)
+    assert result.status == "failed" and result.failure_class == failure.INFRA_TRANSIENT
+    (q,) = entries(osint.QUERY)
+    assert q["sent"] is False and q["key_id"] == key_id and brokers.fails in q["reasons"][0]
+    assert box.cmds == [] and len(brokers.handed) == 1
+
+
+@needs_opa
+def test_a_broker_host_off_the_sources_endpoints_is_refused_infra_fatal(signed, box, brokers, monkeypatch):
+    # The broker connects to the address the gate passed for the destination, so its host must be that destination,
+    # one of the source's catalog endpoints; a profile that names another is Knight's own fault.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    monkeypatch.setattr(profile.Profile, "broker", property(lambda self: {**self.data["broker"], "host": "search.censys.example"} if "broker" in self.data else None))
+    monkeypatch.setattr(osint, "source_lock", no_source_lock)
+    result = censys_lookup(box, doc)
+    assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL
+    assert entries(audit.CALL_STARTED) == [] and box.guards == [] and brokers.handed == []
+
+
+@needs_opa
+def test_a_lost_broker_report_is_recorded_as_lost(signed, box, brokers):
+    # A broker that never said done, or said what a broker never prints, leaves its counts unknown: the queries say
+    # the report was lost and give no count, rather than a count Knight cannot vouch for.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    brokers.report = kbroker.Report(requests=0, refused={}, complete=False, unstopped=False, garbled=True)
+    result = censys_lookup(box, doc)
+    assert result.status == "done", result.reasons
+    queries = entries(osint.QUERY)
+    assert queries and all(q["key_id"] == key_id and q["broker_report"] == "lost" and q["broker_requests"] is None and q["broker_refused"] is None for q in queries)
+
+
+@needs_opa
+def test_a_halt_during_a_brokered_fetch_reads_halted_and_keeps_nothing(signed, box, brokers, idle_daemons, monkeypatch):
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    body = fixture("censys_host_example.json")
+
+    def halted_mid_fetch(cmd, name, timeout, **_):
+        box.cmds.append(cmd)
+        audit.halt("lab-001", "drill", "tester")
+        return subprocess.CompletedProcess(cmd, 137, envelope(CENSYS_REPLY, body), b"")
+
+    monkeypatch.setattr(osint.container, "_container", halted_mid_fetch)
+    result = go(box, call("censys", "ip_range", "198.51.100.7"), doc)
+    assert result.status == "halted" and result.failure_class == failure.POLICY
+    assert result.record is None and result.facts == 0 and entries(osint.FACTS) == []
+    (q,) = entries(osint.QUERY)
+    assert q["sent"] is True and q["key_id"] == key_id and q["broker_requests"] == 1 and q["response_sha256"] == hashlib.sha256(body).hexdigest()
+    assert len(brokers.handed) == 1 and KEY_CANARY.decode() not in chain_text()
+
+
+@needs_opa
+def test_crtsh_rdap_and_mail_posture_entries_keep_their_shape(signed, box, brokers):
+    # A source whose profile names no broker opens no key and starts no broker, and its start and queries gain no
+    # key id and no broker count.
+    answers = dns_answers()
+    questions = ["MX example.com", "TXT example.com", "TXT _dmarc.example.com", "TXT _mta-sts.example.com", "TXT s1._domainkey.example.com", "TXT old._domainkey.example.com"]
+    box.outputs = [
+        envelope("certificates for %.example.com", fixture("crtsh_example.json")),
+        envelope("domain example.com", fixture("rdap_domain_example.json")),
+        b"".join(envelope(q, answers[q]) for q in questions),
+    ]
+    for c in (call(), call(tool="rdap"), call(tool="mail_posture")):
+        assert go(box, c, verified(signed)).status == "done"
+    starts, queries = entries(audit.CALL_STARTED), entries(osint.QUERY)
+    assert len(starts) == 3 and len(queries) == 8
+    for data in starts + queries:
+        assert not [k for k in data if k == "key_id" or k.startswith("broker")], data
+    assert brokers.handed == []
+    assert not any("--broker" in cmd for cmd in box.cmds)

@@ -16,7 +16,12 @@ for one call, failing closed at every step:
    with the address. The gate checks the subject against the scope's
    `osint` block and the destination against the catalog, separately. A run
    paused or a lane stopped is asked about after the first gate check, before
-   the name is resolved. Then make the fetcher's images ready and ask the
+   the name is resolved. A source whose profile names a broker map (censys)
+   needs a key the audit chain names, in a key file whose clear id is that
+   one, and a broker host that is the destination the gate passed; a lookup
+   without that key is refused `tool_key_missing`, class `operator`, with
+   nothing sent. Then make the fetcher's images ready, the guard's and, for
+   a brokered lookup, the broker's, and ask the
    Docker daemon that will run it who it is, as run.execute does: a daemon
    that does not answer fails the lookup, every query recorded after that
    names the daemon, and an exploit or capture class source on a rootful
@@ -40,10 +45,18 @@ for one call, failing closed at every step:
    labelled with the call (guard.call_labels); the guard drops all traffic
    and exits commit.GUARD_GRACE_SECONDS after the hard deadline. A halt, a
    run stop or a lane stop is asked about just before the guard starts and
-   again once it is up.
+   again once it is up. A brokered lookup's start also names its key id. Only
+   after the start is its key opened (records.open_tool_key) and handed to
+   the call's broker (broker.py), which starts in the guard's network after
+   the guard and before the fetcher, takes the key on its standard input
+   alone, and adds it to the one request it forwards; the fetcher asks the
+   broker on loopback and never holds the key.
 4. Record every query in the audit chain: source, subject, time, bytes sent
    and received and the SHA-256 of the reply, and refused, skipped and failed
-   ones too. A 403 or 429 stops the source for the rest of the run. A halt or
+   ones too. A brokered lookup's queries name its key id, and those written
+   once the run returns the broker's counts (`broker_requests`,
+   `broker_refused`), or `broker_report: lost` when its report was
+   incomplete. A 403 or 429 stops the source for the rest of the run. A halt or
    a lane stop while the fetch runs kills the fetcher: its queries are
    recorded, the call reads as halted, and nothing it found is kept. A run
    stop lets a fetch already under way finish. The fetcher's timeout is cut
@@ -73,6 +86,8 @@ interface (API) key per engagement, which `knight osint key add` keeps sealed
 in the engagement's `toolkeys/` folder (records.write_tool_key; `add_key`,
 `remove_key`). The audit chain's `tool_key` entries name the source and the
 key id, never the key, and `stored_keys` reads the key ids from them alone.
+A lookup reads the key only after its start entry, and only the call's
+broker is handed it.
 """
 
 from __future__ import annotations
@@ -99,8 +114,9 @@ from pathlib import Path
 from typing import Any
 
 
-from knight import anchor, audit, authorize, commit, container, credential, daemons, failure, gate, guard, images, keystore, observe, osint_parse, parse, paths, profile, reconcile, run, supply, tools
-# Imported under another name: `records` below is this module's own public reader.
+from knight import anchor, audit, authorize, binding, commit, container, credential, daemons, failure, gate, guard, images, keystore, observe, osint_parse, parse, paths, profile, reconcile, run, supply, tools
+# Imported under other names: `records` below is this module's own public reader, and `broker` a profile's map.
+from knight import broker as brokers
 from knight import records as record_store
 
 LANE = "osint"
@@ -138,6 +154,10 @@ QUERY, FACTS, STOPPED = "osint_query", record_store.OSINT_FACTS, "osint_source_s
 # engagement's evidence, so the query keeps the question, the HTTP status, a fixed reason and the code
 # (`reason_code`); the fetcher's text is sealed under the engagement's key and the query names its hash (`detail_sha256`).
 FETCH_ERROR, FETCH_SKIPPED = "fetch_error", "fetch_skipped"
+# The code of a brokered lookup refused because the engagement keeps no key for its source that the chain names.
+TOOL_KEY_MISSING = "tool_key_missing"
+# What a brokered lookup's queries say in `broker_report` when the broker's report was incomplete; its counts are null.
+BROKER_REPORT_LOST = "lost"
 # The gate's hostname() rule, so a subject the gate could never match is refused before anything is recorded.
 HOSTNAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
 ASN = re.compile(r"AS[0-9]{1,10}")
@@ -508,6 +528,9 @@ def _query_body(call: dict[str, Any], call_id: str | None, **data: Any) -> dict[
         **({"daemon": call["daemon"]} if "daemon" in call else {}),
         # The call start the fetch was recorded under, so a halt reads this lookup as finished; only once one is written.
         **({"start_entry": call["start_entry"]} if "start_entry" in call else {}),
+        # The id of the key a brokered lookup runs with, once the chain and the key file agree on it; never the key, and
+        # a lookup with no broker names none, so its queries keep their shape.
+        **({"key_id": call["key_id"]} if "key_id" in call else {}),
         **data,
     }
 
@@ -804,17 +827,23 @@ def _execute(
     judged by run.rootless_refusal with no override. An RDAP redirect is a call of its own and asks again.
     A destination address the gate passes is refused before any guard when it is this machine's own address or sits
     on a prefix this machine is on (own_destination), in either family.
+    A lookup whose profile names a broker checks its key id against the chain before the source's lock, opens its key
+    only after its start entry, and runs through the call's broker (broker.Launch), the one place the key is handed.
     """
     call = _check_call(call)
     kind = call["subject_kind"]
     result = Result("refused", call)
+    # What a brokered lookup's queries say of its broker, set once box.run returns (broker_counts); empty before that
+    # and for every lookup with no broker, so their queries keep their shape.
+    reported: dict[str, Any] = {}
 
-    def refuse(reasons: list[str], status: str = "refused", *, cls: str, by_gate: bool = False, run_wide: bool = False, stop_lane: bool = False, **marks: bool) -> Result:
+    def refuse(reasons: list[str], status: str = "refused", *, cls: str, by_gate: bool = False, run_wide: bool = False, stop_lane: bool = False, code: str | None = None, **marks: bool) -> Result:
         # A refusal that only follows a run, lane or source stop is marked as one (run_stopped, lane_stopped or
         # source_stopped), and one at a flagged decoy as `decoy`, as a call's record is, so a run credential can
         # leave it uncounted. A mark is written only when set, so every other query entry keeps its shape. The
-        # failure class is written on every refused, failed or halted query.
-        _query(call, call_id=call_id, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, failure_class=cls)
+        # failure class is written on every refused, failed or halted query, and `code`, when given, as its reason_code.
+        coded = {"reason_code": code} if code is not None else {}
+        _query(call, call_id=call_id, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, **coded, **reported, failure_class=cls)
         result.status, result.reasons, result.queries = status, reasons, 1
         result.gate_refused, result.run_wide, result.stop_lane = by_gate, run_wide, stop_lane
         result.failure_class = cls
@@ -916,10 +945,39 @@ def _execute(
         return refuse([f"{call['destination']} resolves to {call['destination_address']}, {where}; a lookup never goes to this machine's own network"], cls=failure.INFRA_TRANSIENT)
     interval = interval_seconds(src)
     selectors = dkim_selectors(verified_scope, call["subject"]) if call["tool"] == "mail_posture" else []
+    def unready(exc: Exception) -> Result:
+        # A daemon that does not answer may answer later; a profile, image or guard Knight cannot make ready is its own.
+        cls = failure.INFRA_TRANSIENT if isinstance(exc, daemons.DaemonError) else failure.INFRA_FATAL
+        return refuse([str(exc)], "failed", cls=cls)
+
     try:
-        # The backend names its daemon once for the lookup, so its image, guard and fetcher all reach that one.
+        # The backend names its daemon once for the lookup, so its image, guard, broker and fetcher all reach that one.
         box = container.backend()
         prof = profile.load(LANE, call["tool"])
+    except (daemons.DaemonError, profile.ProfileError, images.ImageError, guard.GuardError) as exc:
+        return unready(exc)
+    if prof.broker is not None:
+        # A lookup whose profile names a broker sends the engagement's key for its source, through the call's broker
+        # alone. Before any image, the source's lock and the rate wait, with nothing sent: the chain must name the
+        # source's key (stored_keys) and the key file's clear id must be that one. Neither opens the key.
+        try:
+            named = stored_keys(call["engagement"]).get(call["tool"])
+            filed = record_store.tool_key_id(call["engagement"], call["tool"])
+        except audit.LockTimeout as exc:
+            return refuse([str(exc)], "failed", cls=exc.failure_class)
+        except record_store.RecordError as exc:
+            return refuse([str(exc)], cls=failure.INFRA_FATAL)
+        if named is None or filed != named:
+            # The operator's setup, which a run credential never counts.
+            return refuse([_keyless(call["engagement"], call["tool"], named, filed)], cls=failure.OPERATOR, code=TOOL_KEY_MISSING)
+        call["key_id"] = named
+        # The broker connects to the address the gate passed for the destination, so its host is that destination,
+        # one of the source's catalog endpoints; a profile that names another is Knight's own.
+        host = prof.broker.get("host")
+        if host not in (src.get("endpoints") or []) or host != call["destination"]:
+            return refuse([f"the broker map of source {call['tool']} names host {host!r}, which is not {call['destination']}, the catalog endpoint the gate passed for this lookup"], cls=failure.INFRA_FATAL)
+    broker_image = ""
+    try:
         argv = prof.argv({}, {
             "subject": call["subject"],
             "subject_kind": kind,
@@ -927,17 +985,19 @@ def _execute(
             "osint.interval_seconds": f"{interval:g}",
             "osint.dkim_selectors": ",".join(selectors) or ".",
             "resolved_ip": call["destination_address"],
+            # The fetcher of a brokered lookup asks the call's broker on loopback, at the broker module's one address.
+            **({profile.BROKER_SLOT: brokers.URL} if prof.broker is not None else {}),
         })
         with observe.stage("prepare"):
             image = box.image(prof, call["engagement"])
             guard_image = box.guard_image(call["engagement"])
+            if prof.broker is not None:
+                broker_image = _broker_image(box, call["engagement"])
         # After the images and before the rate wait, as run.execute asks it before its claim: a daemon that is not
         # there costs no wait, and every query from here on names the one that runs the fetcher.
         ident = box.identity()
-    except daemons.DaemonError as exc:
-        return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)
-    except (profile.ProfileError, images.ImageError, guard.GuardError) as exc:
-        return refuse([str(exc)], "failed", cls=failure.INFRA_FATAL)
+    except (daemons.DaemonError, profile.ProfileError, images.ImageError, guard.GuardError) as exc:
+        return unready(exc)
     call["daemon"] = {k: ident[k] for k in ("name", "host", "id")}
     # Decision 0007 as run.execute applies it, with no override for a lookup: every source is recon class today
     # (catalog, check_repo and gate), so this refuses nothing yet, and confined_vm is never an osint basis.
@@ -1040,6 +1100,8 @@ def _execute(
                     "address": call["destination_address"], "deadline": hard.strftime(commit.DEADLINE_FORMAT),
                     # Only under admin mode, so every other start keeps its shape (commit.py entry_data).
                     **({"anchor_admin": True, "anchor_sha256": pinned.sha256} if pinned is not None and pinned.admin else {}),
+                    # Only for a brokered lookup, so every other start keeps its shape: the id of the key it runs with.
+                    **({"key_id": call["key_id"]} if "key_id" in call else {}),
                 }, check=unheld if held is not None else None)
         except audit.AuditError:
             if held_under_lock:
@@ -1048,20 +1110,43 @@ def _execute(
         call["start_entry"] = started["seq"]
         # One construction site for every source and every redirect hop, so each guard opens 443 and nothing else. The
         # guard drops all traffic and exits commit.GUARD_GRACE_SECONDS after the hard deadline, never past the window end.
+        until = commit.guard_until(hard, window_end)
         isolation = container.Isolation(
             guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], port=EGRESS_PORT, guard_image=guard_image,
-            call_id=call_id, attempt=ATTEMPT, deadline=hard, until=commit.guard_until(hard, window_end),
+            call_id=call_id, attempt=ATTEMPT, deadline=hard, until=until,
         )
+        launch = None
+        if prof.broker is not None:
+            # The key is opened only now, after the start that names its id, so a halt or knight reconcile finds the
+            # call whose broker holds it. It leaves this process on the broker's standard input alone (broker.start),
+            # which zeroes it; a refusal before that zeroes it here. Nothing was sent, so a refusal is never counted.
+            try:
+                key_id, key = record_store.open_tool_key(call["engagement"], call["tool"])
+            except record_store.RecordError as exc:
+                return refuse([str(exc)], cls=failure.INFRA_FATAL)
+            try:
+                if key_id != call["key_id"]:
+                    raise brokers.BrokerError(f"the API key file of source {call['tool']} now holds key id {key_id}, and this lookup started with {call['key_id']}")
+                spec = brokers.spec_for(prof, call, key_id, until=until)
+                launch = brokers.Launch(spec, brokers.Credential(key_id, key), broker_image)
+            except brokers.BrokerError as exc:
+                key[:] = bytes(len(key))
+                return refuse([str(exc)], cls=failure.INFRA_FATAL)
         try:
             # No fetch runs past its hard deadline, as run.execute caps a tool: box.run cuts the profile's timeout to the
             # seconds left before it, measured once the guard is up, and starts no fetch once it has passed. The
-            # container ran, so questions may have gone out, whatever came of it: `ran` stamps the send.
+            # container ran, so questions may have gone out, whatever came of it: `ran` stamps the send. A brokered
+            # lookup's broker starts after its guard and before the fetcher, and is closed before the guard is removed.
             outcome = box.run(
                 prof, argv, image, isolation, name=f"knight-{call_id}-{ATTEMPT}", timeout=prof.timeout_seconds, stopped=stopped,
-                ran=lambda: lock.sent(now().timestamp()), deadline=hard, clock=now,
+                ran=lambda: lock.sent(now().timestamp()), deadline=hard, clock=now, broker=launch,
             )
         except (guard.GuardError, daemons.DaemonError) as exc:
             return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)
+        except brokers.BrokerError as exc:
+            # The broker did not say it was ready, so no fetcher started and nothing was sent; its text names the key id
+            # alone, and its key was zeroed.
+            return refuse([f"the call's broker did not start, so no fetch ran: {exc}"], "failed", cls=failure.INFRA_TRANSIENT)
         except container.RunError as exc:
             # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.
             # A fetch whose only failure was its guard's removal finished; one whose kill or guard removal its daemon
@@ -1080,6 +1165,9 @@ def _execute(
             _query(call, call_id=call_id, sent=True, status="failed", reasons=[said], **unstopped, failure_class=cls)
             result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], 1, cls
             return result
+        if prof.broker is not None:
+            # Every query written from here on says what the call's broker reported, or that its report was lost.
+            reported.update(broker_counts(outcome.broker))
         if outcome.closed and not window_bound:
             # The guard came up after a hard deadline before the window end, which only a wall clock that jumped (a sleep
             # of the host) or a guard that took longer than the fetcher's whole timeout can do: Knight's own timing, so
@@ -1089,7 +1177,7 @@ def _execute(
         if outcome.closed:
             # The guard came up after the window ended, so the fetch never started and nothing was sent.
             said = f"the engagement window ended at {verified_scope['window']['end']} before the fetch started"
-            _query(call, call_id=call_id, sent=False, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **({"unstopped": True} if outcome.unstopped else {}), failure_class=failure.POLICY)
+            _query(call, call_id=call_id, sent=False, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **({"unstopped": True} if outcome.unstopped else {}), **reported, failure_class=failure.POLICY)
             result.status, result.reasons, result.failure_class = "halted", [said], failure.POLICY
             return result
         if outcome.stopped:
@@ -1099,6 +1187,7 @@ def _execute(
         # A fetch that finished keeps its reply when only its guard's removal was not confirmed: every query it records
         # says so, so none of them closes the start (audit.open_starts) and the next halt dials the daemon.
         after = {"unstopped": True, "cleanup": outcome.cleanup} if outcome.cleanup else {}
+        after.update(reported)
         with observe.stage("collect"):
             recorded = _record(call, verified_scope, outcome.proc, result, call_id=call_id, **after)
     # A halt or a lane stop kills the lane's containers, this fetcher's among them. What it wrote before it died is
@@ -1133,8 +1222,8 @@ def _execute(
 def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Result, **after: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
     """Record every question the fetcher reports, and stop the source on a 403 or 429. None when nothing usable came back.
 
-    `after` is written into every query recorded here: the lookup's `call_id`, and `unstopped` and `cleanup` for a
-    fetch whose guard's removal was not confirmed.
+    `after` is written into every query recorded here: the lookup's `call_id`, `unstopped` and `cleanup` for a
+    fetch whose guard's removal was not confirmed, and a brokered lookup's broker counts (broker_counts).
     """
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
@@ -1304,6 +1393,40 @@ def stored_keys(engagement: str) -> dict[str, str]:
         elif d.get("op") == "removed":
             keys.pop(d["source"], None)
     return keys
+
+
+def _keyless(engagement: str, tool: str, named: str | None, filed: str | None) -> str:
+    """Why a brokered lookup has no key it may use: the chain names none, or the key file holds another id or none."""
+    add = "add one with knight osint key add"
+    if named is None and filed is None:
+        return f"engagement {engagement} keeps no API key for source {tool}, whose lookups run through a broker; {add}"
+    if named is None:
+        return f"the API key file of source {tool} in engagement {engagement} holds key id {filed}, which no tool_key entry in the audit chain names; {add}"
+    if filed is None:
+        return f"the audit chain names key id {named} for source {tool} in engagement {engagement}, and no key file holds it; {add}"
+    return f"the API key file of source {tool} in engagement {engagement} holds key id {filed}, and the audit chain names {named}; {add}"
+
+
+def _broker_image(box: container.Backend, engagement: str) -> str:
+    """The call's broker image, made ready on the backend's own daemon as its guard's image is (images.ensure)."""
+    daemon = getattr(box, "daemon", None)
+    if not isinstance(daemon, daemons.Daemon):
+        raise images.ImageError("the backend names no Docker daemon to make the broker's image ready on")
+    return images.ensure(binding.BROKER_FOLDER, daemon=daemon, engagement=engagement)
+
+
+def broker_counts(report: brokers.Report | None) -> dict[str, Any]:
+    """What a brokered lookup's queries say of its broker once box.run returned.
+
+    The requests it forwarded and its refusals by code; none of either when no broker started (a lookup stopped before
+    its broker); and `broker_report: lost` with null counts when its report was incomplete, since Knight cannot vouch
+    for a count the broker never finished giving.
+    """
+    if report is None:
+        return {"broker_requests": 0, "broker_refused": {}}
+    if not report.complete:
+        return {"broker_report": BROKER_REPORT_LOST, "broker_requests": None, "broker_refused": None}
+    return {"broker_requests": report.requests, "broker_refused": dict(report.refused)}
 
 
 def add_key(engagement: str, source_name: str, key: bytes | bytearray, verified_scope: dict[str, Any]) -> str:
