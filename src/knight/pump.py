@@ -5,36 +5,38 @@ admit entry is in the chain and whose batch is not already running, the engageme
 first, as the bounds below allow, and runs each on a thread of its own, so the submissions knightd has admitted run
 side by side.
 
-The pump takes up a submission only while fewer than `slots` batches of its class hold a slot or may take one,
-`slots` being the scheduler's, which knightd reads once from knight.toml (sched.configured_slots). A batch counts so
-while it starts up, before the scheduler holds its calls, and then while the scheduler runs one of its calls or would
-start one were a slot free (`_competing`, which asks decide() of the scheduler's snapshot). A batch whose calls all
-wait on their target's slot, on their submission's workers or on a hold, or that is parked beside a pausing batch,
-counts toward no class, so it keeps no submission out of a class's room it cannot use; while one of an engagement
-waits so, a submission of another engagement in its class is taken up before that engagement's next one. Each
-engagement has at most `slots` times the four classes batches under way at once, whatever they wait on, held or not,
-and so have all the engagements together, so a long queue of small submissions, one on a single busy target included,
-never has a batch, with its threads, under way for every one of them, however many engagements share the queue. The
-engagements take that bound in turn: of the submissions that may be taken up, the pump takes one of the engagement
-whose last submission it took up longest ago, an engagement it has not taken up first, and the oldest of that
-engagement, so an engagement whose batches fill the bound keeps another engagement's submission waiting only until one
-of them ends, and then the other engagement goes first. An engagement's batches waiting on a busy target keep its own
-next submission, of any class, waiting until one of them ends, even while slots are free. A submission's class is the
-best class among its queued rows when it is taken up, and once the scheduler holds its calls, the best class among
-those it has not yet answered, so a batch whose better calls are answered keeps no better submission out of its
-class's room, and P3 and P4 still share the slots (decide.py). A batch of a held engagement counts in no class, since
-it runs no call until continue, so a pause never keeps another engagement's submission out of a class's room. It
-still counts toward the bound across engagements, since it holds its threads while it waits, so while the batches of
-held engagements fill that bound, another engagement's submission waits until one of them ends, after continue or a
-halt. The room of a class is read as each submission is taken up: once continue lets a held engagement go, or a batch
-that waited on its target may take a slot again, more than `slots` batches of a class may count in it until enough
-of them end, while the scheduler's slots still bound the calls. A submission a class's room keeps waiting is taken up
-on the pump's first poll after a batch of its class ends, stops competing or moves to a worse class, one its
-engagement's cap keeps waiting on the first poll after a batch of that engagement ends, and one the bound across
-engagements keeps waiting on a poll after a batch of any engagement ends, in its engagement's turn. When the process
-can start no thread for a batch (thread.start() raises RuntimeError
-at its thread limit), run/knightd.log names the submission, which stays queued, and the pump goes on and takes it up
-again on a later poll.
+The pump takes up a submission only while fewer than `slots` batches of its class hold a slot or may take one, `slots`
+being the scheduler's, which knightd reads once from knight.toml (sched.configured_slots). A batch counts so while it
+starts up, before the scheduler holds its calls, and then while the scheduler runs one of its calls or would start one
+were a slot free (`_competing`, which asks decide() of the scheduler's snapshot). A batch whose calls all wait on their
+target's slot, on their submission's workers or on a hold, or that is parked beside a pausing batch, counts toward no
+class, so it keeps no submission out of a class's room it cannot use; while one of an engagement waits so, a submission
+of another engagement in its class is taken up before that engagement's next one. All the engagements together have at
+most `slots` times the four classes batches under way at once, whatever they wait on, held or not, so a long queue of
+small submissions, one on a single busy target included, never has a batch, with its threads, under way for every one of
+them, however many engagements share the queue. Each engagement has at most `slots` fewer than that, `slots` times
+three, so the batches of one engagement alone never fill the bound, whatever they wait on: another engagement's
+submission always has room. The engagements take the bound in turn: of the submissions that may be taken up, the pump
+takes one of the engagement whose last submission it took up longest ago, an engagement it has not taken up first, and
+the oldest of that engagement, so while the batches of several engagements fill the bound, another engagement's
+submission waits only until one of them ends, and then goes first. An engagement's batches at its cap keep its own next
+submission, of any class, waiting until one of them ends, even while slots are free. A submission's class is the best
+class among its queued rows when it is taken up, and once the scheduler holds its calls, the best class among those it
+has not yet answered, so a batch whose better calls are answered keeps no better submission out of its class's room, and
+P3 and P4 still share the slots (decide.py). A batch of a held engagement counts in no class, since it runs no call
+until continue, so a pause never keeps another engagement's submission out of a class's room. It still counts toward the
+bound across engagements, since it holds its threads while it waits. One held engagement never fills that bound, as its
+cap is `slots` below it, so the batches of one held engagement, one an injection pause a target's output brought about
+holds included, leave room in it for another engagement's submission; while the batches of two or more held engagements
+fill it, another engagement's submission waits until one of them ends, after continue or a halt. The room of a class is
+read as each submission is taken up: once continue lets a held engagement go, or a batch that waited on its target may
+take a slot again, more than `slots` batches of a class may count in it until enough of them end, while the scheduler's
+slots still bound the calls. A submission a class's room keeps waiting is taken up on the pump's first poll after a
+batch of its class ends, stops competing or moves to a worse class, one its engagement's cap keeps waiting on the first
+poll after a batch of that engagement ends, and one the bound across engagements keeps waiting on a poll after a batch
+of any engagement ends, in its engagement's turn. When the process can start no thread for a batch (thread.start()
+raises RuntimeError at its thread limit), run/knightd.log names the submission, which stays queued, and the pump goes on
+and takes it up again on a later poll.
 
 Every new row is admitted waiting
 `behind_submission` (queuestore.BEHIND_SUBMISSION); the pump clears that on a submission's rows as its thread hands
@@ -311,9 +313,10 @@ class Pump:
 
     @property
     def slots(self) -> int:
-        """How many batches of one class may hold a slot or may take one as a submission is taken up, and a quarter of
-        the bound on the batches under way, across all engagements and of each one: the scheduler's slots, which
-        knightd reads once from knight.toml (sched.configured_slots) and builds the scheduler with, before the pump."""
+        """How many batches of one class may hold a slot or may take one as a submission is taken up, a quarter of the
+        bound on the batches under way across all engagements and a third of each engagement's cap: the scheduler's
+        slots, which knightd reads once from knight.toml (sched.configured_slots) and builds the scheduler with, before
+        the pump."""
         return self.sched.slots
 
     @property
@@ -466,9 +469,10 @@ class Pump:
         until the scheduler holds its calls, then in the best class among those it has left.
 
         Beside that, no submission is taken up while `slots` times the number of classes batches are under way across
-        all engagements, or of its own engagement, whatever they wait on, held or not, so that many is the most ever
-        under way. Batches of one engagement waiting on a busy target keep their own engagement's next submission, of
-        any class, waiting until one of them ends, even while slots are free. The engagements take turns: of the
+        all engagements, or `slots` fewer of its own engagement, whatever they wait on, held or not, so the bound is
+        the most ever under way and one engagement's batches, held ones included, never fill it alone. Batches of one
+        engagement at its cap keep their own engagement's next submission, of any class, waiting until one of them
+        ends, even while slots are free. The engagements take turns: of the
         submissions that may be taken up, a look takes one of the engagement taken up longest ago, one never taken up
         (`_turns`) first, and the oldest of that engagement, so none waits for another's queue to drain. One whose
         engagement has a batch of its class waiting so still goes after every other engagement's, as above."""
@@ -508,9 +512,11 @@ class Pump:
         for engagement in [e for e in self._turns if e not in present]:
             del self._turns[engagement]
         # Each batch holds threads of its own, so a long queue waiting on one target never starts one per row, from
-        # one engagement or from many.
-        cap = self.slots * len(queuestore.PRIORITY_CLASSES)
-        if sum(under_way.values()) >= cap or all(busy[klass] >= self.slots for klass in queuestore.PRIORITY_CLASSES):
+        # one engagement or from many. One engagement's cap is the slots below the bound, so its batches alone, held
+        # or waiting on a busy target, never fill it, and another engagement always has room.
+        bound = self.slots * len(queuestore.PRIORITY_CLASSES)
+        cap = bound - self.slots
+        if sum(under_way.values()) >= bound or all(busy[klass] >= self.slots for klass in queuestore.PRIORITY_CLASSES):
             # The bound across engagements is reached, or every class is full, so a look reads no submission and no
             # class.
             return None

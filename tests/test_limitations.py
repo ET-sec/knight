@@ -1144,7 +1144,9 @@ def test_limitations_says_the_pump_bounds_its_batches_and_status_names_a_stopped
     cap keeps waiting is taken up once a batch of its engagement of any class ends. No page or docstring states a
     bound by class as one held at every moment. The same bound holds across engagements, taken
     in turn, held batches counting toward it, and no page or docstring says any longer that the cap is each
-    engagement's own or that another engagement's submission never waits for it."""
+    engagement's own or that another engagement's submission never waits for it. Each
+    engagement's cap is three times the slots, below the bound, so one held engagement never fills it, and the
+    pages say a pause holds its own engagement only but for the wait while two or more held engagements fill it."""
     from knight import observe
 
     text = (ROOT / "LIMITATIONS.md").read_text()
@@ -1155,14 +1157,20 @@ def test_limitations_says_the_pump_bounds_its_batches_and_status_names_a_stopped
                    "in the best class among those not yet answered",
                    "on their submission's `--workers` or on a hold, or that waits beside a batch of its engagement whose "
                    "run is pausing, counts in no class, so it keeps no submission out of a class's room it cannot use",
-                   "Each engagement has at most four times `[scheduler] slots` batches under way at once, whatever they "
-                   "wait on, held or not, and so have all the engagements together",
+                   "All the engagements together have at most four times `[scheduler] slots` batches under way at once, "
+                   "whatever they wait on, held or not",
+                   "Each engagement has at most three times `[scheduler] slots` of them, so the batches of one "
+                   "engagement alone never fill that bound, whatever they wait on",
                    "While an engagement has that many batches under way and all of them wait, its next submission of "
                    "any class waits until one of them ends, even while slots are free",
-                   "The engagements take that bound in turn",
-                   "another engagement's submission waits only until one of them ends, and then goes first",
+                   "The engagements take the bound in turn",
+                   "so while the batches of several engagements fill the bound, another engagement's submission waits "
+                   "only until one of them ends, and then goes first",
                    "A batch of a held engagement counts in no class",
                    "It still counts toward the bound across engagements, since it holds its threads while it waits",
+                   "The batches of one held engagement never fill that bound, so a hold of one engagement, an "
+                   "injection pause a target's output brought about included, leaves room for another engagement's "
+                   "submission; while the batches of two or more held engagements fill it",
                    "The room of a class is read as each submission is taken up, so once the hold lifts, or once a batch "
                    "that waited on its target may take a slot again, more batches of a class than its slots may count "
                    "in it until enough of them end",
@@ -1177,7 +1185,9 @@ def test_limitations_says_the_pump_bounds_its_batches_and_status_names_a_stopped
     for stale in ("batches of engagements not held are under way at once", "keeps no other submission out of a slot",
                   "runs at most `[scheduler] slots` batches of each class at once", "counts toward no bound",
                   "That cap is each engagement's own", "another engagement's submission never waits for them",
-                  "so a pause never keeps another engagement's submission waiting"):
+                  "so a pause never keeps another engagement's submission waiting",
+                  "and so have all the engagements together", "while one engagement's batches fill the bound",
+                  "so while the batches of held engagements fill that bound"):
         assert stale not in text, stale
     # The intro gives the same bound, by class, as the scheduler's section.
     intro = next(p for p in today.split("\n\n") if p.startswith("`knight run --detach` hands a calls file"))
@@ -1199,35 +1209,48 @@ def test_limitations_says_the_pump_bounds_its_batches_and_status_names_a_stopped
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, "Submissions run side by side within the scheduler's slots")
     for phrase in ("It takes one up only while fewer than `[scheduler] slots` batches of its class hold a slot or may "
-                   "take one, and while fewer than four times that many batches are under way across all engagements "
-                   "and of its own engagement, whatever they wait on, held or not",
+                   "take one, while fewer than four times that many batches are under way across all engagements, and "
+                   "while fewer than three times that many are under way of its own engagement, whatever they wait "
+                   "on, held or not",
+                   "An engagement whose batches at its cap all wait",
+                   "the batches of one engagement never fill it alone",
                    "keeps its own next submission, of any class, waiting until one of them ends, even while slots are "
                    "free",
                    "The engagements take the bound in turn",
-                   "the batches of a held engagement count toward the bound",
+                   "the batches of held engagements count toward the bound, so while those of two or more held "
+                   "engagements fill it",
+                   "A pause, a halt, a close or an injection pause holds its own engagement only, and the other "
+                   "engagements' calls go on, but for that wait while the batches of two or more held engagements "
+                   "fill the bound",
                    "Once a hold lifts, or once a batch that waited on its target may take a slot again, more batches of "
                    "a class than its slots may count in it until enough of them end"):
         assert phrase in effect, phrase
     assert "at most four times that many whatever they wait on" not in effect
     assert "grow with their number" not in effect and "never waits for them" not in effect
+    assert "An engagement whose batches at that bound all wait" not in effect
     gap, effect, closed = _row_with(rows, "The in-flight record and status are the operator's own view")
     assert "the pump's record of a stop, `run/pump.json`" in effect and "only mislead `knight status`" in effect
     knightd = " ".join((ROOT / "src" / "knight" / "knightd.py").read_text().split())
-    assert ("each while fewer than `slots` batches of its class hold a slot or may take one and fewer than four times "
-            "that many are under way, of its engagement and across all engagements") in knightd
+    assert ("each while fewer than `slots` batches of its class hold a slot or may take one, fewer than four times "
+            "that many are under way across all engagements and fewer than three times that many of its engagement"
+            ) in knightd
     assert "the engagements in turn" in knightd
     assert "takes up every admitted submission" not in knightd
     pumped = " ".join((ROOT / "src" / "knight" / "pump.py").read_text().split())
-    for phrase in ("Each engagement has at most `slots` times the four classes batches under way at once, whatever "
-                   "they wait on, held or not, and so have all the engagements together",
-                   "The engagements take that bound in turn",
+    for phrase in ("All the engagements together have at most `slots` times the four classes batches under way at "
+                   "once, whatever they wait on, held or not",
+                   "Each engagement has at most `slots` fewer than that, `slots` times three, so the batches of one "
+                   "engagement alone never fill the bound",
+                   "The engagements take the bound in turn",
                    "It still counts toward the bound across engagements, since it holds its threads while it waits",
+                   "One held engagement never fills that bound, as its cap is `slots` below it",
                    "more than `slots` batches of a class may count in it until enough of them end"):
         assert phrase in pumped, phrase
     for stale in ("batches of engagements not held run at once", "batches of a worse class never keep",
                   "batches of engagements not held are under way at once", "That cap is each engagement's own",
                   "never keep another engagement's submission waiting",
-                  "so a pause never keeps another engagement's submission waiting"):
+                  "so a pause never keeps another engagement's submission waiting",
+                  "and so have all the engagements together", "so while the batches of held engagements fill that bound"):
         assert stale not in pumped, stale
 
 
