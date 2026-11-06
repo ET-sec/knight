@@ -1,8 +1,10 @@
 """tests/shardcount.py: each unit test shard counts the tests it ran and times each module, for CI alone.
 
 The policy job fails when the shards between them ran fewer tests than the floor (GA-314), so the count has to be
-the tests whose body ran, each once: passed, failed, xfailed and xpassed, whether pytest-xdist spreads the tests over
-workers or not. A skipped test runs no body, so a conftest.py or a marker that skips tests cannot keep the count up.
+the tests that passed, each once, whether pytest-xdist spreads the tests over workers or not; the failed, xfailed and
+xpassed tests are published beside it and never counted. A skipped test passes nothing, so a conftest.py or a marker
+that skips tests cannot keep the count up, and scripts/check_repo.py refuses an xfail that its allow-list does not
+name.
 Under xdist only the controller sees every worker's reports, so only it writes. No test or worker finds GITHUB_OUTPUT
 or the runner's other file commands in its environment, so none writes a count of its own by accident; a test that
 sets out to find the file is left to review, and scripts/check_repo.py refuses the hooks that could rewrite a test's
@@ -154,10 +156,14 @@ def test_writes_a_count_of_its_own():
 # module's pytestmark, by an autouse fixture and by a module skipped whole; 1 failed; 2 xfailed, one of them never run;
 # 1 xpassed and 1 error.
 SUMMARY = {"passed": 8, "skipped": 6, "failed": 1, "xfailed": 2, "xpassed": 1, "error": 1}
-# The count is the tests whose body ran: passed, failed, the xfailed one that ran, and xpassed. A skip, however it is
-# made, and an xfail with run=False run no body, so a conftest.py that skips every test cannot keep the count up; a
-# test whose setup errors never ran, and the error fails the shard anyway.
-COUNT = 8 + 1 + 1 + 1
+# The count is the tests that passed, and only those (finding M3 of the 2026-11-06 review): an xfailed test, which
+# can never fail, and an xpassed one are published beside it and never in it, as is a test that failed or errored. A
+# skip, however it is made, passes nothing, so a conftest.py that skips every test cannot keep the count up.
+COUNT = 8
+# What the shard publishes beside the count: the failed test and the one whose setup errored, the xfailed test that
+# ran and the one with run=False, and the xpassed test.
+PUBLISHED = f"collected={COUNT}\nfailed=2\nxfailed=2\nxpassed=1\n"
+NONE_OTHER = "failed=0\nxfailed=0\nxpassed=0\n"
 MODULES = ("test_mixed.py", "test_slow.py", "test_skipped_module.py", "test_skipped_by_pytestmark.py",
            "test_skipped_by_autouse.py")
 
@@ -207,21 +213,27 @@ def _summary(stdout: str) -> dict[str, int]:
 
 @pytest.mark.parametrize("workers", [["-n", "2"], ["-n", "2", "--dist", "worksteal", "--durations=30"], ["-n", "0"], []],
                          ids=["xdist-2", "xdist-2-worksteal", "xdist-0", "no-xdist"])
-def test_the_count_is_every_test_whose_body_ran_once(tree, workers):
+def test_the_count_is_every_test_that_passed_once(tree, workers):
+    # Failed before: `1 passed, 1 xfailed`, exit 0, and the count said 2. An xfailed or xpassed
+    # test is published apart and never counted, so a test marked xfail cannot hold the floor up.
     proc, written = _pytest(tree, *workers, switch=True)
     assert proc.returncode == 1, proc.stdout + proc.stderr  # test_fails fails
     assert _summary(proc.stdout) == SUMMARY, proc.stdout
-    # One line from the controller alone: a worker writing its own share would add a line of its own.
-    assert written == f"collected={COUNT}\n"
-    assert f"{shardcount.PREFIX} collected {COUNT}" in proc.stdout.splitlines()
+    # One block from the controller alone: a worker writing its own share would add lines of its own.
+    assert written == PUBLISHED
+    lines = proc.stdout.splitlines()
+    assert f"{shardcount.PREFIX} collected {COUNT}" in lines
+    for what, n in (("failed", 2), ("xfailed", 2), ("xpassed", 1)):
+        assert f"{shardcount.PREFIX} {what} {n}" in lines, proc.stdout
 
 
 def test_each_module_is_timed_in_one_block_ci_logs_keep(tree):
     proc, _ = _pytest(tree, "-n", "2", switch=True)
     lines = [line for line in proc.stdout.splitlines() if line.startswith(shardcount.PREFIX + " ")]
-    assert lines[0] == f"{shardcount.PREFIX} collected {COUNT}"
+    assert lines[:4] == [f"{shardcount.PREFIX} collected {COUNT}", f"{shardcount.PREFIX} failed 2",
+                         f"{shardcount.PREFIX} xfailed 2", f"{shardcount.PREFIX} xpassed 1"]
     seconds = {}
-    for line in lines[1:]:
+    for line in lines[4:]:
         prefix, what, value, module = line.split(" ")
         assert (prefix, what) == (shardcount.PREFIX, "seconds"), line
         seconds[module] = float(value)
@@ -272,7 +284,7 @@ def test_a_conftest_that_skips_every_test_counts_none(tree):
     proc, written = _pytest(tree, "-n", "2", switch=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert set(_summary(proc.stdout)) == {"skipped"}, proc.stdout
-    assert written == "collected=0\n"
+    assert written == "collected=0\n" + NONE_OTHER
 
 
 @pytest.mark.parametrize("workers", [["-n", "2"], []], ids=["xdist-2", "no-xdist"])
@@ -281,8 +293,8 @@ def test_no_test_can_add_a_count_of_its_own(tree, workers):
     proc, written = _pytest(tree, *workers, switch=True, modules=("test_tamper.py",))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _summary(proc.stdout) == {"passed": 1}, proc.stdout
-    # The test ran in a worker, or in the controller itself, and saw no GITHUB_OUTPUT: the one line is the count.
-    assert written == "collected=1\n"
+    # The test ran in a worker, or in the controller itself, and saw no GITHUB_OUTPUT: the one block is the counter's.
+    assert written == "collected=1\n" + NONE_OTHER
 
 
 def test_without_the_switch_github_output_is_left_alone(tree):
@@ -396,5 +408,155 @@ def test_a_test_reported_twice_is_counted_once():
     for _ in range(2):
         counter.pytest_runtest_logreport(pytest.TestReport(
             "test_x.py::test_rerun", ("test_x.py", 0, "test_rerun"), {}, "passed", None, "call", duration=0.1))
-    assert counter.ran == {"test_x.py::test_rerun"}
+    assert counter.passed == {"test_x.py::test_rerun"}
     assert counter.seconds == {"test_x.py": pytest.approx(0.2)}
+
+
+def _report(name: str, outcome: str, when: str, **extra) -> pytest.TestReport:
+    return pytest.TestReport(f"test_x.py::{name}", ("test_x.py", 0, name), {}, outcome, None, when, duration=0.0,
+                             **extra)
+
+
+def test_a_test_whose_teardown_fails_is_published_as_failed_and_left_out_of_the_count():
+    counter = shardcount.Counter(None)
+    counter.pytest_runtest_logreport(_report("test_t", "passed", "call"))
+    counter.pytest_runtest_logreport(_report("test_t", "failed", "teardown"))
+    assert counter.counts() == {"collected": 0, "failed": 1, "xfailed": 0, "xpassed": 0}
+
+
+def test_an_xfail_is_published_apart_and_never_counted():
+    # An xfail whose body ran and failed, one never run, and one that passed: none is a test that passed.
+    counter = shardcount.Counter(None)
+    counter.pytest_runtest_logreport(_report("test_ran", "skipped", "call", wasxfail="known"))
+    counter.pytest_runtest_logreport(_report("test_never", "skipped", "setup", wasxfail="never run"))
+    counter.pytest_runtest_logreport(_report("test_xpass", "passed", "call", wasxfail="known"))
+    assert counter.counts() == {"collected": 0, "failed": 0, "xfailed": 2, "xpassed": 1}
+
+
+XPASSES = """\
+import pytest
+
+
+@pytest.mark.xfail(reason="known")
+def test_xpasses():
+    pass
+"""
+
+
+def test_under_the_repositorys_pytest_options_an_xfail_that_passes_fails_the_shard(tree):
+    # xfail_strict in pyproject.toml: an xfail test whose body passes is a failure, so a mark left on a test that was
+    # fixed, or put on one that never fails, cannot sit in a shard unseen.
+    shutil.copy2(REPO / "pyproject.toml", tree / "pyproject.toml")
+    (tree / "test_xpasses.py").write_text(XPASSES)
+    proc, written = _pytest(tree, switch=True, modules=("test_xpasses.py",))
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert _summary(proc.stdout) == {"failed": 1}, proc.stdout
+    assert written == "collected=0\nfailed=1\nxfailed=0\nxpassed=0\n"
+
+
+# Every way the suite can mark a test xfail, each refused at its line unless scripts/xfail-allowed.toml names the test
+# with a reason (failed before: an `add_marker(pytest.mark.xfail(...))` in conftest.py's
+# pytest_collection_modifyitems turns every failure into an xfail, pytest exits 0, and the floor still holds).
+XFAILS = {
+    "tests/conftest.py": "import pytest\n\n\ndef pytest_collection_modifyitems(config, items):\n"
+                         "    for i in items:\n        i.add_marker(pytest.mark.xfail(reason=\"flaky\"))\n",
+    "tests/test_marked.py": "import pytest\n\n\n" "@pytest.mark.xfail(reason=\"flaky\")\ndef test_guard():\n"
+                            "    assert False\n",
+    "tests/test_called.py": "import pytest\n\n\ndef test_later():\n    pytest.xfail(\"later\")\n",
+    "tests/test_imported.py": "from pytest import xfail\n\n\ndef test_imported():\n    xfail(\"later\")\n",
+    "tests/test_by_name.py": "def test_by_name(request):\n    request.node.add_marker(\"xfail\")\n",
+    "tests/test_getattr.py": "import pytest\n\nmark = getattr(pytest.mark, \"xfail\")\n",
+    "tests/test_param.py": "import pytest\n\n\n" "@pytest.mark.parametrize(\"n\", [pytest.param(1, marks=pytest.mark.xfail)])"
+                           "\ndef test_param(n):\n    pass\n",
+    "tests/test_module.py": "import pytest\n\npytestmark = pytest.mark.xfail(reason=\"all of it\")\n",
+    "tests/test_class.py": "import pytest\n\n\nclass TestGroup:\n    @pytest.mark.xfail(reason=\"x\")\n"
+                           "    def test_member(self):\n        pass\n",
+    "tests/test_raised.py": "from _pytest.outcomes import XFailed\n\n\ndef test_raised():\n    raise XFailed(\"x\")\n",
+    "scripts/plugin.py": "import pytest\n\n\ndef pytest_itemcollected(item):\n"
+                         "    item.add_marker(pytest.mark.xfail(reason=\"x\"))\n",
+}
+XFAILS_REFUSED = ["scripts/plugin.py:5", "tests/conftest.py:6", "tests/test_by_name.py:2", "tests/test_called.py:5",
+                  "tests/test_class.py:5", "tests/test_getattr.py:3", "tests/test_imported.py:1",
+                  "tests/test_imported.py:5", "tests/test_marked.py:4", "tests/test_module.py:3",
+                  "tests/test_param.py:4", "tests/test_raised.py:1", "tests/test_raised.py:5"]
+NOT_AN_XFAIL = {
+    # Test code held in a string, as the tests above write their trees, a docstring, and the counter's own reading.
+    "tests/test_strings.py": "'''Says pytest.xfail( and pytest.mark.xfail in prose.'''\n\n"
+                             "TREE = \"@pytest.mark.xfail(reason='x')\\ndef test_x():\\n    pass\\n\"\n\n\n"
+                             "def test_reads(report):\n    return hasattr(report, \"wasxfail\")\n",
+    # Named in the allow-list with a reason.
+    "tests/test_allowed.py": "import pytest\n\n\n" "@pytest.mark.xfail(reason=\"upstream bug\", strict=True)\n"
+                             "def test_known():\n    assert False\n",
+}
+ALLOWED = '[[xfail]]\nuse = "tests/test_allowed.py::test_known"\nreason = "an upstream bug, until it is fixed"\n'
+
+
+def _xfail_tree(root: Path, files: dict[str, str], allowed: str | None = ALLOWED) -> None:
+    gitrepo.init(root)
+    if allowed is not None:
+        files = {**files, "scripts/xfail-allowed.toml": allowed}
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    gitrepo.stage(root, *files)
+
+
+def test_an_xfail_mark_or_call_no_allow_list_entry_names_is_refused(tmp_path, monkeypatch):
+    check_repo = _check_repo()
+    monkeypatch.setattr(check_repo, "ROOT", tmp_path)
+    _xfail_tree(tmp_path, {**XFAILS, **NOT_AN_XFAIL})
+    (tmp_path / "tests" / "test_untracked.py").write_text("import pytest\n\n\n" "@pytest.mark.xfail\ndef test_u():\n    pass\n")
+    errors: list[str] = []
+    check_repo.check_xfail_marks(errors)
+    assert sorted(error.split(": ", 1)[0] for error in errors) == XFAILS_REFUSED, errors
+    assert all("scripts/xfail-allowed.toml" in error for error in errors), errors
+    assert "tests/test_marked.py:4: uses pytest.mark.xfail in tests/test_marked.py::test_guard," in "\n".join(errors)
+    assert "in tests/test_class.py::TestGroup::test_member," in "\n".join(errors)
+    assert "in tests/test_module.py," in "\n".join(errors)
+
+
+@pytest.mark.parametrize(("allowed", "problem"), [
+    (None, "scripts/xfail-allowed.toml: missing or not tracked"),
+    ("[[xfail]\n", "scripts/xfail-allowed.toml: not TOML"),
+    ('[[xfail]]\nuse = "tests/test_allowed.py::test_known"\nreason = ""\n', "needs a reason"),
+    ('[[xfail]]\nuse = "tests/test_allowed.py::test_known"\n', "needs a reason"),
+    ('[[xfail]]\nuse = "tests/test_allowed.py::test_known"\nreason = "x"\nstrict = false\n', "holds only use and reason"),
+    ('[[xfail]]\nuse = "tests/test_allowed.py::test_known"\nreason = "x"\n'
+     '[[xfail]]\nuse = "tests/test_gone.py::test_gone"\nreason = "x"\n', "tests/test_gone.py::test_gone, which no"),
+    ('xfail = "tests/test_allowed.py::test_known"\n', "a list of [[xfail]] tables"),
+    ('other = 1\n[[xfail]]\nuse = "tests/test_allowed.py::test_known"\nreason = "x"\n', "a list of [[xfail]] tables"),
+], ids=["missing", "not-toml", "empty-reason", "no-reason", "extra-key", "stale-entry", "not-a-list", "extra-table"])
+def test_the_allow_list_names_each_xfail_with_a_reason_and_nothing_else(tmp_path, monkeypatch, allowed, problem):
+    check_repo = _check_repo()
+    monkeypatch.setattr(check_repo, "ROOT", tmp_path)
+    _xfail_tree(tmp_path, NOT_AN_XFAIL, allowed)
+    errors: list[str] = []
+    check_repo.check_xfail_marks(errors)
+    assert any(problem in error for error in errors), errors
+
+
+def test_an_allow_list_entry_with_a_reason_lets_its_one_test_alone(tmp_path, monkeypatch):
+    check_repo = _check_repo()
+    monkeypatch.setattr(check_repo, "ROOT", tmp_path)
+    _xfail_tree(tmp_path, NOT_AN_XFAIL)
+    errors: list[str] = []
+    check_repo.check_xfail_marks(errors)
+    assert errors == []
+
+
+def test_the_repository_marks_no_test_xfail_the_allow_list_does_not_name():
+    errors: list[str] = []
+    _check_repo().check_xfail_marks(errors)
+    assert errors == []
+
+
+def test_check_repo_runs_the_xfail_check(tmp_path, monkeypatch, capsys):
+    check_repo = _check_repo()
+    for name in [n for n in vars(check_repo) if n.startswith("check_") and n != "check_xfail_marks"]:
+        monkeypatch.setattr(check_repo, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(check_repo, "ROOT", tmp_path)
+    _xfail_tree(tmp_path, {"tests/test_marked.py": XFAILS["tests/test_marked.py"]}, "xfail = []\n")
+    assert check_repo.run(argparse.Namespace(record_renders=False, strict_freshness=False)) == 1
+    out = capsys.readouterr().out
+    assert any(line.startswith("error: tests/test_marked.py:4: uses pytest.mark.xfail") for line in out.splitlines()), out
+    assert "1 errors, 0 warnings" in out

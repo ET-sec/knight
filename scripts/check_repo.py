@@ -1087,9 +1087,9 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
 SHARD_RUN = ("python", "-m", "pytest", "-q", "-n", "auto", "--dist", "worksteal", "--durations=30")
 # A shard's module list is read by the shell, so each name is a plain path: no quote, separator or expansion.
 SHARD_MODULE = re.compile(r"tests/[A-Za-z0-9_/]+\.py")
-# Each shard publishes the count of tests it ran as its `collected` output, which its pytest step (id `pytest`) writes
-# to GITHUB_OUTPUT when KNIGHT_SHARD_COUNT is 1 (tests/shardcount.py); the policy job fails when the shards between
-# them ran fewer than the floor (scripts/facts.py gate_step, GA-314).
+# Each shard publishes the count of tests that passed as its `collected` output, which its pytest step (id `pytest`)
+# writes to GITHUB_OUTPUT when KNIGHT_SHARD_COUNT is 1 (tests/shardcount.py); the policy job fails when the shards
+# between them passed fewer than the floor (scripts/facts.py gate_step, GA-314).
 SHARD_STEP_ID = "pytest"
 # Until the debut each shard skips on a pull request through this one `if`, fixed in value (owner, 2026-11-05, the
 # Actions minutes trim); the policy job's gate step passes a pull request only when every shard was skipped
@@ -1556,7 +1556,109 @@ def check_test_hooks(errors: list[str], tree: facts.Tree | None = None) -> None:
                               " as one that passed (scripts/check_repo.py REPORT_HOOKS, GA-314)")
 
 
-SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+# The tests that may be xfail, each with the reason, as [[xfail]] tables of a use (the test's node id) and a reason.
+XFAIL_ALLOWED = "scripts/xfail-allowed.toml"
+# The names that mark a test xfail: pytest.mark.xfail, pytest.xfail and the exception pytest.xfail raises.
+XFAIL_NAMES = frozenset({"xfail", "XFailed"})
+XFAIL_KEYS = frozenset({"use", "reason"})
+XFAIL_TABLE = "xfail"
+
+
+def _xfail_uses(module: ast.Module, path: str) -> list[tuple[int, str, str]]:
+    """Each line of `module` that names an xfail, with what it names and where, as pytest writes a node id: `path`,
+    then each class and function around it, joined by `::`. The first name found on a line stands for the line."""
+    found: dict[int, tuple[str, str]] = {}
+
+    def visit(node: ast.AST, where: str) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            where = f"{where}::{node.name}"
+        what = None
+        if isinstance(node, ast.Attribute) and node.attr in XFAIL_NAMES:
+            what = ast.unparse(node)
+        elif isinstance(node, ast.Name) and node.id in XFAIL_NAMES:
+            what = node.id
+        elif isinstance(node, ast.alias) and node.name.rsplit(".", 1)[-1] in XFAIL_NAMES:
+            what = f"an import of {node.name}"
+        elif isinstance(node, ast.Call) and any(
+                isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value in XFAIL_NAMES
+                for arg in (*node.args, *(keyword.value for keyword in node.keywords))):
+            what = ast.unparse(node)[:80]
+        line = getattr(node, "lineno", None)
+        if what is not None and line is not None and line not in found:
+            found[line] = (what, where)
+        for child in ast.iter_child_nodes(node):
+            visit(child, where)
+
+    visit(module, path)
+    return sorted((line, what, where) for line, (what, where) in found.items())
+
+
+def _xfail_allowed(source: facts.Tree, names: tuple[str, ...], errors: list[str]) -> dict[str, str]:
+    """XFAIL_ALLOWED read as data: each use it names, with its reason."""
+    if XFAIL_ALLOWED not in names:
+        errors.append(f"{XFAIL_ALLOWED}: missing or not tracked; it names each test that may be xfail, with the reason")
+        return {}
+    try:
+        doc = tomllib.loads(source.read(XFAIL_ALLOWED))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        errors.append(f"{XFAIL_ALLOWED}: not TOML this check can read: {exc}")
+        return {}
+    entries = doc.get(XFAIL_TABLE)
+    if list(doc) != [XFAIL_TABLE] or not isinstance(entries, list):
+        errors.append(f"{XFAIL_ALLOWED}: holds one key, xfail, a list of [[xfail]] tables, each a use and a reason")
+        return {}
+    allowed: dict[str, str] = {}
+    for n, entry in enumerate(entries, 1):
+        at = f"{XFAIL_ALLOWED}: entry {n}"
+        if not isinstance(entry, dict) or not set(entry) <= XFAIL_KEYS:
+            errors.append(f"{at} holds only use and reason")
+            continue
+        use, reason = entry.get("use"), entry.get("reason")
+        if not isinstance(use, str) or not use:
+            errors.append(f"{at} needs a use: the test's node id, such as tests/test_x.py::test_y")
+        elif not isinstance(reason, str) or not reason.strip():
+            errors.append(f"{at} ({use}) needs a reason: why the test may stay xfail")
+        elif use in allowed:
+            errors.append(f"{at} names {use} a second time")
+        else:
+            allowed[use] = reason
+    return allowed
+
+
+def check_xfail_marks(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """No tracked Python file marks a test xfail unless XFAIL_ALLOWED names the test with a reason.
+
+    An xfail test passes its shard whatever its body does, and the shard's count (tests/shardcount.py) never takes it,
+    so `@pytest.mark.xfail` on a test whose guard was removed, or `add_marker(pytest.mark.xfail(...))` in a conftest.py
+    hook, would turn failures into a green run. Every tracked Python file is read, since a plugin module or a
+    conftest.py anywhere can add the mark. A use is an attribute or a name in XFAIL_NAMES, an import of one, or a call
+    given one as a string, as `add_marker("xfail")` and `getattr(pytest.mark, "xfail")` are; test code held in a string
+    or a docstring is no use. Each is keyed by the test it sits in, as pytest writes the node id
+    (tests/test_x.py::TestY::test_z), or by the path alone at module level, as `pytestmark` is. An entry that names no
+    use left is refused too, so the list says only what is true. A file Python cannot parse is left out, since pytest
+    cannot import it either.
+    """
+    source = tree or facts.Tree(ROOT)
+    names = source.names()
+    allowed = _xfail_allowed(source, names, errors)
+    used: set[str] = set()
+    for name in [n for n in names if n.endswith(".py")]:
+        try:
+            module = ast.parse(source.read(name), filename=str(source.path(name)))
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            continue
+        for line, what, where in _xfail_uses(module, name):
+            used.add(where)
+            if where not in allowed:
+                errors.append(f"{name}:{line}: uses {what} in {where}, which {XFAIL_ALLOWED} does not name; an xfail"
+                              " test passes its shard whatever it does and is never counted toward the floor"
+                              " (tests/shardcount.py), so the mark hides it. Fix the test, or name it there with the"
+                              " reason it may stay xfail")
+    for use in sorted(set(allowed) - used):
+        errors.append(f"{XFAIL_ALLOWED}: names {use}, which no tracked file marks xfail; remove the entry")
+
+
+SCOPES =(ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
 
 def _own_nodes(scope: ast.AST) -> Iterator[ast.AST]:
@@ -2349,6 +2451,7 @@ def run(args: argparse.Namespace) -> int:
     check_lab_list(errors)
     check_shards(errors)
     check_test_hooks(errors)
+    check_xfail_marks(errors)
     check_monkeypatch_undo(errors)
     check_stale_slices(errors)
     check_workflow_audit(errors)

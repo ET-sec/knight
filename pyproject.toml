@@ -51,3 +51,4 @@ follow_imports = "silent"   # imported modules give their types; their own error
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+xfail_strict = true

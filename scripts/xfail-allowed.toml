@@ -1,0 +1,11 @@
+# The tests that may be marked xfail, each with the reason (scripts/check_repo.py check_xfail_marks). An xfail test
+# passes its shard whatever its body does and is never counted toward the floor in scripts/ci-floor.toml, so
+# check_repo refuses pytest.mark.xfail, pytest.xfail and every other way of marking a test xfail unless an entry here
+# names the test. To add one, replace the empty list below with a table per test:
+#
+#   [[xfail]]
+#   use = "tests/test_x.py::test_y"   # the node id: the path, then each class and function, joined by ::
+#   reason = "why the test may fail and stay in the shard, and what lifts the mark"
+#
+# The list began empty on 2026-11-06: no test on main was marked xfail outside test code held in strings.
+xfail = []
