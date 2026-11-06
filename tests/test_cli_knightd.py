@@ -1540,7 +1540,7 @@ def test_a_watch_whose_reader_is_gone_ends_quietly_with_exit_0(capsys, monkeypat
 def test_status_text_passes_a_rank_and_a_state_read_from_queue_db_through_the_terminal_filter(signed, tmp_path,
                                                                                               capsys):
     """queue.db is a file on disk, so its rank and state columns may hold what Knight never wrote: a rank stored as
-    text, or a state outside queuestore.STATES once its CHECK is set aside. knight status prints both through the
+    text, or a state outside queuestore.STATES once its check constraint is set aside. knight status prints both through the
     terminal filter, so an escape byte in either never reaches the terminal."""
     import sqlite3
 
