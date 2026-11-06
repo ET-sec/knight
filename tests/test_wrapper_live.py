@@ -65,9 +65,9 @@ it starts, which shows only that it ran.
    probe never ran.
 
 Item 6 proves the kill(-1) the wrapper sends when it kills the tool (`signalEvery` in wrapper/supervise), and item 7
-the sweep after the tool exits. The run that shows item 7 fails with the sweep removed, its mutant proof, waits for
-slice 3.6 pull request 3b: it needs an edit under wrapper/, which moves nmap's and naabu's image tags and the
-exec_sha256 golden, and pull request 3b edits wrapper/ anyway (LIMITATIONS.md says so).
+the sweep after the tool exits. Item 7 was run against a wrapper with the sweep removed, on
+Docker Desktop under runc: it fails there, with the child's `survived` lines on the wrapper's stderr, and passes
+with the sweep in place.
 
 The tests run the probe under runc, the class its spec names (RUNTIME); each failure message names it, since a
 /proc refusal under another runtime can come from that runtime rather than from the wrapper.

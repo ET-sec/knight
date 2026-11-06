@@ -118,6 +118,19 @@ def test_the_heartbeat_interval_is_under_half_the_loss_window() -> None:
     assert 0 < wire.INTERVAL_SECONDS < wire.LOSS_WINDOW_SECONDS / 2
 
 
+def test_the_wrapper_readme_marks_the_heartbeat_interval_and_the_loss_window() -> None:
+    """wrapper/README.md gives the heartbeat interval and the
+    loss window as marked copies of their facts, so scripts/facts.py --check holds them to wire.py, and writes no
+    figure for either that the check cannot see."""
+    text = (REPO / "wrapper" / "README.md").read_text(encoding="utf-8")
+    interval, window = round(wire.INTERVAL_SECONDS), round(wire.LOSS_WINDOW_SECONDS)
+    assert f"heartbeat byte every {interval}<!--fact:heartbeat_interval_seconds--> second" in text
+    assert f"no heartbeat has come for {window}<!--fact:loss_window_seconds--> seconds" in text
+    assert "every second" not in text, "the README gives the heartbeat interval with no fact marker"
+    # Finding 12: the README spells out process identifier.
+    assert "process identifier" in text and not re.search(r"\bpid\b", text), "the README writes pid for process identifier"
+
+
 def test_the_go_constants_are_the_python_ones() -> None:
     go = _go_constants()
     assert go["HeartbeatIntervalMS"] == round(wire.INTERVAL_SECONDS * 1000)

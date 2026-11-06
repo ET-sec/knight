@@ -351,9 +351,19 @@ func TestHelperWrapper(t *testing.T) {
 	os.Exit(serve())
 }
 
+// toolSignals are the signals a tool may send the wrapper, its parent, that the Go runtime would end the wrapper for
+// with no final frame were it not to take them: SIGINT and SIGHUP end a Go program, and the rest crash it with a stack
+// dump when another process sends them. fatalOnLinux adds the one only linux defines.
+var toolSignals = append([]syscall.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2,
+	syscall.SIGABRT, syscall.SIGILL, syscall.SIGTRAP, syscall.SIGBUS, syscall.SIGFPE, syscall.SIGSEGV, syscall.SIGSYS}, fatalOnLinux...)
+
 func TestASignalFromTheToolLeavesTheWrapperToWriteItsFrames(t *testing.T) {
-	for _, sig := range []string{"INT", "HUP", "QUIT", "USR1", "USR2"} {
-		t.Run(sig, func(t *testing.T) {
+	for _, s := range toolSignals {
+		sig := strconv.Itoa(int(s))
+		t.Run("signal "+sig, func(t *testing.T) {
+			if readAsFault[s] {
+				t.Skipf("%v from kill reads as a fault on this system; the wrapper runs on linux", s)
+			}
 			head := header("/bin/sh", []string{"-c", "kill -" + sig + " $PPID; sleep 0.3; echo out"}, time.Now().Add(time.Minute), "out", 1024)
 			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperWrapper$")
 			cmd.Env = append(os.Environ(), helperEnv+"=1")
@@ -367,7 +377,7 @@ func TestASignalFromTheToolLeavesTheWrapperToWriteItsFrames(t *testing.T) {
 				return nil
 			})
 			if err != nil || runErr != nil || end.Status != 0 || len(got) != 1 || string(got[0].Data) != "out\n" {
-				t.Fatalf("SIG%s: wrapper %v, frames %v, status %d, members %v, stderr %q", sig, runErr, err, end.Status, got, errs.String())
+				t.Fatalf("%v: wrapper %v, frames %v, status %d, members %v, stderr %q", s, runErr, err, end.Status, got, errs.String())
 			}
 		})
 	}
@@ -380,7 +390,10 @@ func TestTheWindowAndTheSignalListsAreTheDocumentedOnes(t *testing.T) {
 	if !reflect.DeepEqual(forwarded, []os.Signal{syscall.SIGTERM}) {
 		t.Errorf("forwarded %v, want SIGTERM only", forwarded)
 	}
-	want := []os.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2}
+	var want []os.Signal
+	for _, s := range toolSignals {
+		want = append(want, s)
+	}
 	if !reflect.DeepEqual(absorbed, want) {
 		t.Errorf("absorbed %v, want %v", absorbed, want)
 	}

@@ -49,10 +49,16 @@ var window = control.LossWindowMS * time.Millisecond
 // forwarded are the signals passed on to the tool's process group, which make the run's cause "term".
 var forwarded = []os.Signal{syscall.SIGTERM}
 
-// absorbed are the signals the wrapper takes and drops. Left to the Go runtime, each one a tool sends its parent
-// would end the wrapper with exit 2 and no final frame, even as process 1. They are caught on a channel that is
-// drained, since an ignored signal would stay ignored in the tool after exec.
-var absorbed = []os.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2}
+// absorbed are the signals the wrapper takes and drops. Left to the Go runtime, SIGINT and SIGHUP from the tool
+// would end the wrapper, and SIGQUIT, SIGABRT, SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS and, on linux,
+// SIGSTKFLT (stackFault) would crash it with exit 2 and a stack dump; either way with no final frame, even as process
+// 1. SIGUSR1 and SIGUSR2 are dropped with them. With SIGTERM in forwarded, these cover every signal the runtime ends a
+// program for when another process sends it.
+// They are caught on a channel that is drained, since an ignored signal would stay ignored in the tool after exec.
+// Only a signal another process sent reaches the channel: a fault in the wrapper's own code still crashes it.
+var absorbed = append([]os.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2,
+	syscall.SIGABRT, syscall.SIGILL, syscall.SIGTRAP, syscall.SIGBUS, syscall.SIGFPE, syscall.SIGSEGV, syscall.SIGSYS},
+	stackFault...)
 
 func main() {
 	os.Exit(serve())

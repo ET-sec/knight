@@ -305,40 +305,39 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
     for phrase in ("`wrapper/`", "`exec_sha256`", "`tool_not_installed`", "`knight tools install`", "`knight tools scan`", "waivers"):
         assert phrase in effect, f"the reinstall row does not say {phrase!r}"
     assert closed.startswith("By design")
-    # The lab job shows a child the tool leaves behind is gone by the final frame, and
-    # the run that shows the test fails with the wrapper's sweep removed needs a wrapper/ edit, so it waits for 3b.
-    gap, effect, closed = _row_with(rows, "No run yet shows the in-image wrapper's sweep is what ends")
-    for phrase in ("process 1", "`killAndReapAll`", "a session of its own", "the final frame", "`wrapper/`", "`exec_sha256`"):
-        assert phrase in effect, f"the sweep row does not say {phrase!r}"
+    # The lab job shows a child the tool leaves behind is gone by the final frame.
+    # That test failed with the wrapper's sweep removed, so the row is closed, and
+    # the lab file names the test that holds the sweep.
+    assert not [row for row in rows if "in-image wrapper's sweep" in row[0]], "the sweep row is still a Known gap"
     lab_file = (ROOT / "tests" / "test_wrapper_live.py").read_text()
-    names = re.findall(r"`(test_\w+)`", effect)
-    assert names, "the sweep row names no lab test"
-    for name in names:
-        assert f"\ndef {name}(" in lab_file, f"the sweep row names {name}, which tests/test_wrapper_live.py does not define"
-    assert closed.startswith("Slice 3.6 pull request 3b")
+    assert "\ndef test_a_child_the_tool_leaves_behind_is_gone_by_the_final_frame(" in lab_file
+    assert "its mutant proof, waits for" not in lab_file, "the lab file still says the sweep's mutant proof waits"
 
 
-# The signals a tool can send the in-image wrapper that end it before its final frame.
+# The signals a tool can send the in-image wrapper that the Go runtime would crash it for.
 WRAPPER_FATAL_SIGNALS = ("SIGABRT", "SIGILL", "SIGTRAP", "SIGBUS", "SIGFPE", "SIGSEGV", "SIGSTKFLT", "SIGSYS")
+# Every signal the wrapper takes itself: SIGTERM, which it passes on, and the ones it takes and drops.
+WRAPPER_TAKEN_SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2", *WRAPPER_FATAL_SIGNALS)
 
 
-def test_limitations_names_the_signals_that_end_the_wrapper_before_its_final_frame() -> None:
-    """The wrapper forwards SIGTERM and drops five signals, and every other signal the
-    Go runtime treats as a crash still ends it with no final frame. The row names them until pull request 3b."""
-    gap, effect, closed = _row_with(_gap_rows(), "can end the in-image wrapper before its final frame")
-    for name in WRAPPER_FATAL_SIGNALS:
-        assert f"`{name}`" in effect, f"the wrapper signal row does not name {name}"
-    # What the row says the wrapper already takes is what wrapper/main.go takes, and none of the row's signals is
-    # among them, so the row goes stale, and this fails, once pull request 3b handles one in main.go.
+def test_the_in_image_wrapper_takes_every_signal_that_would_end_it_before_its_final_frame() -> None:
+    """Closed in slice 3.6 pull request 3b: the wrapper forwards SIGTERM and takes and
+    drops every other signal the Go runtime ends or crashes a program for when another process sends it, so no Known
+    gaps row says a signal from the tool ends it, and the user id row names each one the wrapper takes."""
+    rows = _gap_rows()
+    assert not [row for row in rows if "can end the in-image wrapper before its final frame" in row[0]], "the signal row is still a Known gap"
+    # What the row names is what wrapper/main.go and its linux file take, SIGSTKFLT being linux's alone.
     main = (ROOT / "wrapper" / "main.go").read_text()
-    taken = re.findall(r"syscall\.(SIG[A-Z0-9]+)", main.split("var forwarded", 1)[1].split("func main()", 1)[0])
-    assert sorted(taken) == ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM", "SIGUSR1", "SIGUSR2"], taken
-    for name in taken:
-        assert f"`{name}`" in effect, f"the wrapper signal row does not say the wrapper takes {name}"
-    assert not set(taken) & set(WRAPPER_FATAL_SIGNALS)
-    for phrase in ("`wrapper/main.go`", "process 1", "65534", "no final frame", "`tool_exit`"):
-        assert phrase in effect, f"the wrapper signal row does not say {phrase!r}"
-    assert closed.startswith("Slice 3.6 pull request 3b"), closed
+    lists = main.split("var forwarded", 1)[1].split("func main()", 1)[0]
+    linux = (ROOT / "wrapper" / "signals_linux.go").read_text()
+    taken = re.findall(r"syscall\.(SIG[A-Z0-9]+)", lists) + re.findall(r"syscall\.(SIG[A-Z0-9]+)", linux)
+    assert sorted(taken) == sorted(WRAPPER_TAKEN_SIGNALS), taken
+    assert "stackFault..." in lists, "absorbed does not take linux's SIGSTKFLT"
+    gap, effect, closed = _row_with(rows, "The in-image wrapper shares its tool's user id")
+    for name in WRAPPER_TAKEN_SIGNALS:
+        assert f"`{name}`" in effect, f"the user id row does not say the wrapper takes {name}"
+    for phrase in ("`forwarded` and `absorbed` in `wrapper/main.go`", "takes and drops", "before its final frame", "Go runtime"):
+        assert phrase in effect, f"the user id row does not say {phrase!r}"
 
 
 def test_decision_0039_notes_output_manifest_as_a_tool_failure() -> None:
