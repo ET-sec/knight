@@ -427,8 +427,71 @@ def _fed(feed: Feed, pipe: IO[bytes], ended: threading.Event) -> None:
             pass
 
 
+# The most one read of a handed stdout gives its consumer, the size of the buffer's own reads below.
+HAND_CHUNK = 65536
+
+
+class Handed:
+    """A process's stdout as bounded hands it to a consumer: reads of at most HAND_CHUNK bytes, and never more than
+    `limit` bytes in all.
+
+    `seen` counts every byte read from the pipe, handed or dropped, so a caller tells a stream over its cap from one at
+    it as it does from the buffer's length. Once the pipe gives a byte past `limit`, `cut` is called, as the buffer's
+    reader calls `over`, and the consumer reads the end of the stream; drain reads and drops whatever the consumer
+    left, so the process can finish.
+    """
+
+    def __init__(self, stream: Any, limit: int, cut: Callable[[], None]) -> None:
+        self._stream, self._limit, self._cut = stream, limit, cut
+        self.seen = 0
+        self._handed = 0
+        self._over = False
+
+    def _pull(self, n: int) -> bytes:
+        chunk: bytes = self._stream.read(n)
+        self.seen += len(chunk)
+        if self.seen > self._limit and not self._over:
+            self._over = True
+            self._cut()
+        return chunk
+
+    def read(self, n: int = -1) -> bytes:
+        if self._over:
+            return b""
+        room = self._limit - self._handed
+        if room <= 0:
+            # At the limit: one more byte from the pipe means the stream is over it, and the consumer reads its end.
+            self._pull(HAND_CHUNK)
+            return b""
+        chunk = self._pull(min(HAND_CHUNK if n is None or n < 0 else n, HAND_CHUNK, room))
+        if self._over:
+            return b""
+        self._handed += len(chunk)
+        return chunk
+
+    def drain(self) -> None:
+        """Read and drop the rest of the pipe, still counting it and still cutting at the limit."""
+        while self._pull(HAND_CHUNK):
+            pass
+
+
+# Reads a process's stdout as it arrives, in place of the buffer bounded keeps (bounded's `consume`).
+Consumer = Callable[[Handed], None]
+
+
+def hand(stream: Any, limit: int, cut: Callable[[], None], consume: Consumer) -> Handed:
+    """Hand `stream` to `consume` (Handed), then read and drop whatever it left; returns the Handed it read."""
+    handed = Handed(stream, limit, cut)
+    try:
+        consume(handed)
+    finally:
+        handed.drain()
+    return handed
+
+
 def bounded(
     cmd: list[str], timeout: float, limits: tuple[int, int], over: Callable[[Any], object], env: dict[str, str] | None, *, feed: Feed | None = None,
+    consume: Consumer | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run a docker command and keep at most limits[0] bytes of its stdout and limits[1] of its stderr.
 
@@ -441,6 +504,11 @@ def bounded(
     two readers until the process ends or is killed: a wrapped tool's control header and heartbeats (container.py).
     The feed never reads stdout or stderr, and a pipe the process closed never fails the call. With no feed the
     process gets no stdin pipe, as every docker command but a wrapped tool's.
+
+    With `consume`, stdout is handed to it as it arrives (hand), in reads of at most HAND_CHUNK bytes and at most
+    limits[0] bytes in all, from the thread that would have filled the buffer; the result's stdout is then empty. The
+    limit and `over` hold as they do for the buffer, whatever the consumer reads, and what it raises is raised here
+    once the process has ended. With no consumer stdout is kept as before.
     """
     if feed is None:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
@@ -450,17 +518,30 @@ def bounded(
     ended = threading.Event()
     feeder = None if feed is None else threading.Thread(target=_fed, args=(feed, proc.stdin, ended), daemon=True)
 
+    def cut() -> None:
+        if not killed.is_set():
+            killed.set()
+            over(proc)
+
     def read(stream: Any, limit: int, out: bytearray) -> None:
-        while chunk := stream.read(65536):
+        while chunk := stream.read(HAND_CHUNK):
             room = limit - len(out)
             if room > 0:
                 out.extend(chunk[:room])
-            if len(chunk) > room and not killed.is_set():
-                killed.set()
-                over(proc)
+            if len(chunk) > room:
+                cut()
+
+    raised: list[Exception] = []
+
+    def handed(stream: Any, limit: int, consumer: Consumer) -> None:
+        try:
+            hand(stream, limit, cut, consumer)
+        except Exception as exc:  # noqa: BLE001 - held on the reader's thread and raised by bounded once the process ended
+            raised.append(exc)
 
     out, err = bytearray(), bytearray()
-    readers = [threading.Thread(target=read, args=(proc.stdout, limits[0], out), daemon=True), threading.Thread(target=read, args=(proc.stderr, limits[1], err), daemon=True)]
+    stdout = threading.Thread(target=read, args=(proc.stdout, limits[0], out), daemon=True) if consume is None else threading.Thread(target=handed, args=(proc.stdout, limits[0], consume), daemon=True)
+    readers = [stdout, threading.Thread(target=read, args=(proc.stderr, limits[1], err), daemon=True)]
     for r in readers:
         r.start()
     if feeder is not None:
@@ -476,6 +557,8 @@ def bounded(
             feeder.join(FEED_JOIN_SECONDS)
     for r in readers:
         r.join()
+    if raised:
+        raise raised[0]
     return subprocess.CompletedProcess(cmd, code, bytes(out), bytes(err))
 
 

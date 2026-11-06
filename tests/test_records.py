@@ -1034,3 +1034,58 @@ def test_a_key_id_is_random_and_reads_without_opening_the_key(monkeypatch):
     assert records.tool_key_id(ENGAGEMENT, SOURCE) is None and not tool_key_file().exists()
     with pytest.raises(records.RecordError, match="has no API key stored"):
         records.remove_tool_key(ENGAGEMENT, SOURCE)
+# --- A framed member is sealed under a temporary name and linked once its call is done --
+# Each test below failed before its change: records.py had no stage_stream, so a member could only be stored whole
+# once the stream it came from had been read to its end.
+
+
+def test_a_member_linked_only_after_the_final_frame():
+    card = sealed.key(ENGAGEMENT)
+    folder = records.engagement_dir(ENGAGEMENT) / "evidence"
+    data = CANARY * 3000
+    digest = hashlib.sha256(data).hexdigest()
+    path = records.evidence_path(ENGAGEMENT, card.name_key, digest)
+    staged = records.stage_stream(ENGAGEMENT, [data[:5000], data[5000:]])
+    assert staged.digest == digest
+    # The member is sealed and flushed under a dot-named temporary file; its keyed name does not exist yet.
+    assert not path.exists()
+    (temp,) = folder.iterdir()
+    assert temp == staged.temp and temp.name.startswith(".") and CANARY not in temp.read_bytes()
+    # Linking gives it its keyed name and removes the temporary one.
+    assert records.link_staged(staged) == digest
+    assert list(folder.iterdir()) == [path]
+    assert sealed.evidence_bytes(ENGAGEMENT, digest) == data
+    # A discard after the link leaves the kept object as it is.
+    records.discard_staged(staged)
+    assert list(folder.iterdir()) == [path]
+
+
+def test_a_member_staged_for_an_engagement_closed_before_its_link_is_not_linked():
+    sealed.key(ENGAGEMENT)
+    folder = records.engagement_dir(ENGAGEMENT) / "evidence"
+    staged = records.stage_stream(ENGAGEMENT, [CANARY])
+    marker = audit.closed_path(ENGAGEMENT)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("closed\n")
+    with pytest.raises(records.RecordError, match="closed"):
+        records.link_staged(staged)
+    assert list(folder.iterdir()) == []
+
+
+def test_a_failed_stream_leaves_no_temporary_file():
+    sealed.key(ENGAGEMENT)
+    folder = records.engagement_dir(ENGAGEMENT) / "evidence"
+
+    def source():
+        yield CANARY * 4000
+        raise OSError(5, "the tool's pipe broke")
+
+    with pytest.raises(OSError, match="pipe broke"):
+        records.stage_stream(ENGAGEMENT, source())
+    assert folder.is_dir() and list(folder.iterdir()) == []
+    # A member staged whole and then discarded, because a later frame failed, leaves nothing either.
+    staged = records.stage_stream(ENGAGEMENT, [CANARY])
+    assert list(folder.iterdir()) == [staged.temp]
+    records.discard_staged(staged)
+    assert list(folder.iterdir()) == []
+    records.discard_staged(staged)

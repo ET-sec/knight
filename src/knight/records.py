@@ -37,8 +37,9 @@ key id in clear before the sealed blob, replacing an earlier key of the source;
 `queue_card` reads, so a closed engagement is refused, and `remove_tool_key`
 takes the file away.
 
-The writers (`store_evidence`, `store_stream`, `write_run_record`, `write_osint_record`,
-`keep_sealed`, `write_loot`, `write_plan`, `write_tool_key` and `write_report`) are the only code
+The writers (`store_evidence`, `store_stream`, `stage_stream` with `link_staged`,
+`write_run_record`, `write_osint_record`, `keep_sealed`, `write_loot`, `write_plan`,
+`write_tool_key` and `write_report`) are the only code
 that puts files there, and the reader `open` gives is the only code that reads
 them, with three exceptions: `report.lint` and `report.sign` read a report file by
 the path the operator gives, which may be under `reports/`, `read_plan`
@@ -378,6 +379,68 @@ def store_stream(engagement: str, chunks: Iterable[bytes]) -> str:
     paths.fsync_dir(folder)
     return digest
 
+
+@dataclass(frozen=True)
+class Staged:
+    """A member stage_stream sealed under a temporary name, waiting for link_staged to give it its keyed name, or for
+    discard_staged to remove it."""
+
+    engagement: str
+    digest: str
+    temp: Path
+    path: Path
+    folder: Path
+
+
+def stage_stream(engagement: str, chunks: Iterable[bytes]) -> Staged:
+    """Seal tool output that arrives in `chunks` into a temporary file as store_stream does, and stop there: nothing
+    has the keyed name until link_staged gives it, so a member read from a stream whose final frame has not yet arrived
+    is kept under the dot name only.
+
+    The temporary file is sealed, flushed and mode 0600 as store_stream's is, and removed on any failure here, a source
+    or a disk that fails included. Once this returns, the caller links it (link_staged) or removes it (discard_staged)
+    on every path; only a crash leaves it, as it leaves store_stream's.
+    """
+    card = _card(engagement)
+    folder = paths.private_dir(engagement_dir(engagement) / "evidence")
+    fd, name = tempfile.mkstemp(dir=folder, prefix=".stream.", suffix=".part")
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            writer = evidence.Writer(card.public_key, evidence.Header(card.engagement, EVIDENCE), fh.write, suite=card.suite)
+            for chunk in chunks:
+                writer.write(chunk)
+            digest = writer.close()
+            fh.flush()
+            paths.flush(fh.fileno())
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+    return Staged(engagement, digest, temp, evidence_path(engagement, card.name_key, digest), folder)
+
+
+def link_staged(staged: Staged) -> str:
+    """Give a member stage_stream sealed its keyed name and remove the temporary one; returns its plaintext SHA-256.
+
+    A link never replaces a name that exists, so an object already kept stays as it is, as store_stream keeps it. An
+    engagement closed since the member was staged is refused (RecordError) and the temporary file removed, so a writer
+    that outlived close never puts its purged store back. The temporary name is removed on every path.
+    """
+    try:
+        _card(staged.engagement)
+        try:
+            os.link(staged.temp, staged.path, follow_symlinks=False)
+        except FileExistsError:
+            pass
+    finally:
+        staged.temp.unlink(missing_ok=True)
+    paths.fsync_dir(staged.folder)
+    return staged.digest
+
+
+def discard_staged(staged: Staged) -> None:
+    """Remove a member stage_stream sealed and nothing linked; a member already linked or removed is left as it is."""
+    staged.temp.unlink(missing_ok=True)
 
 def write_run_record(engagement: str, run_id: str, name: str, raw: bytes) -> tuple[Path, str]:
     """Write a new run record sealed and owner-only; returns its path and the SHA-256 of its plaintext, hashed in memory."""

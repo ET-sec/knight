@@ -305,7 +305,8 @@ def store_evidence(engagement: str, data: bytes) -> str:
     """Keep tool output sealed to the engagement's key; returns its SHA-256. Identical output is kept once.
 
     It is handed to the sealed store in slices of one sealed chunk (records.store_stream), so no second copy of the
-    output is made while it is sealed. The capture still holds the whole output until it streams.
+    output is made while it is sealed. An unwrapped call's capture holds its whole output; a framed call's members are
+    sealed as its capture reads them (FramedCapture).
     """
     return records.store_stream(engagement, (data[at:at + evidence.CHUNK] for at in range(0, len(data), evidence.CHUNK)))
 
@@ -399,7 +400,8 @@ def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]
 
     Every frame is read before any member is returned, so a violation anywhere in the stream leaves nothing to store.
     Raises frames.FrameError for any violation the reader finds, and with the harness's own reason `status` when the
-    final frame's exit status is not the process's exit code. _execute reads the frames of a tool that exited 0 only.
+    final frame's exit status is not the process's exit code. This reads a stream held whole; _execute reads a framed
+    call's frames as its capture gets them (FramedCapture) and links its members only once the tool exited 0.
     The list is never empty: a header declares at least one member and the reader refuses a stream in which a declared
     member never arrived (`count`). A member arrives with no bytes only when the profile marks it may_be_empty and the
     wrapper measured nothing read from stdout and exit 0 (frames.py, version 2).
@@ -407,8 +409,7 @@ def read_members(prof: profile.Profile, proc: subprocess.CompletedProcess[bytes]
     items = list(frames.read(io.BytesIO(proc.stdout), container.member_caps(prof.output_manifest or {}, keep), prof.may_be_empty))
     end = items[-1]
     if not isinstance(end, frames.End) or end.status != proc.returncode:
-        claimed = end.status if isinstance(end, frames.End) else None
-        raise frames.FrameError("status", f"the final frame says the tool exited with {claimed}, the process exited with {proc.returncode}")
+        raise _status_error(end if isinstance(end, frames.End) else None, proc.returncode)
     return [item for item in items if isinstance(item, frames.Member)]
 
 
@@ -428,6 +429,94 @@ def store_members(engagement: str, members: list[frames.Member]) -> list[dict[st
             entry["empty"] = member.empty
         listed.append(entry)
     return listed
+
+
+def _status_error(end: frames.End | None, code: int) -> frames.FrameError:
+    claimed = end.status if end is not None else None
+    return frames.FrameError("status", f"the final frame says the tool exited with {claimed}, the process exited with {code}")
+
+
+class FramedCapture:
+    """What a framed call's capture hands its stdout to (daemons.bounded `consume`): it reads the frames as they arrive,
+    in reads of at most one chunk, and seals each verified member under a temporary name (records.stage_stream).
+
+    Nothing it seals has its keyed name until `link`, which _execute calls only once the call has returned, is not
+    halted, exited 0 and the final frame's status matched that exit, so the exit is classed first, as read_members and
+    store_members class it. A violation the reader finds is kept in `error`, and anything else that fails while it
+    reads, Knight's own, in `fault`, so the call's exit is still classed before either is used; either stops the
+    reading, and the capture reads and drops the rest. `discard` removes every temporary file not linked, and a member
+    sealed after it, which a reader left running by a timeout could seal, is removed at once.
+
+    The reader still holds one member's body whole while it verifies its hash (frames.read), and the first member's
+    body is kept for the parser; the stream around them is never held.
+    """
+
+    def __init__(self, engagement: str, manifest: dict[str, int], may_be_empty: frozenset[str]) -> None:
+        self.engagement, self.manifest, self.may_be_empty = engagement, manifest, may_be_empty
+        self.handed: daemons.Handed | None = None
+        self.end: frames.End | None = None
+        self.error: frames.FrameError | None = None
+        self.fault: Exception | None = None
+        # The first member's body, which a profile with a parser declares as its one member.
+        self.first: bytes | None = None
+        self._staged: list[tuple[dict[str, Any], records.Staged]] = []
+        self._lock = threading.Lock()
+        self._closed = False
+
+    @property
+    def seen(self) -> int:
+        """Every byte of stdout the capture read, handed on or dropped past the cap."""
+        return self.handed.seen if self.handed is not None else 0
+
+    def __call__(self, stream: daemons.Handed) -> None:
+        self.handed = stream
+        try:
+            for item in frames.read(stream, self.manifest, self.may_be_empty):
+                if isinstance(item, frames.End):
+                    self.end = item
+                elif not self._stage(item):
+                    return
+        except frames.FrameError as exc:
+            self.error = exc
+        except Exception as exc:  # noqa: BLE001 - held until _execute has classed the call's exit, then raised
+            self.fault = exc
+
+    def _stage(self, member: frames.Member) -> bool:
+        data = member.data
+        staged = records.stage_stream(self.engagement, (data[at:at + evidence.CHUNK] for at in range(0, len(data), evidence.CHUNK)))
+        entry: dict[str, Any] = {"name": member.name, "sha256": staged.digest, "bytes": len(data)}
+        if member.empty:
+            entry["empty"] = member.empty
+        with self._lock:
+            closed = self._closed
+            if not closed:
+                self._staged.append((entry, staged))
+        if closed:
+            records.discard_staged(staged)
+            return False
+        if staged.digest != member.sha256:
+            # The store hashes the same bytes the reader verified, so a difference is Knight's own fault.
+            raise RuntimeError(f"member {member.name} was stored under {staged.digest}, not the {member.sha256} its frame verified")
+        if self.first is None:
+            self.first = data
+        return True
+
+    def link(self) -> list[dict[str, Any]]:
+        """Give each staged member its keyed name, in stream order; returns the record's `members` list, as
+        store_members does. The caller has checked the exit and the final frame first."""
+        with self._lock:
+            held = list(self._staged)
+        for _, staged in held:
+            records.link_staged(staged)
+        return [entry for entry, _ in held]
+
+    def discard(self) -> None:
+        """Remove every temporary file this capture sealed and did not link; any member sealed after this is removed."""
+        with self._lock:
+            self._closed = True
+            held = list(self._staged)
+        for _, staged in held:
+            records.discard_staged(staged)
 
 
 # The longest run record file name write_record makes.
@@ -1051,7 +1140,8 @@ def execute(
         raise RunError("call_id must be 32 lowercase hex digits")
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if dry_run or not isinstance(engagement, str) or not paths.safe_id(engagement):
-        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held)
+        with contextlib.ExitStack() as kept:
+            return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept)
     with contextlib.ExitStack() as kept:
         try:
             kept.enter_context(supply.call_hold())
@@ -1065,7 +1155,7 @@ def execute(
             # (findings-C row 16).
             return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_TRANSIENT)
         kept.enter_context(reconcile.lease(engagement, call_id))
-        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held)
+        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept)
 
 
 def _refuse_a_call_too_deep_to_record(call: dict[str, Any]) -> None:
@@ -1097,8 +1187,10 @@ def _execute(
     *,
     call_id: str,
     held: Callable[[], bool] | None = None,
+    kept: contextlib.ExitStack,
 ) -> Result:
-    """execute's body, run under the lease of the call id execute minted."""
+    """execute's body, run under the lease of the call id execute minted. `kept` is execute's stack, which removes a
+    framed call's temporary member files on every way out (FramedCapture.discard)."""
     if approval_doc is not None and batch_doc is not None:
         raise RunError("give a call its own approval or a batch approval, not both")
     if type(per_target) is not int or per_target < 1:
@@ -1824,7 +1916,8 @@ def _execute(
             # A tool a halt, a lane stop or the run's own stop killed, or one that ran into the window end: what it
             # wrote is stored, never parsed. A tool that declares `output` keeps nothing: its stream is trusted only once
             # every frame verifies, and a killed tool never reaches a verified final frame, so storing what it wrote
-            # would put unverified tool bytes into evidence the chain vouches for. Its frames are never read either.
+            # would put unverified tool bytes into evidence the chain vouches for. The capture read its frames before
+            # the halt was known, and what it sealed under temporary names is removed, never linked (FramedCapture).
             result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=cls)
             if proc is not None and prof.output_manifest is not None:
                 extra["output"] = "framed"
@@ -1833,13 +1926,18 @@ def _execute(
             result.record = write_record(result, extra)
             return result
 
+        # A framed call's stdout goes to the frame reader as the capture reads it, and each member it verifies is sealed
+        # under a temporary name that only a call classed done below links; every other way out removes them.
+        capture = FramedCapture(call["engagement"], cut_caps, prof.may_be_empty) if prof.output_manifest is not None else None
+        if capture is not None:
+            kept.callback(capture.discard)
         # No tool runs past its hard deadline, which is never past the window end: box.run cuts the profile's timeout to
         # the seconds left before it, measured once the commit is written, and starts no tool once it has passed. The guard's
         # docker commands wait only for what is left of the budget.
         try:
             outcome = box.run(
                 prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
-                commit=commit_call, step=budget.step,
+                commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}),
             )
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
@@ -1900,38 +1998,43 @@ def _execute(
             extra["cause"] = killed[0]
             why = f"{killed[1]}; this call's container was killed"
         return halt(why, failure.DECOY if stopped_why else failure.POLICY, proc)
-    if len(proc.stdout) > output_cap:
+    # A framed call's capture handed its stdout on and kept none, so its size is what the capture read.
+    if (len(proc.stdout) if capture is None else capture.seen) > output_cap:
         result = Result("failed", call, reasons=[f"output larger than {output_cap} bytes was discarded"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
         extra["failure"] = "output_cap"
         result.record = write_record(result, extra)
         return result
-    # A tool that declares `output` writes its members in frames: all are read and verified before any is stored or
-    # parsed, and a violation fails the call as the tool's with nothing stored. A framed tool that exited non-zero, was
-    # killed or never started under docker run is classed by that exit below, and its frames are never read or stored.
+    # A tool that declares `output` writes its members in frames: the capture read and verified each as it arrived and
+    # sealed it under a temporary name, and none is linked or parsed until the call is classed here: a violation fails
+    # the call as the tool's with nothing linked. A framed tool that exited non-zero, was killed or never started under
+    # docker run is classed by that exit below, and nothing of its stream is linked.
     extra["output"] = "unwrapped" if prof.output_manifest is None else "framed"
-    members: list[frames.Member] | None = None
-    if prof.output_manifest is not None and proc.returncode == 0:
-        try:
-            members = read_members(prof, proc, output_cap)
-        except frames.FrameError as exc:
-            why = exc.reason
+    if capture is not None and proc.returncode == 0:
+        broke = capture.error
+        if broke is None and capture.fault is not None:
+            raise capture.fault
+        if broke is None and (capture.end is None or capture.end.status != proc.returncode):
+            broke = _status_error(capture.end, proc.returncode)
+        if broke is not None:
+            why = broke.reason
             if why == "oversize" and cut_by is not None:
                 ((name, cap),) = cut_caps.items()
                 why += f"; its member cap was {cap} bytes, which {cut_by} cut from the profile's {declared[name]}"
             result = Result("failed", call, reasons=[f"the tool's output broke its declared manifest: {why}"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
             # The full message can quote what the tool wrote, so it stays in the sealed run record (decision 0022, item 10).
-            result.detail, result.reason_code = [f"the tool's output broke its declared manifest: {exc}"], OUTPUT_MANIFEST
+            result.detail, result.reason_code = [f"the tool's output broke its declared manifest: {broke}"], OUTPUT_MANIFEST
             extra["failure"] = "output_manifest"
             result.record = write_record(result, extra)
             return result
     result = Result("done" if proc.returncode == 0 else "failed", call, argv=argv, exit_code=proc.returncode)
     # What the parser reads: the whole output, or the one member a profile with a parser declares.
-    output = proc.stdout if members is None else members[0].data
-    if prof.output_manifest is None:
+    output = proc.stdout if capture is None else capture.first or b""
+    if capture is None:
         result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
-    elif members is not None:
-        extra["members"] = store_members(call["engagement"], members)
-        result.evidence_sha256 = members[0].sha256
+    elif proc.returncode == 0:
+        # Every frame verified and the final frame matched the exit: only now does any member take its keyed name.
+        extra["members"] = capture.link()
+        result.evidence_sha256 = extra["members"][0]["sha256"]
     if proc.stderr:
         extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
     if proc.returncode != 0:

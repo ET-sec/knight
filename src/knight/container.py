@@ -96,6 +96,7 @@ audit chain.
 from __future__ import annotations
 
 import contextlib
+import io
 import ipaddress
 import json
 import re
@@ -425,6 +426,7 @@ class Backend(Protocol):
         commit: Callable[[], str | None] | None = None,
         step: Callable[[float], float] | None = None,
         broker: brokers.Launch | None = None,
+        consume: daemons.Consumer | None = None,
     ) -> Outcome:
         """Run one tool container under `isolation`, behind a guard of its own, or with no network for a `none` spec.
 
@@ -453,7 +455,8 @@ class Backend(Protocol):
         does, its guard removed. After a commit that returns None the stop is asked once more, and a stop then
         keeps the tool from starting as any stop does. `step`, the call's budget before its commit (commit.Deadline.step),
         cuts each docker command of the guard's start to what is left of it, and raises commit.BudgetSpent once
-        nothing is, the guard removed.
+        nothing is, the guard removed. `consume`, when given, is handed the tool's stdout as it arrives (daemons.bounded),
+        under the same cap, and the outcome's stdout is then empty; what it raises is raised as the run's failure.
 
         `broker`, a broker.Launch the caller built, starts the call's credential broker (broker.py) in the guard's
         network once the timeout is cut, after the last stop asked and just before the tool, on this backend's daemon.
@@ -612,7 +615,7 @@ def container_argv(
 
 def _capture(
     cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], str | None], env: dict[str, str] | None = None, cap: int | None = None,
-    feed: daemons.Feed | None = None,
+    feed: daemons.Feed | None = None, consume: daemons.Consumer | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run a container and read at most `cap` + 1 bytes of stdout and MAX_STDERR of stderr; `cap` is MAX_OUTPUT when None.
 
@@ -623,19 +626,37 @@ def _capture(
     from `cmd` would drop the daemon flag and reach the shell's daemon. A
     kill for output over the cap that does not take leaves the container to
     finish or to reach its timeout, whose kill is checked. `feed`, for a wrapped call, writes the container's stdin.
+    `consume`, for a framed call, is handed stdout as it arrives in place of the buffer, under the same limit and the
+    same kill (daemons.bounded).
     """
     limits = ((MAX_OUTPUT if cap is None else cap) + 1, MAX_STDERR)
-    if feed is None:
-        return daemons.bounded(cmd, timeout, limits, lambda proc: kill(name), env)
-    return daemons.bounded(cmd, timeout, limits, lambda proc: kill(name), env, feed=feed)
+    given: dict[str, Any] = {}
+    if feed is not None:
+        given["feed"] = feed
+    if consume is not None:
+        given["consume"] = consume
+    return daemons.bounded(cmd, timeout, limits, lambda proc: kill(name), env, **given)
 
 
 def _container(
     cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], str | None], env: dict[str, str] | None = None, cap: int | None = None,
-    feed: daemons.Feed | None = None,
+    feed: daemons.Feed | None = None, consume: daemons.Consumer | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
+    handed: list[bool] = []
+
+    def consumed(stream: daemons.Handed) -> None:
+        handed.append(True)
+        if consume is not None:
+            consume(stream)
+
     try:
-        return _capture(cmd, name, timeout, kill=kill, env=env, cap=cap, feed=feed)
+        proc = _capture(cmd, name, timeout, kill=kill, env=env, cap=cap, feed=feed, consume=None if consume is None else consumed)
+        if consume is not None and not handed:
+            # A capture that kept stdout whole in place of handing it on (a stand-in for _capture) has it handed here,
+            # under the same limit, so the consumer reads every stream one way and the outcome holds no copy of it.
+            daemons.hand(io.BytesIO(proc.stdout), (MAX_OUTPUT if cap is None else cap) + 1, lambda: None, consume)
+            proc = subprocess.CompletedProcess(proc.args, proc.returncode, b"", proc.stderr)
+        return proc
     except subprocess.TimeoutExpired as exc:
         left = kill(name)
         if left is None:
@@ -873,9 +894,10 @@ class Docker:
         commit: Callable[[], str | None] | None = None,
         step: Callable[[float], float] | None = None,
         broker: brokers.Launch | None = None,
+        consume: daemons.Consumer | None = None,
     ) -> Outcome:
         try:
-            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker)
+            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume)
         finally:
             # broker.start zeroes the key once the broker has it; a call refused or stopped before that zeroes it here.
             if isinstance(broker, brokers.Launch) and isinstance(broker.credential, brokers.Credential):
@@ -896,6 +918,7 @@ class Docker:
         commit: Callable[[], str | None] | None,
         step: Callable[[float], float] | None,
         launch: brokers.Launch | None,
+        consume: daemons.Consumer | None,
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
         check_isolation(isolation, broker=launch)
@@ -974,7 +997,7 @@ class Docker:
                     # A call bound to this thread (observe.bind, knightd's pump) is named with its docker run in flight, in
                     # its start stage unless this is a name lookup's container, which runs before the call commits.
                     with observe.stage("start") if isolation.mode != RESOLVE else contextlib.nullcontext(), observe.in_flight("docker run"):
-                        proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env(), cap=keep, feed=feed)
+                        proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env(), cap=keep, feed=feed, consume=consume)
                 finally:
                     if ran:
                         ran()

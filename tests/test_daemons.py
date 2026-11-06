@@ -860,3 +860,50 @@ def test_a_closed_stdin_pipe_never_fails_the_call(monkeypatch):
     assert (proc.returncode, proc.stdout) == (0, b"done\n")
     assert not seen["thread"].is_alive()
     assert raised == []
+
+
+# Bounded can hand a process's stdout to a consumer as it arrives, in place of the buffer. Each test
+# below failed before its change: bounded took no `consume` keyword.
+
+
+def test_bounded_in_consumer_mode_still_kills_at_the_cap():
+    # A consumer that reads everything it is handed: the stream ends for it at the limit, `over` is called once at the
+    # cap as the buffer's reader calls it, and what comes after is read and dropped so the command can finish.
+    killed: list = []
+    handed: list[int] = []
+    seen: dict = {}
+
+    def consume(stream) -> None:
+        seen["stream"] = stream
+        while chunk := stream.read(7):
+            handed.append(len(chunk))
+
+    proc = daemons.bounded(["/bin/sh", "-c", "head -c 5000 /dev/zero; echo done >&2"], 10, (100, 100), killed.append, None, consume=consume)
+    assert len(killed) == 1 and killed[0].args == ["/bin/sh", "-c", "head -c 5000 /dev/zero; echo done >&2"]
+    assert sum(handed) == 100 and max(handed) <= 7
+    # Every byte the process wrote was read, so the call can finish, and only the limit's worth was handed on.
+    assert seen["stream"].seen == 5000
+    # The buffer stays empty in this mode; stderr is kept as before.
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, b"", b"done\n")
+
+
+def test_bounded_in_consumer_mode_hands_reads_of_at_most_one_chunk():
+    sizes: list[int] = []
+
+    def consume(stream) -> None:
+        while chunk := stream.read(10 * daemons.HAND_CHUNK):
+            sizes.append(len(chunk))
+
+    proc = daemons.bounded(["/bin/sh", "-c", "head -c 300000 /dev/zero"], 10, (400000, 100), lambda p: pytest.fail("under the cap"), None, consume=consume)
+    assert proc.returncode == 0 and proc.stdout == b""
+    assert sum(sizes) == 300000 and max(sizes) <= daemons.HAND_CHUNK
+
+
+def test_a_consumer_that_stops_early_leaves_the_rest_drained_and_what_it_raised_is_raised():
+    # A consumer that gives up still lets the command finish: the rest is read and dropped, and its error is the call's.
+    def consume(stream) -> None:
+        stream.read(3)
+        raise ValueError("the consumer gave up")
+
+    with pytest.raises(ValueError, match="gave up"):
+        daemons.bounded(["/bin/sh", "-c", "head -c 200000 /dev/zero"], 10, (400000, 100), lambda p: pytest.fail("under the cap"), None, consume=consume)

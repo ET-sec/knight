@@ -2729,6 +2729,136 @@ def test_a_halted_unwrapped_call_still_keeps_what_its_tool_wrote(verified, home,
     assert "output" not in sealed.body(result.record)
 
 
+# --- The frame reader reads a framed call's stdout as the capture gets it ---
+# Each test below failed before its change: the capture kept a framed call's whole stdout in memory, the reader read it
+# from that copy once the call had returned, and records.py had no stage_stream or link_staged to seal a member under a
+# temporary name.
+
+
+def test_a_framed_call_never_holds_more_than_one_chunk_of_its_stream(verified, home, monkeypatch):
+    # A member three chunks long: the reader is handed the stream one read of at most a chunk at a time, and the box
+    # hands back no copy of it.
+    member = MEMBER + b"\n" * (3 * frames.CHUNK)
+    written = fakebackend.framed([("scan.xml", member)])
+    fake = _framed_nmap(monkeypatch, cap=4 * frames.CHUNK)
+    fake.answers["nmap.service_scan"] = lambda r: written
+    real_run, returned = fake.run, []
+
+    def box_run(prof, argv, image, isolation, **kwargs):
+        outcome = real_run(prof, argv, image, isolation, **kwargs)
+        if isolation.mode != container.RESOLVE:
+            # The name lookup before the tool is unwrapped, so it keeps its stdout as before.
+            returned.append(outcome.proc.stdout)
+        return outcome
+
+    monkeypatch.setattr(fake, "run", box_run)
+    real_read, reads = frames.read, []
+
+    class Counted:
+        # The consumer's stream as the reader sees it, each read's size counted.
+        def __init__(self, stream):
+            self.stream = stream
+
+        def read(self, n=-1):
+            chunk = self.stream.read(n)
+            reads.append(len(chunk))
+            return chunk
+
+    monkeypatch.setattr(frames, "read", lambda stream, *args, **kwargs: real_read(Counted(stream), *args, **kwargs))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert returned == [b""]
+    assert sum(reads) == len(written) and max(reads) <= frames.CHUNK
+    assert sealed.evidence_bytes("lab-001", result.evidence_sha256) == member
+
+
+def _staged(monkeypatch, then=None):
+    """Spy on records.stage_stream and records.link_staged: whether each staged member's temporary file existed once it
+    was staged, and each link; `then`, when given, runs after each stage."""
+    real_stage, real_link, staged, linked = records.stage_stream, records.link_staged, [], []
+
+    def stage(engagement, chunks):
+        held = real_stage(engagement, chunks)
+        staged.append(held.temp.exists() and held.temp.name.startswith("."))
+        if then is not None:
+            then()
+        return held
+
+    def link(held):
+        linked.append(held.digest)
+        return real_link(held)
+
+    monkeypatch.setattr(records, "stage_stream", stage)
+    monkeypatch.setattr(records, "link_staged", link)
+    return staged, linked
+
+
+def _no_evidence():
+    evidence = records.engagement_dir("lab-001") / "evidence"
+    return not evidence.exists() or _files(evidence) == set()
+
+
+def test_a_violation_after_the_first_member_links_no_member(verified, home, monkeypatch):
+    # The first member verifies and is sealed under a temporary name; the second's hash is wrong, so neither is linked
+    # and the first one's temporary file is gone.
+    sent = [("b-2.txt", b"the first member, which verifies " + MARKER), ("a", b"the second member, whose hash breaks " + MARKER)]
+    written = fakebackend.framed(sent)
+    fake = _framed_nmap(monkeypatch, output=TWO)
+    fake.answers["nmap.service_scan"] = lambda r: _flipped(written, len(written) - FINAL - 1)
+    staged, linked = _staged(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == "output_manifest"
+    assert result.reasons == ["the tool's output broke its declared manifest: hash"]
+    assert staged == [True] and linked == []
+    assert result.evidence_sha256 is None and "members" not in sealed.body(result.record)
+    assert _no_evidence()
+
+
+def test_a_halt_while_members_are_read_removes_every_temporary_file(verified, home, monkeypatch):
+    # The halt lands once the member is sealed under its temporary name, before the call returns: the call is halted,
+    # nothing is linked and the temporary file is gone.
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: GOOD
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+    staged, linked = _staged(monkeypatch, then=lambda: audit.halt("lab-001", "drill", "tester"))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "halted", result.reasons
+    assert staged == [True] and linked == []
+    body = sealed.body(result.record)
+    assert body["output"] == "framed" and "members" not in body and result.evidence_sha256 is None
+    assert _no_evidence()
+
+
+@pytest.mark.parametrize(
+    ("code", "status", "kind"),
+    [(1, 1, "tool_exit"), (2, 0, "tool_exit"), (0, 1, "output_manifest")],
+    ids=["tool-failed", "exit-and-final-frame-disagree", "final-frame-says-failed"],
+)
+def test_the_exit_is_classed_before_any_member_is_linked(verified, home, monkeypatch, code, status, kind):
+    # Every frame verifies and the member is sealed under its temporary name, but the process's exit, or the final
+    # frame's status, says the tool failed: the call is classed by that and its member is never linked.
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: (code, fakebackend.framed([("scan.xml", MEMBER)], status=status), b"")
+    staged, linked = _staged(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code and _failure(result) == kind
+    assert staged == [True] and linked == []
+    assert result.evidence_sha256 is None and "members" not in sealed.body(result.record)
+    assert _no_evidence()
+
+
+def test_a_framed_call_that_exits_zero_links_each_member_once_every_frame_is_read(verified, home, monkeypatch):
+    # The pin beside the test above: a call whose final frame matches its exit links what it staged, once.
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: GOOD
+    staged, linked = _staged(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert staged == [True] and linked == [hashlib.sha256(MEMBER).hexdigest()] == [result.evidence_sha256]
+    folder = records.engagement_dir("lab-001") / "evidence"
+    assert [p.name for p in folder.iterdir() if p.name.startswith(".")] == []
+
+
 # --- The stdout a call keeps is its catalog entry's max_output_mb ---
 
 
@@ -3114,7 +3244,7 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
         def identity(self):
             return {"name": "recorder", "host": "unix:///recorder.sock", "id": "recorder-1", "rootless": False, "version": "28.5.1"}
 
-        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None, commit=None, step=None):
+        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None, commit=None, step=None, consume=None):
             self.runs.append((argv[0], image, isolation, timeout))
             # The name lookup and the tool alike are asked before their guard and once it is up.
             assert stopped(False) is None and stopped(True) is None
@@ -3125,7 +3255,8 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
             assert commit is not None and commit() is None
             # A wrapped tool's output reaches the harness framed by the in-image wrapper.
             code, out = fakebackend.wrapper_output(container.member_caps(prof.output_manifest, isolation.max_output or container.MAX_OUTPUT), 0, NMAP_XML, b"") if container.wrapped(prof, isolation) else (0, NMAP_XML)
-            return container.Outcome(proc=subprocess.CompletedProcess(argv, code, out, b""), guarded=True, seconds=0.0)
+            # A framed call hands its consumer the stream, as Docker.run's capture does.
+            return container.Outcome(proc=fakebackend.handed(subprocess.CompletedProcess(argv, code, out, b""), consume, isolation.max_output or container.MAX_OUTPUT), guarded=True, seconds=0.0)
 
         def kill(self, engagement, lane=None):
             return []
@@ -5252,13 +5383,14 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
         def identity(self):
             return {"name": "recorder", "host": "unix:///recorder.sock", "id": "recorder-1", "rootless": False, "version": "28.5.1"}
 
-        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None, commit=None, step=None):
+        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None, commit=None, step=None, consume=None):
             self.runs.append((argv[0], image, isolation, timeout))
             assert stopped(False) is None and stopped(True) is None
             assert commit is not None and commit() is None
             # nmap runs under the in-image wrapper, which frames what it wrote.
             code, out = fakebackend.wrapper_output(prof.output_manifest, 0, NMAP_XML.replace(b"172.18.0.2", b"203.0.113.7"), b"")
-            return container.Outcome(proc=subprocess.CompletedProcess(argv, code, out, b""), guarded=True, seconds=0.0)
+            # A framed call hands its consumer the stream, as Docker.run's capture does.
+            return container.Outcome(proc=fakebackend.handed(subprocess.CompletedProcess(argv, code, out, b""), consume, isolation.max_output or container.MAX_OUTPUT), guarded=True, seconds=0.0)
 
         def kill(self, engagement, lane=None):
             return []

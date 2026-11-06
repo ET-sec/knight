@@ -224,6 +224,15 @@ def wrapper_output(manifest: dict[str, int], code: int, out: bytes, err: bytes) 
     return code, framed([(name, body)], code, {name: cap})
 
 
+
+def handed(proc: subprocess.CompletedProcess[bytes], consume: daemons.Consumer | None, keep: int) -> subprocess.CompletedProcess[bytes]:
+    """`proc` as Docker.run's capture gives it: with a consumer (a framed call's), stdout, at most `keep` bytes and one
+    more, is handed to `consume` as it would arrive, and the process returned holds none of it; with none, `proc`."""
+    if consume is None:
+        return proc
+    daemons.hand(io.BytesIO(proc.stdout), keep + 1, lambda: None, consume)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, b"", proc.stderr)
+
 def control_headers(monkeypatch: pytest.MonkeyPatch) -> list[tuple[profile.Profile, list[str], bytes]]:
     """Keep the profile, the tool argv and the bytes of every control header the harness builds (container.control_header).
 
@@ -455,9 +464,10 @@ class FakeBackend:
         commit: Callable[[], str | None] | None = None,
         step: Callable[[float], float] | None = None,
         broker: kbroker.Launch | None = None,
+        consume: daemons.Consumer | None = None,
     ) -> container.Outcome:
         try:
-            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker)
+            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume)
         finally:
             # As Docker.run: the launch's key is zeroed on every path, a refused or stopped call's included.
             if isinstance(broker, kbroker.Launch) and isinstance(broker.credential, kbroker.Credential):
@@ -478,6 +488,7 @@ class FakeBackend:
         commit: Callable[[], str | None] | None,
         step: Callable[[float], float] | None,
         launch: kbroker.Launch | None,
+        consume: daemons.Consumer | None,
     ) -> container.Outcome:
         # Docker.run's own first steps, so a spec it refuses, or a gvisor spec its daemon cannot run, never reaches the
         # fake daemon either.
@@ -553,7 +564,7 @@ class FakeBackend:
             if not why:
                 started = time.monotonic()
                 try:
-                    proc = self._tool(run)
+                    proc = handed(self._tool(run), consume, isolation.max_output or container.MAX_OUTPUT)
                 finally:
                     if ran:
                         ran()
