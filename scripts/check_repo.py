@@ -1742,7 +1742,85 @@ def check_xfail_marks(errors: list[str], tree: facts.Tree | None = None) -> None
         errors.append(f"{XFAIL_ALLOWED}: names {use}, which no tracked file marks xfail; remove the entry")
 
 
-SCOPES =(ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+# What the test floor rests on, each part's sha256 as main holds it: the shard's
+# counter byte for byte, the statements of tests/conftest.py that wire it in, as written, and pyproject.toml's whole
+# pytest table, read as data, so a comment or a key's order is no change. floor_digests gives each part's digest.
+FLOOR_HELD = {
+    SHARD_COUNTER: "e833f53789269b1961638402df23be9ae1be284a612a3b04402a715f54f14f3a",
+    "tests/conftest.py": "386d1705bef4011294a4a304f5de27c872a1788af69ef1f222a50903e839c99a",
+    "pyproject.toml": "3abe5339b674b0349ab89a660a57a9a5a803cf853fbdc283d3ce905fe848cca8",
+}
+# The files pytest takes its options from. At the root each of the first four is read before pyproject.toml, and in a
+# folder of tests any of them before the root's, so none may be tracked there.
+PYTEST_CONFIGS = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini")
+PYTEST_CONFIGS_BELOW = (*PYTEST_CONFIGS, "pyproject.toml", "tox.ini", "setup.cfg")
+
+
+def _floor_wiring(text: str) -> str:
+    """The statements of a conftest.py that wire the shard's counter in, in their order, as written: each statement at
+    the top of the module that names shardcount, and each that names or binds pytest_configure, the hook that
+    registers the counter."""
+    held = []
+    for node in ast.parse(text).body:
+        names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+        names |= {part for a in ast.walk(node) if isinstance(a, ast.alias) for part in (a.asname, *a.name.split("."))}
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        if names & {"shardcount", "pytest_configure"}:
+            held.append(ast.get_source_segment(text, node) or ast.unparse(node))
+    return "\n".join(held)
+
+
+def floor_digests(tree: facts.Tree | None = None) -> dict[str, str | None]:
+    """The sha256 of each part FLOOR_HELD names, as `tree` has it, or None for a part that is missing or unreadable."""
+    source = tree or facts.Tree(ROOT)
+    names = set(source.names())
+    have: dict[str, str | None] = dict.fromkeys(FLOOR_HELD)
+    if SHARD_COUNTER in names:
+        have[SHARD_COUNTER] = hashlib.sha256(source.path(SHARD_COUNTER).read_bytes()).hexdigest()
+    if "tests/conftest.py" in names:
+        try:
+            wiring = _floor_wiring(source.read("tests/conftest.py"))
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            wiring = None
+        if wiring:
+            have["tests/conftest.py"] = hashlib.sha256(wiring.encode()).hexdigest()
+    if "pyproject.toml" in names:
+        try:
+            table = tomllib.loads(source.read("pyproject.toml")).get("tool", {}).get("pytest")
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            table = None
+        if isinstance(table, dict):
+            canonical = json.dumps(table, sort_keys=True, separators=(",", ":"), default=str)
+            have["pyproject.toml"] = hashlib.sha256(canonical.encode()).hexdigest()
+    return have
+
+
+def check_floor_held(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """What the test floor rests on is held as main has it.
+
+    The floor in scripts/ci-floor.toml is read from the count tests/shardcount.py publishes, which tests/conftest.py
+    wires in, over the tests pytest's options in pyproject.toml let run. A branch that edits the counter, unwires it,
+    or adds an addopts `--deselect` inside the floor's slack, a `-p` hook module or a filterwarnings that hides a
+    failure would keep the floor up over tests that fail or never run. Each part is held in FLOOR_HELD, so a change
+    changes its digest there in the same commit, with a SIGNOFF line for the file, where review sees it. A config file
+    pytest would read before pyproject.toml, at the root or in a folder of tests, is refused, since its options would
+    stand in for the ones held.
+    """
+    source = tree or facts.Tree(ROOT)
+    for part, have in floor_digests(source).items():
+        if have != FLOOR_HELD[part]:
+            errors.append(f"{part}: differs from FLOOR_HELD in scripts/check_repo.py (sha256 {have or 'missing'}); what"
+                          " the test floor rests on is held as main has it, so a change to the counter, its wiring or"
+                          " pytest's options changes FLOOR_HELD in the same commit, with a SIGNOFF line")
+    for name in source.names():
+        folder, _, base = name.rpartition("/")
+        if base in PYTEST_CONFIGS and not folder or base in PYTEST_CONFIGS_BELOW and folder.split("/")[0] == "tests":
+            errors.append(f"{name}: pytest would take its options from this file before pyproject.toml's, which"
+                          " FLOOR_HELD holds; keep pytest's options in pyproject.toml [tool.pytest.ini_options]")
+
+
+SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
 
 def _own_nodes(scope: ast.AST) -> Iterator[ast.AST]:
@@ -2536,6 +2614,7 @@ def run(args: argparse.Namespace) -> int:
     check_shards(errors)
     check_test_hooks(errors)
     check_xfail_marks(errors)
+    check_floor_held(errors)
     check_monkeypatch_undo(errors)
     check_stale_slices(errors)
     check_workflow_audit(errors)

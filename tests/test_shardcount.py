@@ -672,3 +672,121 @@ def test_check_repo_runs_the_xfail_check(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert any(line.startswith("error: tests/test_marked.py:4: uses pytest.mark.xfail") for line in out.splitlines()), out
     assert "1 errors, 0 warnings" in out
+
+
+# The floor rests on three things a branch could change to keep it up over failing or missing tests: the counter, the
+# lines of tests/conftest.py that wire it in, and pytest's options in pyproject.toml, where an addopts `--deselect`
+# inside the floor's slack or a `-p` hook module would pass unseen. scripts/check_repo.py holds each, as main has it,
+# in FLOOR_HELD, so a change to one changes the record in the same commit (finding M5 of the 2026-11-06 review).
+FLOOR_FILES = ("pyproject.toml", "tests/shardcount.py", "tests/conftest.py")
+PYTEST_TABLE = "[tool.pytest.ini_options]\n"
+WIRING = "pytest_configure = shardcount.pytest_configure\n"
+
+
+def _floor_tree(root: Path, change=None, extra: dict[str, str] | None = None) -> list[str]:
+    """check_floor_held over a repository holding this one's floor files, changed by `change`, with `extra` beside
+    them, each error cut to the file it names."""
+    files = {name: (REPO / name).read_text() for name in FLOOR_FILES}
+    if change:
+        change(files)
+    files.update(extra or {})
+    gitrepo.init(root)
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    gitrepo.stage(root, *files)
+    check_repo = _check_repo()
+    check_repo.ROOT = root
+    errors: list[str] = []
+    check_repo.check_floor_held(errors)
+    return sorted(error.split(": ", 1)[0] for error in errors)
+
+
+def _option(text: str) -> callable:
+    def change(files):
+        files["pyproject.toml"] = files["pyproject.toml"].replace(PYTEST_TABLE, PYTEST_TABLE + text)
+    return change
+
+
+def test_an_addopts_deselect_hides_a_failing_test(tmp_path):
+    # A deselect in pytest's options takes a failing test out of the run,
+    # pytest exits 0, and the count falls by one, well inside the floor's slack.
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "pyproject.toml").write_text(PYTEST_TABLE + 'addopts = "--deselect test_fails.py::test_fails"\n')
+    (root / "test_fails.py").write_text(FAILS + "\n\ndef test_passes():\n    pass\n")
+    proc, _ = _pytest(root, switch=False, modules=("test_fails.py",))
+    assert proc.returncode == 0 and _summary(proc.stdout) == {"passed": 1}, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(("change", "refused"), [
+    (_option('addopts = "--deselect tests/test_x.py::test_y"\n'), ["pyproject.toml"]),
+    (_option('addopts = "-p scripts.fix"\n'), ["pyproject.toml"]),
+    (_option('filterwarnings = ["ignore"]\n'), ["pyproject.toml"]),
+    (lambda files: files.update({"pyproject.toml": files["pyproject.toml"].replace("xfail_strict = true",
+                                                                                     "xfail_strict = false")}),
+     ["pyproject.toml"]),
+    (lambda files: files.update({"pyproject.toml": files["pyproject.toml"].split(PYTEST_TABLE)[0]}),
+     ["pyproject.toml"]),
+    (lambda files: files.update({"pyproject.toml": files["pyproject.toml"] + '\n[tool.pytest]\naddopts = ["-p", "x"]\n'}),
+     ["pyproject.toml"]),
+    (lambda files: files.update({"tests/shardcount.py": files["tests/shardcount.py"] + "# one more line\n"}),
+     ["tests/shardcount.py"]),
+    (lambda files: files.pop("tests/shardcount.py"), ["tests/shardcount.py"]),
+    (lambda files: files.update({"tests/conftest.py": files["tests/conftest.py"].replace(
+        WIRING, "pytest_configure = lambda config: None\n")}), ["tests/conftest.py"]),
+    (lambda files: files.update({"tests/conftest.py": files["tests/conftest.py"].replace(
+        "import shardcount  # noqa: E402\n", "")}), ["tests/conftest.py"]),
+    (lambda files: files.update({"tests/conftest.py": files["tests/conftest.py"]
+                                 + "\n\ndef pytest_configure(config):\n    pass\n"}), ["tests/conftest.py"]),
+    (lambda files: files.update({"tests/conftest.py": files["tests/conftest.py"]
+                                 + "\n\nshardcount.SWITCH = \"KNIGHT_NEVER\"\n"}), ["tests/conftest.py"]),
+], ids=["addopts-deselect", "addopts-plugin", "filterwarnings", "xfail-strict-off", "table-gone", "native-table",
+        "counter-edited", "counter-gone", "wiring-replaced", "wiring-import-gone", "wiring-def", "wiring-switch"])
+def test_a_change_to_what_the_floor_rests_on_is_refused(tmp_path, change, refused):
+    assert _floor_tree(tmp_path, change) == refused
+
+
+@pytest.mark.parametrize("extra", [{"tests/pytest.ini": "[pytest]\naddopts = --deselect tests/test_x.py::test_y\n"},
+                                   {"pytest.ini": "[pytest]\n"}, {".pytest.toml": "[pytest]\n"},
+                                   {"tests/property/tox.ini": "[pytest]\n"}, {"tests/pyproject.toml": PYTEST_TABLE}],
+                         ids=["tests-pytest-ini", "root-pytest-ini", "root-pytest-toml", "tests-tox-ini",
+                              "tests-pyproject"])
+def test_a_pytest_config_file_read_before_pyproject_is_refused(tmp_path, extra):
+    # pytest takes its options from the first config file it finds from a test's folder up, and at the root a
+    # pytest.ini or pytest.toml comes before pyproject.toml, so one of them would set options FLOOR_HELD never sees.
+    assert _floor_tree(tmp_path, extra=extra) == list(extra)
+
+
+@pytest.mark.parametrize(("change", "extra"), [
+    (lambda files: files.update({"tests/conftest.py": files["tests/conftest.py"] + "\n\nNOTE = 1\n"}), None),
+    (lambda files: files.update({"pyproject.toml": files["pyproject.toml"].replace(
+        'target-version = "py311"', 'target-version = "py312"')}), None),
+    (_option("# a comment in the table\n"), None),
+    (None, {"tox.ini": "[pytest]\n", "docs/setup.cfg": "[tool:pytest]\n"}),
+], ids=["conftest-elsewhere", "pyproject-elsewhere", "table-comment", "configs-pytest-never-reads"])
+def test_a_change_the_floor_does_not_rest_on_is_left_alone(tmp_path, change, extra):
+    assert _floor_tree(tmp_path, change, extra) == []
+
+
+def test_the_repository_holds_its_floor_as_the_record_says():
+    errors: list[str] = []
+    _check_repo().check_floor_held(errors)
+    assert errors == []
+
+
+def test_check_repo_runs_the_floor_check(tmp_path, monkeypatch, capsys):
+    check_repo = _check_repo()
+    for name in [n for n in vars(check_repo) if n.startswith("check_") and n != "check_floor_held"]:
+        monkeypatch.setattr(check_repo, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(check_repo, "ROOT", tmp_path)
+    gitrepo.init(tmp_path)
+    for name in FLOOR_FILES:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / name, tmp_path / name)
+    (tmp_path / "tests" / "shardcount.py").write_text("")
+    gitrepo.stage(tmp_path, *FLOOR_FILES)
+    assert check_repo.run(argparse.Namespace(record_renders=False, strict_freshness=False)) == 1
+    out = capsys.readouterr().out
+    assert any(line.startswith("error: tests/shardcount.py: differs from FLOOR_HELD") for line in out.splitlines()), out
+    assert "1 errors, 0 warnings" in out
