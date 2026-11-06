@@ -2209,9 +2209,16 @@ def _env_events(own: list[ast.AST]) -> _Events:
                     handled.add(id(target))
                 elif key := _path_key(target):
                     add(key, node, "path", node.value)
+                elif (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
+                      and (isinstance(target.slice, ast.Slice) or (isinstance(target.slice, ast.Constant)
+                                                                   and isinstance(target.slice.value, int)))):
+                    add(target.value.id, node, "lost")
         elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and isinstance(node.target, ast.Name) and node.value:
             add(node.target.id, node, "set", node.value)
             handled.add(id(node.target))
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and isinstance(node.value, ast.Name):
+            # A second name for the same object: a change made through it is a change of this one.
+            add(node.value.id, node, "lost")
         elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and isinstance(node.op, ast.BitOr):
             add(node.target.id, node, "merge", node.value)
             handled.add(id(node.target))
@@ -2220,7 +2227,7 @@ def _env_events(own: list[ast.AST]) -> _Events:
                 if key := _path_key(target):
                     add(key, node, "lost")
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
-              and node.func.attr in ("pop", "popitem", "clear", "update", "setdefault")):
+              and node.func.attr in ("pop", "popitem", "clear", "update", "setdefault", "append", "extend", "insert")):
             name, method, args = node.func.value.id, node.func.attr, node.args
             if method == "update" and len(args) == 1 and isinstance(args[0], ast.Dict) and not node.keywords:
                 add(name, node, "merge", args[0])
@@ -2239,14 +2246,17 @@ def _shims(node: ast.AST, events: _Events, at: _Pos, start: bool = False) -> boo
     """Whether `node`, an env as the code at `at` holds it, puts tests/noanchor on the child's `PYTHONPATH`. `start`
     is whether the mapping a dict display is merged over did."""
     if isinstance(node, ast.Call) and _named(node.func, "child_env"):
-        return all(k.arg != "PYTHONPATH" or _names_noanchor(k.value) for k in node.keywords)
+        return all(_no_path(k.value, events, at) if k.arg is None else k.arg != "PYTHONPATH"
+                   or _names_noanchor(k.value) for k in node.keywords)
     if isinstance(node, ast.Name):
         state = False
         for pos, kind, value in events.get(node.id, []):
             if pos >= at:
                 break
             if kind == "set" and value is not None:
-                state = _shims(value, events, pos)
+                # A name set to another name holds that name's object, which a later change of either reaches.
+                state = _shims(value, events, pos) and not (isinstance(value, ast.Name) and any(
+                    pos < later < at for later, _, _ in events.get(value.id, [])))
             elif kind == "merge" and value is not None:
                 state = _merged(value, events, pos, state)
             else:
@@ -2265,27 +2275,92 @@ def _shims(node: ast.AST, events: _Events, at: _Pos, start: bool = False) -> boo
     return False
 
 
+def _last_set(node: ast.Name, events: _Events, at: _Pos) -> tuple[_Pos, ast.expr, bool] | None:
+    """Where and to what the code before `at` last set the name `node`, and whether anything changed it after."""
+    before = [event for event in events.get(node.id, []) if event[0] < at]
+    sets = [i for i, (_, kind, value) in enumerate(before) if kind == "set" and value is not None]
+    if not sets:
+        return None
+    pos, _, value = before[sets[-1]]
+    return pos, value, len(before) > sets[-1] + 1  # type: ignore[return-value]
+
+
+def _no_path(node: ast.AST, events: _Events, at: _Pos) -> bool:
+    """Whether the mapping `node`, as the code at `at` holds it, has no `PYTHONPATH` key: a dict display of string keys
+    other than it, a conditional between two such, or a name last set to one and not changed since."""
+    if isinstance(node, ast.Dict):
+        return all(isinstance(k, ast.Constant) and isinstance(k.value, str) and k.value != "PYTHONPATH"
+                   for k in node.keys)
+    if isinstance(node, ast.IfExp):
+        return _no_path(node.body, events, at) and _no_path(node.orelse, events, at)
+    if isinstance(node, ast.Name) and (last := _last_set(node, events, at)):
+        pos, value, changed = last
+        return not changed and _no_path(value, events, pos)
+    return False
+
+
 def _merged(node: ast.AST, events: _Events, at: _Pos, state: bool) -> bool:
-    """`state` after the mapping `node` is merged over: the parent's environment drops the shim, a mapping that shims
-    gives it, and any other mapping leaves it as it was, to review."""
+    """`state` after the mapping `node` is merged over: the parent's environment drops the shim, a mapping with no
+    `PYTHONPATH` keeps it as it was, and any other mapping gives the shim only when it puts the shim there itself."""
     if _environ(node):
         return False
     if isinstance(node, ast.Dict):
         return _shims(node, events, at, state)
-    return _shims(node, events, at) or state
+    if _no_path(node, events, at):
+        return state
+    return _shims(node, events, at)
 
 
-def _python_args(call: ast.Call, events: _Events) -> list[ast.expr] | None:
-    """The arguments after sys.executable when `call` starts it, from a list or tuple written there or bound to the
-    name it passes; [] when only `executable=sys.executable` names it; None when it starts no Python."""
+def _executable(node: ast.AST, events: _Events, at: _Pos, names: set[str]) -> bool:
+    """Whether `node`, as the code at `at` holds it, is sys.executable: the attribute, a name `from sys import
+    executable` binds, or a name last set to either."""
+    if _sys_executable(node) or (isinstance(node, ast.Name) and node.id in names):
+        return True
+    last = _last_set(node, events, at) if isinstance(node, ast.Name) else None
+    return last is not None and _executable(last[1], events, last[0], names)
+
+
+def _argv(node: ast.AST, events: _Events, at: _Pos, names: set[str]) -> tuple[list[ast.expr], bool] | None:
+    """The arguments after sys.executable when the argv `node` starts it, as the code at `at` holds it, and whether
+    the code changes that argv after it binds it; None when it starts no Python. A list or tuple whose first item is
+    sys.executable gives the rest; one joined to it with `+` adds the right side; an f-string gives the words after
+    it. Any other argv that names sys.executable gives [], with options the check cannot read."""
+    if isinstance(node, ast.Name):
+        last = _last_set(node, events, at)
+        found = last and _argv(last[1], events, last[0], names)
+        if not (last and found):
+            return None
+        pos, value, changed = last
+        return found[0], found[1] or changed or (isinstance(value, ast.Name) and any(
+            pos < later < at for later, _, _ in events.get(value.id, [])))
+    if isinstance(node, (ast.List, ast.Tuple)) and node.elts and _executable(node.elts[0], events, at, names):
+        return node.elts[1:], False
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add) and (left := _argv(node.left, events, at, names)):
+        return left[0] + (node.right.elts if isinstance(node.right, (ast.List, ast.Tuple)) else [node.right]), left[1]
+    if isinstance(node, ast.JoinedStr):
+        for i, part in enumerate(node.values):
+            if isinstance(part, ast.FormattedValue) and _executable(part.value, events, at, names):
+                words: list[ast.expr] = []
+                for after in node.values[i + 1:]:
+                    if isinstance(after, ast.Constant) and isinstance(after.value, str):
+                        words += [ast.Constant(word) for word in after.value.split()]
+                    else:
+                        words.append(after)
+                return words, False
+    if any(_executable(inner, events, at, names) for inner in ast.walk(node)):
+        return [], False
+    return None
+
+
+def _python_args(call: ast.Call, events: _Events, names: set[str]) -> tuple[list[ast.expr], bool] | None:
+    """The arguments after sys.executable when `call` starts it, and whether its argv changes after it is bound (see
+    _argv); [] when only `executable=sys.executable` names it; None when it starts no Python."""
     argv = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "args"), None)
-    if isinstance(argv, ast.Name):
-        sets = [value for pos, kind, value in events.get(argv.id, []) if kind == "set" and pos < _pos(call)]
-        argv = sets[-1] if sets else None
-    if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts and _sys_executable(argv.elts[0]):
-        return argv.elts[1:]
-    if any(k.arg == "executable" and _sys_executable(k.value) for k in call.keywords):
-        return []
+    found = _argv(argv, events, _pos(call), names) if argv is not None else None
+    if found is not None:
+        return found
+    if any(k.arg == "executable" and _executable(k.value, events, _pos(call), names) for k in call.keywords):
+        return [], False
     return None
 
 
@@ -2321,6 +2396,8 @@ def _unshimmed_children(module: ast.Module) -> list[tuple[str, int, str]]:
                                 for a in node.names if a.name == "subprocess" and a.asname}
     bare = {a.asname or a.name for node in ast.walk(module) if isinstance(node, ast.ImportFrom)
             and node.module == "subprocess" for a in node.names if a.name in SPAWNS}
+    executables = {a.asname or a.name for node in ast.walk(module) if isinstance(node, ast.ImportFrom)
+                   and node.module == "sys" for a in node.names if a.name == "executable"}
     found = []
     for scope in [module, *(node for node in ast.walk(module) if isinstance(node, SCOPES))]:
         own = [node for node in _own_nodes(scope) if not isinstance(node, SCOPES)]
@@ -2331,15 +2408,19 @@ def _unshimmed_children(module: ast.Module) -> list[tuple[str, int, str]]:
                      and isinstance(call.func.value, ast.Name) and call.func.value.id in aliases)
                     or (isinstance(call.func, ast.Name) and call.func.id in bare))):
                 continue
-            args = _python_args(call, events)
-            if args is None:
+            started = _python_args(call, events, executables)
+            if started is None:
                 continue
+            args, changed = started
             env = next((k.value for k in call.keywords if k.arg == "env"), None)
             flag = _shim_skipped(args)
             if flag:
                 why = (f"starts a Python child with {flag}, which skips PYTHONPATH or site, so the child loads no"
                        " tests/noanchor shim whatever its env and reads this machine's root-owned anchor and the Knight"
                        " home it pins; drop the flag and pass env=childenv.child_env(home, ...)")
+            elif changed:
+                why = ("starts a Python child from an argv the code changes after it binds it, so the check cannot read"
+                       " its options for -I, -E or -S; write the whole argv where it is bound")
             elif env is None or not _shims(env, events, _pos(call)):
                 why = ("starts a Python child whose env is neither built by tests/childenv.py child_env nor puts"
                        " tests/noanchor on its PYTHONPATH, so the child loads no sitecustomize shim and reads this"
@@ -2535,14 +2616,20 @@ def check_test_isolation(errors: list[str], tree: facts.Tree | None = None) -> N
     the tripwire cannot see it, so tests/live/test_halt_live.py's `knight halt` child read the real anchor and halted in
     the folder it pins. A call of subprocess's run, call, check_call, check_output or Popen, by the module, an alias
     of it or a name imported from it, starts a Python when its argv, written there or bound to the name it passes in
-    the same function, begins with sys.executable, or when it passes `executable=sys.executable`. Its env must be a
-    child_env(...) call, a dict or a `|` merge that ends with one, or a name the same function last bound to either,
-    with no later `PYTHONPATH` but one that names tests/noanchor and no later `**os.environ`; or it puts tests/noanchor
-    on `PYTHONPATH` itself, through childenv's `NOANCHOR` or a string holding "noanchor". A name rebound any other way,
-    popped or cleared loses it. A child run with -I, -E or -S is refused whatever its env, since it loads no shim.
-    UNSHIMMED_CHILDREN names the children that load none on purpose, each with its reason; an entry whose function
-    starts no such child is an error. A child started another way (a helper, os.exec*, a path to the interpreter other
-    than sys.executable) and a merge of any other mapping, which may carry its own `PYTHONPATH`, are left to review.
+    the same function, begins with sys.executable, or when it passes `executable=sys.executable`. A name last set to
+    sys.executable or bound by `from sys import executable` counts as it, and so does an argv that is a list joined
+    to another with `+`, an f-string, or any other value that names it. Its env must be a child_env(...) call, a dict
+    or a `|` merge that ends with one, or a name the same function last bound to either, with no later `PYTHONPATH`
+    but one that names tests/noanchor and no later merge of a mapping the check cannot show is free of `PYTHONPATH`
+    (`**os.environ`, a parameter, a name set to dict(os.environ)); or it puts tests/noanchor on `PYTHONPATH` itself,
+    through childenv's `NOANCHOR` or a string holding "noanchor". A child_env call takes `**` only of such a free
+    mapping: a dict display of other string keys, a conditional between two, or a name last set to one. A name rebound
+    any other way, popped, cleared or given a second name loses it. A child run with -I, -E or -S is refused whatever
+    its env, since it loads no shim, and so is one whose argv the code changes after binding it (`+=`, an append, an
+    extend, an insert or a slice or index store), since its options can no longer be read. UNSHIMMED_CHILDREN names
+    the children that load none on purpose, each with its reason; an entry whose function starts no such child is an
+    error. A child started another way (a helper, os.exec*, a path to the interpreter other than sys.executable) is
+    left to review.
 
     Outside tests/conftest.py, a fixture of ISOLATION_FIXTURES's names (a def, a class, a binding, an import or a
     `name=` keyword) is refused: pytest takes the nearest, so it would replace conftest's for that module's tests. A

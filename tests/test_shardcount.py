@@ -186,12 +186,13 @@ def _pytest(root: Path, *args: str, switch: bool | str, github_output: bool = Tr
     """pytest over `root` in a child with Knight and the test helpers importable, and what it wrote to GITHUB_OUTPUT."""
     output = root.parent / "github-output"
     output.write_text("")
+    # `extra` comes first, so no key of it can take tests/noanchor off the child's `PYTHONPATH`.
     env = {
+        **(extra or {}),
         "PATH": os.environ.get("PATH", ""),
         "PYTHONPATH": os.pathsep.join(str(REPO / p) for p in ("src", "tests/noanchor", "tests")),
         "KNIGHT_HOME": str(root.parent / "home"),
         "KNIGHT_TEST_OPA": "",
-        **(extra or {}),
     }
     if github_output:
         env["GITHUB_OUTPUT"] = str(output)

@@ -263,6 +263,17 @@ CHILD_ENV = ("starts a Python child whose env is neither built by tests/childenv
              " Knight home it pins; pass env=childenv.child_env(home, ...)")
 
 
+CHANGED_ARGV = ("starts a Python child from an argv the code changes after it binds it, so the check cannot read its"
+                " options for -I, -E or -S; write the whole argv where it is bound")
+
+
+def child_reason(line: str) -> str:
+    """What the check says of a planted line: a `# flag -X` or `# changed` comment before `# refused` names it."""
+    if "# flag " in line:
+        return child_flag(line.split("# flag ")[1].split()[0])
+    return CHANGED_ARGV if "# changed" in line else CHILD_ENV
+
+
 def child_flag(flag: str) -> str:
     return (f"starts a Python child with {flag}, which skips PYTHONPATH or site, so the child loads no tests/noanchor"
             " shim whatever its env and reads this machine's root-owned anchor and the Knight home it pins; drop the"
@@ -318,6 +329,8 @@ import subprocess
 import subprocess as sp
 import sys
 from subprocess import Popen as P
+
+from sys import executable as exe
 
 import childenv
 from childenv import NOANCHOR, child_env
@@ -375,10 +388,65 @@ def bound_in_another_function(home):
 
 
 def flags(home):
-    subprocess.run([sys.executable, "-I", "-c", "pass"], env=child_env(home))  # refused
-    subprocess.run([sys.executable, "-B", "-E", "x.py"], env=child_env(home))  # refused
-    subprocess.run([sys.executable, "-IB", "x.py"], env=child_env(home))  # refused
-    subprocess.run([sys.executable, "-W", "ignore", "-S", "x.py"], env=child_env(home))  # refused
+    subprocess.run([sys.executable, "-I", "-c", "pass"], env=child_env(home))  # flag -I  # refused
+    subprocess.run([sys.executable, "-B", "-E", "x.py"], env=child_env(home))  # flag -E  # refused
+    subprocess.run([sys.executable, "-IB", "x.py"], env=child_env(home))  # flag -IB  # refused
+    subprocess.run([sys.executable, "-W", "ignore", "-S", "x.py"], env=child_env(home))  # flag -S  # refused
+
+
+# Each line below passed before its fix.
+def unread_mappings(home, shell, extra):
+    subprocess.run([sys.executable, "-m", "knight.cli"], env=child_env(home, **{"PYTHONPATH": "src"}))  # refused
+    subprocess.run([sys.executable], env=child_env(home, **extra))  # refused
+    subprocess.run([sys.executable], env={**child_env(home), **shell})  # refused
+    subprocess.run([sys.executable], env={**child_env(home), **(extra or {})})  # refused
+    subprocess.run([sys.executable], env=child_env(home) | extra)  # refused
+
+
+def environ_by_name(home):
+    shell = dict(os.environ)
+    subprocess.run([sys.executable, "-m", "knight.cli", "halt"], env={**child_env(home), **shell})  # refused
+
+
+def other_spellings(home):
+    py = sys.executable
+    subprocess.run([py, "-m", "knight.cli", "halt"])  # refused
+    subprocess.run([py, "-I", "x.py"], env=child_env(home))  # flag -I  # refused
+    subprocess.run([exe, "-m", "knight.cli"])  # refused
+    cmd = [sys.executable] + ["-m", "knight.cli", "halt"]
+    subprocess.run(cmd)  # refused
+    subprocess.run([sys.executable] + ["-E", "x.py"], env=child_env(home))  # flag -E  # refused
+    subprocess.run(f"{sys.executable} -m knight.cli halt", shell=True)  # refused
+    subprocess.run(f"{sys.executable} -S x.py", shell=True, env=child_env(home))  # flag -S  # refused
+    subprocess.run(sys.executable + " -m knight.cli halt", shell=True)  # refused
+    subprocess.run(["env", sys.executable, "-m", "knight.cli"])  # refused
+
+
+def aliased_env(home):
+    env = child_env(home)
+    e = env
+    e["PYTHONPATH"] = "src"
+    subprocess.run([sys.executable], env=env)  # refused
+    subprocess.run([sys.executable], env=e)  # refused
+
+
+def changed_after_alias(home):
+    env = child_env(home)
+    e = env
+    env["PYTHONPATH"] = "src"
+    subprocess.run([sys.executable], env=e)  # refused
+
+
+def changed_argv(home):
+    argv = [sys.executable]
+    argv += ["-I", "-m", "knight.cli"]
+    subprocess.run(argv, env=child_env(home))  # changed  # refused
+    more = [sys.executable, "x.py"]
+    more.insert(1, "-E")
+    subprocess.run(more, env=child_env(home))  # changed  # refused
+    sliced = [sys.executable, "x.py"]
+    sliced[1:1] = ["-S"]
+    subprocess.run(sliced, env=child_env(home))  # changed  # refused
 
 
 def shimmed(home):
@@ -398,6 +466,15 @@ def shimmed(home):
     subprocess.run([sys.executable], env=later)
     subprocess.run(["git", "status"])
     subprocess.run([os.path.realpath(sys.executable), "-c", "pass"], env=child_env(home))
+    lima = {"LIMA_HOME": "/l"} if home else {}
+    subprocess.run([sys.executable], env=child_env(home, HOME="/h", **lima))
+    subprocess.run([sys.executable], env={**child_env(home), **lima, **{"LANG": "C"}})
+    subprocess.run([exe, "-c", "pass"], env=child_env(home))
+    py = sys.executable
+    subprocess.run([py] + ["-m", "knight.cli"], env=child_env(home))
+    subprocess.run(f"{py} -m knight.cli", shell=True, env=child_env(home))
+    argv = [sys.executable, "-m", "knight.cli"]
+    subprocess.run(argv, env=child_env(home))
 '''
 
 
@@ -408,9 +485,7 @@ def test_a_python_child_that_loads_no_noanchor_shim_is_an_error(tmp_path):
                                   "tests/fixtures/spawn.py": CHILDREN, "src/knight/stray.py": CHILDREN,
                                   "scripts/tool.py": CHILDREN},
                        allowed={("tests/test_allowed.py", "kept"): "planted"})
-    lines = refused(CHILDREN)
-    flagged = {lines[-4]: "-I", lines[-3]: "-E", lines[-2]: "-IB", lines[-1]: "-S"}
-    want = [f"{line}: {child_flag(flagged[line]) if line in flagged else CHILD_ENV}" for line in lines]
+    want = [f"{line}: {child_reason(CHILDREN.splitlines()[line - 1])}" for line in refused(CHILDREN)]
     assert errors == ([f"tests/helpers/spawn.py:{w}" for w in want]
                       + [f"tests/test_allowed.py:{w}" for w in want[2:]]
                       + [f"tests/test_children.py:{w}" for w in want])
