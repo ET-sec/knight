@@ -1308,6 +1308,8 @@ def test_watch_refuses_an_interval_under_one_second(seconds, capsys, monkeypatch
 # --- knight status --streamer shows an alias in place of each engagement id ---------------
 CANARY_ENG = "acme-canary-q4"
 LANE_ENG = "zeta-canary-q4"
+# A pause reason an operator chose, which names an engagement: --streamer must not print it.
+NAMED_REASON = CANARY_ENG.replace("-", "_")
 
 
 def alias_of(engagement: str) -> str:
@@ -1317,13 +1319,16 @@ def alias_of(engagement: str) -> str:
 
 def three_engagements(signed: tuple[Path, Path], tmp_path: Path, daemon: knightd.Daemon, capsys) -> list[str]:
     """ENG with three queued calls, one in flight, one at a stage and one stale; CANARY_ENG paused by its flag alone;
-    LANE_ENG with a held lane and no pause. Give ENG's call ids."""
+    LANE_ENG with a held lane, paused through the control socket for NAMED_REASON. Give ENG's call ids."""
     ids = queued(signed, tmp_path, daemon, 3, capsys)
     place(ids[0])
     place(ids[1], label=None, stage="prepare", since=1129.0)
     place(ids[2], pid=os.getppid())
     control.write_pause(CANARY_ENG, control.DEFAULT_REASON, "operator", os.getpid())
     control.write_lanes(LANE_ENG, {"exploit": control.DECOY_STOP})
+    paused = kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": LANE_ENG, "reason": NAMED_REASON},
+                    kf.control_path())
+    assert paused["refused"] == []
     return ids
 
 
@@ -1345,8 +1350,15 @@ def test_streamer_replaces_every_engagement_id_in_text_json_and_watch(signed, tm
         slept, watched_json = watching(capsys, monkeypatch, "--json", "--streamer", passes=2)
     aliases = sorted(alias_of(n) for n in names)
     for out in (text, one, watched, watched_json, json.dumps(view)):
-        for name in names:
+        for name in (*names, NAMED_REASON):
             assert name not in out and name.upper() not in out.upper()
+    # A reason Knight writes is shown as it is; any other, which an operator chose and may name an engagement, as
+    # cli.STREAMER_REASON.
+    assert f"{LANE_ENG}: paused ({NAMED_REASON})" in plain.splitlines()
+    assert f"{alias_of(LANE_ENG)}: paused (other)" in text.splitlines()
+    assert f"{alias_of(CANARY_ENG)}: paused (operator)" in text.splitlines()
+    assert {e["engagement"]: e["pause"]["reason"] for e in view["engagements"]} == {
+        alias_of(ENG): "operator", alias_of(CANARY_ENG): "operator", alias_of(LANE_ENG): "other"}
     assert [e["engagement"] for e in view["engagements"]] == aliases
     heads = [line.split(":")[0] for line in text.splitlines() if line.startswith("eng-")]
     assert heads == aliases

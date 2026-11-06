@@ -1231,6 +1231,11 @@ ALIAS_START = "eng-"
 ALIAS_DIGITS = 8
 # What status --streamer prints in place of a refusal, whose text may name an engagement.
 STREAMER_REFUSAL = "knight status could not read its view; run it without --streamer to see why"
+# The pause reasons status --streamer shows as they are: those Knight writes itself. Any other is one an operator chose
+# (knight pause through the control socket), which may name an engagement, and is shown as STREAMER_REASON.
+STREAMER_REASONS = frozenset({control.DEFAULT_REASON, commitsvc.RESTART, knightd.CHAIN_BROKEN,
+                              knightd.RECONCILE_FAILED, knightd.HALTED})
+STREAMER_REASON = "other"
 # Whose a record status reads is, by the lock holder's pid and that process's start time: the running knightd's, a
 # stale one's (knightd down, or a record another process left), or not known (the lock file cannot be read).
 WHOSE_RUNNING = "running_knightd"
@@ -1463,10 +1468,18 @@ def _alias(engagement: str) -> str:
 
 def _streamed(view: dict[str, Any]) -> dict[str, Any]:
     """`view` (_status_view) with each engagement id replaced by its alias (_alias) and the engagements in the order
-    of their aliases, so their order names none of them. Call ids are left as they are; no other field of the view
-    holds an engagement id."""
-    engagements = [{**entry, "engagement": _alias(entry["engagement"])} for entry in view["engagements"]]
+    of their aliases, so their order names none of them, and each pause reason outside STREAMER_REASONS replaced by
+    STREAMER_REASON, since an operator's reason may name an engagement. Call ids are left as they are; no other field
+    of the view holds an engagement id."""
+    engagements = [{**entry, "engagement": _alias(entry["engagement"]), "pause": _streamed_pause(entry["pause"])}
+                   for entry in view["engagements"]]
     return {**view, "engagements": sorted(engagements, key=lambda entry: entry["engagement"])}
+
+
+def _streamed_pause(pause: dict[str, Any]) -> dict[str, Any]:
+    if pause["reason"] is None or pause["reason"] in STREAMER_REASONS:
+        return pause
+    return {**pause, "reason": STREAMER_REASON}
 
 
 def _status_view(args: argparse.Namespace) -> dict[str, Any]:
