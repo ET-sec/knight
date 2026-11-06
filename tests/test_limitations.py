@@ -329,11 +329,11 @@ WRAPPER_TAKEN_SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT", "SIGUSR1", "S
 
 
 def test_the_in_image_wrapper_takes_every_signal_that_would_end_it_before_its_final_frame() -> None:
-    """Closed in slice 3.6 pull request 3b: the wrapper forwards SIGTERM and takes and
-    drops every other signal the Go runtime ends or crashes a program for when another process sends it, so no Known
-    gaps row says a signal from the tool ends it, and the user id row names each one the wrapper takes."""
+    """Closed for kill and tgkill: the wrapper forwards
+    SIGTERM and takes and drops every other signal the Go runtime ends or crashes a program for when another process
+    sends it with kill or tgkill, and the user id row names each one the wrapper takes. A queued fault signal is the
+    Known gaps row of the next test."""
     rows = _gap_rows()
-    assert not [row for row in rows if "can end the in-image wrapper before its final frame" in row[0]], "the signal row is still a Known gap"
     # What the row names is what wrapper/main.go and its linux file take, SIGSTKFLT being linux's alone.
     main = (ROOT / "wrapper" / "main.go").read_text()
     lists = main.split("var forwarded", 1)[1].split("func main()", 1)[0]
@@ -344,8 +344,69 @@ def test_the_in_image_wrapper_takes_every_signal_that_would_end_it_before_its_fi
     gap, effect, closed = _row_with(rows, "The in-image wrapper shares its tool's user id")
     for name in WRAPPER_TAKEN_SIGNALS:
         assert f"`{name}`" in effect, f"the user id row does not say the wrapper takes {name}"
-    for phrase in ("`forwarded` and `absorbed` in `wrapper/main.go`", "takes and drops", "before its final frame", "Go runtime"):
+    for phrase in ("`forwarded` and `absorbed` in `wrapper/main.go`", "takes and drops", "before its final frame", "Go runtime",
+                   "with `kill` or `tgkill`"):
         assert phrase in effect, f"the user id row does not say {phrase!r}"
+
+
+# The signals the Go runtime still crashes the wrapper for when the tool queues them:
+# on linux the runtime routes a signal to signal.Notify only when its code is SI_USER or SI_TKILL, or when its
+# table entry is _SigNotify. SIGSEGV, SIGBUS and SIGFPE are _SigPanic, and SIGILL, SIGTRAP, SIGSTKFLT and SIGSYS are
+# _SigThrow, none of them _SigNotify; SIGABRT is _SigNotify, so the wrapper takes it however it was sent.
+WRAPPER_QUEUED_FATAL_SIGNALS = ("SIGILL", "SIGTRAP", "SIGBUS", "SIGFPE", "SIGSEGV", "SIGSTKFLT", "SIGSYS")
+
+
+# Every way the wrapper's docs can say no signal from the tool can end it, with no word on how the signal was sent.
+UNQUALIFIED_SIGNAL_CLAIM = re.compile(
+    r"(?i)(every|each|any|all)\s+signals?\s+the\s+(Go\s+)?runtime\s+(ends|crashes)[^.|]*?when\s+another\s+process\s+sends\s+(it|them)"
+    r"(?!\s+with\s+`?kill`?)"
+    r"|a\s+signal\s+from\s+the\s+tool\s+cannot\s+end\s+the\s+wrapper"
+    r"|so\s+a\s+tool\s+that\s+signals\s+its\s+parent\s+cannot\s+end\s+the\s+wrapper"
+)
+
+
+def test_the_unqualified_signal_claim_pattern_catches_each_known_shape() -> None:
+    """The pattern the next test reads with catches each sentence that was wrong and none of the narrowed ones."""
+    for claim in ("these are every signal the Go runtime ends or crashes a program for when another process sends it",
+                  "so a signal from the tool cannot end the wrapper before its final frame",
+                  "these cover every signal the runtime ends a program for when another process sends it",
+                  "so a tool that signals its parent cannot end the wrapper before its final frame"):
+        assert UNQUALIFIED_SIGNAL_CLAIM.search(claim), claim
+    for narrowed in ("every signal the Go runtime ends or crashes a program for when another process sends it with `kill` or `tgkill`",
+                     "every signal the runtime ends a program for when another process sends it with kill or tgkill"):
+        assert not UNQUALIFIED_SIGNAL_CLAIM.search(narrowed), narrowed
+
+
+def test_limitations_says_a_queued_fault_signal_from_the_tool_still_ends_the_wrapper() -> None:
+    """A fault signal the tool queues with sigqueue or rt_sigqueueinfo
+    carries the code SI_QUEUE, which the Go runtime does not take for a signal another process sent, so it crashes the
+    wrapper with no final frame however the wrapper asked for it. A Known gaps row says so, and neither the user id row,
+    wrapper/README.md nor the comment on `absorbed` claims a signal from the tool cannot end the wrapper."""
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "A fault signal its tool queues can end the in-image wrapper before its final frame")
+    for name in WRAPPER_QUEUED_FATAL_SIGNALS:
+        assert f"`{name}`" in effect, f"the queued signal row does not name {name}"
+    assert "`SIGABRT`" not in effect, "the queued signal row names SIGABRT, which the wrapper takes however it was sent"
+    assert set(WRAPPER_QUEUED_FATAL_SIGNALS) < set(WRAPPER_FATAL_SIGNALS)
+    for phrase in ("`sigqueue`", "`rt_sigqueueinfo`", "`SI_QUEUE`", "`kill`", "`tgkill`", "65534", "process 1",
+                   "no final frame", "`tool_exit`", "`absorbed` in `wrapper/main.go`", "Go runtime"):
+        assert phrase in effect, f"the queued signal row does not say {phrase!r}"
+    assert closed.startswith("Not yet scheduled: a wrapper under a user id of its own"), closed
+    # The user id row's own close is the same one, so the two rows close together.
+    assert _row_with(rows, "The in-image wrapper shares its tool's user id")[2] == closed
+    texts = {
+        "LIMITATIONS.md": " ".join(_row_with(rows, "The in-image wrapper shares its tool's user id")),
+        "wrapper/README.md": (ROOT / "wrapper" / "README.md").read_text(),
+        "wrapper/main.go": (ROOT / "wrapper" / "main.go").read_text(),
+        "wrapper/signals_linux.go": (ROOT / "wrapper" / "signals_linux.go").read_text(),
+    }
+    for where, text in texts.items():
+        flat = re.sub(r"\s*//\s*|\s+", " ", text)
+        found = UNQUALIFIED_SIGNAL_CLAIM.search(flat)
+        assert not found, f"{where} still says {found.group(0)!r}"
+    readme = re.sub(r"\s+", " ", texts["wrapper/README.md"])
+    for phrase in ("`sigqueue`", "`SI_QUEUE`", "no final frame", "with `kill` or `tgkill`"):
+        assert phrase in readme, f"wrapper/README.md does not say {phrase!r}"
 
 
 def test_decision_0039_notes_output_manifest_as_a_tool_failure() -> None:

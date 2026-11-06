@@ -52,10 +52,12 @@ var forwarded = []os.Signal{syscall.SIGTERM}
 // absorbed are the signals the wrapper takes and drops. Left to the Go runtime, SIGINT and SIGHUP from the tool
 // would end the wrapper, and SIGQUIT, SIGABRT, SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS and, on linux,
 // SIGSTKFLT (stackFault) would crash it with exit 2 and a stack dump; either way with no final frame, even as process
-// 1. SIGUSR1 and SIGUSR2 are dropped with them. With SIGTERM in forwarded, these cover every signal the runtime ends a
-// program for when another process sends it.
+// 1. SIGUSR1 and SIGUSR2 are dropped with them. With SIGTERM in forwarded, these are every signal the runtime ends a
+// program for when another process sends it with kill or tgkill.
 // They are caught on a channel that is drained, since an ignored signal would stay ignored in the tool after exec.
-// Only a signal another process sent reaches the channel: a fault in the wrapper's own code still crashes it.
+// Only a signal another process sent reaches the channel: a fault in the wrapper's own code still crashes it. So does
+// SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS or SIGSTKFLT when the tool queues it with sigqueue, since the
+// runtime reads its code, SI_QUEUE, as a fault (LIMITATIONS.md, Known gaps).
 var absorbed = append([]os.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2,
 	syscall.SIGABRT, syscall.SIGILL, syscall.SIGTRAP, syscall.SIGBUS, syscall.SIGFPE, syscall.SIGSEGV, syscall.SIGSYS},
 	stackFault...)
