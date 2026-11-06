@@ -3530,6 +3530,32 @@ def test_a_broker_killed_by_a_halt_or_a_lane_stop_before_it_was_ready_reads_halt
 
 
 @needs_opa
+@pytest.mark.parametrize("stop", ["halt", "lane"])
+def test_a_broker_a_halt_or_a_lane_stop_ended_whose_kill_was_not_confirmed_keeps_its_start_open(signed, box, brokers, idle_daemons, monkeypatch, stop):
+    # The halted branch's `unstopped` mark: a change that dropped it once passed every test.
+    # A broker that ended before ready during a halt or a lane stop, whose kill its daemon did not confirm, may still
+    # run holding the key: the lookup reads halted, and its query keeps the start open (audit.open_starts). A halt
+    # whose sweep reached the call's daemon closes the start itself, so this one's sweep reaches none, as a halt on a
+    # daemon that did not answer would.
+    if stop == "halt":
+        monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    lane = []
+    brokers.left = "docker kill exited with 1, and docker ps still lists it"
+    brokers.fails = f"the broker for censys key {key_id} ended before it was ready; {brokers.left}"
+    brokers.on_start = (lambda: audit.halt("lab-001", "drill", "tester")) if stop == "halt" else (lambda: lane.append(True))
+    result = censys_lookup(box, doc, lane_stopped=lambda: LANE_STOP if lane else None)
+    cls = failure.POLICY if stop == "halt" else failure.DECOY
+    assert (result.status, result.failure_class) == ("halted", cls), result.reasons
+    (q,) = entries(osint.QUERY)
+    assert q["sent"] is False and q["status"] == "halted" and q["failure_class"] == cls
+    assert q.get("unstopped") is True and brokers.fails in q["reasons"][0]
+    assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [q["start_entry"]]
+    assert box.cmds == [] and KEY_CANARY.decode() not in chain_text()
+
+
+@needs_opa
 def test_a_broker_host_off_the_sources_endpoints_is_refused_infra_fatal(signed, box, brokers, monkeypatch):
     # The broker connects to the address the gate passed for the destination, so its host must be that destination,
     # one of the source's catalog endpoints; a profile that names another is Knight's own fault.

@@ -267,7 +267,7 @@ def test_key_add_has_no_option_that_takes_the_key(
     assert key_entries() == [] and not key_file().exists()
 
 
-# What a key command says of words it does not take, which it never repeats (cli._KeyParser).
+# What a command under knight osint says of words it does not take, which it never repeats (cli._OsintParser).
 UNKNOWN_WORDS = "does not take one or more of the words given"
 
 
@@ -306,6 +306,85 @@ def test_a_key_given_as_a_word_a_key_command_does_not_take_is_never_repeated(
         assert UNKNOWN_WORDS in captured.err, captured.err
         assert CANARY.decode() not in captured.err + captured.out
     assert key_entries() == [] and not key_file().exists()
+
+
+def test_no_parser_under_knight_osint_repeats_a_word_the_operator_typed(
+    monkeypatch, capsys
+):
+    # Only the parsers of the key commands refused without repeating,
+    # so a key typed before `add` or in place of a command name came back in argparse's "invalid choice" refusal,
+    # from the parser of `knight osint key` or of `knight osint`. Failed before its change: stderr held the canary.
+    canary = CANARY.decode()
+    leaked = []
+    monkeypatch.setattr(sys, "stdin", _Stdin(tty=False))
+    monkeypatch.setattr(getpass, "getpass", _never_getpass)
+    for argv in (
+        ["osint", "key", "--key", canary, "add"],
+        ["osint", "key", canary],
+        ["osint", "--key", canary, "key", "list"],
+        ["osint", canary],
+        # An ambiguous option, a value of the wrong type and a value given to an option that takes none: argparse
+        # quotes each one back.
+        ["osint", "run", f"--s={canary}"],
+        ["osint", "list", ENGAGEMENT, "--passphrase-fd", canary],
+        ["osint", "queries", ENGAGEMENT, f"--json={canary}"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(argv)
+        captured = capsys.readouterr()
+        said = captured.err + captured.out
+        if exc.value.code != 2 or canary in said or UNKNOWN_WORDS not in captured.err:
+            leaked.append((argv[1:], exc.value.code, said))
+    assert leaked == []
+    # A missing argument names only the command's own arguments, so its text stays argparse's.
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["osint", "key", "list"])
+    assert exc.value.code == 2
+    assert "the following arguments are required: engagement" in capsys.readouterr().err
+    # A command outside knight osint keeps argparse's own refusal.
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["scope", canary])
+    assert (
+        exc.value.code == 2 and f"invalid choice: '{canary}'" in capsys.readouterr().err
+    )
+
+
+def _documented_osint_commands() -> list[list[str]]:
+    """Each `knight osint` command line in docs/tools/osint.md's code blocks, with its placeholders filled."""
+    page = (ROOT / "docs" / "tools" / "osint.md").read_text()
+    found, fenced = [], False
+    for line in page.splitlines():
+        if line.startswith("```"):
+            fenced = not fenced
+            continue
+        # A line that pipes a secrets tool into the command: the command is what follows the pipe.
+        command = line.split("| ", 1)[-1].strip()
+        if fenced and command.startswith("knight osint "):
+            found.append(command.replace("<engagement>", ENGAGEMENT).split()[1:])
+    return found
+
+
+def test_every_knight_osint_command_the_tools_page_shows_still_parses(monkeypatch):
+    # The refusal that repeats no word covers every parser under knight osint: each command line the page shows still
+    # reaches its own command, run here through cli.main with the commands themselves stubbed.
+    reached = []
+    names = (
+        "_osint_run",
+        "_osint_list",
+        "_osint_queries",
+        "_osint_key_add",
+        "_osint_key_list",
+        "_osint_key_remove",
+    )
+    for name in names:
+        monkeypatch.setattr(
+            cli, name, lambda args, name=name: reached.append(name) or 0
+        )
+    commands = _documented_osint_commands()
+    assert len(commands) >= 8, commands
+    for argv in commands:
+        assert cli.main(argv) == 0, argv
+    assert set(reached) == set(names), reached
 
 
 def test_a_key_for_a_source_with_no_broker_is_refused(signed, monkeypatch, capsys):

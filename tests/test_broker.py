@@ -1309,6 +1309,14 @@ take(int.from_bytes(head, "big") if len(head) == 4 else 0)
 if mode == "error":
     say('{{"error": "key_rule"}}')
     sys.exit(1)
+if mode == "error-hang":
+    say('{{"error": "key_rule"}}')
+    time.sleep(60)
+    sys.exit(1)
+if mode == "early-garbage":
+    say("this is not json")
+    to_end()
+    sys.exit(0)
 if mode == "exit":
     sys.exit(0)
 if mode == "silent":
@@ -1572,18 +1580,53 @@ def test_a_broker_that_ends_saying_nothing_before_it_is_ready_is_refused_as_ende
     assert info.value.left is None
 
 
+# Each way a broker can fail before it says ready: the fake docker command line's mode, and what its error says.
+NOT_READY = {
+    # Its standard input closed before the harness wrote the key frame (start's OSError branch).
+    "stdin-closed": ("silent", "closed its standard input before it took the key"),
+    # It said a broker error code and then did not end within CLOSE_SECONDS.
+    "error-code": ("error-hang", "ended before it was ready: key_rule"),
+    # It said a line a broker never prints before ready.
+    "garbled": (
+        "early-garbage",
+        "said something a broker never prints before it was ready",
+    ),
+    # Its output reached end of file with no line at all.
+    "end-of-file": ("exit", "ended before it was ready"),
+    # It said nothing within READY_SECONDS.
+    "timeout": ("silent", "did not say it was ready within"),
+}
+
+
+@pytest.mark.parametrize("how", NOT_READY.keys())
 @pytest.mark.parametrize("confirmed", [True, False])
 def test_a_broker_error_names_why_its_broker_may_still_run(
-    kb, fake_docker, monkeypatch, confirmed
+    kb, fake_docker, monkeypatch, confirmed, how
 ):
     # A broker that never said ready is killed by name. When the daemon does not confirm that kill, the error carries
-    # why on `left`, so the call that raised it can keep its start open for a halt or knight reconcile to find.
-    fake_docker.set("mode", "silent")
+    # why on `left`, so the call that raised it can keep its start open for a halt or knight reconcile to find. Four
+    # of the five ways once had no test: `left=None` at any of them passed.
+    mode, says = NOT_READY[how]
+    fake_docker.set("mode", mode)
     fake_docker.set("kill_exit", "0" if confirmed else "1")
     fake_docker.set("ps", "" if confirmed else "0123456789ab\n")
     monkeypatch.setattr(kb, "READY_SECONDS", 0.5)
+    monkeypatch.setattr(kb, "CLOSE_SECONDS", 0.5)
+    if how == "stdin-closed":
+
+        def closed(stdin, key):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        monkeypatch.setattr(kb, "_write_frame", closed)
     with pytest.raises(kb.BrokerError) as info:
         launch(kb)
+    assert says in str(info.value), str(info.value)
+    if how == "end-of-file":
+        assert "within" not in str(info.value)
+    # None of these ended on its own, so each is killed by name. A garbled line starts the kill on the reader thread
+    # while start asks for it too, so that one may be sent twice; every kill names the broker alone.
+    kills = [s for s in fake_docker.subs() if s[0] == "kill"]
+    assert kills and all(k == ["kill", BROKER_NAME] for k in kills), kills
     if confirmed:
         assert info.value.left is None and "may still run" not in str(info.value)
     else:

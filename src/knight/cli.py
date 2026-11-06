@@ -55,7 +55,7 @@ import time
 import warnings
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import getpass
 
@@ -915,19 +915,31 @@ def _descriptor_number(value: str) -> int:
     return number
 
 
-class _KeyParser(argparse.ArgumentParser):
-    """The parser of each `knight osint key` command: words it does not take are refused with text that repeats none.
+# What a command under `knight osint` says of a command line it does not take, repeating none of its words.
+_UNTAKEN = ("it does not take one or more of the words given, which are not repeated here since one may be an API key; "
+            "a key is read on a terminal or from --key-fd N")
+# argparse's refusal of a missing argument, which names only the command's own arguments.
+_MISSING_ARGUMENTS = "the following arguments are required: "
 
-    argparse's own refusal names every word it did not take, so `knight osint key add --key VALUE` would print the
-    key on standard error, where a terminal or a continuous integration (CI) log keeps it.
+
+class _OsintParser(argparse.ArgumentParser):
+    """The parser of `knight osint` and of every command under it: no refusal repeats a word the operator typed.
+
+    argparse's own refusals quote what they refuse: a word no argument takes, a command name it does not know, an
+    ambiguous option, a value of the wrong type and a value given to an option that takes none. So
+    `knight osint key add --key VALUE` or `knight osint key VALUE` would print the key on standard error, where a
+    terminal or a continuous integration (CI) log keeps it. Each of those reads `_UNTAKEN`; a missing argument keeps
+    argparse's text, which names the command's own arguments alone.
     """
 
     def parse_known_args(self, args: Any = None, namespace: Any = None) -> Any:
         parsed, extras = super().parse_known_args(args, namespace)
         if extras:
-            self.error("it does not take one or more of the words given, which are not repeated here since one may be "
-                       "an API key; a key is read on a terminal or from --key-fd N")
+            self.error(_UNTAKEN)
         return parsed, extras
+
+    def error(self, message: str) -> NoReturn:
+        super().error(message if message.startswith(_MISSING_ARGUMENTS) else _UNTAKEN)
 
 
 def _personal_fields(fd: int | None) -> dict[str, Any]:
@@ -2916,7 +2928,11 @@ def build_parser() -> argparse.ArgumentParser:
     cb.set_defaults(func=_authorize_callback)
 
     osint_cmd = sub.add_parser("osint", help="organization-level OSINT: ask a listed source about a listed subject, and list what was found")
-    osint_sub = osint_cmd.add_subparsers(dest="osint_cmd", required=True)
+    # Every parser under knight osint refuses without repeating a word (_OsintParser), since that word may be a key.
+    # add_parser builds each top-level command's parser from one class, so this one takes its class here; the
+    # commands under it take theirs through parser_class.
+    osint_cmd.__class__ = _OsintParser
+    osint_sub = osint_cmd.add_subparsers(dest="osint_cmd", required=True, parser_class=_OsintParser)
     orun = osint_sub.add_parser("run", help="verify the scope, then ask one source about one subject the scope lists")
     orun.add_argument("--scope", required=True)
     orun.add_argument("--pub", required=True, help="the operator's public key")
@@ -2938,8 +2954,7 @@ def build_parser() -> argparse.ArgumentParser:
     _passphrase_option(oq)
     oq.set_defaults(func=_osint_queries)
     okey = osint_sub.add_parser("key", help="keep one sealed API key per source for an engagement, for a source whose lookups run through the broker")
-    # Each key command refuses a word it does not take without repeating it (_KeyParser), since that word may be a key.
-    okey_sub = okey.add_subparsers(dest="key_cmd", required=True, parser_class=_KeyParser)
+    okey_sub = okey.add_subparsers(dest="key_cmd", required=True, parser_class=_OsintParser)
     # No option takes the key itself: a key on the command line or in the environment stays in shell history and process listings.
     # allow_abbrev is off so a mistyped --key is never taken as --key-fd, whose refusal would repeat the value.
     kadd = okey_sub.add_parser("add", allow_abbrev=False, help="store a source's API key sealed in the engagement the scope names, replacing an earlier one; "
