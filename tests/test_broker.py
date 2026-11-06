@@ -1907,7 +1907,7 @@ def test_a_broker_error_names_why_its_broker_may_still_run(
         def closed(stdin, key):
             raise BrokenPipeError(32, "Broken pipe")
 
-        monkeypatch.setattr(kb, "_write_frame", closed)
+        monkeypatch.setattr(kb, "write_frame", closed)
     with pytest.raises(kb.BrokerError) as info:
         launch(kb)
     assert says in str(info.value), str(info.value)

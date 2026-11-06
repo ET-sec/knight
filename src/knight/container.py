@@ -71,7 +71,7 @@ container stopped when nobody confirmed it, and the chain keeps a committed
 call's start open until the next halt reaches its daemon or knight reconcile
 confirms the kill and writes a `slot_release`.
 
-A call handed a credential broker (broker.py) runs it between its
+A call handed a credential broker (broker.py, GA-297) runs it between its
 guard and its tool: once the guard is up, the last stop asked, the commit
 written and the timeout cut, the broker starts in the guard's network and
 takes its key on its own standard input, apart from the tool's, which for a
@@ -91,6 +91,23 @@ wire.INTERVAL_SECONDS until the process ends. `consume`, the call's
 run.FramedCapture, is handed the container's stdout as it arrives, under the
 same cap and the same kill as a buffered call (daemons.bounded), so the
 outcome holds no stdout of its own.
+
+A tool that speaks no HTTP cannot sit behind the broker, and for it the
+owner ruled (GA-297): "Fallback, for a non-HTTP tool only: one-shot delivery
+over a pipe or an anonymous memory file descriptor that the tool reads once
+and zeroes. Never environment, files in the container, argv or image
+config." Such a tool's profile names `credential_delivery: stdin` and
+promises `reads_key_once: true` (profile.py), and a call to it is handed its
+key as a broker.Credential. The tool runs with `-i`; once its container
+starts the harness writes the frame the broker takes, a 4-byte big-endian
+length and the key, on the tool's standard input and closes it at once
+(key_feed), and the key is zeroed on every path, a write the tool refused
+included. Such a profile names no broker and no `output`, since the
+wrapper reads a wrapped tool's standard input as its control stream, and
+check_delivery refuses a key handed any other call. scripts/check_repo.py
+refuses every other way a key could reach a tool: a profile or catalog key
+named env, environment or key_file, a slot that names a key, or an image
+ENV that names one. No catalog tool takes its key this way yet.
 
 Once per call, after its images and before any container, the caller asks the
 backend who its daemon is: the name and socket Knight reaches it by, the id
@@ -325,6 +342,30 @@ def check_isolation(isolation: Isolation, *, broker: object = None) -> None:
             raise RunError("a resolve spec opens Docker's resolver alone and takes no port")
 
 
+def check_delivery(prof: profile.Profile, isolation: Isolation, credential: object, broker: object = None) -> None:
+    """Refuse a key on the tool's standard input anywhere but the one call that takes it: every backend calls this first.
+
+    A key handed a call is a broker.Credential, for a profile that names `credential_delivery: stdin`, and such a
+    profile's call needs one, since its tool reads its standard input for it. A call takes its key from a broker or on
+    its tool's standard input, never both, and a wrapped tool takes none there, since its standard input is the
+    wrapper's control stream; profile.validate refuses such a profile, and this holds for one built some other way.
+    """
+    tool = prof.data.get("id")
+    stdin = prof.credential_delivery == "stdin"
+    if credential is None:
+        if stdin:
+            raise RunError(f"{tool} takes its key on its standard input, and the call was handed none")
+        return
+    if not isinstance(credential, brokers.Credential):
+        raise RunError(f"a call's key on standard input is a broker.Credential, not {type(credential).__name__}")
+    if broker is not None:
+        raise RunError("a call takes its key from a broker or on its tool's standard input, not both")
+    if not stdin:
+        raise RunError(f"{tool} names no credential_delivery: stdin, so its tool takes no key on its standard input")
+    if wrapped(prof, isolation):
+        raise RunError("a wrapped tool's standard input is its control stream and takes no key")
+
+
 @dataclass
 class Outcome:
     """What came of one run: the tool's output, or why it stopped before the tool started.
@@ -383,7 +424,7 @@ class Backend(Protocol):
     def image_id(self, wanted: str) -> str | None:
         """The id this backend's daemon gives the image `wanted` now, or None when it has no such image.
 
-        The daemon's own word, asked before the run: it says which image the daemon held then, never what ran,
+        The daemon's own word, asked before the run: it says which image the daemon held then, never what ran (GA-032),
         and a container still runs by its image's name. Raises daemons.DaemonError when the daemon fails in any way
         other than saying it has no such image, a daemon that does not answer in time included (daemons.DaemonTimeout),
         and images.ImageError when it gives an id that is not sha256:<64 hexadecimal characters>.
@@ -443,6 +484,7 @@ class Backend(Protocol):
         broker: brokers.Launch | None = None,
         consume: daemons.Consumer | None = None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
+        credential: brokers.Credential | None = None,
     ) -> Outcome:
         """Run one tool container under `isolation`, behind a guard of its own, or with no network for a `none` spec.
 
@@ -488,6 +530,11 @@ class Backend(Protocol):
         `inputs`, each a sha256 input member's name, the pin the harness checked it against and its bytes
         (run.check_input_members), go to a wrapped call's container as input frames after its control header, and the
         wrapper checks each against its pin again before the tool starts; a call that is not wrapped sends none.
+        `credential`, a broker.Credential, is the key of a tool whose profile names `credential_delivery: stdin`, and
+        such a call needs one. The tool runs with `-i`, and key_feed writes the key's one frame on its standard input
+        once its container starts and closes it. check_delivery refuses a key with everything check_isolation refuses,
+        and the key is zeroed on every path, a refused or stopped call's included. A call handed no key runs exactly
+        as it did before.
         """
         ...
 
@@ -603,15 +650,32 @@ def control_feed(header: bytes, inputs: bytes = b"") -> daemons.Feed:
     return feed
 
 
+def key_feed(credential: brokers.Credential) -> daemons.Feed:
+    """A stdin feed for daemons.bounded that writes the key's one frame (broker.write_frame) and zeroes the key.
+
+    It returns once the frame is written, and daemons' writer closes the pipe then, so the tool reads one frame and the
+    end of its input. The key is zeroed in the `finally`, after a write the tool's closed pipe refused too.
+    """
+
+    def feed(pipe: IO[bytes], ended: threading.Event) -> None:
+        try:
+            brokers.write_frame(pipe, credential.key)
+        finally:
+            credential.zero()
+
+    return feed
+
+
 def container_argv(
     prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "", image: str | None = None, *, daemon: daemons.Daemon,
     call_id: str | None = None, attempt: int | None = None, deadline: datetime | None = None, runtime: str | None = None, wrapped: bool = False,
+    stdin: bool = False,
 ) -> list[str]:
     if not image:
         # The backend made the image ready before the call was claimed; a build here would land on whatever daemon built it.
         raise RunError(f"no image was made ready for {prof.data.get('id')!r}; the backend makes it ready before the call is claimed")
     # --log-driver none: Docker keeps no copy of the tool's output under its data root, so the output lives only in
-    # the folders records.py writes under $KNIGHT_HOME (06-build-review).
+    # the folders records.py writes under $KNIGHT_HOME (06-build-review, slice 1.4).
     cmd = daemon.argv(
         "run", "--rm", "--log-driver", "none", "--name", name,
         "--label", f"knight.run={run_id}",
@@ -636,8 +700,9 @@ def container_argv(
         # The wrapper is the entrypoint, with stdin open for its control stream; the tool's path, its arguments and the
         # deadline travel in the control header, so nothing follows the image.
         return cmd + ["-i", "--entrypoint", WRAPPER, image]
-    # The binary is the entrypoint and argv[1:] its arguments: no shell parses them.
-    return cmd + ["--entrypoint", prof.binary, image, *argv[1:]]
+    # The binary is the entrypoint and argv[1:] its arguments: no shell parses them. A tool that takes its key on its
+    # standard input (key_feed) runs with it open; every other call's words are as they were.
+    return cmd + [*(("-i",) if stdin else ()), "--entrypoint", prof.binary, image, *argv[1:]]
 
 
 def _capture(
@@ -937,13 +1002,17 @@ class Docker:
         broker: brokers.Launch | None = None,
         consume: daemons.Consumer | None = None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
+        credential: brokers.Credential | None = None,
     ) -> Outcome:
         try:
-            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs)
+            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs, credential)
         finally:
             # broker.start zeroes the key once the broker has it; a call refused or stopped before that zeroes it here.
             if isinstance(broker, brokers.Launch) and isinstance(broker.credential, brokers.Credential):
                 broker.credential.zero()
+            # key_feed zeroes a tool's own key once it is written; a call refused or stopped before that zeroes it here.
+            if isinstance(credential, brokers.Credential):
+                credential.zero()
 
     def _run(
         self,
@@ -962,9 +1031,11 @@ class Docker:
         launch: brokers.Launch | None,
         consume: daemons.Consumer | None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
+        credential: brokers.Credential | None,
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
         check_isolation(isolation, broker=launch)
+        check_delivery(prof, isolation, credential, launch)
         check_runtime(isolation, self.identity)
         why = stopped(False) if stopped else None
         if why:
@@ -1035,7 +1106,7 @@ class Docker:
                 cmd = container_argv(
                     prof, argv, f"container:{guard_name}" if guarded else NONE, name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,
                     call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
-                    runtime="runsc" if isolation.isolation == "gvisor" else None, wrapped=wrap,
+                    runtime="runsc" if isolation.isolation == "gvisor" else None, wrapped=wrap, stdin=credential is not None,
                 )
                 # Built from the timeout as cut above, so the wrapper's deadline is past the kill this call waits for.
                 keep = isolation.max_output or MAX_OUTPUT
@@ -1046,6 +1117,9 @@ class Docker:
                     )
                     if wrap else None
                 )
+                if credential is not None:
+                    # check_delivery has refused a key for a wrapped tool, so this feed is the tool's standard input alone.
+                    feed = key_feed(credential)
                 started = time.monotonic()
                 try:
                     # A call bound to this thread (observe.bind, knightd's pump) is named with its docker run in flight, in

@@ -2035,6 +2035,10 @@ if "knight.role=broker" in args:
 log("tool_run")
 if "-i" in args:
     keep("tool_stdin.bin", os.read(0, 65536))
+    if os.path.exists(os.path.join(HERE, "tool_reads_to_eof")):
+        while chunk := os.read(0, 65536):
+            keep("tool_stdin.bin", chunk)
+        log("tool_stdin_eof")
 out = os.path.join(HERE, "tool_out.bin")
 os.write(1, open(out, "rb").read() if os.path.exists(out) else b"<nmaprun/>")
 log("tool_end")
@@ -2154,3 +2158,102 @@ def test_a_stand_in_capture_that_keeps_stdout_whole_has_it_handed_on_and_left_ou
 
     proc = container._container(["x"], "c", 10, kill=lambda name: None, consume=consume)
     assert (proc.returncode, proc.stdout, proc.stderr, b"".join(got)) == (0, b"", b"err", b"abc")
+
+
+# --- A non-HTTP tool takes its key once on its standard input ----------------------
+# The owner's fallback for a tool that speaks no HTTP: the key goes to the tool itself, once, over a pipe it reads once
+# and zeroes. No catalog tool uses it yet, so the tool here is nmap's unwrapped profile with the two keys set. Each
+# test below failed before the fix: Docker.run and the fake took no `credential`, and container had no key_feed.
+
+STDIN_TOOL = profile.Profile({**UNWRAPPED.data, "credential_delivery": "stdin", "reads_key_once": True})
+FRAME = struct.pack(">I", len(CANARY)) + CANARY
+
+
+def a_key(key: bytes = CANARY) -> kbroker.Credential:
+    return kbroker.Credential(KEY_ID, bytearray(key))
+
+
+def test_a_stdin_delivery_writes_the_key_once_and_closes_the_pipe(cli):
+    profile.validate(dict(STDIN_TOOL.data), "scout", "nmap")
+    # The fake tool reads its standard input to the end before it ends, so a pipe left open would hang the call.
+    (cli.folder / "tool_reads_to_eof").touch()
+    key = a_key()
+    outcome = container.Docker(daemons.lanes()).run(STDIN_TOOL, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=30, credential=key)
+    assert cli.names() == ["guard_start", "tool_run", "tool_stdin_eof", "tool_end", "guard_remove"]
+    # The frame the broker takes, written once, and the end of the input right after it.
+    assert cli.sent("tool_stdin.bin") == FRAME
+    # The tool's command line is an unwrapped call's with -i before its entrypoint, every other word where it was.
+    plain = dockerargv.args(
+        container.container_argv(UNWRAPPED, ARGV, f"container:{GUARD_NAME}", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes())
+    )
+    at = plain.index("--entrypoint")
+    assert dockerargv.args(cli.argv("tool_run")) == [*plain[:at], "-i", *plain[at:]]
+    # Nowhere else: no word, label or environment of any docker command the call ran (the guard's, any inspect, the
+    # tool's), nothing the outcome holds, and nothing Docker.run could hand the run loop for its chain entries.
+    for event in cli.events():
+        assert CANARY.decode() not in json.dumps(event)
+    assert CANARY not in outcome.proc.stdout and CANARY not in outcome.proc.stderr
+    assert CANARY.decode() not in repr(outcome) + repr(key) + str(key)
+    assert key.key == bytearray(len(CANARY))
+
+
+def test_the_fake_backend_writes_a_stdin_tools_key_as_docker_does():
+    # The fake runs container.key_feed through daemons' writer into a pipe and reads it to its end, so a feed that
+    # left the pipe open would fail here as it hangs a real call.
+    fake = fakebackend.FakeBackend()
+    fake.answers = {"nmap.service_scan": lambda r: b"<nmaprun/>"}
+    key = a_key()
+    outcome = fake.run(STDIN_TOOL, ARGV, "knight-nmap:test", GUARDED, name=NAME, credential=key)
+    run = fake.runs[-1]
+    assert run.key_stdin == FRAME and run.header is None and run.stdin is None
+    assert key.key == bytearray(len(CANARY)) and outcome.proc.returncode == 0
+    # A call with no key keeps no stdin at all.
+    fake.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME)
+    assert fake.runs[-1].key_stdin is None
+
+
+WRAPPED_STDIN_TOOL = profile.Profile({**STDIN_TOOL.data, "output": {"scan.xml": {"max_bytes": 1024}}})
+REFUSED_KEYS = {
+    "not-a-stdin-tool": (UNWRAPPED, a_key, False, r"^nmap\.service_scan names no credential_delivery: stdin, so its tool takes no key on its standard input$"),
+    "no-key": (STDIN_TOOL, lambda: None, False, r"^nmap\.service_scan takes its key on its standard input, and the call was handed none$"),
+    "with-a-broker": (STDIN_TOOL, a_key, True, r"^a call takes its key from a broker or on its tool's standard input, not both$"),
+    "wrapped": (WRAPPED_STDIN_TOOL, a_key, False, r"^a wrapped tool's standard input is its control stream and takes no key$"),
+    "not-a-credential": (STDIN_TOOL, lambda: CANARY, False, r"^a call's key on standard input is a broker\.Credential, not bytes$"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED_KEYS))
+def test_a_key_on_stdin_goes_only_to_a_tool_that_reads_it_once(backend, monkeypatch, case):
+    box, log, _ = backend
+    prof, make, brokered, why = REFUSED_KEYS[case]
+    key = make()
+    launch = a_launch() if brokered else None
+    with pytest.raises(container.RunError, match=why):
+        box.run(prof, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=asking(log), credential=key, broker=launch)
+    # Refused before anything is asked or started, and every key it was handed is zeroed all the same.
+    assert log == []
+    if isinstance(key, kbroker.Credential):
+        assert key.key == bytearray(len(CANARY))
+    if launch is not None:
+        assert launch.credential.key == bytearray(len(CANARY))
+
+
+def test_a_key_whose_write_fails_is_zeroed_all_the_same():
+    # A tool that closed its standard input before the frame went out: the write raises BrokenPipeError, and the key
+    # is zeroed in the feed's own `finally`.
+    key = a_key()
+    r, w = os.pipe()
+    os.close(r)
+    pipe = os.fdopen(w, "wb")
+    with pytest.raises(BrokenPipeError):
+        container.key_feed(key)(pipe, threading.Event())
+    assert key.key == bytearray(len(CANARY))
+    pipe.close()
+    # Through daemons' writer, as Docker.run runs it: the closed pipe is the tool's business, the pipe is closed and
+    # the key zeroed.
+    key = a_key()
+    r, w = os.pipe()
+    os.close(r)
+    pipe = os.fdopen(w, "wb")
+    daemons._fed(container.key_feed(key), pipe, threading.Event())
+    assert pipe.closed and key.key == bytearray(len(CANARY))

@@ -68,14 +68,15 @@ owner=""
 if [ "$#" -gt 0 ] && [ "$1" = "--owner" ]; then
   # The one user whose sockets may reach the address, checked before any rule.
   # iptables reads a number with a leading zero as octal, so only a plain
-  # whole number up to the largest user id it takes is accepted.
+  # whole number up to the largest user id it takes is accepted. User 0 is
+  # root, which a tool in the namespace may run as, so it is never the owner.
   case "${2:-}" in
-    "" | *[!0-9]* | 0?* | ???????????*) owner="bad" ;;
+    "" | 0 | *[!0-9]* | 0?* | ???????????*) owner="bad" ;;
     *) owner="$2" ;;
   esac
   if [ "$owner" != bad ] && [ "$owner" -gt 4294967294 ]; then owner="bad"; fi
   if [ "$owner" = bad ]; then
-    echo "--owner takes one whole number from 0 to 4294967294 written without a leading zero: the user the guard lets out to its address" >&2; exit 2
+    echo "--owner takes one whole number from 1 to 4294967294 written without a leading zero: the user the guard lets out to its address" >&2; exit 2
   fi
   shift 2
 fi

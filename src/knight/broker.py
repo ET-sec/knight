@@ -724,8 +724,12 @@ def _shows(key: bytearray, cmd: list[str], env: Mapping[str, str]) -> bool:
     return any(key in os.fsencode(word) for word in words)
 
 
-def _write_frame(stdin: IO[bytes], key: bytearray) -> None:
-    """Write the one frame, a 4-byte big-endian length and the key, straight to the pipe's descriptor; zero it after."""
+def write_frame(stdin: IO[bytes], key: bytearray) -> None:
+    """Write the one frame, a 4-byte big-endian length and the key, straight to the pipe's descriptor; zero it after.
+
+    The broker's standard input takes it, and so does a tool that takes its key there (container.key_feed): one frame
+    in one form. The pipe's own buffer is passed by, so no copy of the key is left in it.
+    """
     frame = bytearray(4 + len(key))
     view = memoryview(frame)
     try:
@@ -802,7 +806,7 @@ def start(
         handle._begin()
         try:
             assert proc.stdin is not None
-            _write_frame(proc.stdin, credential.key)
+            write_frame(proc.stdin, credential.key)
         except OSError:
             left = handle._finish(0)
             raise BrokerError(
@@ -854,4 +858,5 @@ __all__ = [
     "path_refused",
     "spec_for",
     "start",
+    "write_frame",
 ]

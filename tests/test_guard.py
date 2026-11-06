@@ -1751,7 +1751,7 @@ def test_a_guard_without_owner_writes_the_same_rules_as_before(tmp_path, mode):
     assert sum(a != b for a, b in zip(owned, BEFORE[mode].splitlines(), strict=True)) == 1
 
 
-OWNER_WHY = "--owner takes one whole number from 0 to 4294967294 written without a leading zero: the user the guard lets out to its address"
+OWNER_WHY = "--owner takes one whole number from 1 to 4294967294 written without a leading zero: the user the guard lets out to its address"
 
 
 @pytest.mark.parametrize(("args", "why"), [
@@ -1778,6 +1778,17 @@ def test_guard_sh_refuses_an_owner_it_cannot_read_before_any_rule(tmp_path, args
     assert rules == []
 
 
+def test_guard_sh_refuses_owner_0(tmp_path):
+    # Failed before it: user 0 is root, and a tool running as root in the guard's
+    # namespace would reach the destination itself, so the guard lets out no user below 1.
+    proc, rules = _guard_sh(tmp_path, "192.0.2.7", "443", "--owner", "0")
+    assert proc.returncode == 2 and "ready" not in proc.stdout
+    assert proc.stderr == f"{OWNER_WHY}\n"
+    assert rules == []
+    # User 1 is the lowest a guard takes.
+    assert "iptables -A OUTPUT -d 192.0.2.7 -p tcp --dport 443 -m owner --uid-owner 1 -j ACCEPT" in _rules(tmp_path, "192.0.2.7", "443", "--owner", "1")
+
+
 @pytest.mark.parametrize("tail", [("--owner", OWNER, "--owner", "65534"), ("--until", "1000", "--owner", OWNER), ("--owner", OWNER, "--until")])
 def test_guard_sh_takes_the_owner_once_and_before_the_deadline(tmp_path, tail):
     # The words after the port are --owner and its number, then --until and its number, in that order, each once.
@@ -1799,13 +1810,15 @@ def test_a_guard_given_an_owner_passes_it_between_the_port_and_the_deadline(fake
 
 
 @pytest.mark.parametrize(("address", "kw", "why"), [
-    ("192.0.2.7", {"port": 443, "owner": True}, "is not a whole number from 0 to 4294967294"),
-    ("192.0.2.7", {"port": 443, "owner": -1}, "is not a whole number from 0 to 4294967294"),
-    ("192.0.2.7", {"port": 443, "owner": 4294967295}, "is not a whole number from 0 to 4294967294"),
-    ("192.0.2.7", {"port": 443, "owner": "65533"}, "is not a whole number from 0 to 4294967294"),
+    ("192.0.2.7", {"port": 443, "owner": True}, "is not a whole number from 1 to 4294967294"),
+    ("192.0.2.7", {"port": 443, "owner": -1}, "is not a whole number from 1 to 4294967294"),
+    ("192.0.2.7", {"port": 443, "owner": 4294967295}, "is not a whole number from 1 to 4294967294"),
+    ("192.0.2.7", {"port": 443, "owner": "65533"}, "is not a whole number from 1 to 4294967294"),
     ("192.0.2.7", {"owner": 65533}, "only to one port"),
     (guard.EMBEDDED_RESOLVER, {"resolve": True, "owner": 65533}, "a resolve guard takes no owner"),
-], ids=["bool", "negative", "too-big", "text", "no-port", "resolve"])
+    # Failed before it: root is never the one user a guard lets out.
+    ("192.0.2.7", {"port": 443, "owner": 0}, "is not a whole number from 1 to 4294967294"),
+], ids=["bool", "negative", "too-big", "text", "no-port", "resolve", "root"])
 def test_guard_start_refuses_an_owner_the_script_would_refuse(fake, address, kw, why):
     f = fake()
     with pytest.raises(guard.GuardError, match=why):

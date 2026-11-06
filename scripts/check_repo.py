@@ -164,8 +164,15 @@ GRANDFATHER_CEILING = frozenset({"playwright", "garak", "pyrit", "mcp-scan", "jw
 
 # Capabilities no profile may add and no tool may be allowed (decision 0007): the raw scan and sensor runners that
 # would need them come in M6, and validation in the harness and the gate check land in slice 3.3. The guard's own
-# NET_ADMIN and NET_RAW (src/knight/guard.py) are outside this rule.
-NEVER_CAPS = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN"})
+# NET_ADMIN and NET_RAW (src/knight/guard.py) are outside this rule. SETUID and SETGID would let a tool change its user,
+# and so become the credential broker's, whose sockets alone a brokered call's guard lets out (GA-297).
+NEVER_CAPS = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SETUID", "SETGID"})
+# A key reaches a tool only through its broker or once on its standard input. The owner's rule is "Never
+# environment, files in the container, argv or image config", so no profile or catalog key may name one of these, no
+# argument slot and no image ENV may name a key (check_key_delivery).
+KEY_RULE = "a key reaches a tool only through its broker or once on its standard input (GA-297)"
+KEY_PLACES = frozenset({"env", "environment", "key_file"})
+KEY_WORDS = frozenset({"KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS"})
 CAP_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 # The isolation classes a catalog entry's isolation_min may name, weakest first (src/knight/profile.py ISOLATION_CLASSES).
 ISOLATION_CLASSES = ("runc", "gvisor", "vm")
@@ -402,7 +409,8 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
 
 def check_profiles(errors: list[str]) -> None:
     """Every tracked profile file is for a catalog tool in one of its lanes and adds only the capabilities the
-    catalog allows that tool, never NET_ADMIN, NET_RAW, SYS_ADMIN or ALL.
+    catalog allows that tool, never NET_ADMIN, NET_RAW, SYS_ADMIN, SETUID, SETGID or ALL, and a profile whose tool is
+    handed a key, by a broker map or `credential_delivery`, adds none at all.
 
     The harness passes each name in a profile's capabilities to Docker as its own --cap-add (src/knight/container.py),
     and Docker upper-cases it and adds CAP_, so every spelling is read the way Docker reads it.
@@ -424,11 +432,73 @@ def check_profiles(errors: list[str]) -> None:
             errors.append(f"catalog: {at} capabilities must be a list of capability names")
             continue
         allowed = {_cap(c) for c in _caps_allowed(t) or []}
+        keyed = isinstance(data, dict) and ("broker" in data or "credential_delivery" in data)
         for cap in map(_cap, caps):
+            if keyed:
+                errors.append(f"catalog: {at} adds {cap}, and a profile whose tool is handed a key, by a broker or on its standard input, adds no capability")
             if cap == "ALL" or cap in NEVER_CAPS:
                 errors.append(f"catalog: {at} adds {cap}, which no profile may add (decision 0007; the raw scan and sensor runners come in M6)")
             elif cap not in allowed:
                 errors.append(f"catalog: {at} adds {cap}, which is not in {name}'s capabilities_allowed")
+
+
+def _key_places(node: object, at: str = "") -> Iterator[tuple[str, str]]:
+    """(key, dotted path) for every mapping key, at any depth of `node`, that names one of KEY_PLACES in any case."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            here = f"{at}.{k}" if at else str(k)
+            if isinstance(k, str) and k.lower() in KEY_PLACES:
+                yield k, here
+            yield from _key_places(v, here)
+    elif isinstance(node, list):
+        for n, v in enumerate(node):
+            yield from _key_places(v, f"{at}.{n}")
+
+
+def _names_key(name: str) -> bool:
+    """Whether a slot or variable name names a key: one of KEY_WORDS as a whole word between dots, dashes or underscores."""
+    return any(word in KEY_WORDS for word in re.split(r"[._-]", name.upper()))
+
+
+def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """No key reaches a tool but through its broker or once on its standard input (GA-297).
+
+    No tracked profile and no catalog tool names env, environment or key_file as a key at any depth, in any case. No
+    argument template of a profile holds a slot that names a key, such as {key} or {broker.api_token}, whole or inside
+    a word. No ENV of a tracked Dockerfile or Containerfile (scripts/pins.py finds them) names a key, in either of its
+    forms, so no image config carries one.
+    """
+    tools = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text())["catalog"]["tools"]
+    for name, t in tools.items():
+        for key, path in _key_places(t):
+            errors.append(f"catalog: {name} names {key} at {path}; {KEY_RULE}")
+    for f in under(ROOT / "profiles", "*/*.yaml"):
+        at = f.relative_to(ROOT).as_posix()
+        data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
+        for key, path in _key_places(data):
+            errors.append(f"catalog: {at} names {key} at {path}; {KEY_RULE}")
+        if not isinstance(data, dict):
+            continue
+        templates = dict(data.get("argv_by_profile") or {})
+        if "resolve_argv" in data:
+            templates["resolve_argv"] = data["resolve_argv"]
+        for mode, argv in templates.items():
+            where = mode if mode == "resolve_argv" else f"argv_by_profile.{mode}"
+            for word in argv if isinstance(argv, list) else []:
+                for slot in re.findall(r"\{([^{}]*)\}", str(word)):
+                    if _names_key(slot):
+                        errors.append(f"catalog: {at} passes the slot {{{slot}}} in {where}; {KEY_RULE}")
+    source = tree or facts.Tree(ROOT)
+    for _, rel in pins.build_files(source):
+        for n, inst in pins._instructions(source.path(rel).read_text(encoding="utf-8")):
+            words = inst.split()
+            if len(words) < 2 or words[0].upper() != "ENV":
+                continue
+            # ENV NAME=value ... sets each pair; the older ENV NAME value sets one name to the rest of the line.
+            names = [w.split("=", 1)[0] for w in words[1:] if "=" in w] if "=" in words[1] else [words[1]]
+            for var in names:
+                if _names_key(var):
+                    errors.append(f"{rel}:{n}: ENV names {var}, a key; {KEY_RULE}")
 
 
 # The parsers with no injection corpus family yet; the second parser registry PR gives each one and empties this list.
@@ -3392,6 +3462,7 @@ def run(args: argparse.Namespace) -> int:
     check_facts(errors)
     check_catalog(errors, warnings, args.strict_freshness)
     check_profiles(errors)
+    check_key_delivery(errors)
     check_parsers(errors)
     check_verification(errors)
     check_diagrams(errors, warnings)

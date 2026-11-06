@@ -20,6 +20,11 @@ forwards in one call. Only such a profile may use the `{broker.url}` slot,
 the broker's address on loopback, and its map is bound into exec_sha256
 with the broker image (binding.py).
 
+A tool that speaks no HTTP may instead take its key once on its standard
+input: its profile names `credential_delivery: stdin` and promises
+`reads_key_once: true`, and names no broker and no `output`. A profile whose
+tool is handed a key either way adds no capability.
+
 Attaching a tool takes a catalog entry, this profile, a parser and a gate
 test; docs/maintenance.md walks through it.
 """
@@ -107,6 +112,12 @@ BROKER_HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9
 BROKER_ACCEPT = re.compile(r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}")  # broker.MEDIA
 BROKER_PATH = re.compile(r"/[\x21-\x7e]{0,2047}")  # broker.PATH
 BROKER_SUBJECT_SLOT = "{subject}"
+# The one other way a tool may take its key, for a tool that speaks no HTTP: once, on its standard input, in
+# the frame the broker takes (container.key_feed). A profile naming it must promise that its tool reads the key once
+# and zeroes it, and may name no broker and no `output`, since the wrapper reads a wrapped tool's standard input as its
+# control stream. A profile whose tool is handed a key either way adds no capability: SETUID or SETGID would let the
+# tool become the broker's user, whose sockets alone its guard lets out.
+CREDENTIAL_DELIVERIES = ("stdin",)
 
 
 class ProfileError(Exception):
@@ -137,6 +148,12 @@ class Profile:
         """The broker map a call to this profile runs its broker from (validate checks it), or None for a profile with none."""
         found = self.data.get("broker")
         return found if isinstance(found, dict) else None
+
+    @property
+    def credential_delivery(self) -> str | None:
+        """"stdin" for a profile whose tool takes its key once on its standard input (container.key_feed), else None."""
+        found = self.data.get("credential_delivery")
+        return found if found in CREDENTIAL_DELIVERIES else None
 
     @property
     def egress_port_input(self) -> str | None:
@@ -375,6 +392,10 @@ def validate(data: Any, lane: str, tool: str) -> None:
     templates = list(data["argv_by_profile"].values()) + ([data["resolve_argv"]] if "resolve_argv" in data else [])
     if "broker" in data:
         _validate_broker(data["broker"], lane)
+    if "credential_delivery" in data or "reads_key_once" in data:
+        _validate_delivery(data)
+    if ("broker" in data or "credential_delivery" in data) and data.get("capabilities"):
+        raise ProfileError("a profile whose tool is handed a key, by a broker or on its standard input, adds no capability")
     slots_ok = KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
     for argv in templates:
         if not argv or argv[0] != tool:
@@ -522,6 +543,21 @@ def _validate_broker(broker: Any, lane: str) -> None:
         raise ProfileError(f"broker budget per_days {days!r} must be a whole number from 1 to {BROKER_MAX_BUDGET_DAYS}")
     if broker["subject"] not in BROKER_SUBJECTS:
         raise ProfileError(f"broker subject {broker['subject']!r} must be {' or '.join(BROKER_SUBJECTS)}")
+
+
+def _validate_delivery(data: dict[str, Any]) -> None:
+    """A key on the tool's standard input: named as stdin, promised read once and zeroed, with no broker and no output."""
+    if "credential_delivery" not in data:
+        raise ProfileError("reads_key_once is only for a profile with credential_delivery: stdin")
+    delivery = data["credential_delivery"]
+    if delivery not in CREDENTIAL_DELIVERIES:
+        raise ProfileError(f"credential_delivery {delivery!r} must be stdin, the one way besides a broker that a tool takes its key")
+    if "broker" in data:
+        raise ProfileError("a profile takes its key from a broker or on its standard input, not both")
+    if "output" in data:
+        raise ProfileError("a profile that declares output runs under the wrapper, whose control stream is its standard input, so it cannot take its key there")
+    if data.get("reads_key_once") is not True:
+        raise ProfileError("a profile with credential_delivery: stdin must declare reads_key_once: true, that its tool reads the key once and zeroes it")
 
 
 def _validate_output(output: Any, parsed: bool, tool: str) -> None:

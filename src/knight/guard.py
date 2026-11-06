@@ -276,8 +276,9 @@ def start(
             raise GuardError("a resolve guard takes no owner")
         if port is None:
             raise GuardError("a guard lets one user alone out only to one port; an owner needs the port")
-        if type(owner) is not int or not 0 <= owner <= MAX_OWNER:
-            raise GuardError(f"guard owner {owner!r} is not a whole number from 0 to {MAX_OWNER}")
+        # User 0 is root, which a tool in the namespace may run as, so it is never the one user let out (guard.sh).
+        if type(owner) is not int or not 1 <= owner <= MAX_OWNER:
+            raise GuardError(f"guard owner {owner!r} is not a whole number from 1 to {MAX_OWNER}")
     env = daemon.env()
     tag = image or ensure_image(daemon=daemon)
     if network == EGRESS_NETWORK and not network_ready:

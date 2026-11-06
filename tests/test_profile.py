@@ -681,3 +681,63 @@ def test_a_broker_map_may_send_the_key_as_the_key_query_parameter_in_the_osint_l
     for name in ("apikey", "Key", "key ", "token", ""):
         with pytest.raises(profile.ProfileError, match=r"^broker credential must be"):
             profile.validate(_brokered(_with(credential={"query": name})), "osint", "rdap")
+
+
+# --- A non-HTTP tool takes its key once on standard input ----------------------------
+# A profile may name `credential_delivery: stdin`, the owner's fallback for a tool that speaks no HTTP, and must then
+# promise `reads_key_once: true`. Each test below failed before the fix: profile.validate read neither key, so every
+# refused profile loaded.
+
+
+def _stdin(**changes) -> dict:
+    """rdap's profile with its key delivered on standard input, then `changes` laid over it (None removes a key)."""
+    data = {**_brokered(), "credential_delivery": "stdin", "reads_key_once": True, **changes}
+    return {k: v for k, v in data.items() if v is not None}
+
+
+def test_a_stdin_delivery_profile_loads_and_says_so():
+    data = _stdin()
+    profile.validate(data, "osint", "rdap")
+    assert profile.Profile(data).credential_delivery == "stdin"
+    assert profile.Profile(_brokered()).credential_delivery is None
+    assert profile.Profile(_brokered(BROKER_MAP)).credential_delivery is None
+
+
+def test_a_profile_with_both_broker_and_stdin_delivery_is_refused():
+    # A key comes from a broker or on the tool's standard input; a profile naming both would hand the tool the key the
+    # broker exists to keep from it.
+    with pytest.raises(profile.ProfileError, match=r"^a profile takes its key from a broker or on its standard input, not both$"):
+        profile.validate(_stdin(broker=BROKER_MAP), "osint", "rdap")
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"credential_delivery": "env"}, r"^credential_delivery 'env' must be stdin"),
+        ({"credential_delivery": "file"}, r"^credential_delivery 'file' must be stdin"),
+        ({"credential_delivery": True}, r"^credential_delivery True must be stdin"),
+        ({"reads_key_once": None}, r"^a profile with credential_delivery: stdin must declare reads_key_once: true"),
+        ({"reads_key_once": False}, r"^a profile with credential_delivery: stdin must declare reads_key_once: true"),
+        ({"reads_key_once": "yes"}, r"^a profile with credential_delivery: stdin must declare reads_key_once: true"),
+        ({"credential_delivery": None}, r"^reads_key_once is only for a profile with credential_delivery: stdin$"),
+        # The wrapper owns a wrapped tool's standard input as its control stream.
+        ({"output": {"out.json": {"max_bytes": 1024}}}, r"^a profile that declares output runs under the wrapper, whose control stream is its standard input"),
+    ],
+    ids=["env", "file", "bool", "no-promise", "false-promise", "text-promise", "promise-alone", "wrapped"],
+)
+def test_a_stdin_delivery_profile_is_fully_checked(changes, message):
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.validate(_stdin(**changes), "osint", "rdap")
+
+
+@pytest.mark.parametrize("delivery", ["broker", "stdin"])
+def test_a_capability_is_refused_on_a_profile_handed_a_key(delivery):
+    # A capability such as SETUID would let the tool become the broker's user, or keep the key past its one read, so
+    # a profile whose tool is handed a key, by a broker or on standard input, adds none. An empty list loads.
+    base = _brokered(BROKER_MAP) if delivery == "broker" else _stdin()
+    profile.validate({**base, "capabilities": []}, "osint", "rdap")
+    for caps in (["CHOWN"], ["SETUID"], "SETGID"):
+        with pytest.raises(profile.ProfileError, match=r"^a profile whose tool is handed a key, by a broker or on its standard input, adds no capability$"):
+            profile.validate({**base, "capabilities": caps}, "osint", "rdap")
+    # A profile handed no key keeps whatever capability rule it had.
+    profile.validate({**_brokered(), "capabilities": ["CHOWN"]}, "osint", "rdap")

@@ -2,6 +2,7 @@
 catalog profile, a profile file's class and build folder agreeing with the catalog, the grandfather list, the bar a runnable
 tool in lane re must clear, and the capabilities a profile may add."""
 
+import argparse
 import importlib.util
 import re
 import shutil
@@ -450,3 +451,117 @@ def test_a_verification_row_with_an_unknown_kind_fails(tmp_path, monkeypatch):
     assert any("plugin id" in e for e in errors(lambda rows: rows.update({"10099": rows.pop(10037)})))
     (check.root / "tests/fixtures/replay/10036-negative.jsonl").unlink()
     assert any("10036-negative.jsonl" in e for e in errors())
+
+
+# --- A key reaches a tool through its broker or once on its standard input ------------
+# The rule: "Never environment, files in the container, argv or image config." Each test below failed before the fix:
+# check_repo had no check_key_delivery, let a profile handed a key add a capability, and let SETUID and
+# SETGID through wherever the catalog allowed them.
+
+KEY_RULE = "a key reaches a tool only through its broker or once on its standard input (GA-297)"
+
+
+def _edit_profile(check, rel, edit):
+    path = check.root / rel
+    data = yaml.safe_load(path.read_text())
+    edit(data)
+    path.write_text(yaml.safe_dump(data))
+    gitrepo.stage(check.root, rel)
+
+
+def _dockerfile(check, text):
+    path = check.root / "osint" / "Dockerfile"
+    path.write_text(text)
+    gitrepo.stage(check.root, "osint/Dockerfile")
+
+
+def _key_errors(check, edit=None):
+    check(edit)
+    errors = []
+    check.mod.check_key_delivery(errors)
+    return errors
+
+
+def _set(path, value):
+    def edit(data):
+        node = data
+        for key in path[:-1]:
+            node = node.setdefault(key, {})
+        node[path[-1]] = value
+
+    return edit
+
+
+def _argv(word):
+    def edit(data):
+        data["argv_by_profile"]["host"] = [*data["argv_by_profile"]["host"], word]
+
+    return edit
+
+
+CENSYS = "profiles/osint/censys.yaml"
+REFUSED_DELIVERY = {
+    "profile-env": (lambda c: _edit_profile(c, CENSYS, _set(["env"], {"CENSYS_TOKEN": "x"})), None, f"catalog: {CENSYS} names env at env; {KEY_RULE}"),
+    "profile-environment": (lambda c: _edit_profile(c, CENSYS, _set(["Environment"], ["CENSYS_TOKEN"])), None, f"catalog: {CENSYS} names Environment at Environment; {KEY_RULE}"),
+    "profile-key-file": (lambda c: _edit_profile(c, CENSYS, _set(["key_file"], "/run/key")), None, f"catalog: {CENSYS} names key_file at key_file; {KEY_RULE}"),
+    "profile-nested": (lambda c: _edit_profile(c, CENSYS, _set(["broker", "credential", "environment"], "KEY")), None, f"catalog: {CENSYS} names environment at broker.credential.environment; {KEY_RULE}"),
+    "catalog-env": (None, lambda t: t["censys"].update(env={"CENSYS_TOKEN": "x"}), f"catalog: censys names env at env; {KEY_RULE}"),
+    "catalog-key-file": (None, lambda t: t["censys"].setdefault("osint", {}).update(key_file="/run/key"), f"catalog: censys names key_file at osint.key_file; {KEY_RULE}"),
+    "key-slot": (lambda c: _edit_profile(c, CENSYS, _argv("{key}")), None, f"catalog: {CENSYS} passes the slot {{key}} in argv_by_profile.host; {KEY_RULE}"),
+    "token-slot": (lambda c: _edit_profile(c, CENSYS, _argv("--token={broker.api_token}")), None, f"catalog: {CENSYS} passes the slot {{broker.api_token}} in argv_by_profile.host; {KEY_RULE}"),
+    "image-env": (lambda c: _dockerfile(c, "FROM scratch\nENV HOME=/tmp CENSYS_API_KEY=abc\n"), None, f"osint/Dockerfile:2: ENV names CENSYS_API_KEY, a key; {KEY_RULE}"),
+    "image-env-old-form": (lambda c: _dockerfile(c, "FROM scratch\n# a comment\nENV shodan_token \\\n  abc\n"), None, f"osint/Dockerfile:3: ENV names shodan_token, a key; {KEY_RULE}"),
+    "image-env-secret": (lambda c: _dockerfile(c, "FROM scratch\nENV API_SECRET=x\n"), None, f"osint/Dockerfile:2: ENV names API_SECRET, a key; {KEY_RULE}"),
+}
+
+
+def test_the_real_tree_delivers_no_key_another_way(check):
+    assert _key_errors(check) == []
+    # The image ENV the tracked Dockerfiles set name no key, the Go build's GOFLAGS among them.
+    _dockerfile(check, "FROM scratch\nENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp\nENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off\n")
+    assert _key_errors(check) == []
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED_DELIVERY))
+def test_check_repo_refuses_every_other_key_delivery(check, case):
+    tree_edit, catalog_edit, message = REFUSED_DELIVERY[case]
+    if tree_edit:
+        tree_edit(check)
+    assert _key_errors(check, catalog_edit) == [message]
+
+
+@pytest.mark.parametrize("delivery", ["broker", "stdin"])
+def test_check_repo_refuses_a_capability_on_a_profile_handed_a_key(check, delivery):
+    # A capability such as SETUID would let the tool become the broker's user, so a profile handed a key adds none,
+    # even one its catalog entry allows; the same capability on a profile handed none passes.
+    allow = lambda t: t[name].update(capabilities_allowed=["CHOWN"])  # noqa: E731
+    name, rel = ("censys", CENSYS) if delivery == "broker" else ("rdap", "profiles/osint/rdap.yaml")
+    if delivery == "stdin":
+        _edit_profile(check, rel, _set(["capabilities"], ["CHOWN"]))
+        assert _profile_errors(check, allow) == []
+        _edit_profile(check, rel, lambda d: d.update(credential_delivery="stdin", reads_key_once=True))
+    else:
+        _edit_profile(check, rel, _set(["capabilities"], ["CHOWN"]))
+    message = f"catalog: {rel} adds CHOWN, and a profile whose tool is handed a key, by a broker or on its standard input, adds no capability"
+    assert message in _profile_errors(check, allow)
+
+
+@pytest.mark.parametrize("cap", ["SETUID", "SETGID"])
+def test_check_repo_refuses_setuid_and_setgid(check, cap):
+    # A tool that may change its user could become the broker's user, whose sockets alone the guard lets out.
+    assert cap in check.mod.NEVER_CAPS
+    _nmap_capabilities(check, f"[{cap.lower()}]")
+    errors = _profile_errors(check, lambda t: t["nmap"].update(capabilities_allowed=[cap]))
+    assert f"catalog: profiles/scout/nmap.yaml adds {cap}, {NEVER}" in errors
+    assert f"catalog: nmap capabilities_allowed names {cap}, which no tool may be allowed (decision 0007)" in errors
+
+
+def test_check_repo_runs_the_key_delivery_check(check, monkeypatch, capsys):
+    # Every other check stands down, so the one error printed is this check's.
+    for name in [n for n in vars(check.mod) if n.startswith("check_") and n != "check_key_delivery"]:
+        monkeypatch.setattr(check.mod, name, lambda *args, **kwargs: None)
+    _edit_profile(check, CENSYS, _argv("{key}"))
+    assert check.mod.run(argparse.Namespace(record_renders=False, strict_freshness=False)) == 1
+    out = capsys.readouterr().out
+    assert f"error: catalog: {CENSYS} passes the slot {{key}} in argv_by_profile.host; {KEY_RULE}" in out.splitlines()
+    assert "1 errors, 0 warnings" in out

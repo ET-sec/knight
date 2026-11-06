@@ -59,6 +59,16 @@ waits for them, holds each to the size and the pin its header gives it as
 wrapper/control does, and refuses a mismatch as the wrapper does, exit
 wire.INPUT_REFUSED with no frame and the tool never answered. Otherwise the
 bodies it verified are what the tool reads on its stdin (`Run.handed`).
+
+and passes an answer already built with `framed` through unchanged. With
+`heartbeat_lost` true for a run, the wrapper stops reading after the header, as
+one that heard no heartbeat, and the tool is killed: exit 137, its member
+withheld, and a ("heartbeat_lost", name) event.
+
+A call handed a `credential`, for a tool that takes its key on its standard
+input, runs the harness's own key feed (container.key_feed) through daemons'
+writer into a pipe once the tool starts, reads it to its end and keeps what
+arrived (`Run.key_stdin`).
 """
 
 from __future__ import annotations
@@ -129,6 +139,9 @@ class Run:
     # each was held to its pin: None when the tool was handed none.
     inputs: list[tuple[str, str, bytes]] = field(default_factory=list)
     handed: bytes | None = None
+    # What a tool that takes its key on its standard input read there, to the end the harness's feed closes it at.
+    # Test-only, as broker_key is: a real tool's key leaves the harness on that pipe alone.
+    key_stdin: bytes | None = None
 
     @property
     def profile_id(self) -> str:
@@ -387,6 +400,29 @@ class Stdin:
         return bytes(self.got)
 
 
+def _read_fed(feed: daemons.Feed) -> bytes:
+    """Run `feed` through daemons' writer into a pipe and read the pipe to its end; fail the test if it never ends."""
+    r, w = os.pipe()
+    ended = threading.Event()
+    feeder = threading.Thread(target=daemons._fed, args=(feed, os.fdopen(w, "wb"), ended), daemon=True)
+    got = bytearray()
+
+    def drain() -> None:
+        with os.fdopen(r, "rb", buffering=0) as pipe:
+            while chunk := pipe.read(65536):
+                got.extend(chunk)
+
+    reader = threading.Thread(target=drain, daemon=True)
+    feeder.start()
+    reader.start()
+    reader.join(5)
+    if reader.is_alive():
+        ended.set()
+        pytest.fail("the key's feed left the tool's standard input open")
+    feeder.join(5)
+    return bytes(got)
+
+
 class FakeBackend:
     """container.Backend over a fake daemon.
 
@@ -533,13 +569,16 @@ class FakeBackend:
         broker: kbroker.Launch | None = None,
         consume: daemons.Consumer | None = None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
+        credential: kbroker.Credential | None = None,
     ) -> container.Outcome:
         try:
-            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs)
+            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs, credential)
         finally:
-            # As Docker.run: the launch's key is zeroed on every path, a refused or stopped call's included.
+            # As Docker.run: the launch's key and the tool's own are zeroed on every path, a refused or stopped call's included.
             if isinstance(broker, kbroker.Launch) and isinstance(broker.credential, kbroker.Credential):
                 broker.credential.zero()
+            if isinstance(credential, kbroker.Credential):
+                credential.zero()
 
     def _run(
         self,
@@ -558,10 +597,12 @@ class FakeBackend:
         launch: kbroker.Launch | None,
         consume: daemons.Consumer | None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
+        credential: kbroker.Credential | None,
     ) -> container.Outcome:
-        # Docker.run's own first steps, so a spec it refuses, or a gvisor spec its daemon cannot run, never reaches the
-        # fake daemon either.
+        # Docker.run's own first steps, so a spec or a key it refuses, or a gvisor spec its daemon cannot run, never
+        # reaches the fake daemon either.
         container.check_isolation(isolation, broker=launch)
+        container.check_delivery(prof, isolation, credential, launch)
         container.check_runtime(isolation, self.identity)
         run = Run(prof, list(argv), image, isolation, name or f"knight-{secrets.token_hex(6)}", prof.timeout_seconds if timeout is None else timeout, inputs=list(inputs))
         if run.resolving and isolation.network != lab.NETWORK:
@@ -633,7 +674,7 @@ class FakeBackend:
             if not why:
                 started = time.monotonic()
                 try:
-                    proc = handed(self._tool(run), consume, isolation.max_output or container.MAX_OUTPUT)
+                    proc = handed(self._tool(run, credential), consume, isolation.max_output or container.MAX_OUTPUT)
                 finally:
                     if ran:
                         ran()
@@ -752,8 +793,12 @@ class FakeBackend:
             box.state = "removed"
         return None
 
-    def _tool(self, run: Run) -> subprocess.CompletedProcess[bytes]:
+    def _tool(self, run: Run, credential: kbroker.Credential | None = None) -> subprocess.CompletedProcess[bytes]:
         run.tool_box = self._start(run.name, "resolve" if run.resolving else "tool", run.isolation)
+        if credential is not None:
+            # As Docker.run: once the container starts, the harness's own feed writes the key's frame on the tool's
+            # standard input through daemons' writer, and the tool reads it to the end the writer closes it at.
+            run.key_stdin = _read_fed(container.key_feed(credential))
         left_running = False
         stdin = None
         if container.wrapped(run.prof, run.isolation):
