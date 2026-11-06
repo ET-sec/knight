@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2357,6 +2358,9 @@ def test_the_wrapper_refusing_an_input_fails_the_call_as_the_tools_and_not_count
     assert entry["reason_code"] == run.OUTPUT_MANIFEST
     (tool,) = fake.tools
     assert asked == [] and tool.handed is None
+    # What the wrapper said on stderr when it refused is kept sealed beside the record.
+    said = sealed.evidence_bytes("lab-001", sealed.body(result.record)["stderr_sha256"])
+    assert said.startswith(b"knight-wrapper: input refused: pin: input wordlist ")
 
 
 def test_an_output_cap_over_the_ceiling_never_starts_the_tool(verified, home, monkeypatch):
@@ -7631,3 +7635,144 @@ def test_an_unbound_run_writes_no_file(verified, home, docker, monkeypatch):
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
     assert writes == [] and not (home / "run" / "inflight").exists()
+
+
+# --- Mutant pass: the framed paths the tests above left open ---
+# Each test below was written against a mutant of run.py that every earlier test let pass.
+
+
+def test_read_members_returns_the_members_only_when_the_final_frame_matches_the_exit():
+    prof = profile.Profile(dict(profile.load("scout", "nmap").data, output={"scan.xml": {"max_bytes": 1024}}))
+    written = fakebackend.framed([("scan.xml", MEMBER)])
+    (member,) = run.read_members(prof, subprocess.CompletedProcess([], 0, written, b""), container.MAX_OUTPUT)
+    assert member.name == "scan.xml" and member.data == MEMBER
+    # A final frame that says 0 behind a process that exited 3 names both, and no kill.
+    with pytest.raises(frames.FrameError, match=r"^status: the final frame says the tool exited with 0, the process exited with 3$") as caught:
+        run.read_members(prof, subprocess.CompletedProcess([], 3, written, b""), container.MAX_OUTPUT)
+    assert caught.value.reason == "status"
+
+
+@pytest.mark.parametrize(("code", "said"), [(1, ""), (137, " (killed: usually its memory limit, or output over the cap)")], ids=["exit-1", "exit-137"])
+def test_an_unwrapped_call_that_exits_non_zero_is_classed_with_no_frame_to_ask(verified, home, monkeypatch, code, said):
+    # An unwrapped call has no capture, so its exit alone says why it failed; a 137 is the memory limit or the cap.
+    fake = _unwrapped_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: (code, NMAP_XML, b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code
+    assert result.reasons == [f"tool exited with {code}{said}"]
+    assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+    assert sealed.body(result.record)["output"] == "unwrapped"
+
+
+def test_a_cap_kill_of_a_call_with_several_members_names_a_members_cap(verified, home, monkeypatch):
+    # With several members no one cap is the one passed, so the reason names a member's cap and nothing that cut it.
+    fake = _framed_nmap(monkeypatch, output=TWO)
+    out = io.BytesIO()
+    frames.write(out, [("b-2.txt", b""), ("a", b"")], 137, {"b-2.txt": 1024, "a": 1024}, magic=frames.MAGIC_V4, kill="oversize")
+    fake.answers["nmap.service_scan"] = lambda r: (137, out.getvalue(), b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == 137
+    assert result.reasons == ["tool exited with 137 (the in-image wrapper killed it when its output passed a member's cap)"]
+    assert _failure(result) == "output_cap" and result.failure_class == failure.TOOL
+    assert result.evidence_sha256 is None and _no_evidence()
+
+
+def test_a_framed_call_whose_backend_never_hands_its_stdout_breaks_its_manifest(verified, home, monkeypatch):
+    # A backend that returns a framed call's process without handing its stdout to the capture: the capture read no
+    # byte and no final frame, so a call that exited 0 fails as a broken manifest, linking nothing.
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: GOOD
+    real_handed = fakebackend.handed
+    monkeypatch.setattr(fakebackend, "handed", lambda proc, consume, keep: real_handed(proc, None, keep) if consume is None else subprocess.CompletedProcess(proc.args, proc.returncode, b"", proc.stderr))
+    staged, linked = _staged(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == 0
+    assert result.reasons == ["the tool's output broke its declared manifest: status"]
+    assert _failure(result) == "output_manifest"
+    assert sealed.body(result.record)["detail"] == ["the tool's output broke its declared manifest: status: the final frame says the tool exited with None, the process exited with 0"]
+    assert staged == [] and linked == [] and result.evidence_sha256 is None and _no_evidence()
+
+
+def test_a_framed_stream_past_the_calls_cap_fails_as_output_cap(verified, home, monkeypatch):
+    # The capture counts every byte it was handed, the ones read past the final frame included, so a framed stream
+    # past the call's cap fails as Knight's output cap, with nothing linked.
+    fake = _framed_nmap(monkeypatch)
+    _catalog_max_output_mb(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: GOOD + b"\n" * binding.MIB
+    staged, linked = _staged(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == 0
+    assert result.reasons == [f"output larger than {binding.MIB} bytes was discarded"]
+    assert _failure(result) == "output_cap" and result.failure_class == failure.TOOL
+    assert staged == [True] and linked == [] and result.evidence_sha256 is None and _no_evidence()
+
+
+def _hand(capture, written):
+    """Hand `written` to `capture` as daemons.bounded hands a framed call's stdout."""
+    daemons.hand(io.BytesIO(written), len(written) + 1, lambda: None, capture)
+
+
+def test_a_member_read_after_its_capture_is_discarded_is_removed_and_the_reading_stops(home, monkeypatch):
+    # A reader a timeout left running can seal a member after _execute discarded its capture: that member's temporary
+    # file is removed at once, nothing is kept of its body, and the reader stops there.
+    sealed.key("lab-001")
+    staged, linked = _staged(monkeypatch)
+    capture = run.FramedCapture("lab-001", {"b-2.txt": 1024, "a": 1024}, frozenset())
+    capture.discard()
+    _hand(capture, fakebackend.framed([("b-2.txt", b"the first member " + MARKER), ("a", b"the second member " + MARKER)]))
+    assert staged == [True] and linked == []
+    assert capture.first is None and capture.end is None and capture.error is None and capture.fault is None
+    assert capture.link() == [] and linked == []
+    assert _no_evidence()
+
+
+def test_a_member_stored_under_another_hash_is_knights_own_fault(home, monkeypatch):
+    # The store hashes the bytes the reader verified, so a member it names otherwise is a fault, held for _execute.
+    sealed.key("lab-001")
+    real_stage = records.stage_stream
+    monkeypatch.setattr(records, "stage_stream", lambda engagement, chunks: dataclasses.replace(real_stage(engagement, chunks), digest="0" * 64))
+    capture = run.FramedCapture("lab-001", {"scan.xml": 1024}, frozenset())
+    _hand(capture, GOOD)
+    assert isinstance(capture.fault, RuntimeError) and capture.error is None
+    assert str(capture.fault) == f"member scan.xml was stored under {'0' * 64}, not the {hashlib.sha256(MEMBER).hexdigest()} its frame verified"
+    assert capture.first is None and capture.end is None
+    capture.discard()
+    assert _no_evidence()
+
+
+def test_a_fault_while_a_framed_call_is_read_is_raised_and_leaves_no_temporary_file(verified, home, monkeypatch):
+    # Knight's own failure while it seals a member, here a full disk, is raised once the call is classed, never read
+    # as the tool's broken manifest; every temporary file is gone.
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: GOOD
+    real_stage, real_flush = records.stage_stream, records.paths.flush
+
+    def full(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(28, "No space left on device")
+        real_flush(fd)
+
+    def stage(engagement, chunks):
+        # Only the member's own file meets the full disk; the chain and the record are written as ever.
+        with monkeypatch.context() as m:
+            m.setattr(records.paths, "flush", full)
+            return real_stage(engagement, chunks)
+
+    monkeypatch.setattr(records, "stage_stream", stage)
+    with pytest.raises(OSError, match="No space left on device"):
+        run.execute(dict(SCAN), verified[0], verified[2])
+    assert _no_evidence()
+
+
+def test_an_empty_input_member_no_control_header_can_carry_never_starts_the_tool(verified, home, monkeypatch):
+    # The harness's own check passes an empty member that hashes to its pin, and the control header cannot name a
+    # member of no bytes (wire.inputs_section): the call is refused as the harness's before anything starts.
+    fake = _hashed_nmap(monkeypatch)
+    pin = hashlib.sha256(b"").hexdigest()
+    (home / "inputs").mkdir(parents=True)
+    (home / "inputs" / pin).write_bytes(b"")
+    result = run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == [f"the input members cannot go to the in-image wrapper: inputs: input wordlist is 0 bytes, outside 1..{wire.MAX_INPUT}"]
+    assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
+    assert fake.runs == [] and fake.events == []
