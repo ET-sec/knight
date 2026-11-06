@@ -76,6 +76,7 @@ from typing import Any
 
 import pytest
 
+from knight import broker as kbroker
 from knight import container, daemons, frames, guard, images, lab, paths, profile, supply
 
 REAL_WHICH = shutil.which
@@ -113,6 +114,11 @@ class Run:
     stdin: bytes | None = None
     # A wrapped call's stdin while the tool runs, so an answer can wait for what the feed has sent (Stdin.arrived).
     feed: Stdin | None = None
+    # What the call's broker was handed when it started: its spec, its key's bytes as they were then, and its image.
+    # Test-only: a real broker's key leaves the harness on the broker's stdin alone, and nothing keeps a copy of it.
+    broker_spec: kbroker.Spec | None = None
+    broker_key: bytes | None = None
+    broker_image: str | None = None
 
     @property
     def profile_id(self) -> str:
@@ -368,6 +374,9 @@ class FakeBackend:
         self.remove_fails: str | None = None
         self.rm_fails: str | None = None
         self.kill_call_fails: str | None = None
+        # What a call's broker says at its close, and why one fails to start (raised as broker.start raises it), or None.
+        self.broker_report = kbroker.Report(requests=0, refused={}, complete=True, unstopped=False)
+        self.broker_fails: str | None = None
         self.runs: list[Run] = []
         self.boxes: list[Box] = []
         # What the fake daemon was told to do, in order: containers started and removed, kills and guard drops.
@@ -445,10 +454,34 @@ class FakeBackend:
         clock: Callable[[], datetime] | None = None,
         commit: Callable[[], str | None] | None = None,
         step: Callable[[float], float] | None = None,
+        broker: kbroker.Launch | None = None,
+    ) -> container.Outcome:
+        try:
+            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker)
+        finally:
+            # As Docker.run: the launch's key is zeroed on every path, a refused or stopped call's included.
+            if isinstance(broker, kbroker.Launch) and isinstance(broker.credential, kbroker.Credential):
+                broker.credential.zero()
+
+    def _run(
+        self,
+        prof: profile.Profile,
+        argv: list[str],
+        image: str | None,
+        isolation: container.Isolation,
+        name: str | None,
+        timeout: int | None,
+        stopped: container.Stopped | None,
+        ran: Callable[[], None] | None,
+        deadline: datetime | None,
+        clock: Callable[[], datetime] | None,
+        commit: Callable[[], str | None] | None,
+        step: Callable[[float], float] | None,
+        launch: kbroker.Launch | None,
     ) -> container.Outcome:
         # Docker.run's own first steps, so a spec it refuses, or a gvisor spec its daemon cannot run, never reaches the
         # fake daemon either.
-        container.check_isolation(isolation)
+        container.check_isolation(isolation, broker=launch)
         container.check_runtime(isolation, self.identity)
         run = Run(prof, list(argv), image, isolation, name or f"knight-{secrets.token_hex(6)}", prof.timeout_seconds if timeout is None else timeout)
         if run.resolving and isolation.network != lab.NETWORK:
@@ -482,6 +515,7 @@ class FakeBackend:
                 # Starting the real guard takes time; a test moves its clock here to show it.
                 self.on_guard_start(run)
         why, proc, failed, started, closed, window_cut = None, None, None, time.monotonic(), False, False
+        broker_up, report = False, None
         try:
             why = ask(True)
             if not why and container.capped(run.timeout, deadline, (clock or container._wall)()) is None:
@@ -499,6 +533,23 @@ class FakeBackend:
                     why, closed = "the engagement window ended before the tool started", True
                 else:
                     window_cut, run.timeout = cut < run.timeout, cut
+            if not why and launch is not None:
+                # As Docker.run: the broker starts last before the tool, takes its key and says it is ready, or raises
+                # BrokerError with no tool started; then the stop is asked and the timeout cut again.
+                run.broker_spec, run.broker_key, run.broker_image = launch.spec, bytes(launch.credential.key), launch.image
+                launch.credential.zero()
+                with self._lock:
+                    self.events.append(("start", f"{run.name}-broker"))
+                if self.broker_fails is not None:
+                    raise kbroker.BrokerError(self.broker_fails)
+                broker_up = True
+                why = ask(True)
+                if not why:
+                    cut = container.capped(run.timeout, deadline, (clock or container._wall)())
+                    if cut is None:
+                        why, closed = "the engagement window ended before the tool started", True
+                    else:
+                        window_cut, run.timeout = window_cut or cut < run.timeout, cut
             if not why:
                 started = time.monotonic()
                 try:
@@ -509,13 +560,19 @@ class FakeBackend:
         except Exception as exc:  # noqa: BLE001 - held until the guard's removal is tried, as Docker.run holds it
             failed = exc
         finally:
+            if broker_up:
+                # As Docker.run: the broker is closed before its guard is removed, and says what it did.
+                with self._lock:
+                    self.events.append(("close", f"{run.name}-broker"))
+                report = self.broker_report
             left = self._remove(run.guard_box) if run.guard_box is not None else None
+        left = container.broker_left(report, run.name, left)
         try:
             outcome = container.ended(why, proc, failed, left, round(time.monotonic() - started, 3))
         except container.RunError as exc:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
             raise
-        outcome.closed, outcome.guarded = closed, guarded
+        outcome.closed, outcome.guarded, outcome.broker = closed, guarded, report
         return outcome
 
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:

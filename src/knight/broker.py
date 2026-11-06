@@ -397,6 +397,19 @@ class Credential:
 
 
 @dataclass(frozen=True)
+class Launch:
+    """What a caller hands container.Docker.run to have the call's broker started: its spec, its key and its image.
+
+    The backend starts it after the guard and before the tool, and `start` zeroes the credential's key once the broker
+    has it; a backend that refuses the launch or starts no broker zeroes it itself.
+    """
+
+    spec: Spec
+    credential: Credential
+    image: str
+
+
+@dataclass(frozen=True)
 class Report:
     """What a call's broker said it did: the requests it forwarded, its refusals by code, and how it ended.
 
@@ -762,6 +775,7 @@ __all__ = [
     "BrokerError",
     "Credential",
     "Handle",
+    "Launch",
     "Report",
     "Spec",
     "argv",

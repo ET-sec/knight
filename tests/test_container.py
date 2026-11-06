@@ -15,10 +15,12 @@ from __future__ import annotations
 import io
 import ipaddress
 import json
+import os
 import re
 import shutil
 import subprocess
 import struct
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -31,6 +33,7 @@ import dockercli
 import dockerinfo
 import fakebackend
 from knight import authorize, binding, container, daemons, frames, guard, images, observe, profile, wire
+from knight import broker as kbroker
 from test_observe import inflight_writes
 
 REAL_RUN = subprocess.run
@@ -1762,3 +1765,356 @@ def test_an_unbound_docker_run_writes_no_file(monkeypatch):
     outcome = container.Docker(daemons.lanes()).run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME)
     assert outcome.proc.returncode == 0
     assert seen == [[]] and writes == []
+
+
+# --- A call handed a broker runs it between its guard and its tool ---------------------------------
+# Each test below failed before the fix: knight.broker had no Launch and Docker.run took no `broker`. The Docker
+# variants fake only what Docker.run calls, as the contract tests above do: broker.start is stubbed to log in the
+# fake's event shape, or, in the tests on a fake docker command line, the real broker.start runs a script on PATH that
+# logs each docker command in order and keeps what each was sent on its standard input.
+
+CANARY = b"KNIGHTCONTAINERCANARY+5d1e/a07c=93fb"
+KEY_ID = "0123456789abcdef"
+BROKER_IMAGE = "knight-broker:test"
+BROKER_NAME = f"{NAME}-broker"
+GUARD_NAME = f"{NAME}-guard"
+REPORT = kbroker.Report(requests=1, refused={"path": 1}, complete=True, unstopped=False)
+
+
+def a_launch(address: str | None = None, key: bytes = CANARY) -> kbroker.Launch:
+    spec = kbroker.Spec(
+        source="censys", key_id=KEY_ID, host="api.example.test", address=address or GUARDED.allowed, method="GET",
+        paths=("/v3/global/asset/host/192.0.2.1",), header="Authorization", scheme="Bearer", accept="application/json",
+        max_requests=1, max_reply=1 << 20, until=2_000_000_000,
+    )
+    return kbroker.Launch(spec, kbroker.Credential(KEY_ID, bytearray(key)), BROKER_IMAGE)
+
+
+def stub_broker(box, log, monkeypatch, *, report=REPORT, fails=None):
+    """The broker on either backend, with `report` as what it says at its close and `fails` as why it does not start.
+
+    On Docker, broker.start is stubbed: it logs ("start", <name>-broker), keeps what it was handed, zeroes the
+    credential as the real one does, and returns a handle whose close logs ("close", <name>-broker). The fake logs the
+    same events itself. Returns a function that gives what the last broker was handed: its spec, key bytes and image.
+    """
+    if isinstance(box, fakebackend.FakeBackend):
+        box.broker_report, box.broker_fails = report, fails
+
+        def fake_seen():
+            run = box.runs[-1]
+            return run.broker_spec, run.broker_key, run.broker_image
+
+        return fake_seen
+    got = []
+
+    class Handle:
+        def __init__(self, name):
+            self.name = name
+
+        def close(self, seconds=kbroker.CLOSE_SECONDS):
+            log.append(("close", self.name))
+            return report
+
+    def start(spec, credential, *, daemon, name, image, guard_name, run_id, engagement, lane, call_id=None, attempt=None, deadline=None):
+        log.append(("start", f"{name}-broker"))
+        assert guard_name == f"{name}-guard" and daemon == box.daemon
+        got.append((spec, bytes(credential.key), image))
+        credential.zero()
+        if fails:
+            raise kbroker.BrokerError(fails)
+        return Handle(f"{name}-broker")
+
+    monkeypatch.setattr(kbroker, "start", start)
+    return lambda: got[-1]
+
+
+def asking(log, halt_when=lambda log, guard_up: False):
+    def stopped(guard_up):
+        log.append(("asked", guard_up))
+        return "halted" if halt_when(log, guard_up) else None
+
+    return stopped
+
+
+def test_the_fake_backend_keeps_dockers_broker_order(backend, monkeypatch):
+    # The order both backends keep: the guard, the stop asked, the commit, the stop asked again, the broker started and
+    # ready, the stop asked once more, the tool, `ran`, the broker closed, the guard removed. Each hands the broker the
+    # spec, key and image of its launch, and the key is zeroed once the broker has it.
+    box, log, _ = backend
+    seen = stub_broker(box, log, monkeypatch)
+    launch = a_launch()
+    outcome = box.run(
+        PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=asking(log), ran=lambda: log.append(("ran",)),
+        commit=lambda: log.append(("commit",)), broker=launch,
+    )
+    assert log == [
+        ("asked", False), ("start", GUARD_NAME), ("asked", True), ("commit",), ("asked", True), ("start", BROKER_NAME), ("asked", True),
+        ("start", NAME), ("ran",), ("close", BROKER_NAME), ("remove", GUARD_NAME),
+    ]
+    assert seen() == (launch.spec, CANARY, BROKER_IMAGE)
+    assert launch.credential.key == bytearray(len(CANARY))
+    assert outcome.broker == REPORT and outcome.proc.returncode == 0 and not outcome.unstopped
+    assert CANARY.decode() not in repr(outcome) + repr(launch)
+
+
+@pytest.mark.parametrize("tool", ["finishes", "hangs"])
+def test_the_broker_is_closed_before_the_guard_is_removed_and_never_outlives_the_tool(backend, monkeypatch, tool):
+    box, log, hang = backend
+    stub_broker(box, log, monkeypatch)
+    middle = [("start", NAME)]
+    if tool == "hangs":
+        hang()
+        middle.append(("kill_name", NAME))
+        with pytest.raises(container.RunError, match=r"^tool did not finish in 7 seconds and was killed$"):
+            box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7, ran=lambda: log.append(("ran",)), broker=a_launch())
+    else:
+        outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7, ran=lambda: log.append(("ran",)), broker=a_launch())
+        assert outcome.broker == REPORT
+    assert log == [("start", GUARD_NAME), ("start", BROKER_NAME), *middle, ("ran",), ("close", BROKER_NAME), ("remove", GUARD_NAME)]
+
+
+@pytest.mark.parametrize("guard_stays", [False, True])
+def test_a_broker_that_fails_to_start_runs_no_tool_and_removes_the_guard(backend, monkeypatch, guard_stays):
+    box, log, switch = backend
+    said = f"the broker for censys key {KEY_ID} did not say it was ready within 15 seconds and was killed"
+    stub_broker(box, log, monkeypatch, fails=said)
+    if guard_stays:
+        switch.remove_fails("the daemon did not answer")
+    launch = a_launch()
+    raised = container.UnstoppedError if guard_stays else kbroker.BrokerError
+    with pytest.raises(raised) as info:
+        box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, ran=lambda: log.append(("ran",)), broker=launch)
+    assert str(info.value).startswith(said) and CANARY.decode() not in str(info.value)
+    # No tool started, `ran` was never called, no broker is left to close, and the guard was removed as today.
+    assert log == [("start", GUARD_NAME), ("start", BROKER_NAME), ("remove", GUARD_NAME)]
+    assert launch.credential.key == bytearray(len(CANARY))
+
+
+HALTS = {
+    "before-the-guard": lambda log, guard_up: not guard_up,
+    "once-the-guard-is-up": lambda log, guard_up: guard_up,
+    "once-the-broker-is-ready": lambda log, guard_up: ("start", BROKER_NAME) in log,
+}
+
+
+@pytest.mark.parametrize("at", HALTS)
+def test_a_halt_before_the_tool_closes_the_broker(backend, monkeypatch, at):
+    # A halt that lands while the broker starts keeps the tool from starting, as one that lands while the guard
+    # starts does: the stop is asked once more when the broker is ready, and the broker is closed before its guard is
+    # removed. A halt before the broker starts starts none, and its key is zeroed all the same.
+    box, log, _ = backend
+    stub_broker(box, log, monkeypatch)
+    launch = a_launch()
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=asking(log, HALTS[at]), ran=lambda: log.append(("ran",)), broker=launch)
+    full = {
+        "before-the-guard": [("asked", False)],
+        "once-the-guard-is-up": [("asked", False), ("start", GUARD_NAME), ("asked", True), ("remove", GUARD_NAME)],
+        "once-the-broker-is-ready": [
+            ("asked", False), ("start", GUARD_NAME), ("asked", True), ("start", BROKER_NAME), ("asked", True), ("close", BROKER_NAME), ("remove", GUARD_NAME),
+        ],
+    }
+    assert log == full[at]
+    assert outcome.stopped == "halted" and outcome.proc is None
+    assert outcome.broker == (REPORT if at == "once-the-broker-is-ready" else None)
+    assert launch.credential.key == bytearray(len(CANARY))
+
+
+def test_a_window_that_ends_while_the_broker_starts_runs_no_tool(backend, monkeypatch):
+    # The tool's timeout is cut again once the broker is ready, since its start takes time: a deadline that passed
+    # meanwhile starts no tool, closes the broker and removes the guard.
+    box, log, _ = backend
+    stub_broker(box, log, monkeypatch)
+    now = [datetime(2026, 11, 5, 12, 0, 0, tzinfo=UTC)]
+    deadline = now[0] + timedelta(seconds=60)
+
+    def stopped(guard_up):
+        if ("start", BROKER_NAME) in log:
+            now[0] = deadline
+        return None
+
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=300, stopped=stopped, deadline=deadline, clock=lambda: now[0], broker=a_launch())
+    assert log == [("start", GUARD_NAME), ("start", BROKER_NAME), ("close", BROKER_NAME), ("remove", GUARD_NAME)]
+    assert outcome.closed and outcome.proc is None and outcome.stopped == "the engagement window ended before the tool started"
+
+
+def resolve_spec():
+    return container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed=guard.EMBEDDED_RESOLVER, guard_image="knight-guard:test", mode=container.RESOLVE)
+
+
+@pytest.mark.parametrize(("spec", "address", "why"), [
+    ("none", None, r"^a broker runs only beside a guarded call, in its guard's network; a 'none' spec takes none$"),
+    ("resolve", None, r"^a broker runs only beside a guarded call, in its guard's network; a 'resolve' spec takes none$"),
+    ("guarded", "192.0.2.77", r"^the broker would connect to 192\.0\.2\.77, and the call's guard opens only 172\.18\.0\.2$"),
+], ids=["none", "resolve", "another-address"])
+def test_a_broker_on_a_none_or_resolve_spec_is_refused(backend, monkeypatch, spec, address, why):
+    box, log, _ = backend
+    stub_broker(box, log, monkeypatch)
+    isolation = {"none": none_spec, "resolve": resolve_spec, "guarded": lambda: GUARDED}[spec]()
+    launch = a_launch(address=address)
+    with pytest.raises(container.RunError, match=why):
+        box.run(PROF, ARGV, "knight-nmap:test", isolation, name=NAME, stopped=asking(log), broker=launch)
+    # Refused before anything is asked or started, and the key is zeroed all the same.
+    assert log == []
+    assert launch.credential.key == bytearray(len(CANARY))
+
+
+def test_a_broker_that_is_not_a_launch_is_refused(backend, monkeypatch):
+    box, log, _ = backend
+    with pytest.raises(container.RunError, match=r"^a call's broker is a broker\.Launch, not str$"):
+        box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=asking(log), broker="censys")
+    assert log == []
+
+
+@pytest.mark.parametrize("guard_stays", [False, True])
+def test_both_backends_mark_a_call_whose_broker_may_still_run_unstopped(backend, monkeypatch, guard_stays):
+    # A broker whose kill the daemon did not confirm may still hold its key: the call is marked unstopped, as one whose
+    # guard may still stand is, and the tool's output stands beside that mark.
+    box, log, switch = backend
+    stub_broker(box, log, monkeypatch, report=replace(REPORT, complete=False, unstopped=True))
+    if guard_stays:
+        switch.remove_fails("the daemon did not answer")
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, broker=a_launch())
+    assert outcome.unstopped and outcome.proc.returncode == 0 and outcome.broker.unstopped
+    assert f"the broker {BROKER_NAME} may still run" in outcome.cleanup
+    assert ("the daemon did not answer" in outcome.cleanup) is guard_stays
+
+
+# A fake docker command line for the tests below: guard.start and guard.stop are stubbed to log into the same file, so
+# the log is the order of every docker command of the call.
+FAKE_CLI = """#!{python}
+import json, os, sys
+HERE = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+while args and args[0] == "--host":
+    args = args[2:]
+def log(event):
+    with open(os.path.join(HERE, "log.jsonl"), "a") as f:
+        f.write(json.dumps({{"event": event, "argv": sys.argv, "env": dict(os.environ)}}) + "\\n")
+def keep(name, data):
+    with open(os.path.join(HERE, name), "ab") as f:
+        f.write(data)
+def take(n):
+    got = b""
+    while len(got) < n:
+        chunk = os.read(0, n - len(got))
+        if not chunk:
+            break
+        got += chunk
+    return got
+def say(text):
+    os.write(1, text.encode() + b"\\n")
+if args[0] == "kill":
+    log("kill")
+    sys.exit(0)
+if args[0] == "ps":
+    sys.exit(0)
+if args[0] != "run":
+    sys.exit(125)
+if "knight.role=broker" in args:
+    log("broker_run")
+    head = take(4)
+    keep("broker_stdin.bin", head + take(int.from_bytes(head, "big") if len(head) == 4 else 0))
+    say('{{"ready": true}}')
+    while chunk := os.read(0, 65536):
+        keep("broker_stdin.bin", chunk)
+    log("broker_eof")
+    say('{{"request": 1}}')
+    say('{{"done": true}}')
+    sys.exit(0)
+log("tool_run")
+if "-i" in args:
+    keep("tool_stdin.bin", os.read(0, 65536))
+out = os.path.join(HERE, "tool_out.bin")
+os.write(1, open(out, "rb").read() if os.path.exists(out) else b"<nmaprun/>")
+log("tool_end")
+sys.exit(0)
+"""
+
+
+class Cli:
+    def __init__(self, folder):
+        self.folder = folder
+
+    def events(self):
+        path = self.folder / "log.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def names(self):
+        return [e["event"] for e in self.events()]
+
+    def argv(self, event):
+        (found,) = [e["argv"] for e in self.events() if e["event"] == event]
+        return found
+
+    def sent(self, name):
+        path = self.folder / name
+        return path.read_bytes() if path.exists() else b""
+
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch):
+    folder = tmp_path / "cli"
+    folder.mkdir()
+    script = folder / "docker"
+    script.write_text(FAKE_CLI.format(python=sys.executable))
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+
+    def note(event, name):
+        with (folder / "log.jsonl").open("a") as f:
+            f.write(json.dumps({"event": event, "argv": [name], "env": {}}) + "\n")
+
+    monkeypatch.setattr(guard, "start", lambda *a, **k: note("guard_start", a[2]) or a[2])
+    monkeypatch.setattr(guard, "stop", lambda name, **k: note("guard_remove", name))
+    return Cli(folder)
+
+
+def test_a_brokered_call_starts_guard_then_broker_then_tool(cli):
+    launch = a_launch()
+    outcome = container.Docker(daemons.lanes()).run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=30, stopped=lambda guard_up: None, broker=launch)
+    # The broker's docker run comes after the guard and before the tool, and its standard input closes only once the
+    # tool has ended and before the guard is removed.
+    assert cli.names() == ["guard_start", "broker_run", "tool_run", "tool_end", "broker_eof", "guard_remove"]
+    words = dockerargv.args(cli.argv("broker_run"))
+    assert words[:2] == ["run", "-i"] and words[words.index("--name") + 1] == BROKER_NAME
+    assert words[words.index("--network") + 1] == f"container:{GUARD_NAME}" and "knight.role=broker" in words
+    # The tool's command line is the one a call with no broker gets.
+    assert dockerargv.args(cli.argv("tool_run")) == dockerargv.args(
+        container.container_argv(UNWRAPPED, ARGV, f"container:{GUARD_NAME}", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes())
+    )
+    # The key went to the broker's standard input, and nowhere else: no argument, no environment, no outcome.
+    assert cli.sent("broker_stdin.bin") == struct.pack(">I", len(CANARY)) + CANARY
+    for event in cli.events():
+        assert CANARY.decode() not in json.dumps(event)
+    assert cli.sent("tool_stdin.bin") == b""
+    assert launch.credential.key == bytearray(len(CANARY))
+    assert outcome.broker == kbroker.Report(requests=1, refused={}, complete=True, unstopped=False)
+    assert outcome.proc.stdout == b"<nmaprun/>" and CANARY.decode() not in repr(outcome)
+
+
+def test_a_wrapped_brokered_call_keeps_the_key_off_the_tools_control_stream(cli):
+    # A wrapped tool's standard input is the wrapper's control stream; the broker's is a pipe of its own docker run.
+    launch = a_launch()
+    (cli.folder / "tool_out.bin").write_bytes(fakebackend.framed([("scan.xml", b"<nmaprun/>")]))
+    container.Docker(daemons.lanes()).run(WRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=30, broker=launch)
+    assert cli.names() == ["guard_start", "broker_run", "tool_run", "tool_end", "broker_eof", "guard_remove"]
+    assert dockerargv.args(cli.argv("tool_run"))[-4:] == ["-i", "--entrypoint", container.WRAPPER, "knight-nmap:test"]
+    control = cli.sent("tool_stdin.bin")
+    assert control and CANARY not in control
+    assert cli.sent("broker_stdin.bin") == struct.pack(">I", len(CANARY)) + CANARY
+
+
+def test_a_call_with_no_broker_runs_the_same_commands_as_before(cli):
+    box = container.Docker(daemons.lanes())
+    first = box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=30)
+    second = box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=30, broker=None)
+    assert cli.names() == ["guard_start", "tool_run", "tool_end", "guard_remove"] * 2
+    tools = [e["argv"] for e in cli.events() if e["event"] == "tool_run"]
+    assert tools[0] == tools[1] == container.container_argv(
+        UNWRAPPED, ARGV, f"container:{GUARD_NAME}", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes()
+    )
+    assert first.broker is None and second.broker is None
+    fake = fakebackend.FakeBackend()
+    fake.answers = {"nmap.service_scan": lambda r: b"<nmaprun/>"}
+    assert fake.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME).broker is None
+    assert [e[1] for e in fake.events] == [GUARD_NAME, NAME, GUARD_NAME] and fake.runs[-1].broker_spec is None

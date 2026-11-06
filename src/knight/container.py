@@ -71,6 +71,15 @@ container stopped when nobody confirmed it, and the chain keeps a committed
 call's start open until the next halt reaches its daemon or knight reconcile
 confirms the kill and writes a `slot_release`.
 
+A call handed a credential broker (broker.py) runs it between its
+guard and its tool: once the guard is up, the last stop asked, the commit
+written and the timeout cut, the broker starts in the guard's network and
+takes its key on its own standard input, apart from the tool's, which for a
+wrapped tool carries the control stream. No tool starts until the broker
+says it is ready, and the broker is closed in the `finally`, before the
+guard is removed, so it never outlives the tool. A call handed no broker
+runs exactly as before, with the same docker commands.
+
 Once per call, after its images and before any container, the caller asks the
 backend who its daemon is: the name and socket Knight reaches it by, the id
 the daemon reports, whether it runs rootless, its engine version, which
@@ -99,6 +108,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import IO, Any, Protocol
 
+from knight import broker as brokers
 from knight import daemons, frames, guard, images, lab, observe, parse, profile, wire
 
 MAX_OUTPUT = 64 * 1024 * 1024
@@ -222,8 +232,12 @@ def check_runtime(isolation: Isolation, identity: Callable[[], dict[str, Any]]) 
         raise RunError(refused)
 
 
-def check_isolation(isolation: Isolation) -> None:
+def check_isolation(isolation: Isolation, *, broker: object = None) -> None:
     """Refuse a spec Knight never runs, before anything is asked or started: every backend calls this first.
+
+    A call handed a `broker` hands a broker.Launch, on a guarded spec alone, since the broker runs in its guard's
+    network and a `none` or `resolve` spec has no guard a broker may use; and its spec's address is the one the guard
+    opens, since the guard would drop anything else the broker sent.
 
     A guarded or resolve spec with no address would run its container on the open network. A resolve spec runs only
     on the lab network: Docker's resolver forwards nothing from the host only on an internal network, and the lab's is
@@ -235,6 +249,15 @@ def check_isolation(isolation: Isolation) -> None:
     The spec's class meets class_refusal once its call reads right and before its mode's own checks. An output cap is
     None or a whole number of bytes from 1 to MAX_OUTPUT; a bool is not a whole number here.
     """
+    if broker is not None:
+        if not isinstance(broker, brokers.Launch):
+            raise RunError(f"a call's broker is a broker.Launch, not {type(broker).__name__}")
+        if not isinstance(broker.spec, brokers.Spec) or not isinstance(broker.credential, brokers.Credential) or not isinstance(broker.image, str) or not broker.image:
+            raise RunError("a broker's launch holds a broker.Spec, a broker.Credential and the name of its image")
+        if isolation.mode != GUARDED:
+            raise RunError(f"a broker runs only beside a guarded call, in its guard's network; a {isolation.mode!r} spec takes none")
+        if broker.spec.address != isolation.allowed:
+            raise RunError(f"the broker would connect to {broker.spec.address}, and the call's guard opens only {isolation.allowed}")
     cap = isolation.max_output
     if cap is not None and (type(cap) is not int or not 1 <= cap <= MAX_OUTPUT):
         raise RunError(f"output cap {cap!r} is not a whole number of bytes from 1 to {MAX_OUTPUT}")
@@ -303,6 +326,8 @@ class Outcome:
     cleanup: str | None = None
     # The deadline had passed when the guard came up, so the tool never started; `stopped` says so.
     closed: bool = False
+    # What the call's broker said it did, once it was closed; None for a call handed no broker or stopped before it.
+    broker: brokers.Report | None = None
 
 
 def _wall() -> datetime:
@@ -399,6 +424,7 @@ class Backend(Protocol):
         clock: Callable[[], datetime] | None = None,
         commit: Callable[[], str | None] | None = None,
         step: Callable[[float], float] | None = None,
+        broker: brokers.Launch | None = None,
     ) -> Outcome:
         """Run one tool container under `isolation`, behind a guard of its own, or with no network for a `none` spec.
 
@@ -428,6 +454,17 @@ class Backend(Protocol):
         keeps the tool from starting as any stop does. `step`, the call's budget before its commit (commit.Deadline.step),
         cuts each docker command of the guard's start to what is left of it, and raises commit.BudgetSpent once
         nothing is, the guard removed.
+
+        `broker`, a broker.Launch the caller built, starts the call's credential broker (broker.py) in the guard's
+        network once the timeout is cut, after the last stop asked and just before the tool, on this backend's daemon.
+        No tool starts until the broker says it is ready: a broker.BrokerError it raises ends the call there with no
+        tool started, its guard removed, and is raised as the run's failure. Once it is ready the stop is asked again
+        and the timeout cut again, since its start takes time, so a halt or a window end in that time keeps the tool
+        from starting. The broker is closed in the `finally`, before the guard is removed, and its report lands on the
+        outcome's `broker`; a broker its close did not confirm gone marks the call unstopped as a guard that may still
+        stand does. A launch on a `none` or `resolve` spec is refused with everything else check_isolation refuses,
+        and the launch's key is zeroed on every path, a refused or stopped call's included. A call handed no broker
+        runs exactly as it did before brokers existed.
         """
         ...
 
@@ -635,6 +672,22 @@ def ended(
     return Outcome(proc=proc, guarded=True, seconds=seconds)
 
 
+def broker_left(report: brokers.Report | None, name: str, left: Exception | None) -> Exception | None:
+    """`left`, why the guard may still stand, with the call's broker added when its close did not confirm it gone.
+
+    A broker that may still run may still hold its key, so the call is marked unstopped for it as it is for a guard
+    that may still stand: Docker.run and tests/fakebackend.py both hand ended() what this returns.
+    """
+    if report is None or not report.unstopped:
+        return left
+    still = f"the broker {name}-broker may still run"
+    if left is None:
+        return RunError(still)
+    both = RunError(f"{left}; {still}")
+    both.__cause__ = left
+    return both
+
+
 class Docker:
     """Containers on one local Docker daemon, each tool behind a guard container of its own, except a `none` spec's, which has no network and no guard."""
 
@@ -819,9 +872,33 @@ class Docker:
         clock: Callable[[], datetime] | None = None,
         commit: Callable[[], str | None] | None = None,
         step: Callable[[float], float] | None = None,
+        broker: brokers.Launch | None = None,
+    ) -> Outcome:
+        try:
+            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker)
+        finally:
+            # broker.start zeroes the key once the broker has it; a call refused or stopped before that zeroes it here.
+            if isinstance(broker, brokers.Launch) and isinstance(broker.credential, brokers.Credential):
+                broker.credential.zero()
+
+    def _run(
+        self,
+        prof: profile.Profile,
+        argv: list[str],
+        image: str | None,
+        isolation: Isolation,
+        name: str | None,
+        timeout: int | None,
+        stopped: Stopped | None,
+        ran: Callable[[], None] | None,
+        deadline: datetime | None,
+        clock: Callable[[], datetime] | None,
+        commit: Callable[[], str | None] | None,
+        step: Callable[[float], float] | None,
+        launch: brokers.Launch | None,
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
-        check_isolation(isolation)
+        check_isolation(isolation, broker=launch)
         check_runtime(isolation, self.identity)
         why = stopped(False) if stopped else None
         if why:
@@ -840,6 +917,8 @@ class Docker:
         closed = window_cut = False
         proc: subprocess.CompletedProcess[bytes] | None = None
         failed: Exception | None = None
+        handle: brokers.Handle | None = None
+        report: brokers.Report | None = None
         started = time.monotonic()
         try:
             # Starting the guard can take a while; a halt or a stop in that time still stops the tool.
@@ -863,6 +942,23 @@ class Docker:
                     why, closed = "the engagement window ended before the tool started", True
                 else:
                     window_cut, timeout = cut < timeout, cut
+            if not why and launch is not None:
+                # The broker starts last before the tool, in the guard's network, and returns only once it says it is
+                # ready; a BrokerError lands in `failed` below, so no tool starts beside a broker that is not ready.
+                handle = brokers.start(
+                    launch.spec, launch.credential, daemon=self.daemon, name=name, image=launch.image, guard_name=guard_name,
+                    run_id=isolation.run_id, engagement=isolation.engagement, lane=isolation.lane,
+                    call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
+                )
+                # Its start can take up to broker.READY_SECONDS, so a halt or a stop in that time, or the window's
+                # end, still keeps the tool from starting, as for the guard's start.
+                why = stopped(True) if stopped else None
+                if not why:
+                    cut = capped(timeout, deadline, (clock or _wall)())
+                    if cut is None:
+                        why, closed = "the engagement window ended before the tool started", True
+                    else:
+                        window_cut, timeout = window_cut or cut < timeout, cut
             if not why:
                 wrap = wrapped(prof, isolation)
                 cmd = container_argv(
@@ -885,13 +981,18 @@ class Docker:
         except Exception as exc:  # noqa: BLE001 - held until the guard's removal is tried, which may add that the guard still stands
             failed = exc
         finally:
-            left = self._remove(guard_name) if guarded else None
+            try:
+                # The broker never outlives the tool: closed first, while its guard still stands.
+                report = handle.close() if handle is not None else None
+            finally:
+                left = self._remove(guard_name) if guarded else None
+        left = broker_left(report, name, left)
         try:
             outcome = ended(why, proc, failed, left, round(time.monotonic() - started, 3))
         except RunError as exc:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
             raise
-        outcome.closed, outcome.guarded = closed, guarded
+        outcome.closed, outcome.guarded, outcome.broker = closed, guarded, report
         return outcome
 
     def drop_guards(self, engagement: str) -> list[str]:
