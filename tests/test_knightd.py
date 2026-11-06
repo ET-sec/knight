@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import json
 import os
 import pwd
@@ -1057,7 +1058,7 @@ def test_a_pass_exports_a_bounded_number_of_lines_however_many_engagements_are_b
     for name in names:
         _long_chain(name, 25)
         # An older knightd exported the first part of each chain and left the rest.
-        assert eventlog.export_chain(name) == (10, 0, True)
+        assert eventlog.export_chain(name) == (10, 0, True, 10)
     folder = paths.home() / "events" / "engagements"
 
     def mirrored() -> dict[str, int]:
@@ -1080,3 +1081,98 @@ def test_a_pass_exports_a_bounded_number_of_lines_however_many_engagements_are_b
     assert [sorted(found) for found in reached[:30]] == [[name] for name in names]
     assert mirrored() == dict.fromkeys(names, 25)
     assert sum(passes) == 30 * 15 and not daemon.to_export
+
+
+# --- A pass is charged for the lines it read ------------------------------------
+
+
+def _passes(daemon: knightd.Daemon, monkeypatch, count: int, export: Callable[[str], eventlog.Export]) -> list[list[str]]:
+    """Run `count` export passes EXPORT_SECONDS apart with no unfinished engagement, through `export` in place of
+    eventlog.export_chain, and give the engagements each pass took, in order."""
+    taken: list[list[str]] = []
+
+    def counted(engagement: str) -> eventlog.Export:
+        taken[-1].append(engagement)
+        return export(engagement)
+
+    monkeypatch.setattr(eventlog, "export_chain", counted)
+    for index in range(count):
+        taken.append([])
+        daemon.unfinished = []
+        daemon.export(100.0 + index * knightd.EXPORT_SECONDS)
+    return taken
+
+
+def test_a_pass_whose_exports_land_nothing_still_takes_a_bounded_number_of_engagements(monkeypatch):
+    """Failed before its change: a pass was charged only for the lines it exported or skipped, so with
+    every export failing before it counted a line, as on a full volume, each pass took every engagement behind and
+    read up to EXPORT_BYTES of each on the loop thread. Each engagement a pass takes now costs at least one line of
+    the pass's EXPORT_LINES, so a pass takes a bounded number of them and the next starts where it stopped."""
+    monkeypatch.setattr(eventlog, "EXPORT_LINES", 10)
+    names = [f"eng-{index:02d}" for index in range(30)]
+    with kf.running() as daemon:
+        daemon.to_export = set(names)
+        taken = _passes(daemon, monkeypatch, 6, lambda engagement: eventlog.Export(0, 0, True))
+    assert taken == [names[0:10], names[10:20], names[20:30]] * 2
+    assert daemon.to_export == set(names)
+
+
+def test_a_pass_whose_appends_fail_is_charged_for_the_lines_it_read(monkeypatch):
+    """Failed before its change: with every append to the mirror refused (ENOSPC), export_chain read
+    EXPORT_LINES lines of each chain, wrote none and returned Export(0, 0, True), so the pass went on to every
+    engagement behind. export_chain now says how many lines it read, and the pass is charged for them, so it takes
+    one such engagement and the next pass the one after it."""
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(eventlog, "EXPORT_LINES", 10)
+    monkeypatch.setattr(eventlog, "_warned", set())
+    names = [f"eng-{index:02d}" for index in range(5)]
+    for name in names:
+        _long_chain(name, 25)
+    real = eventlog.export_chain
+    found: list[eventlog.Export] = []
+
+    def full(folder: int, name: str, line: bytes) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def export(engagement: str) -> eventlog.Export:
+        found.append(real(engagement))
+        return found[-1]
+
+    monkeypatch.setattr(eventlog, "_append", full)
+    with kf.running() as daemon:
+        daemon.to_export = set(names)
+        taken = _passes(daemon, monkeypatch, 10, export)
+    assert taken == [[name] for name in names] * 2
+    assert all(result == (0, 0, True, 10) for result in found), found
+
+
+def test_a_pass_is_charged_for_the_lines_it_skipped(monkeypatch):
+    """Lines that are no chain entry, such as a torn or foreign line, are read and skipped, and count
+    against a pass's EXPORT_LINES as an exported entry does: 30 chains whose pending part is all such lines are read
+    one engagement a pass, in turn, and never 30 times EXPORT_LINES lines in one pass of the loop."""
+    monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(eventlog, "EXPORT_LINES", 10)
+    names = [f"eng-{index:02d}" for index in range(30)]
+    for name in names:
+        _long_chain(name, 10)
+        assert eventlog.export_chain(name) == (10, 0, False, 10)
+        with audit.chain_path(name).open("ab") as chain:
+            chain.write(b"".join(json.dumps({"note": n}).encode() + b"\n" for n in range(15)))
+    real = eventlog.export_chain
+    found: list[eventlog.Export] = []
+
+    def export(engagement: str) -> eventlog.Export:
+        found.append(real(engagement))
+        return found[-1]
+
+    with kf.running() as daemon:
+        assert daemon.to_export == set(names)
+        taken = _passes(daemon, monkeypatch, 60, export)
+    assert all(result.exported == 0 for result in found)
+    # The lines each pass read, by the cursor's advance: every one of them skipped.
+    ends = iter(found)
+    read = [sum(next(ends).skipped for _ in engagements) for engagements in taken]
+    assert max(read) < 2 * 10, read
+    assert taken[:30] == [[name] for name in names]
+    assert sum(read) == 30 * 15 and not daemon.to_export
+    assert all(eventlog.export_chain(name) == (0, 0, False, 0) for name in names)

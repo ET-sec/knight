@@ -565,21 +565,21 @@ def test_a_chain_entry_is_exported_with_seq_hash_kind_and_time_only():
     is its seq, its hash and its kind, and nothing else; the next pass exports only the entries written since."""
     first = audit.append(ENG, "scope_approved", {"scope": "lab"})
     second = audit.append(ENG, "call_committed", {"n": 1})
-    assert eventlog.export_chain(ENG) == (2, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (2, 0, False)
     found = _exported()
     assert [_summary(event) for event in found] == [EXPORTED] * 2
     assert [(event["time"], event["data"]) for event in found] == [
         (first["time"], {"seq": 0, "hash": first["hash"], "entry_kind": "scope_approved"}),
         (second["time"], {"seq": 1, "hash": second["hash"], "entry_kind": "call_committed"})]
-    assert eventlog.export_chain(ENG) == (0, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (0, 0, False)
     third = audit.append(ENG, "engagement_closed", {})
-    assert eventlog.export_chain(ENG) == (1, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (1, 0, False)
     assert [event["data"]["seq"] for event in _exported()] == [0, 1, 2]
     assert _exported()[-1]["data"]["hash"] == third["hash"]
     assert _cursor_file().read_bytes().split()[0] == str(_chain_file().stat().st_size).encode()
     assert _cursor_file().stat().st_mode & 0o777 == 0o600
     # An engagement with no chain exports nothing and writes nothing.
-    assert eventlog.export_chain("eng-2") == (0, 0, False)
+    assert eventlog.export_chain("eng-2")[:3] == (0, 0, False)
     assert not (_events_dir() / "engagements" / "eng-2").exists()
 
 
@@ -604,7 +604,7 @@ def test_the_export_never_opens_the_chain_for_writing_and_takes_no_lock(monkeypa
         return real_open(file, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", spy)
-    assert eventlog.export_chain(ENG) == (2, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (2, 0, False)
     assert reached == []
     writes = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
     assert opened and all(flags & writes == 0 and flags & os.O_NOFOLLOW for flags in opened)
@@ -617,12 +617,12 @@ def test_a_torn_last_line_is_not_exported():
     whole = _line(0)
     torn = _line(1, "b" * 64, "call_committed")
     _raw_chain(whole, torn[:20])
-    assert eventlog.export_chain(ENG) == (1, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (1, 0, False)
     assert _cursor_file().read_bytes().split()[0] == str(len(whole)).encode()
     _raw_chain(whole, torn)
-    assert eventlog.export_chain(ENG) == (1, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (1, 0, False)
     assert [event["data"]["seq"] for event in _exported()] == [0, 1]
-    assert eventlog.export_chain(ENG) == (0, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (0, 0, False)
 
 
 @pytest.mark.parametrize("cursor", [None, b"999999999", b"999999999 0 " + b"a" * 64, b"9 9 " + b"a" * 64,
@@ -634,12 +634,12 @@ def test_a_cursor_past_the_file_restarts_and_a_lost_cursor_reexports(cursor):
     one exported per (engagement, seq)."""
     audit.append(ENG, "scope_approved", {"scope": "lab"})
     audit.append(ENG, "call_committed", {"n": 1})
-    assert eventlog.export_chain(ENG) == (2, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (2, 0, False)
     if cursor is None:
         _cursor_file().unlink()
     else:
         _cursor_file().write_bytes(cursor)
-    assert eventlog.export_chain(ENG) == (2, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (2, 0, False)
     found = _exported()
     assert len(found) == 4
     assert len({(e["engagement"], e["data"]["seq"], e["data"]["hash"]) for e in found}) == 2
@@ -657,7 +657,7 @@ def test_a_forged_chain_line_with_a_bad_hash_or_kind_is_skipped_and_counted():
         b"not json\n", b"[1, 2]\n", b"\n", b"{\"seq\": 10}\n", ("\u2028" + "x" * 10 + "\n").encode(),
     ]
     _raw_chain(_line(0), *forged, _line(11, "c" * 64, "call_committed"))
-    assert eventlog.export_chain(ENG) == (2, len(forged), False)
+    assert eventlog.export_chain(ENG)[:3] == (2, len(forged), False)
     assert [(e["data"]["seq"], e["data"]["entry_kind"]) for e in _exported()] == [(0, "scope_approved"),
                                                                                   (11, "call_committed")]
     assert _cursor_file().read_bytes().split()[0] == str(_chain_file().stat().st_size).encode()
@@ -668,7 +668,7 @@ def test_the_exported_event_holds_no_entry_data():
     file of the event log."""
     for canary in CANARIES:
         audit.append(ENG, "scope_approved", {"target": canary, "argv": [canary], "note": {"deep": canary}})
-    assert eventlog.export_chain(ENG) == (len(CANARIES), 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (len(CANARIES), 0, False)
     written = _all_bytes(_events_dir())
     for canary in CANARIES:
         assert canary.encode() not in written
@@ -685,8 +685,8 @@ def test_no_export_record_carries_an_entry_body_a_target_an_argument_or_a_key_id
             "argv": ["canary-argument"], "call_id": CALL}
     _raw_chain(_line(0, **body))
     audit.append("eng-2", "scope_approved", {"key_id": "canary-key-4567", "target": "canary.lab.test"})
-    assert eventlog.export_chain(ENG) == (1, 0, False)
-    assert eventlog.export_chain("eng-2") == (1, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (1, 0, False)
+    assert eventlog.export_chain("eng-2")[:3] == (1, 0, False)
     for engagement in (ENG, "eng-2"):
         # Each engagement's one entry is there, so the checks below are never of no event.
         assert len(_exported(engagement)) == 1
@@ -706,14 +706,14 @@ def test_a_chain_the_export_cannot_read_warns_once_and_never_raises(capsys, monk
     path = _chain_file()
     paths.private_dir(path.parent)
     os.mkfifo(path, 0o600)
-    assert eventlog.export_chain(ENG) == (0, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (0, 0, False)
     path.unlink()
     target = path.parent / "elsewhere.jsonl"
     target.write_bytes(_line(0))
     path.symlink_to(target)
-    assert eventlog.export_chain(ENG) == (0, 0, False)
-    assert eventlog.export_chain("../escape") == (0, 0, False)
-    assert eventlog.export_chain(None) == (0, 0, False)  # type: ignore[arg-type]
+    assert eventlog.export_chain(ENG)[:3] == (0, 0, False)
+    assert eventlog.export_chain("../escape")[:3] == (0, 0, False)
+    assert eventlog.export_chain(None)[:3] == (0, 0, False)  # type: ignore[arg-type]
     err = capsys.readouterr().err
     assert err.count("knightd: warning:") == 1 and "audit chain" in err
     assert _exported() == []
@@ -767,7 +767,7 @@ def test_a_chain_cursor_or_cursor_temp_of_another_user_is_refused_and_warned_by_
     monkeypatch.setattr(eventlog, "_warned", set())
     audit.append(ENG, "scope_approved", {"scope": "lab"})
     if planted == "/audit.cursor":
-        assert eventlog.export_chain(ENG) == (1, 0, False)
+        assert eventlog.export_chain(ENG)[:3] == (1, 0, False)
         audit.append(ENG, "call_committed", {"n": 1})
     cursor = _cursor_file().read_bytes() if _cursor_file().exists() else None
     before = _exported()
@@ -778,11 +778,11 @@ def test_a_chain_cursor_or_cursor_temp_of_another_user_is_refused_and_warned_by_
     assert err.count("knightd: warning:") == 1 and f"({what} is not this user's own)" in err
     assert (_cursor_file().read_bytes() if _cursor_file().exists() else None) == cursor
     if planted == f"/{ENG}.jsonl":
-        assert found == (0, 0, False) and not _events_dir().exists()
+        assert found[:3] == (0, 0, False) and not _events_dir().exists()
     elif planted == "/audit.cursor":
-        assert found == (0, 0, False) and _exported() == before
+        assert found[:3] == (0, 0, False) and _exported() == before
     else:
-        assert found == (1, 0, True)
+        assert found[:3] == (1, 0, True)
         assert sorted(p.name for p in _cursor_file().parent.iterdir()) == ["audit.jsonl"]
 
 
@@ -800,7 +800,7 @@ def test_a_cursor_written_in_part_is_never_renamed_and_its_temp_is_removed(monke
 
     with monkeypatch.context() as patched:
         patched.setattr(eventlog.os, "write", write)
-        assert eventlog.export_chain(ENG) == (1, 0, True)
+        assert eventlog.export_chain(ENG)[:3] == (1, 0, True)
     err = capsys.readouterr().err
     assert err.count("knightd: warning:") == 1
     assert "an audit chain could not be exported to the event log (OSError)" in err
@@ -817,7 +817,7 @@ def test_an_export_that_fails_on_no_os_error_warns_by_class_and_never_raises(mon
         raise RuntimeError("canary.lab.test")
 
     monkeypatch.setattr(eventlog, "_append", broken)
-    assert eventlog.export_chain(ENG) == (0, 0, True)
+    assert eventlog.export_chain(ENG)[:3] == (0, 0, True)
     err = capsys.readouterr().err
     assert err.count("knightd: warning:") == 1 and "(RuntimeError)" in err and "canary" not in err
     assert not _cursor_file().exists()
@@ -832,15 +832,15 @@ def test_the_export_and_the_writer_close_every_descriptor_they_open(probe, capsy
     assert _emit(engagement=ENG) is True
     assert _open_fds() == before
     audit.append(ENG, "scope_approved", {"scope": "lab"})
-    assert eventlog.export_chain(ENG) == (1, 0, False)
-    assert eventlog.export_chain(ENG) == (0, 0, False)
-    assert eventlog.export_chain("eng-none") == (0, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (1, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (0, 0, False)
+    assert eventlog.export_chain("eng-none")[:3] == (0, 0, False)
     fifo = _chain_file("eng-fifo")
     os.mkfifo(fifo, 0o600)
-    assert eventlog.export_chain("eng-fifo") == (0, 0, False)
+    assert eventlog.export_chain("eng-fifo")[:3] == (0, 0, False)
     audit.append("eng-file", "scope_approved", {"scope": "lab"})
     (_events_dir() / "engagements" / "eng-file").write_bytes(b"")
-    assert eventlog.export_chain("eng-file") == (0, 0, False)
+    assert eventlog.export_chain("eng-file")[:3] == (0, 0, False)
     assert _open_fds() == before
     capsys.readouterr()
 
@@ -850,7 +850,7 @@ def test_an_unsafe_id_or_an_engagement_with_no_chain_exports_and_warns_nothing(m
     yet has nothing to export: neither warns, and neither makes a folder of the log."""
     monkeypatch.setattr(eventlog, "_warned", set())
     for engagement in ("../escape", "", "a/b", None, 7, "eng-none"):
-        assert eventlog.export_chain(engagement) == (0, 0, False)  # type: ignore[arg-type]
+        assert eventlog.export_chain(engagement)[:3] == (0, 0, False)  # type: ignore[arg-type]
     assert capsys.readouterr().err == ""
     assert not _events_dir().exists()
 
@@ -861,7 +861,7 @@ def test_a_line_whose_time_is_no_string_is_skipped_and_counted(capsys):
     forged = [_line(1, when=5), _line(2, when=None), _line(3, when=1.5),
               (json.dumps({"seq": 4, "hash": "a" * 64, "kind": "scope_approved"}) + "\n").encode()]
     _raw_chain(_line(0), *forged, _line(5))
-    assert eventlog.export_chain(ENG) == (2, len(forged), False)
+    assert eventlog.export_chain(ENG)[:3] == (2, len(forged), False)
     assert [e["data"]["seq"] for e in _exported()] == [0, 5]
     assert capsys.readouterr().err == ""
 
@@ -899,10 +899,10 @@ def test_a_chain_longer_than_one_pass_is_exported_over_several_passes(monkeypatc
     here, on knightd's loop thread. A pass now exports at most EXPORT_LINES (1000) entries, says the chain has more,
     and the next pass goes on from where it stopped, so the 2500 take three passes and each is exported once."""
     _raw_chain(*(_line(seq, f"{seq:064x}") for seq in range(2500)))
-    assert eventlog.export_chain(ENG) == (1000, 0, True)
-    assert eventlog.export_chain(ENG) == (1000, 0, True)
-    assert eventlog.export_chain(ENG) == (500, 0, False)
-    assert eventlog.export_chain(ENG) == (0, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (1000, 0, True)
+    assert eventlog.export_chain(ENG)[:3] == (1000, 0, True)
+    assert eventlog.export_chain(ENG)[:3] == (500, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (0, 0, False)
     assert [e["data"]["seq"] for e in _exported()] == list(range(2500))
 
 
@@ -915,12 +915,12 @@ def test_a_pass_reads_a_bounded_part_of_the_chain(monkeypatch):
     pad = "x" * (600 * 1024)
     _raw_chain(*(_line(seq, f"{seq:064x}", pad=pad) for seq in range(5)))
     sizes = _chain_reads(monkeypatch)
-    assert eventlog.export_chain(ENG) == (1, 0, True)
+    assert eventlog.export_chain(ENG)[:3] == (1, 0, True)
     assert sum(sizes) <= eventlog.EXPORT_BYTES + eventlog.READ_BYTES
     long = _line(5, "f" * 64, pad="y" * (3 * 1024 * 1024))
     _raw_chain(*(_line(seq, f"{seq:064x}", pad=pad) for seq in range(5)), long)
     passes = [eventlog.export_chain(ENG) for _ in range(6)]
-    assert passes[-1] == (0, 0, False)
+    assert passes[-1][:3] == (0, 0, False)
     assert [e["data"]["seq"] for e in _exported()] == [0, 1, 2, 3, 4, 5]
 
 
@@ -934,15 +934,15 @@ def test_an_entry_the_chain_rolled_back_is_exported_again_from_the_start_with_th
     again from its start, so the real entry is exported after the phantom and a reader keeps the last one per seq."""
     first, phantom = _line(0), _line(1, "a" * 64, "call_committed")
     _raw_chain(first, phantom)
-    assert eventlog.export_chain(ENG) == (2, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (2, 0, False)
     real = _line(1, "b" * 64, "call_committed", n=12) if longer else _line(1, "b" * 64, "scope_approved")
     assert (len(real) > len(phantom)) is longer and (len(real) == len(phantom)) is not longer
     _raw_chain(first, real)
-    assert eventlog.export_chain(ENG) == (2, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (2, 0, False)
     found = [(e["data"]["seq"], e["data"]["hash"]) for e in _exported()]
     assert found == [(0, "a" * 64), (1, "a" * 64), (0, "a" * 64), (1, "b" * 64)]
     assert {seq: digest for seq, digest in found} == {0: "a" * 64, 1: "b" * 64}
-    assert eventlog.export_chain(ENG) == (0, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (0, 0, False)
 
 
 def test_the_newest_entry_waits_until_its_time_is_settle_seconds_old(monkeypatch):
@@ -955,14 +955,14 @@ def test_the_newest_entry_waits_until_its_time_is_settle_seconds_old(monkeypatch
     monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 3600)
     old = audit.append(ENG, "scope_approved", {"scope": "lab"})
     new = audit.append(ENG, "call_committed", {"n": 1})
-    assert eventlog.export_chain(ENG) == (1, 0, True)
+    assert eventlog.export_chain(ENG)[:3] == (1, 0, True)
     assert [e["data"]["hash"] for e in _exported()] == [old["hash"]]
-    assert eventlog.export_chain(ENG) == (0, 0, True)
+    assert eventlog.export_chain(ENG)[:3] == (0, 0, True)
     newest = audit.append(ENG, "call_finished", {"n": 1})
-    assert eventlog.export_chain(ENG) == (1, 0, True)
+    assert eventlog.export_chain(ENG)[:3] == (1, 0, True)
     assert [e["data"]["hash"] for e in _exported()] == [old["hash"], new["hash"]]
     monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
-    assert eventlog.export_chain(ENG) == (1, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (1, 0, False)
     assert [e["data"]["hash"] for e in _exported()] == [old["hash"], new["hash"], newest["hash"]]
 
 
@@ -1032,10 +1032,10 @@ def test_the_newest_entry_waits_when_a_pass_reads_to_the_bound_and_the_chains_en
         first = _line(0, when=OLD, pad="x" * (eventlog.EXPORT_BYTES - len(newest) - len(first)))
         assert len(first) + len(newest) == eventlog.EXPORT_BYTES
     _raw_chain(first, newest)
-    assert eventlog.export_chain(ENG) == (1, 0, True)
+    assert eventlog.export_chain(ENG)[:3] == (1, 0, True)
     assert [e["data"]["seq"] for e in _exported()] == [0]
     monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 0)
-    assert eventlog.export_chain(ENG) == (1, 0, False)
+    assert eventlog.export_chain(ENG)[:3] == (1, 0, False)
     assert [e["data"]["seq"] for e in _exported()] == [0, 1]
 
 
@@ -1067,4 +1067,4 @@ def test_the_newest_entry_waits_either_way_of_the_present_and_no_longer(monkeypa
     monkeypatch.setattr(eventlog, "SETTLE_SECONDS", 60)
     for engagement, ahead, found in (("eng-near", 1, (0, 0, True)), ("eng-far", 3600, (1, 0, False))):
         _raw_chain(_line(0, when=_now_stamp(ahead)), engagement=engagement)
-        assert eventlog.export_chain(engagement) == found, engagement
+        assert eventlog.export_chain(engagement)[:3] == found, engagement

@@ -201,12 +201,14 @@ def emit(kind: str, severity: int | None = None, engagement: str | None = None, 
 
 
 class Export(NamedTuple):
-    """What one pass of `export_chain` did: the entries it logged, the lines it skipped, and whether the chain may
-    hold more whole lines past where it stopped, which a later pass exports."""
+    """What one pass of `export_chain` did: the entries it logged, the lines it skipped, whether the chain may hold
+    more whole lines past where it stopped, which a later pass exports, and the whole lines it read to do it, at most
+    EXPORT_LINES, those a failed write left unlogged included."""
 
     exported: int
     skipped: int
     more: bool = False
+    read_lines: int = 0
 
 
 class Cursor(NamedTuple):
@@ -360,10 +362,10 @@ def export_chain(engagement: str) -> Export:
     byte, and a lost one re-exports every entry: the events may repeat, and a reader keeps the last one exported per
     (engagement, seq). An engagement with no chain writes nothing. It never raises: a chain or log that cannot be read
     or written exports what it could and warns once, and a pass that fails once it has read whole lines says the
-    chain may have more, so a later pass tries again."""
+    chain may have more, so a later pass tries again, and still counts the lines it read (Export.read_lines)."""
     if type(engagement) is not str or not paths.safe_id(engagement):
         return Export(0, 0)
-    exported = skipped = 0
+    exported = skipped = taken = 0
     more = took = False
     opened: list[int] = []
     try:
@@ -381,6 +383,7 @@ def export_chain(engagement: str) -> Export:
         whole, _ = audit.whole_lines(read.decode("utf-8", "surrogateescape"))
         lines = whole.split("\n")[:-1]
         took = bool(lines)
+        taken = min(len(lines), EXPORT_LINES)
         more = len(lines) > EXPORT_LINES or not ended
         now = datetime.now(UTC)
         try:
@@ -409,4 +412,4 @@ def export_chain(engagement: str) -> Export:
         more = more or took
     finally:
         _close(opened)
-    return Export(exported, skipped, more)
+    return Export(exported, skipped, more, taken)
