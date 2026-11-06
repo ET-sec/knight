@@ -1175,3 +1175,131 @@ def test_status_json_with_knightd_down_says_so(signed, tmp_path, monkeypatch, ca
     assert unknown["knightd"]["state"] == "not_checked" and unknown["knightd"]["reason"].endswith(NOT_READ)
     assert unknown["deadman"] == {"source": "alerts.toml", "state": "off: no receiver set",
                                   "why": "lock_file_unreadable"}
+
+
+# --- knight status --watch redraws the view every interval until interrupted ------------
+CLEAR = "\x1b[H\x1b[2J"
+
+
+def watching(capsys, monkeypatch, *more: str, passes: int = 3, between: Any = None,
+             terminal: bool = False) -> tuple[list[float], str]:
+    """Run knight status --watch through cli.main with a sleep that records each interval it is given and raises the
+    KeyboardInterrupt Ctrl+C raises at the sleep after `passes` views, so the test never waits; `between(n)` runs at
+    the n-th sleep, before the next view is read. Give the intervals and what the watch printed."""
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        if len(slept) == passes:
+            raise KeyboardInterrupt
+        if between is not None:
+            between(len(slept))
+
+    real = cli._status_watch
+    with monkeypatch.context() as m:
+        m.setattr(cli, "_status_watch", lambda args: real(args, sleep=sleep))
+        m.setattr(sys.stdout, "isatty", lambda: terminal)
+        assert cli.main(["status", "--watch", *more]) == 0
+    return slept, capsys.readouterr().out
+
+
+def pause_now(n: int) -> None:
+    if n == 1:
+        control.write_pause(ENG, control.DEFAULT_REASON, "operator", os.getpid())
+
+
+def home_files() -> dict[str, bytes]:
+    home = paths.home()
+    return {str(p.relative_to(home)): p.read_bytes() for p in sorted(home.rglob("*")) if p.is_file()}
+
+
+def test_watch_redraws_each_interval_and_stops_on_interrupt(capsys, monkeypatch):
+    """Failed before its change: knight status had no --watch and cli no _status_watch. The watch reads the view
+    again at every interval, so a pause written between two views shows in the next one; without a terminal the
+    views are printed one after another with a blank line between them, and on a terminal each view starts with the
+    fixed sequence that clears the screen. The interval is 2 seconds when none is given and the one given otherwise.
+    Ctrl+C, here raised by the sleep, ends the watch with exit 0."""
+    before = cli._status_text(cli._status_view(status_args()))
+    slept, out = watching(capsys, monkeypatch, between=pause_now)
+    after = cli._status_text(cli._status_view(status_args()))
+    assert f"{ENG}: paused" not in before and f"{ENG}: paused ({control.DEFAULT_REASON})" in after
+    assert slept == [2, 2, 2]
+    assert out == before + "\n" + after + "\n" + after
+    assert CLEAR not in out
+    slept, out = watching(capsys, monkeypatch, "5", passes=2, terminal=True)
+    assert slept == [5, 5]
+    assert out == CLEAR + after + CLEAR + after
+    slept, out = watching(capsys, monkeypatch, "1", ENG, passes=1)
+    assert slept == [1] and out == after
+
+
+def test_watch_with_json_prints_one_object_per_line(capsys, monkeypatch):
+    """With --json the watch prints each view as one JSON object on a line of its own, ASCII with sorted keys, the
+    object status --json prints, and never the sequence that clears the screen, even on a terminal."""
+    slept, out = watching(capsys, monkeypatch, "--json", between=pause_now, terminal=True)
+    assert slept == [2, 2, 2] and out.isascii() and CLEAR not in out and out.endswith("\n")
+    lines = out.splitlines()
+    assert len(lines) == 3
+    views = [json.loads(line) for line in lines]
+    assert all(set(v) == STATUS_KEYS and v["schema"] == "knight.status/1" for v in views)
+    assert views[0]["engagements"] == []
+    assert [e["engagement"] for e in views[1]["engagements"]] == [ENG] and views[2] == views[1]
+    assert lines[2] == json.dumps(cli._status_view(status_args()), sort_keys=True)
+    assert status(capsys, "--json") == lines[2] + "\n"
+
+
+def test_watch_opens_no_socket_and_writes_nothing(signed, tmp_path, monkeypatch, capsys):
+    """While knightd runs, the watch asks no socket and still names it running; with knightd down after a queue was
+    made, every file in the Knight home holds the same bytes after a watch of several views, no file is added, and
+    nothing is written through the private or volatile writers or the event log."""
+    tried: list[Any] = []
+
+    def refused(self: Any, *args: Any, **kwargs: Any) -> Any:
+        tried.append(args)
+        raise AssertionError(f"knight status --watch connected to a socket: {args!r}")
+
+    def no_write(*args: Any, **kwargs: Any) -> Any:
+        tried.append(args)
+        raise AssertionError(f"knight status --watch wrote: {args!r}")
+
+    with kf.running() as daemon:
+        assert cli.main(["pause", ENG]) == 0
+        wait_for(lambda: daemon.holds.held(ENG))
+        assert detach(signed, calls_file(tmp_path, 3)) == 0
+        capsys.readouterr()
+        with monkeypatch.context() as m:
+            m.setattr(socket.socket, "connect", refused)
+            m.setattr(socket.socket, "connect_ex", refused)
+            slept, out = watching(capsys, monkeypatch, passes=2)
+        assert slept == [2, 2]
+        assert out.count(f"knightd: running, pid {os.getpid()}, epoch {daemon.epoch}") == 2
+    assert not lock_held()
+    status(capsys)
+    files = home_files()
+    with monkeypatch.context() as m:
+        m.setattr(socket.socket, "connect", refused)
+        m.setattr(socket.socket, "connect_ex", refused)
+        for name in ("write_private", "replace_private", "replace_volatile"):
+            m.setattr(paths, name, no_write)
+        m.setattr(cli.eventlog, "emit", no_write)
+        slept, out = watching(capsys, monkeypatch, "--json", passes=3)
+        slept, shown = watching(capsys, monkeypatch, passes=3)
+    assert not tried
+    assert len(out.splitlines()) == 3 and shown.count("knightd: down") == 3 and "3 queued" in shown
+    assert home_files() == files
+
+
+@pytest.mark.parametrize("seconds", ["0", "0.5", "-1", "1.5", "3601", "x", "nan", "1_0", " 5"])
+def test_watch_refuses_an_interval_under_one_second(seconds, capsys, monkeypatch):
+    """--watch takes whole seconds from 1 to 3600: 1 and 3600 are taken, and anything under 1 second, over an hour,
+    or not written in plain digits is refused by the parser with exit 2, before any view is read."""
+    assert cli.build_parser().parse_args(["status"]).watch is None
+    assert cli.build_parser().parse_args(["status", "--watch"]).watch == 2
+    assert cli.build_parser().parse_args(["status", "--watch", "1"]).watch == 1
+    assert cli.build_parser().parse_args(["status", "--watch", "3600"]).watch == 3600
+    monkeypatch.setattr(cli, "_status_view", lambda args: pytest.fail("a refused interval read the view"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["status", "--watch", seconds])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "--watch" in err and "whole number of seconds from 1 to 3600" in err

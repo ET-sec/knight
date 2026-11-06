@@ -1213,6 +1213,12 @@ def _detach(args: argparse.Namespace) -> int:
 
 # The schema `knight status --json` names: a snapshot of the facts the text prints, read from files, and not an event.
 STATUS_SCHEMA = "knight.status/1"
+# knight status --watch: the seconds between two views when none are given, and the fewest and most it takes, whole.
+WATCH_SECONDS = 2
+WATCH_LEAST = 1
+WATCH_MOST = 3600
+# What a watch on a terminal prints before each view: the cursor to the top left, then the screen cleared.
+CLEAR_SCREEN = "\x1b[H\x1b[2J"
 # Whose a record status reads is, by the lock holder's pid and that process's start time: the running knightd's, a
 # stale one's (knightd down, or a record another process left), or not known (the lock file cannot be read).
 WHOSE_RUNNING = "running_knightd"
@@ -1519,16 +1525,49 @@ def _status_text(view: dict[str, Any]) -> str:
     return "".join(line + "\n" for line in lines)
 
 
+def _status_shown(view: dict[str, Any], as_json: bool) -> str:
+    """`view` as status prints it: its text (_status_text), or one JSON object on one line, ASCII with sorted keys."""
+    return json.dumps(view, sort_keys=True, allow_nan=False) + "\n" if as_json else _status_text(view)
+
+
+def _watch_seconds(value: str) -> int:
+    """The interval --watch names: whole seconds written in plain digits, from WATCH_LEAST to WATCH_MOST."""
+    if not (value.isascii() and value.isdigit() and WATCH_LEAST <= int(value) <= WATCH_MOST):
+        raise argparse.ArgumentTypeError(f"a whole number of seconds from {WATCH_LEAST} to {WATCH_MOST}")
+    return int(value)
+
+
 @_knightd_errors
 def _status(args: argparse.Namespace) -> int:
     """knight status: the view (_status_view) printed as text (_status_text), or with --json as one JSON object on
-    one line, ASCII with its keys sorted, holding the same facts."""
-    view = _status_view(args)
-    if args.json:
-        print(json.dumps(view, sort_keys=True, allow_nan=False))
-    else:
-        print(_status_text(view), end="")
+    one line, ASCII with its keys sorted, holding the same facts; with --watch, again every interval (_status_watch)."""
+    if args.watch is not None:
+        return _status_watch(args)
+    print(_status_shown(_status_view(args), args.json), end="")
     return 0
+
+
+def _status_watch(args: argparse.Namespace, sleep: Callable[[float], None] = time.sleep) -> int:
+    """knight status --watch: read the view and print it, then `sleep` the interval, until Ctrl+C, or the signals
+    `main` turns into it, ends the watch with exit 0. Each view is read from files as status reads it, so the watch
+    asks no socket and writes nothing. On a terminal each view starts with CLEAR_SCREEN, so the view is drawn again in
+    place; without one, as when piped to a file, the views follow each other with a blank line between them. With
+    --json each view is one JSON object on a line of its own and the screen is never cleared."""
+    clear = not args.json and sys.stdout.isatty()
+    first = True
+    try:
+        while True:
+            shown = _status_shown(_status_view(args), args.json)
+            if clear:
+                shown = CLEAR_SCREEN + shown
+            elif not first and not args.json:
+                shown = "\n" + shown
+            # Flushed at once, so a reader at the other end of a pipe gets each view as it is drawn.
+            print(shown, end="", flush=True)
+            first = False
+            sleep(args.watch)
+    except KeyboardInterrupt:
+        return 0
 
 
 # knight sched explain and replay. Both read the engagement's chain and the scheduler journal, and explain opens
@@ -2942,6 +2981,7 @@ def build_parser() -> argparse.ArgumentParser:
     status_cmd = sub.add_parser("status", help="show whether knightd holds its lock, the state of its dead man's switch, each engagement's pause flag and its calls waiting in the queue, and the command each unfinished call has in flight and for how long, read from files without writing queue.db and without asking knightd")
     status_cmd.add_argument("engagement", nargs="?")
     status_cmd.add_argument("--json", action="store_true", help="print the same facts as one JSON object on one line, schema knight.status/1: a snapshot read from files, not an event")
+    status_cmd.add_argument("--watch", nargs="?", const=WATCH_SECONDS, type=_watch_seconds, metavar="SECONDS", help=f"read and print the view again every SECONDS seconds, {WATCH_SECONDS} when none are given, whole seconds from {WATCH_LEAST} to {WATCH_MOST}, until Ctrl+C; on a terminal the screen is cleared before each view, and with --json each view is one JSON object on a line of its own. Put an engagement before --watch, or --watch takes it as SECONDS")
     status_cmd.set_defaults(func=_status)
 
     pause_cmd = sub.add_parser("pause", help="pause an engagement: knightd starts no new call of it and lets running ones finish; works with knightd down")
