@@ -25,9 +25,9 @@ from pathlib import Path
 
 import pytest
 
+import childenv
 from knight import audit, confine, container, daemons
 
-ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.skipif(
     os.environ.get("KNIGHT_RE_TESTS") != "1" or sys.platform != "darwin",
     reason="set KNIGHT_RE_TESTS=1 on a Mac with knight-re running",
@@ -80,7 +80,9 @@ def test_halt_from_a_docker_desktop_shell_kills_a_running_knight_re_container(vm
         # Recorded as the run loop records a call's start: the daemon's name, socket and the id it reports now.
         ident = container.backend(re).identity()
         audit.append(eng, audit.CALL_STARTED, {"run_id": "live-halt", "lane": "re", "tool": "sleep", "plan": None, "daemon": {k: ident[k] for k in ("name", "host", "id")}})
-        env = {**shell, "KNIGHT_HOME": str(home), "PYTHONPATH": str(ROOT / "src"), **({"LIMA_HOME": os.environ["LIMA_HOME"]} if os.environ.get("LIMA_HOME") else {})}
+        # child_env puts tests/noanchor on the Python import path, so the child sets the anchor seams and never reaches the pinned home.
+        lima = {"LIMA_HOME": os.environ["LIMA_HOME"]} if os.environ.get("LIMA_HOME") else {}
+        env = childenv.child_env(home, HOME=shell["HOME"], DOCKER_CONFIG=shell["DOCKER_CONFIG"], **lima)
         halted = subprocess.run([sys.executable, "-m", "knight.cli", "halt", eng, "--reason", "live"], capture_output=True, text=True, timeout=120, check=False, env=env)
         assert halted.returncode == 0, halted.stderr
         deadline = time.monotonic() + 5
