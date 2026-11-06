@@ -532,9 +532,9 @@ class Backend(Protocol):
         wrapper checks each against its pin again before the tool starts; a call that is not wrapped sends none.
         `credential`, a broker.Credential, is the key of a tool whose profile names `credential_delivery: stdin`, and
         such a call needs one. The tool runs with `-i`, and key_feed writes the key's one frame on its standard input
-        once its container starts and closes it. check_delivery refuses a key with everything check_isolation refuses,
-        and the key is zeroed on every path, a refused or stopped call's included. A call handed no key runs exactly
-        as it did before.
+        once its `docker run` starts and closes it. check_delivery refuses a key with everything check_isolation
+        refuses, and the key is zeroed on every path, a refused or stopped call's included. A call handed no key runs
+        exactly as it did before.
         """
         ...
 

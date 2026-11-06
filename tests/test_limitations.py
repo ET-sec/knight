@@ -2254,7 +2254,10 @@ def test_limitations_says_doctor_names_only_sources_the_chain_has_asked() -> Non
 
 def test_limitations_says_a_key_budget_is_per_engagement() -> None:
     """A key's budget is counted from the engagement's own chain per random key id, so
-    one token added to two engagements has two key ids and two budgets."""
+    one token added to two engagements has two key ids and two budgets.
+    Within one engagement the same token added again is refused, and a different token
+    opens a fresh budget by design."""
+    import inspect
     from datetime import UTC, datetime, timedelta
 
     from knight import osint
@@ -2263,6 +2266,11 @@ def test_limitations_says_a_key_budget_is_per_engagement() -> None:
     for phrase in ("`budget`", "100 requests in 30 days", "own audit chain", "random key id", "two engagements",
                    "two key ids and two budgets", "twice"):
         assert phrase in effect, phrase
+    for phrase in ("identical to the source's live key", "restarts neither its age nor its budget",
+                   "a different token for the same account gets a new key id and a fresh budget",
+                   "no live key is left to compare"):
+        assert phrase in effect, phrase
+    assert "_live_key_again(" in inspect.getsource(osint.add_key)
     assert "By design" in closed and "derives nothing from the key" in closed, closed
     now = datetime.now(UTC)
     stamp = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -2284,12 +2292,31 @@ def test_limitations_says_rootless_dockers_owner_match_is_unread() -> None:
 
     gap, effect, closed = _row_with(_gap_rows(), "Rootless Docker's reading of the broker's owner match is not yet taken")
     for phrase in ("`-m owner --uid-owner 65533`", "rootful", "rootless", "user namespace", "subordinate",
-                   "`tests/live/test_broker_live.py`", "fails the guard's rule"):
+                   "`tests/live/test_broker_live.py`", "fails the guard's rule", "so the call fails"):
         assert phrase in effect, phrase
     assert "CI lab job" in closed and "rootless daemon" in closed, closed
     assert broker.UID.split(":")[0] == "65533"
     live = (ROOT / "tests" / "live" / "test_broker_live.py").read_text()
     assert "def test_the_tool_of_a_brokered_call_cannot_reach_the_destination(" in live
+
+
+def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
+    """A tool handed its key on standard input writes its standard
+    output and standard error past no scrub, no catalog tool takes its key that way, and decision 0043 says so."""
+    gap, effect, closed = _row_with(_gap_rows(), "A tool handed its key on standard input writes past the scrub")
+    for phrase in ("`credential_delivery: stdin`", "item 11", "standard output and standard error", "no scrub",
+                   "No catalog tool takes its key on standard input", "behind the broker"):
+        assert phrase in effect, phrase
+    assert "so that the tool never writes its key" in closed and "Accepted" in closed and "`credential_delivery: stdin`" in closed, closed
+    profiles = sorted((ROOT / "profiles").rglob("*.yaml"))
+    assert len(profiles) > 1
+    for path in profiles:
+        data = yaml.safe_load(path.read_text())
+        assert not (isinstance(data, dict) and "credential_delivery" in data), path
+    adr = " ".join((ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text().split())
+    assert "writes its standard output and standard error past no scrub" in adr
+    osint_doc = " ".join((ROOT / "docs" / "tools" / "osint.md").read_text().split())
+    assert "standard output and standard error pass no scrub" in osint_doc
 
 
 def test_decision_0043_records_pull_request_2() -> None:
