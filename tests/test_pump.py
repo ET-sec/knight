@@ -3088,15 +3088,14 @@ def test_a_batch_parked_beside_a_pausing_batch_keeps_no_other_engagements_submis
     assert runner.next() == other
 
 
-def test_an_engagement_with_slots_times_the_classes_batches_waiting_keeps_no_other_engagements_submission_out(
-        tmp_path):
+def test_an_engagement_with_slots_times_the_classes_batches_waiting_fills_the_bound_across_engagements(tmp_path):
     """Under 2 slots, one batch of an engagement runs on a target and six more wait on it; those six take no place, so a
     submission is taken up into the free slot, and one of another engagement goes before the older one of the
     engagement whose batches wait. Once that engagement's batches number the slots times the four classes, none more
-    of it is taken up, so a long queue on one target never starts a batch, with its threads, for every row; the other
-    engagement's submission still is, into the free slot. Failed before its change at the last look but one: the cap
-    counted every engagement's batches, so the other engagement's submission waited behind the call holding the
-    target."""
+    of it is taken up, so a long queue on one target never starts a batch, with its threads, for every row. That many
+    batches are the bound across engagements too, so the other engagement's submission waits until one of them ends,
+    and a look while the bound is reached reads no submission. Failed before M6 at the look after the eighth batch:
+    the cap was each engagement's own, so the other engagement's submission was taken up as a ninth batch."""
     base = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), admit_seq=1)
     older = dataclasses.replace(base, sub_id="a" * 32)
     other = dataclasses.replace(base, sub_id="o" * 32, engagement="lab-002")
@@ -3110,24 +3109,35 @@ def test_an_engagement_with_slots_times_the_classes_batches_waiting_keeps_no_oth
     assert len(runner._batches) == runner.sched.slots * len(queuestore.PRIORITY_CLASSES)
     assert len(runner.sched.snapshot().running) == 1
     reads = admitted.reads
-    assert runner.next() == other
-    # The engagement at its cap takes up nothing more of its own, whatever slots are free, and a look no longer
-    # reads its submission, whose engagement it knows: the two looks read the other engagement's submission alone.
-    admitted.sub_ids.remove(other.sub_id)
     assert runner.next() is None
-    assert admitted.reads == reads + 1
+    assert admitted.reads == reads
+    # One of the waiting batches ends, so the bound has room again, and the other engagement goes first.
+    with runner._lock:
+        for held in (runner._batches, runner._kinds, runner._calls):
+            held.pop("6" * 32)
+    assert runner.next() == other
 
 
-def test_an_engagement_stalled_on_one_busy_target_keeps_no_other_engagements_call_out_of_a_free_slot(monkeypatch,
-                                                                                                    signed, tmp_path):
-    """Failed before its change, as the other engagement's call waited past the 10
-    seconds: under 2 slots, nine one-call submissions of one engagement on one target with `--per-target` 1. The
-    first holds the target and seven wait on it, so that engagement's batches number the slots times the four classes
-    and its ninth submission stays queued. One call of another engagement, on another target, still runs in the free
-    slot while the first holds the target, as the cap is each engagement's own."""
+def test_an_engagement_stalled_on_one_busy_target_keeps_another_engagements_call_waiting_only_until_a_batch_ends(
+        monkeypatch, signed, tmp_path):
+    """Under 2 slots, nine one-call submissions of one
+    engagement on one target with `--per-target` 1. The first holds the target and seven wait on it, so that
+    engagement's batches number the slots times the four classes and its ninth submission stays queued. That is the
+    bound across engagements too, so one call of another engagement, on another target, stays queued while the first
+    holds the target; once a batch ends, the other engagement's submission is taken up before the ninth. Failed before
+    M6: the cap was each engagement's own, so the other engagement's call ran in the free slot while the first still
+    held the target."""
     kf.scheduler_slots(2)
     starts = stub(monkeypatch, Gated(gated=("t.lab.test",)))
     other = _signed_for(tmp_path / "other", "lab-002")
+    taken: list[str] = []
+    begin = pump.Pump._begin
+
+    def noted(self: pump.Pump, sub: queuestore.Submission, *args: Any) -> None:
+        begin(self, sub, *args)
+        taken.append(sub.sub_id)
+
+    monkeypatch.setattr(pump.Pump, "_begin", noted)
     with kf.running() as daemon:
         try:
             first = submitted(signed, [call("t.lab.test")], workers=1, per_target=1)["admitted"]
@@ -3135,21 +3145,98 @@ def test_an_engagement_stalled_on_one_busy_target_keeps_no_other_engagements_cal
             for _ in range(7):
                 waiting = submitted(signed, [call("t.lab.test")], workers=1, per_target=1)["admitted"]
                 wait_for(deferred(waiting), seconds=10, what="the submission to wait on the target")
-            last = submitted(signed, [call("t.lab.test")], workers=1, per_target=1)["admitted"]
-            # Room for several looks, at each of which the engagement is at its cap.
-            time.sleep(4 * pump.POLL_SECONDS)
-            assert len(daemon.pump._batches) == 2 * len(queuestore.PRIORITY_CLASSES)
-            row = by_id(stored())[last[0]]
-            assert row.state == "queued" and row.wait_reason == queuestore.BEHIND_SUBMISSION, row
+            last = submitted(signed, [call("t.lab.test")], workers=1, per_target=1)
             found = kf.ask(kf.submit(other, [_other("lab-002", "u.lab.test", 1)], kf.operator_token(), workers=1))
             assert found["refused"] == []
-            wait_for(lambda: daemon.commit.counts("lab-002")["done"] == 1, seconds=10,
-                     what="the other engagement's call to run in the free slot")
+            # Room for several looks, at each of which the bound is reached.
+            time.sleep(4 * pump.POLL_SECONDS)
+            assert len(daemon.pump._batches) == 2 * len(queuestore.PRIORITY_CLASSES)
+            row = by_id(stored())[last["admitted"][0]]
+            assert row.state == "queued" and row.wait_reason == queuestore.BEHIND_SUBMISSION, row
+            assert daemon.commit.counts("lab-002")["queued"] == 1
             assert starts.in_flight() == first
         finally:
             starts.open()
-        wait_for(finished(daemon, 9), seconds=60, what="every call on the target")
-    assert starts.ids()[:2] == [*first, *found["admitted"]]
+        wait_for(lambda: finished(daemon, 9)() and daemon.commit.counts("lab-002")["done"] == 1, seconds=60,
+                 what="every call")
+    assert taken.index(found["sub_id"]) < taken.index(last["sub_id"]), taken
+    assert starts.peak <= 2
+
+
+def test_the_engagements_are_taken_up_in_turn_the_oldest_of_each_first(monkeypatch, tmp_path):
+    """Two submissions of one engagement are queued before one of another. Once the first is
+    taken up, the other engagement's turn comes before the first engagement's second submission, and that second one
+    comes next, so no engagement waits for another's queue to drain under the bound across engagements. Failed before
+    its change: the pump took the oldest submission whatever its engagement, so the second of the first engagement
+    went before the other engagement's."""
+    base = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), admit_seq=1)
+    one, two = (dataclasses.replace(base, sub_id=c * 32) for c in "ab")
+    another = dataclasses.replace(base, sub_id="c" * 32, engagement="lab-002")
+    runner = pump.Pump(Admitted([one, two, another]), control.Holds(), sched.Scheduler(4))  # type: ignore[arg-type]
+    go = threading.Event()
+    # Each batch waits for the test, so it stays under way, starting up, while the next look is made.
+    monkeypatch.setattr(runner, "_batch", lambda sub: go.wait(30))
+    order: list[str] = []
+    try:
+        for _ in range(3):
+            found = runner._next()
+            assert found is not None
+            runner._begin(*found)
+            order.append(found[0].sub_id)
+    finally:
+        go.set()
+        with runner._lock:
+            threads = list(runner._batches.values())
+        for thread in threads:
+            thread.join(10)
+    assert order == [one.sub_id, another.sub_id, two.sub_id]
+
+
+def test_batches_under_way_are_bounded_across_engagements_and_taken_round_robin(monkeypatch, signed, tmp_path):
+    """Under 2 slots, two engagements each submit ten one-call submissions on one busy target
+    with `--per-target` 1, more than the slots times the four classes. The batches under way across both never number
+    more than that, and neither engagement waits for the other's queue to drain: the other engagement's first batch
+    is taken up before the first engagement's last, and the first engagement's last before the other's last. Every
+    count is read just after the one place a batch is added, so no assertion rests on a sleep. Failed before its
+    change: the cap was each engagement's own, so the other engagement took up eight batches of its own beside the
+    first's eight, sixteen under way at once."""
+    kf.scheduler_slots(2)
+    cap = 2 * len(queuestore.PRIORITY_CLASSES)
+    starts = stub(monkeypatch, Gated(gated=("t.lab.test",)))
+    other = _signed_for(tmp_path / "other", "lab-002")
+    peak: list[int] = []
+    taken: list[str] = []
+    begin = pump.Pump._begin
+
+    def counted(self: pump.Pump, sub: queuestore.Submission, *args: Any) -> None:
+        begin(self, sub, *args)
+        # Only `_begin` adds a batch, so the count read just after each add is the most ever under way at once.
+        with self._lock:
+            peak.append(len(self._batches))
+        taken.append(sub.engagement)
+
+    monkeypatch.setattr(pump.Pump, "_begin", counted)
+    with kf.running() as daemon:
+        try:
+            first = submitted(signed, [call("t.lab.test")], workers=1, per_target=1)["admitted"]
+            wait_for(lambda: starts.in_flight() == first, what="the first call to hold the target")
+            for _ in range(9):
+                submitted(signed, [call("t.lab.test")], workers=1, per_target=1)
+            wait_for(lambda: taken.count(ENG) == cap, what="the first engagement's batches to fill the bound")
+            for n in range(10):
+                found = kf.ask(kf.submit(other, [_other("lab-002", "t.lab.test", n + 1)], kf.operator_token(),
+                                         workers=1, per_target=1))
+                assert found["refused"] == [], found["refused"]
+            assert starts.in_flight() == first
+        finally:
+            starts.open()
+        wait_for(lambda: finished(daemon, 10)() and sum(daemon.commit.counts("lab-002")[s]
+                                                        for s in queuestore.FINAL) == 10,
+                 seconds=60, what="every call of both engagements")
+    assert max(peak) <= cap, peak
+    assert len(taken) == 20, taken
+    last = {engagement: len(taken) - 1 - taken[::-1].index(engagement) for engagement in (ENG, "lab-002")}
+    assert taken.index("lab-002") < last[ENG] < last["lab-002"], taken
     assert starts.peak <= 2
 
 
