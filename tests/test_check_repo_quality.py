@@ -638,32 +638,34 @@ def test_the_since_mode_counts_lines_as_git_does_with_a_lone_carriage_return(tmp
 # The scan of the words spelled out backtracked over every split of a run of capitals, and the
 # check for a name after inline code or a Python file read the line from its start for every word, so each took time
 # that grew with the square of the input: 16,000 capitals took 2.2 s, and 16,000 two-letter words on one line 1.6 s.
-# Each test compares the fastest of a few timed turns at n and at 2n, taken in turns so load slows both alike. A
-# linear scan doubles, a quadratic one quadruples, so the bound of 3 sits between them with no wall clock to flake on.
-def _doubling(text) -> float:
-    """How many times longer scan() takes on text(32,000) than on text(16,000)."""
+# Each test compares the fastest of a few timed turns at n and at 4n, taken in turns. A linear scan takes about 4
+# times as long, a quadratic one about 16, so the bound of 8 sits far from both. The turns are timed in this process's
+# processor time, which a stretch spent waiting for a core does not count; a run measured wall-clock ratios
+# past 3 for the old n against 2n under a mixed load of 8 workers, where processor time stayed between 1.8 and 2.5.
+def _growth(text) -> float:
+    """How many times longer scan() takes on text(64,000) than on text(16,000), in processor time."""
     mod = acronyms()
-    best = {16_000: math.inf, 32_000: math.inf}
+    best = {16_000: math.inf, 64_000: math.inf}
     for _ in range(7):
         for n in best:
             body = text(n)
-            start = time.perf_counter()
+            start = time.process_time()
             mod.scan("docs/x.md", body, {1}, {"AB"})
-            best[n] = min(best[n], time.perf_counter() - start)
-        if best[32_000] > 1:
+            best[n] = min(best[n], time.process_time() - start)
+        if best[64_000] > 1:
             # One turn this slow already shows the square: more turns would only take minutes.
             break
-    return best[32_000] / best[16_000]
+    return best[64_000] / max(best[16_000], 1e-6)
 
 
 def test_a_long_run_of_capitals_takes_time_in_line_with_its_length():
-    ratio = _doubling(lambda n: "A" * n + "\n")
-    assert ratio < 3, f"twice the capitals took {ratio:.1f} times as long"
+    ratio = _growth(lambda n: "A" * n + "\n")
+    assert ratio < 8, f"four times the capitals took {ratio:.1f} times as long"
 
 
 def test_a_line_of_many_short_acronyms_takes_time_in_line_with_its_length():
-    ratio = _doubling(lambda n: "AB " * n + "\n")
-    assert ratio < 3, f"twice the words took {ratio:.1f} times as long"
+    ratio = _growth(lambda n: "AB " * n + "\n")
+    assert ratio < 8, f"four times the words took {ratio:.1f} times as long"
 
 
 # The two scans as they were before the fix above, kept here only to show the new ones give the same answer.
