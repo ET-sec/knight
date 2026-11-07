@@ -32,6 +32,7 @@ from pathlib import Path
 import pytest
 from opabin import needs_opa
 
+import childenv
 import dockerargv
 import dockerinfo
 import fakebackend
@@ -1010,7 +1011,9 @@ def test_a_timed_out_call_whose_pipes_a_child_holds_open_never_keeps_python_from
         "    sys.exit(0)\n"
         "sys.exit(3)\n"
     )
-    env = dict(os.environ, PYTHONPATH=str(Path(daemons.__file__).resolve().parents[1]))
+    # child_env puts src and tests/noanchor on the child's import path, so it loads the no-anchor shim and reads no
+    # real anchor (check_repo refuses a sys.executable child built any other way).
+    env = childenv.child_env(tmp_path)
     proc = subprocess.Popen([sys.executable, "-c", code], cwd=tmp_path, env=env, start_new_session=True)
     try:
         assert proc.wait(timeout=20) == 0
