@@ -2083,9 +2083,16 @@ def test_known_gaps_names_the_status_view_limits() -> None:
     assert doc.count(same) == 2, same
     for word in observe.LOCK_WHAT:
         assert f"`{word}`" in doc, word
-    # No alias is called secret, private or anonymous anywhere the operator reads.
-    for claim in ("alias is secret", "aliases are secret", "anonymous", "anonymises", "anonymizes"):
-        assert claim not in doc and claim not in " ".join(" ".join(row) for row in rows), claim
+    # No alias is called secret, private or anonymous anywhere the operator reads. The word "anonymous" also appears
+    # in GA-297's broker gap, about a brokered call's egress (not an alias), so the anonymity words are held to the
+    # alias row and the doc, while the "alias is secret" phrasings stay checked across every row.
+    all_rows = " ".join(" ".join(row) for row in rows)
+    alias_gap, alias_effect, alias_closed = _row_with(rows, "A status alias hides a name and is not secret")
+    alias_text = " ".join((alias_gap, alias_effect, alias_closed))
+    for claim in ("alias is secret", "aliases are secret"):
+        assert claim not in doc and claim not in all_rows, claim
+    for claim in ("anonymous", "anonymises", "anonymizes"):
+        assert claim not in doc and claim not in alias_text, claim
 
 
 def test_known_gaps_says_close_names_the_event_log_and_backups_keep_it() -> None:
