@@ -517,6 +517,21 @@ def execute_many(
             if on_result is not None:
                 on_result(n, result)
 
+    def settle(begun: list[threading.Event]) -> None:
+        """Wait for every worker in `begun` to finish. The interrupt reaches the main thread alone, waiting here; the
+        workers are daemon threads, which the process's end would stop with no `finally` run. So an interrupt sets
+        the run stop, waits for every worker to finish its call, guard removal and outcome included, and goes on. A
+        second interrupt ends the wait."""
+        try:
+            for done in begun:
+                done.wait()
+        except KeyboardInterrupt as exc:
+            with guard:
+                interrupted.append(f"{INTERRUPTED} by {exc}" if str(exc) else INTERRUPTED)
+            for done in begun:
+                done.wait()
+            raise
+
     def drain() -> None:
         # Each worker says when it is done. Thread.join is not used: an interrupt that lands in a join marks the
         # joined thread finished while it still runs, so a second join would not wait for it.
@@ -527,7 +542,8 @@ def execute_many(
             except RuntimeError as exc:
                 # The host gave no thread. The run stops and no worker takes another call, so a worker blocked in the
                 # caller's pick is told, as of a death; the error goes up only once every worker already started has
-                # finished its call, so the caller never frees a slot or settles a row while its tool still runs.
+                # finished its call, so the caller never frees a slot or settles a row while its tool still runs. An
+                # interrupt in that wait waits again, as the wait below does.
                 why = f"a worker thread could not start ({exc})"
                 with guard:
                     interrupted.append(f"run stopped: {why}")
@@ -537,21 +553,9 @@ def execute_many(
                         on_died(why)
                     except Exception:  # noqa: BLE001 - the run is stopped either way, and the error goes up below
                         pass
-                for begun in finished[:started]:
-                    begun.wait()
+                settle(finished[:started])
                 raise
-        try:
-            for done in finished:
-                done.wait()
-        except KeyboardInterrupt as exc:
-            # The interrupt reaches the main thread alone, waiting here; the workers are daemon threads, which the
-            # process's end would stop with no `finally` run. So it sets the run stop, waits for every worker to
-            # finish its call, guard removal and outcome included, and goes on. A second interrupt ends the wait.
-            with guard:
-                interrupted.append(f"{INTERRUPTED} by {exc}" if str(exc) else INTERRUPTED)
-            for done in finished:
-                done.wait()
-            raise
+        settle(finished)
 
     if cred is None:
         drain()

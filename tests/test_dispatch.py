@@ -355,6 +355,70 @@ def test_a_worker_thread_that_cannot_start_stops_the_run_and_waits_for_the_start
     assert len(told) == 1 and "could not start" in told[0]
 
 
+def test_an_interrupt_while_drain_waits_for_the_started_workers_waits_for_them_again(monkeypatch):
+    # The third worker thread cannot start, and an interrupt lands in the wait for
+    # the two already started, as a Ctrl-C does in a foreground knight run --calls. The two calls run until the
+    # wait that follows the interrupt begins, which only a drain that waits again reaches; the interrupt reaches the
+    # caller only once both have finished, so no daemon worker is stopped inside its call by the process's end.
+    # Failed before its change: the interrupt left the wait at once, with both calls still running.
+    cond = threading.Condition()
+    running = []
+    release = threading.Event()
+    main = threading.get_ident()
+    state = {"armed": False, "interrupted": False}
+
+    def held_call(c, *a, **kw):
+        with cond:
+            running.append(c["run_id"])
+            cond.notify_all()
+        try:
+            deadline = time.monotonic() + 10
+            while not release.is_set() and time.monotonic() < deadline:
+                release.wait(0.01)
+            return run.Result("refused", dict(c), reasons=["stopped"])
+        finally:
+            with cond:
+                running.remove(c["run_id"])
+
+    class Interrupting(threading.Event):
+        def wait(self, timeout=None):
+            if threading.get_ident() == main and state["armed"]:
+                if not state["interrupted"]:
+                    state["interrupted"] = True
+                    raise KeyboardInterrupt
+                # The wait after the interrupt: the started calls may end now.
+                release.set()
+            return super().wait(timeout)
+
+    real_start = threading.Thread.start
+    starts = []
+
+    def start(self):
+        if getattr(self, "_target", None) is not None and self._target.__name__ == "worker":
+            starts.append(self)
+            if len(starts) == 3:
+                with cond:
+                    assert cond.wait_for(lambda: len(running) == 2, timeout=10)
+                # The next wait of the caller's thread is drain's, for the first started worker.
+                state["armed"] = True
+                raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    monkeypatch.setattr(run, "execute", held_call)
+    monkeypatch.setattr(threading, "Event", Interrupting)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    calls = [call(f"h{i}.lab.test", i) for i in range(3)]
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            dispatch.execute_many(calls, {}, Path("x"), workers=3)
+        with cond:
+            still = list(running)
+    finally:
+        release.set()
+    assert state["interrupted"]
+    assert still == []
+
+
 def test_stop_containers_can_filter_by_lane(real_stop_containers, monkeypatch):
     seen = []
 
