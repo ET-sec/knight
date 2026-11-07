@@ -535,7 +535,7 @@ class FakeBackend:
         inputs: Sequence[tuple[str, str, bytes]] = (),
     ) -> container.Outcome:
         try:
-            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume)
+            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs)
         finally:
             # As Docker.run: the launch's key is zeroed on every path, a refused or stopped call's included.
             if isinstance(broker, kbroker.Launch) and isinstance(broker.credential, kbroker.Credential):
@@ -557,6 +557,7 @@ class FakeBackend:
         step: Callable[[float], float] | None,
         launch: kbroker.Launch | None,
         consume: daemons.Consumer | None,
+        inputs: Sequence[tuple[str, str, bytes]] = (),
     ) -> container.Outcome:
         # Docker.run's own first steps, so a spec it refuses, or a gvisor spec its daemon cannot run, never reaches the
         # fake daemon either.

@@ -922,7 +922,7 @@ class Docker:
         inputs: Sequence[tuple[str, str, bytes]] = (),
     ) -> Outcome:
         try:
-            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume)
+            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs)
         finally:
             # broker.start zeroes the key once the broker has it; a call refused or stopped before that zeroes it here.
             if isinstance(broker, brokers.Launch) and isinstance(broker.credential, brokers.Credential):
@@ -944,6 +944,7 @@ class Docker:
         step: Callable[[float], float] | None,
         launch: brokers.Launch | None,
         consume: daemons.Consumer | None,
+        inputs: Sequence[tuple[str, str, bytes]] = (),
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
         check_isolation(isolation, broker=launch)
