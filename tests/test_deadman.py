@@ -674,13 +674,20 @@ def test_a_failed_queue_read_stops_the_pings(fast, monkeypatch, capsys):
             # Only the poll's read fails; the idle check's read still answers, so the loop runs on.
             reads = {"n": 0}
             real = daemon.commit.unfinished_engagements
+            # The serve loop runs in a thread the operating system schedules; under heavy parallel load it can be
+            # starved for seconds, so the test waits on a signal the loop raises (ran_on, set once two failed-then-
+            # recovered reads have gone through) rather than on a wall-clock budget of passes (pipeline row 13). The
+            # cap is a hang guard, not the fact under test: the fact is that a failed read never stops the loop.
+            ran_on = threading.Event()
 
             def alternate() -> list[str]:
                 reads["n"] += 1
+                if reads["n"] >= 4:
+                    ran_on.set()
                 return unreadable() if reads["n"] % 2 else real()
 
             monkeypatch.setattr(daemon.commit, "unfinished_engagements", alternate)
-            wait_for(lambda: reads["n"] >= 4)
+            assert ran_on.wait(30), "a failed poll read stopped the serve loop"
             assert daemon.watch.wait(5)
             count = len(send.sent)
             time.sleep(0.6)
