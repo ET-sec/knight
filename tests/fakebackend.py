@@ -597,7 +597,7 @@ class FakeBackend:
         launch: kbroker.Launch | None,
         consume: daemons.Consumer | None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
-        credential: kbroker.Credential | None,
+        credential: kbroker.Credential | None = None,
     ) -> container.Outcome:
         # Docker.run's own first steps, so a spec or a key it refuses, or a gvisor spec its daemon cannot run, never
         # reaches the fake daemon either.

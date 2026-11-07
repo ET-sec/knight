@@ -409,7 +409,8 @@ def brokered(
     until = deadline + timedelta(seconds=120)
     destination = where.address if address is None else address
     lookup = {"tool": SOURCE, "subject": SUBJECT, "destination_address": destination}
-    spec = brokers.spec_for(where.prof, lookup, key_id, until=until)
+    # The interval the broker keeps between requests: one second, as fetcher_flags fills osint.interval_seconds.
+    spec = brokers.spec_for(where.prof, lookup, key_id, until=until, interval=1.0)
     launch = brokers.Launch(
         spec,
         brokers.Credential(key_id, bytearray(call.canary.encode("ascii"))),

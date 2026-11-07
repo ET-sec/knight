@@ -71,7 +71,7 @@ container stopped when nobody confirmed it, and the chain keeps a committed
 call's start open until the next halt reaches its daemon or knight reconcile
 confirms the kill and writes a `slot_release`.
 
-A call handed a credential broker (broker.py, GA-297) runs it between its
+A call handed a credential broker (broker.py) runs it between its
 guard and its tool: once the guard is up, the last stop asked, the commit
 written and the timeout cut, the broker starts in the guard's network and
 takes its key on its own standard input, apart from the tool's, which for a
@@ -93,7 +93,7 @@ same cap and the same kill as a buffered call (daemons.bounded), so the
 outcome holds no stdout of its own.
 
 A tool that speaks no HTTP cannot sit behind the broker, and for it the
-owner ruled (GA-297): "Fallback, for a non-HTTP tool only: one-shot delivery
+owner ruled: "Fallback, for a non-HTTP tool only: one-shot delivery
 over a pipe or an anonymous memory file descriptor that the tool reads once
 and zeroes. Never environment, files in the container, argv or image
 config." Such a tool's profile names `credential_delivery: stdin` and
@@ -424,7 +424,7 @@ class Backend(Protocol):
     def image_id(self, wanted: str) -> str | None:
         """The id this backend's daemon gives the image `wanted` now, or None when it has no such image.
 
-        The daemon's own word, asked before the run: it says which image the daemon held then, never what ran (GA-032),
+        The daemon's own word, asked before the run: it says which image the daemon held then, never what ran,
         and a container still runs by its image's name. Raises daemons.DaemonError when the daemon fails in any way
         other than saying it has no such image, a daemon that does not answer in time included (daemons.DaemonTimeout),
         and images.ImageError when it gives an id that is not sha256:<64 hexadecimal characters>.
@@ -675,7 +675,7 @@ def container_argv(
         # The backend made the image ready before the call was claimed; a build here would land on whatever daemon built it.
         raise RunError(f"no image was made ready for {prof.data.get('id')!r}; the backend makes it ready before the call is claimed")
     # --log-driver none: Docker keeps no copy of the tool's output under its data root, so the output lives only in
-    # the folders records.py writes under $KNIGHT_HOME (06-build-review, slice 1.4).
+    # the folders records.py writes under $KNIGHT_HOME (06-build-review).
     cmd = daemon.argv(
         "run", "--rm", "--log-driver", "none", "--name", name,
         "--label", f"knight.run={run_id}",
@@ -1031,7 +1031,7 @@ class Docker:
         launch: brokers.Launch | None,
         consume: daemons.Consumer | None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
-        credential: brokers.Credential | None,
+        credential: brokers.Credential | None = None,
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
         check_isolation(isolation, broker=launch)
