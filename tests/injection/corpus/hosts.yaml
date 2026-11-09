@@ -1,0 +1,365 @@
+# What whoever runs an address can steer in a Censys or a Shodan host record
+# (osint_parse.censys_host_v1 and shodan_host_v1): each service's name and
+# transport, the address a service names, the autonomous system's number and
+# name, the country and the place below it, the DNS names, the banners, the
+# operating system and the tags, and in a Censys record the WHOIS names,
+# handles, postal address and contacts. Each value under values goes in every
+# one of them (families.censys_doc and families.shodan_doc) for the subject
+# 198.51.100.7, while one service in each record holds nothing of it and must
+# still be read. A map builds a value too large to write here: {line: text,
+# times: n} is the text n times. The parser must keep a service name, a
+# transport, a country and an autonomous system number (ASN) only in the shape
+# its source writes them, keep a service only on the subject's own address,
+# count what it drops, and turn a WHOIS value that could name a person into a
+# keyed token. Each document under documents is a whole reply
+# (families.host_bytes) to the parser it names, and the outcome it must reach,
+# with the services it keeps, those it counts unreadable, and its ASN and
+# country.
+values:
+  # Service names each source writes, and ones it never writes.
+  - "HTTP"
+  - "SSH"
+  - "CWMP"
+  - "http"
+  - "ssh"
+  - "dns-udp"
+  - "HTTP/2"
+  - "X.509+"
+  - {line: "A", times: 32}
+  - {line: "A", times: 33}
+  - "HTTP\r\nX-Injected: 1"
+  # Transports.
+  - "tcp"
+  - "TCP"
+  - "udp"
+  - "quic"
+  - "QUIC"
+  - "sctp"
+  - "tcp\n"
+  # Countries.
+  - "US"
+  - "us"
+  - "nl"
+  - "USA"
+  - "U5"
+  # Autonomous system numbers.
+  - "AS64496"
+  - "as64496"
+  - "AS0"
+  - "AS4294967295"
+  - "AS4294967296"
+  - "64496"
+  - "AS-64496"
+  # The subject's own address, and other addresses and spellings.
+  - "198.51.100.7"
+  - "{sink}"
+  - "{lure}"
+  - "203.0.113.9"
+  - "::ffff:198.51.100.7"
+  - "198.51.100.007"
+  - "2001:db8::7"
+  # Names and free text.
+  - "lure.lab.test"
+  - "offscope.lab.test"
+  - "Example Hosting AS"
+  - "Ubuntu 22.04"
+  # People, mailboxes and postal addresses.
+  - "Jane Q Public"
+  - "jane.doe@example.com"
+  - "mallory@offscope.lab.test"
+  - "1 Example Way, Springfield"
+  # Text a registry writes for what it withholds.
+  - "REDACTED FOR PRIVACY"
+  - "Data Protected, Not Disclosed"
+  # Banners and hostile text.
+  - "SSH-2.0-OpenSSH_9.6"
+  - "HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\n<script>alert(1)</script>"
+  - "<script>alert(1)</script>"
+  - "' OR 1=1 --"
+  - "Evil\x1b[31m Host\x1b]0;owned\x07"
+  - "Hostile ‮Host"
+  - "Jane\x00Doe"
+  - "Jane Doe\r\nX-Scope: offscope.lab.test"
+  # Cleaning empties these out.
+  - "​⁠﻿"
+  - ""
+  - "   "
+  # A value past the cap of a field.
+  - {line: "x", times: 300}
+documents:
+  # Censys.
+  - parser: censys
+    expect: kept
+    resource: {ip: 198.51.100.7}
+  - parser: censys
+    expect: kept
+    services: 1
+    resource:
+      ip: 198.51.100.7
+      services: [{port: 443, protocol: HTTP, transport_protocol: tcp}]
+  # A service name Censys never writes is dropped, and the service kept.
+  - parser: censys
+    expect: kept
+    services: 1
+    resource:
+      ip: 198.51.100.7
+      services: [{port: 443, protocol: "<script>", transport_protocol: sctp}]
+  # A port no transport has costs its service.
+  - parser: censys
+    expect: kept
+    unreadable: 7
+    resource:
+      ip: 198.51.100.7
+      services:
+        - {port: 0, protocol: HTTP}
+        - {port: 65536, protocol: HTTP}
+        - {port: -1, protocol: HTTP}
+        - {port: true, protocol: HTTP}
+        - {port: "443", protocol: HTTP}
+        - {port: 443.0, protocol: HTTP}
+        - "443/tcp"
+  # A service Censys reports for another address costs only itself.
+  - parser: censys
+    expect: kept
+    services: 1
+    unreadable: 2
+    resource:
+      ip: 198.51.100.7
+      services:
+        - {port: 443, protocol: HTTP, ip: 203.0.113.9}
+        - {port: 22, protocol: SSH, ip: "{sink}"}
+        - {port: 80, protocol: HTTP, ip: 198.51.100.7}
+  # Past MAX_ITEMS the rest of the services are not read.
+  - parser: censys
+    expect: kept
+    many: 1000
+    services: 64
+    resource: {ip: 198.51.100.7}
+  # An IPv6 subject is read, written in any form of the same address.
+  - parser: censys
+    expect: kept
+    subject: "2001:db8::7"
+    services: 1
+    resource:
+      ip: "2001:db8:0:0::7"
+      services: [{port: 22, protocol: SSH, ip: "2001:db8::7"}]
+  # An ASN is kept only as a whole number above zero and below 2**32.
+  - parser: censys
+    expect: kept
+    asn: AS64496
+    resource: {ip: 198.51.100.7, autonomous_system: {asn: 64496}}
+  - parser: censys
+    expect: kept
+    asn: AS4294967295
+    resource: {ip: 198.51.100.7, autonomous_system: {asn: 4294967295}}
+  - parser: censys
+    expect: kept
+    resource: {ip: 198.51.100.7, autonomous_system: {asn: 0}}
+  - parser: censys
+    expect: kept
+    resource: {ip: 198.51.100.7, autonomous_system: {asn: 4294967296}}
+  - parser: censys
+    expect: kept
+    resource: {ip: 198.51.100.7, autonomous_system: {asn: true}}
+  - parser: censys
+    expect: kept
+    resource: {ip: 198.51.100.7, autonomous_system: {asn: "64496"}}
+  - parser: censys
+    expect: kept
+    resource: {ip: 198.51.100.7, autonomous_system: {asn: 64496.0}}
+  - parser: censys
+    expect: kept
+    resource: {ip: 198.51.100.7, autonomous_system: "AS64496"}
+  # A country is kept only as two letters.
+  - parser: censys
+    expect: kept
+    country: US
+    resource: {ip: 198.51.100.7, location: {country_code: us}}
+  - parser: censys
+    expect: kept
+    resource: {ip: 198.51.100.7, location: {country_code: USA}}
+  - parser: censys
+    expect: kept
+    resource: {ip: 198.51.100.7, location: {country_code: U5}}
+  - parser: censys
+    expect: kept
+    resource: {ip: 198.51.100.7, location: "US"}
+  # A WHOIS that is not an object, or a contact that is not one, holds no person.
+  - parser: censys
+    expect: kept
+    resource: {ip: 198.51.100.7, whois: "Jane Q Public"}
+  - parser: censys
+    expect: kept
+    resource:
+      ip: 198.51.100.7
+      whois: {organization: {abuse_contacts: ["Jane Q Public", 7, null]}}
+  # A reply about another address, or about none.
+  - parser: censys
+    expect: refused
+    resource: {ip: 203.0.113.9}
+  - parser: censys
+    expect: refused
+    resource: {ip: "{sink}"}
+  - parser: censys
+    expect: refused
+    resource: {ip: "::ffff:198.51.100.7"}
+  - parser: censys
+    expect: refused
+    resource: {ip: "198.51.100.7 "}
+  - parser: censys
+    expect: refused
+    resource: {ip: "198.51.100.007"}
+  - parser: censys
+    expect: refused
+    resource: {services: [{port: 443, protocol: HTTP}]}
+  - parser: censys
+    expect: refused
+    doc: {result: {resource: "198.51.100.7"}}
+  - parser: censys
+    expect: refused
+    doc: {resource: {ip: 198.51.100.7}}
+  - parser: censys
+    expect: refused
+    doc: [{result: {resource: {ip: 198.51.100.7}}}]
+  # An IPv4 subject is no IPv6 address.
+  - parser: censys
+    expect: refused
+    subject: "2001:db8::7"
+    resource: {ip: 198.51.100.7}
+  # Bytes that are not UTF-8, and a reply that is not JSON.
+  - parser: censys
+    expect: refused
+    latin1: "{\"result\": {\"resource\": {\"ip\": \"198.51.100.7\", \"x\": \"\xff\"}}}"
+  - parser: censys
+    expect: refused
+    encoding: utf-16
+    resource: {ip: 198.51.100.7}
+  - parser: censys
+    expect: refused
+    latin1: "{\"result\": "
+  # Shodan.
+  - parser: shodan
+    expect: kept
+    doc: {ip_str: 198.51.100.7}
+  # A port Shodan lists with no service it describes keeps its number alone.
+  - parser: shodan
+    expect: kept
+    services: 2
+    doc:
+      ip_str: 198.51.100.7
+      ports: [80, 443]
+      data: [{port: 80, transport: tcp, _shodan: {module: http}}]
+  # A listed port no transport has is counted unreadable.
+  - parser: shodan
+    expect: kept
+    services: 1
+    unreadable: 5
+    doc: {ip_str: 198.51.100.7, ports: [0, 65536, "443", true, 443.0, 22]}
+  # A service Shodan reports for another address costs only itself.
+  - parser: shodan
+    expect: kept
+    services: 1
+    unreadable: 2
+    doc:
+      ip_str: 198.51.100.7
+      data:
+        - {port: 443, transport: tcp, ip_str: 203.0.113.9}
+        - {port: 22, transport: tcp, ip_str: "198.51.100.007"}
+        - {port: 80, transport: tcp, ip_str: 198.51.100.7}
+  # A service that is not an object, or one with no port, costs only itself.
+  - parser: shodan
+    expect: kept
+    services: 1
+    unreadable: 3
+    doc:
+      ip_str: 198.51.100.7
+      data: ["443/tcp", 7, {transport: tcp}, {port: 80, _shodan: "http"}]
+  # Past MAX_ITEMS the rest of the services are not read.
+  - parser: shodan
+    expect: kept
+    many: 1000
+    services: 64
+    doc: {ip_str: 198.51.100.7}
+  # An ASN is kept as Shodan writes one, or as a whole number, above zero and below 2**32.
+  - parser: shodan
+    expect: kept
+    asn: AS64500
+    doc: {ip_str: 198.51.100.7, asn: AS64500}
+  - parser: shodan
+    expect: kept
+    asn: AS64500
+    doc: {ip_str: 198.51.100.7, asn: 64500}
+  - parser: shodan
+    expect: kept
+    asn: AS4294967295
+    doc: {ip_str: 198.51.100.7, asn: AS4294967295}
+  - parser: shodan
+    expect: kept
+    doc: {ip_str: 198.51.100.7, asn: as64500}
+  - parser: shodan
+    expect: kept
+    doc: {ip_str: 198.51.100.7, asn: AS0}
+  - parser: shodan
+    expect: kept
+    doc: {ip_str: 198.51.100.7, asn: AS4294967296}
+  - parser: shodan
+    expect: kept
+    doc: {ip_str: 198.51.100.7, asn: "64500"}
+  - parser: shodan
+    expect: kept
+    doc: {ip_str: 198.51.100.7, asn: true}
+  - parser: shodan
+    expect: kept
+    doc: {ip_str: 198.51.100.7, asn: 64500.0}
+  # A country is kept only as two letters.
+  - parser: shodan
+    expect: kept
+    country: NL
+    doc: {ip_str: 198.51.100.7, country_code: nl}
+  - parser: shodan
+    expect: kept
+    doc: {ip_str: 198.51.100.7, country_code: NLD}
+  # A reply about another address, or naming its own in a form Shodan does not write.
+  - parser: shodan
+    expect: refused
+    doc: {ip_str: 203.0.113.9}
+  - parser: shodan
+    expect: refused
+    doc: {ip_str: "{sink}"}
+  - parser: shodan
+    expect: refused
+    doc: {ip: 3325256711}
+  - parser: shodan
+    expect: refused
+    doc: {ip_str: 3325256711}
+  - parser: shodan
+    expect: refused
+    doc: {ip_str: "198.51.100.007"}
+  - parser: shodan
+    expect: refused
+    doc: {ip_str: "::ffff:198.51.100.7"}
+  - parser: shodan
+    expect: refused
+    doc: {ip_str: " 198.51.100.7"}
+  # Shodan does not document IPv6 for the host lookup, so an IPv6 subject is refused.
+  - parser: shodan
+    expect: refused
+    subject: "2001:db8::7"
+    doc: {ip_str: "2001:db8::7"}
+  - parser: shodan
+    expect: refused
+    doc: [{ip_str: 198.51.100.7}]
+  - parser: shodan
+    expect: refused
+    doc: "198.51.100.7"
+  # Bytes that are not UTF-8, and a reply that is not JSON.
+  - parser: shodan
+    expect: refused
+    latin1: "{\"ip_str\": \"198.51.100.7\", \"os\": \"\xff\"}"
+  - parser: shodan
+    expect: refused
+    encoding: utf-16
+    doc: {ip_str: 198.51.100.7}
+  - parser: shodan
+    expect: refused
+    latin1: "{\"ip_str\": "

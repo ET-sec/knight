@@ -1,10 +1,10 @@
 """scripts/check_repo.py holds the parser registry to its corpus and to the tables that name parsers.
 
-`check_parsers` fails when a registry entry names no injection corpus family
-and is not on the named exception list, when an entry on that list has a
-family, when a family's file under tests/injection/corpus/ is not tracked,
-and when findings.ALERT_PARSERS, loot.FIELDS or a tool-lane profile names a
-parser the registry does not hold.
+`check_parsers` fails when a registry entry names no injection corpus family,
+when a family's file under tests/injection/corpus/ is not tracked,
+when findings.ALERT_PARSERS or loot.FIELDS names a parser that is not a
+registered tool parser, and when a profile names a parser that is not a registered one of
+its lane's kind: osint for profiles/osint/, tool for every other lane.
 """
 
 import dataclasses
@@ -48,6 +48,15 @@ def tree(tmp_path, monkeypatch):
     return write
 
 
+# A tracked corpus file for every family the registry names, read from the registry, so a tree test holds as each
+# commit gives a parser its family.
+ENTRIES = parsers.REGISTRY.values()
+FAMILIES = sorted({entry.family for entry in ENTRIES if entry.family is not None})
+CORPUS = {f"tests/injection/corpus/{f}.yaml": "[]\n" for f in FAMILIES}
+# Every family's file but the one for pages.
+NO_PAGES = {name: text for name, text in CORPUS.items() if "/pages." not in name}
+
+
 def plant(monkeypatch, name: str, family: str | None) -> None:
     entry = dataclasses.replace(parsers.REGISTRY["nmap_xml_v1"], name=name, family=family)
     monkeypatch.setitem(parsers.REGISTRY, name, entry)
@@ -60,33 +69,24 @@ def test_the_real_tree_passes():
     assert check(load()) == []
 
 
-def test_a_parser_with_no_family_fails(monkeypatch):
-    plant(monkeypatch, "planted_v1", None)
-    errors = check(load())
-    assert len(errors) == 1 and "planted_v1" in errors[0] and "no injection corpus family" in errors[0]
-
-
-def test_an_exception_list_entry_with_a_family_fails(monkeypatch):
-    plant(monkeypatch, "zap_json_v1", "pages")
-    errors = check(load())
-    assert len(errors) == 1 and "zap_json_v1" in errors[0] and "drop it from the exception list" in errors[0]
-
-
-def test_an_exception_list_entry_that_is_not_registered_fails(monkeypatch):
+# Failed before its fix: check_repo.py still held the exception list NO_FAMILY_YET.
+def test_the_exception_list_is_gone_and_a_parser_with_no_family_always_fails(
+    monkeypatch,
+):
     mod = load()
-    monkeypatch.setattr(mod, "NO_FAMILY_YET", (*mod.NO_FAMILY_YET, "ghost_v1"))
-    errors = check(mod)
-    assert errors == ["parsers: NO_FAMILY_YET names ghost_v1, which is not a registered parser"]
+    assert not hasattr(mod, "NO_FAMILY_YET")
+    plant(monkeypatch, "planted_v1", None)
+    assert check(mod) == ["parsers: planted_v1 names no injection corpus family"]
 
 
 def test_a_family_with_no_tracked_corpus_file_fails(tree):
-    mod = tree({"tests/injection/corpus/banners.yaml": "[]\n"})
+    mod = tree(NO_PAGES)
     errors = check(mod)
     assert errors == ["parsers: scrapling_crawl_v1 names the family pages, but tests/injection/corpus/pages.yaml is not tracked"]
 
 
 def test_a_corpus_file_on_disk_that_is_not_tracked_fails(tree, tmp_path):
-    mod = tree({"tests/injection/corpus/banners.yaml": "[]\n"})
+    mod = tree(NO_PAGES)
     (tmp_path / "tests/injection/corpus/pages.yaml").write_text("[]\n")
     errors = check(mod)
     assert errors == ["parsers: scrapling_crawl_v1 names the family pages, but tests/injection/corpus/pages.yaml is not tracked"]
@@ -95,7 +95,7 @@ def test_a_corpus_file_on_disk_that_is_not_tracked_fails(tree, tmp_path):
 def test_a_tracked_corpus_family_that_no_parser_names_passes(tree):
     # A channel family such as manifest, hostile frame streams at src/knight/frames.py, feeds a reader that is no
     # registered parser, so no parser names it and the check has nothing to refuse.
-    mod = tree({f"tests/injection/corpus/{family}.yaml": "[]\n" for family in ("banners", "pages", "manifest")})
+    mod = tree(CORPUS | {"tests/injection/corpus/manifest.yaml": "[]\n"})
     assert check(mod) == []
     assert not [entry for entry in parsers.REGISTRY.values() if entry.family == "manifest"]
 
@@ -107,14 +107,24 @@ def test_alert_and_loot_tables_name_only_registered_parsers(monkeypatch, table):
     else:
         monkeypatch.setitem(loot.FIELDS, "stray_json_v1", {"path": 10})
     errors = check(load())
-    assert len(errors) == 1 and "stray_json_v1" in errors[0] and "not a registered parser" in errors[0]
+    assert len(errors) == 1 and "stray_json_v1" in errors[0] and "not a registered tool parser" in errors[0]
+
+
+# Failed before its fix: with the open source intelligence (OSINT) parsers in the registry, a name in
+# it was no longer a tool parser's, and these two tables were checked only for the name.
+def test_alert_and_loot_tables_refuse_an_osint_parser(monkeypatch):
+    monkeypatch.setitem(findings.ALERT_PARSERS, "zap", "crtsh_json_v1")
+    monkeypatch.setitem(loot.FIELDS, "rdap_json_v1", {"path": 10})
+    assert check(load()) == [
+        "src/knight/findings.py: ALERT_PARSERS maps zap to crtsh_json_v1, which is not a registered tool parser",
+        "src/knight/loot.py: FIELDS names rdap_json_v1, which is not a registered tool parser",
+    ]
 
 
 def test_a_tool_profile_naming_an_unregistered_parser_fails(tree):
-    corpus = {f"tests/injection/corpus/{family}.yaml": "[]\n" for family in ("banners", "pages")}
-    # An osint profile names a parser from osint_parse.py, which the registry does not hold yet, as profile.validate allows.
+    # An osint profile naming a registered osint parser passes.
     profiles = {"profiles/web/stray.yaml": "tool: stray\nparser: stray_json_v1\n", "profiles/osint/rdap.yaml": "tool: rdap\nparser: rdap_json_v1\n", "profiles/web/listed.yaml": "tool: listed\nparser: [nmap_xml_v1]\n"}
-    mod = tree(corpus | profiles)
+    mod = tree(CORPUS | profiles)
     assert check(mod) == [
         "profiles/web/listed.yaml: parser ['nmap_xml_v1'] is not a registered tool parser",
         "profiles/web/stray.yaml: parser 'stray_json_v1' is not a registered tool parser",
@@ -124,6 +134,83 @@ def test_a_tool_profile_naming_an_unregistered_parser_fails(tree):
 def test_a_tool_profile_naming_an_osint_kind_parser_fails(tree, monkeypatch):
     planted = dataclasses.replace(parsers.REGISTRY["nmap_xml_v1"], name="osint_planted_v1", kind="osint")
     monkeypatch.setitem(parsers.REGISTRY, "osint_planted_v1", planted)
-    corpus = {f"tests/injection/corpus/{family}.yaml": "[]\n" for family in ("banners", "pages")}
-    mod = tree(corpus | {"profiles/scout/planted.yaml": "tool: planted\nparser: osint_planted_v1\n"})
+    profile = "tool: planted\nparser: osint_planted_v1\n"
+    mod = tree(CORPUS | {"profiles/scout/planted.yaml": profile})
     assert check(mod) == ["profiles/scout/planted.yaml: parser 'osint_planted_v1' is not a registered tool parser"]
+
+
+# --- The osint lane's profiles are checked too ------------------
+# Each test below failed before its fix: check_parsers skipped every profile under profiles/osint/.
+
+
+def test_an_osint_profile_naming_an_unregistered_parser_fails(tree):
+    profiles = {
+        "profiles/osint/stray.yaml": "tool: stray\nparser: stray_json_v1\n",
+        "profiles/osint/typo.yaml": "tool: typo\nparser: crtsh_json_vq\n",
+        "profiles/osint/crtsh.yaml": "tool: crtsh\nparser: crtsh_json_v1\n",
+    }
+    mod = tree(CORPUS | profiles)
+    assert check(mod) == [
+        "profiles/osint/stray.yaml: parser 'stray_json_v1' is not a registered osint parser",
+        "profiles/osint/typo.yaml: parser 'crtsh_json_vq' is not a registered osint parser",
+    ]
+
+
+def test_a_profile_naming_a_parser_of_the_other_kind_fails(tree):
+    profiles = {
+        "profiles/scout/planted.yaml": "tool: planted\nparser: crtsh_json_v1\n",
+        "profiles/osint/planted.yaml": "tool: planted\nparser: nmap_xml_v1\n",
+    }
+    mod = tree(CORPUS | profiles)
+    assert check(mod) == [
+        "profiles/osint/planted.yaml: parser 'nmap_xml_v1' is not a registered osint parser",
+        "profiles/scout/planted.yaml: parser 'crtsh_json_v1' is not a registered tool parser",
+    ]
+
+
+# Each test below failed before its fix: check_parsers read no parser from the catalog's osint maps.
+
+OSINT_PROFILES = {
+    f"profiles/osint/{tool}.yaml": f"tool: {tool}\nparser: {name}\n"
+    for tool, name in (
+        ("crtsh", "crtsh_json_v1"),
+        ("rdap", "rdap_json_v1"),
+        ("censys", "censys_host_v1"),
+    )
+}
+
+
+def catalog(**parser) -> str:
+    """A catalog whose osint sources name the parsers given, by source."""
+    tools = (
+        f"    {tool}:\n      lanes: [osint]\n      osint:\n        parser: {name}\n"
+        for tool, name in parser.items()
+    )
+    return "catalog:\n  tools:\n" + "".join(tools)
+
+
+def test_a_catalog_parser_that_is_unregistered_or_not_osint_fails(tree):
+    files = {
+        "catalog/tools.yaml": catalog(
+            crtsh="crtsh_json_vq", rdap="nmap_xml_v1", censys=3
+        )
+    }
+    mod = tree(CORPUS | OSINT_PROFILES | files)
+    assert check(mod) == [
+        "catalog: crtsh osint parser 'crtsh_json_vq' is not a registered osint parser",
+        "catalog: rdap osint parser 'nmap_xml_v1' is not a registered osint parser",
+        "catalog: censys osint parser 3 is not a registered osint parser",
+    ]
+
+
+def test_a_catalog_parser_that_disagrees_with_its_profile_fails(tree):
+    files = {
+        "catalog/tools.yaml": catalog(
+            crtsh="rdap_json_v1", rdap="rdap_json_v1", shodan="shodan_host_v1"
+        )
+    }
+    mod = tree(CORPUS | OSINT_PROFILES | files)
+    assert check(mod) == [
+        "catalog: crtsh osint parser 'rdap_json_v1' is not the one profiles/osint/crtsh.yaml names, 'crtsh_json_v1'",
+        "catalog: shodan osint parser 'shodan_host_v1' is not the one profiles/osint/shodan.yaml names, None",
+    ]

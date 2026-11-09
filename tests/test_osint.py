@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import dataclasses
 import fcntl
 import hashlib
 import importlib.util
@@ -38,7 +39,7 @@ import dockerinfo
 import fakebackend
 import gitrepo
 import sealed
-from knight import audit, cli, commit, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, images, keystore, observe, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope, supply
+from knight import audit, cli, commit, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, images, keystore, observe, osint, osint_parse, parse, parsers, paths, profile, reconcile, records, run, scope, supply
 from knight import broker as kbroker
 from test_observe import inflight_writes
 from knight.schema import check_scope
@@ -113,6 +114,38 @@ def test_crtsh_person_data_is_tokenized_and_hostile_text_kept_nowhere():
     assert people["people_by_category"] == {"certificate email at example.com": 1, "certificate subject name": 1}
     assert len(people["tokens"]) == 2 and all(t["token"].startswith("person#") for t in people["tokens"])
     assert_clean(dumped(out) + dumped(people))
+
+
+# Failed before its fix: the issuer's organization was kept as written, so a
+# mailbox a certificate authority, or anyone who forged its name, wrote in O= reached the run record in the clear.
+@pytest.mark.parametrize(
+    "issuer, mailbox",
+    [
+        ("C=US, O=jane.doe@example.com, CN=R3", "jane.doe@example.com"),
+        ('O="admin@evil.example"', "admin@evil.example"),
+    ],
+)
+def test_a_crtsh_issuer_holding_a_mailbox_is_a_person_and_never_kept(issuer, mailbox):
+    body = json.dumps(
+        [
+            {"common_name": "www.example.com", "issuer_name": issuer},
+            {
+                "common_name": "mail.example.com",
+                "issuer_name": "C=US, O=Let's Encrypt, CN=R3",
+            },
+        ]
+    ).encode()
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.crtsh_json_v1(body, "example.com", red)
+    names = {f["value"]: f for f in out["facts"]}
+    assert names["www.example.com"]["issuers"] == []
+    assert names["mail.example.com"]["issuers"] == ["Let's Encrypt"]
+    domain = mailbox.rsplit("@", 1)[1]
+    assert red.summary()["people_by_category"] == {
+        f"certificate issuer email at {domain}": 1
+    }
+    assert mailbox not in dumped(out) + dumped(red.summary())
+    parsers.check_facts("crtsh_json_v1", out)
 
 
 def test_person_name_check_cannot_be_made_to_backtrack():
@@ -439,6 +472,52 @@ def test_null_mx_means_no_mail():
     answers = {**dns_answers(), "MX example.com": r.to_wire()}
     posture = osint_parse.mail_posture_v1(answers, "example.com", [], osint_parse.Redactor(KEY, "redact"))["facts"][0]
     assert posture["accepts_mail"] is False and posture["mx"] == []
+
+
+def txt_reply(name: str, *strings: bytes) -> bytes:
+    """A DNS reply to TXT `name` holding one TXT record whose strings are the given raw bytes."""
+    import dns.message
+    import dns.rdataclass
+    import dns.rdatatype
+    import dns.rdtypes.ANY.TXT
+    import dns.rrset
+
+    q = dns.message.make_query(name, "TXT")
+    q.id = 0
+    r = dns.message.make_response(q)
+    rd = dns.rdtypes.ANY.TXT.TXT(dns.rdataclass.IN, dns.rdatatype.TXT, list(strings))
+    r.answer.append(dns.rrset.from_rdata(f"{name}.", 300, rd))
+    return r.to_wire()
+
+
+def test_a_txt_string_that_is_not_utf8_costs_only_its_question():
+    reply = txt_reply("example.com", b"v=spf1 \xff -all")
+    answers = {**dns_answers(), "TXT example.com": reply}
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.mail_posture_v1(answers, "example.com", [], red)
+    posture = out["facts"][0]
+    assert posture["unanswered"] == posture["unparseable"] == ["TXT example.com"]
+    assert "spf" not in posture
+    assert [f for f in out["facts"] if f["kind"] == "address_range"] == []
+    hosts = [m["host"] for m in posture["mx"]]
+    assert hosts == ["mail.example.com", "mx1.mail.example.net"]
+    assert posture["dmarc"]["p"] == "reject"
+    assert out["counts"]["unparseable"] == 1
+
+
+def test_a_multibyte_character_split_across_two_strings_decodes_whole():
+    # "\xc3\xa9" is one character in UTF-8; each half alone is not UTF-8, so the strings must be joined first.
+    head, tail = b"v=spf1 ip4:192.0.2.0/24 exp=caf\xc3", b"\xa9 -all"
+    answers = {**dns_answers(), "TXT example.com": txt_reply("example.com", head, tail)}
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.mail_posture_v1(answers, "example.com", [], red)
+    posture = out["facts"][0]
+    assert posture["unanswered"] == posture["unparseable"] == []
+    spf = posture["spf"]
+    assert spf["present"] is True and spf["all"] == "-"
+    assert spf["unparseable_terms"] == 0
+    ranges = [f["value"] for f in out["facts"] if f["kind"] == "address_range"]
+    assert ranges == ["192.0.2.0/24"]
 
 
 # --- the fetcher (osint/fetch.py) ------------------------------------------------------
@@ -1321,6 +1400,41 @@ def test_a_fetcher_line_with_invalid_utf8_is_refused():
         osint.envelopes(line.replace(b"%.example", b"%.ex\xffample"))
 
 
+def test_a_lone_surrogate_in_an_osint_reply_is_a_parse_error():
+    # json.loads turns the escape "\ud800" into a lone surrogate, which UTF-8 cannot encode: an email-shaped
+    # certificate name holding one raised UnicodeEncodeError out of Redactor.person, which is not a ParseError, and a
+    # fetcher line holding one was read with it in its question.
+    red = osint_parse.Redactor(KEY, "redact")
+    reply = b'[{"common_name": "aPLACE@example.com", "name_value": "www.example.com"}]'
+    clean = osint_parse.crtsh_json_v1(reply.replace(b"PLACE", b""), "example.com", red)
+    assert clean["facts"]
+    for body in (
+        reply,
+        b'[{"common_name": "www.example.com", "issuer_name": "C=US, O=PLACE"}]',
+        b'[{"PLACE": 1}]',
+    ):
+        lone = body.replace(b"PLACE", b"\\ud800")
+        with pytest.raises(parse.ParseError, match="the crt.sh reply is not JSON"):
+            osint_parse.crtsh_json_v1(lone, "example.com", red)
+    # The same reader holds every JSON source.
+    rdap = fixture("rdap_domain_example.json")
+    lone = rdap.replace(b"client delete prohibited", b"\\udfff", 1)
+    with pytest.raises(parse.ParseError, match="the RDAP reply is not JSON"):
+        osint_parse.rdap_json_v1(lone, "example.com", "domain", red)
+    # A whole surrogate pair is one character, and UTF-8 encodes it.
+    pair = reply.replace(b"PLACE", b"\\ud83d\\ude00")
+    osint_parse.crtsh_json_v1(pair, "example.com", red)
+    line = envelope("certificates for %.example.com", b"[]")
+    with pytest.raises(
+        parse.ParseError, match="the fetcher wrote a line that is not JSON"
+    ):
+        osint.envelopes(line.replace(b"%.example", b"%.ex\\ud800ample"))
+    with pytest.raises(
+        parse.ParseError, match="the fetcher wrote a line that is not JSON"
+    ):
+        osint.envelopes(line.replace(b'"method"', b'"\\udc00"'))
+
+
 @pytest.mark.parametrize(("tool", "question", "body", "parser"), [
     ("crtsh", "certificates for %.example.com", "crtsh_example.json", "crtsh_json_v1"),
     ("rdap", "domain example.com", "rdap_domain_example.json", "rdap_json_v1"),
@@ -1342,6 +1456,49 @@ def test_parser_refusal_writes_no_record(signed, box):
     box.outputs = [envelope("certificates for %.example.com", b'{"not": "a list"}')]
     result = go(box, call(), verified(signed))
     assert result.status == "failed" and "parser refused" in result.reasons[0] and entries(osint.FACTS) == []
+
+
+def test_an_undeclared_fact_field_fails_the_lookup_as_a_harness_failure(
+    signed, box, monkeypatch
+):
+    # A parser that returns a fact its declaration does not allow is a fault in Knight, never the subject's doing:
+    # the lookup fails infra_fatal, which the injection pause never counts, with a fixed reason and no record.
+    allow_every_call(monkeypatch)
+    real = parsers.REGISTRY["crtsh_json_v1"]
+    planted = "planted.example.com"
+
+    def extra_key(*args, **kwargs):
+        parsed = real.function(*args, **kwargs)
+        parsed["facts"][0][planted] = "x"
+        return parsed
+
+    wrong = dataclasses.replace(real, function=extra_key)
+    monkeypatch.setitem(parsers.REGISTRY, "crtsh_json_v1", wrong)
+    reply = fixture("crtsh_example.json")
+    box.outputs = [envelope("certificates for %.example.com", reply)]
+    result = go(box, call(), verified(signed))
+    assert result.status == "failed" and result.failure_class == failure.INFRA_FATAL
+    assert failure.INFRA_FATAL not in failure.COUNTED
+    assert result.record is None and result.facts == 0 and entries(osint.FACTS) == []
+    folder = records.osint_dir("lab-001") / "records"
+    assert not folder.exists() or not any(folder.iterdir())
+    # The reason is fixed text: nothing the parser wrote, so nothing from the reply, reaches the result or the chain.
+    assert result.reasons == [osint.FACTS_REFUSED]
+    assert planted not in osint.FACTS_REFUSED and planted not in chain_text()
+
+
+def test_a_parse_error_from_an_osint_reply_keeps_its_class_and_text(
+    signed, box, monkeypatch
+):
+    # The field check sits beside the parse, and a reply the parser refuses keeps the branch it had: no class of
+    # Knight's making, the parser's own reason, and no record.
+    allow_every_call(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", b'{"not": "a list"}')]
+    result = go(box, call(), verified(signed))
+    assert result.status == "failed" and result.failure_class is None
+    said = "parser refused the reply: the crt.sh reply is not a JSON array"
+    assert result.reasons == [said]
+    assert result.record is None and entries(osint.FACTS) == []
 
 
 @needs_opa
@@ -1584,7 +1741,7 @@ def test_repo_check_refuses_a_malformed_osint_source():
     sys.path.insert(0, str(ROOT / "scripts"))
     import check_repo
 
-    good = {"lanes": ["osint"], "class": "recon", "osint": {"subject_kinds": ["domain"], "endpoints": ["crt.sh"], "offline": False, "egress_port": 443, "rate": {"requests": 1, "per_seconds": 1}, "sees": "the domain"}}
+    good = {"lanes": ["osint"], "class": "recon", "osint": {"subject_kinds": ["domain"], "endpoints": ["crt.sh"], "offline": False, "egress_port": 443, "rate": {"requests": 1, "per_seconds": 1}, "sees": "the domain", "parser": "crtsh_json_v1"}}
     errors: list[str] = []
     check_repo.check_osint_source(errors, "ok", good)
     assert errors == []
@@ -1600,6 +1757,10 @@ def test_repo_check_refuses_a_malformed_osint_source():
         {"osint": {k: v for k, v in good["osint"].items() if k != "sees"}},
         {"osint": {**good["osint"], "egress_port": 8443}},
         {"osint": {**good["osint"], "offline": True, "endpoints": []}},
+        # The parser that reads the source's replies is named, as a parser name.
+        {"osint": {k: v for k, v in good["osint"].items() if k != "parser"}},
+        {"osint": {**good["osint"], "parser": 3}},
+        {"osint": {**good["osint"], "parser": "CRTSH"}},
     ):
         errors = []
         check_repo.check_osint_source(errors, "bad", {**good, **change})
@@ -1641,7 +1802,7 @@ def test_an_osint_source_is_reached_on_443():
         errors = []
         check_repo.check_osint_source(errors, name, missing)
         assert any("egress_port" in e for e in errors), errors
-    offline = {"lanes": ["osint"], "class": "recon", "osint": {"subject_kinds": ["ip_range"], "endpoints": [], "offline": True, "rate": {"requests": 1, "per_seconds": 1}, "sees": "nothing; it reads a bundled file"}}
+    offline = {"lanes": ["osint"], "class": "recon", "osint": {"subject_kinds": ["ip_range"], "endpoints": [], "offline": True, "rate": {"requests": 1, "per_seconds": 1}, "sees": "nothing; it reads a bundled file", "parser": "rdap_json_v1"}}
     errors = []
     check_repo.check_osint_source(errors, "ranges", offline)
     assert errors == [], errors
@@ -4420,3 +4581,406 @@ def test_osint_queries_says_which_of_three_things_a_brokered_query_holds():
     assert cli._broker_line({"key_id": key_id, "sent": False}) == f"key {key_id}: no broker report, as this query was written before its broker reported"
     assert cli._broker_line({"key_id": key_id, "broker_requests": 0, "broker_refused": {}}) == f"key {key_id}: the broker forwarded 0 requests and refused none"
     assert cli._broker_line({"key_id": key_id, "broker_requests": 2, "broker_refused": {"target": 1}}) == f"key {key_id}: the broker forwarded 2 requests and refused target 1"
+
+
+# --- The catalog names the parser that reads each source's replies --------------
+# Each test below failed before its fix: osint.parser_name picked the parser by the tool's name, and any source it did
+# not know was read by rdap_json_v1.
+
+
+def answered_with(question: str, body: str) -> list[dict]:
+    return [{"question": question, "status": 200, "body": fixture(body)}]
+
+
+def test_every_osint_source_names_a_registered_osint_parser():
+    from knight import parsers, tools
+
+    catalog = tools.catalog()
+    sources = [name for name, t in catalog.items() if t.get("lanes") == ["osint"]]
+    assert {"crtsh", "rdap", "mail_posture", "censys", "shodan"} <= set(sources)
+    for tool in sources:
+        name = osint.source(tool)["parser"]
+        assert parsers.REGISTRY[name].kind == "osint", tool
+        assert osint.parser_name(tool) == name, tool
+        assert profile.load("osint", tool).data["parser"] == name, tool
+
+
+def test_a_source_with_no_parser_in_the_catalog_is_refused_and_not_read_as_rdap(
+    monkeypatch,
+):
+    # A lookup is refused on this before anything is sent:
+    # test_a_source_the_catalog_names_no_usable_parser_for_is_refused_before_anything_is_sent.
+    bare = {k: v for k, v in osint.source("rdap").items() if k != "parser"}
+    refused = "the catalog names no registered osint parser for 'newsrc'"
+    for name in (None, "nmap_xml_v1", "rdap_json_vq", ["rdap_json_v1"]):
+        src = bare if name is None else {**bare, "parser": name}
+        monkeypatch.setattr(osint, "source", lambda tool, src=src: src)
+        with pytest.raises(osint.OsintError, match=refused):
+            osint.parser_name("newsrc")
+
+
+def test_a_reply_is_read_by_the_parser_the_catalog_names(monkeypatch):
+    real = osint.source
+
+    def source(tool):
+        return (
+            {**real(tool), "parser": "crtsh_json_v1"} if tool == "rdap" else real(tool)
+        )
+
+    monkeypatch.setattr(osint, "source", source)
+    # The profile names the same parser, as parser_name requires of the two.
+    data = dict(profile.load("osint", "rdap").data, parser="crtsh_json_v1")
+    real_load = profile.load
+    monkeypatch.setattr(
+        profile,
+        "load",
+        lambda lane, tool, root=None, catalog_profile=None: (
+            profile.Profile(data)
+            if (lane, tool) == ("osint", "rdap")
+            else real_load(lane, tool, root, catalog_profile)
+        ),
+    )
+    envs = answered_with("domain example.com", "crtsh_example.json")
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint._facts(
+        osint.parser_name("rdap"), envs, "example.com", "domain", [], red
+    )
+    # Names from a crt.sh body, read by crtsh_json_v1 though the source is rdap.
+    assert {f["kind"] for f in out["facts"]} == {"name"}
+    assert out["counts"]["certificates"] == 5
+    assert osint.parser_name("rdap") == "crtsh_json_v1"
+
+
+def test_the_osint_entry_point_refuses_a_tool_or_unknown_parser_name():
+    from knight import parsers
+
+    red = osint_parse.Redactor(KEY, "redact")
+    body = {"certificates for %.example.com": fixture("crtsh_example.json")}
+    for name in ("nmap_xml_v1", "crtsh_json_vq"):
+        with pytest.raises(parse.ParseError, match=name):
+            parsers.facts(name, body, "example.com", "domain", [], red)
+    # With no reply body a source other than mail_posture has nothing to read, as before.
+    empty = parsers.facts("rdap_json_v1", {}, "example.com", "domain", [], red)
+    assert empty == {"facts": [], "counts": {}}
+    out = parsers.facts("crtsh_json_v1", body, "example.com", "domain", [], red)
+    assert out["counts"]["certificates"] == 5
+
+
+# --- More cases ------------------------------------------------------
+# Each test below failed before its fix.
+
+
+@pytest.mark.parametrize(
+    "parser",
+    [None, "nmap_xml_v1", "crtsh_json_vq"],
+    ids=["none", "tool", "unregistered"],
+)
+def test_a_source_the_catalog_names_no_usable_parser_for_is_refused_before_anything_is_sent(
+    signed, box, monkeypatch, parser
+):
+    # The parser name was read only after the fetch, so a source with no usable parser cleared the gate, sent every
+    # question and wrote its queries before the lookup raised OsintError out of the lane.
+    asked = []
+    monkeypatch.setattr(
+        gate,
+        "ask",
+        lambda call, scope, root=None: asked.append(call) or gate.Decision(True, []),
+    )
+    real = osint.source
+    bare = {k: v for k, v in real("crtsh").items() if k != "parser"}
+    changed = bare if parser is None else {**bare, "parser": parser}
+    monkeypatch.setattr(
+        osint, "source", lambda tool: changed if tool == "crtsh" else real(tool)
+    )
+    box.outputs = [
+        envelope("certificates for %.example.com", fixture("crtsh_example.json"))
+    ]
+    result = go(box, call(), verified(signed))
+    assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL
+    assert result.reasons == [
+        "the catalog names no registered osint parser for 'crtsh'"
+    ]
+    assert (
+        asked == []
+        and box.cmds == []
+        and box.guards == []
+        and "resolved" not in box.__dict__
+    )
+    (q,) = entries(osint.QUERY)
+    assert q["status"] == "refused" and q["failure_class"] == failure.INFRA_FATAL
+    assert entries(osint.FACTS) == []
+
+
+def test_a_lookup_reads_the_catalog_for_its_parser_once(signed, box, monkeypatch):
+    # The parser name was read from the catalog three times after the fetch: for the parse, the field check and the
+    # record, so a catalog that changed during the lookup could seal a record naming a parser other than the one run.
+    # Here the catalog's crt.sh map names crtsh_json_v1 the first time its parser is read and rdap_json_v1 every time
+    # after, so any later read, through parser_name or the map itself, would change the record or what reads the reply.
+    # Failed before its fix: the test counted only calls to parser_name, so
+    # a lookup that read the map's parser a second time by another path still passed.
+    allow_every_call(monkeypatch)
+    reads = []
+
+    class Changing(dict):
+        def _parser(self):
+            reads.append("parser")
+            return "crtsh_json_v1" if len(reads) == 1 else "rdap_json_v1"
+
+        def __getitem__(self, key):
+            return self._parser() if key == "parser" else super().__getitem__(key)
+
+        def get(self, key, default=None):
+            return self._parser() if key == "parser" else super().get(key, default)
+
+    real = osint.source
+    monkeypatch.setattr(
+        osint,
+        "source",
+        lambda tool: Changing(real(tool)) if tool == "crtsh" else real(tool),
+    )
+    box.outputs = [
+        envelope("certificates for %.example.com", fixture("crtsh_example.json"))
+    ]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done", result.reasons
+    record = sealed.body(result.record)
+    assert record["parser"] == "crtsh_json_v1"
+    assert record["facts"] and {f["kind"] for f in record["facts"]} == {"name"}
+    assert reads == ["parser"]
+
+
+def test_a_catalog_parser_the_profile_does_not_name_is_refused(
+    signed, box, monkeypatch
+):
+    # The profile's parser is the one bound into exec_sha256, and only check_repo held the catalog's equal to it, so a
+    # catalog edited in an installed tree had a reply read by a parser the bound profile does not name.
+    real = osint.source
+
+    def source(tool):
+        return (
+            {**real(tool), "parser": "crtsh_json_v1"} if tool == "rdap" else real(tool)
+        )
+
+    monkeypatch.setattr(osint, "source", source)
+    said = "the catalog names osint parser 'crtsh_json_v1' for 'rdap', and its profile names 'rdap_json_v1'"
+    with pytest.raises(osint.OsintError, match=said):
+        osint.parser_name("rdap")
+    allow_every_call(monkeypatch)
+    result = go(box, call(tool="rdap"), verified(signed))
+    assert result.status == "refused" and result.failure_class == failure.INFRA_FATAL
+    assert result.reasons == [said] and box.cmds == [] and entries(osint.FACTS) == []
+    # A profile that cannot be read names no parser, so the lookup is refused too.
+    monkeypatch.setattr(osint, "source", real)
+
+    def unreadable(lane, tool, root=None, catalog_profile=None):
+        raise profile.ProfileError("no usable profile for osint/rdap")
+
+    monkeypatch.setattr(profile, "load", unreadable)
+    with pytest.raises(osint.OsintError, match="no usable profile for osint/rdap"):
+        osint.parser_name("rdap")
+
+
+def test_a_fetcher_line_that_is_not_json_keeps_the_words_it_had():
+    # parse.loads gave the refusal new words, which _record copies into the osint_query entry.
+    with pytest.raises(parse.ParseError) as exc:
+        osint.envelopes(b"not json\n")
+    assert str(exc.value) == "the fetcher wrote a line that is not JSON"
+
+
+# Failed before its fix: ipaddress keeps everything after '%' as an IPv6 scope id, so the handle came back with its
+# control or override character, and check_facts refused it as FieldError, which the lane files infra_fatal, a fault
+# in Knight, for bytes the reply alone controls.
+@pytest.mark.parametrize(
+    "handle",
+    ["2001:db8::%\x1b[31m - 2001:db8::ffff", "2001:db8::%\u202e/112", "fe80::1%eth0"],
+)
+def test_a_network_handle_with_an_ipv6_scope_id_is_tokenized_and_passes_its_declaration(
+    handle,
+):
+    doc = {
+        "objectClassName": "ip network",
+        "startAddress": "198.51.100.0",
+        "endAddress": "198.51.100.255",
+        "handle": handle,
+    }
+    out, _, text = _rdap(doc, "ip_range", "198.51.100.0/24")
+    net = out["facts"][0]
+    assert net["handle"] is None and "%" not in text
+    assert [p["category"] for p in net["people"]] == ["network handle"]
+    parsers.check_facts("rdap_json_v1", out)
+
+
+# Each scope id below failed before its fix: ipaddress keeps what follows
+# '%' and str() writes it back, so a domain's own Sender Policy Framework (SPF) record, or a registry's cidr0 prefix, put a control or override
+# character into an address range fact. check_facts then refused the result as FieldError, which the lane files
+# infra_fatal, a fault in Knight, and a plain scope id such as eth0 was kept as a candidate range.
+SCOPE_IDS = ["\x07", "\x1b[31m", "‮", "eth0"]
+
+
+@pytest.mark.parametrize("scope_id", SCOPE_IDS)
+def test_an_spf_ip6_term_with_a_scope_id_is_counted_unparseable_and_passes_its_declaration(
+    scope_id,
+):
+    record = f"v=spf1 ip6:2001:db8::%{scope_id}/32 ip4:192.0.2.0/24 -all"
+    answers = {
+        **dns_answers(),
+        "TXT example.com": txt_reply("example.com", record.encode()),
+    }
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.mail_posture_v1(answers, "example.com", [], red)
+    spf = out["facts"][0]["spf"]
+    assert spf["all"] == "-" and spf["unparseable_terms"] == 1
+    ranges = [f["value"] for f in out["facts"] if f["kind"] == "address_range"]
+    assert ranges == ["192.0.2.0/24"] and "%" not in dumped(out)
+    parsers.check_facts("mail_posture_v1", out)
+
+
+@pytest.mark.parametrize("scope_id", SCOPE_IDS)
+def test_an_rdap_cidr0_prefix_with_a_scope_id_is_skipped_and_passes_its_declaration(
+    scope_id,
+):
+    doc = {
+        "objectClassName": "ip network",
+        "startAddress": "198.51.100.0",
+        "endAddress": "198.51.100.255",
+        "cidr0_cidrs": [
+            {"v4prefix": "198.51.100.0", "length": 24},
+            {"v6prefix": f"2001:db8::%{scope_id}", "length": 32},
+        ],
+    }
+    out, _, text = _rdap(doc, "ip_range", "198.51.100.0/24")
+    assert out["facts"][0]["blocks"] == ["198.51.100.0/24"]
+    ranges = [f["value"] for f in out["facts"] if f["kind"] == "address_range"]
+    assert ranges == ["198.51.100.0/24"] and "%" not in text
+    parsers.check_facts("rdap_json_v1", out)
+
+
+# Failed before its fix: 1e400 is a JSON number json.loads reads as an infinite
+# float, and int() of it raised OverflowError, which is no ParseError, so a registry's reply failed the lookup
+# infra_fatal, a class the injection pause never counts.
+def test_an_rdap_cidr0_length_too_large_for_a_number_is_skipped():
+    body = (
+        b'{"objectClassName": "ip network", "startAddress": "198.51.100.0", "endAddress": "198.51.100.255",'
+        b' "cidr0_cidrs": [{"v4prefix": "198.51.100.0", "length": 1e400}, {"v4prefix": "198.51.100.0", "length": 24}]}'
+    )
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.rdap_json_v1(body, "198.51.100.0/24", "ip_range", red)
+    assert out["facts"][0]["blocks"] == ["198.51.100.0/24"]
+    parsers.check_facts("rdap_json_v1", out)
+
+
+# Failed before its fix: json.loads read Infinity, which JSON does not have, as
+# a float, and int() of the length raised OverflowError. The reply is no JSON, so it is a ParseError.
+@pytest.mark.parametrize("constant", [b"Infinity", b"-Infinity", b"NaN"])
+def test_an_rdap_reply_holding_a_constant_json_does_not_have_is_a_parse_error(constant):
+    body = (
+        b'{"objectClassName": "ip network", "startAddress": "198.51.100.0", "endAddress": "198.51.100.255",'
+        b' "cidr0_cidrs": [{"v4prefix": "198.51.100.0", "length": %s}]}' % constant
+    )
+    red = osint_parse.Redactor(KEY, "redact")
+    with pytest.raises(parse.ParseError, match="is not JSON"):
+        osint_parse.rdap_json_v1(body, "198.51.100.0/24", "ip_range", red)
+
+
+# Each test below fails with `under` dropped anywhere on its path (parsers.facts, osint._facts, then _keep_facts): every
+# other caller left it at None, so a lookup that read only names under its own subject went unseen.
+LISTED_BODY = json.dumps(
+    [{"name_value": "www.example.com\nmail.example.net\nother.example.org"}]
+).encode()
+
+
+def test_the_osint_entry_point_keeps_names_under_any_listed_subject():
+    red = osint_parse.Redactor(KEY, "redact")
+    out = parsers.facts(
+        "crtsh_json_v1",
+        {"q": LISTED_BODY},
+        "example.com",
+        "domain",
+        [],
+        red,
+        ["example.com", "mail.example.net"],
+    )
+    assert [f["value"] for f in out["facts"]] == ["mail.example.net", "www.example.com"]
+
+
+def test_a_lookup_reads_names_under_any_listed_subject():
+    envs = [{"question": "q", "status": 200, "body": LISTED_BODY}]
+    red = osint_parse.Redactor(KEY, "redact")
+    under = ["example.com", "mail.example.net"]
+    out = osint._facts("crtsh_json_v1", envs, "example.com", "domain", [], red, under)
+    assert [f["value"] for f in out["facts"]] == ["mail.example.net", "www.example.com"]
+
+
+def test_a_crtsh_lookup_reads_names_under_every_subject_its_scope_lists(
+    signed, box, monkeypatch
+):
+    # Fails with _keep_facts passing no listed names: the lookup then reads only names under its own subject.
+    allow_every_call(monkeypatch)
+    doc = verified(signed)
+    doc["osint"]["subjects"]["hostnames"] = ["mail.example.net"]
+    box.outputs = [envelope("certificates for %.example.com", LISTED_BODY)]
+    result = go(box, call(), doc)
+    assert result.status == "done", result.reasons
+    kept = [f["value"] for f in sealed.body(result.record)["facts"]]
+    assert kept == ["mail.example.net", "www.example.com"]
+
+
+# The three tests below each kill a mutant that survived the mutation run on this branch: each fails when its
+# strict flag is flipped or its cap is deleted.
+def test_an_rdap_cidr0_prefix_with_host_bits_set_is_refused():
+    # Fails with cidr0's ip_network strict=False: 198.51.100.130/25 is read as 198.51.100.128/25 and kept.
+    doc = {
+        "objectClassName": "ip network",
+        "startAddress": "198.51.100.0",
+        "endAddress": "198.51.100.127",
+        "cidr0_cidrs": [{"v4prefix": "198.51.100.130", "length": 25}],
+    }
+    out, _, _ = _rdap(doc, "ip_range", "198.51.100.0/25")
+    assert out["facts"][0]["blocks"] == ["198.51.100.0/25"]
+    parsers.check_facts("rdap_json_v1", out)
+
+
+@pytest.mark.parametrize(
+    ("term", "kept"),
+    [("ip4:192.0.2.7/24", "192.0.2.0/24"), ("ip6:2001:db8::1/32", "2001:db8::/32")],
+)
+def test_an_spf_range_with_host_bits_set_is_still_kept(term, kept):
+    # Fails with the SPF ip4 and ip6 ip_network strict=True: the term is counted unparseable and no range is kept.
+    answers = {
+        **dns_answers(),
+        "TXT example.com": txt_reply("example.com", f"v=spf1 {term} -all".encode()),
+    }
+    out = osint_parse.mail_posture_v1(
+        answers, "example.com", [], osint_parse.Redactor(KEY, "redact")
+    )
+    assert out["facts"][0]["spf"]["unparseable_terms"] == 0
+    assert [f["value"] for f in out["facts"] if f["kind"] == "address_range"] == [kept]
+    parsers.check_facts("mail_posture_v1", out)
+
+
+def test_a_dns_reply_keeps_at_most_max_items_records():
+    # Fails with the cap on a reply's records deleted: every one of the MX records is kept.
+    import dns.message
+    import dns.rdataclass
+    import dns.rdatatype
+    import dns.rdtypes.ANY.MX
+    import dns.rrset
+
+    q = dns.message.make_query("example.com", "MX")
+    q.id = 0
+    r = dns.message.make_response(q)
+    rds = [
+        dns.rdtypes.ANY.MX.MX(
+            dns.rdataclass.IN,
+            dns.rdatatype.MX,
+            10,
+            dns.name.from_text(f"mx{i}.example.com."),
+        )
+        for i in range(parse.MAX_ITEMS + 5)
+    ]
+    r.answer.append(dns.rrset.from_rdata_list("example.com.", 300, rds))
+    answers = {**dns_answers(), "MX example.com": r.to_wire()}
+    out = osint_parse.mail_posture_v1(
+        answers, "example.com", [], osint_parse.Redactor(KEY, "redact")
+    )
+    assert len(out["facts"][0]["mx"]) == parse.MAX_ITEMS

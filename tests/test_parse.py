@@ -559,3 +559,106 @@ def test_replay_v1_keeps_listed_header_values_only():
         with pytest.raises(parse.ParseError):
             parse.parse("replay_v1", data)
             pytest.fail(why)
+
+
+# --- lone surrogates and digits that are not ASCII ----------------------------------------
+# A JSON escape such as "\ud800" names half of a surrogate pair. json.loads turns it into a lone surrogate, a code point
+# UTF-8 cannot encode, so a parser that kept it would hand the run record text no writer can encode, and one that
+# encoded it (quote in the ZAP location) raised UnicodeEncodeError, which is not a ParseError and so was filed as
+# Knight's own fault, never counted toward the injection pause.
+
+LONE = "\\ud800"  # the six characters of the escape, as a target writes them into its output
+PAIR = "\\ud83d\\ude00"  # a whole pair: one character outside the Basic Multilingual Plane, which UTF-8 encodes
+
+
+def lone_surrogate_documents(escape: str) -> dict[str, tuple[str, bytes]]:
+    """For each JSON parser, a document holding `escape` in a field it keeps, in one it never reads, and in a key."""
+    zap = '{"@programName": "ZAP", "@version": "%s", "site": [{"alerts": [{"pluginid": "10021", "alert": "a", "riskcode": "1", "confidence": "2", "instances": [{"uri": "http://192.0.2.10/%s", "method": "GET"}]}]}]}'
+    return {
+        "crawl, a kept field": (
+            "scrapling_crawl_v1",
+            crawl_lines({"path": "/a", "title": "PLACE"}),
+        ),
+        "crawl, an unread field": (
+            "scrapling_crawl_v1",
+            crawl_lines({"path": "/a", "note": "PLACE"}),
+        ),
+        "crawl, a key": ("scrapling_crawl_v1", crawl_lines({"path": "/a", "PLACE": 1})),
+        "naabu, a kept field": (
+            "naabu_json_v1",
+            naabu('{"ip":"192.0.2.10PLACE","port":22}'),
+        ),
+        "naabu, an unread field": (
+            "naabu_json_v1",
+            naabu('{"host":"PLACE","ip":"192.0.2.10","port":22}'),
+        ),
+        "naabu, a key": (
+            "naabu_json_v1",
+            naabu('{"PLACE":1,"ip":"192.0.2.10","port":22}'),
+        ),
+        "ZAP, a kept field": ("zap_json_v1", (zap % ("2.15.0", "PLACE")).encode()),
+        "ZAP, an unread field": ("zap_json_v1", (zap % ("PLACE", "a")).encode()),
+        "replay, a kept field": ("replay_v1", replay_lines({"error": "PLACE"})),
+        "replay, an unread field": ("replay_v1", replay_lines({"note": "PLACE"})),
+    }
+
+
+@pytest.mark.parametrize("case", list(lone_surrogate_documents(LONE)))
+def test_a_lone_surrogate_escape_is_a_parse_error_in_every_json_parser(case):
+    name, doc = lone_surrogate_documents(LONE)[case]
+    # The document without the escape parses, so the refusal comes from the escape alone.
+    parse.parse(name, doc.replace(b"PLACE", b"x"))
+    # The ZAP parser says "is not UTF-8 JSON", the words its refusal has always had.
+    with pytest.raises(
+        parse.ParseError,
+        match="is not (UTF-8 )?JSON: a string in it holds a lone surrogate",
+    ):
+        parse.parse(name, doc.replace(b"PLACE", LONE.encode()))
+    # A whole surrogate pair is one character UTF-8 encodes, so it is no reason to refuse.
+    parse.parse(name, doc.replace(b"PLACE", PAIR.encode()))
+
+
+@pytest.mark.parametrize(
+    "digit",
+    [
+        "\N{SUPERSCRIPT TWO}",
+        "\N{ARABIC-INDIC DIGIT THREE}",
+        "\N{FULLWIDTH DIGIT EIGHT}0",
+    ],
+)
+def test_an_nmap_port_with_a_non_ascii_digit_is_a_parse_error(digit):
+    # str.isdigit is true for each, and int() raised ValueError on the first and read the others as a port number.
+    port = f'<port protocol="tcp" portid="{digit}"><state state="open" reason="syn-ack"/></port>'
+    with pytest.raises(parse.ParseError, match="valid port"):
+        parse.parse("nmap_xml_v1", nmap(port))
+    # A confidence nmap never writes that way is no number either.
+    conf = f'<port protocol="tcp" portid="22"><state state="open"/><service name="ssh" method="probed" conf="{digit}"/></port>'
+    assert parse.parse("nmap_xml_v1", nmap(conf))[0]["conf"] is None
+
+
+# Failed before its fix: parse.loads gave the ZAP refusal a second clause that said the same thing.
+def test_a_zap_report_that_is_not_json_keeps_the_words_it_had():
+    with pytest.raises(parse.ParseError) as exc:
+        parse.zap_json_v1(b"{")
+    assert str(exc.value) == "ZAP report is not UTF-8 JSON"
+    lone = b'{"@programName": "ZAP", "site": [], "x": "\\ud800"}'
+    with pytest.raises(parse.ParseError) as exc:
+        parse.zap_json_v1(lone)
+    said = "ZAP report is not UTF-8 JSON: a string in it holds a lone surrogate"
+    assert str(exc.value) == said
+
+
+# Failed before its fix: json.loads reads NaN, Infinity and -Infinity, which
+# JSON does not have, as floats, so a number a parser converted with int() raised OverflowError or ValueError where a
+# ParseError belongs.
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_a_constant_json_does_not_have_is_a_parse_error(constant):
+    with pytest.raises(parse.ParseError) as exc:
+        parse.loads('{"a": %s}' % constant, "naabu output line 1")
+    assert str(exc.value) == "naabu output line 1 is not JSON"
+    with pytest.raises(parse.ParseError):
+        parse.parse(
+            "naabu_json_v1", naabu('{"ip":"192.0.2.10","port":22,"x":%s}' % constant)
+        )
+    # The number 1e400 is JSON; it reads as an infinite float, and a parser that converts it must catch the overflow.
+    assert parse.loads('{"a": 1e400}', "x")["a"] == float("inf")

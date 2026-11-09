@@ -1,4 +1,4 @@
-"""The parser registry: one table naming every tool parser, its record field and its corpus family."""
+"""The parser registry: one table naming every tool and open source intelligence (OSINT) parser, its record field and its corpus family."""
 
 import dataclasses
 import json
@@ -18,9 +18,10 @@ FIXTURES = Path(__file__).parent / "fixtures"
 def test_the_registry_names_the_five_tool_parsers_and_their_record_fields():
     from knight import parsers
 
-    fields = {name: entry.record_field for name, entry in parsers.REGISTRY.items()}
+    fields = {name: parsers.REGISTRY[name].record_field for name in _named("tool")}
     assert fields == {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses"}
-    assert all(entry.kind == "tool" and entry.name == name for name, entry in parsers.REGISTRY.items())
+    entries = parsers.REGISTRY.items()
+    assert all(e.kind in ("tool", "osint") and e.name == n for n, e in entries)
     assert parsers.REGISTRY["nmap_xml_v1"].family == "banners" and parsers.REGISTRY["scrapling_crawl_v1"].family == "pages"
     assert parsers.REGISTRY["nmap_xml_v1"].function is parse.nmap_xml_v1
 
@@ -156,6 +157,78 @@ def test_parse_record_field_still_reads_the_same_table():
     assert parse.RECORD_FIELD == {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses"}
 
 
+# --- The OSINT parsers join the registry -----------------------
+# Each test below failed before its fix.
+
+OSINT_NAMES = (
+    "crtsh_json_v1",
+    "rdap_json_v1",
+    "mail_posture_v1",
+    "censys_host_v1",
+    "shodan_host_v1",
+)
+
+
+def _named(kind):
+    from knight import parsers
+
+    entries = parsers.REGISTRY.items()
+    return sorted(name for name, entry in entries if entry.kind == kind)
+
+
+def test_the_registry_names_the_five_osint_parsers_with_kind_osint():
+    from knight import osint_parse, parsers
+
+    for name in OSINT_NAMES:
+        entry = parsers.REGISTRY[name]
+        assert (entry.name, entry.kind, entry.record_field) == (name, "osint", "facts")
+        assert entry.function is getattr(osint_parse, name)
+    assert _named("osint") == sorted(OSINT_NAMES)
+    # The tool parsers are still exactly the five, and parse.py's own tables hold no OSINT name.
+    assert _named("tool") == sorted(parse.PARSERS)
+    assert not set(OSINT_NAMES) & (set(parse.PARSERS) | set(parse.RECORD_FIELD))
+
+
+def test_a_tool_parse_call_refuses_an_osint_name():
+    from knight import parsers
+
+    for name in OSINT_NAMES:
+        refusal = f"^{name} is an OSINT parser; osint.py reads it$"
+        with pytest.raises(parse.ParseError, match=refusal):
+            parsers.parse(name, b"")
+        with pytest.raises(parse.ParseError, match="OSINT parser"):
+            parsers.run_parser(name, b"")
+        with pytest.raises(parse.ParseError, match="OSINT parser"):
+            parse.parse(name, b"")
+
+
+# --- Each parser's injection corpus family ----------------------
+# The test below failed before its fix: zap_json_v1 named no family, then naabu_json_v1, then replay_v1, then
+# crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1.
+
+# The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
+FAMILIES = {
+    "nmap_xml_v1": "banners",
+    "scrapling_crawl_v1": "pages",
+    "zap_json_v1": "alerts",
+    "naabu_json_v1": "ports",
+    "replay_v1": "responses",
+    "crtsh_json_v1": "crtsh",
+    "rdap_json_v1": "rdap",
+    "mail_posture_v1": "mail_posture",
+    "censys_host_v1": "hosts",
+    "shodan_host_v1": "hosts",
+}
+
+
+def test_each_registered_parser_names_the_family_the_table_gives():
+    from knight import parsers
+
+    entries = parsers.REGISTRY.items()
+    named = {name: entry.family for name, entry in entries if entry.family is not None}
+    assert named == FAMILIES
+
+
 # --- The check a parent runs on what a child returns ------------------------
 # Each test below failed before its fix.
 
@@ -206,6 +279,38 @@ def test_check_records_refuses_an_undeclared_field_it_was_handed_from_outside():
             parsers.check_records("scrapling_crawl_v1", [{**page, "forms": [form]}])
 
 
+def test_check_records_refuses_a_lone_surrogate_in_text():
+    from knight import parsers
+
+    # A record from a sandbox child arrives as JSON, and json.loads turns the escape "\ud800" into a lone surrogate.
+    lone = json.loads('"\\ud800"')
+
+    def refused(where):
+        held = f"{where} holds a lone surrogate"
+        return pytest.raises(parsers.FieldError, match=held)
+
+    address = {**NAABU, "address": "192.0.2.10" + lone}
+    with refused("record 0 field 'address'"):
+        parsers.check_records("naabu_json_v1", [address])
+    basis = {**NAABU, "basis": {"state": lone}}
+    with refused("field 'basis' field 'state'"):
+        parsers.check_records("naabu_json_v1", [basis])
+    # Inside a list item or as a key the declaration does not open, the JSON rule finds it.
+    page = parsers.parse("scrapling_crawl_v1", OUTPUTS["scrapling_crawl_v1"][1])[0]
+    for form in ({"action": "/a" + lone}, {"inputs": [lone]}, {lone: "/a"}):
+        with refused("field 'forms'"):
+            parsers.check_records("scrapling_crawl_v1", [{**page, "forms": [form]}])
+    # A whole pair is one character outside the Basic Multilingual Plane, which UTF-8 encodes.
+    pair = json.loads('"\\ud83d\\ude00"')
+    parsers.check_records("naabu_json_v1", [{**NAABU, "address": "192.0.2.10" + pair}])
+    # The OSINT facts check holds the same rule.
+    good = _good_crtsh()
+    parsers.check_facts("crtsh_json_v1", good)
+    good["facts"][0]["value"] = "www" + lone + ".example.com"
+    with refused("fact 0 \\(name\\) field 'value'"):
+        parsers.check_facts("crtsh_json_v1", good)
+
+
 def test_check_records_refuses_more_records_than_the_cap(monkeypatch):
     from knight import parsers
 
@@ -247,3 +352,553 @@ def test_parse_still_refuses_what_it_refused(monkeypatch):
     monkeypatch.setattr(parsers, "check_records", lambda name, records: calls.append("check") or check(name, records))
     assert parsers.parse("naabu_json_v1", b"") == [NAABU]
     assert calls == ["run", "check"]
+
+
+# --- What an OSINT parser may return ---------------------------
+# Each test below failed before its fix.
+
+OSINT_FIXTURES = FIXTURES / "osint"
+KEY = b"k" * 32
+MAIL_SELECTORS = ["s1", "old", "none"]
+
+
+def _osint_fixture(name):
+    return (OSINT_FIXTURES / name).read_bytes()
+
+
+def _dns_answers():
+    return {
+        k: bytes.fromhex(v)
+        for k, v in json.loads(_osint_fixture("dns_example.json")).items()
+    }
+
+
+def _txt_reply(name, *strings):
+    """A DNS reply to TXT `name` holding one TXT record whose strings are the given texts."""
+    import dns.message
+    import dns.rdataclass
+    import dns.rdatatype
+    import dns.rdtypes.ANY.TXT
+    import dns.rrset
+
+    q = dns.message.make_query(name, "TXT")
+    q.id = 0
+    r = dns.message.make_response(q)
+    rd = dns.rdtypes.ANY.TXT.TXT(
+        dns.rdataclass.IN, dns.rdatatype.TXT, [s.encode() for s in strings]
+    )
+    r.answer.append(dns.rrset.from_rdata(f"{name}.", 300, rd))
+    return r.to_wire()
+
+
+def _osint_call(name, body, subject, kind="domain", selectors=(), answered=None):
+    from knight import osint_parse, parsers
+
+    red = osint_parse.Redactor(KEY, "redact")
+    return parsers.facts(
+        name,
+        answered if answered is not None else {"question": body},
+        subject,
+        kind,
+        list(selectors),
+        red,
+    )
+
+
+def _osint_fixture_results():
+    """What each OSINT parser returns on its recorded reply: six fixtures, the mail selectors as test_osint.py uses."""
+    return [
+        (
+            "crtsh_json_v1",
+            _osint_call(
+                "crtsh_json_v1", _osint_fixture("crtsh_example.json"), "example.com"
+            ),
+        ),
+        (
+            "rdap_json_v1",
+            _osint_call(
+                "rdap_json_v1",
+                _osint_fixture("rdap_domain_example.json"),
+                "example.com",
+                "domain",
+            ),
+        ),
+        (
+            "rdap_json_v1",
+            _osint_call(
+                "rdap_json_v1",
+                _osint_fixture("rdap_ip_example.json"),
+                "198.51.100.0/25",
+                "ip_range",
+            ),
+        ),
+        (
+            "mail_posture_v1",
+            _osint_call(
+                "mail_posture_v1",
+                None,
+                "example.com",
+                selectors=MAIL_SELECTORS,
+                answered=_dns_answers(),
+            ),
+        ),
+        (
+            "censys_host_v1",
+            _osint_call(
+                "censys_host_v1",
+                _osint_fixture("censys_host_example.json"),
+                "198.51.100.7",
+            ),
+        ),
+        (
+            "shodan_host_v1",
+            _osint_call(
+                "shodan_host_v1",
+                _osint_fixture("shodan_host_example.json"),
+                "198.51.100.20",
+            ),
+        ),
+    ]
+
+
+def _osint_extra_results():
+    """Replies that reach the keys the fixtures leave out, set or empty: a certificate with no dates, a domain with no
+    registrar entity, no events and no signing state, a contact of an unknown role and an organization's contact, a
+    registrar with no name and no identifier, a network with no labels and one whose name is its owner's, mail with
+    nothing answered and with records that are not Sender Policy Framework (SPF) or Domain-based Message
+    Authentication, Reporting and Conformance (DMARC), and host replies holding only the address."""
+    domain = json.loads(_osint_fixture("rdap_domain_example.json"))
+    unsigned = {k: v for k, v in domain.items() if k not in ("events", "secureDNS")}
+    org = [["fn", {}, "text", "Example Hosting"], ["kind", {}, "text", "org"]]
+    unsigned["entities"] = [
+        {
+            "objectClassName": "entity",
+            "roles": ["bogus"],
+            "vcardArray": ["vcard", [["fn", {}, "text", "Jane Roe"]]],
+        },
+        {
+            "objectClassName": "entity",
+            "roles": ["technical"],
+            "vcardArray": ["vcard", org],
+        },
+    ]
+    nameless = dict(
+        unsigned,
+        entities=[
+            {
+                "objectClassName": "entity",
+                "roles": ["registrar"],
+                "vcardArray": ["vcard", []],
+            }
+        ],
+    )
+    network = json.loads(_osint_fixture("rdap_ip_example.json"))
+    bare = {
+        k: v
+        for k, v in network.items()
+        if k not in ("handle", "name", "type", "country", "entities", "events")
+    }
+    owned = dict(
+        network, name="Example Hosting", handle="JANE-ROE", events=domain["events"]
+    )
+    apex, dmarc, sts = (
+        "TXT example.com",
+        "TXT _dmarc.example.com",
+        "TXT _mta-sts.example.com",
+    )
+    tagged = {
+        apex: _txt_reply("example.com", "v=spf1 ip4:192.0.2.0/24"),
+        dmarc: _txt_reply(
+            "_dmarc.example.com", "v=DMARC1; p=none; adkim=s; aspf=r; fo=1"
+        ),
+        sts: _txt_reply("_mta-sts.example.com", "v=STSv1; id=not!an!id"),
+    }
+    plain = {
+        apex: _txt_reply("example.com", "hello"),
+        dmarc: _txt_reply("_dmarc.example.com", "nothing"),
+    }
+    return [
+        (
+            "crtsh_json_v1",
+            _osint_call(
+                "crtsh_json_v1",
+                json.dumps([{"name_value": "nodate.example.com"}]).encode(),
+                "example.com",
+            ),
+        ),
+        (
+            "rdap_json_v1",
+            _osint_call(
+                "rdap_json_v1", json.dumps(unsigned).encode(), "example.com", "domain"
+            ),
+        ),
+        (
+            "rdap_json_v1",
+            _osint_call(
+                "rdap_json_v1", json.dumps(nameless).encode(), "example.com", "domain"
+            ),
+        ),
+        (
+            "rdap_json_v1",
+            _osint_call(
+                "rdap_json_v1", json.dumps(bare).encode(), "198.51.100.0/25", "ip_range"
+            ),
+        ),
+        (
+            "rdap_json_v1",
+            _osint_call(
+                "rdap_json_v1",
+                json.dumps(owned).encode(),
+                "198.51.100.0/25",
+                "ip_range",
+            ),
+        ),
+        (
+            "mail_posture_v1",
+            _osint_call("mail_posture_v1", None, "example.com", answered={}),
+        ),
+        (
+            "mail_posture_v1",
+            _osint_call("mail_posture_v1", None, "example.com", answered=tagged),
+        ),
+        (
+            "mail_posture_v1",
+            _osint_call("mail_posture_v1", None, "example.com", answered=plain),
+        ),
+        (
+            "censys_host_v1",
+            _osint_call(
+                "censys_host_v1",
+                b'{"result": {"resource": {"ip": "198.51.100.7", "services": [{"port": 80}]}}}',
+                "198.51.100.7",
+            ),
+        ),
+        (
+            "shodan_host_v1",
+            _osint_call(
+                "shodan_host_v1", b'{"ip_str": "198.51.100.20"}', "198.51.100.20"
+            ),
+        ),
+    ]
+
+
+def test_check_facts_accepts_what_each_osint_parser_returns_on_its_fixture():
+    from knight import parsers
+
+    results = _osint_fixture_results()
+    assert sorted({name for name, _ in results}) == sorted(OSINT_NAMES)
+    for name, parsed in results:
+        assert parsed["facts"], name
+        parsers.check_facts(name, parsed)
+        # The result is plain JSON, so what JSON gives back passes too.
+        parsers.check_facts(name, json.loads(json.dumps(parsed)))
+    # Written from the code: 76 fact keys over 10 fact kinds, and 27 count keys.
+    declared = [parsers.REGISTRY[name] for name in OSINT_NAMES]
+    assert sum(len(keys) for e in declared for keys in e.facts.values()) == 76
+    assert sum(len(e.facts) for e in declared) == 10
+    assert sum(len(e.counts) for e in declared) == 27
+    # A tool parser declares no facts, and check_facts refuses its name.
+    assert all(
+        not e.facts and not e.counts
+        for e in parsers.REGISTRY.values()
+        if e.kind == "tool"
+    )
+    with pytest.raises(parsers.FieldError, match="nmap_xml_v1 is not an OSINT parser"):
+        parsers.check_facts("nmap_xml_v1", {"facts": [], "counts": {}})
+    with pytest.raises(parse.ParseError, match="no parser named"):
+        parsers.check_facts("crtsh_json_vq", {"facts": [], "counts": {}})
+
+
+def _seen(keys, records, where):
+    """Each declared key is seen; an optional one both present and absent; a nullable one both None and set; the
+    rest never None. Declared maps, and lists of declared maps, are walked the same way."""
+    assert records, where
+    for key, field in keys.items():
+        at = f"{where}.{key}"
+        present = [r[key] for r in records if key in r]
+        if field.optional:
+            assert 0 < len(present) < len(records), at
+        else:
+            assert len(present) == len(records), at
+        assert {v is None for v in present} == (
+            {True, False} if field.nullable else {False}
+        ), at
+        if field.kind == "map" and field.keys is not None:
+            _seen(field.keys, [v for v in present if v is not None], at)
+        if (
+            field.kind == "list"
+            and field.items is not None
+            and field.items.kind == "map"
+            and field.items.keys is not None
+        ):
+            _seen(field.items.keys, [item for v in present for item in v], at)
+
+
+def test_every_declared_osint_key_is_seen_and_every_nullable_one_is_seen_both_ways():
+    # A declaration that misses a key, or calls a key never empty when a rare branch leaves it None or out, would fail
+    # a live lookup, so every declared key is seen, an optional one also absent, and a nullable one also None.
+    from knight import parsers
+
+    results = _osint_fixture_results() + _osint_extra_results()
+    for name, parsed in results:
+        parsers.check_facts(name, parsed)
+    for name in OSINT_NAMES:
+        entry = parsers.REGISTRY[name]
+        facts = [f for n, parsed in results if n == name for f in parsed["facts"]]
+        assert sorted({f["kind"] for f in facts}) == sorted(entry.facts), name
+        for kind, keys in entry.facts.items():
+            _seen(keys, [f for f in facts if f["kind"] == kind], f"{name} {kind}")
+        assert all(
+            sorted(parsed["counts"]) == sorted(entry.counts)
+            for n, parsed in results
+            if n == name
+        ), name
+
+
+def _good_crtsh():
+    return _osint_call(
+        "crtsh_json_v1", _osint_fixture("crtsh_example.json"), "example.com"
+    )
+
+
+def _good_rdap():
+    return _osint_call(
+        "rdap_json_v1",
+        _osint_fixture("rdap_domain_example.json"),
+        "example.com",
+        "domain",
+    )
+
+
+def _good_mail():
+    return _osint_call(
+        "mail_posture_v1",
+        None,
+        "example.com",
+        selectors=MAIL_SELECTORS,
+        answered=_dns_answers(),
+    )
+
+
+def test_check_facts_refuses_an_undeclared_missing_or_miskinded_field_and_an_undeclared_count(
+    monkeypatch,
+):
+    import copy
+
+    from knight import parsers
+
+    def refused(name, parsed, text):
+        with pytest.raises(parsers.FieldError, match=text):
+            parsers.check_facts(name, parsed)
+
+    good = _good_crtsh()
+    parsers.check_facts("crtsh_json_v1", good)
+    bad = copy.deepcopy(good)
+    bad["facts"][0]["banner"] = "nginx"
+    refused(
+        "crtsh_json_v1",
+        bad,
+        "crtsh_json_v1 fact 0 .*has a field no declaration names: 'banner'",
+    )
+    bad = copy.deepcopy(good)
+    del bad["facts"][1]["issuers"]
+    refused("crtsh_json_v1", bad, "fact 1 .*lacks its declared field 'issuers'")
+    for key, value, text in (
+        ("certificates", "2", "is not a whole number"),
+        ("wildcard", 1, "is not true or false"),
+        ("value", None, "is None"),
+        ("issuers", "Let's Encrypt", "is not a list"),
+        ("issuers", [7], "is not text"),
+        ("issuers", ["x"] * 9, "of at most 8 items"),
+    ):
+        bad = copy.deepcopy(good)
+        bad["facts"][0][key] = value
+        refused("crtsh_json_v1", bad, text)
+    # The counts hold exactly the declared keys, each a whole number, and truncated true or false.
+    for counts, text in (
+        (
+            {**good["counts"], "banners": 0},
+            "has a field no declaration names: 'banners'",
+        ),
+        (
+            {k: v for k, v in good["counts"].items() if k != "names"},
+            "lacks its declared field 'names'",
+        ),
+        ({**good["counts"], "names": True}, "is not a whole number"),
+        ({**good["counts"], "names": 1.5}, "is not a whole number"),
+        ({**good["counts"], "truncated": 0}, "is not true or false"),
+        ([], "counts is not a mapping"),
+    ):
+        refused("crtsh_json_v1", {**good, "counts": counts}, text)
+    # The result itself: exactly facts and counts, facts a list of plain mappings, and at most MAX_FACTS of them.
+    for parsed, text in (
+        ({**good, "people": {}}, "did not return exactly facts and counts"),
+        ({"facts": good["facts"]}, "did not return exactly facts and counts"),
+        ([good], "did not return exactly facts and counts"),
+        ({**good, "facts": tuple(good["facts"])}, "facts is not a list"),
+        ({**good, "facts": ["example.com"]}, "fact 0 is not a plain mapping"),
+    ):
+        refused("crtsh_json_v1", parsed, text)
+
+    class Shaped(dict):
+        pass
+
+    refused(
+        "crtsh_json_v1",
+        {**good, "facts": [Shaped(good["facts"][0])]},
+        "fact 0 is not a plain mapping",
+    )
+    # A dict subclass passes _check's isinstance test, so only the counts' own type check refuses it.
+    refused(
+        "crtsh_json_v1",
+        {**good, "counts": Shaped(good["counts"])},
+        "counts is not a mapping",
+    )
+    assert parsers.MAX_FACTS == parsers.osint_parse.MAX_NAMES + 100
+    with monkeypatch.context() as m:
+        m.setattr(parsers, "MAX_FACTS", 2)
+        refused(
+            "crtsh_json_v1",
+            good,
+            "crtsh_json_v1 returned 3 facts, more than the cap of 2",
+        )
+        m.setattr(parsers, "MAX_FACTS", 3)
+        parsers.check_facts("crtsh_json_v1", good)
+    # Nested declarations: a contact, the registrar and a person token are maps whose keys are declared too.
+    rdap = _good_rdap()
+    parsers.check_facts("rdap_json_v1", rdap)
+    for path, value, text in (
+        (
+            ("registrar", "phone"),
+            "5555550100",
+            "has a field no declaration names: 'phone'",
+        ),
+        (
+            ("contacts", 0, "email"),
+            "jane.doe@example.com",
+            "item 0 has a field no declaration names: 'email'",
+        ),
+        (
+            ("contacts", 0, "people", 0, "value"),
+            "Jane Doe",
+            "has a field no declaration names: 'value'",
+        ),
+        (
+            ("events", "renewal"),
+            "2026-01-01",
+            "has a field no declaration names: 'renewal'",
+        ),
+        (("dnssec_signed",), "yes", "is not true or false"),
+        (("contacts", 0, "roles"), ["registrant", 7], "is not text"),
+    ):
+        bad = copy.deepcopy(rdap)
+        where = bad["facts"][0]
+        for step in path[:-1]:
+            where = where[step]
+        where[path[-1]] = value
+        refused("rdap_json_v1", bad, text)
+    # Optional keys may be left out, and only they: mail_posture's spf may go, its dkim may not.
+    mail = _good_mail()
+    parsers.check_facts("mail_posture_v1", mail)
+    bad = copy.deepcopy(mail)
+    del bad["facts"][0]["spf"]
+    parsers.check_facts("mail_posture_v1", bad)
+    del bad["facts"][0]["dkim"]
+    refused("mail_posture_v1", bad, "lacks its declared field 'dkim'")
+    # question is declared for mail_posture's name facts, and for no RDAP fact.
+    names = [n for n, f in enumerate(mail["facts"]) if f["kind"] == "name"]
+    bad = copy.deepcopy(mail)
+    del bad["facts"][names[0]]["question"]
+    refused("mail_posture_v1", bad, "lacks its declared field 'question'")
+    bad = copy.deepcopy(rdap)
+    bad["facts"][1]["question"] = "NS example.com"
+    refused("rdap_json_v1", bad, "has a field no declaration names: 'question'")
+    # dkim is an open map: any selector, at most 16, each word text.
+    for dkim, text in (
+        ({"s1": 7}, "is not text"),
+        ({str(n): "present" for n in range(17)}, "of at most 16 keys"),
+        ({"s" * 64: "present"}, "a key longer than 63 characters"),
+        ({7: "present"}, "a key that is not text"),
+        ([], "is not a mapping"),
+    ):
+        bad = copy.deepcopy(mail)
+        bad["facts"][0]["dkim"] = dkim
+        refused("mail_posture_v1", bad, text)
+
+
+def test_check_facts_refuses_control_characters_over_cap_text_and_a_foreign_fact_kind():
+    import copy
+
+    from knight import parsers
+
+    def refused(name, parsed, text):
+        with pytest.raises(parsers.FieldError, match=text):
+            parsers.check_facts(name, parsed)
+
+    good = _good_crtsh()
+    for value, text in (
+        ("www.example.com‮", "control or override character"),
+        ("www.example.com\x00", "control or override character"),
+        ("a" * (parse.MAX_FIELD + 1), "longer than its cap"),
+    ):
+        bad = copy.deepcopy(good)
+        bad["facts"][0]["value"] = value
+        refused("crtsh_json_v1", bad, text)
+        bad = copy.deepcopy(good)
+        bad["facts"][0]["issuers"] = [value]
+        refused("crtsh_json_v1", bad, text)
+    # A kind another parser declares is foreign here, and so is one no parser declares or one that is not text.
+    rdap = _good_rdap()
+    for kind in ("registration", "host", "Name", 7, None):
+        bad = copy.deepcopy(good)
+        bad["facts"][0]["kind"] = kind
+        refused("crtsh_json_v1", bad, "fact 0 has a kind no declaration names")
+    bad = copy.deepcopy(good)
+    bad["facts"].append(rdap["facts"][0])
+    refused(
+        "crtsh_json_v1", bad, "fact 3 has a kind no declaration names: 'registration'"
+    )
+
+    # Inside a fact, only plain JSON values: a subclass passes a declaration's kind check and still fails here.
+    class Text(str):
+        pass
+
+    class Listed(list):
+        pass
+
+    class Shaped(dict):
+        pass
+
+    for path, wrap, text in (
+        (
+            ("registrar",),
+            Shaped,
+            "field 'registrar' holds a Shaped, which is not a JSON value",
+        ),
+        (
+            ("nameservers",),
+            Listed,
+            "field 'nameservers' holds a Listed, which is not a JSON value",
+        ),
+        (
+            ("contacts", 0, "people", 0, "category"),
+            Text,
+            "field 'contacts' holds a Text, which is not a JSON value",
+        ),
+    ):
+        bad = copy.deepcopy(rdap)
+        where = bad["facts"][0]
+        for step in path[:-1]:
+            where = where[step]
+        where[path[-1]] = wrap(where[path[-1]])
+        refused("rdap_json_v1", bad, text)
+    # A dkim selector with a control character, and a person token or category over its cap, are refused too.
+    mail = _good_mail()
+    bad = copy.deepcopy(mail)
+    bad["facts"][0]["dkim"] = {"s1\n": "present"}
+    refused("mail_posture_v1", bad, "a key holding a control or override character")
+    bad = copy.deepcopy(rdap)
+    bad["facts"][0]["contacts"][0]["people"][0]["category"] = "c" * (
+        parse.MAX_FIELD + 1
+    )
+    refused("rdap_json_v1", bad, "longer than its cap")

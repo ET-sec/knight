@@ -164,8 +164,15 @@ def _knight_named(function, qualname):
 
 def test_the_spec_is_built_from_the_registry_entry_and_refuses_a_local_function(sandbox):
     assert sandbox.spec(parsers.get("nmap_xml_v1")) == "knight.parse:nmap_xml_v1"
+    # The child reads tool output alone; osint.py calls the open source intelligence (OSINT) parsers in Knight's own
+    # process.
     for name, entry in parsers.REGISTRY.items():
-        assert sandbox.spec(entry) == f"knight.parse:{name}"
+        if entry.kind == "tool":
+            assert sandbox.spec(entry) == f"knight.parse:{name}"
+        else:
+            # A new kind, or an OSINT parser moved out of osint_parse, fails here instead of passing unseen.
+            assert entry.kind == "osint"
+            assert sandbox.spec(entry) == f"knight.osint_parse:{name}"
 
     def local(data):
         return []

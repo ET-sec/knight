@@ -501,13 +501,11 @@ def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> Non
                     errors.append(f"{rel}:{n}: ENV names {var}, a key; {KEY_RULE}")
 
 
-# The parsers with no injection corpus family yet; the second parser registry PR gives each one and empties this list.
-NO_FAMILY_YET = ("naabu_json_v1", "replay_v1", "zap_json_v1")
-
-
 def check_parsers(errors: list[str]) -> None:
-    """Every registered parser names a corpus family whose file under tests/injection/corpus/ is tracked, or is on
-    NO_FAMILY_YET; findings.ALERT_PARSERS, loot.FIELDS and every tool-lane profile name only registered parsers."""
+    """Every registered parser names a corpus family whose file under tests/injection/corpus/ is tracked;
+    findings.ALERT_PARSERS and loot.FIELDS name only registered tool parsers; every profile names a
+    registered parser of its lane's kind; and each osint source's catalog parser is a registered osint parser, the one
+    its profile names."""
     # The registry imports the parsers, which need Knight's runtime. The repo-checks job installs only
     # scripts/requirements.txt, so there this check stops, and tests/test_check_repo_parsers.py runs it on this tree.
     try:
@@ -515,31 +513,64 @@ def check_parsers(errors: list[str]) -> None:
     except ImportError:
         return
     corpus = set(tracked.matching(ROOT, "tests/injection/corpus/*.yaml"))
-    for name in NO_FAMILY_YET:
-        if name not in parsers.REGISTRY:
-            errors.append(f"parsers: NO_FAMILY_YET names {name}, which is not a registered parser")
     for name, entry in parsers.REGISTRY.items():
         if entry.family is None:
-            if name not in NO_FAMILY_YET:
-                errors.append(f"parsers: {name} names no injection corpus family and is not on NO_FAMILY_YET")
-        elif name in NO_FAMILY_YET:
-            errors.append(f"parsers: {name} has the family {entry.family}; drop it from the exception list NO_FAMILY_YET")
+            errors.append(f"parsers: {name} names no injection corpus family")
         elif f"tests/injection/corpus/{entry.family}.yaml" not in corpus:
             errors.append(f"parsers: {name} names the family {entry.family}, but tests/injection/corpus/{entry.family}.yaml is not tracked")
+
+    # Both tables read a tool parser's records (alerts and loot), so an open source intelligence (OSINT) parser's
+    # name, whose results are facts, is refused as an unknown one is.
+    def tool_parser(name: str) -> bool:
+        return name in parsers.REGISTRY and parsers.REGISTRY[name].kind == "tool"
+
     for tool, name in findings.ALERT_PARSERS.items():
-        if name not in parsers.REGISTRY:
-            errors.append(f"src/knight/findings.py: ALERT_PARSERS maps {tool} to {name}, which is not a registered parser")
+        if not tool_parser(name):
+            errors.append(f"src/knight/findings.py: ALERT_PARSERS maps {tool} to {name}, which is not a registered tool parser")
     for name in loot.FIELDS:
-        if name not in parsers.REGISTRY:
-            errors.append(f"src/knight/loot.py: FIELDS names {name}, which is not a registered parser")
-    # The same rule profile.validate holds a profile to at load; an osint profile names a parser the registry does not hold yet.
+        if not tool_parser(name):
+            errors.append(f"src/knight/loot.py: FIELDS names {name}, which is not a registered tool parser")
+    # The same rule profile.validate holds a profile to at load: a profile under profiles/osint/ names a parser of kind
+    # osint, and a profile in any other lane one of kind tool.
     for f in under(ROOT / "profiles", "*/*.yaml"):
         data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
-        if f.parent.name == "osint" or not isinstance(data, dict) or "parser" not in data:
+        if not isinstance(data, dict) or "parser" not in data:
             continue
-        p = data["parser"]
-        if not (isinstance(p, str) and p in parsers.REGISTRY and parsers.REGISTRY[p].kind == "tool"):
-            errors.append(f"{f.relative_to(ROOT).as_posix()}: parser {p!r} is not a registered tool parser")
+        p, kind = data["parser"], "osint" if f.parent.name == "osint" else "tool"
+        if not (
+            isinstance(p, str)
+            and p in parsers.REGISTRY
+            and parsers.REGISTRY[p].kind == kind
+        ):
+            errors.append(
+                f"{f.relative_to(ROOT).as_posix()}: parser {p!r} is not a registered {kind} parser"
+            )
+    # osint.py reads the parser for a source's replies from the catalog, and the profile's own copy is bound into
+    # exec_sha256 through the profile's bytes, so the two must name the same registered osint parser. check_osint_source
+    # reports a source with no parser; a tree with no catalog has no source to check.
+    path = ROOT / "catalog/tools.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else None
+    sources = doc.get("catalog", {}).get("tools", {}) if isinstance(doc, dict) else {}
+    for tool, t in sources.items():
+        o = t.get("osint") if isinstance(t, dict) else None
+        if not isinstance(o, dict) or "parser" not in o:
+            continue
+        p = o["parser"]
+        entry = parsers.REGISTRY.get(p) if isinstance(p, str) else None
+        if entry is None or entry.kind != "osint":
+            errors.append(
+                f"catalog: {tool} osint parser {p!r} is not a registered osint parser"
+            )
+            continue
+        prof = ROOT / "profiles" / "osint" / f"{tool}.yaml"
+        text = prof.read_text(encoding="utf-8") if prof.is_file() else ""
+        data = yaml.safe_load(text)
+        named = data.get("parser") if isinstance(data, dict) else None
+        if named != p:
+            where = f"profiles/osint/{tool}.yaml"
+            errors.append(
+                f"catalog: {tool} osint parser {p!r} is not the one {where} names, {named!r}"
+            )
 
 
 def check_verification(errors: list[str]) -> None:
@@ -583,7 +614,10 @@ def check_verification(errors: list[str]) -> None:
 
 # The subject kinds the osint lane takes (decision 0018); none names a person.
 OSINT_KINDS = {"domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account"}
-OSINT_KEYS = {"subject_kinds", "endpoints", "offline", "rate", "sees"}
+OSINT_KEYS = {"subject_kinds", "endpoints", "offline", "rate", "sees", "parser"}
+# A parser name as the registry writes one: lower case, ending in its version. check_parsers holds the name to the
+# registry where Knight's runtime is installed.
+PARSER_NAME = re.compile(r"[a-z][a-z0-9_]*_v[0-9]+")
 # egress_port: the port an online source is reached on, which the harness hands the gate. The fetcher dials 443 and
 # the egress guard opens that port alone (osint.EGRESS_PORT), so an online source carries 443 and an offline one none.
 OSINT_OPTIONAL = {"egress_port"}
@@ -591,7 +625,8 @@ ENDPOINT = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{
 
 
 def check_osint_source(errors: list[str], name: str, t: dict) -> None:
-    """An osint lane source says which subject kinds it takes, where it goes, how often, and what the provider sees."""
+    """An osint lane source says which subject kinds it takes, where it goes, how often, what the provider sees, and
+    which parser reads its replies."""
     o = t.get("osint")
     if t["lanes"] != ["osint"] or not isinstance(o, dict):
         errors.append(f"catalog: {name} is an osint source only when it lists lane osint alone and carries an osint map")
@@ -620,6 +655,10 @@ def check_osint_source(errors: list[str], name: str, t: dict) -> None:
         errors.append(f"catalog: {name} osint rate must be {{requests, per_seconds}}, whole numbers of at least 1")
     if not isinstance(o["sees"], str) or not o["sees"].strip():
         errors.append(f"catalog: {name} osint sees must say what the provider learns from each query")
+    if not isinstance(o["parser"], str) or not PARSER_NAME.fullmatch(o["parser"]):
+        errors.append(
+            f"catalog: {name} osint parser must name the parser of its replies, such as crtsh_json_v1"
+        )
 
 
 def check_lane_index(errors: list[str], lanes: set[str]) -> None:

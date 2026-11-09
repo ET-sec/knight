@@ -418,12 +418,16 @@ def validate(data: Any, lane: str, tool: str) -> None:
     mode_input = data.get("mode_input", "port_profile")
     if specs.get(mode_input, {}).get("type") != "enum" or set(specs[mode_input]["values"]) != set(data["argv_by_profile"]):
         raise ProfileError(f"mode input {mode_input} must be an enum whose values match argv_by_profile")
-    # A misspelled parser would fail only once the tool had run against the target, so load refuses it. An osint profile
-    # names a parser from osint_parse.py, which the registry does not hold yet.
-    if "parser" in data and lane != "osint":
-        parser = data["parser"]
-        if not (isinstance(parser, str) and parser in parsers.REGISTRY and parsers.REGISTRY[parser].kind == "tool"):
-            raise ProfileError(f"parser {parser!r} is not a registered tool parser")
+    # A misspelled parser would fail only once the tool had run against the target, so load refuses it. A profile in
+    # the osint lane names a parser of kind osint, from osint_parse.py, and a profile in any other lane one of kind tool.
+    if "parser" in data:
+        parser, kind = data["parser"], "osint" if lane == "osint" else "tool"
+        if not (
+            isinstance(parser, str)
+            and parser in parsers.REGISTRY
+            and parsers.REGISTRY[parser].kind == kind
+        ):
+            raise ProfileError(f"parser {parser!r} is not a registered {kind} parser")
     if "output" in data:
         _validate_output(data["output"], "parser" in data, f"{lane}/{tool}")
     if "cleanup" in data and not (isinstance(data["cleanup"], str) and data["cleanup"].strip()):

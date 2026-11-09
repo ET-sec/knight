@@ -104,7 +104,8 @@
        "requests": 5,
        "per_seconds": 60
       },
-      "sees": "the domain asked about and the operator's IP address; no key is sent"
+      "sees": "the domain asked about and the operator's IP address; no key is sent",
+      "parser": "crtsh_json_v1"
      },
      "notes": "names from certificate transparency logs through crt.sh's JSON output; the maintainer has stated 5 requests a minute per address, so Knight waits 12 seconds between requests and stops the source for the run on 403 or 429",
      "never_auto": [

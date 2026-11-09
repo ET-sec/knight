@@ -130,7 +130,7 @@ from pathlib import Path
 from typing import Any
 
 
-from knight import anchor, audit, authorize, binding, commit, container, credential, daemons, eventlog, failure, gate, guard, images, keystore, observe, osint_parse, parse, paths, profile, reconcile, run, supply, tools
+from knight import anchor, audit, authorize, binding, commit, container, credential, daemons, eventlog, failure, gate, guard, images, keystore, observe, osint_parse, parse, parsers, paths, profile, reconcile, run, supply, tools
 # Imported under other names: `records` below is this module's own public reader, and `broker` a profile's map.
 from knight import broker as brokers
 from knight import records as record_store
@@ -181,6 +181,9 @@ LOOKUP_SECONDS = 10.0
 SOURCE_LOCK_SLACK_SECONDS = 30.0
 ENVELOPE_INT_FIELDS = ("request_bytes", "response_bytes")
 QUERY, FACTS, STOPPED = "osint_query", record_store.OSINT_FACTS, "osint_source_stopped"
+# The reason of a lookup whose parser returned facts its declaration does not allow (parsers.check_facts). It is fixed
+# text: the field error can quote what the parser wrote, which came from the reply.
+FACTS_REFUSED = "the parser returned facts its declared fields do not allow, a fault in Knight, so no record is kept"
 # The codes of a question the fetcher failed or skipped in its own words. The audit chain outlives the shred of the
 # engagement's evidence, so the query keeps the question, the HTTP status, a fixed reason and the code
 # (`reason_code`); the fetcher's text is sealed under the engagement's key and the query names its hash (`detail_sha256`).
@@ -699,10 +702,8 @@ def envelopes(stdout: bytes) -> list[dict[str, Any]]:
     for line in lines:
         if not line.strip():
             continue
-        try:
-            doc = json.loads(line)
-        except ValueError as exc:
-            raise parse.ParseError("the fetcher wrote a line that is not JSON") from exc
+        # The refusal reads "the fetcher wrote a line that is not JSON", the words _record copies into the query entry.
+        doc = parse.loads(line, "the fetcher wrote a line that")
         if not isinstance(doc, dict) or not isinstance(doc.get("question"), str) or len(doc["question"]) > MAX_QUESTION:
             raise parse.ParseError("the fetcher wrote a line with no question")
         env: dict[str, Any] = {"question": parse.clean(doc["question"]), "skipped": parse.clean(doc["skipped"]) if isinstance(doc.get("skipped"), str) else None}
@@ -733,26 +734,32 @@ def _listed_names(scope: dict[str, Any]) -> list[str]:
 
 
 def parser_name(tool: str) -> str:
-    """The name of the osint_parse function that reads a source's replies: _facts runs it and the OSINT record names it."""
-    return {"mail_posture": "mail_posture_v1", "crtsh": "crtsh_json_v1", "censys": "censys_host_v1", "shodan": "shodan_host_v1"}.get(tool, "rdap_json_v1")
+    """The registered osint parser the catalog's osint map names for a source's replies: _execute reads it once,
+    before the gate, and _facts runs it and the open source intelligence (OSINT) record names it. OsintError when
+    the map names none, so no source is read by a parser it did not name.
+
+    The source's profile names its parser too, and that copy is bound into exec_sha256 through the profile's bytes, so
+    the two must agree here as well as in scripts/check_repo.py: a catalog edited in an installed tree raises
+    OsintError rather than have a reply read by a parser the bound profile does not name.
+    """
+    name = source(tool).get("parser")
+    entry = parsers.REGISTRY.get(name) if isinstance(name, str) else None
+    if entry is None or entry.kind != "osint":
+        raise OsintError(f"the catalog names no registered osint parser for {tool!r}")
+    try:
+        named = profile.load(LANE, tool).data.get("parser")
+    except profile.ProfileError as exc:
+        raise OsintError(str(exc)) from exc
+    if named != entry.name:
+        raise OsintError(f"the catalog names osint parser {entry.name!r} for {tool!r}, and its profile names {named!r}")
+    return entry.name
 
 
-def _facts(tool: str, envs: list[dict[str, Any]], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor, under: list[str] | None = None) -> dict[str, Any]:
+def _facts(name: str, envs: list[dict[str, Any]], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor, under: list[str] | None = None) -> dict[str, Any]:
+    """What the osint parser `name` (parser_name) reads from the replies that arrived. ParseError when it refuses them."""
     # Whatever arrived is parsed, a reply cut off at its deadline included; the parser refuses what does not hold together.
     answered = {e["question"]: e["body"] for e in envs if e["status"] == 200 and e["body"] is not None}
-    name = parser_name(tool)
-    if name == "mail_posture_v1":
-        return osint_parse.mail_posture_v1(answered, subject, selectors, red)
-    if not answered:
-        return {"facts": [], "counts": {}}
-    body = next(iter(answered.values()))
-    if name == "crtsh_json_v1":
-        return osint_parse.crtsh_json_v1(body, subject, red, under or [subject])
-    if name == "censys_host_v1":
-        return osint_parse.censys_host_v1(body, subject, red)
-    if name == "shodan_host_v1":
-        return osint_parse.shodan_host_v1(body, subject, red)
-    return osint_parse.rdap_json_v1(body, subject, kind, red)
+    return parsers.facts(name, answered, subject, kind, selectors, red, under)
 
 
 # --- one call --------------------------------------------------------------------
@@ -957,6 +964,13 @@ def _execute(
         if not _is_source(call["tool"]):
             raise OsintError("the call names no osint source in the catalog")
         src = source(call["tool"])
+        # The parser that reads the replies, read from the catalog once, here: a source with no registered osint parser,
+        # or one its profile does not name, is refused before the gate and the fetch, so nothing is sent for replies no
+        # parser would read. Knight's own catalog and profile, so never counted.
+        try:
+            parser = parser_name(call["tool"])
+        except OsintError as exc:
+            return refuse([str(exc)], cls=failure.INFRA_FATAL)
         # Before the gate, as a public suffix is: the gate would pass a range the scope lists, and the broker's path
         # takes one address alone. Fixed text, so nothing of the subject is echoed. The source cannot answer for such a
         # subject, which the scope may well list, so the refusal is a lookup Knight will not make, class infra_fatal,
@@ -1332,7 +1346,7 @@ def _execute(
             _query(again, call_id=call_id, sent=False, status="refused", reasons=[run.HELD_BEFORE_COMMIT], failure_class=failure.OPERATOR)
             hop.held_back, hop.queries = False, 1
         return hop
-    return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result)
+    return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result, parser)
 
 
 def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Result, **after: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
@@ -1398,7 +1412,9 @@ def _transient(tool: str, status: Any) -> bool:
     return tool in TRANSIENT_SOURCES and type(status) is int and (status == 429 or 500 <= status <= 599)
 
 
-def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str, Any]], hashes: dict[str, dict[str, Any]], kind: str, selectors: list[str], result: Result) -> Result:
+def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str, Any]], hashes: dict[str, dict[str, Any]], kind: str, selectors: list[str], result: Result, parser: str) -> Result:
+    """Parse the replies with `parser`, the name _execute read from the catalog before the fetch, check the facts
+    against its declaration and keep them in a sealed record that names it."""
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
     if not any(e["status"] == 200 and e["body"] is not None for e in envs):
@@ -1415,7 +1431,17 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         return result
     red = osint_parse.Redactor(token_key(engagement), block.get("personal_data", "redact"))
     try:
-        parsed = _facts(call["tool"], envs, call["subject"], kind, selectors, red, _listed_names(scope))
+        parsed = _facts(parser, envs, call["subject"], kind, selectors, red, _listed_names(scope))
+        # The check runs before the loop below pops question and adds candidate and provenance, so it reads the
+        # parser's own result.
+        parsers.check_facts(parser, parsed)
+    except parsers.FieldError:
+        # FieldError is a ParseError, so it is caught first: Knight's own fault, never the subject's, so neither the
+        # injection pause nor a run credential counts it (decision 0039).
+        result.status = "failed"
+        result.reasons = [FACTS_REFUSED]
+        result.failure_class = failure.INFRA_FATAL
+        return result
     except parse.ParseError as exc:
         result.status, result.reasons = "failed", [f"parser refused the reply: {exc}"]
         return result
@@ -1440,7 +1466,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         "run_id": call["run_id"],
         "source": call["tool"],
         # The parser _facts ran on the reply; the facts entry covers it through the record's hash.
-        "parser": parser_name(call["tool"]),
+        "parser": parser,
         "subject_kind": kind,
         "subject": call["subject"],
         "destination": call["destination"],

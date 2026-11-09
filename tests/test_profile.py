@@ -74,6 +74,22 @@ def test_a_tool_profile_naming_an_osint_kind_parser_fails_validate(monkeypatch):
         profile.validate(dict(data, parser="osint_planted_v1"), "scout", "nmap")
 
 
+# --- The osint lane's profiles are checked too ------------------
+# The test below failed before its fix: profile.validate skipped the parser check for the osint lane.
+
+
+def test_an_osint_profile_naming_a_tool_parser_or_a_typo_fails_validate():
+    data = yaml.safe_load((ROOT / "profiles" / "osint" / "crtsh.yaml").read_text())
+    refusal = "is not a registered osint parser"
+    for bad in ("nmap_xml_v1", "crtsh_json_vq", ["crtsh_json_v1"]):
+        with pytest.raises(profile.ProfileError, match=refusal):
+            profile.validate(dict(data, parser=bad), "osint", "crtsh")
+    profile.validate(data, "osint", "crtsh")
+    # Every osint profile in the tree names a registered osint parser.
+    for path in sorted((ROOT / "profiles" / "osint").glob("*.yaml")):
+        assert profile.load("osint", path.stem).data["parser"] in parsers.REGISTRY
+
+
 @pytest.mark.parametrize("arg", ["--output", "-hc", "--health-check", "-ss=true", "-iv", "--ip-version=6", "-stream", "-ping", "-verify", "-dns-order"])
 def test_a_naabu_flag_that_leaves_the_connect_scan_is_refused_in_any_spelling(arg):
     data = yaml.safe_load((ROOT / "profiles" / "scout" / "naabu.yaml").read_text())

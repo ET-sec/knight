@@ -2402,3 +2402,84 @@ def test_the_osint_pages_say_what_pull_request_2_built() -> None:
                   if line.startswith("| Tool API keys |"))
     for phrase in ("Shodan", "broker's user", "budget", "`key_too_old`", "standard input", "broker keys"):
         assert phrase in threat, phrase
+
+
+def test_limitations_says_what_the_injection_suite_covers_after_slice_3_5() -> None:
+    """Every registered parser has a corpus family, the open source intelligence (OSINT)
+    parsers among them, so the row that said the suite covers only nmap fields and crawled pages names each family the
+    registry gives, and says what the new families leave out: they read a document the test builds with the parser alone."""
+    from knight import parsers
+
+    gap, effect, closed = _row_with(_gap_rows(), "The injection suite covers")
+    assert "searches the channels Knight reads now" not in effect, effect
+    # The family names come from the registry, so a family added there and left out of the row fails here.
+    for family in sorted({entry.family for entry in parsers.REGISTRY.values()}):
+        assert f"`{family}`" in effect, family
+    for phrase in (
+        "ZAP alerts",
+        "naabu ports",
+        "replay responses",
+        "the five OSINT parsers",
+        "crt.sh",
+        "RDAP",
+        "mail posture",
+        "Censys and Shodan",
+        "`scripts/check_repo.py`",
+        "names no family",
+        "cannot prove zero risk",
+        "with the parser alone",
+        "outside the parser sandbox",
+    ):
+        assert phrase in effect, phrase
+    assert "M5" in closed and "family" in closed
+
+
+def test_decisions_0016_and_0039_note_slice_3_5_pull_request_2() -> None:
+    """Decision 0016 carries a dated note that the suite loads seven more families, one for each parser the 10/30
+    note left on the exception list or outside the registry, that the exception list is gone, and that the OSINT
+    parsers are in the registry with declared facts. Decision 0039 carries a dated note that a lookup whose parser
+    breaks its declaration fails as class infra_fatal, which nothing counts."""
+    from knight import parsers
+
+    decisions = ROOT / "docs" / "decisions"
+    notes = (decisions / "0016-injection-suite.md").read_text().split("## Notes", 1)[1]
+    [note] = [
+        line for line in notes.splitlines() if line.startswith("- Note, 2026-11-07:")
+    ]
+    new = {"alerts", "ports", "responses", "crtsh", "rdap", "mail_posture", "hosts"}
+    assert new <= {entry.family for entry in parsers.REGISTRY.values()}
+    for family in sorted(new):
+        assert f"`{family}`" in note, family
+    for phrase in (
+        "twelve families",
+        "point 2",
+        "`NO_FAMILY_YET`",
+        "is gone",
+        "kind `osint`",
+        "`check_facts`",
+        "`OSINT_FACTS`",
+        "`OSINT_COUNTS`",
+        "`parser`",
+        "`catalog/tools.yaml`",
+        "`ParseError`",
+        "`FieldError`",
+    ):
+        assert phrase in note, phrase
+    for name in (n for n, entry in parsers.REGISTRY.items() if entry.kind == "osint"):
+        assert f"`{name}`" in note, name
+    notes = (decisions / "0039-failure-classes.md").read_text().split("## Notes", 1)[1]
+    [note] = [
+        line for line in notes.splitlines() if line.startswith("- Note, 2026-11-07:")
+    ]
+    for phrase in (
+        "`parsers.check_facts`",
+        "class `infra_fatal`",
+        "neither the injection pause nor a run credential",
+        "`src/knight/osint.py`",
+        "no record",
+        "`osint_facts`",
+        "fixed reason",
+        "`parse.ParseError`",
+        "unchanged",
+    ):
+        assert phrase in note, phrase

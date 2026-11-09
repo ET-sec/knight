@@ -52,7 +52,10 @@ def clean(value: str | None) -> str | None:
 
 
 def _int(value: str | None) -> int | None:
-    return int(value) if value is not None and value.isdigit() else None
+    # str.isdigit is true for digits of other scripts as well: int() reads "٣" as 3 and raises ValueError on "²".
+    if value is None or not value.isascii() or not value.isdigit():
+        return None
+    return int(value)
 
 
 # nmap's own HTTP probes answered with an HTTP/1.x status line, as nmap writes a probe's answer in a
@@ -110,6 +113,45 @@ def utf8(data: bytes, what: str) -> str:
         return data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ParseError(f"{what} is not UTF-8") from exc
+
+
+# The reason loads gives after "is not JSON" for a string it refuses.
+LONE_SURROGATE = "a string in it holds a lone surrogate"
+
+
+def _no_constant(name: str) -> Any:
+    """json.loads reads NaN, Infinity and -Infinity as floats, and JSON has none of them (RFC 8259 section 6)."""
+    raise ValueError(f"{name} is not a JSON value")
+
+
+def loads(text: str, what: str) -> Any:
+    """`text` read as JSON, refused unless every string and every key in it is text UTF-8 can encode.
+
+    `what` names the input ("naabu output line 3") and starts the refusal. json.loads turns an escape such as
+    "\\ud800", half of a surrogate pair, into a lone surrogate, which no writer can encode as UTF-8. A parser that
+    kept one handed it on to the run record, and one that encoded it raised UnicodeEncodeError, which is not a
+    ParseError, so the call was filed as Knight's own fault and never counted toward the injection pause. The walk
+    uses a stack, so a deeply nested document cannot exhaust the interpreter's own. NaN, Infinity and -Infinity are
+    no JSON and are refused; a number too large for a float, such as 1e400, is JSON and reads as an infinite float.
+    """
+    try:
+        doc = json.loads(text, parse_constant=_no_constant)
+    except (ValueError, RecursionError) as exc:
+        raise ParseError(f"{what} is not JSON") from exc
+    stack = [doc]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item)
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ParseError(f"{what} is not JSON: {LONE_SURROGATE}") from exc
+    return doc
 
 
 def _utf8(data: bytes) -> str:
@@ -258,10 +300,7 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
     for n, raw in enumerate(lines, 1):
         if not raw.strip():
             continue
-        try:
-            doc = json.loads(raw)
-        except (ValueError, RecursionError) as exc:
-            raise ParseError(f"crawl line {n} is not JSON") from exc
+        doc = loads(raw, f"crawl line {n}")
         if not isinstance(doc, dict) or doc.get("kind") not in ("page", "summary") or summary is not None:
             raise ParseError(f"crawl line {n} is not a page or summary record, or comes after the summary")
         if doc["kind"] == "summary":
@@ -341,10 +380,7 @@ def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
     for n, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
-        try:
-            item = json.loads(line)
-        except (ValueError, RecursionError) as exc:
-            raise ParseError(f"naabu output line {n} is not JSON") from exc
+        item = loads(line, f"naabu output line {n}")
         if not isinstance(item, dict):
             raise ParseError(f"naabu output line {n} is not an object")
         address, port, protocol = item.get("ip"), item.get("port"), item.get("protocol", "tcp")
@@ -445,9 +481,11 @@ def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
     except ParseError as exc:
         raise ParseError(f"ZAP report is not UTF-8 JSON: {exc}") from exc
     try:
-        doc = json.loads(text)
-    except (ValueError, RecursionError) as exc:
-        raise ParseError("ZAP report is not UTF-8 JSON") from exc
+        doc = loads(text, "ZAP report")
+    except ParseError as exc:
+        # A syntax error keeps the words it has always had; a lone surrogate adds its reason after them.
+        why = f": {LONE_SURROGATE}" if str(exc).endswith(LONE_SURROGATE) else ""
+        raise ParseError(f"ZAP report is not UTF-8 JSON{why}") from exc
     if not isinstance(doc, dict) or doc.get("@programName") != "ZAP" or not isinstance(doc.get("site", []), list):
         raise ParseError("not a ZAP traditional JSON report")
     records: list[dict[str, Any]] = []
@@ -597,10 +635,7 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"replay output cannot be read without its criteria table: {exc}") from exc
     records = []
     for n, raw in enumerate(lines, 1):
-        try:
-            doc = json.loads(raw)
-        except (ValueError, RecursionError) as exc:
-            raise ParseError(f"replay line {n} is not JSON") from exc
+        doc = loads(raw, f"replay line {n}")
         records.append(_replay_line(doc, n, criteria))
     return records
 

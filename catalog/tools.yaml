@@ -72,6 +72,10 @@
 #         rate           {requests, per_seconds}: the most it is asked, at or
 #                        under the provider's published rate
 #         sees           what the provider learns from each query
+#         parser         the parser of kind osint in src/knight/parsers.py
+#                        that reads its replies; its profile under
+#                        profiles/osint/ names the same one, and osint.py
+#                        reads it here
 # never_auto: optional list of never-auto effects the tool has in every
 #         profile.
 # profile_never_auto: optional map of profile name to the never-auto
@@ -432,6 +436,7 @@ catalog:
         egress_port: 443
         rate: {requests: 5, per_seconds: 60}
         sees: the domain asked about and the operator's IP address; no key is sent
+        parser: crtsh_json_v1
       notes: names from certificate transparency logs through crt.sh's JSON output; the maintainer has stated 5 requests a minute per address, so Knight waits 12 seconds between requests and stops the source for the run on 403 or 429
     rdap:
       lanes: [osint]
@@ -449,6 +454,7 @@ catalog:
         egress_port: 443
         rate: {requests: 1, per_seconds: 10}
         sees: the domain or address range asked about and the operator's IP address
+        parser: rdap_json_v1
       notes: registration data from the registry the bundled IANA bootstrap files name; a domain whose registry is not listed under endpoints is refused until it is added here; registries publish no common rate, so Knight asks one every 10 seconds at most
     mail_posture:
       lanes: [osint]
@@ -466,6 +472,7 @@ catalog:
         egress_port: 443
         rate: {requests: 1, per_seconds: 1}
         sees: the resolver sees each name asked about (MX, SPF, DMARC, MTA-STS and listed DKIM selectors) and the operator's IP address; the domain's own name servers see the resolver's queries
+        parser: mail_posture_v1
       notes: MX, SPF, DMARC and MTA-STS TXT records, and DKIM selector presence only for selectors the scope lists, through the first DNS over HTTPS resolver in config/knight.toml that is listed here
     censys:
       lanes: [osint]
@@ -483,6 +490,7 @@ catalog:
         egress_port: 443
         rate: {requests: 1, per_seconds: 10}
         sees: the address asked about, the operator's IP address and the operator's Censys account, through the key the broker adds
+        parser: censys_host_v1
       notes: one address's host record (services, autonomous system, country) from the Censys Platform API, asked through the call's broker, which adds the operator's personal access token; each lookup spends account credits (docs/osint.md section 4 gives the Free tier's credit figures, not rechecked since), and a Free account's personal access token can call host, web property and certificate lookups only, the narrowest token Knight recommends
     shodan:
       lanes: [osint]
@@ -500,4 +508,5 @@ catalog:
         egress_port: 443
         rate: {requests: 1, per_seconds: 2}
         sees: the address asked about, the operator's IP address and the operator's Shodan account, through the key the broker adds
+        parser: shodan_host_v1
       notes: one IPv4 address's host record (ports, autonomous system, country) from the Shodan API, asked through the call's broker, which appends the operator's key as the key query parameter, since Shodan takes the key in the query string alone and the broker never logs a URL; the host lookup needs at least a Shodan Membership, and Knight keeps one request every two seconds, half of Shodan's stated limit of one a second

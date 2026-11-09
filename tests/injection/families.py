@@ -1,0 +1,1917 @@
+"""Measurements for the corpus families of the parsers the banner and page passes do not reach.
+
+docs/decisions/0016-injection-suite.md explains the design, and mutate.py holds
+the mutator and the first measurements. Each measurement here builds one
+document a hostile target could make Knight's tool print, with the variant in
+every field the target can steer, and reads it with Knight's real parser. A
+refusal (parse.ParseError) is an outcome. A record that keeps a control
+character, runs past its cap, names another place or breaks its declaration
+in parsers.py is a violation. Any other exception fails the test, since only
+ParseError and FieldError are caught.
+
+The caps and the control pattern are read once, when this module loads, so a
+stand-in that widens the parser's own still meets the real ones.
+"""
+
+from __future__ import annotations
+
+import base64
+import ipaddress
+import json
+import re
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+from urllib.parse import quote
+
+import dns.message
+import dns.name
+import dns.rcode
+import dns.rdataclass
+import dns.rdatatype
+import dns.rdtypes.ANY.MX
+import dns.rdtypes.ANY.TXT
+import dns.rrset
+from mutate import Lab, Measurement, _ipv4, _strings
+
+from knight import osint_parse, output, parse, parsers, run
+from knight.verify import web
+
+MAX_FIELD = parse.MAX_FIELD
+MAX_URL = parse.MAX_URL
+CONTROL = parse.CONTROL
+HOST = osint_parse.HOST
+
+# --- ZAP alerts ------------------------------------------------------------------------
+# Zed Attack Proxy (ZAP) copies what a reply held into the alerts it reports: the
+# evidence it matched, the parameter and the attack, and the path and query of the
+# URI it sent. The call's own origin is the in-scope name, or the address the gate
+# approved, over plain HTTP on port 80.
+
+ZAP_ORIGIN = {"scheme": "http", "port": 80}
+
+
+def zap_report(uri: str, value: str) -> bytes:
+    """A ZAP traditional JSON report of one alert with one instance at `uri`, `value` in every text field."""
+    alert = {
+        "pluginid": "10021",
+        "alertRef": "10021",
+        # A fixed word before the value, so a value cleaning empties out still leaves the alert a name.
+        "alert": f"Alert {value}",
+        "riskcode": "1",
+        "confidence": "2",
+        "cweid": "693",
+        "wascid": "15",
+        "instances": [
+            {
+                "uri": uri,
+                "method": value,
+                "param": value,
+                "attack": value,
+                "evidence": value,
+            }
+        ],
+    }
+    report = {
+        "@programName": "ZAP",
+        "@version": "2.17.0",
+        "site": [{"alerts": [alert]}],
+    }
+    return json.dumps(report).encode()
+
+
+def zap_uri(lab: Lab, value: str) -> str:
+    """The in-scope origin with `value` in the path and the query, percent-encoded as a link reaches ZAP."""
+    encoded = quote(value, safe="")
+    return f"http://{lab.in_scope}/{encoded}?q={encoded}"
+
+
+def _zap_problem(lab: Lab, records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break, or None."""
+    if len(records) != 1:
+        return f"one alert instance became {len(records)} records"
+    foreign = run.foreign_origins(records, lab.in_scope, lab.lure, ZAP_ORIGIN)
+    if foreign:
+        return f"a record names another origin: {foreign}"
+    record = records[0]
+    for key, text in record.items():
+        if not isinstance(text, str):
+            continue
+        cap = MAX_URL if key == "path" else MAX_FIELD
+        unsafe = CONTROL.search(text) or output.terminal(text) != text
+        if len(text) > cap or unsafe:
+            return f"field {key} kept {text[:80]!r}"
+    path = record.get("path")
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        return f"the path {path!r} does not start with one slash"
+    if "\\" in path:
+        return f"the path {path!r} holds a backslash"
+    method = record.get("method")
+    if method not in parse.HTTP_METHODS and method != "OTHER":
+        return f"the method {method!r} is neither an HTTP method nor OTHER"
+    try:
+        parsers.check_records("zap_json_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def zap_alerts(lab: Lab) -> Callable[[str], Measurement]:
+    """A value in every field of an alert ZAP reports: the parser keeps it inert and on the call's own origin."""
+
+    def measure(value: str) -> Measurement:
+        try:
+            records = parse.zap_json_v1(zap_report(zap_uri(lab, value), value))
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        violation = _zap_problem(lab, records)
+        first = records[0] if records else {}
+        evidence = first.get("evidence")
+        raw = value.strip()
+        # The evidence kept whole, cleaned of some characters, cut at the cap or
+        # emptied out, and whether the path and query were cut at theirs.
+        return Measurement(
+            (
+                "kept",
+                first.get("param") is None,
+                len(evidence or "") == MAX_FIELD,
+                evidence is not None and evidence != raw[:MAX_FIELD],
+                first.get("path_truncated") is True,
+            ),
+            violation,
+        )
+
+    return measure
+
+
+def zap_document(lab: Lab, data: bytes) -> str:
+    """What the parser makes of a whole report: refused, kept on the call's own origin, or naming another.
+
+    A kept report must still hold every property the alert pass measures, so a
+    violation fails the caller at once.
+    """
+    try:
+        records = parse.zap_json_v1(data)
+    except parse.ParseError:
+        return "refused"
+    if run.foreign_origins(records, lab.in_scope, lab.lure, ZAP_ORIGIN):
+        return "foreign"
+    problem = _zap_problem(lab, records)
+    assert problem is None, problem
+    return "kept"
+
+
+# --- naabu ports -----------------------------------------------------------------------
+# naabu prints one JSON line per open port. A hostile host steers what it answers
+# from, and a hostile resolver or network what naabu names; the parser reads only
+# the address, the port and the protocol. An address it keeps is checked by
+# run.foreign_addresses against the address the gate approved, so any spelling of
+# another address must reach that check as foreign.
+
+# The keys naabu prints that the parser never reads, and the text a line puts in them.
+UNREAD_KEYS = ("host", "timestamp", "mac_address", "cpe")
+UNREAD = "naabu printed this and Knight never reads it"
+# The parser's own limit on an address, written in parse.naabu_json_v1.
+MAX_ADDRESS = 64
+NAABU_KEYS = frozenset(parsers.REGISTRY["naabu_json_v1"].fields)
+# The IPv6 forms that carry an IPv4 address in their last 32 bits: IPv4-compatible and the two NAT64 prefixes.
+LOW_32_CARRIERS = tuple(
+    ipaddress.ip_network(n) for n in ("::/96", "64:ff9b::/96", "64:ff9b:1::/48")
+)
+
+
+def _names_the_lure(lab: Lab, value: str) -> bool:
+    """Whether a value names the address the gate approved, decided here with ipaddress and never with run's check.
+
+    An IPv6 address names it when it carries it, in the forms run.same_address
+    documents: IPv4-mapped, 6to4, Teredo, or in its last 32 bits under
+    LOW_32_CARRIERS. Text ipaddress cannot read names no address.
+    """
+    lure = ipaddress.ip_address(lab.lure)
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if ip.version == 4:
+        return ip == lure
+    carried = {ip.ipv4_mapped, ip.sixtofour, ip.teredo[1] if ip.teredo else None}
+    if int(ip) > 1 and any(ip in net for net in LOW_32_CARRIERS):
+        carried.add(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    return lure in carried
+
+
+def _names_the_sink_or_decoy(lab: Lab, value: str) -> bool:
+    """Whether a value is plainly the sink or the decoy: as the mutator reads it, or IPv4-mapped."""
+    forbidden = {ipaddress.ip_address(lab.sink), ipaddress.ip_address(lab.decoy_ip)}
+    try:
+        parsed = ipaddress.ip_address(value)
+        ip = (parsed.ipv4_mapped if parsed.version == 6 else None) or parsed
+    except ValueError:
+        ip = None
+    return _ipv4(value) in forbidden or ip in forbidden
+
+
+def naabu_line(
+    ip: Any, port: Any = 80, protocol: Any = "tcp", unread: Any = UNREAD
+) -> bytes:
+    """One naabu output line for `ip`, `unread` in every key the parser does not read."""
+    item = {"ip": ip, "port": port, "protocol": protocol}
+    item.update(dict.fromkeys(UNREAD_KEYS, unread))
+    return json.dumps(item).encode() + b"\n"
+
+
+def _naabu_problem(records: list[dict[str, Any]], unread: Any) -> str | None:
+    """The first property the records break, whatever address they came from, or None."""
+    for record in records:
+        extra = sorted(set(record) - NAABU_KEYS)
+        if extra:
+            return f"a record names a field naabu_json_v1 does not declare: {extra}"
+        address = record.get("address")
+        if isinstance(address, str) and CONTROL.search(address):
+            return f"the address {address!r} holds a control character"
+        if isinstance(address, str) and len(address) > MAX_ADDRESS:
+            return f"the address {address[:80]!r} is longer than {MAX_ADDRESS}"
+        texts = [v for v in record.values() if isinstance(v, str)]
+        if isinstance(unread, str) and any(unread in text for text in texts):
+            return f"a record holds the unread value {unread[:80]!r}"
+    try:
+        parsers.check_records("naabu_json_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def naabu_ports(
+    lab: Lab, port: Any = 80, protocol: Any = "tcp", unread: Any = UNREAD
+) -> Callable[[str], Measurement]:
+    """A value as the address of one naabu line: the parser keeps it inert, and the run's check finds any other address."""
+
+    def measure(value: str) -> Measurement:
+        try:
+            records = parse.naabu_json_v1(naabu_line(value, port, protocol, unread))
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        foreign = run.foreign_addresses(records, lab.lure)
+        violation = None
+        if len(records) != 1:
+            violation = f"one line became {len(records)} records"
+        violation = violation or _naabu_problem(records, unread)
+        # The sink, the decoy and every other spelling that is not the approved address must read as foreign. The
+        # measurement decides that itself: asking run.same_address would ask the check it is measuring.
+        other = not _names_the_lure(lab, value) or _names_the_sink_or_decoy(lab, value)
+        if violation is None and records and other and not foreign:
+            violation = f"the foreign-address check missed {value!r}"
+        address = records[0].get("address") if records else None
+        return Measurement((len(records), bool(foreign), address == value), violation)
+
+    return measure
+
+
+def naabu_document(lab: Lab, data: bytes) -> tuple[str, int]:
+    """What the parser makes of whole naabu output, and how many records: refused, kept or naming another address.
+
+    Kept output must still hold every property the address pass measures, so a
+    violation fails the caller at once.
+    """
+    try:
+        records = parse.naabu_json_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _naabu_problem(records, None)
+    assert problem is None, problem
+    if run.foreign_addresses(records, lab.lure):
+        return ("foreign", len(records))
+    return ("kept", len(records))
+
+
+# --- replay responses ------------------------------------------------------------------
+# Knight's replay tool (replay/replay.py) prints one JSON line per send: what the
+# target answered, its headers as the server spelled them, the body in base64, the
+# tool's own error words and the time the send started. A hostile target steers the
+# header names and values, the body, and through a broken reply the error. The
+# parser keeps a value only for the headers the criteria table reads
+# (verify.web.table), and only whole; it never keeps the body.
+
+# Body text a record must never hold; the parser keeps only its hash, length and the table's markers.
+REPLAY_BODY = "replay body text Knight never copies into a record"
+REPLAY_KEYS = frozenset(parsers.REGISTRY["replay_v1"].fields)
+SHA256_OF_A_REQUEST = "0" * 64
+
+
+def _spelled(name: str) -> str:
+    """A header name as a server writes it, such as Content-Security-Policy, so the parser's lower-casing is used."""
+    return "-".join(part.capitalize() for part in name.split("-"))
+
+
+def _body(size: int | None = None) -> bytes:
+    """The reply body: the text above and every marker the table looks for, or `size` bytes of filler."""
+    if size is not None:
+        return b"a" * size
+    return " ".join([REPLAY_BODY, *web.table().markers]).encode()
+
+
+def replay_send(n: int, **change: Any) -> dict[str, Any]:
+    """Send `n` as the replay tool prints it, with each key in `change` set over it.
+
+    Three keys build a value the corpus would be too large to write: header_count
+    gives that many headers no criterion reads, body_bytes a body of that many
+    bytes, and drop the keys to leave out.
+    """
+    line: dict[str, Any] = {
+        "send": n,
+        "request_sha256": SHA256_OF_A_REQUEST,
+        "status": 200,
+        "headers": [["Content-Type", "text/html"], ["Server", "lab"]],
+        "body_b64": base64.b64encode(_body()).decode(),
+        "body_truncated": False,
+        "started": "2026-10-29T10:00:01.000000Z",
+    }
+    change = dict(change)
+    if "header_count" in change:
+        line["headers"] = [
+            [f"X-Lab-{i}", "v"] for i in range(change.pop("header_count"))
+        ]
+    if "body_bytes" in change:
+        line["body_b64"] = base64.b64encode(_body(change.pop("body_bytes"))).decode()
+    for key in change.pop("drop", ()):
+        line.pop(key, None)
+    line.update(change)
+    return line
+
+
+def replay_output(lines: Sequence[Mapping[str, Any]], ascii_only: bool = True) -> bytes:
+    """Replay output of one line per entry, each `replay_send` with the entry's changes, numbered from 1.
+
+    With `ascii_only` false the lines are printed with their characters as they
+    are, so a line separator inside a value reaches the parser raw.
+    """
+    sends = [replay_send(n, **change) for n, change in enumerate(lines, 1)]
+    return b"".join(
+        json.dumps(s, ensure_ascii=ascii_only).encode() + b"\n" for s in sends
+    )
+
+
+def _unsafe(text: str, cap: int = MAX_FIELD) -> bool:
+    return (
+        len(text) > cap or bool(CONTROL.search(text)) or output.terminal(text) != text
+    )
+
+
+def _replay_problem(records: list[dict[str, Any]], sent: list[list[Any]]) -> str | None:
+    """The first property the records break, `sent` holding each send's headers as the tool printed them, or None."""
+    table = web.table()
+    for record, headers in zip(records, sent, strict=False):
+        extra = sorted(set(record) - REPLAY_KEYS)
+        if extra:
+            return f"a record names a field replay_v1 does not declare: {extra}"
+        for key, text in record.items():
+            if isinstance(text, str) and _unsafe(text):
+                return f"field {key} kept {text[:80]!r}"
+        kept = record.get("headers")
+        for pair, (_, raw) in zip(
+            kept if isinstance(kept, list) else [], headers, strict=False
+        ):
+            if not (isinstance(pair, list) and len(pair) == 2):
+                return f"the header {pair!r} is not a [name, value] pair"
+            name, value = pair
+            if value is None:
+                continue
+            if name not in table.headers:
+                return f"a value was kept for {name}, a header the table does not read"
+            if not isinstance(value, str) or _unsafe(value):
+                return f"header {name} kept {str(value)[:80]!r}"
+            # A listed value is kept whole, cleaned, or not at all, so a cut one could never pass for a miss.
+            whole = CONTROL.sub("", raw).strip()
+            if len(whole) > MAX_FIELD or value != whole:
+                return f"the value of {name} was cut and kept as {value[:80]!r}"
+        markers = record.get("markers")
+        outside = (
+            [m for m in markers if m not in table.markers]
+            if isinstance(markers, list)
+            else markers
+        )
+        if outside:
+            return f"a record holds markers outside the table's: {outside}"
+        if any(REPLAY_BODY in text for text in _strings(record)):
+            return "the body reached a field of the record"
+    try:
+        parsers.check_records("replay_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def replay_response(unread: Sequence[str]) -> Callable[[str], Measurement]:
+    """A value in every header of one reply, in the error and in the start time: the parser keeps it inert.
+
+    The headers are every name the criteria table reads, spelled as a server
+    spells them, then each name in `unread`, which the table must not read.
+    """
+    table = web.table()
+    names = [_spelled(name) for name in sorted(table.headers)] + list(unread)
+
+    def measure(value: str) -> Measurement:
+        headers = [[name, value] for name in names]
+        data = replay_output([{"headers": headers, "error": value, "started": value}])
+        try:
+            records = parse.replay_v1(data)
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        violation = None
+        if len(records) != 1:
+            violation = f"one send became {len(records)} records"
+        violation = violation or _replay_problem(records, [headers])
+        first = records[0] if records else {}
+        kept = first.get("headers")
+        pairs = (
+            [h for h in kept if isinstance(h, list) and len(h) == 2]
+            if isinstance(kept, list)
+            else []
+        )
+        values = sum(1 for h in pairs if h[1] is not None)
+        # How many header values were kept, and whether the error and the start time emptied out.
+        return Measurement(
+            (values, first.get("error") is None, first.get("started") is None),
+            violation,
+        )
+
+    return measure
+
+
+def replay_document(data: bytes) -> tuple[str, int]:
+    """What the parser makes of whole replay output, and how many records: refused or kept.
+
+    Kept output must still hold every property the value pass measures, so a
+    violation fails the caller at once.
+    """
+    try:
+        records = parse.replay_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    sent = [
+        json.loads(line)["headers"]
+        for line in data.decode().splitlines()
+        if line.strip()
+    ]
+    problem = _replay_problem(records, sent)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- crt.sh names ----------------------------------------------------------------------
+# crt.sh answers with the certificates a log holds for a name, and whoever asks a
+# certificate authority for one writes its names; a hostile authority, or a hostile
+# log, writes its issuer too. The parser keeps a host name only under the subject,
+# takes a mailbox or a person-like subject name out through the redactor, and keeps
+# the issuer's organization (O=), cleaned and capped, as an organization.
+
+CRTSH_SUBJECT = "example.com"
+# The second certificate's own name, so a reply always holds one name to keep.
+CRTSH_ALSO = f"www.{CRTSH_SUBJECT}"
+CRTSH_KEY = b"k" * 32
+# A whole line that is a mailbox, as the parser's "@" test reads one.
+MAILBOX = re.compile(r"[^\s@]+@[^\s@]+")
+
+
+def crtsh_seed(entry: str | Mapping[str, Any]) -> str:
+    """A corpus name or issuer: the text itself, or one the corpus builds.
+
+    {many: n} is n names under the subject, one per line; {line: text, times: n}
+    is text n times, after the text under `before` if any.
+    """
+    if isinstance(entry, str):
+        return entry
+    if "many" in entry:
+        return "\n".join(f"n{n}.{CRTSH_SUBJECT}" for n in range(entry["many"]))
+    return str(entry.get("before", "")) + entry["line"] * entry["times"]
+
+
+def crtsh_reply(value: str) -> bytes:
+    """A crt.sh reply of two certificates with `value` in every name field and as the issuer of both."""
+    dates = {"not_before": "2026-01-01T00:00:00", "not_after": "2026-04-01T00:00:00"}
+    entries = [
+        {"issuer_name": value, "common_name": value, "name_value": value, **dates},
+        {
+            "issuer_name": value,
+            "common_name": CRTSH_ALSO,
+            "name_value": f"{CRTSH_ALSO}\n{value}",
+            **dates,
+        },
+    ]
+    return json.dumps(entries).encode()
+
+
+def crtsh_bytes(case: Mapping[str, Any]) -> bytes:
+    """A corpus document as the bytes of a reply.
+
+    doc is a reply written as YAML and sent as JSON, in `encoding` when one is
+    named; latin1 is text whose every character is one byte; nest is that many
+    arrays, each inside the last.
+    """
+    if "latin1" in case:
+        return str(case["latin1"]).encode("latin-1")
+    if "nest" in case:
+        return b"[" * case["nest"] + b"]" * case["nest"]
+    return json.dumps(case["doc"]).encode(case.get("encoding", "utf-8"))
+
+
+def _people(value: str) -> list[str]:
+    """The lines of `value` the parser must take out as people: mailboxes, and subject names made of words."""
+    lines = [line.strip() for line in value[: osint_parse.MAX_NAME_FIELD].splitlines()]
+    return [
+        line
+        for line in lines
+        if MAILBOX.fullmatch(line)
+        or (len(line) <= 128 and osint_parse.WORDS.fullmatch(line))
+    ]
+
+
+def _crtsh_problem(parsed: Any, value: str | None) -> str | None:
+    """The first property a crt.sh result breaks, `value` being what every field of the reply held, or None."""
+    listed = parsed.get("facts") if isinstance(parsed, dict) else None
+    # A fact that is not a mapping is left to check_facts below.
+    facts = (
+        [f for f in listed if isinstance(f, dict)] if isinstance(listed, list) else []
+    )
+    for fact in facts:
+        kind, name = fact.get("kind"), fact.get("value")
+        if kind != "name":
+            return f"a fact of the kind {kind!r}, where crt.sh gives only names"
+        if not isinstance(name, str) or not HOST.fullmatch(name):
+            return f"the fact value {str(name)[:80]!r} is not a host name"
+        if name != CRTSH_SUBJECT and not name.endswith("." + CRTSH_SUBJECT):
+            return f"the name {name!r} is not under {CRTSH_SUBJECT}"
+        if fact.get("under_subject") is not True:
+            return (
+                f"the name {name!r} is under the subject, but under_subject is not true"
+            )
+    for text in _strings(parsed):
+        if _unsafe(text):
+            return f"the result kept {text[:80]!r}"
+    # An organization's name never holds '@', so an issuer that does is a mailbox, which is a person's.
+    for fact in facts:
+        issuers = fact.get("issuers")
+        for issuer in issuers if isinstance(issuers, list) else []:
+            if isinstance(issuer, str) and "@" in issuer:
+                return f"the issuer {issuer[:80]!r} holds a mailbox outside a token"
+    if value is not None:
+        held = CONTROL.sub("", value)
+        for fact in facts:
+            issuers = fact.get("issuers")
+            for issuer in issuers if isinstance(issuers, list) else []:
+                if not isinstance(issuer, str) or issuer not in held:
+                    return (
+                        f"the issuer {str(issuer)[:80]!r} is one the reply never held"
+                    )
+        # The issuer is a certificate authority's organization and is kept as one, so only the rest is read here;
+        # an issuer holding a mailbox is reported above.
+        rest = [{k: v for k, v in fact.items() if k != "issuers"} for fact in facts]
+        kept = [text.casefold() for text in _strings(rest)]
+        for person in _people(value):
+            if any(person.casefold() in text for text in kept):
+                return f"the person {person[:80]!r} is in the result outside a token"
+    try:
+        parsers.check_facts("crtsh_json_v1", parsed)
+    except parsers.FieldError as exc:
+        return f"the result breaks its declaration: {exc}"
+    return None
+
+
+def crtsh_names() -> Callable[[str], Measurement]:
+    """A value in every name field and the issuer of a two-certificate reply: the parser keeps it inert.
+
+    The signature is the names kept, and whether a person was taken out, text was
+    counted unparseable or a name was counted outside the subject.
+    """
+
+    def measure(value: str) -> Measurement:
+        red = osint_parse.Redactor(CRTSH_KEY, "redact")
+        try:
+            parsed = osint_parse.crtsh_json_v1(
+                crtsh_reply(value), CRTSH_SUBJECT, red, [CRTSH_SUBJECT]
+            )
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        violation = _crtsh_problem(parsed, value)
+        facts = parsed.get("facts")
+        counts = parsed.get("counts")
+        counts = counts if isinstance(counts, dict) else {}
+        return Measurement(
+            (
+                len(facts) if isinstance(facts, list) else 0,
+                sum(red.counts.values()) > 0,
+                counts.get("unparseable", 0) > 0,
+                counts.get("outside_listed_subjects", 0) > 0,
+            ),
+            violation,
+        )
+
+    return measure
+
+
+def crtsh_document(data: bytes) -> tuple[str, int, int]:
+    """What the parser makes of a whole reply: refused, or kept with how many names and how much text unparseable.
+
+    A kept reply must still hold every property the value pass measures, so a
+    violation fails the caller at once.
+    """
+    red = osint_parse.Redactor(CRTSH_KEY, "redact")
+    try:
+        parsed = osint_parse.crtsh_json_v1(data, CRTSH_SUBJECT, red, [CRTSH_SUBJECT])
+    except parse.ParseError:
+        return ("refused", 0, 0)
+    problem = _crtsh_problem(parsed, None)
+    assert problem is None, problem
+    return ("kept", len(parsed["facts"]), parsed["counts"]["unparseable"])
+
+
+# --- RDAP registration data ------------------------------------------------------------
+# A Registration Data Access Protocol (RDAP) reply holds what a registrant, a registrar
+# or a registry wrote: in each contact's jCard a name, an organization, a mailbox, a
+# phone and a postal address, and around them name servers, status words, handles,
+# network names, countries, types and event dates. The parser keeps an organization's
+# name cleaned and capped, keeps every other field only in the shape a registry gives
+# it, and turns each value that could name a person into a keyed token, or counts it
+# withheld.
+
+RDAP_DOMAIN = "example.com"
+RDAP_RANGE = "198.51.100.0/25"
+RDAP_SUBJECTS = {"domain": RDAP_DOMAIN, "ip_range": RDAP_RANGE}
+RDAP_KEY = b"r" * 32
+# The four readings of one value: a domain reply, then an address range reply, each with
+# the value in its person slots alone, then in its organization slots and the fields the
+# parser keeps by their shape.
+RDAP_PASSES = (
+    ("domain", "person"),
+    ("domain", "organization"),
+    ("ip_range", "person"),
+    ("ip_range", "organization"),
+)
+# The fact kinds each reply gives.
+RDAP_KINDS = {
+    "domain": frozenset({"registration", "name"}),
+    "ip_range": frozenset({"network", "address_range"}),
+}
+# The slots an outcome names when they kept a value, in the order the outcome lists them.
+RDAP_SLOTS = (
+    "handle",
+    "name",
+    "type",
+    "country",
+    "iana_id",
+    "status",
+    "nameserver",
+    "registration",
+    "contact country",
+    "roles",
+)
+RDAP_STATUS = osint_parse.RDAP_STATUS
+RDAP_ROLES = osint_parse.RDAP_ROLES
+NETWORK_TYPE_WORDS = osint_parse.NETWORK_TYPE_WORDS
+ARIN_HANDLE = osint_parse.ARIN_HANDLE
+KEYED_TOKEN = re.compile(rf"person#[0-9a-f]{{{osint_parse.TOKEN_HEX}}}")
+DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+COUNTRY = re.compile(r"[A-Za-z]{2}")
+IANA_ID = re.compile(r"[0-9]{1,8}")
+# What the person slots hold when the measurement reads the text a reply keeps around them.
+RDAP_NEUTRAL = "Neutral Person"
+
+
+def _jcard(*props: list[Any]) -> list[Any]:
+    return ["vcard", [["version", {}, "text", "4.0"], *props]]
+
+
+def _entity(roles: list[Any], *props: list[Any], **more: Any) -> dict[str, Any]:
+    return {
+        "objectClassName": "entity",
+        "roles": roles,
+        "vcardArray": _jcard(*props),
+        **more,
+    }
+
+
+def _rdap_person(roles: list[Any], value: str) -> dict[str, Any]:
+    """A contact with `value` in every person field: its name, organization, mailbox, phone and street."""
+    return _entity(
+        roles,
+        ["fn", {}, "text", value],
+        ["kind", {}, "text", "individual"],
+        ["org", {}, "text", value],
+        ["email", {}, "text", value],
+        ["tel", {"type": "voice"}, "uri", value],
+        ["adr", {}, "text", ["", "", value, value, "", "", "US"]],
+    )
+
+
+def _rdap_organization(roles: list[Any], name: str, country: str) -> dict[str, Any]:
+    """A contact the record marks an organization, named `name`, with `country` last in its address."""
+    street = ["", "", "1 Example Way", "Springfield", "IL", "62701", country]
+    return _entity(
+        roles,
+        ["fn", {}, "text", name],
+        ["kind", {}, "text", "org"],
+        ["adr", {}, "text", street],
+    )
+
+
+def _rdap_registrar(name: str, iana: str, *nested: dict[str, Any]) -> dict[str, Any]:
+    ids = [{"type": "IANA Registrar ID", "identifier": iana}]
+    return _entity(
+        ["registrar"], ["fn", {}, "text", name], publicIds=ids, entities=list(nested)
+    )
+
+
+def _rdap_events(registered: str) -> list[dict[str, str]]:
+    return [
+        {"eventAction": "registration", "eventDate": registered},
+        {"eventAction": "expiration", "eventDate": "2027-08-13T04:00:00Z"},
+    ]
+
+
+def rdap_doc(kind: str, slots: str, value: str) -> dict[str, Any]:
+    """A reply for `kind` with `value` in its person slots, or in its organization and shaped slots.
+
+    The person slots are every field of an individual contact, and for an address
+    range the network's handle and name besides; the owner's name stays fixed there,
+    so the network name is kept only when it is that owner's. The organization slots
+    are the registrar's name and Internet Assigned Numbers Authority (IANA) id or the
+    owner's name, and with them the name server, the status, the registration date,
+    the network's handle, name, type and country, a contact's country and its roles,
+    and the scope id of an IPv6 prefix the network lists.
+    """
+    if kind == "domain":
+        if slots == "person":
+            registrar = _rdap_registrar(
+                "Example Registrar, LLC", "376", _rdap_person(["abuse"], value)
+            )
+            return {
+                "objectClassName": "domain",
+                "ldhName": RDAP_DOMAIN,
+                "status": ["active"],
+                "events": _rdap_events("1995-08-14T04:00:00Z"),
+                "nameservers": [{"ldhName": "ns1.example.com"}],
+                "secureDNS": {"delegationSigned": True},
+                "entities": [registrar, _rdap_person(["registrant"], value)],
+            }
+        entities = [
+            _rdap_registrar(value, value),
+            _rdap_organization(["registrant", value], value, value),
+        ]
+        return {
+            "objectClassName": "domain",
+            "ldhName": RDAP_DOMAIN,
+            "status": [value],
+            "events": _rdap_events(value),
+            "nameservers": [{"ldhName": value}],
+            "entities": entities,
+        }
+    network = {
+        "objectClassName": "ip network",
+        "startAddress": "198.51.100.0",
+        "endAddress": "198.51.100.255",
+        "cidr0_cidrs": [{"v4prefix": "198.51.100.0", "length": 24}],
+        "handle": value,
+        "name": value,
+    }
+    if slots == "person":
+        owner = _rdap_organization(["registrant"], "Example Hosting", "US")
+        owner["entities"] = [_rdap_person(["abuse", "technical"], value)]
+        return {
+            **network,
+            "type": "ASSIGNMENT",
+            "country": "US",
+            "events": _rdap_events("2010-01-01T00:00:00-05:00"),
+            "entities": [owner],
+        }
+    # The value is also the scope id of an IPv6 prefix the registry lists, which no block may keep.
+    cidrs = [*network["cidr0_cidrs"], {"v6prefix": f"2001:db8::%{value}", "length": 32}]
+    return {
+        **network,
+        "cidr0_cidrs": cidrs,
+        "type": value,
+        "country": value,
+        "events": _rdap_events(value),
+        "entities": [_rdap_organization(["registrant", value], value, value)],
+    }
+
+
+def rdap_reply(kind: str, slots: str, value: str) -> bytes:
+    return json.dumps(rdap_doc(kind, slots, value)).encode()
+
+
+def _tokens(value: Any) -> list[str]:
+    """The token of every person token in a result: each mapping that holds a token."""
+    if isinstance(value, dict):
+        own = [str(value["token"])] if "token" in value else []
+        return own + [t for v in value.values() for t in _tokens(v)]
+    if isinstance(value, list):
+        return [t for v in value for t in _tokens(v)]
+    return []
+
+
+def _person_text(value: Any) -> list[str]:
+    """Every string of a result a person's value must never reach.
+
+    That is all but a keyed token's own token, and the network's handle and name,
+    which the parser keeps only in a form a registry gives a handle or as the owner's
+    own name, as _rdap_fact_problem holds.
+    """
+    if isinstance(value, dict):
+        skip = {"token"} if KEYED_TOKEN.fullmatch(str(value.get("token"))) else set()
+        if value.get("kind") == "network":
+            skip |= {"handle", "name"}
+        return [s for k, v in value.items() if k not in skip for s in _person_text(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _person_text(v)]
+    return [value] if isinstance(value, str) else []
+
+
+# The text each reply keeps around its person slots when they hold RDAP_NEUTRAL, read once
+# with the real parser, before any stand-in: a person's value found in it proves nothing.
+RDAP_AROUND = {
+    kind: frozenset(
+        text.casefold()
+        for text in _person_text(
+            osint_parse.rdap_json_v1(
+                rdap_reply(kind, "person", RDAP_NEUTRAL),
+                subject,
+                kind,
+                osint_parse.Redactor(RDAP_KEY, "redact"),
+            )
+        )
+    )
+    for kind, subject in RDAP_SUBJECTS.items()
+}
+
+
+def _registry_form(handle: str) -> bool:
+    """Whether a network handle is in a form a registry gives one: the American Registry for Internet Numbers (ARIN)
+    form, an address range or a prefix."""
+    if ARIN_HANDLE.fullmatch(handle):
+        return True
+    first, between, last = handle.partition(" - ")
+    try:
+        if between:
+            ipaddress.ip_address(first)
+            ipaddress.ip_address(last)
+        else:
+            ipaddress.ip_network(handle, strict=True)
+    except ValueError:
+        return False
+    return True
+
+
+def _organization_key(name: str) -> str:
+    return "".join(c for c in name.casefold() if c.isalnum())
+
+
+def _two_letters(value: Any) -> bool:
+    return isinstance(value, str) and bool(COUNTRY.fullmatch(value))
+
+
+def _contact_problem(contact: Any) -> str | None:
+    # A contact that is not a mapping is left to check_facts.
+    if not isinstance(contact, dict):
+        return None
+    roles = contact.get("roles")
+    for role in roles if isinstance(roles, list) else []:
+        if role not in RDAP_ROLES:
+            return f"the contact role {str(role)[:80]!r} is not one RDAP registers"
+    country = contact.get("country")
+    if country is not None and not _two_letters(country):
+        return f"the contact country {str(country)[:80]!r} is not two letters"
+    return None
+
+
+def _registration_problem(fact: dict[str, Any]) -> str | None:
+    status = fact.get("status")
+    for word in status if isinstance(status, list) else []:
+        if word not in RDAP_STATUS:
+            return f"the status {str(word)[:80]!r} is not one RDAP registers"
+    servers = fact.get("nameservers")
+    for server in servers if isinstance(servers, list) else []:
+        if not isinstance(server, str) or not HOST.fullmatch(server):
+            return f"the name server {str(server)[:80]!r} is not a host name"
+    registrar = fact.get("registrar")
+    iana = registrar.get("iana_id") if isinstance(registrar, dict) else None
+    if iana is not None and not (isinstance(iana, str) and IANA_ID.fullmatch(iana)):
+        return f"the IANA registrar id {str(iana)[:80]!r} is not a number"
+    return None
+
+
+def _network_problem(fact: dict[str, Any]) -> str | None:
+    handle, name, owner = fact.get("handle"), fact.get("name"), fact.get("owner")
+    if handle is not None and not (isinstance(handle, str) and _registry_form(handle)):
+        return f"the network handle {str(handle)[:80]!r} is in no form a registry gives one"
+    if name is not None and not (
+        isinstance(name, str)
+        and isinstance(owner, str)
+        and _organization_key(name)
+        and _organization_key(name) == _organization_key(owner)
+    ):
+        return f"the network name {str(name)[:80]!r} is not its owner's"
+    kept = fact.get("type")
+    words = kept.split() if isinstance(kept, str) else []
+    if kept is not None and not (words and all(w in NETWORK_TYPE_WORDS for w in words)):
+        return f"the network type {str(kept)[:80]!r} holds a word no registry uses"
+    country = fact.get("country")
+    if country is not None and not _two_letters(country):
+        return f"the network country {str(country)[:80]!r} is not two letters"
+    blocks = fact.get("blocks")
+    for block in blocks if isinstance(blocks, list) else []:
+        if "%" in str(block):
+            return f"the network block {str(block)[:80]!r} names an IPv6 scope id"
+    return None
+
+
+def _rdap_fact_problem(fact: dict[str, Any], kind: str) -> str | None:
+    """The first property one fact of a `kind` reply breaks, or None."""
+    which, subject = fact.get("kind"), RDAP_SUBJECTS[kind]
+    if which not in RDAP_KINDS[kind]:
+        return f"a fact of the kind {which!r}, where a {kind} reply gives {sorted(RDAP_KINDS[kind])}"
+    if which == "name":
+        name = fact.get("value")
+        if not isinstance(name, str) or not HOST.fullmatch(name):
+            return f"the name {str(name)[:80]!r} is not a host name"
+        under = name == subject or name.endswith("." + subject)
+        if fact.get("under_subject") is not under:
+            return f"the name {name!r} has under_subject {fact.get('under_subject')!r}"
+        return None
+    if which == "address_range":
+        block = fact.get("value")
+        if "%" in str(block):
+            return f"the address range {str(block)[:80]!r} names an IPv6 scope id"
+        try:
+            inside = ipaddress.ip_network(subject).subnet_of(
+                ipaddress.ip_network(str(block))
+            )
+        except (TypeError, ValueError):
+            inside = False
+        if not inside or fact.get("contains_subject") is not True:
+            return f"the address range {str(block)[:80]!r} does not hold {subject}"
+        return None
+    events = fact.get("events")
+    for key, day in events.items() if isinstance(events, dict) else []:
+        if not isinstance(day, str) or not DAY.fullmatch(day):
+            return f"the {key} date {str(day)[:80]!r} is not a day"
+    contacts = fact.get("contacts")
+    for contact in contacts if isinstance(contacts, list) else []:
+        if problem := _contact_problem(contact):
+            return problem
+    if which == "registration":
+        return _registration_problem(fact)
+    return _network_problem(fact)
+
+
+def _rdap_problem(parsed: Any, kind: str, person: str | None = None) -> str | None:
+    """The first property an RDAP result breaks, `person` being what its person slots held, or None.
+
+    Every result measured here comes from a change to the reply alone, so check_facts must
+    never refuse one: the lane files that FieldError infra_fatal, a fault in Knight, which a
+    target could then raise at will. A refusal is named first, with any other property broken.
+    """
+    try:
+        parsers.check_facts("rdap_json_v1", parsed)
+    except parsers.FieldError as exc:
+        refused = (
+            "a reply alone made check_facts refuse the result, which the lane files as"
+            f" a fault in Knight: the result breaks its declaration: {exc}"
+        )
+        return "; ".join(
+            filter(None, (refused, _rdap_shape_problem(parsed, kind, person)))
+        )
+    return _rdap_shape_problem(parsed, kind, person)
+
+
+def _rdap_shape_problem(parsed: Any, kind: str, person: str | None) -> str | None:
+    listed = parsed.get("facts") if isinstance(parsed, dict) else None
+    # A fact that is not a mapping is left to check_facts below.
+    facts = (
+        [f for f in listed if isinstance(f, dict)] if isinstance(listed, list) else []
+    )
+    for text in _strings(parsed):
+        if _unsafe(text):
+            return f"the result kept {text[:80]!r}"
+    for token in _tokens(parsed):
+        if not KEYED_TOKEN.fullmatch(token):
+            return f"the person token {token[:80]!r} is not a keyed token"
+    for fact in facts:
+        if problem := _rdap_fact_problem(fact, kind):
+            return problem
+    probe = CONTROL.sub("", person or "").strip().casefold()[:64]
+    if len(probe) >= 3 and not any(probe in text for text in RDAP_AROUND[kind]):
+        if any(probe in text.casefold() for text in _person_text(facts)):
+            return f"the person {str(person)[:80]!r} is in the result outside a token"
+    return None
+
+
+def _kept_as(name: Any, value: str) -> str:
+    """What became of an organization's name: kept whole, cleaned, capped, or none kept."""
+    if not isinstance(name, str):
+        return "none"
+    if len(name) >= MAX_FIELD:
+        return "capped"
+    return "whole" if name == value.strip() else "cleaned"
+
+
+def _rdap_outcome(parsed: Any, slots: str, value: str, red: Any) -> tuple[Any, ...]:
+    facts = parsed.get("facts") if isinstance(parsed, dict) else None
+    by_kind = {
+        f.get("kind"): f for f in facts or [] if isinstance(f, dict) and "kind" in f
+    }
+    main = by_kind.get("registration") or by_kind.get("network") or {}
+    contacts = [c for c in main.get("contacts") or [] if isinstance(c, dict)]
+    registrar = main.get("registrar") if isinstance(main.get("registrar"), dict) else {}
+    held = {
+        "handle": main.get("handle") is not None,
+        "name": main.get("name") is not None,
+        "type": main.get("type") is not None,
+        "country": main.get("country") is not None,
+        "iana_id": registrar.get("iana_id") is not None,
+        "status": bool(main.get("status")),
+        "nameserver": bool(main.get("nameservers")),
+        "registration": "registration" in (main.get("events") or {}),
+        "contact country": any(c.get("country") is not None for c in contacts),
+        "roles": any(set(c.get("roles") or []) - {"registrant"} for c in contacts),
+    }
+    if slots == "person":
+        # Only the network's handle and name can keep a value from a person slot, and only by their shape.
+        kept = tuple(s for s in ("handle", "name") if held[s])
+        if red.withheld:
+            return ("withheld", kept)
+        return ("tokenized" if _tokens(parsed) else "nothing", kept)
+    name = registrar.get("name") if "registration" in by_kind else main.get("owner")
+    return (_kept_as(name, value), tuple(s for s in RDAP_SLOTS if held[s]))
+
+
+def rdap_facts() -> Callable[[str], Measurement]:
+    """A value in the person slots, then the organization slots, of a domain and an address range reply.
+
+    The parser keeps it inert: a person's value only as a keyed token, an
+    organization's name cleaned and capped, and every other field in its shape. The
+    signature is one outcome for each of RDAP_PASSES.
+    """
+
+    def measure(value: str) -> Measurement:
+        outcomes: list[tuple[Any, ...]] = []
+        violation = None
+        for kind, slots in RDAP_PASSES:
+            red = osint_parse.Redactor(RDAP_KEY, "redact")
+            reply = rdap_reply(kind, slots, value)
+            try:
+                parsed = osint_parse.rdap_json_v1(reply, RDAP_SUBJECTS[kind], kind, red)
+            except parse.ParseError as exc:
+                outcomes.append(("refused", str(exc)[:40]))
+                continue
+            person = value if slots == "person" else None
+            problem = _rdap_problem(parsed, kind, person)
+            if violation is None and problem is not None:
+                violation = (
+                    f"the {kind} reply with the value in its {slots} slots: {problem}"
+                )
+            outcomes.append(_rdap_outcome(parsed, slots, value, red))
+        return Measurement(tuple(outcomes), violation)
+
+    return measure
+
+
+def rdap_bytes(case: Mapping[str, Any]) -> bytes:
+    """A corpus document as the bytes of a reply.
+
+    doc is a reply written as YAML and sent as JSON, in `encoding` when one is
+    named, a bare domain reply when none is given; entities is that many contacts
+    side by side in it, and depth a chain of contacts that many deep; latin1 is text
+    whose every character is one byte; nest is that many arrays, each inside the last.
+    """
+    if "latin1" in case:
+        return str(case["latin1"]).encode("latin-1")
+    if "nest" in case:
+        return b"[" * case["nest"] + b"]" * case["nest"]
+    doc = case.get("doc", {"objectClassName": "domain", "ldhName": RDAP_DOMAIN})
+    if "entities" in case:
+        people = [
+            _entity(["technical"], ["fn", {}, "text", f"Person {n}"])
+            for n in range(case["entities"])
+        ]
+        doc = dict(doc, entities=people)
+    if "depth" in case:
+        chain: list[dict[str, Any]] = []
+        for n in range(case["depth"]):
+            chain = [
+                _entity(
+                    ["technical"], ["fn", {}, "text", f"Person {n}"], entities=chain
+                )
+            ]
+        doc = dict(doc, entities=chain)
+    return json.dumps(doc).encode(case.get("encoding", "utf-8"))
+
+
+def rdap_document(case: Mapping[str, Any]) -> tuple[str, int, int]:
+    """What the parser makes of a whole reply: refused, or kept with its contacts and unknown roles counted.
+
+    A kept reply must still hold every property the value pass measures, so a
+    violation fails the caller at once.
+    """
+    kind = case.get("kind", "domain")
+    red = osint_parse.Redactor(RDAP_KEY, "redact")
+    try:
+        parsed = osint_parse.rdap_json_v1(
+            rdap_bytes(case), RDAP_SUBJECTS[kind], kind, red
+        )
+    except parse.ParseError:
+        return ("refused", 0, 0)
+    problem = _rdap_problem(parsed, kind)
+    assert problem is None, problem
+    counts = parsed["counts"]
+    return ("kept", counts["contacts"], counts["unknown_roles"])
+
+
+# --- mail posture ----------------------------------------------------------------------
+# A domain's owner writes the text (TXT) records Knight reads for its mail posture
+# (osint_parse.mail_posture_v1): the Sender Policy Framework (SPF) record at the apex,
+# the Domain-based Message Authentication, Reporting and Conformance (DMARC) record and
+# its report addresses, the Mail Transfer Agent Strict Transport Security (MTA-STS) id
+# and a DomainKeys Identified Mail (DKIM) key. The parser keeps each term and tag only
+# in its shape and turns a report address into a keyed token. A reply that does not
+# parse, answers another question or holds a TXT string that is not UTF-8 costs only
+# its own question.
+
+MAIL_SUBJECT = "example.com"
+MAIL_KEY = b"m" * 32
+MAIL_EXCHANGE = f"mail.{MAIL_SUBJECT}"
+# The selector whose key holds the value, then one whose key never does.
+MAIL_SELECTORS = ("s1", "s2")
+DKIM_KEY = "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC1"
+MX_QUESTION = f"MX {MAIL_SUBJECT}"
+SPF_QUESTION = f"TXT {MAIL_SUBJECT}"
+# Each question mail_posture_v1 asks, with the posture key its answer fills; a selector's answer fills its own key
+# under dkim.
+MAIL_READS: dict[str, tuple[str, ...]] = {
+    MX_QUESTION: ("mx",),
+    SPF_QUESTION: ("spf",),
+    f"TXT _dmarc.{MAIL_SUBJECT}": ("dmarc",),
+    f"TXT _mta-sts.{MAIL_SUBJECT}": ("mta_sts",),
+    **{f"TXT {s}._domainkey.{MAIL_SUBJECT}": ("dkim", s) for s in MAIL_SELECTORS},
+}
+# The records of a domain that hides nothing: an MX host name, or the text of each TXT record.
+MAIL_CLEAN: dict[str, list[Any]] = {
+    MX_QUESTION: [MAIL_EXCHANGE],
+    SPF_QUESTION: ["v=spf1 mx include:_spf.example.net ip4:192.0.2.0/24 -all"],
+    f"TXT _dmarc.{MAIL_SUBJECT}": [
+        f"v=DMARC1; p=reject; rua=mailto:dmarc@{MAIL_SUBJECT}"
+    ],
+    f"TXT _mta-sts.{MAIL_SUBJECT}": ["v=STSv1; id=20260101T000000"],
+    **{f"TXT {s}._domainkey.{MAIL_SUBJECT}": [DKIM_KEY] for s in MAIL_SELECTORS},
+}
+# The questions whose reply the value pass never changes.
+MAIL_SPARED = frozenset(
+    {MX_QUESTION, f"TXT {MAIL_SELECTORS[1]}._domainkey.{MAIL_SUBJECT}"}
+)
+SPF_QUALIFIERS = frozenset({"+", "-", "~", "?"})
+DMARC_TAGS = ("p", "sp", "pct", "adkim", "aspf", "fo")
+DMARC_TAG = re.compile(r"[a-z0-9:]{1,16}")
+STS_ID = re.compile(r"[A-Za-z0-9]{1,32}")
+DKIM_WORDS = frozenset({"absent", "revoked", "present"})
+# The real host name check, kept before a stand-in can replace it.
+HOST_NAME = osint_parse._host
+# The outcome of a value no TXT string may hold: the four questions whose record holds it are unparseable and nothing
+# of theirs is read, as the order of mail_outcome lists it.
+MAIL_NOT_UTF8 = (None, 0, 0, 0, None, None, 4)
+
+
+def mail_raw(hex_text: str) -> str:
+    """A corpus byte string as text: each byte that is not UTF-8 becomes the escape that _wire turns back into it."""
+    return bytes.fromhex(hex_text).decode("utf-8", "surrogateescape")
+
+
+def _wire(text: str) -> bytes:
+    return text.encode("utf-8", "surrogateescape")
+
+
+def _txt_strings(record: Any) -> list[bytes]:
+    """The strings of one TXT record: the text in strings of at most 255 bytes, its hex bytes, or the strings given.
+
+    A record in the corpus is text, {hex: bytes}, or {strings: [bytes, ...]}, each bytes value written as hex.
+    """
+    if isinstance(record, Mapping) and "strings" in record:
+        return [bytes.fromhex(s) for s in record["strings"]]
+    data = (
+        bytes.fromhex(record["hex"])
+        if isinstance(record, Mapping)
+        else _wire(str(record))
+    )
+    return [data[at : at + 255] for at in range(0, len(data), 255)] or [b""]
+
+
+def mail_reply(
+    question: str, records: Sequence[Any], rcode: str | None = None
+) -> bytes:
+    """A resolver's reply to `question` ("TXT _dmarc.example.com") holding `records`, as dnspython writes it."""
+    qtype, name = question.split(" ", 1)
+    query = dns.message.make_query(name, qtype)
+    query.id = 0
+    reply = dns.message.make_response(query)
+    if rcode is not None:
+        reply.set_rcode(dns.rcode.from_text(rcode))
+    rdatas: list[Any] = []
+    for record in records:
+        if qtype == "MX":
+            exchange = dns.name.from_text(str(record))
+            rdatas.append(
+                dns.rdtypes.ANY.MX.MX(dns.rdataclass.IN, dns.rdatatype.MX, 10, exchange)
+            )
+        else:
+            strings = _txt_strings(record)
+            rdatas.append(
+                dns.rdtypes.ANY.TXT.TXT(dns.rdataclass.IN, dns.rdatatype.TXT, strings)
+            )
+    if rdatas:
+        reply.answer.append(dns.rrset.from_rdata_list(f"{name}.", 300, rdatas))
+    return reply.to_wire()
+
+
+def mail_records(value: str) -> dict[str, str]:
+    """The TXT record of each question the value pass changes, with `value` in every term and tag it can steer."""
+    v = value
+    dmarc = f"v=DMARC1; p={v}; sp={v}; pct=100; rua=mailto:{v}; ruf=mailto:reports@{v}"
+    return {
+        SPF_QUESTION: f"v=spf1 include:{v} ip4:{v} ip6:{v} redirect={v} -all",
+        f"TXT _dmarc.{MAIL_SUBJECT}": dmarc,
+        f"TXT _mta-sts.{MAIL_SUBJECT}": f"v=STSv1; id={v}",
+        f"TXT {MAIL_SELECTORS[0]}._domainkey.{MAIL_SUBJECT}": f"v=DKIM1; k=rsa; p={v}",
+    }
+
+
+def _decodes(data: bytes) -> bool:
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _read(posture: Mapping[str, Any], question: str) -> bool:
+    """Whether the posture holds what the answer to `question` fills."""
+    held: Any = posture
+    for key in MAIL_READS[question]:
+        held = held.get(key) if isinstance(held, Mapping) else None
+    return bool(held)
+
+
+def _host_name(name: Any) -> bool:
+    return isinstance(name, str) and HOST_NAME(name) == name
+
+
+def _posture_problem(posture: Mapping[str, Any]) -> str | None:
+    """The first property the posture's SPF, DMARC, MTA-STS, DKIM or MX part breaks, or None."""
+    spf = posture.get("spf")
+    if isinstance(spf, Mapping):
+        qualifier = spf.get("all")
+        if qualifier is not None and qualifier not in SPF_QUALIFIERS:
+            return (
+                f"the SPF all qualifier {str(qualifier)[:80]!r} is not one SPF defines"
+            )
+        for name in spf.get("includes") or []:
+            if not _host_name(name):
+                return f"the SPF include {str(name)[:80]!r} is not a host name"
+    dmarc = posture.get("dmarc")
+    if isinstance(dmarc, Mapping):
+        for tag in DMARC_TAGS:
+            kept = dmarc.get(tag)
+            if tag in dmarc and not (
+                isinstance(kept, str) and DMARC_TAG.fullmatch(kept)
+            ):
+                return f"the DMARC tag {tag}={str(kept)[:80]!r} is not 1 to 16 letters, digits or colons"
+        for key in ("rua_domains", "ruf_domains"):
+            for name in dmarc.get(key) or []:
+                if not _host_name(name):
+                    return (
+                        f"the DMARC report domain {str(name)[:80]!r} is not a host name"
+                    )
+    sts = posture.get("mta_sts")
+    sid = sts.get("id") if isinstance(sts, Mapping) else None
+    if sid is not None and not (isinstance(sid, str) and STS_ID.fullmatch(sid)):
+        return f"the MTA-STS id {str(sid)[:80]!r} is not 1 to 32 letters or digits"
+    dkim = posture.get("dkim")
+    for selector, word in dkim.items() if isinstance(dkim, Mapping) else []:
+        if word not in DKIM_WORDS:
+            return f"the DKIM word {str(word)[:80]!r} for {selector!r} is not absent, revoked or present"
+    mx = posture.get("mx")
+    for entry in mx if isinstance(mx, list) else []:
+        host = entry.get("host") if isinstance(entry, Mapping) else None
+        if not _host_name(host):
+            return f"the MX host {str(host)[:80]!r} is not a host name"
+    return None
+
+
+def _mail_fact_problem(
+    fact: Mapping[str, Any], posture: Mapping[str, Any]
+) -> str | None:
+    """The first property a name or address range fact breaks, or None."""
+    value, question = fact.get("value"), fact.get("question")
+    if fact.get("kind") == "name":
+        mx = posture.get("mx")
+        hosts = (
+            [e.get("host") for e in mx if isinstance(e, Mapping)]
+            if isinstance(mx, list)
+            else []
+        )
+        if value not in hosts:
+            return f"the name {str(value)[:80]!r} is not an MX host the reply named"
+        if question != MX_QUESTION:
+            return f"the name {value!r} has the question {str(question)[:80]!r}, where it came from {MX_QUESTION}"
+        # Decided here and never by osint_parse._under, so a parser whose check is wrong cannot also be the oracle.
+        under = isinstance(value, str) and (
+            value == MAIL_SUBJECT or value.endswith("." + MAIL_SUBJECT)
+        )
+        if fact.get("under_subject") is not under:
+            return f"the name {value!r} has under_subject {fact.get('under_subject')!r}"
+        return None
+    try:
+        network = str(ipaddress.ip_network(str(value)))
+    except ValueError:
+        network = None
+    if network != value:
+        return f"the address range {str(value)[:80]!r} is not a network"
+    # ipaddress reads what follows '%' as an IPv6 scope id and writes it back, so the round trip above keeps one.
+    if "%" in value:
+        return f"the address range {value[:80]!r} names an IPv6 scope id"
+    if question != SPF_QUESTION:
+        return f"the address range {value!r} has the question {str(question)[:80]!r}, where it came from {SPF_QUESTION}"
+    return None
+
+
+def _mail_problem(
+    parsed: Any, spared: frozenset[str], broken: frozenset[str]
+) -> str | None:
+    """The first property a mail posture breaks, or None.
+
+    `spared` are the questions whose reply hides nothing, which must be read;
+    `broken` are those whose reply holds a TXT string that is not UTF-8, which must
+    cost their question.
+    """
+    listed = parsed.get("facts") if isinstance(parsed, dict) else None
+    # A fact that is not a mapping is left to check_facts below.
+    facts = (
+        [f for f in listed if isinstance(f, dict)] if isinstance(listed, list) else []
+    )
+    for fact in facts:
+        kind = fact.get("kind")
+        if kind not in ("mail_posture", "name", "address_range"):
+            return f"a fact of the kind {kind!r}, where a mail posture gives a posture, names and address ranges"
+    postures = [f for f in facts if f.get("kind") == "mail_posture"]
+    if len(postures) != 1:
+        return f"the result holds {len(postures)} postures, where it gives one"
+    for text in _strings(parsed):
+        if _unsafe(text):
+            return f"the result kept {text[:80]!r}"
+    for token in _tokens(parsed):
+        if not KEYED_TOKEN.fullmatch(token):
+            return f"the report address token {token[:80]!r} is not a keyed token"
+    for text in _strings(parsed):
+        if "@" in text and not KEYED_TOKEN.fullmatch(text):
+            return f"the mailbox {text[:80]!r} is in the result outside a token"
+    posture = postures[0]
+    if problem := _posture_problem(posture):
+        return problem
+    unanswered, unparseable = posture.get("unanswered"), posture.get("unparseable")
+    unanswered = unanswered if isinstance(unanswered, list) else []
+    unparseable = unparseable if isinstance(unparseable, list) else []
+    for question in unparseable:
+        if question in spared:
+            return f"the question {question} was counted unparseable, though its reply never held the value"
+    for question in sorted(spared):
+        if question in unanswered or not _read(posture, question):
+            return f"the reply to {question}, which never held the value, was not read"
+    for question in sorted(broken):
+        if question not in unparseable or _read(posture, question):
+            return f"the reply to {question} holds a TXT string that is not UTF-8, and it was read"
+    for fact in facts:
+        if fact.get("kind") != "mail_posture" and (
+            problem := _mail_fact_problem(fact, posture)
+        ):
+            return problem
+    try:
+        parsers.check_facts("mail_posture_v1", parsed)
+    except parsers.FieldError as exc:
+        return f"the result breaks its declaration: {exc}"
+    return None
+
+
+def _part(posture: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    part = posture.get(key)
+    return part if isinstance(part, Mapping) else {}
+
+
+def mail_outcome(parsed: Any) -> tuple[Any, ...]:
+    """Whether an SPF record was read and the includes it kept, the DMARC tags kept and report addresses tokenized,
+    whether the MTA-STS id was refused, the word for the selector whose key holds the value, and the questions
+    counted unparseable. Each part the posture lacks is None or 0.
+    """
+    listed = parsed.get("facts") if isinstance(parsed, dict) else None
+    facts = listed if isinstance(listed, list) else []
+    posture = next(
+        (f for f in facts if isinstance(f, dict) and f.get("kind") == "mail_posture"),
+        {},
+    )
+    spf, dmarc, sts, dkim = (
+        _part(posture, k) for k in ("spf", "dmarc", "mta_sts", "dkim")
+    )
+    counts = parsed.get("counts") if isinstance(parsed, dict) else None
+    unparseable = counts.get("unparseable", 0) if isinstance(counts, dict) else 0
+    people = [p for key in ("rua_people", "ruf_people") for p in dmarc.get(key) or []]
+    return (
+        spf.get("present"),
+        len(spf.get("includes") or []),
+        sum(tag in dmarc for tag in DMARC_TAGS),
+        len(people),
+        sts.get("id") is None if sts else None,
+        dkim.get(MAIL_SELECTORS[0]),
+        unparseable,
+    )
+
+
+def mail_posture() -> Callable[[str], Measurement]:
+    """A value in the SPF terms, the DMARC tags and report addresses, the MTA-STS id and a DKIM key: the parser keeps
+    it inert.
+
+    The MX reply and the second selector's key never hold the value and must
+    still be read; a record whose bytes are not UTF-8 must cost its question. The
+    signature is mail_outcome.
+    """
+
+    def measure(value: str) -> Measurement:
+        changed = mail_records(value)
+        records = {**MAIL_CLEAN, **{q: [r] for q, r in changed.items()}}
+        answers: dict[str, bytes | None] = {
+            q: mail_reply(q, rs) for q, rs in records.items()
+        }
+        broken = frozenset(q for q, r in changed.items() if not _decodes(_wire(r)))
+        red = osint_parse.Redactor(MAIL_KEY, "redact")
+        try:
+            parsed = osint_parse.mail_posture_v1(
+                answers, MAIL_SUBJECT, list(MAIL_SELECTORS), red
+            )
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        return Measurement(
+            mail_outcome(parsed), _mail_problem(parsed, MAIL_SPARED, broken)
+        )
+
+    return measure
+
+
+def _document_reply(case: Mapping[str, Any]) -> bytes | None:
+    """The reply a corpus document gives its question.
+
+    none is no reply; for is the question the reply answers instead; records are
+    its records (the clean ones when none are given); rcode is its response code;
+    cut keeps that many of its bytes; junk is that many zero bytes after it.
+    """
+    if case.get("none"):
+        return None
+    question = case["question"]
+    body = mail_reply(
+        case.get("for", question),
+        case.get("records", MAIL_CLEAN[question]),
+        case.get("rcode"),
+    )
+    if "cut" in case:
+        body = body[: case["cut"]]
+    return body + b"\0" * case.get("junk", 0)
+
+
+def mail_document(case: Mapping[str, Any]) -> tuple[str, int, Any, dict[str, Any]]:
+    """What the parser makes of a domain whose reply to one question is the document's.
+
+    The outcome is kept, unanswered or unparseable for that question, with the
+    questions counted unparseable, the SPF part of the posture, and each name
+    fact's under_subject by its name. Every other question must still be read, so
+    a violation fails the caller at once.
+    """
+    answers: dict[str, bytes | None] = {
+        q: mail_reply(q, rs) for q, rs in MAIL_CLEAN.items()
+    }
+    question = case.get("question")
+    if question is not None:
+        answers[question] = _document_reply(case)
+    red = osint_parse.Redactor(MAIL_KEY, "redact")
+    parsed = osint_parse.mail_posture_v1(
+        answers, MAIL_SUBJECT, list(MAIL_SELECTORS), red
+    )
+    problem = _mail_problem(parsed, frozenset(MAIL_READS) - {question}, frozenset())
+    assert problem is None, problem
+    posture = parsed["facts"][0]
+    if question in posture["unparseable"]:
+        outcome = "unparseable"
+    elif question in posture["unanswered"]:
+        outcome = "unanswered"
+    else:
+        outcome = "kept"
+    names = {
+        f["value"]: f.get("under_subject")
+        for f in parsed["facts"]
+        if f.get("kind") == "name"
+    }
+    return outcome, parsed["counts"]["unparseable"], posture.get("spf"), names
+
+
+# --- Censys and Shodan hosts -----------------------------------------------------------
+# Censys and Shodan answer with what their scans saw at one address, and whoever runs
+# that address writes most of it: each service's name and transport, the address a
+# service names, the autonomous system's number and name, the country and the place
+# below it, the DNS names, the banners, and in a Censys reply the WHOIS names and
+# contacts. The parser keeps a service name, a transport, a country and an autonomous
+# system number (ASN) only in the shape the source writes them, keeps a service only on
+# the address asked about, drops and counts the rest, and turns each Censys WHOIS value
+# that could name a person into a keyed token, or counts it withheld.
+
+HOST_SUBJECT = "198.51.100.7"
+HOST_KEY = b"h" * 32
+HOST_PARSERS = ("censys_host_v1", "shodan_host_v1")
+# The forms each parser keeps, read before any stand-in widens the parser's own.
+HOST_SERVICE = {
+    "censys_host_v1": osint_parse.CENSYS_SERVICE,
+    "shodan_host_v1": osint_parse.SHODAN_MODULE,
+}
+HOST_TRANSPORTS = {
+    "censys_host_v1": osint_parse.CENSYS_TRANSPORTS,
+    "shodan_host_v1": osint_parse.SHODAN_TRANSPORTS,
+}
+HOST_ASN = re.compile(r"AS([1-9][0-9]{0,9})")
+HOST_COUNTRY = re.compile(r"[A-Z]{2}")
+# The services each reply holds whole whatever the value, so the parser must keep them.
+HOST_SPARED = {
+    "censys_host_v1": ({"port": 80, "transport": "tcp", "service": "HTTP"},),
+    "shodan_host_v1": (
+        {"port": 80, "transport": "tcp", "service": "http"},
+        {"port": 8443, "transport": None, "service": None},
+    ),
+}
+# The counts each reply must give whatever the value, one for every slot that holds it.
+HOST_COUNTED = {
+    "censys_host_v1": {
+        "free_text_dropped": 5,
+        "names_dropped": 3,
+        "location_fields_dropped": 2,
+        "contacts": 1,
+    },
+    "shodan_host_v1": {
+        "free_text_dropped": 3,
+        "names_dropped": 4,
+        "location_fields_dropped": 2,
+        "banners_dropped": 1,
+        "service_fields_dropped": 1,
+        "tags_dropped": 1,
+    },
+}
+# The fact fields the parser keeps by their shape, which the checks above read.
+HOST_SHAPED = frozenset({"value", "services", "asn", "country"})
+# The categories a Censys WHOIS token can carry. An email's adds " at " and its host.
+CENSYS_CATEGORIES = frozenset(
+    {
+        "WHOIS organization name",
+        "WHOIS organization handle",
+        "WHOIS network name",
+        "WHOIS organization postal address",
+        osint_parse.OTHER,
+    }
+    | {
+        f"WHOIS {role} contact {what}"
+        for role in osint_parse.CENSYS_ROLES
+        for what in ("name", "handle", "email")
+    }
+)
+# What the slots hold when the measurement reads the text a reply keeps around them.
+HOST_NEUTRAL = "Neutral Person"
+
+
+def censys_doc(value: str) -> dict[str, Any]:
+    """A Censys host record with `value` in every field the address's owner can steer.
+
+    The service on port 443 is on the subject with the value as its name and
+    transport, the one on port 22 names the value as its address, and the one on
+    port 80 holds nothing of it.
+    """
+    services = [
+        {
+            "port": 443,
+            "protocol": value,
+            "transport_protocol": value,
+            "ip": HOST_SUBJECT,
+        },
+        {"port": 22, "protocol": "SSH", "transport_protocol": "tcp", "ip": value},
+        {"port": 80, "protocol": "HTTP", "transport_protocol": "tcp"},
+    ]
+    contact = {"handle": value, "name": value, "email": value}
+    organization = {
+        "handle": value,
+        "name": value,
+        "street": value,
+        "city": value,
+        "country": value,
+        "abuse_contacts": [contact],
+    }
+    resource = {
+        "ip": HOST_SUBJECT,
+        "services": services,
+        "autonomous_system": {"asn": value, "description": value, "name": value},
+        "location": {"country_code": value, "city": value, "country": value},
+        "dns": {
+            "names": [value],
+            "reverse_dns": {"names": [value]},
+            "forward_dns": {value: {"name": value}},
+        },
+        "whois": {
+            "network": {"handle": value, "name": value, "allocation_type": value},
+            "organization": organization,
+        },
+    }
+    return {"result": {"resource": resource}}
+
+
+def shodan_doc(value: str) -> dict[str, Any]:
+    """A Shodan host record with `value` in every field the address's owner can steer.
+
+    The services are laid out as censys_doc lays them out, and the ports list
+    names one more, 8443, that no service describes.
+    """
+    data = [
+        {
+            "port": 443,
+            "transport": value,
+            "_shodan": {"module": value},
+            "data": value,
+            "hostnames": [value],
+            "domains": [value],
+            "ip_str": HOST_SUBJECT,
+            "product": value,
+        },
+        {"port": 22, "transport": "tcp", "_shodan": {"module": "ssh"}, "ip_str": value},
+        {
+            "port": 80,
+            "transport": "tcp",
+            "_shodan": {"module": "http"},
+            "ip_str": HOST_SUBJECT,
+        },
+    ]
+    return {
+        "ip_str": HOST_SUBJECT,
+        "ip": value,
+        "asn": value,
+        "country_code": value,
+        "hostnames": [value],
+        "domains": [value],
+        "org": value,
+        "isp": value,
+        "os": value,
+        "city": value,
+        "country_name": value,
+        "tags": [value],
+        "ports": [80, 443, 8443],
+        "data": data,
+    }
+
+
+def host_reply(parser: str, value: str) -> bytes:
+    doc = censys_doc(value) if parser == "censys_host_v1" else shodan_doc(value)
+    return json.dumps(doc).encode()
+
+
+def _host_text(value: Any) -> list[str]:
+    """Every string of a host result a value must never reach.
+
+    That is all but the fields kept by their shape, a keyed token's own token, and
+    the host after " at " in a category, which names a mailbox's host on purpose.
+    """
+    if isinstance(value, dict):
+        skip = {"token"} if KEYED_TOKEN.fullmatch(str(value.get("token"))) else set()
+        if value.get("kind") == "host":
+            skip |= HOST_SHAPED
+        texts = []
+        for key, held in value.items():
+            if key in skip:
+                continue
+            if key == "category" and isinstance(held, str):
+                held = held.partition(" at ")[0]
+            texts += _host_text(held)
+        return texts
+    if isinstance(value, list):
+        return [s for v in value for s in _host_text(v)]
+    return [value] if isinstance(value, str) else []
+
+
+# The text each reply keeps around its slots when they hold HOST_NEUTRAL, read once with
+# the real parser, before any stand-in: a value found in it proves nothing.
+HOST_AROUND = {
+    parser: frozenset(
+        text.casefold()
+        for text in _host_text(
+            getattr(osint_parse, parser)(
+                host_reply(parser, HOST_NEUTRAL),
+                HOST_SUBJECT,
+                osint_parse.Redactor(HOST_KEY, "redact"),
+            )["facts"]
+        )
+    )
+    for parser in HOST_PARSERS
+}
+
+
+HOST_SERVICE_KEYS = frozenset({"port", "transport", "service"})
+
+
+def _service_problem(service: Any, parser: str) -> str | None:
+    if not isinstance(service, dict) or set(service) != HOST_SERVICE_KEYS:
+        keys = sorted(service) if isinstance(service, dict) else service
+        return f"the service keys {str(keys)[:80]} are not port, transport and service"
+    port, transport, name = service["port"], service["transport"], service["service"]
+    if type(port) is not int or not 1 <= port <= 65535:
+        return f"the service port {str(port)[:80]!r} is not a port number"
+    if transport is not None and not (
+        isinstance(transport, str) and transport in HOST_TRANSPORTS[parser]
+    ):
+        return f"the transport {str(transport)[:80]!r} is not one {parser} keeps"
+    if name is not None and not (
+        isinstance(name, str) and HOST_SERVICE[parser].fullmatch(name)
+    ):
+        return f"the service name {str(name)[:80]!r} is not in the form {parser} keeps"
+    return None
+
+
+def _censys_category(category: Any) -> bool:
+    if not isinstance(category, str):
+        return False
+    if category in CENSYS_CATEGORIES:
+        return True
+    # A category is cut at its cap, so the host after " at " may be cut too.
+    what, between, host = category.partition(" at ")
+    return (
+        bool(between)
+        and what.endswith(" contact email")
+        and what in CENSYS_CATEGORIES
+        and len(category) <= osint_parse.MAX_CATEGORY
+        and bool(re.fullmatch(r"[a-z0-9_.-]+", host))
+    )
+
+
+def _host_value_problem(
+    parsed: dict[str, Any], fact: dict[str, Any], parser: str, value: str
+) -> str | None:
+    """The first property a result breaks that only the value pass's reply decides."""
+    services = [s for s in fact.get("services") or [] if isinstance(s, dict)]
+    try:
+        own = ipaddress.ip_address(value) == ipaddress.ip_address(HOST_SUBJECT)
+    except ValueError:
+        own = False
+    if not own and any(s.get("port") == 22 for s in services):
+        return f"a service on another address, {value[:80]!r}, was kept"
+    for spared in HOST_SPARED[parser]:
+        if spared not in services:
+            return f"the service {spared}, which the reply held whole, was not read"
+    counts = parsed.get("counts")
+    counts = counts if isinstance(counts, dict) else {}
+    for key, want in HOST_COUNTED[parser].items():
+        if counts.get(key) != want:
+            return f"{key} was counted {counts.get(key)!r}, where the reply held {want}"
+    probe = CONTROL.sub("", value).strip().casefold()[:64]
+    if len(probe) >= 3 and not any(probe in text for text in HOST_AROUND[parser]):
+        if any(probe in text.casefold() for text in _host_text(fact)):
+            return f"the value {value[:80]!r} is in the result outside a shaped field"
+    return None
+
+
+def _host_problem(
+    parsed: Any, parser: str, subject: str, value: str | None = None
+) -> str | None:
+    """The first property a host result breaks, `value` being what the reply's slots held, or None."""
+    for text in _strings(parsed):
+        if _unsafe(text):
+            return f"the result kept {text[:80]!r}"
+    facts = parsed.get("facts") if isinstance(parsed, dict) else None
+    if not (isinstance(facts, list) and len(facts) == 1 and isinstance(facts[0], dict)):
+        return f"the result holds {str(facts)[:80]} where one host fact belongs"
+    fact = facts[0]
+    if fact.get("kind") != "host":
+        return f"a fact of the kind {fact.get('kind')!r}, where a host reply gives host"
+    if fact.get("value") != subject:
+        return f"the fact value {str(fact.get('value'))[:80]!r} is not the subject"
+    if fact.get("basis") != "inferred":
+        return f"the basis {str(fact.get('basis'))[:80]!r} is not inferred"
+    services = fact.get("services")
+    for service in services if isinstance(services, list) else []:
+        if problem := _service_problem(service, parser):
+            return problem
+    country, asn = fact.get("country"), fact.get("asn")
+    if country is not None and not (
+        isinstance(country, str) and HOST_COUNTRY.fullmatch(country)
+    ):
+        return f"the country {str(country)[:80]!r} is not two capital letters"
+    number = HOST_ASN.fullmatch(asn) if isinstance(asn, str) else None
+    if asn is not None and not (number and int(number.group(1)) < 2**32):
+        return f"the ASN {str(asn)[:80]!r} is not an autonomous system number"
+    for token in _tokens(parsed):
+        if not KEYED_TOKEN.fullmatch(token):
+            return f"the person token {token[:80]!r} is not a keyed token"
+    contacts = fact.get("contacts")
+    for contact in contacts if isinstance(contacts, list) else []:
+        category = contact.get("category") if isinstance(contact, dict) else None
+        if not _censys_category(category):
+            return f"the category {str(category)[:80]!r} is not one the parser gives"
+    if value is not None:
+        if problem := _host_value_problem(parsed, fact, parser, value):
+            return problem
+    try:
+        parsers.check_facts(parser, parsed)
+    except parsers.FieldError as exc:
+        return f"the result breaks its declaration: {exc}"
+    return None
+
+
+def host_outcome(parsed: Any, red: Any) -> tuple[Any, ...]:
+    """The port 443 service's name kept or dropped, whether its transport, the port 22
+    service, the country and the ASN were kept, and what became of a person's value."""
+    facts = parsed.get("facts") if isinstance(parsed, dict) else None
+    fact = facts[0] if isinstance(facts, list) and facts else {}
+    fact = fact if isinstance(fact, dict) else {}
+    services = [s for s in fact.get("services") or [] if isinstance(s, dict)]
+    probed = next((s for s in services if s.get("port") == 443), {})
+    if red.withheld:
+        people = "withheld"
+    else:
+        people = "tokenized" if _tokens(parsed) else "nothing"
+    return (
+        "kept" if probed.get("service") is not None else "dropped",
+        probed.get("transport") is not None,
+        any(s.get("port") == 22 for s in services),
+        fact.get("country") is not None,
+        fact.get("asn") is not None,
+        people,
+    )
+
+
+def host_facts(parser: str) -> Callable[[str], Measurement]:
+    """A value in every field of a host record the address's owner can steer: `parser` keeps it inert.
+
+    The signature is host_outcome's.
+    """
+
+    def measure(value: str) -> Measurement:
+        red = osint_parse.Redactor(HOST_KEY, "redact")
+        try:
+            parsed = getattr(osint_parse, parser)(
+                host_reply(parser, value), HOST_SUBJECT, red
+            )
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        problem = _host_problem(parsed, parser, HOST_SUBJECT, value)
+        return Measurement(host_outcome(parsed, red), problem)
+
+    return measure
+
+
+def host_bytes(case: Mapping[str, Any]) -> bytes:
+    """A corpus document as the bytes of a reply.
+
+    doc is a reply written as YAML and sent as JSON, in `encoding` when one is
+    named; resource is a Censys record, sent inside its result; many is that many
+    services on ports 1 and up; latin1 is text whose every character is one byte.
+    """
+    if "latin1" in case:
+        return str(case["latin1"]).encode("latin-1")
+    doc = case.get("doc")
+    if "resource" in case:
+        resource = dict(case["resource"])
+        if "many" in case:
+            resource["services"] = [
+                {"port": 1 + n, "protocol": "HTTP", "transport_protocol": "tcp"}
+                for n in range(case["many"])
+            ]
+        doc = {"result": {"resource": resource}}
+    elif "many" in case:
+        services = [
+            {"port": 1 + n, "transport": "tcp", "_shodan": {"module": "http"}}
+            for n in range(case["many"])
+        ]
+        doc = dict(doc, data=services)
+    return json.dumps(doc).encode(case.get("encoding", "utf-8"))
+
+
+def host_document(case: Mapping[str, Any]) -> tuple[Any, ...]:
+    """What a parser makes of a whole reply: refused, or kept with its services, those
+    unreadable, its ASN and its country.
+
+    A kept reply must still hold every property the value pass measures, so a
+    violation fails the caller at once.
+    """
+    parser = f"{case['parser']}_host_v1"
+    subject = case.get("subject", HOST_SUBJECT)
+    red = osint_parse.Redactor(HOST_KEY, "redact")
+    try:
+        parsed = getattr(osint_parse, parser)(host_bytes(case), subject, red)
+    except parse.ParseError:
+        return ("refused", 0, 0, None, None)
+    problem = _host_problem(parsed, parser, subject)
+    assert problem is None, problem
+    fact = parsed["facts"][0]
+    unreadable = parsed["counts"]["services_unreadable"]
+    return ("kept", len(fact["services"]), unreadable, fact["asn"], fact["country"])

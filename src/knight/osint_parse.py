@@ -24,9 +24,11 @@ saw, which is what the Censys and Shodan host parsers read. A Shodan host record
 keeps no person data: its names, banners and free text are dropped and counted.
 New names and address ranges are candidates. They never become targets.
 
-These parsers are not in the registry (parsers.py) yet; the crt.sh, RDAP, Censys
-and Shodan parsers decode a reply with parse.utf8, the strict UTF-8 check the tool
-parsers use, before reading it as JSON.
+These parsers are in the registry (parsers.py) with kind osint. osint.py runs
+them in its own process through parsers.facts, which passes each the arguments
+it takes, never through the parser sandbox. The crt.sh, RDAP, Censys and Shodan parsers decode a reply
+with parse.utf8, the strict UTF-8 check the tool parsers use, before reading it
+as JSON.
 """
 
 from __future__ import annotations
@@ -34,7 +36,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
-import json
 import re
 from collections import Counter
 from typing import Any
@@ -45,7 +46,7 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 
-from knight.parse import MAX_INPUT, MAX_ITEMS, ParseError, clean, utf8
+from knight.parse import MAX_INPUT, MAX_ITEMS, ParseError, clean, loads, utf8
 
 # Certificate entries read from one crt.sh reply, and distinct names kept from it.
 MAX_CERTS = 50_000
@@ -138,6 +139,23 @@ def _email_category(value: str, what: str) -> str:
     return f"{what} at {domain}" if domain else what
 
 
+def _network(
+    text: str, strict: bool
+) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """`text` as an address range, or None when it is not one or names an IPv6 scope id.
+
+    ipaddress keeps whatever follows a '%' as the scope id, control and override characters included, and str()
+    writes it back. A scope id names a link on one host, which no Sender Policy Framework (SPF) record or registry can mean, so a range that
+    names one is never kept. The '%' is the only way to write a scope id.
+    """
+    if "%" in text:
+        return None
+    try:
+        return ipaddress.ip_network(text, strict=strict)
+    except ValueError:
+        return None
+
+
 def _date(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
@@ -148,23 +166,29 @@ def _date(value: Any) -> str | None:
 def _json(body: bytes, what: str) -> Any:
     if len(body) > MAX_INPUT:
         raise ParseError(f"the {what} reply is larger than {MAX_INPUT} bytes")
-    # json.loads on bytes would guess UTF-16 or UTF-32 and pass a lone surrogate, so the reply is decoded strictly first.
-    text = utf8(body, f"the {what} reply")
-    try:
-        return json.loads(text)
-    except (ValueError, RecursionError) as exc:
-        raise ParseError(f"the {what} reply is not JSON") from exc
+    # json.loads on bytes would guess UTF-16 or UTF-32 and pass a lone surrogate, so the reply is decoded strictly
+    # first, and loads refuses a lone surrogate written as an escape ("\ud800"), which Redactor.person could not encode.
+    return loads(utf8(body, f"the {what} reply"), f"the {what} reply")
 
 
 # --- crt.sh --------------------------------------------------------------------
 
 
-def _issuer(dn: Any) -> str | None:
-    """The organization (O=) in a certificate authority's distinguished name: an organization, never a person."""
+def _issuer(dn: Any, red: Redactor) -> str | None:
+    """The organization (O=) in a certificate authority's distinguished name: an organization, never a person.
+
+    An O= value holding '@' is a mailbox, which is a person's: it is counted as one and no issuer is kept.
+    """
     if not isinstance(dn, str):
         return None
     m = re.search(r'(?:^|,\s*)O=(?:"([^"]{1,256})"|([^,]{1,256}))', dn[:2048])
-    return clean(m.group(1) or m.group(2)) if m else None
+    if m is None:
+        return None
+    value = m.group(1) or m.group(2)
+    if "@" in value:
+        red.person(value, _email_category(value, "certificate issuer email"))
+        return None
+    return clean(value)
 
 
 def crtsh_json_v1(body: bytes, subject: str, red: Redactor, under: list[str] | None = None) -> dict[str, Any]:
@@ -193,7 +217,7 @@ def crtsh_json_v1(body: bytes, subject: str, red: Redactor, under: list[str] | N
             value = entry.get(field)
             if isinstance(value, str):
                 found.update(value[:MAX_NAME_FIELD].splitlines()[:MAX_NAMES_PER_CERT])
-        first, last, issuer = _date(entry.get("not_before")), _date(entry.get("not_after")), _issuer(entry.get("issuer_name"))
+        first, last, issuer = _date(entry.get("not_before")), _date(entry.get("not_after")), _issuer(entry.get("issuer_name"), red)
         counted: set[str] = set()
         for raw in sorted(found):
             text = raw.strip()
@@ -315,8 +339,9 @@ def _contact(ent: dict[str, Any], roles: list[str], red: Redactor) -> dict[str, 
 def _registrar(ent: dict[str, Any]) -> dict[str, Any]:
     card = _vcard(ent)
     name = next((clean(n) for n in card.get("fn", []) if isinstance(n, str)), None)
+    ids = ent.get("publicIds")
     iana = next(
-        (str(p.get("identifier")) for p in ent.get("publicIds") or [] if isinstance(p, dict) and p.get("type") == "IANA Registrar ID" and re.fullmatch(r"\d{1,8}", str(p.get("identifier")))),
+        (str(p.get("identifier")) for p in (ids if isinstance(ids, list) else []) if isinstance(p, dict) and p.get("type") == "IANA Registrar ID" and re.fullmatch(r"\d{1,8}", str(p.get("identifier")))),
         None,
     )
     return {"name": name, "iana_id": iana}
@@ -341,9 +366,11 @@ def _blocks(doc: dict[str, Any]) -> list[str]:
     for cidr in (doc.get("cidr0_cidrs") or [])[:MAX_ITEMS] if isinstance(doc.get("cidr0_cidrs"), list) else []:
         try:
             prefix = cidr.get("v4prefix") or cidr.get("v6prefix")
-            blocks.append(ipaddress.ip_network(f"{prefix}/{int(cidr['length'])}"))
-        except (AttributeError, KeyError, TypeError, ValueError):
+            net = _network(f"{prefix}/{int(cidr['length'])}", strict=True)
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
             continue
+        if net is not None:
+            blocks.append(net)
     return sorted({str(b) for b in blocks})
 
 
@@ -370,7 +397,9 @@ NETWORK_TYPE_WORDS = frozenset(
 
 
 def _registry_handle(value: Any) -> str | None:
-    if not isinstance(value, str) or len(value) > 100:
+    # ipaddress keeps whatever follows a '%' as an IPv6 scope id, control characters and all, and no registry
+    # writes one into a handle, so a handle holding '%' is never kept in a registry's form.
+    if not isinstance(value, str) or len(value) > 100 or "%" in value:
         return None
     if ARIN_HANDLE.fullmatch(value):
         return value
@@ -719,11 +748,24 @@ def _answer(body: bytes, qname: str, qtype: str) -> tuple[str, list[Any]]:
     if len(msg.question) != 1 or msg.question[0].name != want or msg.question[0].rdtype != rdtype:
         raise ParseError(f"a DNS reply answers a different question than {qtype} {qname}")
     rcode = dns.rcode.to_text(msg.rcode())
-    return rcode, [rd for rrset in msg.answer if rrset.rdtype == rdtype for rd in rrset][:MAX_ITEMS]
+    rdatas = [rd for rrset in msg.answer if rrset.rdtype == rdtype for rd in rrset]
+    rdatas = rdatas[:MAX_ITEMS]
+    if rdtype == dns.rdatatype.TXT:
+        # A TXT record's strings are joined before the decode, since one character may be split across two of them.
+        # A record that is not UTF-8 costs the question: reading it with replacement characters
+        # would report a record the DNS did not send.
+        for rd in rdatas:
+            try:
+                b"".join(rd.strings).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                why = f"a DNS reply for {qtype} {qname} holds a TXT string that is not UTF-8"
+                raise ParseError(why) from exc
+    return rcode, rdatas
 
 
 def _txt(rdatas: list[Any]) -> list[str]:
-    return [b"".join(rd.strings).decode("utf-8", "replace")[:4096] for rd in rdatas]
+    # _answer has already refused a TXT reply that is not UTF-8, so this strict decode does not fail.
+    return [b"".join(rd.strings).decode("utf-8")[:4096] for rd in rdatas]
 
 
 def _tags(record: str) -> dict[str, str]:
@@ -754,10 +796,10 @@ def _spf(records: list[str]) -> tuple[dict[str, Any], list[str]]:
         elif name in ("include", "redirect") and (h := _host(value)) and len(out["includes"]) < MAX_ITEMS:
             out["includes"].append(h)
         elif name in ("ip4", "ip6"):
-            try:
-                ranges.append(str(ipaddress.ip_network(value, strict=False)))
-            except ValueError:
+            if (net := _network(value, strict=False)) is None:
                 out["unparseable_terms"] += 1
+            else:
+                ranges.append(str(net))
     # RFC 7208 section 4.6.4 allows 10 terms that cause DNS lookups; Knight counts the top record only.
     out["over_lookup_limit"] = out["dns_lookup_terms"] > 10
     return out, sorted(set(ranges))[:MAX_ITEMS]

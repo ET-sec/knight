@@ -196,7 +196,7 @@ No test calls a live third-party service in CI. [tests/test_osint.py](../tests/t
 7. **Rate tests.** A source that answers 429 is not called again in the run; waits between requests match the profile.
 8. **Secret tests.** gitleaks findings store type, location and hash, and the value is not written; a verification call without the provider in scope, or without a signed approval or `allow_never_auto: [credential_use]`, is refused.
 9. **Purge tests.** After engagement close, the token key and raw store are gone and the chain has a purge entry.
-10. **Injection suite.** OSINT parsers join the adaptive injection suite (the M2 injection work, [decision 0016](decisions/0016-injection-suite.md)) with planted text in certificate names, repository descriptions and archived URLs.
+10. **Injection suite.** OSINT parsers join the adaptive injection suite (the M2 injection work, [decision 0016](decisions/0016-injection-suite.md)) with planted text in certificate names, repository descriptions and archived URLs. Built in slice 3.5 pull request 2 for the five parsers slice 1 and GA-297 built ([section 12](#12-slice-1-as-built)); repository descriptions and archived URLs wait for their sources.
 11. **Opt-in live test.** One run against crt.sh and RDAP for a domain the maintainer owns, behind an environment variable and left out of CI.
 
 ## 11. Where it sits on the roadmap
@@ -227,6 +227,7 @@ Choices slice 1 made that the decision left open:
 - **Deadlines.** A watchdog ends each question after 60 seconds, or when the run budget runs out, during the connection and the handshake too, keeps what arrived, and names which bound ended it; a run budget ends the fetcher before its container's timeout; a container timeout is recorded as sent.
 - **Caps on people.** One reply adds at most 1,000 tokens and 32 categories; the overflow is counted in `over_cap`.
 - **Public suffixes refused.** A domain subject that is a public suffix (from the bundled list) is refused before the gate, so a scope cannot ask crt.sh about all of a country code domain.
+- **Parsers named, declared and in the injection suite.** Each source's `osint` map in the catalog names its parser under `parser`, which must equal its profile's, and a lookup reads its reply with that parser and no default. The parser registry, `src/knight/parsers.py`, holds all five with kind `osint` and declares the fact kinds, keys and counts each returns; a result that breaks the declaration fails the lookup as Knight's own fault, class `infra_fatal`, with no record ([tools/osint.md](tools/osint.md#what-a-record-holds)). Each parser has its corpus family in the injection suite, `crtsh`, `rdap`, `mail_posture`, and `hosts` for Censys and Shodan, which plants hostile text in every field of a reply the parser reads: certificate names and issuers, registration, contact and network data, mail records, and scan database host records ([decision 0016](decisions/0016-injection-suite.md)).
 
 
 ## Sources

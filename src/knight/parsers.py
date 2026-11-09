@@ -1,12 +1,16 @@
-"""The parser registry: one table naming every parser Knight runs on tool output.
+"""The parser registry: one table naming every parser Knight runs on tool output or an open source intelligence
+(OSINT) source's reply.
 
 An entry gives a parser's name, its kind, the function that reads the output,
 the run record field its records go to, the injection corpus family that
-tests it, or None while it has none, and the fields its records hold. The
-function bodies stay in parse.py; this module only names them. It imports
-parse, so parse imports it only inside parse.parse, since a load-time import
-back would be circular. The OSINT parsers in osint_parse.py are not in the
-table yet.
+tests it, which scripts/check_repo.py requires of every entry, and the fields
+its records hold. The function bodies stay in parse.py and osint_parse.py;
+this module only names them. It imports parse, so parse imports it only inside parse.parse, since a
+load-time import back would be circular. The OSINT parsers in osint_parse.py
+are in the table with kind osint and the record field facts. They take a reply, a subject and a redactor where a tool
+parser takes bytes alone, so parse and run_parser refuse their names, and
+osint.py calls them through facts, with the parser the catalog's osint map
+names for the source.
 
 Every record a tool parser returns is checked against its declared fields
 before anything else reads it: each key is declared, each declared key is
@@ -19,6 +23,14 @@ checked for its length where its declaration gives one, and a list of text
 for each item's length. The parsers clean list items themselves, except
 replay_v1's markers, which are Knight's own criteria table values, checked
 only for item length.
+
+An OSINT parser returns facts of several kinds and a set of counts, which
+OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
+its result to them as check_records holds a tool parser's records: each fact
+of a kind its parser declares, with that kind's keys, every value of its kind
+and within its cap, and no text holding a control or override character. A
+declared map may leave out a key marked optional, and an open map (a
+posture's DKIM selectors) checks each key it holds as text.
 
 For the confined parser child: each parser is a top-level
 function, so the child can import it by its module and name. replay_v1 reads
@@ -35,10 +47,13 @@ lists, dicts with text keys, and only the values JSON carries.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any, Literal
 
+from knight import osint_parse
 from knight.parse import CONTROL, MAX_FIELD, MAX_ITEMS, MAX_URL, PARSERS, RECORD_FIELD, REPLAY_HEADERS_MAX, ParseError, clean
 from knight.verify.web import VALUE_MAX
 
@@ -50,14 +65,23 @@ class FieldError(ParseError):
 @dataclass(frozen=True)
 class Field:
     kind: Literal["text", "int", "bool", "list", "map"]
-    cap: int | None = None  # text: the most characters; list: the most items, or None when the parser bounds them otherwise
+    # text: the most characters; list: the most items; an open map: the most keys. None when the parser bounds them
+    # otherwise.
+    cap: int | None = None
     nullable: bool = False  # the parser writes None when it found nothing
     item_cap: int | None = None  # a list of text: the most characters of one item
     keys: Mapping[str, Field] | None = None  # map: its declared keys
+    optional: bool = False  # a key of a map the parser writes only on some branches
+    items: Field | None = None  # list: the declaration each item meets
+    # An open map, whose keys the reply or the scope names: the declaration each value meets.
+    values: Field | None = None
+    key_cap: int | None = None  # an open map: the most characters of one key
 
 
-def _text(cap: int = MAX_FIELD, nullable: bool = False) -> Field:
-    return Field("text", cap, nullable)
+def _text(
+    cap: int = MAX_FIELD, nullable: bool = False, optional: bool = False
+) -> Field:
+    return Field("text", cap, nullable, optional=optional)
 
 
 def _basis(*keys: str) -> Field:
@@ -71,6 +95,9 @@ INT, BOOL = Field("int"), Field("bool")
 MAX_RECORDS = 100_000
 
 _SCALARS = (str, int, bool, type(None))
+# Half of a surrogate pair standing alone. A str can hold one (json.loads makes one from the escape "\ud800", as when a
+# sandbox child's records are read back), and UTF-8 cannot encode it, so no record or fact may hold one.
+SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 # Copied from the dict literals each parser builds in parse.py. Every key is always written; a nullable one may be None.
 FIELDS: dict[str, dict[str, Field]] = {
@@ -140,22 +167,257 @@ FIELDS: dict[str, dict[str, Field]] = {
 }
 
 
+# --- what an OSINT parser returns: facts of several kinds, and counts --------------------------------------------
+
+
+def _list(item: Field, cap: int | None = None, optional: bool = False) -> Field:
+    return Field("list", cap, items=item, optional=optional)
+
+
+def _map(
+    keys: Mapping[str, Field], nullable: bool = False, optional: bool = False
+) -> Field:
+    return Field("map", nullable=nullable, keys=keys, optional=optional)
+
+
+def _fact(**keys: Field) -> dict[str, Field]:
+    """A fact kind's keys: every fact has a kind, the value it is about and a basis, then its own keys."""
+    return {"kind": _text(), "value": _text(), "basis": _text(), **keys}
+
+
+OPTIONAL_INT, OPTIONAL_BOOL = Field("int", optional=True), Field("bool", optional=True)
+# A person-identifying value as osint_parse.Redactor.person writes it: a keyed token and its category.
+TOKEN = _map({"token": _text(), "category": _text()})
+SERVICE = _map(
+    {"port": INT, "transport": _text(nullable=True), "service": _text(nullable=True)}
+)
+EVENTS = _map(
+    {
+        key: _text(optional=True)
+        for key in ("registration", "expiration", "last_changed")
+    }
+)
+CONTACT = _map(
+    {
+        "roles": _list(_text(), len(osint_parse.RDAP_ROLES)),
+        "organization": _text(nullable=True),
+        "country": _text(nullable=True),
+        # At most one token for each jCard property read, and the jCard is read to MAX_ITEMS properties.
+        "people": _list(TOKEN, MAX_ITEMS),
+    }
+)
+# The longest question mail_posture_v1 asks: text (TXT) for a selector (at most 63 characters, osint.dkim_selectors)
+# under the DKIM label of a subject of at most 253.
+MAX_QUESTION = len("TXT ") + 63 + len("._domainkey.") + 253
+# osint.dkim_selectors passes at most 16 selectors, each at most 63 characters, and dkim holds one word for each.
+DKIM = Field("map", 16, values=_text(), key_cap=63)
+# A posture's spf, dmarc and mta_sts hold `present` alone when no record of theirs was found.
+SPF = _map(
+    {
+        "present": BOOL,
+        "records": OPTIONAL_INT,
+        "all": _text(nullable=True, optional=True),
+        "includes": _list(_text(), MAX_ITEMS, optional=True),
+        "dns_lookup_terms": OPTIONAL_INT,
+        "unparseable_terms": OPTIONAL_INT,
+        "over_lookup_limit": OPTIONAL_BOOL,
+    },
+    optional=True,
+)
+DMARC = _map(
+    {
+        "present": BOOL,
+        "records": OPTIONAL_INT,
+        # A tag is kept only when its value is 1 to 16 letters, digits or colons.
+        **{
+            tag: _text(16, optional=True)
+            for tag in ("p", "sp", "pct", "adkim", "aspf", "fo")
+        },
+        **{
+            f"{tag}_domains": _list(_text(), MAX_ITEMS, optional=True)
+            for tag in ("rua", "ruf")
+        },
+        **{
+            f"{tag}_people": _list(TOKEN, MAX_ITEMS, optional=True)
+            for tag in ("rua", "ruf")
+        },
+    },
+    optional=True,
+)
+MTA_STS = _map({"present": BOOL, "id": _text(32, nullable=True)}, optional=True)
+
+# Copied from the dict literals each OSINT parser builds in osint_parse.py, by parser, then by fact kind. A key the
+# parser writes on some branches only is optional; a nullable one may be None. question is declared where
+# mail_posture_v1 writes it, since osint.py checks the facts before it takes question out.
+OSINT_FACTS: dict[str, dict[str, dict[str, Field]]] = {
+    "crtsh_json_v1": {
+        "name": _fact(
+            found_in=_text(),
+            under_subject=BOOL,
+            wildcard=BOOL,
+            certificates=INT,
+            first_seen=_text(nullable=True),
+            last_seen=_text(nullable=True),
+            issuers=_list(_text(), 8),
+        ),
+    },
+    "rdap_json_v1": {
+        "registration": _fact(
+            status=_list(_text(), len(osint_parse.RDAP_STATUS)),
+            events=EVENTS,
+            registrar=_map(
+                {"name": _text(nullable=True), "iana_id": _text(nullable=True)},
+                nullable=True,
+            ),
+            nameservers=_list(_text(), MAX_ITEMS),
+            dnssec_signed=Field("bool", nullable=True),
+            contacts=_list(CONTACT, osint_parse.MAX_ENTITIES),
+        ),
+        "name": _fact(found_in=_text(), under_subject=BOOL),
+        "network": _fact(
+            handle=_text(nullable=True),
+            name=_text(nullable=True),
+            # A token for the handle, and one for the name.
+            people=_list(TOKEN, 2),
+            type=_text(nullable=True),
+            country=_text(nullable=True),
+            owner=_text(nullable=True),
+            # MAX_ITEMS blocks from the address range, and MAX_ITEMS more from the reply's prefixes.
+            blocks=_list(_text(), 2 * MAX_ITEMS),
+            events=EVENTS,
+            contacts=_list(CONTACT, osint_parse.MAX_ENTITIES),
+        ),
+        "address_range": _fact(found_in=_text(), contains_subject=BOOL),
+    },
+    "mail_posture_v1": {
+        "mail_posture": _fact(
+            unanswered=_list(_text(MAX_QUESTION)),
+            unparseable=_list(_text(MAX_QUESTION)),
+            dkim=DKIM,
+            accepts_mail=OPTIONAL_BOOL,
+            mx=_list(
+                _map({"preference": INT, "host": _text()}), MAX_ITEMS, optional=True
+            ),
+            spf=SPF,
+            dmarc=DMARC,
+            mta_sts=MTA_STS,
+        ),
+        "name": _fact(
+            found_in=_text(), under_subject=BOOL, question=_text(MAX_QUESTION)
+        ),
+        "address_range": _fact(found_in=_text(), question=_text(MAX_QUESTION)),
+    },
+    "censys_host_v1": {
+        "host": _fact(
+            services=_list(SERVICE, MAX_ITEMS),
+            asn=_text(nullable=True),
+            country=_text(nullable=True),
+            # Four WHOIS organization and network values, then a name, a handle and an email for each contact.
+            contacts=_list(
+                TOKEN, 4 + 3 * len(osint_parse.CENSYS_ROLES) * osint_parse.MAX_ENTITIES
+            ),
+        ),
+    },
+    "shodan_host_v1": {
+        # MAX_ITEMS services from data[], and MAX_ITEMS more from ports[].
+        "host": _fact(
+            services=_list(SERVICE, 2 * MAX_ITEMS),
+            asn=_text(nullable=True),
+            country=_text(nullable=True),
+        ),
+    },
+}
+
+
+def _counts(*ints: str, flags: tuple[str, ...] = ()) -> dict[str, Field]:
+    return {**{key: INT for key in ints}, **{key: BOOL for key in flags}}
+
+
+# The counts each OSINT parser returns beside its facts: every key always written.
+OSINT_COUNTS: dict[str, dict[str, Field]] = {
+    "crtsh_json_v1": _counts(
+        "certificates",
+        "names",
+        "outside_listed_subjects",
+        "unparseable",
+        flags=("truncated",),
+    ),
+    "rdap_json_v1": _counts("contacts", "unknown_roles"),
+    "mail_posture_v1": _counts("questions", "unanswered", "unparseable"),
+    "censys_host_v1": _counts(
+        "services",
+        "services_unreadable",
+        "service_names_dropped",
+        "names_dropped",
+        "free_text_dropped",
+        "location_fields_dropped",
+        "contacts",
+    ),
+    "shodan_host_v1": _counts(
+        "ports",
+        "services",
+        "services_unreadable",
+        "service_names_dropped",
+        "banners_dropped",
+        "service_fields_dropped",
+        "names_dropped",
+        "free_text_dropped",
+        "location_fields_dropped",
+        "tags_dropped",
+    ),
+}
+
+# The most facts one OSINT call may return: crtsh_json_v1 keeps at most MAX_NAMES names, and the other parsers far fewer.
+MAX_FACTS = osint_parse.MAX_NAMES + 100
+
+
 @dataclass(frozen=True)
 class Parser:
     name: str
     kind: Literal["tool", "osint"]
-    function: Callable[[bytes], list[dict[str, Any]]]
+    # A tool parser takes the output's bytes; an OSINT parser takes a reply, a subject and a redactor (osint_parse.py).
+    function: Callable[..., Any]
     record_field: str
     family: str | None
     fields: Mapping[str, Field]
+    # An OSINT parser's fact kinds with their keys, and its count keys; empty for a tool parser.
+    facts: Mapping[str, Mapping[str, Field]] = dataclass_field(default_factory=dict)
+    counts: Mapping[str, Field] = dataclass_field(default_factory=dict)
 
 
-# The injection corpus family under tests/injection/corpus/ for each parser; the rest get one in a later slice.
-_FAMILIES = {"nmap_xml_v1": "banners", "scrapling_crawl_v1": "pages"}
+# The injection corpus family under tests/injection/corpus/ for each parser; scripts/check_repo.py fails one with none.
+_FAMILIES = {
+    "nmap_xml_v1": "banners",
+    "scrapling_crawl_v1": "pages",
+    "zap_json_v1": "alerts",
+    "naabu_json_v1": "ports",
+    "replay_v1": "responses",
+    "crtsh_json_v1": "crtsh",
+    "rdap_json_v1": "rdap",
+    "mail_posture_v1": "mail_posture",
+    "censys_host_v1": "hosts",
+    "shodan_host_v1": "hosts",
+}
+
+# The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of
+# one shape, so their `fields` is empty and OSINT_FACTS and OSINT_COUNTS declare what they return.
+_OSINT = (
+    osint_parse.crtsh_json_v1,
+    osint_parse.rdap_json_v1,
+    osint_parse.mail_posture_v1,
+    osint_parse.censys_host_v1,
+    osint_parse.shodan_host_v1,
+)
 
 REGISTRY: dict[str, Parser] = {
     name: Parser(name, "tool", function, RECORD_FIELD[name], _FAMILIES.get(name), FIELDS[name]) for name, function in PARSERS.items()
 }
+for _osint in _OSINT:
+    _name = _osint.__name__
+    _declared = OSINT_FACTS[_name], OSINT_COUNTS[_name]
+    REGISTRY[_name] = Parser(
+        _name, "osint", _osint, "facts", _FAMILIES.get(_name), {}, *_declared
+    )
 
 
 def get(name: str) -> Parser:
@@ -164,6 +426,14 @@ def get(name: str) -> Parser:
         return REGISTRY[name]
     except KeyError as exc:
         raise ParseError(f"no parser named {name!r}") from exc
+
+
+def _tool(name: str) -> Parser:
+    """The entry for the tool parser `name`, or ParseError for an unknown name or an OSINT parser's."""
+    entry = get(name)
+    if entry.kind != "tool":
+        raise ParseError(f"{name} is an OSINT parser; osint.py reads it")
+    return entry
 
 
 def parse(name: str, data: bytes) -> list[dict[str, Any]]:
@@ -175,14 +445,46 @@ def parse(name: str, data: bytes) -> list[dict[str, Any]]:
 
 def run_parser(name: str, data: bytes) -> list[dict[str, Any]]:
     """The records the named tool parser reads from `data`, unchecked: check_records is the caller's next step."""
-    return get(name).function(data)
+    records: list[dict[str, Any]] = _tool(name).function(data)
+    return records
+
+
+def facts(
+    name: str,
+    answered: dict[str, bytes],
+    subject: str,
+    kind: str,
+    selectors: list[str],
+    red: osint_parse.Redactor,
+    under: list[str] | None = None,
+) -> dict[str, Any]:
+    """The facts and counts the named OSINT parser reads from a lookup's replies, `answered` mapping each question to
+    its reply body; ParseError for an unknown name or a tool parser's. mail_posture_v1 reads every answer; each other
+    parser reads the first body, and with none there is nothing to read."""
+    entry = get(name)
+    if entry.kind != "osint":
+        raise ParseError(f"{name} is a tool parser; parse reads it")
+    if name == "mail_posture_v1":
+        result: dict[str, Any] = entry.function(answered, subject, selectors, red)
+        return result
+    if not answered:
+        return {"facts": [], "counts": {}}
+    body = next(iter(answered.values()))
+    if name == "crtsh_json_v1":
+        result = entry.function(body, subject, red, under or [subject])
+    elif name == "rdap_json_v1":
+        result = entry.function(body, subject, kind, red)
+    else:
+        # censys_host_v1 and shodan_host_v1 take the body, the subject and the redactor alone.
+        result = entry.function(body, subject, red)
+    return result
 
 
 def check_records(name: str, records: object) -> None:
     """Refuse (FieldError) records the named parser's declaration does not allow, wherever they came from.
 
     Past the declared fields: at most MAX_RECORDS records, each a plain dict, and inside it only plain lists, dicts
-    with text keys, text, whole numbers, true or false and None.
+    with text keys, text, whole numbers, true or false and None. No text, key or value, holds a lone surrogate.
     """
     entry = get(name)
     if type(records) is not list:
@@ -198,6 +500,42 @@ def check_records(name: str, records: object) -> None:
             _plain(value, f"{where} field {key!r}")
 
 
+def check_facts(name: str, parsed: object) -> None:
+    """Refuse (FieldError) an OSINT parser's result its declaration does not allow.
+
+    The result is a plain dict of exactly facts and counts. facts is a list of at most MAX_FACTS plain dicts, each of
+    a kind the parser declares, with that kind's keys and values; counts holds exactly the declared count keys. Inside
+    both, only plain lists, dicts with text keys, text, whole numbers, true or false and None, and no text holding a
+    lone surrogate.
+    """
+    entry = get(name)
+    if entry.kind != "osint":
+        raise FieldError(f"{name} is not an OSINT parser, so it declares no facts")
+    if type(parsed) is not dict or set(parsed) != {"facts", "counts"}:
+        raise FieldError(f"{name} did not return exactly facts and counts")
+    facts, counts = parsed["facts"], parsed["counts"]
+    if type(facts) is not list:
+        raise FieldError(f"{name} facts is not a list")
+    count, cap = len(facts), MAX_FACTS
+    if count > cap:
+        raise FieldError(f"{name} returned {count} facts, more than the cap of {cap}")
+    for n, fact in enumerate(facts):
+        where = f"{name} fact {n}"
+        if type(fact) is not dict:
+            raise FieldError(f"{where} is not a plain mapping")
+        kind = fact.get("kind")
+        if type(kind) is not str or kind not in entry.facts:
+            # The kind may be anything the parser wrote, and the reason reaches the run record, so it is cleaned.
+            named = clean(repr(kind)) or ""
+            raise FieldError(f"{where} has a kind no declaration names: {named}")
+        _check(fact, entry.facts[kind], f"{where} ({kind})")
+        for key, value in fact.items():
+            _plain(value, f"{where} field {key!r}")
+    if type(counts) is not dict:
+        raise FieldError(f"{name} counts is not a mapping")
+    _check(counts, entry.counts, f"{name} counts")
+
+
 def _plain(value: object, where: str) -> None:
     # A stack in place of recursion, so a deeply nested value cannot exhaust the interpreter's own.
     stack = [value]
@@ -206,9 +544,12 @@ def _plain(value: object, where: str) -> None:
         if type(item) is dict:
             if not all(type(key) is str for key in item):
                 raise FieldError(f"{where} holds a key that is not text")
+            stack.extend(item)
             stack.extend(item.values())
         elif type(item) is list:
             stack.extend(item)
+        elif type(item) is str and SURROGATE.search(item):
+            raise FieldError(f"{where} holds a lone surrogate, which UTF-8 cannot encode")
         elif type(item) not in _SCALARS:
             raise FieldError(f"{where} holds a {clean(type(item).__name__)}, which is not a JSON value")
 
@@ -222,6 +563,8 @@ def _check(record: Any, fields: Mapping[str, Field], where: str) -> None:
         raise FieldError(f"{where} has a field no declaration names: {', '.join(undeclared)}")
     for key, field in fields.items():
         if key not in record:
+            if field.optional:
+                continue
             raise FieldError(f"{where} lacks its declared field {key!r}")
         _value(record[key], field, f"{where} field {key!r}")
 
@@ -237,6 +580,8 @@ def _value(value: Any, field: Field, where: str) -> None:
             raise FieldError(f"{where} is longer than its cap of {field.cap} characters")
         if CONTROL.search(value):
             raise FieldError(f"{where} holds a control or override character")
+        if SURROGATE.search(value):
+            raise FieldError(f"{where} holds a lone surrogate, which UTF-8 cannot encode")
     elif field.kind in ("int", "bool"):
         # bool is a subclass of int, so the type is matched exactly.
         if type(value) is not (int if field.kind == "int" else bool):
@@ -246,5 +591,29 @@ def _value(value: Any, field: Field, where: str) -> None:
             raise FieldError(f"{where} is not a list" + ("" if field.cap is None else f" of at most {field.cap} items"))
         if field.item_cap is not None and not all(isinstance(item, str) and len(item) <= field.item_cap for item in value):
             raise FieldError(f"{where} holds an item that is not text of at most {field.item_cap} characters")
+        if field.items is not None:
+            for n, item in enumerate(value):
+                _value(item, field.items, f"{where} item {n}")
+    elif field.values is not None:
+        _open(value, field, field.values, where)
     else:
         _check(value, field.keys or {}, where)
+
+
+def _open(value: Any, field: Field, values: Field, where: str) -> None:
+    # An open map's keys come from the reply or the scope (a DKIM selector), so each is checked as text is.
+    if not isinstance(value, dict):
+        raise FieldError(f"{where} is not a mapping")
+    if field.cap is not None and len(value) > field.cap:
+        raise FieldError(f"{where} is not a mapping of at most {field.cap} keys")
+    for key, item in value.items():
+        if not isinstance(key, str):
+            raise FieldError(f"{where} has a key that is not text")
+        longest = field.key_cap
+        if longest is not None and len(key) > longest:
+            raise FieldError(f"{where} has a key longer than {longest} characters")
+        if CONTROL.search(key):
+            raise FieldError(
+                f"{where} has a key holding a control or override character"
+            )
+        _value(item, values, f"{where} key {key!r}")
