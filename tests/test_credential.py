@@ -237,18 +237,24 @@ def test_revoking_twice_records_once(home):
 
 
 def test_the_renewer_renews_on_its_timer_and_stops_on_failure(home):
+    # A fixed 0.3 second sleep starved under load and saw fewer than two renewals. The test now waits for the second
+    # renewal against a 5 second deadline, and waits for the stopped renewer's thread to end before it counts.
+    import time
+
     c = cred()
     with credential.Renewer(c, every=timedelta(seconds=0.05)):
-        import time
-
-        time.sleep(0.3)
-    assert kinds().count("credential_renew") >= 2
+        deadline = time.monotonic() + 5
+        while kinds().count("credential_renew") < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert kinds().count("credential_renew") >= 2
+    reached = kinds().count("credential_renew")
     audit.append("lab-001", "call", {"run_id": "r1", "status": "refused"})
     with credential.Renewer(c, every=timedelta(seconds=0.05)) as r:
-        import time
-
-        time.sleep(0.2)
+        # Six ticks of the timer, then the thread must end on its own: the failed renewal stops it.
+        time.sleep(0.3)
+        r._thread.join(timeout=5)
         assert not r._thread.is_alive()
+    assert kinds().count("credential_renew") == reached
     with pytest.raises(credential.CredentialError):
         c.check()
 
