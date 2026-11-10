@@ -1,6 +1,6 @@
 # emulate lane
 
-Status: design. This lane is proposed in [roadmap.md](../roadmap.md) milestone M6 ("Atomic Red Team pushed over SSH or WinRM with no persistent agent") and in the market research gap list. The tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)) lists `invoke-atomic` and `caldera-import` as `proposed`, so the gate refuses every call in this lane today. Nothing here runs.
+Status: design. This lane is proposed in [roadmap.md](../roadmap.md) milestone M6 ("Atomic Red Team pushed over SSH or WinRM with no persistent agent") and in the market research gap list. The tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)) lists `invoke-atomic` and `caldera-import` as `proposed`. It also lists the cloud range tools `stratus-red-team`, `cloudgoat` and `iam-vulnerable` as `proposed` in this lane, and [cicd-and-cloud.md](cicd-and-cloud.md#emulation-and-lab-ranges-m4) describes them. The gate refuses all five for their status, so it refuses every call in this lane today. Nothing here runs.
 
 ## What this lane tests
 

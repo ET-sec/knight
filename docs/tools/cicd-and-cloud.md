@@ -92,7 +92,7 @@ out:                              # one record per failed check
 
 ## Cloud, container, database and backend platform tools (proposed)
 
-Owner decision 2026-10-15: these tools are planned for M6 (cloud, containers, databases and backend platforms) and M4 (emulation and lab ranges). Every one is `proposed`: no profile, parser, catalog entry or policy test exists, and the gate refuses them. Licenses and last activity were read from the GitHub API on 2026-10-15 [26]. Read-only tools sit in the `cloud-audit` lane. Tools that change state or attempt an escape cannot sit in a read-only lane; they need a separate exploit-class cloud lane, named when its first profile is written, where every call needs an approval and each never-auto effect asks unless the scope allows it by name.
+Owner decision 2026-10-15: these tools are planned for M6 (cloud, containers, databases and backend platforms) and M4 (emulation and lab ranges). Every one is `proposed`: no profile, parser or policy test exists, and the gate refuses them. Of these tools only Stratus Red Team, CloudGoat and Identity and Access Management (IAM) Vulnerable have catalog entries, as `stratus-red-team`, `cloudgoat` and `iam-vulnerable`, catalogued as `proposed` in lane `emulate`; the rest have none. Licenses and last activity were read from the GitHub API on 2026-10-15 [26]. Read-only tools sit in the `cloud-audit` lane. Tools that change state or attempt an escape cannot sit in a read-only lane; they need a separate exploit-class cloud lane, named when its first profile is written, where every call needs an approval and each never-auto effect asks unless the scope allows it by name.
 
 Every cloud call names an account, subscription or project the signed scope lists; see [Cloud rules of engagement](#cloud-rules-of-engagement).
 
@@ -236,7 +236,7 @@ These hold for every tool on this page.
 
 ## Emulation and lab ranges (M4)
 
-- **Stratus Red Team** runs granular cloud attack techniques mapped to MITRE ATT&CK (AWS, Azure, GCP, Kubernetes), each with warm-up, detonation and cleanup. Apache 2.0, last push 2026-10-15 [50]. It feeds the Joust with known techniques and runs only in a sandbox account, or in a client account with an exploit-class approval.
+- **Stratus Red Team** runs granular cloud attack techniques mapped to MITRE ATT&CK (AWS, Azure, GCP, Kubernetes), each with warm-up, detonation and cleanup. Apache 2.0, last push 2026-10-15 [50]. It feeds the Joust with known techniques and is meant only for a sandbox or throwaway account.
 - **CloudGoat** (BSD 3-Clause, last push 2026-10-14) and **IAM Vulnerable** (MIT, last push 2026-03-12) deploy deliberately vulnerable AWS scenarios with Terraform [51][52]. They become lab ranges in a throwaway account.
 
 ## Optional tools

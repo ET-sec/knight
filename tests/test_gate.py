@@ -19,6 +19,7 @@ import pytest
 from opabin import needs_opa
 
 from knight import audit, credential, gate, opa, run, scope
+from test_check_repo_catalog import CLOUD_RANGE_IDS
 from test_run import SCAN, home, verified  # noqa: F401 - fixtures
 
 REPO = Path(__file__).resolve().parents[1]
@@ -304,3 +305,16 @@ def test_a_colon_spelling_that_is_not_an_ipv6_address_gets_no_embedded_field(mon
         assert gate.carried(value) is None, value
         asked = asked_with(monkeypatch, dict(CALL, target=value, resolved_address=value))
         assert not set(gate.EMBEDDED_FIELDS) & asked.keys(), value
+
+
+# The cloud range tools are catalogued as proposed, and the gate refuses a call to each for its
+# status alone. Before the entries the gate refused each as a tool it did not know.
+@needs_opa
+@pytest.mark.parametrize("name", CLOUD_RANGE_IDS)
+def test_the_gate_refuses_each_cloud_range_tool_for_its_status_alone_in_lane_emulate(verified, name):  # noqa: F811 - fixtures
+    decision = gate.ask(dict(CALL, lane="emulate", tool=name), verified[0])
+    assert not decision.allow
+    assert f'tool "{name}" has status "proposed", which the gate refuses' in decision.reasons
+    # policy/gate.rego lane_may_use_tool holds only for a runnable tool, so the lane refusal comes from the status too.
+    assert set(decision.reasons) == {f'tool "{name}" has status "proposed", which the gate refuses',
+                                     f'lane "emulate" may not use "{name}"'}

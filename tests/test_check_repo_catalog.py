@@ -7,6 +7,7 @@ import importlib.util
 import re
 import shutil
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import gitrepo
 import pytest
@@ -565,3 +566,56 @@ def test_check_repo_runs_the_key_delivery_check(check, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert f"error: catalog: {CENSYS} passes the slot {{key}} in argv_by_profile.host; {KEY_RULE}" in out.splitlines()
     assert "1 errors, 0 warnings" in out
+
+
+# Three cloud range tools enter the catalog as proposed, in lane emulate. Each row is the id, the
+# Software Package Data Exchange (SPDX) license and the upstream repository read on 2026-11-09, and the never-auto
+# effects the entry carries.
+CLOUD_RANGES = (
+    ("stratus-red-team", "Apache-2.0", "/DataDog/stratus-red-team", ["privilege_escalation", "persistence", "data_change"]),
+    ("cloudgoat", "BSD-3-Clause", "/RhinoSecurityLabs/cloudgoat", ["data_change"]),
+    ("iam-vulnerable", "MIT", "/BishopFox/iam-vulnerable", ["data_change"]),
+)
+CLOUD_RANGE_IDS = tuple(row[0] for row in CLOUD_RANGES)
+# Every key a cloud range entry carries, and no other. A profiles map would class the tool from profile files that do
+# not exist. grandfathered is for a current tool the gate allows with no profile file; check_repo refuses it on a
+# proposed tool, and it would put the tool on the list that only shrinks. A version, image, digest or runtime key such
+# as isolation_min would be a pin or a setting ahead of the pull request that builds the image in milestone M6, and
+# check_catalog refuses no unknown key, so this set is what keeps them out.
+CLOUD_RANGE_KEYS = {"lanes", "class", "status", "origin", "never_auto", "license", "upstream", "last_reviewed", "notes"}
+
+
+@pytest.mark.parametrize(("name", "license_id", "path", "never_auto"), CLOUD_RANGES, ids=CLOUD_RANGE_IDS)
+def test_the_three_cloud_range_tools_are_catalogued_as_proposed_exploit_class_tools_in_lane_emulate(
+        check, name, license_id, path, never_auto):
+    assert check() == []
+    t = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"][name]
+    assert set(t) == CLOUD_RANGE_KEYS
+    assert t["lanes"] == ["emulate"]
+    assert t["class"] == "exploit"
+    assert t["status"] == "proposed"
+    assert t["origin"] == "third_party"
+    upstream = urlsplit(t["upstream"])
+    assert (upstream.scheme, upstream.netloc, upstream.path) == ("https", "github.com", path)
+    assert t["license"] == license_id
+    assert t["never_auto"] == never_auto
+    # No version, tag or digest in the notes either, which would read as a pin.
+    assert isinstance(t["notes"], str) and not re.search(r"\d\.\d|\bv\d|sha256", t["notes"])
+    # The gate refuses the tool for its status alone (policy/gate.rego tool_runnable), so the notes credit the refusal
+    # to the status. A missing profile, image or pin plays no part in the gate, and the scope has no cloud account target
+    # kind that could list the sandbox account the notes ask for: its cloud_accounts subjects (schemas/scope.schema.json)
+    # are the open source intelligence lane's, which policy/gate.rego osint_subject_ok takes for lookups only. No cloud
+    # account target decision record exists yet, so the notes name the milestone and no record.
+    assert "the gate refuses it because its status is proposed" in t["notes"]
+    assert "the scope has no cloud account target kind yet" in t["notes"]
+    assert "cloud_accounts subjects allow lookups only" in t["notes"]
+    assert "until cloud account target rules are designed and built in milestone M6" in t["notes"]
+    assert not re.search(r"pin exists, so the gate refuses|the scope lists|no cloud account kind|decision record",
+                         t["notes"])
+
+
+@pytest.mark.parametrize("name", CLOUD_RANGE_IDS)
+def test_a_cloud_range_tool_set_to_current_fails_the_checker_for_want_of_a_profile_file(check, name):
+    errors = check(lambda t: t[name].update(status="current"))
+    assert errors == [check.mod._no_profile(name, "emulate")]
+    assert errors[0].startswith(f"catalog: {name} has no profile file in lane emulate")
