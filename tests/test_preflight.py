@@ -238,3 +238,25 @@ def test_awaiting_signature_reads_only_a_verified_chain(home, tmp_path, keys, mo
     monkeypatch.setattr(audit, "read_text", lambda engagement: (_ for _ in ()).throw(audit.AuditError("broken")))
     call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {}}
     assert decision.awaiting_signature(call, {"sha256": "0" * 64, "rank": 1}, {}) is None
+
+
+def test_a_batch_dry_run_names_a_rank_waiting_for_a_signature_before_the_gate(home, tmp_path, keys, capsys, monkeypatch):
+    # Failed before its fix: knight run --calls --dry-run asked the gate about a rank its plan lists as
+    # waiting for a signature, where the real run refuses it before the gate as plan bookkeeping.
+    import json
+
+    from knight import audit
+
+    lab_with_effect(tmp_path, monkeypatch)
+    path = signed(tmp_path, keys)
+    out = tmp_path / "calls.json"
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(out), "--run-id", "r1"]) == 0
+    capsys.readouterr()
+    calls = json.loads(out.read_text())
+    entries = audit.read("lab-001")
+    monkeypatch.setattr(cli.gate, "ask", lambda *a, **k: pytest.fail("the dry run asked the gate about a rank waiting for a signature"))
+    assert cli.main(["run", "--scope", str(path), "--pub", str(keys[1]), "--calls", str(out), "--dry-run"]) == 2
+    shown = capsys.readouterr().out
+    assert "  refused before the gate:\n    - plan " in shown and " rank 1 waits for your signature: sign it with knight approve --plan and run it with --batch\n" in shown
+    assert shown.endswith(f"dry run: {len(calls)} calls, 0 allowed, {len(calls)} refused; nothing ran and nothing was written\n")
+    assert audit.read("lab-001") == entries

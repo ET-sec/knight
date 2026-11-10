@@ -9,17 +9,18 @@ Acronyms: continuous integration (CI), Static Analysis Results Interchange Forma
 ## The commands
 
 ```sh
-knight ci --scope <signed scope> --pub <operator public key> --calls <calls file> --sarif <file> [--fail-on critical|high|medium|low|informational] [--run-id ID] [--notes <notes file>] [--diff <file>] [--passphrase-fd N]
+knight ci --scope <signed scope> --pub <operator public key> --calls <calls file> (--sarif <file> | --dry-run) [--fail-on critical|high|medium|low|informational] [--run-id ID] [--notes <notes file>] [--diff <file>] [--passphrase-fd N]
 ```
 
 - `--scope` is the scope file, signed offline. The runner holds no private key ([what it refuses](#what-it-refuses-before-any-call)).
 - `--pub` is the operator's public key, the one the anchor pins; `scope.verify` refuses any other.
 - `--calls` is the jobs file: a JSON array, one JSON object, or JSON Lines with one job per line. A job names `lane`, `tool`, `profile`, `target` and `inputs`, and may name `focus` ([the diff](#the-pull-request-diff)). Any other key refuses the run, so a job carries no approval, plan, engagement or run id; `knight ci` fills the engagement from the verified scope and the run id from `--run-id`.
-- `--sarif` is the file to write. Its folder is made owner only when missing, and a folder another user owns, or one other users can write, is refused. A path inside the Knight home is refused too, since the job uploads the file and the home holds the sealed store and the audit chain.
+- `--sarif` is the file to write, needed unless `--dry-run` is given. Its folder is made owner only when missing, and a folder another user owns, or one other users can write, is refused. A path inside the Knight home is refused too, since the job uploads the file and the home holds the sealed store and the audit chain.
 - `--fail-on` is the lowest ZAP risk of a verified finding that exits 2. It defaults to high<!--fact:ci_fail_on_default-->.
 - `--run-id` is the run id of the calls; the replays run under it with `.verify` appended. The default is `ci-` and 12 random hexadecimal digits.
 - `--notes` is a tester's notes file to build the report model with. Without it `knight ci` uses its own fixed notes (`ci.NOTES`). The SARIF file holds nothing from either.
 - `--diff` is the pull request's list of changed paths, as `git diff --name-only -z --no-renames` writes it ([the diff](#the-pull-request-diff)).
+- `--dry-run` checks the scope and the calls file, leaves out the jobs the diff leaves out, and prints each call left in with its command, both hashes and the gate's answer, as `knight run --calls --dry-run` does. It refuses as `knight ci` does when no anchor is installed, the anchor has admin mode on, or the job's event is one `knight ci` refuses; it does not refuse a private key this user can read, and prints one line that starts `knight ci would refuse here:` and names it in the words `knight ci` refuses with. It verifies the scope read only, makes no key, runs no call, and writes no SARIF file, report model or record, so a `--sarif` given with it is never written. It exits 0 when no call left in is refused and 1 otherwise, a refusal before any call and a usage error included; it never exits 2. [SAFETY.md](SAFETY.md) says what every dry run checks and what it leaves out.
 
 ```sh
 knight report sarif <engagement> --scope <signed scope> --pub <operator public key> --notes <notes file> --out <file> [--at SEQ] [--passphrase-fd N]
@@ -34,6 +35,8 @@ It builds the full report model at the chain's head, or at entry `--at`, and wri
 | 0 | No verified finding reaches `--fail-on`, and nothing below went wrong |
 | 2 | A verified finding's ZAP risk is at or above `--fail-on`, and nothing below went wrong |
 | 1 | Any error: a refusal before any call, a usage error, a halted call, a paused run, a call refused or failed for an infrastructure failure class (`failure.INFRASTRUCTURE`), a verdict that could not be recorded, a halted engagement, or an error raised anywhere in the run |
+
+These are the codes of a run. `knight ci --dry-run` exits 0 or 1 only ([the commands](#the-commands)).
 
 1 wins over 2: a run that reached `--fail-on` and also met an error exits 1. A call the gate refuses for its own reasons, or a tool that fails, is coverage the SARIF file reports and does not change the code, with one exception: once the gate has refused 3<!--fact:injection_pause_refusals--> calls of one run for failure class `target_caused`, the dispatcher pauses the run as likely injection (`dispatch.PAUSE_AFTER_REFUSALS`), writes `injection_suspected` to the audit chain and refuses the rest of its calls, and the paused run exits 1. When a call was halted, the run paused or an infrastructure failure came up, the replays are skipped. A refusal before any call writes no SARIF file; a run that builds the document writes it whatever the code.
 
@@ -136,7 +139,7 @@ The tests check the document against the official SARIF 2.1.0<!--fact:sarif_vers
 
 ## What CI mode never does
 
-- Signs anything, or loads a private key to use it. It reads key files only to find a private key and refuse; a file it parses as a key, to tell what the file holds, is never used.
+- Signs anything, or loads a private key to use it. It reads key files only to find a private key and refuse, or name it in a dry run; a file it parses as a key, to tell what the file holds, is never used.
 - Takes a target from anywhere but the signed scope, or lets the diff add one.
 - Runs an exploit class call, an approval, a never-auto effect or an osint lane call.
 - Reads admin mode from the environment, or any environment variable that steers authorization. The GitHub Actions event lets no call through and adds no target: it can refuse a job, and, with the anchor and the CI runner marker, it enables one thing, `knight tools install --accept-lock`.

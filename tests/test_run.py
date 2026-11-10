@@ -1531,6 +1531,448 @@ def test_cli_run_exit_codes(verified, home, docker, tmp_path, capsys):
     assert cli.main(base) == 1
 
 
+def _dry_block(out, n):
+    """The lines a batch dry run printed for call `n`, after its `call n: ` prefix."""
+    return re.split(r"^(?:call \d+: |dry run: )", out, flags=re.M)[n + 1]
+
+
+def _dry_batch(verified, tmp_path, calls, *extra):
+    path = tmp_path / "calls.jsonl"
+    path.write_text("".join(json.dumps(c) + "\n" for c in calls))
+    return cli.main(["run", "--scope", str(verified[3]), "--pub", str(verified[2]), "--calls", str(path), "--dry-run", *extra])
+
+
+@needs_opa
+def test_run_calls_dry_run_prints_each_call_and_writes_nothing(verified, home, docker, tmp_path, capsys, monkeypatch):
+    # M4 PR7: knight run refused --calls with --dry-run, so a batch could not be seen before it ran.
+    from knight import supply
+
+    before = sorted(home.rglob("*"))
+    calls = [SCAN, dict(SCAN, run_id="r2", tool="naabu")]
+    real_verify, read_only = scope.verify, []
+    monkeypatch.setattr(scope, "verify", lambda *a, **k: read_only.append(k.get("read_only")) or real_verify(*a, **k))
+    assert _dry_batch(verified, tmp_path, calls) == 0
+    out = capsys.readouterr().out
+    for n, call in enumerate(calls):
+        dry = run.execute(dict(call), verified[0], verified[2], dry_run=True)
+        assert dry.status == "dry_run"
+        block = _dry_block(out, n)
+        assert block.startswith(f"scout/{call['tool']} on juice-shop.lab.test\n")
+        assert f"  argv: {' '.join(dry.argv)}\n" in block
+        assert f"  args_sha256: {dry.call['args_sha256']}\n" in block
+        assert f"  exec_sha256: {dry.call['exec_sha256']}\n" in block
+        assert "  gate, before the name lookup: allow\n" in block
+    assert out.endswith("dry run: 2 calls, 2 allowed, 0 refused; nothing ran and nothing was written\n")
+    # No record, no chain entry, no guard file, no key: the home holds what it held. No container and no guard started.
+    assert sorted(home.rglob("*")) == before == [supply.manifest_path().parent, supply.manifest_path()]
+    assert audit.entries("lab-001") == []
+    assert docker.calls == [] and docker.guards == [] and docker.resolve_guards == []
+    # The batch dry run verified the scope read only, so no passkey state was written; one call's dry run still writes it.
+    one = tmp_path / "one.json"
+    one.write_text(json.dumps(SCAN))
+    assert cli.main(["run", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(one), "--dry-run"]) == 0
+    assert read_only == [True, False]
+
+
+@needs_opa
+def test_run_calls_dry_run_prints_a_refused_calls_reasons_without_echoing_the_file(verified, home, docker, tmp_path, capsys):
+    # A refusal prints the gate's own reasons, the ones knight gate check prints; a field of the calls file the gate never
+    # reads is never printed, as the one-call dry run prints its whole call.
+    marker = "planted-" + os.urandom(8).hex()
+    refused = dict(SCAN, run_id="r2", target="keycloak.lab.test")
+    one = tmp_path / "one.json"
+    one.write_text(json.dumps(refused))
+    assert cli.main(["gate", "check", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(one)]) == 2
+    reasons = [line for line in capsys.readouterr().out.splitlines() if line.startswith("  - ")]
+    assert reasons
+    assert _dry_batch(verified, tmp_path, [dict(SCAN, note=marker), dict(refused, note=marker, exec_sha256=marker)]) == 2
+    out = capsys.readouterr().out
+    block = _dry_block(out, 1)
+    assert block.startswith("scout/nmap on keycloak.lab.test\n")
+    assert "  gate, before the name lookup: refuse\n" in block
+    assert all(f"  {line}\n" in block for line in reasons)
+    assert out.endswith("dry run: 2 calls, 1 allowed, 1 refused; nothing ran and nothing was written\n")
+    assert marker not in out
+    assert audit.entries("lab-001") == [] and docker.calls == []
+
+
+@needs_opa
+def test_run_calls_dry_run_cleans_every_value_it_prints_from_the_file(verified, home, docker, tmp_path, capsys):
+    # Every printed value from the calls file goes through the terminal cleaning, so a value cannot
+    # clear the operator's terminal or forge a block. Each planted value holds an escape sequence and a forged line.
+    forged = "\x1b[2J\x1b[31m\ncall 9: scout/nmap on juice-shop.lab.test\n  gate, before the name lookup: allow\n"
+    target = "x" + forged
+    calls = [
+        dict(SCAN, target=target),
+        dict(SCAN, tool="nmap" + forged),
+        dict(SCAN, profile="service_scan" + forged),
+        dict(SCAN, run_id="r9" + forged),
+        dict(SCAN, inputs={"port_profile": "top100" + forged}),
+        dict(SCAN, target="juice-shop.lab.test" + forged * 20),
+    ]
+    _dry_batch(verified, tmp_path, calls)
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\r" not in out
+    assert not [line for line in out.splitlines() if line.startswith("call 9:")]
+    assert [line.split(":")[0] for line in out.splitlines() if line.startswith("call ")] == [f"call {n}" for n in range(6)]
+    assert _dry_block(out, 0).startswith(f"scout/nmap on {output.terminal(target)}\n")
+    # A value longer than DRY_SHOWN once cleaned is cut there.
+    cut = output.terminal("juice-shop.lab.test" + forged * 20)
+    assert len(cut) > cli.DRY_SHOWN
+    assert _dry_block(out, 5).startswith(f"scout/nmap on {cut[:cli.DRY_SHOWN]} (cut)\n")
+    assert out.endswith("dry run: 6 calls, 0 allowed, 6 refused; nothing ran and nothing was written\n")
+    assert audit.entries("lab-001") == [] and docker.calls == []
+
+
+@needs_opa
+def test_run_calls_dry_run_names_what_it_does_not_check(verified, home, docker, tmp_path, capsys, monkeypatch):
+    # A lookup has no dry run, a call that does not build is refused before the gate, a call that raises does not stop
+    # the rest and is named in fixed words, an approval is never checked, and a long value is cut.
+    real_ask, asked = cli.gate.ask, []
+    monkeypatch.setattr(cli.gate, "ask", lambda call, scope_doc, **k: asked.append(call) or real_ask(call, scope_doc, **k))
+    marker = "planted-" + os.urandom(8).hex()
+    long_target = "x" * 400 + ".lab.test"
+    calls = [
+        {"engagement": "lab-001", "run_id": "o1", "lane": "osint", "tool": "crtsh", "target": "example.com"},
+        dict(SCAN, inputs={"port_profile": "all_tcp"}),
+        dict(SCAN, run_id=f"bad {marker}", target=long_target),
+        dict(SCAN, approval={"nonce": "n"}),
+        dict(ZAP_SCAN),
+    ]
+    assert _dry_batch(verified, tmp_path, calls) == 2
+    out = capsys.readouterr().out
+    assert _dry_block(out, 0) == "osint/crtsh on example.com\n  not checked: a lookup in the osint lane has no dry run\n"
+    assert _dry_block(out, 1).startswith("scout/nmap on juice-shop.lab.test\n  refused before the gate:\n    - ")
+    assert "port_profile" in _dry_block(out, 1) and "argv" not in _dry_block(out, 1)
+    # The exception names the run id it refuses; the dry run prints only its class, so the file's value never shows.
+    assert _dry_block(out, 2).splitlines() == [
+        f"scout/nmap on {long_target[:cli.DRY_SHOWN]} (cut)",
+        "  refused before the gate:",
+        "    - the call does not build (RunError)",
+    ]
+    assert marker not in out
+    assert _dry_block(out, 3).startswith("scout/nmap on juice-shop.lab.test\n  approval: a dry run checks none, so the gate is asked about the call without one\n  argv: ")
+    assert "approval" not in _dry_block(out, 4) and _dry_block(out, 4).startswith("web/zap/baseline on juice-shop.lab.test\n  argv: zap")
+    # Each gate answer is pinned. The call that carried an approval and the ZAP call are allowed, and
+    # the gate was asked about the call run.execute built, which holds no approval.
+    assert "  gate, before the name lookup: allow\n" in _dry_block(out, 3)
+    assert "  gate, before the name lookup: allow\n" in _dry_block(out, 4)
+    assert [c["tool"] for c in asked] == ["nmap", "zap"] and not any("approval" in c for c in asked)
+    assert out.endswith("dry run: 5 calls, 2 allowed, 2 refused, 1 not checked; nothing ran and nothing was written\n")
+    assert audit.entries("lab-001") == [] and docker.calls == []
+
+
+def test_run_calls_dry_run_asks_no_gate_where_a_target_needs_its_owners_proof(verified, home, docker, monkeypatch, capsys):
+    # Checking an owner's proof writes it to the audit chain, so a dry run under letter or internal mode asks no gate.
+    monkeypatch.setattr(authorize.Prover, "wanted", staticmethod(lambda scope: True))
+    monkeypatch.setattr(authorize.Prover, "attach", lambda *a, **k: pytest.fail("a dry run checked an owner's proof"))
+    monkeypatch.setattr(cli.gate, "ask", lambda *a, **k: pytest.fail("a dry run asked the gate"))
+    prover = authorize.Prover(verified[3], public_key=verified[2])
+    assert cli._dry_calls([dict(SCAN)], verified[0], verified[2], prover, True) == 2
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1] == "  approval: a dry run checks none, so the gate is asked about the call without one"
+    assert lines[-2:] == [
+        "  gate: not asked, since this scope's targets need their owner's proof, which Knight checks and records only as a call runs",
+        "dry run: 1 calls, 0 allowed, 0 refused, 1 not checked; nothing ran and nothing was written",
+    ]
+    assert audit.entries("lab-001") == [] and docker.calls == []
+
+
+@needs_opa
+def test_run_calls_dry_run_asks_the_gate_with_the_halt_and_the_profiles_class(verified, home, docker, monkeypatch, capsys):
+    # The gate sees what the run loop hands it: the scope a halt file marks halted, and the class the profile names.
+    real_load, real_ask, asked = profile.load, cli.gate.ask, []
+    monkeypatch.setattr(profile, "load", lambda *a, **k: profile.Profile(dict(real_load(*a, **k).data, isolation="gvisor")))
+    monkeypatch.setattr(cli.gate, "ask", lambda call, scope_doc, **k: asked.append((call, scope_doc)) or real_ask(call, scope_doc, **k))
+    monkeypatch.setattr(audit, "halted", lambda engagement: True)
+    # No reader is unlocked ahead of the calls: each is built with none, as the one-call dry run builds it.
+    real_execute, readers = run.execute, []
+    monkeypatch.setattr(run, "replay_reader", lambda *a, **k: pytest.fail("a dry run unlocked the key ahead of its calls"))
+    monkeypatch.setattr(run, "execute", lambda *a, reader=None, **k: readers.append(reader) or real_execute(*a, **k))
+    prover = authorize.Prover(verified[3], public_key=verified[2])
+    assert cli._dry_calls([dict(SCAN)], verified[0], verified[2], prover, False) == 2
+    assert readers == [None]
+    ((call, scope_doc),) = asked
+    assert call["isolation"] == "gvisor" and scope_doc["halted"] is True
+    out = capsys.readouterr().out
+    assert "  gate, before the name lookup: refuse\n" in out and "approval" not in out
+
+
+def test_run_calls_dry_run_names_a_gate_that_could_not_answer(verified, home, docker, monkeypatch, capsys):
+    # A gate that could not answer at all judged nothing, so the batch dry run never prints it as the
+    # gate's refusal, though it counts the call as refused, since the call would not run.
+    from knight import gate
+
+    monkeypatch.setattr(cli.gate, "ask", lambda *a, **k: gate.Decision(allow=False, reasons=["drill: no answer"], failure_class=failure.INFRA_TRANSIENT))
+    prover = authorize.Prover(verified[3], public_key=verified[2])
+    assert cli._dry_calls([dict(SCAN)], verified[0], verified[2], prover, False) == 2
+    out = capsys.readouterr().out
+    assert "  gate, before the name lookup: the gate could not answer\n    - drill: no answer\n" in _dry_block(out, 0)
+    assert "refuse\n" not in out
+    assert out.endswith("dry run: 1 calls, 0 allowed, 1 refused; nothing ran and nothing was written\n")
+    assert audit.entries("lab-001") == [] and docker.calls == []
+
+
+@needs_opa
+@pytest.mark.parametrize("key", ["no-chain", "evidence-key", "unreadable-key"])
+def test_run_calls_dry_run_of_a_replay_call_refuses_only_that_call_and_writes_nothing(verified, home, docker, tmp_path, monkeypatch, capsys, key):
+    # Failed before its fix: the batch dry run unlocked the engagement's key once before the first call,
+    # outside any call's guard, so an engagement with no evidence key refused the whole file in one line and no call was
+    # shown. Each call is now built as the one-call dry run builds it, and only the replay call reads the key.
+    # no-chain: the engagement has no audit chain, so the replay is refused before any key is read. evidence-key: the
+    # key is read and the replay is shown. unreadable-key: the chain vouches for the finding and its
+    # key cannot be unwrapped, which refuses that call alone, inside its own guard, while the scan is still shown.
+    finding = "F-" + "a" * 24
+    if key != "no-chain":
+        (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
+        finding = ftp["id"]
+    if key == "unreadable-key":
+        records.forget()
+
+        def unavailable(*a, **k):
+            raise keystore.KeystoreError("drill: the wrapped root cannot be read")
+
+        monkeypatch.setattr(keystore, "unwrapped", unavailable)
+    keyed = key == "evidence-key"
+    entries, started = audit.entries("lab-001"), len(docker.calls)
+    fake, before = watch_for_writes(monkeypatch, home)
+    calls = [SCAN, {**REPLAY, "inputs": {"finding": finding, "scheme": "http", "port": 3000}}]
+    assert _dry_batch(verified, tmp_path, calls) == (0 if keyed else 2)
+    shown = capsys.readouterr()
+    assert shown.err == ""
+    assert "  gate, before the name lookup: allow\n" in _dry_block(shown.out, 0)
+    replayed = _dry_block(shown.out, 1)
+    assert replayed.startswith("web/replay/request on juice-shop.lab.test\n")
+    if keyed:
+        assert "--path /ftp" in replayed and "  gate, before the name lookup: allow\n" in replayed
+        assert shown.out.endswith("dry run: 2 calls, 2 allowed, 0 refused; nothing ran and nothing was written\n")
+    else:
+        assert replayed.startswith("web/replay/request on juice-shop.lab.test\n  refused before the gate:\n    - ")
+        assert "argv" not in replayed
+        why = {"no-chain": "no audit chain for 'lab-001'",
+               "unreadable-key": "the evidence key for lab-001 is unavailable"}[key]
+        assert why in replayed, replayed
+        assert shown.out.endswith("dry run: 2 calls, 1 allowed, 1 refused; nothing ran and nothing was written\n")
+    assert sorted(home.rglob("*")) == before and audit.entries("lab-001") == entries
+    assert len(docker.calls) == started and fake.boxes == [] and fake.runs == []
+
+
+def signed_for(tmp_path, engagement):
+    """The lab scope for another engagement, signed with a key of its own: (scope path, public key)."""
+    path = tmp_path / f"{engagement}.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["engagement"] = engagement
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / f"{engagement}.key", tmp_path / f"{engagement}.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return path, public
+
+
+@needs_opa
+def test_run_calls_dry_run_reads_no_key_of_an_engagement_its_scope_does_not_name(verified, home, docker, tmp_path, monkeypatch, capsys):
+    # Failed before its fix: under a scope for lab-002, a replay call naming lab-001 and one of its
+    # findings was built with lab-001's evidence key, and the finding's path, which the scanned server supplied, was
+    # printed in the call's argv before the gate refused the engagement. A real run refuses that call before any key
+    # of lab-001 is read (keystore.scope_refusal), and so does the dry run now, in fixed words.
+    (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
+    other, pub = signed_for(tmp_path, "lab-002")
+    records.forget()
+    real_open, opened = records.open, []
+    monkeypatch.setattr(records, "open", lambda engagement, *a, **k: opened.append(engagement) or real_open(engagement, *a, **k))
+    real_unwrapped, unwrapped = keystore.unwrapped, []
+    monkeypatch.setattr(keystore, "unwrapped", lambda engagement, *a, **k: unwrapped.append(engagement) or real_unwrapped(engagement, *a, **k))
+    entries, started = audit.entries("lab-001"), len(docker.calls)
+    fake, before = watch_for_writes(monkeypatch, home)
+    path = tmp_path / "calls.jsonl"
+    calls = [dict(SCAN, engagement="lab-002"), {**REPLAY, "inputs": {"finding": ftp["id"], "scheme": "http", "port": 3000}}]
+    path.write_text("".join(json.dumps(c) + "\n" for c in calls))
+    assert cli.main(["run", "--scope", str(other), "--pub", str(pub), "--calls", str(path), "--dry-run"]) == 2
+    shown = capsys.readouterr()
+    assert shown.err == ""
+    assert "  gate, before the name lookup: allow\n" in _dry_block(shown.out, 0)
+    assert _dry_block(shown.out, 1) == ("web/replay/request on juice-shop.lab.test\n  refused before the gate:\n"
+                                        "    - the call does not name the engagement its verified scope is for; no evidence key is read for it\n")
+    assert "/ftp" not in shown.out and ftp["id"] not in shown.out
+    assert shown.out.endswith("dry run: 2 calls, 1 allowed, 1 refused; nothing ran and nothing was written\n")
+    # No reader was opened and no root unwrapped, for lab-001 or any engagement; nothing was written or started.
+    assert opened == [] and unwrapped == []
+    assert sorted(home.rglob("*")) == before and audit.entries("lab-001") == entries and audit.entries("lab-002") == []
+    assert len(docker.calls) == started and fake.boxes == [] and fake.runs == []
+
+
+@needs_opa
+def test_run_calls_dry_run_shows_a_call_naming_no_recorded_plan_rank_as_not_checked(verified, home, docker, tmp_path, monkeypatch, capsys):
+    # Failed before its fix: a call whose plan_sha256 and rank match no recorded plan passes
+    # both of the plan claim's refusals before the gate, since neither finds a candidate for it, so the dry run asked
+    # the gate about it as planned and printed allow. The run loop asks the gate the same and then refuses the call at
+    # its claim. The dry run now shows such a call as not checked and asks the gate nothing about it.
+    from knight import decision, gate, plan
+
+    doc = plan.make("lab-001", verified[3], verified[2])
+    decision.record_plan(doc, "p.json")
+    unrecorded = [dict(SCAN, run_id="r2", plan_sha256="a" * 64, rank=1),
+                  dict(SCAN, run_id="r3", plan_sha256=doc["sha256"], rank=len(doc["candidates"]) + 1)]
+    real_ask, asked = gate.ask, []
+
+    def ask(call, scope_doc, **k):
+        verdict = real_ask(call, scope_doc, **k)
+        asked.append((call, verdict))
+        return verdict
+
+    monkeypatch.setattr(gate, "ask", ask)
+    entries = audit.entries("lab-001")
+    assert _dry_batch(verified, tmp_path, [SCAN, *unrecorded]) == 2
+    out = capsys.readouterr().out
+    assert "  gate, before the name lookup: allow\n" in _dry_block(out, 0)
+    for n in (1, 2):
+        block = _dry_block(out, n)
+        assert block.endswith(f"\n{cli.DRY_UNRECORDED}\n") and "gate, before the name lookup" not in block
+    assert [call["run_id"] for call, _ in asked] == ["r1"]
+    assert out.endswith("dry run: 3 calls, 1 allowed, 0 refused, 2 not checked; nothing ran and nothing was written\n")
+    assert audit.entries("lab-001") == entries and docker.calls == []
+    # The run loop asks the gate about each such call as planned and the gate allows it; the plan claim then refuses it.
+    for call in unrecorded:
+        asked.clear()
+        result = run.execute(dict(call), verified[0], verified[2])
+        ((seen, verdict),) = asked
+        assert seen["planned"] is True and verdict.allow
+        assert result.status == "refused" and not result.gate_refused
+        assert result.reasons[0].startswith(f"plan {call['plan_sha256'][:12]} ")
+
+
+@needs_opa
+@pytest.mark.parametrize("why", ["stale", "claimed"])
+def test_run_calls_dry_run_refuses_a_recorded_plan_rank_its_plan_claim_refuses(verified, home, docker, tmp_path, monkeypatch, capsys, why):
+    # Fix on M4 PR7, failed before it: a call whose plan and rank match a recorded candidate passed every check the
+    # dry run asked, so it printed the gate's allow, while the run loop's plan claim (commit.check, asked read only
+    # before the call's first container) refuses it for another reason: its plan went stale, or its rank was already
+    # claimed. The dry run now asks that same check once the gate allows the call and prints its refusal, in the words
+    # the run gives.
+    from knight import decision, gate, plan
+
+    doc = plan.make("lab-001", verified[3], verified[2])
+    decision.record_plan(doc, "p.json")
+    planned = plan.calls(doc, "r2")[0]
+    if why == "stale":
+        # Work from another run lands after the plan was made.
+        audit.append("lab-001", "call", {"run_id": "r0", "status": "done"})
+    else:
+        held = planned | {"run_id": "r0", "exec_sha256": binding.exec_sha256(planned["lane"], planned["tool"], planned.get("profile"), planned.get("inputs"))}
+        decision.claim(held, {"sha256": doc["sha256"], "rank": 1}, verified[0])
+    real_ask, asked = gate.ask, []
+
+    def ask(call, scope_doc, **k):
+        verdict = real_ask(call, scope_doc, **k)
+        asked.append((call, verdict))
+        return verdict
+
+    monkeypatch.setattr(gate, "ask", ask)
+    entries = audit.entries("lab-001")
+    assert _dry_batch(verified, tmp_path, [SCAN, planned]) == 2
+    out = capsys.readouterr().out
+    assert "  gate, before the name lookup: allow\n" in _dry_block(out, 0)
+    block = _dry_block(out, 1)
+    assert "gate, before the name lookup" not in block and "allow" not in block
+    assert out.endswith("dry run: 2 calls, 1 allowed, 1 refused; nothing ran and nothing was written\n")
+    assert audit.entries("lab-001") == entries and docker.calls == []
+    # The gate allowed it as planned, as the run loop asks it.
+    assert [(call["run_id"], call.get("planned"), verdict.allow) for call, verdict in asked] == [("r1", None, True), ("r2", True, True)]
+    # The run refuses it at its plan claim, in the words the dry run printed.
+    result = run.execute(dict(planned), verified[0], verified[2])
+    assert result.status == "refused" and not result.gate_refused
+    expected = {"stale": f"plan {doc['sha256'][:12]} is stale: entry ", "claimed": f"plan {doc['sha256'][:12]} rank 1 was already claimed at entry "}[why]
+    assert result.reasons[0].startswith(expected), result.reasons
+    assert block.endswith(f"  refused at the plan claim, which a run asks after the gate and the name lookup:\n    - {result.reasons[0]}\n"), block
+
+
+@pytest.mark.parametrize("dry", [[], ["--dry-run"]], ids=["run", "dry-run"])
+@pytest.mark.parametrize("flag", ["--call", "--approval"])
+def test_run_calls_still_refuses_call_and_approval(verified, home, docker, tmp_path, capsys, monkeypatch, flag, dry):
+    # Only --dry-run joins --calls: one call's file and one call's approval still go with --call alone, whether or not
+    # --dry-run is given, and a batch is never dispatched with the flag dropped.
+    monkeypatch.setattr(cli.dispatch, "execute_many", lambda *a, **k: pytest.fail("the batch ran"))
+    monkeypatch.setattr(cli, "_dry_calls", lambda *a, **k: pytest.fail("the batch dry run ran"))
+    calls, other = tmp_path / "calls.jsonl", tmp_path / "other.json"
+    calls.write_text(json.dumps(SCAN) + "\n")
+    other.write_text(json.dumps(SCAN))
+    argv = ["run", "--scope", str(verified[3]), "--pub", str(verified[2]), "--calls", str(calls), *dry, flag, str(other)]
+    assert cli.main(argv) == 2
+    assert capsys.readouterr().err == "refuse: --calls runs a batch; --call and --approval are for one call\n"
+    assert audit.entries("lab-001") == [] and docker.calls == []
+
+
+# --- a dry run of each path writes nothing and starts nothing (M4 PR7, decision D2) ------------------------------------
+
+
+def watch_for_writes(monkeypatch, folder):
+    """A fake daemon behind container.backend and a trip on run.write_record, for a dry run that must start and write nothing.
+
+    The `docker` fixture's fake answers the docker command line and the guard seam; the fake daemon here answers a
+    container started through the backend seam, and labels each one as Docker would. Returns that daemon and what
+    `folder` held before the dry run.
+    """
+    fake = fakebackend.FakeBackend()
+    monkeypatch.setattr(container, "backend", lambda daemon=None: fake)
+    monkeypatch.setattr(run, "write_record", lambda *a, **k: pytest.fail("a dry run reached run.write_record"))
+    return fake, sorted(folder.rglob("*"))
+
+
+def assert_wrote_nothing(folder, before, docker, fake, engagement, run_ids=()):
+    """No run record, chain entry, guard or container: the D2 proof a dry run of any path must pass."""
+    # No run record, key, guard file or in-flight mark: the folder holds what it held, and the engagement has no folder.
+    assert sorted(folder.rglob("*")) == before
+    assert not records.engagement_dir(engagement).exists()
+    assert not any(records.run_dir(engagement, run_id).exists() for run_id in run_ids)
+    # No entry in the audit chain.
+    assert audit.entries(engagement) == []
+    # No docker command, so no container and no --label; no guard started or stopped through the guard seam.
+    assert docker.calls == [] and docker.guard_events == [] and docker.guards == [] and docker.resolve_guards == []
+    # No container, so no label, on the fake daemon behind the backend seam, and nothing else asked of it.
+    assert fake.boxes == [] and fake.runs == [] and fake.events == []
+
+
+@needs_opa
+def test_run_calls_dry_run_writes_no_chain_entry_record_guard_or_container(verified, home, docker, tmp_path, monkeypatch, capsys):
+    calls = [SCAN, dict(SCAN, run_id="r2", tool="naabu"), dict(SCAN, run_id="r3", target="keycloak.lab.test")]
+    fake, before = watch_for_writes(monkeypatch, home)
+    assert _dry_batch(verified, tmp_path, calls) == 2
+    out = capsys.readouterr().out
+    # The dry run went through the gate for every call: two allowed and one refused, none of them run.
+    assert out.count("  gate, before the name lookup: allow\n") == 2
+    assert out.endswith("dry run: 3 calls, 2 allowed, 1 refused; nothing ran and nothing was written\n")
+    assert_wrote_nothing(home, before, docker, fake, "lab-001", ["r1", "r2", "r3"])
+
+
+def tightened_passkey_settings():
+    """Passkey settings other than the defaults in the test home's knight.toml, so a scope verify that writes appends
+    a passkey_policy entry to the engagement's chain: the one write a dry run could reach before run.execute."""
+    from knight import passkey
+
+    passkey.home().mkdir(parents=True, exist_ok=True)
+    (passkey.home() / "knight.toml").write_text("[passkeys]\ndevice_bound = true\n")
+
+
+def assert_verify_would_write(scope_path, pub, engagement):
+    """A scope verify that writes appends the passkey_policy entry the dry run refused rather than write."""
+    scope.verify(scope_path, pub)
+    assert [e["kind"] for e in audit.entries(engagement)] == ["passkey_policy"]
+
+
+@needs_opa
+def test_run_calls_dry_run_refuses_where_its_scope_verify_would_write(verified, home, docker, tmp_path, monkeypatch, capsys):
+    # Every D2 test ran where a verify that writes writes nothing. With passkey settings other than
+    # the defaults, a verify that writes appends to the chain, so the batch dry run's read only verify refuses instead.
+    tightened_passkey_settings()
+    fake, before = watch_for_writes(monkeypatch, home)
+    assert _dry_batch(verified, tmp_path, [SCAN]) == 2
+    shown = capsys.readouterr()
+    assert shown.out == ""
+    assert shown.err.startswith("refuse: ") and "has not recorded the passkey settings in force, and a read only verify writes nothing" in shown.err
+    assert_wrote_nothing(home, before, docker, fake, "lab-001", ["r1"])
+    assert_verify_would_write(verified[3], verified[2], "lab-001")
+
+
 # --- the real thing ---------------------------------------------------------------
 
 

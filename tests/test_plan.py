@@ -18,6 +18,7 @@ import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import planfile
 import sealed
+from test_run import assert_verify_would_write, assert_wrote_nothing, docker, tightened_passkey_settings, watch_for_writes  # noqa: F401 - the fake Docker fixture
 from knight import audit, binding, cli, decision, evidence, gate, graph, keystore, parse, paths, plan, profile, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1363,6 +1364,202 @@ def test_cli_json_prints_the_whole_plan(home, tmp_path, keys, capsys):
     assert plan.check(doc, keys[1]) == []
 
 
+def _dry_candidate(engagement: str, c: dict) -> run.Result:
+    """The dry run of one candidate as knight run will run it, for the command line and hashes a plan dry run prints."""
+    call = {"engagement": engagement, "run_id": "plan-dry-run", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]}
+    dry = run.execute(call | ({"profile": c["profile"]} if c.get("profile") else {}), scope.verify(Path(c["scope"]), Path(c["pub"])), Path(c["pub"]), dry_run=True)
+    assert dry.status == "dry_run"
+    return dry
+
+
+@needs_opa
+def test_plan_dry_run_prints_allowed_argv_and_refusals(home, tmp_path, keys, capsys, monkeypatch):
+    # M4 PR7: knight plan --dry-run shows what each candidate would run and what the gate says, and makes no plan.
+    path = signed(tmp_path, keys, targets=["a.lab.test", "b.lab.test"])
+    real_ask = cli.gate.ask
+
+    def ask(call, sc, *a, **k):
+        # b.lab.test is asked about as a target the scope does not name, so the real gate refuses it with its own reasons.
+        return real_ask(dict(call, target="other.example.com") if call["target"] == "b.lab.test" else call, sc, *a, **k)
+
+    monkeypatch.setattr(cli.gate, "ask", ask)
+    refused = real_ask({"engagement": "lab-001", "run_id": "plan-dry-run", "lane": "scout", "tool": "naabu", "target": "other.example.com", "inputs": {"port_profile": "top100"}, "planned": True}, scope.verify(path, keys[1]))
+    assert not refused.allow and refused.reasons
+    before = sorted(tmp_path.rglob("*"))
+    real_verify, read_only = scope.verify, []
+    monkeypatch.setattr(scope, "verify", lambda *a, **k: read_only.append(k.get("read_only")) or real_verify(*a, **k))
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--dry-run"]) == 2
+    out = capsys.readouterr().out
+    # The scope is verified read only each time, so no passkey state is written.
+    assert read_only == [True, True]
+    assert out.startswith("dry run of a plan for lab-001: rules web-1; the advisor is not asked, since asking it writes to the audit chain\nrank 1: ")
+    # No plan file, no decision record, no evidence key, no passkey state, no calls file: the home and the folder the
+    # scope is in hold what they held.
+    assert sorted(tmp_path.rglob("*")) == before
+    assert audit.read("lab-001") == [] and not records.engagement_dir("lab-001").exists()
+    allowed = _dry_candidate("lab-001", {"lane": "scout", "tool": "naabu", "target": "a.lab.test", "inputs": {"port_profile": "top100"}, "scope": path, "pub": keys[1]})
+    first, second = out.split("rank 1: ")[1].split("rank 2: ")
+    assert first == (
+        "scout/naabu/top100/a.lab.test\n"
+        "  gate, before the name lookup: allow\n"
+        f"  argv: {' '.join(allowed.argv)}\n"
+        f"  args_sha256: {allowed.call['args_sha256']}\n"
+        f"  exec_sha256: {allowed.call['exec_sha256']}\n"
+    )
+    assert second.startswith("scout/naabu/top100/b.lab.test\n  gate, before the name lookup: refuse\n")
+    assert all(f"    - {r}\n" in second for r in refused.reasons) and "argv" not in second
+    assert out.endswith("dry run: 2 candidates, 1 allowed, 1 refused; nothing ran and nothing was written\n")
+
+
+def test_plan_dry_run_refuses_calls_out(home, tmp_path, keys, capsys, monkeypatch):
+    # Failed before its fix: with --calls-out, knight plan --dry-run made and recorded the
+    # plan and wrote the calls file as without --dry-run, and the plan it made asked the advisor when the advisor was
+    # on, which records its call in the audit chain. The pair now refuses in one line before anything is planned or
+    # written, as --estimate and --check refuse --dry-run.
+    from knight import consult
+
+    monkeypatch.setattr(consult, "make_plan", lambda *a, **k: pytest.fail("the plan was made"))
+    monkeypatch.setattr(plan, "make", lambda *a, **k: pytest.fail("the candidates were made"))
+    path = signed(tmp_path, keys)
+    calls_file = tmp_path / "calls.json"
+    before = sorted(tmp_path.rglob("*"))
+    argv = ["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(calls_file), "--run-id", "r9", "--dry-run"]
+    assert cli.main(argv) == 2
+    shown = capsys.readouterr()
+    assert shown.out == ""
+    assert shown.err == "refuse: --dry-run writes nothing, and --calls-out writes the plan and its calls; give one of them\n"
+    assert sorted(tmp_path.rglob("*")) == before and not calls_file.exists()
+    assert audit.read("lab-001") == [] and not records.engagement_dir("lab-001").exists()
+
+
+@needs_opa
+def test_plan_dry_run_with_no_candidate_says_so(home, tmp_path, keys, capsys):
+    scan("top100")
+    scan("top1000")
+    crawled()
+    entries = audit.read("lab-001")
+    assert cli.main(["plan", "lab-001", "--scope", str(signed(tmp_path, keys)), "--pub", str(keys[1]), "--dry-run"]) == 1
+    out = capsys.readouterr().out
+    assert "  no candidate jobs: every rule in this version is satisfied\n" in out
+    assert out.endswith("dry run: 0 candidates, 0 allowed, 0 refused; nothing ran and nothing was written\n")
+    assert audit.read("lab-001") == entries
+
+
+def test_plan_dry_run_asks_no_gate_where_a_target_needs_its_owners_proof(home, tmp_path, keys, capsys, monkeypatch):
+    # Checking an owner's proof writes it to the audit chain, so a plan dry run under letter or internal mode asks no gate.
+    from knight import authorize
+
+    monkeypatch.setattr(authorize.Prover, "wanted", staticmethod(lambda scope: True))
+    monkeypatch.setattr(authorize.Prover, "attach", lambda *a, **k: pytest.fail("a dry run checked an owner's proof"))
+    monkeypatch.setattr(cli.gate, "ask", lambda *a, **k: pytest.fail("a dry run asked the gate"))
+    path = signed(tmp_path, keys)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--dry-run"]) == 2
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        f"rank 1: scout/naabu/top100/{TARGET}",
+        "  gate: not asked, since this scope's targets need their owner's proof, which Knight checks and records only as a call runs",
+        "dry run: 1 candidates, 0 allowed, 0 refused, 1 not checked; nothing ran and nothing was written",
+    ]
+    assert audit.read("lab-001") == []
+
+
+@needs_opa
+@pytest.mark.parametrize(("decision", "answer", "counts", "code"), [
+    (gate.Decision(allow=False, reasons=["drill: no signed approval"], needs_signature=True), "needs your signature, in a batch knight approve --plan signs", "0 allowed, 1 need your signature, 0 refused", 0),
+    (gate.Decision(allow=False, reasons=["drill: no answer"], failure_class="infra_transient"), "the gate could not answer", "0 allowed, 1 refused", 2),
+])
+def test_plan_dry_run_names_a_rank_waiting_for_a_signature_and_a_gate_that_could_not_answer(home, tmp_path, keys, capsys, monkeypatch, decision, answer, counts, code):
+    # A rank that waits only for a signature is planned, as a plan would be made, so it exits 0; a gate that could not
+    # answer judged nothing and is never shown as its refusal.
+    monkeypatch.setattr(cli.gate, "ask", lambda *a, **k: decision)
+    assert cli.main(["plan", "lab-001", "--scope", str(signed(tmp_path, keys)), "--pub", str(keys[1]), "--dry-run"]) == code
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        f"rank 1: scout/naabu/top100/{TARGET}",
+        f"  gate, before the name lookup: {answer}",
+        f"    - {decision.reasons[0]}",
+        f"dry run: 1 candidates, {counts}; nothing ran and nothing was written",
+    ]
+
+
+@needs_opa
+def test_plan_dry_run_makes_nothing_plan_make_would_write(home, tmp_path, keys, monkeypatch):
+    # plan.make under dry_run verifies the scope read only, makes no key, records no administrator's list, asks no gate
+    # and takes no advisor; the candidates are the ones a real plan ranks.
+    path = signed(tmp_path, keys)
+    real_verify, read_only = scope.verify, []
+    monkeypatch.setattr(scope, "verify", lambda *a, **k: read_only.append(k.get("read_only")) or real_verify(*a, **k))
+    monkeypatch.setattr(records, "plan_key", lambda *a, **k: pytest.fail("a dry run made a key"))
+    monkeypatch.setattr(plan, "preflight", lambda *a, **k: pytest.fail("a dry run ran the preflight"))
+    from knight import authorize
+
+    monkeypatch.setattr(authorize.Prover, "internal", staticmethod(lambda scope: True))
+    monkeypatch.setattr(authorize.Prover, "admin_ranges", lambda *a, **k: pytest.fail("a dry run recorded the administrator's list"))
+    doc = plan.make("lab-001", path, keys[1], dry_run=True)
+    assert read_only == [True] and "gate_preflight" not in doc["recorded"]
+    assert keys_of(doc) == [f"scout/naabu/top100/{TARGET}"]
+    with pytest.raises(plan.PlanError, match="a dry run plans with the rules alone"):
+        plan.make("lab-001", path, keys[1], advise=lambda recorded: pytest.fail("a dry run asked the advisor"), dry_run=True)
+    assert audit.read("lab-001") == [] and not records.engagement_dir("lab-001").exists()
+
+
+def test_plan_dry_run_refuses_a_chain_that_does_not_verify_in_one_line(home, tmp_path, keys, monkeypatch):
+    # The dry run reads the chain itself, since it makes no key, and refuses a broken one as a plan does.
+    path = signed(tmp_path, keys)
+
+    def broken(engagement):
+        raise audit.AuditError("drill")
+
+    monkeypatch.setattr(audit, "entries", broken)
+    with pytest.raises(plan.PlanError, match=r"^audit chain for 'lab-001' cannot be read: drill$"):
+        plan.make("lab-001", path, keys[1], dry_run=True)
+
+
+@needs_opa
+def test_plan_dry_run_asks_the_gate_as_the_run_loop_asks_about_a_claimed_plan_call(home, tmp_path, keys, monkeypatch, capsys):
+    # The gate sees what the run loop hands it once the call holds its claim: the call as the harness built it, marked
+    # planned, with the class its profile names and the scope a halt file marks halted.
+    path = signed(tmp_path, keys)
+    doc = plan.make("lab-001", path, keys[1], dry_run=True)
+    real_load, real_ask, asked = profile.load, cli.gate.ask, []
+    monkeypatch.setattr(profile, "load", lambda *a, **k: profile.Profile(dict(real_load(*a, **k).data, isolation="gvisor")))
+    monkeypatch.setattr(cli.gate, "ask", lambda call, sc, **k: asked.append((call, sc)) or real_ask(call, sc, **k))
+    monkeypatch.setattr(audit, "halted", lambda engagement: True)
+    assert cli._dry_candidates(doc, scope.verify(path, keys[1]), keys[1]) == (0, 0, 1, 0)
+    ((call, sc),) = asked
+    assert call["planned"] is True and call["isolation"] == "gvisor" and sc["halted"] is True
+    assert call["exec_sha256"] == doc["candidates"][0]["exec_sha256"] and call["run_id"] == "plan-dry-run"
+    assert "  gate, before the name lookup: refuse\n" in capsys.readouterr().out
+
+
+@needs_opa
+def test_plan_dry_run_writes_no_chain_entry_record_guard_or_container(home, docker, tmp_path, keys, monkeypatch, capsys):
+    # Decision D2: a plan dry run asks the gate about every candidate and starts and writes nothing.
+    path = signed(tmp_path, keys, targets=["a.lab.test", "b.lab.test"])
+    fake, before = watch_for_writes(monkeypatch, tmp_path)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("  gate, before the name lookup: allow\n") == 2
+    assert out.endswith("dry run: 2 candidates, 2 allowed, 0 refused; nothing ran and nothing was written\n")
+    assert_wrote_nothing(tmp_path, before, docker, fake, "lab-001", ["plan-dry-run"])
+
+
+@needs_opa
+def test_plan_dry_run_refuses_where_its_scope_verify_would_write(home, docker, tmp_path, keys, monkeypatch, capsys):
+    # With passkey settings other than the defaults a verify that writes appends to the chain, so the
+    # plan dry run's read only verify refuses instead, and both of its verifies are read only.
+    path = signed(tmp_path, keys)
+    tightened_passkey_settings()
+    real_verify, read_only = scope.verify, []
+    monkeypatch.setattr(scope, "verify", lambda *a, **k: read_only.append(k.get("read_only")) or real_verify(*a, **k))
+    fake, before = watch_for_writes(monkeypatch, tmp_path)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--dry-run"]) == 2
+    shown = capsys.readouterr()
+    assert shown.out == "" and read_only == [True]
+    assert shown.err.startswith("refuse: ") and "has not recorded the passkey settings in force, and a read only verify writes nothing" in shown.err
+    assert_wrote_nothing(tmp_path, before, docker, fake, "lab-001", ["plan-dry-run"])
+    monkeypatch.setattr(scope, "verify", real_verify)
+    assert_verify_would_write(path, keys[1], "lab-001")
+
+
 @needs_opa
 def test_cli_check_reports_why_a_plan_does_not_reproduce(home, tmp_path, keys, capsys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -1382,6 +1579,9 @@ def test_cli_check_reports_why_a_plan_does_not_reproduce(home, tmp_path, keys, c
         (["plan", "lab-001", "--check", "x.json", "--pub", "p"], "give only --pub with it"),
         (["plan", "--check", "x.json", "--pub", "p", "--config", "w.toml"], "give only --pub with it"),
         (["plan", "--check", "missing.json", "--pub", "p"], "cannot read plan missing.json"),
+        (["plan", "--check", "x.json", "--pub", "p", "--dry-run"], "give only --pub with it"),
+        (["plan", "--estimate", "x.json", "--pub", "p", "--dry-run"], "give only --pub, --config"),
+        (["plan", "lab-001", "--scope", "s.yaml", "--pub", "p", "--dry-run", "--json"], "--dry-run prints each candidate as text"),
     ],
 )
 def test_cli_refuses_incomplete_requests(home, capsys, argv, expected):

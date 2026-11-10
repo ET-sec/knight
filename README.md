@@ -113,7 +113,7 @@ Install the third-party tools once before the first call to one of them. `knight
 knight tools install
 ```
 
-To scan the lab once it is up, write a call and run it. `--dry-run` prints the call with its argument hash, `args_sha256`, and its execution hash, `exec_sha256`, the two hashes `knight approve` signs for exploit class tools:
+To scan the lab once it is up, write a call and run it. [docs/SAFETY.md](docs/SAFETY.md) says what each profile does to a target and what each `--dry-run` shows first. `--dry-run` prints the call with its argument hash, `args_sha256`, and its execution hash, `exec_sha256`, the two hashes `knight approve` signs for exploit class tools:
 
 ```sh
 echo '{"engagement":"lab-001","run_id":"r1","lane":"scout","tool":"nmap","target":"juice-shop.lab.test","inputs":{"port_profile":"top100"}}' > /tmp/scan.json

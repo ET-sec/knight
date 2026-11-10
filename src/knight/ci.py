@@ -50,6 +50,17 @@ diff when there is one. In order:
    refusal of the calls file quotes Knight's own profile and binding error text about that file; a call's reasons and
    the text of an exception raised after a call (AfterCalls) never reach the job log.
 
+`dry_run` is `knight ci --dry-run`: steps 2 and 3 with the scope verified read only, each refused job named in
+Knight's own words, and no key made. The command then shows each call the diff leaves in with the gate's answer, as
+`knight run --calls --dry-run` shows it; no call runs and no SARIF file, report model or record is written. A private
+key this user can read, which `preflight` refuses, is named in one notice line and refuses nothing. Under an
+internal mode scope the gate is not asked, since checking an owner's proof writes it to the audit chain, and each call
+is shown as not checked. The read only verify refuses (scope.Unrecorded) where a verify that writes would first record
+the engagement's passkey state: the pin of the scope's passkey approvers on first use, the note that the engagement
+starts without the pin other engagements in the home have, or passkey settings other than the defaults. A job starts
+in an empty Knight home (`key_refusal`), so for a scope with passkey approvers, or under passkey settings other than
+the defaults, the dry run refuses where `run`, whose verify writes, records that state and goes on.
+
 The exit code: `ERROR` (1) on any problem, `REACHED` (2) when a verified finding's ZAP risk is at or above
 `--fail-on`, else `CLEAN` (0). A problem is an error before the run, a halted call, a paused run, a call refused or
 failed for an infrastructure failure class (failure.INFRASTRUCTURE), or a finding whose verdict could not be recorded;
@@ -168,23 +179,40 @@ PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_review", "pull_re
 ALLOWED_EVENTS = frozenset({"push", "schedule", "workflow_dispatch", "merge_group", "workflow_run"}) | PULL_REQUEST_EVENTS
 
 
+# knight ci's refusal when anchor.require raises: no anchor installed, or one that cannot be trusted.
+NO_ANCHOR = ("no root-owned anchor is installed, or the one installed cannot be trusted; knight ci runs only under "
+             "an installed anchor with admin mode off (knight anchor init)")
+
+
+def _anchor() -> anchor.Anchor | None:
+    """The installed anchor once its admin mode is off: preflight's first refusal, which `dry_run` asks too.
+    AnchorError with none installed or one that cannot be trusted; CiError with admin mode on."""
+    found = anchor.require("scan")
+    if found is not None and found.admin:
+        raise CiError(f"the anchor at {found.path} has admin mode on; knight ci runs only under an anchor with admin mode off, "
+                      "since admin mode waives the passkey every approval and plan batch needs; install the anchor without --admin")
+    return found
+
+
 def preflight(scope_path: Path, public_key: Path) -> anchor.Anchor | None:
     """The installed anchor once every refusal to start has passed (module docstring); AnchorError or CiError otherwise.
 
     It reads the anchor, the key files and the event, before the scope is read, so a refusal makes no call and writes
     nothing to the audit chain."""
-    found = anchor.require("scan")
-    if found is not None and found.admin:
-        raise CiError(f"the anchor at {found.path} has admin mode on; knight ci runs only under an anchor with admin mode off, "
-                      "since admin mode waives the passkey every approval and plan batch needs; install the anchor without --admin")
+    found = _anchor()
     held = readable_keys(scope_path, public_key, found.operator_keys if found is not None else ())
     if held:
-        raise CiError(f"a private key this user can read: {', '.join(str(p) for p in held)}; the runner holds the public "
-                      "key only, the scope is signed offline, and evidence is sealed under a key the job makes for itself")
+        raise CiError(held_words(held))
     why = event_refusal(os.environ)
     if why:
         raise CiError(why)
     return found
+
+
+def held_words(held: list[Path]) -> str:
+    """preflight's refusal of the private keys `readable_keys` found, which `knight ci --dry-run` prints as a notice."""
+    return (f"a private key this user can read: {', '.join(str(p) for p in held)}; the runner holds the public "
+            "key only, the scope is signed offline, and evidence is sealed under a key the job makes for itself")
 
 
 def _head(path: Path) -> tuple[bytes, bool] | None:
@@ -434,46 +462,67 @@ def load(path: Path) -> list[dict[str, Any]]:
 
 def check(jobs: list[dict[str, Any]], verified_scope: dict[str, Any]) -> list[str]:
     """Why each job may not run under knight ci, one line per job refused; empty when every job may."""
+    return [line for _, line in _refusals(jobs, verified_scope)]
+
+
+def check_words(jobs: list[dict[str, Any]], verified_scope: dict[str, Any]) -> list[str]:
+    """`check` in Knight's own words: one line per job refused, naming the job and what is wrong with it, and nothing
+    from the calls file, the profile code's error text included. knight ci --dry-run prints these."""
+    return [words for words, _ in _refusals(jobs, verified_scope)]
+
+
+def _refusals(jobs: list[dict[str, Any]], verified_scope: dict[str, Any]) -> list[tuple[str, str]]:
+    """One pair per job refused: the line in Knight's own words (`check_words`), and the line `check` gives, which
+    quotes the job's values and the profile and binding error text about them."""
     targets = [t for t in verified_scope.get("targets") or [] if isinstance(t, str)]
     catalog = tools.catalog()
-    wrong: list[str] = []
+    wrong: list[tuple[str, str]] = []
     for n, job in enumerate(jobs, 1):
         extra = sorted(str(k) for k in set(job) - JOB_KEYS)
         if extra:
-            wrong.append(f"job {n} carries {', '.join(repr(k) for k in extra)}; a job names only {', '.join(sorted(JOB_KEYS))}, "
-                         "and knight ci takes no approval or plan and fills the engagement and run id itself")
+            wrong.append((f"job {n} carries a key a job does not name; a job names only {', '.join(sorted(JOB_KEYS))}",
+                          f"job {n} carries {', '.join(repr(k) for k in extra)}; a job names only {', '.join(sorted(JOB_KEYS))}, "
+                          "and knight ci takes no approval or plan and fills the engagement and run id itself"))
             continue
         focus = job.get(FOCUS)
         if FOCUS in job and (not isinstance(focus, list) or not focus or not all(isinstance(p, str) and p for p in focus)):
-            wrong.append(f"job {n} names focus {focus!r}; a focus is a list of repository path patterns, none empty")
+            wrong.append((f"job {n} names a focus that is not a list of repository path patterns, none empty",
+                          f"job {n} names focus {focus!r}; a focus is a list of repository path patterns, none empty"))
             continue
         target = job.get("target")
         if not isinstance(target, str) or target not in targets:
-            wrong.append(f"job {n} names target {target!r}; knight ci runs only against the signed scope's targets, as written there")
+            wrong.append((f"job {n} names a target the signed scope does not list, as written there",
+                          f"job {n} names target {target!r}; knight ci runs only against the signed scope's targets, as written there"))
             continue
         tool, prof, lane = job.get("tool"), job.get("profile"), job.get("lane")
         if not isinstance(tool, str) or tool not in catalog:
-            wrong.append(f"job {n} names tool {tool!r}, which the catalog does not list")
+            wrong.append((f"job {n} names a tool the catalog does not list", f"job {n} names tool {tool!r}, which the catalog does not list"))
             continue
         entry = catalog[tool]
         if prof is not None and not isinstance(prof, str):
-            wrong.append(f"job {n} names profile {prof!r}, which is not a catalog profile name")
+            wrong.append((f"job {n} names a profile that is not a catalog profile name",
+                          f"job {n} names profile {prof!r}, which is not a catalog profile name"))
             continue
         try:
             proj = binding.projection(tool, entry, prof)
         except binding.BindingError as exc:
-            wrong.append(f"job {n}: {exc}")
+            wrong.append((f"job {n} names a profile its tool does not have in the catalog, or none where the tool has catalog profiles",
+                          f"job {n}: {exc}"))
             continue
+        # The class, the lanes and the never-auto effects below are the catalog's own values, never the job's.
         if proj["class"] not in CLASSES:
-            wrong.append(f"job {n} ({tool}{' ' + prof if prof else ''}) has class {proj['class']}; knight ci runs recon and scan calls, and verify calls only through knight verify")
+            cls = f"has class {proj['class']}; knight ci runs recon and scan calls, and verify calls only through knight verify"
+            wrong.append((f"job {n} {cls}", f"job {n} ({tool}{' ' + prof if prof else ''}) {cls}"))
         elif lane == "osint" or "osint" in proj["lanes"]:
-            wrong.append(f"job {n} is an osint lane call; knight ci runs only calls against the scope's targets")
+            line = f"job {n} is an osint lane call; knight ci runs only calls against the scope's targets"
+            wrong.append((line, line))
         elif proj["never_auto"] or proj["profile_never_auto"]:
-            wrong.append(f"job {n} carries a never-auto effect ({', '.join(proj['never_auto'] + proj['profile_never_auto'])}), which needs a signed approval")
+            line = f"job {n} carries a never-auto effect ({', '.join(proj['never_auto'] + proj['profile_never_auto'])}), which needs a signed approval"
+            wrong.append((line, line))
         else:
             why = _profile_refusal(job, target)
             if why:
-                wrong.append(f"job {n}: {why}")
+                wrong.append((f"job {n} names a lane, profile or inputs the run loop refuses", f"job {n}: {why}"))
     return wrong
 
 
@@ -724,24 +773,22 @@ def new_run_id() -> str:
     return "ci-" + secrets.token_hex(6)
 
 
-def run(scope_path: Path, public_key: Path, calls_path: Path, sarif_path: Path, *, run_id: str | None = None,
-        fail_on: str = DEFAULT_FAIL_ON, notes_path: Path | None = None, diff_path: Path | None = None) -> Outcome:
-    """One knight ci run (module docstring). Raises on any refusal before a call, or any error after one."""
-    if fail_on not in RANK:
-        raise CiError(f"--fail-on {fail_on!r} is not one of {', '.join(FAIL_ON)}")
+def _run_id(run_id: str | None) -> str:
+    """The run id the calls are made under: `run_id`, or a new one when it is None; CiError for one that is not safe."""
     run_id = new_run_id() if run_id is None else run_id
     if not paths.safe_id(run_id) or not paths.safe_id(run_id + VERIFY_SUFFIX):
         raise CiError(f"run id {run_id!r} must be 1 to {128 - len(VERIFY_SUFFIX)} letters, digits, dots, dashes or underscores")
-    why = artifact_refusal(sarif_path)
-    if why:
-        raise CiError(why)
+    return run_id
+
+
+def _verified(scope_path: Path, public_key: Path, *, read_only: bool = False) -> tuple[dict[str, Any], str]:
+    """The verified scope and its engagement; CiError when it does not verify, is in letter mode or names no
+    engagement. With `read_only` the scope is verified as knightd verifies it (scope.verify), writing nothing."""
     try:
-        preflight(scope_path, public_key)
-    except anchor.AnchorError as exc:
-        raise CiError("no root-owned anchor is installed, or the one installed cannot be trusted; knight ci runs only under "
-                      "an installed anchor with admin mode off (knight anchor init)") from exc
-    try:
-        verified = scope.verify(scope_path, public_key)
+        verified = scope.verify(scope_path, public_key, read_only=read_only)
+    except scope.Unrecorded as exc:
+        # Knight's own text: what the engagement has not recorded, and the command that records it.
+        raise CiError(str(exc)) from exc
     except (scope.ScopeError, anchor.AnchorError) as exc:
         raise CiError(f"the scope {scope_path} does not verify with the public key {public_key}, or the anchor does not "
                       "pin that key") from exc
@@ -752,6 +799,71 @@ def run(scope_path: Path, public_key: Path, calls_path: Path, sarif_path: Path, 
     engagement = verified.get("engagement")
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
         raise CiError("the verified scope names no engagement")
+    return verified, engagement
+
+
+@dataclass
+class Dry:
+    """What `dry_run` read: the verified scope, its engagement, the run id, the calls the diff leaves in, as `run`
+    hands them to the dispatcher, and what the diff did."""
+
+    verified: dict[str, Any]
+    engagement: str
+    run_id: str
+    calls: list[dict[str, Any]]
+    focus: Focus
+    # The private keys this user can read (`readable_keys`), which knight ci refuses and the dry run only names.
+    held: list[Path] = field(default_factory=list)
+
+
+def dry_run(scope_path: Path, public_key: Path, calls_path: Path, *, run_id: str | None = None,
+            diff_path: Path | None = None) -> Dry:
+    """knight ci --dry-run: what `run` checks of the scope and the calls file, and the calls the diff leaves in, with
+    no key made, no call run and no SARIF file, report model or record written. Raises CiError on any refusal.
+
+    First, as `preflight` refuses, it refuses an anchor that is missing, cannot be trusted or has admin mode on, and a
+    GitHub Actions event `event_refusal` refuses, in the words `run` gives, so a dry run in a job knight ci would not
+    start in exits 1 as knight ci does. `readable_keys` is asked between those two, as `preflight` asks it, and the
+    keys it finds are returned (`Dry.held`) for one notice line, never a refusal, so the dry run also serves on an
+    operator's own machine, which holds the key the scope is signed with, while a pipeline that runs it as its
+    preflight is told where knight ci would refuse. A key file is read only to tell what it holds; the dry run signs
+    nothing and makes no key. The scope is then verified read only, as knightd verifies it, and refused as `run`
+    refuses it, and also where `run` would first record the engagement's passkey state (module docstring). A job
+    `check` refuses refuses the dry run too, each line in Knight's own words (`check_words`), so nothing from the
+    calls file reaches the terminal. `key_refusal` and `artifact_refusal` are not asked: they guard the key a run
+    makes and the file it writes, and a dry run makes and writes neither. The command asks the gate about each call."""
+    run_id = _run_id(run_id)
+    try:
+        found = _anchor()
+    except anchor.AnchorError as exc:
+        raise CiError(NO_ANCHOR) from exc
+    held = readable_keys(scope_path, public_key, found.operator_keys if found is not None else ())
+    why = event_refusal(os.environ)
+    if why:
+        raise CiError(why)
+    verified, engagement = _verified(scope_path, public_key, read_only=True)
+    jobs = load(calls_path)
+    wrong = check_words(jobs, verified)
+    if wrong:
+        raise CiError("; ".join(wrong))
+    focus = narrow(jobs, read_diff(diff_path) if diff_path is not None else [])
+    return Dry(verified, engagement, run_id, calls(focus.jobs, engagement, run_id), focus, held)
+
+
+def run(scope_path: Path, public_key: Path, calls_path: Path, sarif_path: Path, *, run_id: str | None = None,
+        fail_on: str = DEFAULT_FAIL_ON, notes_path: Path | None = None, diff_path: Path | None = None) -> Outcome:
+    """One knight ci run (module docstring). Raises on any refusal before a call, or any error after one."""
+    if fail_on not in RANK:
+        raise CiError(f"--fail-on {fail_on!r} is not one of {', '.join(FAIL_ON)}")
+    run_id = _run_id(run_id)
+    why = artifact_refusal(sarif_path)
+    if why:
+        raise CiError(why)
+    try:
+        preflight(scope_path, public_key)
+    except anchor.AnchorError as exc:
+        raise CiError(NO_ANCHOR) from exc
+    verified, engagement = _verified(scope_path, public_key)
     note = notes(notes_path)
     jobs = load(calls_path)
     wrong = check(jobs, verified)

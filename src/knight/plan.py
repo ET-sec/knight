@@ -308,13 +308,29 @@ def _bind(engagement: str, recorded: dict[str, Any]) -> dict[str, Any]:
     return _assemble(engagement, recorded)
 
 
-def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, advise: Callable[[dict[str, Any]], tuple[dict[str, Any], list[dict[str, Any]]]] | None = None) -> dict[str, Any]:
+def _chain(engagement: str) -> list[dict[str, Any]]:
+    """The engagement's verified chain, read as records.plan_key reads it, for a dry run that makes no key."""
+    try:
+        return audit.entries(engagement)
+    except audit.AuditError as exc:
+        raise PlanError(f"audit chain for {engagement!r} cannot be read: {exc}") from exc
+
+
+def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, advise: Callable[[dict[str, Any]], tuple[dict[str, Any], list[dict[str, Any]]]] | None = None, *, dry_run: bool = False) -> dict[str, Any]:
     """Plan the next jobs for an engagement from its signed scope and chain-verified graph.
 
     `advise` is the advisor round (`consult.make_plan` passes it when the
     advisor is on): given the recorded inputs, it returns the advisor record
     and the proposals it accepted. None plans with the rules alone.
+
+    `dry_run` is knight plan --dry-run's plan, which writes nothing: the scope is
+    verified read only, no evidence key is made, the administrator's list is not
+    recorded, and the gate is not asked, since knight plan --dry-run asks it about
+    each candidate and prints every answer. An advisor round records its call, so
+    a dry run plans with the rules alone and refuses `advise`.
     """
+    if dry_run and advise is not None:
+        raise PlanError("a dry run plans with the rules alone, since an advisor round records its call")
     # A frozen set whose module differs from its frozen table would record hashes no shipped version holds, so the plan
     # is refused before the chain is read or written.
     try:
@@ -324,7 +340,8 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     if frozen:
         raise PlanError(f"rule set {rulesets.DEFAULT} is frozen and this checkout differs from it: {'; '.join(frozen)}")
     try:
-        verified = scope.verify(scope_path, pub)
+        # Read only in a dry run, as knightd verifies, so no passkey state is written.
+        verified = scope.verify(scope_path, pub, read_only=True) if dry_run else scope.verify(scope_path, pub)
         signature = scope.signature_path(scope_path).read_text(encoding="ascii").strip()
     except (OSError, ValueError) as exc:
         raise PlanError(f"cannot read the scope, its signature or the key: {exc}") from exc
@@ -345,7 +362,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     # The key the plan file is sealed to, made or refused before the graph is built from the chain and before the advisor is asked,
     # from the verified scope alone, so a refusal here spends no model call and appends nothing.
     try:
-        entries = records.plan_key(engagement, verified)
+        entries = _chain(engagement) if dry_run else records.plan_key(engagement, verified)
     except records.RecordError as exc:
         raise PlanError(str(exc)) from exc
     # A job still running is not yet a fact, so a plan made now would propose it again: refused from the chain the key
@@ -354,7 +371,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     if running:
         raise PlanError(running)
     prover = authorize.Prover(public_key=pub)
-    if prover.internal(verified):
+    if prover.internal(verified) and not dry_run:
         # The administrator's list goes into the chain when it changed, before the plan reads the chain's head, so
         # the preflight's own reading never makes this plan stale (decision 0030).
         prover.admin_ranges(verified)
@@ -379,6 +396,8 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         "exec_sha256": {},
     }
     doc = _bind(engagement, recorded)
+    if dry_run:
+        return doc
     # Outside the plan hash: it records which gate approved the candidates, not part of the decision.
     gate_preflight = preflight(doc, verified, prover)
     if advise is not None:

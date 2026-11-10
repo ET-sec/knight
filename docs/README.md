@@ -28,6 +28,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 | [team-mode.md](team-mode.md) | The team-mode design: single sign-on, workload identity, Vault, Kubernetes |
 | [threat-model.md](threat-model.md) | STRIDE by component, misuse cases and residual risks; each control labeled built and tested, or designed with its milestone |
 | [scope.md](scope.md) | Every field of the scope file, which ones the gate reads today, and which are planned |
+| [SAFETY.md](SAFETY.md) | What each profile Knight can run does to a target, its never-auto effects and default rate, and what each --dry-run shows before a run |
 | [passkeys.md](passkeys.md) | Optional passkey signatures on scopes, approvals and plan batches: setup, synced or device-bound, the pin, and what a passkey does not prove |
 | [trust/](trust/README.md) | Every way to approve, sign in and prove the target's owner agreed: what each method proves, whether it is phishing resistant, what leaves the machine, and which are built or planned |
 | [osint.md](osint.md) | Design for the organization-level open source intelligence (OSINT) lane, and what is built: sources, terms, hard lines on personal data, and how findings stay candidates until signed into scope |

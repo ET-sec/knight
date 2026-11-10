@@ -1120,6 +1120,33 @@ def test_a_planned_call_whose_hash_differs_from_its_candidate_is_refused_at_clai
     assert not list(decision.claims(audit.read("lab-001")))
 
 
+def test_a_batch_dry_run_asks_the_gate_about_a_planned_call_as_planned_and_refuses_one_whose_hash_moved(home, tmp_path, keys, capsys, docker, monkeypatch):
+    # Failed before its fix: knight run --calls --dry-run asked the gate about a call of a plan's calls
+    # file as an off-plan call and never asked the claim's own refusals, so after a profile, catalog, image or limit
+    # edit it printed allow for every call where the real run refuses each one with "plan again".
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    out = tmp_path / "calls-r9.json"
+    entries = audit.read("lab-001")
+    real_ask, asked = cli.gate.ask, []
+    monkeypatch.setattr(cli.gate, "ask", lambda call, scope_doc, **k: asked.append(call) or real_ask(call, scope_doc, **k))
+    base = ["run", "--scope", str(path), "--pub", str(keys[1]), "--calls", str(out), "--dry-run"]
+    # As planned: each call reaches the gate as the run loop hands it once the call holds its plan claim.
+    assert cli.main(base) == 0
+    assert len(asked) == len(calls) and all(c["planned"] is True for c in asked)
+    assert capsys.readouterr().out.endswith(f"dry run: {len(calls)} calls, {len(calls)} allowed, 0 refused; nothing ran and nothing was written\n")
+    # What each call runs moves after planning: the processor limit every container runs with, a member of the hash.
+    monkeypatch.setattr(binding, "CPUS", "2")
+    asked.clear()
+    assert cli.main(base) == 2
+    shown = capsys.readouterr().out
+    assert asked == []
+    assert shown.count("  refused before the gate:\n") == len(calls)
+    assert f"    - the call differs from plan {doc['sha256'][:12]} rank 1 in exec_sha256; the profile, catalog entry, images or limits changed since the plan was made: plan again\n" in shown
+    assert shown.endswith(f"dry run: {len(calls)} calls, 0 allowed, {len(calls)} refused; nothing ran and nothing was written\n")
+    # Read only: the chain holds what planning wrote, and nothing ran.
+    assert audit.read("lab-001") == entries and docker == []
+
+
 def test_a_candidate_recorded_without_exec_sha256_reads_plan_again(home, tmp_path, keys):
     # A plan recorded before candidates carried the hash: no migration, the claim says to plan again.
     path = signed(tmp_path, keys)

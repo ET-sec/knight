@@ -1,5 +1,6 @@
 """The templates say only what the code does today (07 ES0, the truth slice)."""
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -162,3 +163,103 @@ def test_the_wrapper_docs_say_what_slice_3_6_built():
     doc = images.__doc__ or ""
     for phrase in ("WRAPPED", "`stage_wrapper`", "in-image wrapper"):
         assert phrase in doc, f"the images docstring does not say {phrase!r}"
+
+
+def _safety_profiles() -> list[tuple[dict, dict]]:
+    """Every profile file knight run can run today, with its catalog entry: a current or deprecated tool that is not
+    grandfathered, in a catalog profile that is not planned."""
+    import yaml
+
+    tools = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+    found = []
+    for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        data = yaml.safe_load(path.read_text())
+        entry = tools[data["tool"]]
+        if entry["status"] not in ("current", "deprecated") or entry.get("grandfathered"):
+            continue
+        if data.get("catalog_profile") in entry.get("planned_profiles", []):
+            continue
+        found.append((data, entry))
+    return found
+
+
+def _safety_rows() -> dict[str, list[str]]:
+    """The rows of the profile table in docs/SAFETY.md, by profile id: lane, class, effect, never-auto, default rate."""
+    text = (ROOT / "docs" / "SAFETY.md").read_text()
+    table = text.split("## What each profile does to a target", 1)[1].split("\n## ", 1)[0]
+    rows: dict[str, list[str]] = {}
+    for line in table.splitlines():
+        if not line.startswith("| `"):
+            continue
+        # A fact marker (scripts/facts.py) holds no " | ", so cells split as before; it is dropped from each cell.
+        cells = [re.sub(r"<!--fact:\w+-->", "", cell).strip() for cell in line.strip().strip("|").split(" | ")]
+        assert len(cells) == 6, f"docs/SAFETY.md row does not have six cells: {line}"
+        name = cells[0].strip("`")
+        assert name not in rows, f"docs/SAFETY.md names {name} twice"
+        rows[name] = cells[1:]
+    return rows
+
+
+def _safety_rate(data: dict, entry: dict) -> str:
+    """The default rate of one profile, as docs/SAFETY.md words it, read from the profile, the catalog and the code that
+    fills or caps the rate slot. A profile with no rate source this test knows fails, so a new one is never left out."""
+    import re
+
+    from knight import profile
+
+    argv = [arg for template in data["argv_by_profile"].values() for arg in template]
+    if "{limits.requests_per_second_per_target}" in argv:
+        text = f"{profile.DEFAULT_RATE} a second per target"
+        caps = {"crawler": (ROOT / "crawler" / "crawl.py", r"a\.rate = min\(a\.rate, ([0-9.]+)\)"),
+                "zap": (ROOT / "zap" / "baseline.py", r"\nMAX_RATE = ([0-9.]+)")}
+        if data["build"] in caps:
+            path, pattern = caps[data["build"]]
+            match = re.search(pattern, path.read_text())
+            assert match, f"{path.name} no longer caps the rate where this test reads it"
+            text += f", capped at {float(match.group(1)):g}"
+        return text
+    if "{osint.interval_seconds}" in argv:
+        rate = entry["osint"]["rate"]
+        text = f"{rate['requests']} a second" if rate["per_seconds"] == 1 else f"{rate['requests']} every {rate['per_seconds']} seconds"
+        budget = (data.get("broker") or {}).get("budget")
+        if budget:
+            text += f", {budget['requests']} per {budget['per_days']} days per key"
+        return text
+    if "--gap" in argv:
+        gap = argv[argv.index("--gap") + 1]
+        unit = "second" if gap == "1" else "seconds"
+        return f"{data['inputs']['sends']['default']} sends, {gap} {unit} apart"
+    raise AssertionError(f"{data['id']}: no rate source this test knows; say its rate in docs/SAFETY.md and read it here")
+
+
+def test_safety_md_names_every_current_profile_and_its_rate():
+    """docs/SAFETY.md has one row for each profile knight run can run, and no other, with its lane,
+    class, never-auto effects from the catalog and a default rate; and it says where the boundary is."""
+    rows = _safety_rows()
+    profiles = _safety_profiles()
+    assert sorted(rows) == sorted(data["id"] for data, _ in profiles)
+    for data, entry in profiles:
+        lane, klass, effect, never_auto, rate = rows[data["id"]]
+        assert lane == data["lane"] and klass == data["class"], data["id"]
+        if data.get("catalog_profile") and "profiles" in entry:
+            assert klass == entry["profiles"][data["catalog_profile"]], data["id"]
+        effects = set(entry.get("never_auto", [])) | set(entry.get("profile_never_auto", {}).get(data.get("catalog_profile"), []))
+        assert never_auto == (", ".join(sorted(effects)) or "none"), data["id"]
+        assert effect and rate, data["id"]
+    text = (ROOT / "docs" / "SAFETY.md").read_text()
+    boundary = text.split("## The boundary", 1)[1].split("\n## ", 1)[0]
+    for phrase in ("signed scope", "the gate", "`--dry-run`", "`knight run --calls", "`knight plan", "`knight ci",
+                   "writes no record", "starts no container",
+                   # The one-call dry run verifies as a run does (tests/test_run.py checks read_only is False there).
+                   "may record the engagement's passkey settings", "verify the scope read only",
+                   "letter or internal mode", "`knight scope verify`"):
+        assert phrase in boundary, f"the boundary section of docs/SAFETY.md does not say {phrase!r}"
+
+
+def test_safety_md_rates_match_the_profiles():
+    """Each default rate in docs/SAFETY.md is the one the profile, the catalog and the tool's own cap give, so the doc
+    cannot drift from the files Knight runs."""
+    rows = _safety_rows()
+    for data, entry in _safety_profiles():
+        assert data["id"] in rows, f"docs/SAFETY.md has no row for {data['id']}"
+        assert rows[data["id"]][4] == _safety_rate(data, entry), data["id"]

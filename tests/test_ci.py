@@ -27,7 +27,7 @@ import anchorfix
 from conftest import TEST_PASSPHRASE
 from knight import anchor, audit, binding, ci as ci_mode, cli, findings, keystore, paths, records, report, run, scope, tools
 from test_report import NOTES
-from test_run import ZAP_JUICE_SHOP, docker, home, verified  # noqa: F401 - fixtures
+from test_run import ZAP_JUICE_SHOP, assert_verify_would_write, assert_wrote_nothing, docker, home, tightened_passkey_settings, verified, watch_for_writes  # noqa: F401 - fixtures
 from test_sarif import metadata_only, validator
 from test_verifier import CLOSED, OPEN, answer
 
@@ -1160,3 +1160,224 @@ def test_ci_refuses_with_no_anchor_installed_and_makes_no_key(verified, home, do
     assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
     refused(capsys, docker, out, "no root-owned anchor is installed")
     assert not (home / "kek.file").exists() and not records.keys_dir(ENGAGEMENT).exists()
+
+
+# --- knight ci --dry-run checks the calls file and prints the calls the diff leaves in, and writes nothing -----------
+
+
+@needs_opa
+def test_ci_dry_run_checks_the_file_and_writes_no_sarif(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # M4 PR7: knight ci could not check a calls file without making a key, running every job and writing its Static
+    # Analysis Results Interchange Format (SARIF) file.
+    marker = "planted-" + secrets.token_hex(8)
+    jobs = write_jobs(tmp_path, ZAP, {**NAABU, "focus": ["infra/*"]}, {**NAABU, "focus": ["frontend/*"]})
+    diff = write_diff(tmp_path, "frontend/src/app.ts", f"docs/{marker}.md")
+    out = tmp_path / "out" / "knight.sarif"
+    before = sorted(home.rglob("*"))
+    assert ci(verified, jobs, out, "--dry-run", "--diff", str(diff)) == 0
+    shown = capsys.readouterr().out
+    assert "the diff left 1 of 3 jobs out (job 2): no changed path matches their focus\n" in shown
+    assert "1 diff entry matches no job's focus and is ignored; a diff entry is a changed path, never a target\n" in shown
+    blocks = re.split(r"^(?:call \d+: |dry run: )", shown, flags=re.M)
+    assert len(blocks) == 4
+    for block, job in zip(blocks[1:3], (ZAP, NAABU), strict=True):
+        dry = run.execute({**job, "engagement": ENGAGEMENT, "run_id": "c1"}, verified[0], verified[2], dry_run=True)
+        assert dry.status == "dry_run"
+        named = f"{job['lane']}/{job['tool']}" + (f"/{job['profile']}" if "profile" in job else "")
+        assert block.startswith(f"{named} on {TARGET}\n")
+        assert f"  argv: {' '.join(dry.argv)}\n" in block
+        assert f"  args_sha256: {dry.call['args_sha256']}\n" in block
+        assert f"  exec_sha256: {dry.call['exec_sha256']}\n" in block
+        assert "  gate, before the name lookup: allow\n" in block
+    # The calls the diff leaves in are numbered from 1, as the job log numbers the calls a real run makes.
+    assert "\ncall 1: web/zap/baseline" in shown and "\ncall 2: scout/naabu" in shown
+    assert shown.endswith("dry run: 2 calls, 2 allowed, 0 refused; nothing ran and nothing was written\n")
+    assert marker not in shown
+    # No SARIF file, no folder for it, no key, no record, no chain entry, no container and no guard.
+    assert not out.exists() and not out.parent.exists()
+    assert sorted(home.rglob("*")) == before
+    assert calls() == [] and audit.entries(ENGAGEMENT) == []
+    assert docker.calls == [] and docker.guards == [] and docker.resolve_guards == []
+    # A dry run needs no --sarif; a run does, and refuses before anything without one.
+    base = ["ci", "--scope", str(verified[3]), "--pub", str(verified[2]), "--calls", str(jobs)]
+    assert cli.main([*base, "--dry-run"]) == 0
+    capsys.readouterr()
+    assert cli.main(base) == 1
+    assert "refuse: give --sarif, the SARIF file to write; only --dry-run runs without one" in capsys.readouterr().err
+    # A call the gate refuses exits 1, never 2, which knight ci keeps for a finding at or above --fail-on.
+    monkeypatch.setattr(audit, "halted", lambda engagement: True)
+    assert cli.main([*base, "--dry-run"]) == 1
+    shown = capsys.readouterr().out
+    assert shown.count("  gate, before the name lookup: refuse\n") == 3
+    assert shown.endswith("dry run: 3 calls, 0 allowed, 3 refused; nothing ran and nothing was written\n")
+    assert sorted(home.rglob("*")) == before and docker.calls == []
+
+
+@needs_opa
+def test_ci_dry_run_names_a_malformed_job(verified, home, docker, tmp_path, capsys):
+    # A bad job refuses the dry run as it refuses the run, and each line names the job in Knight's own words: nothing
+    # from the calls file is echoed.
+    marker = "planted-" + secrets.token_hex(8)
+    bad = [
+        {**ZAP, marker: True},
+        {**ZAP, "focus": marker},
+        {**ZAP, "target": f"{marker}.lab.test"},
+        {**ZAP, "tool": marker},
+        {**ZAP, "profile": [marker]},
+        {**ZAP, "profile": marker},
+        {**ZAP, "profile": "active"},
+        {**ZAP, "inputs": {**ZAP["inputs"], "port": marker}},
+    ]
+    out = tmp_path / "knight.sarif"
+    jobs = write_jobs(tmp_path, ZAP, *bad)
+    before = sorted(home.rglob("*"))
+    assert ci(verified, jobs, out, "--dry-run") == 1
+    shown = capsys.readouterr()
+    assert shown.out == ""
+    assert shown.err == "refuse: " + "; ".join([
+        f"job 2 carries a key a job does not name; a job names only {', '.join(sorted(ci_mode.JOB_KEYS))}",
+        "job 3 names a focus that is not a list of repository path patterns, none empty",
+        "job 4 names a target the signed scope does not list, as written there",
+        "job 5 names a tool the catalog does not list",
+        "job 6 names a profile that is not a catalog profile name",
+        "job 7 names a profile its tool does not have in the catalog, or none where the tool has catalog profiles",
+        "job 8 has class exploit; knight ci runs recon and scan calls, and verify calls only through knight verify",
+        "job 9 names a lane, profile or inputs the run loop refuses",
+    ]) + "\n"
+    assert marker not in shown.err
+    assert not out.exists() and sorted(home.rglob("*")) == before
+    assert audit.entries(ENGAGEMENT) == [] and docker.calls == []
+
+
+@needs_opa
+def test_ci_dry_run_writes_no_chain_entry_record_guard_or_container(verified, home, docker, tmp_path, monkeypatch, capsys):
+    # Decision D2: a CI dry run asks the gate about every call the diff leaves in and starts and writes nothing, the
+    # SARIF file included. The operator's private key goes first, as ci() takes it, so the folder is read once it is gone.
+    verified[1].unlink()
+    jobs = write_jobs(tmp_path, ZAP, NAABU)
+    out = tmp_path / "out" / "knight.sarif"
+    real_verify, read_only = scope.verify, []
+    monkeypatch.setattr(scope, "verify", lambda *a, **k: read_only.append(k.get("read_only")) or real_verify(*a, **k))
+    fake, before = watch_for_writes(monkeypatch, tmp_path)
+    assert ci(verified, jobs, out, "--dry-run") == 0
+    shown = capsys.readouterr().out
+    assert shown.count("  gate, before the name lookup: allow\n") == 2
+    assert shown.endswith("dry run: 2 calls, 2 allowed, 0 refused; nothing ran and nothing was written\n")
+    assert not out.parent.exists()
+    assert_wrote_nothing(tmp_path, before, docker, fake, ENGAGEMENT, ["c1"])
+    # The scope was verified once, read only, so no passkey state could be written.
+    assert read_only == [True]
+
+
+@needs_opa
+def test_ci_dry_run_refuses_where_its_scope_verify_would_write(verified, home, docker, tmp_path, monkeypatch, capsys):
+    # With passkey settings other than the defaults a verify that writes appends to the chain, so the
+    # CI dry run's read only verify refuses instead, with scope.Unrecorded's text as its CiError.
+    tightened_passkey_settings()
+    jobs = write_jobs(tmp_path, ZAP)
+    out = tmp_path / "out" / "knight.sarif"
+    verified[1].unlink()
+    fake, before = watch_for_writes(monkeypatch, tmp_path)
+    assert ci(verified, jobs, out, "--dry-run") == 1
+    shown = capsys.readouterr()
+    assert shown.out == ""
+    assert shown.err.startswith("refuse: ") and "has not recorded the passkey settings in force, and a read only verify writes nothing" in shown.err
+    assert f"run knight scope verify {verified[3]} --pub {verified[2]} once to record it" in shown.err
+    assert_wrote_nothing(tmp_path, before, docker, fake, ENGAGEMENT, ["c1"])
+    assert_verify_would_write(verified[3], verified[2], ENGAGEMENT)
+
+
+def test_ci_dry_run_of_an_internal_mode_scope_exits_0_with_each_call_not_asked(verified, home, docker, tmp_path, monkeypatch, capsys):
+    # Failed before its fix: knight ci runs an internal mode scope, and its dry run asks the gate about
+    # no call there, since checking an owner's proof writes it to the audit chain. Each call was counted as not checked
+    # and the dry run exited 1 though the gate refused nothing, so a job that ran it before the real run always failed.
+    from knight import authorize
+
+    monkeypatch.setattr(authorize.Prover, "wanted", staticmethod(lambda scope: True))
+    monkeypatch.setattr(authorize.Prover, "attach", lambda *a, **k: pytest.fail("a dry run checked an owner's proof"))
+    monkeypatch.setattr(cli.gate, "ask", lambda *a, **k: pytest.fail("a dry run asked the gate"))
+    jobs = write_jobs(tmp_path, ZAP, NAABU)
+    assert ci(verified, jobs, tmp_path / "knight.sarif", "--dry-run") == 0
+    shown = capsys.readouterr().out
+    assert shown.count(cli.DRY_NOT_ASKED + "\n") == 2
+    assert shown.endswith("dry run: 2 calls, 0 allowed, 0 refused, 2 not checked; nothing ran and nothing was written\n")
+    assert audit.entries(ENGAGEMENT) == [] and docker.calls == []
+    # A call the gate would refuse is still a refusal: a call that does not build exits 1.
+    monkeypatch.setattr(run, "execute", lambda *a, **k: run.Result("refused", {}, reasons=["drill"]))
+    assert ci(verified, jobs, tmp_path / "knight.sarif", "--dry-run") == 1
+    assert capsys.readouterr().out.endswith("dry run: 2 calls, 0 allowed, 2 refused; nothing ran and nothing was written\n")
+
+
+# Each refusal knight ci gives before the scope is read that writes nothing, and the words it gives it in.
+START_REFUSALS = {
+    "admin-mode": "admin mode on",
+    "pull-request-target": "the GitHub Actions event is pull_request_target",
+    "fork": "is a pull request from a fork",
+    "no-anchor": "no root-owned anchor is installed",
+}
+
+
+@needs_opa
+@pytest.mark.parametrize("case", sorted(START_REFUSALS))
+def test_ci_dry_run_refuses_to_start_where_knight_ci_refuses(verified, home, docker, monkeypatch, tmp_path, capsys, case):
+    # Failed before its fix: the dry run asked none of preflight's refusals, so under an admin mode
+    # anchor, a pull_request_target event or a fork's pull request it printed allow and exited 0 where knight ci in
+    # the same job exits 1 before it starts. It now gives the same refusal, in the same words, and writes nothing.
+    jobs, out = write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif"
+    if case == "admin-mode":
+        install_anchor(tmp_path, monkeypatch, verified[2], admin=True)
+    elif case == "pull-request-target":
+        github(monkeypatch, tmp_path, "pull_request_target", pull_request("example/app"))
+    elif case == "fork":
+        github(monkeypatch, tmp_path, "pull_request", pull_request("someone/app"))
+    else:
+        monkeypatch.setattr(anchor, "ENFORCE", True)
+    verified[1].unlink()
+    fake, before = watch_for_writes(monkeypatch, tmp_path)
+    assert run_ci(verified, jobs, out, "--dry-run") == 1
+    dry = capsys.readouterr()
+    assert dry.out == "" and dry.err.startswith("refuse: ") and START_REFUSALS[case] in dry.err
+    assert_wrote_nothing(tmp_path, before, docker, fake, ENGAGEMENT, ["c1"])
+    # knight ci refuses the same job with the same exit code and the same words.
+    assert run_ci(verified, jobs, out) == 1
+    assert capsys.readouterr().err == dry.err
+    assert not out.exists() and calls() == []
+
+
+@needs_opa
+def test_ci_dry_run_names_a_readable_private_key_knight_ci_would_refuse(verified, home, docker, tmp_path, monkeypatch, capsys):
+    # Failed before its fix: the dry run does not refuse a private key this user can read, so
+    # it serves on the operator's own machine, and a pipeline that ran it as its preflight got exit 0 on a runner where
+    # knight ci then refuses. It now names the key in one notice line, in knight ci's words, and exits as without it.
+    jobs, out = write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif"
+    assert run_ci(verified, jobs, out) == 1
+    refusal = capsys.readouterr().err
+    assert refusal.startswith(f"refuse: a private key this user can read: {verified[1]}; ")
+    fake, before = watch_for_writes(monkeypatch, tmp_path)
+    assert run_ci(verified, jobs, out, "--dry-run") == 0
+    shown = capsys.readouterr()
+    assert shown.err == ""
+    assert shown.out.splitlines()[1] == "knight ci would refuse here: " + refusal.removeprefix("refuse: ").removesuffix("\n")
+    assert shown.out.count("knight ci would refuse here") == 1
+    assert "  gate, before the name lookup: allow\n" in shown.out
+    assert shown.out.endswith("dry run: 1 calls, 1 allowed, 0 refused; nothing ran and nothing was written\n")
+    assert_wrote_nothing(tmp_path, before, docker, fake, ENGAGEMENT, ["c1"])
+    # With the key gone from the runner there is no notice.
+    verified[1].unlink()
+    assert run_ci(verified, jobs, out, "--dry-run") == 0
+    assert "would refuse" not in capsys.readouterr().out
+
+
+def test_ci_dry_run_names_a_gate_that_could_not_answer_and_exits_1(verified, home, docker, tmp_path, monkeypatch, capsys):
+    # The CI dry run shows a gate that could not answer as such, never as its refusal, and exits 1.
+    from knight import failure, gate
+
+    monkeypatch.setattr(cli.gate, "ask", lambda *a, **k: gate.Decision(allow=False, reasons=["drill: no answer"], failure_class=failure.INFRA_TRANSIENT))
+    out = tmp_path / "knight.sarif"
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--dry-run") == 1
+    shown = capsys.readouterr().out
+    assert "\ncall 1: web/zap/baseline on juice-shop.lab.test\n" in shown
+    assert "  gate, before the name lookup: the gate could not answer\n    - drill: no answer\n" in shown
+    assert "refuse\n" not in shown
+    assert shown.endswith("dry run: 1 calls, 0 allowed, 1 refused; nothing ran and nothing was written\n")
+    assert not out.exists() and audit.entries(ENGAGEMENT) == [] and docker.calls == []

@@ -670,3 +670,42 @@ def test_the_claim_refuses_a_swapped_profile_directly(home, tmp_path, keys, caps
     # The check the run loop's commit makes (commit.check), read only over the verified chain.
     reason, _ = decision.claim_check(audit.entries("lab-001"), {**calls[0], "profile": "check"}, {"sha256": doc["sha256"], "rank": calls[0]["rank"]}, verified(path, keys))
     assert reason is not None and "in profile" in reason
+
+
+def test_a_batch_dry_run_names_the_batch_on_every_call_and_writes_nothing(home, tmp_path, keys, capsys, docker, monkeypatch):
+    # knight run --calls --batch --dry-run had no test through the command line. The batch is read
+    # before the dry run, every call says the dry run checks no approval, and nothing is spent or written.
+    code, path, doc, calls, out = sign_batch(tmp_path, keys, capsys)
+    assert code == 0
+    calls_file = tmp_path / "calls.json"
+    calls_file.write_text(json.dumps(calls))
+    capsys.readouterr()
+    entries, before, started = audit.read("lab-001"), sorted(tmp_path.rglob("*")), len(docker)
+    monkeypatch.setattr(run, "write_record", lambda *a, **k: pytest.fail("a dry run reached run.write_record"))
+    argv = ["run", "--scope", str(path), "--pub", str(keys[1]), "--calls", str(calls_file), "--dry-run"]
+    assert cli.main([*argv, "--batch", str(out)]) == 0
+    shown = capsys.readouterr().out
+    assert shown.count("  approval: a dry run checks none, so the gate is asked about the call without one\n") == len(calls)
+    assert shown.endswith(f"dry run: {len(calls)} calls, {len(calls)} allowed, 0 refused; nothing ran and nothing was written\n")
+    assert audit.read("lab-001") == entries and sorted(tmp_path.rglob("*")) == before and len(docker) == started
+    # A batch file that cannot be read refuses before any call is shown, as it refuses a run.
+    out.write_text("not json")
+    assert cli.main([*argv, "--batch", str(out)]) == 2
+    shown = capsys.readouterr()
+    assert shown.out == "" and shown.err.startswith("refuse: ") and "batch approval" in shown.err
+    assert audit.read("lab-001") == entries and len(docker) == started
+
+
+def test_a_batch_dry_run_says_it_checks_no_batch_signature(home, tmp_path, keys, capsys, docker):
+    # Under --batch the approval line said only that no approval is checked. A dry run checks no batch
+    # either, so a run under a signed batch may still refuse a call the dry run allows; each call's block says so.
+    code, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    assert code == 0
+    calls_file = tmp_path / "calls.json"
+    calls_file.write_text(json.dumps(calls))
+    capsys.readouterr()
+    assert cli.main(["run", "--scope", str(path), "--pub", str(keys[1]), "--calls", str(calls_file), "--dry-run", "--batch", str(out)]) == 0
+    shown = capsys.readouterr().out
+    approval = "  approval: a dry run checks none, so the gate is asked about the call without one\n"
+    note = "  batch: a dry run checks no batch signature, so a run under --batch may still refuse the call\n"
+    assert shown.count(approval + note) == len(calls)

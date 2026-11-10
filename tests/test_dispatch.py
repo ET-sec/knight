@@ -136,7 +136,13 @@ def test_cli_batch_rejects_mixed_flags_and_empty_files(signed, tmp_path, capsys)
     path.write_text("[]")
     base = ["run", "--scope", str(signed[0]), "--pub", str(signed[1])]
     assert cli.main([*base, "--calls", str(path)]) == 2
-    assert cli.main([*base, "--calls", str(path), "--dry-run"]) == 2
+    assert capsys.readouterr().err == f"refuse: {path} holds no calls\n"
+    # A file that holds a call, so the refusal is the one of the flags and not of the empty file.
+    full, one = tmp_path / "full.json", tmp_path / "one.json"
+    full.write_text(json.dumps([call("juice-shop.lab.test")]))
+    one.write_text(json.dumps(call("juice-shop.lab.test")))
+    assert cli.main([*base, "--calls", str(full), "--call", str(one)]) == 2
+    assert capsys.readouterr().err == "refuse: --calls runs a batch; --call and --approval are for one call\n"
     assert cli.main(base) == 2
     assert "--call for one call" in capsys.readouterr().err
 

@@ -61,7 +61,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, deadman, decide, decision, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, keystore, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commit, commitsvc, control, daemons, deadman, decide, decision, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, keystore, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -626,15 +626,200 @@ def _load_calls(path: Path) -> list[dict]:
     return calls
 
 
+# The most characters a batch dry run prints of a value from the calls file or a reason built from one.
+DRY_SHOWN = 256
+
+
+def _dry_shown(value: Any) -> str:
+    """`value` cleaned for the terminal and cut to DRY_SHOWN characters, so no line carries unbounded file text."""
+    text = t(value)
+    return text if len(text) <= DRY_SHOWN else text[:DRY_SHOWN] + " (cut)"
+
+
+# Checking an owner's proof writes it to the audit chain, so a dry run asks the gate nothing under letter or internal mode.
+DRY_NOT_ASKED = "  gate: not asked, since this scope's targets need their owner's proof, which Knight checks and records only as a call runs"
+
+
+# Why a dry run refuses a call for an engagement its verified scope does not name, in fixed words: the engagement is
+# the file's own text.
+DRY_OTHER_ENGAGEMENT = "the call does not name the engagement its verified scope is for; no evidence key is read for it"
+
+
+def _dry_result(call: dict[str, Any], verified: dict[str, Any], pub: Path) -> run.Result:
+    """The dry run of one call, or the refusal of a call that raises, so one bad call never stops the rest.
+
+    A call that does not name the verified scope's engagement is refused first, before run.execute, as the run loop
+    refuses it before any key of that engagement is read (keystore.scope_refusal); run.execute skips that check under
+    dry_run. The call gets no reader, as the one-call dry run gets none: a replay call of the scope's own engagement
+    opens that engagement's reader when it reads its finding, inside this guard, so a key that cannot be read refuses
+    that call alone and the rest are still shown.
+
+    A raised refusal is named by its class alone, as knight ci names an unexpected exception: its text can quote a
+    value from the calls file, such as a run id or a profile name, and a dry run prints nothing from the file raw."""
+    if keystore.scope_refusal(call.get("engagement", ""), verified) is not None:
+        return run.Result("refused", dict(call), reasons=[DRY_OTHER_ENGAGEMENT])
+    try:
+        return run.execute(dict(call), verified, pub, dry_run=True)
+    except Exception as exc:  # noqa: BLE001 - one bad call must not stop the dry run, as it does not stop the batch
+        return run.Result("refused", dict(call), reasons=[f"the call does not build ({type(exc).__name__})"])
+
+
+def _dry_ask(call: dict[str, Any], halted: dict[str, Any], prover: authorize.Prover) -> gate.Decision:
+    """The gate's answer before the name lookup about a call a dry run built, with the class its profile names, as the
+    run loop hands both to the gate. `halted` is the verified scope with the halt file applied."""
+    prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile"))
+    gate_class = {"isolation": prof.isolation} if "isolation" in prof.data else {}
+    return gate.ask({**call, **gate_class}, prover.attach(halted, call["target"]))
+
+
+# Why a dry run asks the gate nothing about a call whose plan and rank its chain does not record: the run loop asks
+# the gate about it as planned and then refuses it at its claim, so a dry run that printed the gate's allow would show
+# as allowed a call the run refuses.
+DRY_UNRECORDED = "  not checked: the call names a plan and rank this audit chain does not record, so a run refuses it at its plan claim"
+
+
+def _dry_claim(call: dict[str, Any], built: dict[str, Any], halted: dict[str, Any], batched: bool) -> tuple[bool, str | None, bool]:
+    """Whether the file's `call` names a plan, the plan claim's refusal of it before the gate or None, and whether
+    the engagement's audit chain records that plan with a candidate at the call's rank.
+
+    run.execute drops the plan reference and returns before the claim, so it is read here from the file's call, and
+    the claim's two refusals before the gate are asked of `built`, the call run.execute built, as run._execute asks
+    them, against the chain alone: decision.exec_drift for a call whose exec_sha256 moved since its plan was made,
+    then decision.awaiting_signature for a rank its plan lists as waiting for a signature. Under --batch the second
+    is not asked, since the batch would carry the call's approval, which a dry run does not check. Neither refuses a
+    reference the chain does not record, which the claim refuses only after the gate, so that is read here too, from
+    the verified chain (decision.plan_entry), read only. A check that raises refuses the call by its class alone, so
+    one bad call never stops the rest.
+    """
+    try:
+        ref = decision.plan_ref(call)
+        if ref is None:
+            return False, None, True
+        refused = decision.exec_drift(built, ref, halted) or (None if batched else decision.awaiting_signature(built, ref, halted))
+        entry = decision.plan_entry(audit.entries(built["engagement"]), ref["sha256"])
+        candidates = entry["data"].get("candidates") if entry is not None else None
+        recorded = isinstance(candidates, list) and any(isinstance(c, dict) and c.get("rank") == ref["rank"] for c in candidates)
+        return True, refused, recorded
+    except Exception as exc:  # noqa: BLE001 - one bad call must not stop the dry run, as it does not stop the batch
+        return True, f"the call's plan claim cannot be checked ({type(exc).__name__})", True
+
+
+# The heading of the plan claim's refusal of a call the gate allowed before the name lookup (_dry_plan_claim).
+DRY_CLAIM_REFUSED = "  refused at the plan claim, which a run asks after the gate and the name lookup:"
+
+
+def _dry_plan_claim(call: dict[str, Any], built: dict[str, Any], verified: dict[str, Any]) -> str | None:
+    """The run loop's own plan check of the file's planned `call`: why it refuses the call, or None when it passes.
+
+    It is commit.check, called as run._execute calls it, read only, before the call's first container: on the verified
+    chain, with no nonce, with the call's plan reference and the signed scope, and with `built`, the call run.execute
+    built, marked planned as the run loop marks it. Under --batch the run loop also passes the plan entry the batch was
+    signed against, and a dry run checks no batch, so it passes none. A check that raises refuses the call by its class
+    alone, so one bad call never stops the rest.
+    """
+    try:
+        ref = decision.plan_ref(call)
+        if ref is None:
+            return None
+        verdict = commit.check(audit.entries(built["engagement"]), {**built, "planned": True}, nonce=None, ref=ref, verified_scope=verified, expect_entry=None)
+    except Exception as exc:  # noqa: BLE001 - one bad call must not stop the dry run, as it does not stop the batch
+        return f"the call's plan claim cannot be checked ({type(exc).__name__})"
+    return verdict.reason
+
+
+def _dry_calls(calls: list[dict], verified: dict[str, Any], pub: Path, prover: authorize.Prover, batched: bool) -> int:
+    """knight run --calls --dry-run (_dry_blocks). Exits 0 when the gate allows every call, else 2."""
+    allowed, _, _ = _dry_blocks(calls, verified, pub, prover, batched)
+    return 0 if allowed == len(calls) else 2
+
+
+def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: authorize.Prover, batched: bool, first: int = 0) -> tuple[int, int, int]:
+    """A batch dry run: one block per call, in the file's order, and nothing run, claimed or written.
+
+    Each call goes through run.execute(dry_run=True), the path knight approve --call reads its hashes from, which
+    returns before any key, claim, container or record. A call it builds is shown with its command, its argument hash
+    and its exec_sha256, and the gate is asked about it as the run loop asks before the name lookup; the gate may
+    still refuse the address the name resolves to. The gate is not asked when the scope's targets need their owner's
+    proof, since checking one writes it to the audit chain. A call that names a plan is asked the plan claim's own
+    refusals first and reaches the gate planned, as the run loop hands it (_dry_claim); one whose plan and rank this
+    chain does not record is counted as not checked and the gate is not asked (DRY_UNRECORDED), since the run loop's
+    claim refuses it after the gate. One the gate allows is then asked the run loop's own plan check (_dry_plan_claim),
+    which may still refuse it, for a stale plan or a rank already claimed, and its refusal is printed in the run's
+    words in place of the gate's allow. A dry run checks no approval and no batch, so the gate is asked about such a call
+    without one; a lookup in the osint lane has no dry run and is counted as not checked. Every value from the file and
+    every reason is shown through _dry_shown, and no other field of a call is printed, with one exception: the argv,
+    which the harness built from the call, is shown whole, cleaned for the terminal (output.terminal) and never cut,
+    since it is the command a run would start. Calls are numbered from `first`. Returns the counts allowed, refused
+    and not checked.
+    """
+    # A halt file overrides the signed scope's initial value, as it does for every call that runs.
+    halted = audit.apply_halt(verified)
+    allowed = refused = unchecked = 0
+    for n, call in enumerate(calls, first):
+        named = f"{call.get('lane')}/{call.get('tool')}" + (f"/{call['profile']}" if call.get("profile") else "")
+        print(f"call {n}: {_dry_shown(named)} on {_dry_shown(call.get('target'))}")
+        if call.get("lane") == osint.LANE:
+            print("  not checked: a lookup in the osint lane has no dry run")
+            unchecked += 1
+            continue
+        if batched or "approval" in call:
+            print("  approval: a dry run checks none, so the gate is asked about the call without one")
+        if batched:
+            print("  batch: a dry run checks no batch signature, so a run under --batch may still refuse the call")
+        dry = _dry_result(call, verified, pub)
+        if dry.status != "dry_run":
+            print("  refused before the gate:")
+            for reason in dry.reasons:
+                print(f"    - {_dry_shown(reason)}")
+            refused += 1
+            continue
+        print(f"  argv: {t(' '.join(dry.argv))}")
+        print(f"  args_sha256: {dry.call['args_sha256']}")
+        print(f"  exec_sha256: {dry.call['exec_sha256']}")
+        planned, claim, recorded = _dry_claim(call, dry.call, halted, batched)
+        if claim is not None:
+            print("  refused before the gate:")
+            print(f"    - {_dry_shown(claim)}")
+            refused += 1
+            continue
+        if not recorded:
+            print(DRY_UNRECORDED)
+            unchecked += 1
+            continue
+        if authorize.Prover.wanted(halted):
+            print(DRY_NOT_ASKED)
+            unchecked += 1
+            continue
+        verdict = _dry_ask({**dry.call, "planned": True} if planned else dry.call, halted, prover)
+        claimed = _dry_plan_claim(call, dry.call, verified) if planned and verdict.allow else None
+        if claimed is not None:
+            print(DRY_CLAIM_REFUSED)
+            print(f"    - {_dry_shown(claimed)}")
+            refused += 1
+            continue
+        # A gate that could not answer at all judged nothing, so it is never printed as the gate's refusal.
+        answer = "allow" if verdict.allow else "the gate could not answer" if verdict.failure_class else "refuse"
+        print(f"  gate, before the name lookup: {answer}")
+        for reason in verdict.reasons:
+            print(f"    - {_dry_shown(reason)}")
+        allowed += verdict.allow
+        refused += not verdict.allow
+    shown = f", {unchecked} not checked" if unchecked else ""
+    print(f"dry run: {len(calls)} calls, {allowed} allowed, {refused} refused{shown}; nothing ran and nothing was written")
+    return allowed, refused, unchecked
+
+
 def _run(args: argparse.Namespace) -> int:
     if getattr(args, "detach", False):
         return _detach(args)
     classed = [flag for attr, flag in DETACH_CLASSES if getattr(args, attr, False)]
     if classed:
         raise run.RunError(f"{' and '.join(classed)} set the class of calls knightd queues, so they go with --detach")
-    verified = scope.verify(Path(args.scope), Path(args.pub))
-    if args.calls and (args.call or args.dry_run or args.approval):
-        raise run.RunError("--calls runs a batch; --call, --approval and --dry-run are for one call")
+    # A batch dry run verifies the scope read only, as knightd does: a verify that would write the passkey state
+    # refuses instead, so the dry run writes nothing.
+    verified = scope.verify(Path(args.scope), Path(args.pub), read_only=bool(args.calls and args.dry_run))
+    if args.calls and (args.call or args.approval):
+        raise run.RunError("--calls runs a batch; --call and --approval are for one call")
     if args.batch and args.approval:
         raise run.RunError("give --approval for one call or --batch for a signed plan, not both")
     batch_doc = batch.load(Path(args.batch)) if args.batch else None
@@ -642,6 +827,8 @@ def _run(args: argparse.Namespace) -> int:
     prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
     if args.calls:
         calls = _load_calls(Path(args.calls))
+        if args.dry_run:
+            return _dry_calls(calls, verified, Path(args.pub), prover, batch_doc is not None)
         results = dispatch.execute_many(
             calls,
             verified,
@@ -2440,7 +2627,45 @@ def _report_sarif(args: argparse.Namespace) -> int:
     return 0
 
 
+def _dry_ci(args: argparse.Namespace) -> int:
+    """knight ci --dry-run: ci.dry_run checks the scope and the calls file and leaves out the jobs the diff leaves out,
+    then each call left in is shown as knight run --calls --dry-run shows it, numbered from 1 as the job log numbers
+    a run's calls. No key, call, Static Analysis Results Interchange Format (SARIF) file, report model or record is
+    made. A diff entry that selects no job is counted, never printed. Exits 0 when no call left in is refused, else
+    1, since knight ci keeps 2 for a finding at or above --fail-on. A call the gate is not asked about, under an
+    internal mode scope whose targets need their owner's proof, is shown as not checked and is no refusal: knight ci
+    runs such a scope, and checks each proof as it runs."""
+    try:
+        dry = ci.dry_run(Path(args.scope), Path(args.pub), Path(args.calls), run_id=args.run_id,
+                         diff_path=Path(args.diff) if args.diff else None)
+        print(f"dry run of knight ci for {t(dry.engagement)}, run id {t(dry.run_id)}: no key is made, no call runs, and no "
+              "SARIF file, report model or record is written")
+        if dry.held:
+            # A notice, never a refusal: the dry run also serves on the machine that holds the key the scope is signed with.
+            print(f"knight ci would refuse here: {t(ci.held_words(dry.held))}")
+        if dry.focus.left_out:
+            print(f"the diff left {len(dry.focus.left_out)} of {dry.focus.total} jobs out (job {', '.join(str(n) for n in dry.focus.left_out)}): no changed path matches their focus")
+        ignored = len(dry.focus.ignored)
+        if ignored:
+            print(f"{ignored} diff {'entry matches' if ignored == 1 else 'entries match'} no job's focus and {'is' if ignored == 1 else 'are'} "
+                  "ignored; a diff entry is a changed path, never a target")
+        _, refused, _ = _dry_blocks(dry.calls, dry.verified, Path(args.pub), authorize.Prover(Path(args.scope), public_key=Path(args.pub)), False, first=1)
+    except ci.CiError as exc:
+        print(f"refuse: {t(exc)}", file=sys.stderr)
+        return ci.ERROR
+    except Exception as exc:
+        # Its type alone, as for a run: the dry run made no call.
+        print(f"refuse: {type(exc).__name__}, raised before any call", file=sys.stderr)
+        return ci.ERROR
+    return ci.CLEAN if refused == 0 else ci.ERROR
+
+
 def _ci(args: argparse.Namespace) -> int:
+    if args.dry_run:
+        return _dry_ci(args)
+    if not args.sarif:
+        print("refuse: give --sarif, the SARIF file to write; only --dry-run runs without one", file=sys.stderr)
+        return ci.ERROR
     # Every error is exit 1, whatever raised it: 2 is kept for a finding at or above --fail-on.
     try:
         out = ci.run(Path(args.scope), Path(args.pub), Path(args.calls), Path(args.sarif), run_id=args.run_id, fail_on=args.fail_on,
@@ -2551,11 +2776,84 @@ def _read_plan(path: str) -> dict:
     return records.read_plan(path)
 
 
+def _dry_candidates(doc: dict[str, Any], verified: dict[str, Any], pub: Path) -> tuple[int, int, int, int]:
+    """knight plan --dry-run's block for each candidate, in rank order: what the gate says and, for each one it allows,
+    the command, the argument hash and the exec_sha256 it would run with. Nothing runs and nothing is written.
+
+    Each candidate goes through run.execute(dry_run=True) as the call knight run --calls would get for it, and the gate
+    is asked about the call that builds as the run loop asks once the call holds its plan claim: planned, with the
+    class its profile names and the halt applied. A call that does not build is refused before the gate. Under letter
+    or internal mode the gate is not asked (DRY_NOT_ASKED). Values from the plan are shown through _dry_shown, and the
+    argv of an allowed candidate is shown whole, cleaned for the terminal and never cut, as _dry_blocks shows it.
+    Returns the counts allowed, waiting for a signature, refused and not checked.
+    """
+    engagement = doc["engagement"]
+    calls = [{"engagement": engagement, "run_id": "plan-dry-run", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | ({"profile": c["profile"]} if c.get("profile") else {}) for c in doc["candidates"]]
+    halted = audit.apply_halt(verified)
+    prover = authorize.Prover(public_key=pub)
+    allowed = needs = refused = unchecked = 0
+    for c, call in zip(doc["candidates"], calls, strict=True):
+        print(f"rank {c['rank']}: {_dry_shown(c['key'])}")
+        dry = _dry_result(call, verified, pub)
+        if dry.status != "dry_run":
+            print("  refused before the gate:")
+            for reason in dry.reasons:
+                print(f"    - {_dry_shown(reason)}")
+            refused += 1
+            continue
+        if authorize.Prover.wanted(halted):
+            print(DRY_NOT_ASKED)
+            unchecked += 1
+            continue
+        decision = _dry_ask({**dry.call, "planned": True}, halted, prover)
+        if decision.allow:
+            print("  gate, before the name lookup: allow")
+            print(f"  argv: {t(' '.join(dry.argv))}")
+            print(f"  args_sha256: {dry.call['args_sha256']}")
+            print(f"  exec_sha256: {dry.call['exec_sha256']}")
+            allowed += 1
+            continue
+        # A gate that could not answer at all judged nothing, so it is never printed as the gate's refusal.
+        answer = "needs your signature, in a batch knight approve --plan signs" if decision.needs_signature else "the gate could not answer" if decision.failure_class else "refuse"
+        print(f"  gate, before the name lookup: {answer}")
+        for reason in decision.reasons:
+            print(f"    - {_dry_shown(reason)}")
+        needs += decision.needs_signature
+        refused += not decision.needs_signature
+    return allowed, needs, refused, unchecked
+
+
+def _dry_counts(doc: dict[str, Any], counts: tuple[int, int, int, int], tail: str) -> str:
+    """The last line of knight plan --dry-run."""
+    allowed, needs, refused, unchecked = counts
+    signed = f", {needs} need your signature" if needs else ""
+    shown = f", {unchecked} not checked" if unchecked else ""
+    return f"dry run: {len(doc['candidates'])} candidates, {allowed} allowed{signed}, {refused} refused{shown}; {tail}"
+
+
+def _dry_plan(args: argparse.Namespace) -> int:
+    """knight plan --dry-run, which refuses --calls-out: the rules' candidates, each with the gate's answer, and nothing written.
+
+    plan.make(dry_run=True) makes the candidates as a plan would, with the rules alone, and writes no plan file, no
+    decision record and no key; the scope is verified read only. Exits 1 with no candidate, 0 when every candidate is
+    allowed or waits only for a signature, as a plan would be made, and 2 otherwise.
+    """
+    doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None, dry_run=True)
+    print(f"dry run of a plan for {t(doc['engagement'])}: rules {doc['rules']}; the advisor is not asked, since asking it writes to the audit chain")
+    counts = _dry_candidates(doc, scope.verify(Path(args.scope), Path(args.pub), read_only=True), Path(args.pub))
+    if not doc["candidates"]:
+        print("  no candidate jobs: every rule in this version is satisfied")
+    print(_dry_counts(doc, counts, "nothing ran and nothing was written"))
+    if not doc["candidates"]:
+        return 1
+    return 0 if counts[2] == counts[3] == 0 else 2
+
+
 def _plan(args: argparse.Namespace) -> int:
     if not args.pub:
         raise plan.PlanError("give --pub, the operator's public key")
     if args.estimate:
-        if args.check or args.engagement or args.scope or args.calls_out or args.run_id:
+        if args.check or args.engagement or args.scope or args.calls_out or args.run_id or args.dry_run:
             raise plan.PlanError("--estimate reads everything from the plan file and the advisor configuration; give only --pub, --config, --workers, --per-target and --json with it")
         # The model clients load here, inside knight plan, and nowhere a tool runs.
         from knight import consult
@@ -2574,7 +2872,7 @@ def _plan(args: argparse.Namespace) -> int:
     if args.workers is not None or args.per_target is not None:
         raise plan.PlanError("--workers and --per-target go with --estimate")
     if args.check:
-        if args.engagement or args.scope or args.config or args.calls_out or args.run_id:
+        if args.engagement or args.scope or args.config or args.calls_out or args.run_id or args.dry_run:
             raise plan.PlanError("--check reads everything from the plan file; give only --pub with it")
         doc = _read_plan(args.check)
         problems = plan.check(doc, Path(args.pub))
@@ -2600,6 +2898,12 @@ def _plan(args: argparse.Namespace) -> int:
         return 0
     if not args.engagement or not args.scope:
         raise plan.PlanError("give an engagement and --scope, or --check with a plan file")
+    if args.dry_run and args.json:
+        raise plan.PlanError("--dry-run prints each candidate as text; give --json without it")
+    if args.dry_run and args.calls_out:
+        # A calls file is claimed against a recorded plan, and making that plan writes to the audit chain and may ask
+        # the advisor, so a dry run never makes one.
+        raise plan.PlanError("--dry-run writes nothing, and --calls-out writes the plan and its calls; give one of them")
     if bool(args.calls_out) != bool(args.run_id):
         raise plan.PlanError("--calls-out and --run-id go together")
     if args.calls_out:
@@ -2608,6 +2912,8 @@ def _plan(args: argparse.Namespace) -> int:
         out = Path(args.calls_out)
         if out.exists() or not out.parent.is_dir():
             raise plan.PlanError(f"--calls-out {out} must be a new file in an existing folder")
+    if args.dry_run:
+        return _dry_plan(args)
     # The model clients load here, inside knight plan, and nowhere a tool runs.
     from knight import advisor, consult
 
@@ -2970,7 +3276,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--batch", help="signed batch approval over a plan, from `knight approve --plan`; covers the planned calls it lists")
     run_cmd.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
     run_cmd.add_argument("--allow-rootful", action="store_true", help="run exploit or capture work on a rootful runtime; recorded in the run record")
-    run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and exec_sha256 and the command, run nothing")
+    run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and exec_sha256 and the command, run nothing; with --calls, print each call's command, both hashes and the gate's answer before the name lookup, and write nothing")
     run_cmd.add_argument("--detach", action="store_true", help="hand the --calls file to knightd, starting it when none runs, and return once its calls are queued; knight status shows them")
     run_cmd.add_argument("--interactive", action="store_true", help="with --detach: queue the calls in the interactive class, P2, which only the operator sets")
     run_cmd.add_argument("--background", action="store_true", help="with --detach: queue the calls in the background class, P4")
@@ -3087,13 +3393,21 @@ def build_parser() -> argparse.ArgumentParser:
     ci_cmd.add_argument("--scope", required=True, help="the offline-signed scope; every job's target is one of its targets")
     ci_cmd.add_argument("--pub", required=True, help="the operator's public key, the one the anchor pins")
     ci_cmd.add_argument("--calls", required=True, help="JSON array or JSON Lines file of jobs: lane, tool, profile, target, inputs, and an optional focus")
-    ci_cmd.add_argument("--sarif", required=True, metavar="FILE", help="the SARIF file to write, in a folder only you can write")
+    ci_cmd.add_argument("--sarif", metavar="FILE", help="the SARIF file to write, in a folder only you can write; needed unless --dry-run is given, which writes none")
     ci_cmd.add_argument("--fail-on", choices=ci.FAIL_ON, default=ci.DEFAULT_FAIL_ON, help=f"the lowest ZAP risk of a verified finding that exits 2 (default {ci.DEFAULT_FAIL_ON})")
     ci_cmd.add_argument("--run-id", help="the run id the calls are made under; the replays take it with .verify appended (default ci- and 12 random hexadecimal digits)")
     ci_cmd.add_argument("--notes", help="a tester's notes file to build the report model with (default: knight ci's own; the SARIF file holds none of it)")
     ci_cmd.add_argument("--diff", metavar="FILE", help="the pull request's changed paths, as git diff --name-only -z --no-renames writes them, or one per line with "
                         "git's quoting; a job whose focus patterns match none is left out, and nothing in the file adds a target "
                         "(default: every job runs)")
+    ci_cmd.add_argument("--dry-run", action="store_true", help="check the scope and the calls file, and print each call the diff leaves in with its command, both hashes "
+                        "and the gate's answer before the name lookup; makes no key, runs no call, reads no --notes or --fail-on, and writes no SARIF "
+                        "file, report model or record; exits 0 when no call left in is refused, else 1. Like knight ci, it refuses with no "
+                        "anchor, under an anchor with admin mode on and for a GitHub Actions event knight ci does not run under; unlike "
+                        "knight ci, it does not refuse a private key this user can read, and names it in one line instead. Under an internal mode scope the gate "
+                        "is not asked, since checking an owner's proof writes it to the audit chain, and each call is shown as not checked. "
+                        "The scope is verified read only, so in a home that has not recorded the engagement's passkey pin or passkey settings "
+                        "other than the defaults, as on a new runner for a scope with passkey approvers, it refuses where knight ci records them")
     _passphrase_option(ci_cmd)
     ci_cmd.set_defaults(func=_ci)
 
@@ -3106,6 +3420,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument("--check", metavar="PLAN", help="recompute a recorded plan from its own inputs and fail on any difference; exit 3 when it is stale")
     plan_cmd.add_argument("--calls-out", metavar="FILE", help="also write the ranked candidates as calls for knight run --calls")
     plan_cmd.add_argument("--run-id", help="the run id the written calls carry")
+    plan_cmd.add_argument("--dry-run", action="store_true", help="print each candidate the rules rank with the gate's answer before the name lookup, and the command and both hashes of each one it allows; writes no plan, record or key and asks no advisor; refused with --calls-out, which makes and records the plan")
     plan_cmd.add_argument("--estimate", metavar="PLAN", help="print what a recorded plan would cost before it runs: requests, wall time, bytes out, model use, approvals and budgets; runs nothing")
     plan_cmd.add_argument("--workers", type=int, help=f"with --estimate: the workers knight run --calls would use (default {dispatch.DEFAULT_WORKERS})")
     plan_cmd.add_argument("--per-target", type=int, help=f"with --estimate: the calls at once against one target knight run would allow (default {dispatch.DEFAULT_PER_TARGET})")
