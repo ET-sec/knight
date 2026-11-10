@@ -457,7 +457,7 @@ The design connects through each provider's own SDK plus one generic OpenAI-comp
 
 Knight is built to need the model as little as possible: tools do the work, code selects the next step, and parsing is deterministic code where it can be. The model only adds proposals and notes. A weaker model makes Knight less thorough, and with the advisor off Knight still plans. Safety stays the same, because every safety property sits outside the model.
 
-`knight doctor` checks the configured models: reachable, supports tool calls or structured output, context length, and a test prompt under the active `model_policy`. `knight demo` replays a recorded golden run with recorded model responses, so a first-time user sees a full engagement without an API key or a GPU.
+`knight doctor` checks the configured models: reachable, supports tool calls or structured output, context length, and a test prompt under the active `model_policy`. `knight demo` is built in its first form (milestone M4): it replays a recorded engagement of the bundled lab from `demo/` in a temporary Knight home and runs no tool, so a first-time user sees a signed, linted report and its metrics without an API key, a GPU or Docker. The recording holds no plan and no model response; the advisor evaluation scores that `config/models.toml` records come to the demo in a later pull request of milestone M4 ([roadmap.md](roadmap.md), [report.md](report.md#the-demo-report)).
 
 Every run records the provider, model id, version and access tier in `run.json`, and METRICS.md publishes results per model so users can pick with evidence.
 

@@ -11,3 +11,4 @@ graft lab
 graft schemas
 graft examples/scope
 graft config
+graft demo

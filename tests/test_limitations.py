@@ -2,6 +2,7 @@
 
 import importlib.util
 import re
+import shlex
 from pathlib import Path
 
 import yaml
@@ -2483,3 +2484,116 @@ def test_decisions_0016_and_0039_note_slice_3_5_pull_request_2() -> None:
         "unchanged",
     ):
         assert phrase in note, phrase
+
+
+# A test a row names as `tests/<file>.py` `<test name>`, or as a bare `test_...` name after one, by file.
+NAMED_TEST = re.compile(r"`(tests/test_\w+\.py)`((?:,? (?:and )?`test_\w+`)+)")
+
+
+def _named_tests_exist(effect: str) -> list[str]:
+    """Each test the row's effect names after a test file's path, held to a `def` in that file; the names found."""
+    found = []
+    for path, names in NAMED_TEST.findall(effect):
+        source = (ROOT / path).read_text(encoding="utf-8")
+        for name in re.findall(r"`(test_\w+)`", names):
+            assert f"def {name}(" in source, f"{path} has no test {name}"
+            found.append(name)
+    assert found, "the row names no test"
+    return found
+
+
+def test_limitations_names_the_demo_bundle_the_public_evidence_key_and_the_source_tree_run() -> None:
+    """`knight demo` replays the recorded engagement under demo/, runs no tool, makes its evidence
+    key from a public seed that protects nothing, refuses where the root-owned anchor is installed, and CI runs it from
+    the source tree in the policy job. One row says so, with the bundle's file count and chain head as committed."""
+    import json
+
+    from knight import demo
+
+    gap, effect, closed = _row_with(_gap_rows(), "`knight demo` replays a recorded engagement")
+    bundle = [path for path in (ROOT / demo.BUNDLE).rglob("*") if path.is_file()]
+    manifest = json.loads((ROOT / demo.BUNDLE / demo.MANIFEST).read_text(encoding="utf-8"))
+    # The demo copies only the bundle's home into the temporary home, and says how many files it copied.
+    copied = len(demo.read_bundle(ROOT / demo.BUNDLE).home_files())
+    counts = f"({len(bundle)} files, {copied} of them its Knight home, the audit chain ending at entry {manifest['head']['seq']})"
+    for phrase in (f"`{demo.ENGAGEMENT}`", "`demo/`", counts, "into a temporary Knight home",
+                   "runs no tool", "starts no container", "fake container backend", "recorded",
+                   "public seed", "`src/knight/demo.py` `SEED`", "protects nothing", "anyone can open",
+                   "throwaway operator key", "removed with the temporary home", "root-owned anchor installed",
+                   "before it makes anything", "source tree", "`policy` job", "before that job installs its anchor",
+                   "installed wheel", "`tests/test_packaging.py`"):
+        assert phrase in effect, phrase
+    assert "By design" in closed and "not yet scheduled" in closed, closed
+    names = _named_tests_exist(effect)
+    for name in ("test_the_demo_calls_no_run_container_dispatch_verifier_or_guard_entry_point",
+                 "test_the_demo_refuses_with_an_anchor_installed_and_makes_no_folder",
+                 "test_the_seed_is_a_readable_phrase_that_says_it_protects_nothing",
+                 "test_the_policy_job_runs_knight_demo_from_the_source_tree_before_the_anchor_step_and_bounds_it_at_900_seconds"):
+        assert name in names, name
+    # What the row says, held to the code and the workflow.
+    assert b"public seed, protects nothing" in demo.SEED
+    assert "no root-owned anchor installed" in demo.ANCHORED
+    # "No CI job runs it from an installed wheel": across every workflow, one step runs the demo, in ci.yml's policy
+    # job, as python -m knight.cli demo with src on the import path, and no step of that job installs a package or a path.
+    demo_steps = []
+    workflows = sorted(path for path in (ROOT / ".github" / "workflows").iterdir() if path.suffix in (".yml", ".yaml"))
+    assert "ci.yml" in [path.name for path in workflows], workflows
+    for workflow in workflows:
+        doc = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+        for job_name, job in (doc.get("jobs") or {}).items():
+            for step in job.get("steps", []):
+                if re.search(r"knight(\.cli)? demo\b", str(step.get("run", ""))):
+                    demo_steps.append((workflow.name, job_name, step))
+    assert [(name, job) for name, job, _ in demo_steps] == [("ci.yml", "policy")], demo_steps
+    step = demo_steps[0][2]
+    assert step.get("env") == {"PYTHONPATH": "src"}, step
+    invoking = [line for line in str(step["run"]).splitlines() if "knight.cli demo" in line]
+    assert len(invoking) == 1 and "python -m knight.cli demo --out" in invoking[0], invoking
+    assert not re.search(r"(?m)^\s*(timeout \S+ )?knight\b", str(step["run"])), step["run"]
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    for policy_step in ci["jobs"]["policy"]["steps"]:
+        for args in re.findall(r"""pip['"]?\s+install\b([^\n;&|]*)""", str(policy_step.get("run", ""))):
+            words = shlex.split(args)
+            # Every word is an option, or the requirements or constraints file that -r or -c names.
+            positional = [word for i, word in enumerate(words) if not word.startswith("-")
+                          and (i == 0 or words[i - 1] not in ("-r", "--requirement", "-c", "--constraint"))]
+            assert not positional and not {"-e", "--editable"} & set(words), (policy_step.get("name"), args)
+    # The README's demo section links this row for the figures, so it holds no copy of them to go stale.
+    readme = (ROOT / "README.md").read_text(encoding="utf-8").split("## See a recorded demo", 1)[1].split("\n## ", 1)[0]
+    assert not re.search(r"\b\d+ files\b|\bentry \d+\b", readme), readme
+    assert "(LIMITATIONS.md#known-gaps)" in readme
+
+
+def test_limitations_says_the_metrics_file_is_unsigned_and_the_key_is_a_regression_key() -> None:
+    """The metrics file `knight demo` writes carries no signature, and the lab answer key lists only
+    what the recorded nmap, naabu and ZAP output shows, so it is a regression key for this lab. One row says so, with
+    the counts the committed chain scores."""
+    import json
+
+    from knight import demo, metrics
+
+    gap, effect, closed = _row_with(_gap_rows(), "The demo's metrics file is unsigned")
+    golden = json.loads((ROOT / "tests" / "fixtures" / "demo" / "golden-metrics.json").read_text(encoding="utf-8"))
+    counts = golden["findings"]
+    for phrase in (f"`{demo.METRICS}`", f"`{golden['schema']}`", "carries no signature", "chain head",
+                   "SHA-256 of the answer key", "`" + "/".join(demo.ANSWER_KEY) + "`", "pinned to recorded output",
+                   "regression key", "makes no claim to list Juice Shop's weaknesses", "nmap, naabu",
+                   f"{counts['verified']} verified", f"{counts['dropped']} dropped", f"{counts['candidate']} candidates",
+                   "with no false positive", "full coverage", "exercises no dropped finding"):
+        assert phrase in effect, phrase
+    # "No false positive" and "full coverage", held to the golden the row's counts come from.
+    assert golden["false_positives"]["findings"]["count"] == 0, golden["false_positives"]
+    assert golden["false_positives"]["ports"]["count"] == 0, golden["false_positives"]
+    assert set(golden["coverage"]) == {"open_services", "zap_rules"}, golden["coverage"]
+    assert all(entry["found"] == entry["expected"] for entry in golden["coverage"].values()), golden["coverage"]
+    assert "Not yet scheduled" in closed and "signed metrics file" in closed, closed
+    names = _named_tests_exist(effect)
+    for name in ("test_the_answer_key_rules_equal_the_rule_ids_the_recorded_zap_baseline_raises",
+                 "test_the_committed_chain_scores_verified_10_dropped_0_candidates_5_no_false_positives_full_coverage",
+                 "test_metrics_bytes_are_canonical_and_name_the_head_and_the_key_hash"):
+        assert name in names, name
+    # What the row says, held to the code and the key.
+    assert "It is not signed." in " ".join((metrics.__doc__ or "").split())
+    key = (ROOT.joinpath(*demo.ANSWER_KEY)).read_text(encoding="utf-8")
+    assert "pinned to recorded output" in key and "regression key" in key
+    assert counts["dropped"] == 0

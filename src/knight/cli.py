@@ -61,7 +61,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, deadman, decide, decision, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, keystore, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commitsvc, control, daemons, deadman, decide, decision, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, keystore, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -2505,6 +2505,11 @@ def _report_sign(args: argparse.Namespace) -> int:
     return 0
 
 
+def _demo(args: argparse.Namespace) -> int:
+    demo.run(Path(args.out), show=lambda line: print(t(line)))
+    return 0
+
+
 def _verify_findings(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     # One prover for the whole run, as knight run --calls keeps: owner proofs checked at the first call to each target.
@@ -3286,6 +3291,11 @@ def build_parser() -> argparse.ArgumentParser:
     lab_up.set_defaults(func=_lab_up)
     lab_sub.add_parser("down", help="stop the lab and remove its containers").set_defaults(func=_lab_down)
     lab_sub.add_parser("status", help="show each lab service's health").set_defaults(func=_lab_status)
+    demo_cmd = sub.add_parser("demo", help="replay the recorded lab engagement in a fresh temporary Knight home: verify its chain, render, sign "
+                              "with a throwaway key and lint both report tiers, and score it against the lab answer key; runs no tool")
+    demo_cmd.add_argument("--out", default=demo.DEFAULT_OUT, metavar="DIR",
+                          help=f"a new or empty folder for both signed tiers, their signature files and {demo.METRICS} (default {demo.DEFAULT_OUT})")
+    demo_cmd.set_defaults(func=_demo)
     evidence_cmd = sub.add_parser("evidence", help="seal an engagement's evidence under its own key")
     evidence_sub = evidence_cmd.add_subparsers(dest="action", required=True)
     ev_migrate = evidence_sub.add_parser("migrate", help="make the engagement's evidence key when it has none, seal the records it wrote before it had one, and delete the plaintext no audit chain still needs")
@@ -3465,12 +3475,16 @@ def main(argv: list[str] | None = None) -> int:
     # One passphrase source for the whole command, read once from its descriptor when it names one.
     records.passphrase_from(getattr(args, "passphrase_fd", None))
     try:
+        # knight demo refuses an anchored machine in its own fixed words before the edition check reads the home,
+        # whose refusal there would name the pinned folder and tell the reader to point the Knight home at it.
+        if args.command == "demo":
+            demo.refuse_anchored()
         # MODE-01: an unbuilt edition refuses every command but the kill switch, doctor, which shows the row, and the
         # anchor commands, which read the anchor themselves and must run while it pins another folder or is unsafe.
         if args.command not in ("halt", "doctor", "anchor"):
             passkey.edition()
         return args.func(args)
-    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError) as exc:
+    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         # knight ci keeps 2 for a finding at or above --fail-on; a refusal to start, such as the edition's, exits 1.
         return ci.ERROR if args.command == "ci" else 2

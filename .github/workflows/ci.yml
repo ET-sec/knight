@@ -281,6 +281,7 @@ jobs:
           tests/test_consult.py
           tests/test_container.py
           tests/test_deadman.py
+          tests/test_demo.py
           tests/test_dispatch.py
           tests/test_doh_live.py
           tests/test_estimate.py
@@ -293,6 +294,7 @@ jobs:
           tests/test_knightd.py
           tests/test_knightd_approval.py
           tests/test_knightd_crash.py
+          tests/test_metrics.py
           tests/test_migrate.py
           tests/test_mutation_edges.py
           tests/test_output.py
@@ -385,6 +387,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      # The milestone M4 exit text bounds a clean machine to a finished demo report at fifteen minutes. The count
+      # starts here, before the job's pip install of requirements-dev.txt, and the knight demo step below reads it.
+      - name: Start the clock for the knight demo step, before the pip install of requirements-dev.txt
+        run: date +%s > "$RUNNER_TEMP/demo-clock"
       - run: pip install --require-hashes -r requirements-dev.txt
       # The rules ruff checks are the ones pyproject.toml names, at the version requirements-dev.txt pins.
       - name: Ruff lint
@@ -392,6 +398,26 @@ jobs:
       # The modules mypy holds to strict typing are the ones pyproject.toml [tool.mypy] files lists.
       - name: Strict typing of the security modules
         run: mypy
+      # knight demo replays the recorded lab engagement under demo/ from the source tree, in a temporary Knight home
+      # of its own, and runs no tool. It refuses a machine with the root-owned anchor installed, so it runs before the
+      # anchor step at the end of this job. The step checks that both signed report tiers, their signature files and
+      # metrics.json were written, and fails when more than 900 seconds, the exit text's fifteen minutes, have passed
+      # since the clock step. The demo runs under timeout for the seconds left of the 900, so one that hangs is stopped
+      # at the bound rather than at the job's timeout.
+      - name: knight demo writes both signed report tiers and metrics.json within 900 seconds of the clock step
+        env:
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/demo-out"
+          start=$(cat "$RUNNER_TEMP/demo-clock")
+          left=$(( 900 - ($(date +%s) - start) ))
+          test "$left" -gt 0 || { echo "no time is left of the exit text's 900 seconds after the clock step to run knight demo"; exit 1; }
+          timeout "$left" python -m knight.cli demo --out "$out" || { code=$?; test "$code" -ne 124 || echo "knight demo was stopped at the exit text's 900 seconds after the clock step"; exit "$code"; }
+          ls -l "$out"/*-full-*.md "$out"/*-full-*.md.sig.json "$out"/*-sanitized-*.md "$out"/*-sanitized-*.md.sig.json "$out/metrics.json"
+          elapsed=$(( $(date +%s) - start ))
+          echo "knight demo finished $elapsed seconds after the clock step"
+          test "$elapsed" -le 900 || { echo "knight demo finished $elapsed seconds after the clock step, past the exit text's 900 seconds"; exit 1; }
       # Semgrep pulls in packages the test environment should not carry, so it gets an environment of its own.
       - name: Install Semgrep in an environment of its own (version and hashes pinned)
         run: |

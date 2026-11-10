@@ -1,0 +1,32 @@
+# The answer key for the bundled lab: what `knight demo` scores its metrics against.
+#
+# This key is pinned to recorded output. It lists only what the three recordings the golden lab engagement
+# replays show: nmap's and naabu's top-100 port scans and ZAP's baseline scan of Juice Shop (tests/fixtures/nmap,
+# tests/fixtures/naabu and tests/fixtures/zap). It is a regression key for this lab and makes no claim to list
+# Juice Shop's weaknesses; a finding Juice Shop has that these scans do not raise is not in it.
+#
+# nmap's XML labels port 3000 `ppp` from its port table, a misreading of Juice Shop's web server. The key does
+# not copy it: it names the service `http`, the word Knight's nmap parser reads from the HTTP answer nmap recorded
+# on that port, and the scheme ZAP spoke to it.
+#
+# tests/test_metrics.py checks every value here against the one place it comes from: the port, protocol and
+# state against the nmap and naabu recordings, the rules against the ZAP recording, the host against
+# examples/scope/lab.yaml and lab/compose.yaml, and the Juice Shop version tag against the image in
+# lab/compose.yaml. The tag is held as text alone, so this file pins no image.
+version: 1
+lab:
+  host: juice-shop.lab.test
+  port: 3000
+  protocol: tcp
+  state: open
+  service: http
+  juice_shop: v20.3.0
+ports:
+  # The port_profile of profiles/scout/nmap.yaml the recordings were scanned with; every other port in it is closed.
+  scanned: top100
+  open: [3000]
+zap_baseline:
+  rules:
+    - {id: 10038, name: Content Security Policy (CSP) Header Not Set, risk: medium}
+    - {id: 10098, name: Cross-Domain Misconfiguration, risk: medium}
+    - {id: 10109, name: Modern Web Application, risk: informational}

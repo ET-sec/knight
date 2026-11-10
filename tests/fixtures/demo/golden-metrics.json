@@ -1,0 +1,38 @@
+{
+  "answer_key": {
+    "sha256": "54e333827f25113d7b06a783bce14cce70d7b371747be8bacacb450e27b6b8c0",
+    "version": 1
+  },
+  "chain_head": {
+    "hash": "276054415e855b4e1cec07143d450c2ebd5229378a93bc116e5068c05700e8cb",
+    "seq": 67
+  },
+  "coverage": {
+    "open_services": {
+      "expected": 1,
+      "found": 1
+    },
+    "zap_rules": {
+      "expected": 3,
+      "found": 3
+    }
+  },
+  "engagement": "lab-001",
+  "false_positives": {
+    "findings": {
+      "count": 0,
+      "ids": []
+    },
+    "ports": {
+      "count": 0,
+      "ids": []
+    }
+  },
+  "findings": {
+    "candidate": 5,
+    "dropped": 0,
+    "verified": 10
+  },
+  "note": "Every number here is counted from the tool output the audit chain recorded up to the head named here, scored against the answer key named by its SHA-256; the key is pinned to recorded output.",
+  "schema": "knight.metrics/1"
+}

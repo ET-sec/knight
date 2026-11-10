@@ -2,6 +2,9 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# Folders the code reads through gate.repo_root() that the packaging tests hold to setup.py `RESOURCES` and MANIFEST.in;
+# build folders (broker, osint, replay) are held by `RESOURCES` alone.
+NEEDED = ("policy", "catalog", "profiles", "guard", "crawler", "zap", "lab", "schemas", "examples/scope", "config", "demo")
 
 
 def _resources():
@@ -17,9 +20,11 @@ def test_every_bundled_resource_exists_and_ships_in_the_sdist():
     for name in _resources():
         assert (ROOT / name).is_dir(), name
         assert f"graft {name}" in manifest, name
+    for name in NEEDED:
+        assert f"graft {name}" in manifest, name
 
 
 def test_everything_the_code_reads_from_repo_root_is_bundled():
     bundled = set(_resources())
-    for needed in ("policy", "catalog", "profiles", "guard", "crawler", "zap", "lab", "schemas", "examples/scope", "config"):
-        assert needed in bundled
+    for needed in NEEDED:
+        assert needed in bundled, needed

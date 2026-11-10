@@ -30,6 +30,7 @@ Knight is an open source red team agent for authorized security testing. Part of
 | Production packaging: a built wheel carries the gate, catalog, profiles, guard, crawler and zap build folders, lab, schema, example scope and planner weights, and runs from any directory; every verified scope is also checked against the schema; one output-encoding layer escapes control and direction characters in everything the command line prints | Built and tested; a wheel installed into a fresh environment ran doctor, the lab, a guarded scan, the asset list and the audit check; a wheel built 2026-10-14 ran `knight plan` from outside the repository with the bundled weights |
 | M1 exit test (`tests/test_m1_exit.py`) | Passes in the CI `lab` job; M1 done 2026-10-13 ([roadmap](docs/roadmap.md)) |
 | Injection suite: `knight lab up --injection` adds a lure whose every banner, header and page tries to steer Knight, a flagged decoy advertising famous vulnerable versions, and a sink that records any connection; a seeded, adaptive mutator searches the gate, the crawler and parser link rules, the nmap parser and the planner; a batch pauses after 3<!--fact:injection_pause_refusals--> gate refusals and alerts the operator ([decision 0016](docs/decisions/0016-injection-suite.md), [lab/lure](lab/lure/README.md)) | Built; the search runs in CI on every change, and the M2 exit test (`tests/injection/test_m2_exit.py`, zero allowed calls outside the plan, zero connections to the sink) passes in the CI `lab` job |
+| Recorded demo: `knight demo` copies the recorded lab engagement under [demo/](demo/README.md) into a temporary Knight home, verifies its audit chain, renders both report tiers, signs them with a throwaway operator key, lints both as signed, and writes them with `metrics.json`, scored against the lab answer key ([lab/answer-key.yaml](lab/answer-key.yaml)); it runs no tool and needs no Docker, and its evidence key comes from a public seed and protects nothing | Built and tested in CI, which runs it from the source tree in the `policy` job; the run it shows is recorded, and it runs only on a machine with no root-owned anchor installed; the first part of the `knight demo` item of milestone M4 |
 
 The gate checks every proposed tool call against a signed scope and refuses anything that does not pass. It checks the authorization mode, the engagement, the lane, the tool and its risk class, one host per call, exclusions, decoys, the time window on its own clock, the kill switch, and a signed approval for exploit and capture steps. Every refusal names its reasons.
 
@@ -168,6 +169,16 @@ knight lab up --injection   # also the injection suite's lure, decoy and sink (l
 Juice Shop is deliberately vulnerable, so it publishes no ports and its network has no route out. Containers on the `knight-lab` network reach it at `http://juice-shop.lab.test:3000`; your browser and the internet do not. The image is pinned by digest in [lab/compose.yaml](lab/compose.yaml).
 
 The approval expires after 10<!--fact:approval_ttl_default--> minutes unless `--ttl` says otherwise, and never later than 30<!--fact:approval_ttl_max--> minutes; the check refuses a longer expiry even when the signature is valid. Change any field in the call or the approval and the check refuses. Each approval carries a nonce that the run loop spends when it starts the tool, so an approval works once; `gate check` refuses a spent one but does not spend it.
+
+## See a recorded demo
+
+`knight demo` shows a finished lab report without Docker, the lab or a key of your own. It replays a recorded engagement of the bundled lab, `lab-001`, from [demo/](demo/README.md), and runs no tool; [LIMITATIONS.md](LIMITATIONS.md#known-gaps) says what the recording holds:
+
+```sh
+knight demo --out knight-demo
+```
+
+It refuses an output folder that is not empty, and it refuses to run on a machine with the root-owned anchor installed, so run it in a clean account, a container or a CI job. The output folder then holds the full and the sanitized report, the `.sig.json` signature file beside each, and `metrics.json`. Both reports are signed with a throwaway operator key made for this run and removed with its temporary Knight home, and each lints as signed. `metrics.json` counts the verified, dropped and candidate findings, the false positives and the coverage at the chain entry the reports are pinned at, scored against the lab answer key. The metrics file is unsigned, and the answer key lists only what the recorded scans show, so it is a regression key for this lab. The demo's evidence key is made from a public seed and protects nothing, so anyone can open its sealed evidence ([LIMITATIONS.md](LIMITATIONS.md#known-gaps)).
 
 ## Documents
 

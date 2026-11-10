@@ -144,6 +144,10 @@ The tests check the document against the official SARIF 2.1.0<!--fact:sarif_vers
 - Uploads evidence, or leaves the job's evidence key behind on any exit Python can catch, unless a delete fails, which stderr names and which exits 1.
 - Runs inside GitHub Actions under an event outside its allowlist, `pull_request_target` and `issue_comment` among them, or for a fork's pull request or workflow run.
 
+## knight demo in a job
+
+`knight demo` is a separate command from `knight ci` and takes none of the inputs above: no anchor, no signed scope, no key and no tool install. It replays the recorded lab engagement under `demo/` in a temporary Knight home of its own and runs no tool ([report.md](report.md#the-demo-report)). It refuses to run where the root-owned anchor is installed, so a job runs it before any step that installs one. Knight's own `policy` job runs it from the source tree, with `PYTHONPATH=src`, before the job's anchor step: the step checks that both signed report tiers, their signature files and `metrics.json` were written, and fails when more than 900 seconds have passed since a clock step that runs before the job's `pip install` of requirements-dev.txt. No job runs it from an installed wheel yet ([LIMITATIONS.md](../LIMITATIONS.md)). Test: `test_the_policy_job_runs_knight_demo_from_the_source_tree_before_the_anchor_step_and_bounds_it_at_900_seconds`.
+
 ## Not built yet
 
 - `knight ci` runs a third-party tool only once `knight tools install --accept-lock` has installed it in the job's Knight home. ZAP's trust row pins no identity yet, so ZAP installs exempt by name, held to the image digest its build folder pins ([LIMITATIONS.md](../LIMITATIONS.md)); until the job's install has run, a ZAP job refuses as `tool_not_installed`.

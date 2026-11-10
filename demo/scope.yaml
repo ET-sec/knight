@@ -1,0 +1,35 @@
+# The demo's copy of the lab scope, unsigned. It holds the same data as examples/scope/lab.yaml, which
+# tests/test_demo.py checks. `knight demo` signs a copy of it with a key it makes for that run alone, in a temporary
+# Knight home, and the recorded engagement under demo/home was run under the same data.
+scope:
+  engagement: lab-001
+  operator: operator-1
+  # Initial value of the kill switch. Only an explicit false lets calls run.
+  halted: false
+  window:
+    start: "2026-10-13T00:00:00Z"
+    end: "2027-12-31T23:59:59Z" # lab window; extend it when it lapses
+  authorization:
+    mode: self_owned
+    owner_statement: "I own and operate every target in this lab."
+  targets:
+    - juice-shop.lab.test
+  # Targets only: Knight starts the lab cold, the way an outside attacker would.
+  knowledge:
+    level: black_box
+  excluded: []
+  flagged_decoys: []
+  capture: []
+  standing_approvals: []
+  # Organization-level open source intelligence (docs/osint.md). The gate
+  # refuses an osint call whose subject or source is not listed here. Subjects
+  # are asked about, never tested: nothing found becomes a target until it is
+  # added under targets and the scope is signed again. example.com is a
+  # documentation domain; list the client's own domains instead.
+  osint:
+    subjects:
+      domains: [example.com]
+    sources: [crtsh, rdap, mail_posture]
+    third_party_lookups: allowed  # offline_only for a covert engagement
+    personal_data: redact         # or drop
+    keep_raw: false

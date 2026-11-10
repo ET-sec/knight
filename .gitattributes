@@ -4,3 +4,5 @@ catalog/** text eol=lf
 config/** text eol=lf
 # The copies of an old gate and catalog are checked against their git blobs, so their bytes never change on checkout.
 tests/property/data/** text eol=lf
+# The demo bundle holds a hash-linked audit chain and sealed binary records, so no checkout may rewrite a byte of it.
+demo/** -text
