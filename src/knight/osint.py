@@ -84,7 +84,10 @@ for one call, failing closed at every step:
 5. Parse each reply with the source's parser (osint_parse.py), which turns
    person-identifying fields into keyed tokens or drops them before anything
    is written. A raw reply is kept only when the scope sets `keep_raw`, and
-   then sealed to the engagement's public key under a keyed name.
+   then sealed to the engagement's public key under a keyed name. The parse
+   runs in a forked child under a CPU and a memory limit, with a deadline
+   (_bounded_facts); one that runs past them is refused `infra_fatal`, with
+   fixed words, and no run credential counts it.
 6. Write the facts as a record the audit chain vouches for. `knight osint
    list` reads only such records. Names and address ranges are candidates.
 
@@ -111,29 +114,41 @@ import base64
 import binascii
 import contextlib
 import fcntl
+import gc
 import hashlib
 import hmac
 import ipaddress
 import json
 import os
 import re
+import resource
 import secrets
+import selectors
+import signal
 import socket
 import subprocess
 import threading
 import time
 import urllib.parse
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
+import dns.rdata
 
 from knight import anchor, audit, authorize, binding, commit, container, credential, daemons, eventlog, failure, gate, guard, images, keystore, observe, osint_parse, parse, parsers, paths, profile, reconcile, run, supply, tools
 # Imported under other names: `records` below is this module's own public reader, and `broker` a profile's map.
 from knight import broker as brokers
 from knight import records as record_store
+
+# dnspython imports the class of each DNS record type from disk the first time a reply carries one
+# (dns.rdata.get_rdata_class), and the mail posture parse reads every record of every reply in the forked child of
+# _bounded_facts, which opens no file and takes no import lock. So every class dnspython has is loaded here, before any
+# fork, and a type it has none for reads as generic data at once, as it did before after a failed import.
+dns.rdata.load_all_types(disable_dynamic_load=True)  # type: ignore[no-untyped-call]
 
 LANE = "osint"
 # Every lookup is one attempt at its call: a redirect hop is a call of its own, with its own id.
@@ -184,6 +199,51 @@ QUERY, FACTS, STOPPED = "osint_query", record_store.OSINT_FACTS, "osint_source_s
 # The reason of a lookup whose parser returned facts its declaration does not allow (parsers.check_facts). It is fixed
 # text: the field error can quote what the parser wrote, which came from the reply.
 FACTS_REFUSED = "the parser returned facts its declared fields do not allow, a fault in Knight, so no record is kept"
+# The bound on one open source intelligence (OSINT) parse. parsers.facts reads
+# bytes a third party sent, so it runs in a forked child under a CPU and an address space limit, and the parent waits
+# for its answer at most OSINT_PARSE_WALL_SECONDS (_bounded_facts). Measured on the Linux build host, 2026-11-09, for 16 MiB (mebibyte)
+# replies, the most parse.MAX_INPUT lets through, in the shapes that cost the most (empty JSON objects or lists, many
+# certificates, many names): 1.0 to 3.1 seconds of CPU on a loaded machine, and an address space that grew by at most
+# 480 MiB, with a peak resident set of 527 MiB. With 256 MiB of headroom the empty-object replies ran out of memory;
+# 512 MiB was enough.
+# The limits are these constants alone: nothing in a reply or a scope widens or removes them.
+# CPU seconds the child may spend: past them the system signals it to stop, and sends SIGKILL one second later.
+OSINT_PARSE_CPU_SECONDS = 10
+# Address space the child may add to what it holds at the fork, which is the parent's own and grows with its threads.
+# What it holds is read from /proc/self/statm; where that cannot be read, as on macOS, which has none, the child sets
+# no address space limit, and the CPU limit and the deadlines bound the parse alone.
+OSINT_PARSE_AS_BYTES = 1024 * 1024 * 1024
+# Seconds the parent waits for the child's answer before it kills it, for a child that blocks and so spends no CPU.
+OSINT_PARSE_WALL_SECONDS = 30.0
+# Seconds past OSINT_PARSE_WALL_SECONDS at which the child's own timer ends it (SIGALRM, with the system's default
+# action), so a child that blocks ends even when its parent died, or was stopped, before it could kill it.
+OSINT_PARSE_CHILD_SLACK_SECONDS = 1.0
+# The reason of a lookup whose parse ran past its bound, or whose child died before it answered or answered in a shape
+# the parent does not read. It is fixed text, so nothing of the reply reaches the result or the chain.
+PARSE_BOUND = "the osint parse ran past its CPU, memory or time limit, or its child ended without a whole, well-formed answer, a limit of Knight's, so no record is kept"
+# The reason code beside PARSE_BOUND, which says which bound fired: the CPU limit or a deadline, the address space
+# limit, a limit the child could not set, or an answer the parent could not read whole and well formed. A reply can
+# cost more than the bound, so only BOUND_UNSET is Knight's alone.
+BOUND_CPU_OR_TIME, BOUND_MEMORY, BOUND_UNSET, BOUND_SHORT_ANSWER = "cpu_or_time", "memory", "unset", "short_answer"
+# The signals that end a child which ran past its CPU or its time: the CPU limit's SIGXCPU, and its SIGKILL a second
+# later, and the child's own timer. A SIGKILL this process did not send, such as the kernel's out-of-memory killer's,
+# is coded BOUND_CPU_OR_TIME too.
+LIMIT_SIGNALS = (signal.SIGXCPU, signal.SIGKILL, signal.SIGALRM)
+# The bytes that open the child's one answer: the length of the JSON that follows, big-endian.
+FRAME_HEADER = 8
+# The most JSON the parent reads as the child's answer, which is the facts and the redactor's state. The parent reads it
+# outside the bound, so it is held to a few MiB. The facts are checked in the child (parsers.check_facts: at most
+# parsers.MAX_FACTS, each field at its declared cap) and so is the redactor (osint_parse.MAX_TOKENS and
+# MAX_CATEGORIES, at most about 3.2 megabytes when full); the largest answer measured, 2026-11-09, was 1.2 megabytes,
+# for a 16 MiB crt.sh reply that filled all 1,000 person tokens. A longer answer is refused before the parent reads it.
+OSINT_PARSE_ANSWER_BYTES = 8 * 1024 * 1024
+# The most the parent reads from the pipe at once.
+PIPE_CHUNK = 1 << 16
+# The most descriptors the child closes: up to the open file limit, never past this, and up to this when the system
+# names no limit. Where the system has no call that closes a range at once, as on macOS, each number is closed in turn,
+# about 0.1 s for 2^20 of them, so a much larger limit would spend the child's deadline. A descriptor numbered at or
+# above this cap stays open in the child.
+MAX_FD = 1 << 20
 # The codes of a question the fetcher failed or skipped in its own words. The audit chain outlives the shred of the
 # engagement's evidence, so the query keeps the question, the HTTP status, a fixed reason and the code
 # (`reason_code`); the fetcher's text is sealed under the engagement's key and the query names its hash (`detail_sha256`).
@@ -249,6 +309,9 @@ class Result:
     # Set only when the caller's `held` callback said stop before the lookup's start entry (execute), as run.Result's:
     # nothing recorded the lookup, and the dispatcher hands it back to the caller not run.
     held_back: bool = False
+    # A fixed code for why the lookup failed, as run.Result's: set only for a parse the bound refused, to which bound
+    # fired (BOUND_CPU_OR_TIME, BOUND_MEMORY, BOUND_UNSET or BOUND_SHORT_ANSWER).
+    reason_code: str | None = None
 
 
 # --- where things live ----------------------------------------------------------
@@ -756,10 +819,323 @@ def parser_name(tool: str) -> str:
 
 
 def _facts(name: str, envs: list[dict[str, Any]], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor, under: list[str] | None = None) -> dict[str, Any]:
-    """What the osint parser `name` (parser_name) reads from the replies that arrived. ParseError when it refuses them."""
+    """What the osint parser `name` (parser_name) reads from the replies that arrived, read under the parse bound
+    (_bounded_facts). ParseError when it refuses them, ParseBoundError when the parse ran past its bound."""
     # Whatever arrived is parsed, a reply cut off at its deadline included; the parser refuses what does not hold together.
     answered = {e["question"]: e["body"] for e in envs if e["status"] == 200 and e["body"] is not None}
-    return parsers.facts(name, answered, subject, kind, selectors, red, under)
+    return _bounded_facts(name, answered, subject, kind, selectors, red, under)
+
+
+class ParseBoundError(Exception):
+    """An OSINT parse ran past its CPU, memory or time limit, or its child ended before it answered: the lookup is
+    refused infra_fatal, uncounted, with the fixed words of PARSE_BOUND, and `code` says which bound fired
+    (BOUND_CPU_OR_TIME, BOUND_MEMORY, BOUND_UNSET or BOUND_SHORT_ANSWER)."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(PARSE_BOUND)
+        self.code = code
+
+
+class ParseFault(RuntimeError):
+    """The OSINT parser raised something other than a ParseError in its bounded child: a fault in Knight, which leaves
+    the lane as it did before the bound, for dispatch.raised to record. It names the parser and the exception's type."""
+
+
+# Where a redactor keeps what it counted and tokenized (osint_parse.Redactor): the child hands these back with the facts.
+REDACTOR_STATE = ("counts", "withheld", "people", "over_cap")
+# The exception type name a ParseFault may repeat; anything else is named as an exception alone.
+EXCEPTION_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# A person token as osint_parse.Redactor.person makes one.
+PERSON_TOKEN = re.compile(rf"person#[0-9a-f]{{{osint_parse.TOKEN_HEX}}}")
+# The signals the bounded child ignores: Ctrl+C, and the stop and hangup that cli._interrupt turns into a
+# KeyboardInterrupt. They reach the whole process group, the child too, which runs no handler of this process: it
+# finishes its parse, and the CPU limit, the deadline and the parent's SIGKILL are what end it early.
+CHILD_IGNORES = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def _bounded_facts(name: str, answered: dict[str, bytes], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor, under: list[str] | None = None) -> dict[str, Any]:
+    """parsers.facts(name, answered, subject, kind, selectors, red, under), run in a forked child under the parse bound.
+
+    The child closes every descriptor but its pipe and the standard three, lowers its CPU (OSINT_PARSE_CPU_SECONDS),
+    address space (OSINT_PARSE_AS_BYTES over what it holds at the fork, where _address_space measures that) and core
+    file limits, runs the parse, writes one answer to the pipe and leaves by os._exit: it opens no file, takes no lock
+    of its own and never raises past the fork, since another thread of this process may have held a lock when it
+    forked. The forking thread blocks CHILD_IGNORES across the fork, and the child ignores them before it lets them
+    through, so no handler of this process runs in it. The answer is JSON, which carries a result of plain JSON values
+    as the parser returned it, and what the redactor counted and tokenized, which is copied back into `red`. The parent
+    waits OSINT_PARSE_WALL_SECONDS for it, then kills the child, and reaps it either way; the child's own timer ends it
+    OSINT_PARSE_CHILD_SLACK_SECONDS later, for a parent that could not.
+
+    Raises ParseError, a FieldError kept as one, with the parser's own words when it refused the replies, as before
+    the bound; FieldError with fixed words when the result holds a value that is not plain JSON, and with check_facts's
+    own words when the child's check_facts refused it; ParseBoundError, whose code says which bound fired, when the
+    child ran past a limit, could not set one, ended without its whole answer, answered more than
+    OSINT_PARSE_ANSWER_BYTES or in a shape _answered does not read, or was killed at the deadline; and ParseFault for
+    any other exception the parser raised.
+    """
+    base = _address_space()
+    limit = None if base is None else base + OSINT_PARSE_AS_BYTES
+    read_end, write_end = os.pipe()
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, CHILD_IGNORES)
+    try:
+        pid = os.fork()
+    except BaseException:
+        # Both ends are closed before the mask is restored, so an interrupt delivered then leaks neither.
+        os.close(read_end)
+        os.close(write_end)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        raise
+    if pid == 0:
+        # Whatever the child raises, here or in _bounded_child, ends it: nothing of it unwinds through the run loop.
+        try:
+            _bounded_child(read_end, write_end, mask, limit, name, answered, subject, kind, selectors, red, under)
+        finally:
+            os._exit(1)
+    # Until _answer returns, an interrupt of this process ends the wait as the deadline does.
+    frame: bytes | str = ANSWER_DEADLINE
+    try:
+        # The write end is closed before the mask is restored, so an interrupt delivered then leaks no descriptor.
+        os.close(write_end)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        frame = _answer(read_end, time.monotonic() + OSINT_PARSE_WALL_SECONDS)
+    finally:
+        os.close(read_end)
+        if frame == ANSWER_DEADLINE:
+            # The deadline passed or this process was interrupted, so the child may still be running: it is killed,
+            # which does nothing to one that has exited but not been reaped. A child whose pipe closed, or whose answer
+            # was refused on its length, is never killed: it has exited, or will once it finds the pipe closed, and
+            # the system may already have reaped it and given its number to another process, as it does for every
+            # child of a process that ignores `SIGCHLD`.
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        code = _reap(pid)
+    # A child the system reaped already (this process ignores `SIGCHLD`) has no exit code to read, and its whole answer
+    # is read as any other: only a child that ended in a signal or a code other than 0 is refused. One the deadline or
+    # a limit's signal ended ran past its CPU or its time, wherever it was.
+    if frame == ANSWER_DEADLINE or (code is not None and -code in LIMIT_SIGNALS):
+        raise ParseBoundError(BOUND_CPU_OR_TIME)
+    if not isinstance(frame, bytes) or (code is not None and code != 0):
+        raise ParseBoundError(BOUND_SHORT_ANSWER)
+    return _answered(frame, name, red)
+
+
+def _address_space() -> int | None:
+    """The bytes of address space this process holds, from /proc/self/statm, or None where that cannot be read."""
+    try:
+        with open("/proc/self/statm", "rb") as f:
+            pages = int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    return pages * resource.getpagesize()
+
+
+def _bounded_child(read_end: int, write_end: int, mask: set[int | signal.Signals], limit: int | None, name: str, answered: dict[str, bytes], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor, under: list[str] | None) -> NoReturn:
+    """The forked child of _bounded_facts: the limits, the parse and one answer, then os._exit, whatever happens.
+    `mask` is the forking thread's signal mask from before it blocked CHILD_IGNORES, and `limit` its address space
+    limit, None when the parent could not measure what it held."""
+    code = 1
+    try:
+        # No collection here, from the first step on, since any allocation may start one: a finalizer of an object
+        # another thread left behind could act on the parent's files.
+        gc.disable()
+        # The signals of an interrupt or a stop are ignored before they are let through, so a pending one is dropped.
+        for signum in CHILD_IGNORES:
+            signal.signal(signum, signal.SIG_IGN)
+        # The child's own deadline, which the system keeps however the parent ends.
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.setitimer(signal.ITIMER_REAL, OSINT_PARSE_WALL_SECONDS + OSINT_PARSE_CHILD_SLACK_SECONDS)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        os.close(read_end)
+        # Every descriptor this process held but the pipe and the standard three is closed, so the child keeps no
+        # file lock (flock) and no other pipe's end open past the moment the parent lets go of it, up to MAX_FD.
+        top = os.sysconf("SC_OPEN_MAX")
+        os.closerange(3, write_end)
+        os.closerange(write_end + 1, min(top, MAX_FD) if top > write_end else MAX_FD)
+        try:
+            _lower(resource.RLIMIT_CORE, 0, 0)
+            _lower(resource.RLIMIT_CPU, OSINT_PARSE_CPU_SECONDS, OSINT_PARSE_CPU_SECONDS + 1)
+            if limit is not None:
+                _lower(resource.RLIMIT_AS, limit, limit)
+        except (OSError, ValueError):
+            answer: dict[str, Any] = {"bound": BOUND_UNSET}
+        else:
+            answer = _child_parse(name, answered, subject, kind, selectors, red, under)
+        data = json.dumps(answer).encode()
+        _write_all(write_end, len(data).to_bytes(FRAME_HEADER, "big") + data)
+        code = 0
+    except BaseException:  # noqa: BLE001 - nothing may raise past the fork; the parent reads a short answer as an overrun
+        code = 1
+    finally:
+        os._exit(code)
+
+
+def _lower(which: int, soft: int, hard: int) -> None:
+    """Lower the limit `which` to (soft, hard), each never above the one already set: a hard limit only root could
+    raise, and a soft limit below the bound, such as one set with ulimit -S, already holds the parse tighter."""
+    held_soft, held_hard = resource.getrlimit(which)
+    if held_hard != resource.RLIM_INFINITY:
+        hard = min(hard, held_hard)
+    if held_soft != resource.RLIM_INFINITY:
+        soft = min(soft, held_soft)
+    resource.setrlimit(which, (min(soft, hard), hard))
+
+
+def _child_parse(name: str, answered: dict[str, bytes], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor, under: list[str] | None) -> dict[str, Any]:
+    """The answer the child writes: the result and the redactor's state, the parser's refusal, or a fixed code."""
+    try:
+        parsed = parsers.facts(name, answered, subject, kind, selectors, red, under)
+    except MemoryError:
+        return {"bound": BOUND_MEMORY}
+    except parse.ParseError as exc:
+        return {"refused": str(exc), "field": isinstance(exc, parsers.FieldError)}
+    except Exception as exc:  # noqa: BLE001 - handed to the parent, which raises ParseFault
+        # KeyboardInterrupt and SystemExit are no fault of the parser: they end the child with no answer.
+        return {"fault": type(exc).__name__}
+    if not _plain_json(parsed):
+        return {"not_plain": True}
+    try:
+        # The result is held to the parser's declaration here, inside the bound, so a parser fault that returned too
+        # much is refused before it reaches the pipe; the parent checks what it reads again.
+        parsers.check_facts(name, parsed)
+    except parsers.FieldError as exc:
+        return {"refused": str(exc), "field": True}
+    state = {key: getattr(red, key) for key in REDACTOR_STATE}
+    state["people"] = {token: sorted(categories) for token, categories in state["people"].items()}
+    return {"parsed": parsed, "redactor": state}
+
+
+def _plain_json(value: object) -> bool:
+    """Whether `value` holds only dicts with text keys, lists, text, numbers, true or false and None, so JSON carries
+    it unchanged. A stack in place of recursion, as parsers._plain walks."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if type(item) is dict:
+            if not all(type(key) is str for key in item):
+                return False
+            stack.extend(item.values())
+        elif type(item) is list:
+            stack.extend(item)
+        elif type(item) not in (str, int, float, bool, type(None)):
+            return False
+    return True
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+# Why _answer read no answer: the monotonic deadline passed, the pipe closed before the whole answer, or the length the
+# answer named is more than OSINT_PARSE_ANSWER_BYTES.
+ANSWER_DEADLINE, ANSWER_ENDED, ANSWER_PAST_CAP = "deadline", "ended", "past_cap"
+
+
+def _answer(fd: int, deadline: float) -> bytes | str:
+    """The child's one answer: FRAME_HEADER bytes of length, then that many bytes of JSON. ANSWER_ENDED when the pipe
+    closed before the whole answer, ANSWER_PAST_CAP when the length is more than OSINT_PARSE_ANSWER_BYTES, and
+    ANSWER_DEADLINE when the monotonic `deadline` passed."""
+    got = bytearray()
+    want: int | None = None
+    with selectors.DefaultSelector() as ready:
+        ready.register(fd, selectors.EVENT_READ)
+        while want is None or len(got) < want:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return ANSWER_DEADLINE
+            if not ready.select(left):
+                continue
+            chunk = os.read(fd, PIPE_CHUNK)
+            if not chunk:
+                return ANSWER_ENDED
+            got += chunk
+            if want is None and len(got) >= FRAME_HEADER:
+                want = FRAME_HEADER + int.from_bytes(got[:FRAME_HEADER], "big")
+                if want > FRAME_HEADER + OSINT_PARSE_ANSWER_BYTES:
+                    return ANSWER_PAST_CAP
+    return bytes(got[FRAME_HEADER:want])
+
+
+def _reap(pid: int) -> int | None:
+    """The child's exit code, negative for the signal that ended it, or None when the system reaped it already, as it
+    does for every child of a process that ignores `SIGCHLD`."""
+    try:
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    except ChildProcessError:
+        return None
+
+
+def _answered(frame: bytes, name: str, red: osint_parse.Redactor) -> dict[str, Any]:
+    """The result in the child's answer, with the redactor's state copied into `red`, or the error the answer names.
+
+    The answer is read only in the shapes _child_parse writes, each with exactly its keys and their types, and the
+    redactor's state only within the caps a Redactor keeps; a result that is not a mapping raises the FieldError
+    check_facts raises for one. The child's two codes raise ParseBoundError with that code, and anything else raises
+    it with BOUND_SHORT_ANSWER, each with the fixed words of PARSE_BOUND. Either leaves `red` as it was."""
+    try:
+        answer = json.loads(frame)
+    except (ValueError, RecursionError) as exc:
+        raise ParseBoundError(BOUND_SHORT_ANSWER) from exc
+    keys = set(answer) if type(answer) is dict else set()
+    if keys == {"parsed", "redactor"}:
+        state = _redactor_state(answer["redactor"])
+        if type(answer["parsed"]) is not dict:
+            # The parser returned something other than a mapping, which check_facts refused before the bound.
+            raise parsers.FieldError(f"{name} did not return exactly facts and counts")
+        red.counts, red.withheld, red.people, red.over_cap = state
+        parsed: dict[str, Any] = answer["parsed"]
+        return parsed
+    if keys == {"refused", "field"} and type(answer["refused"]) is str and type(answer["field"]) is bool:
+        # The one text of the child's that the parent repeats, into the lookup's reasons: capped first, so no more of
+        # it is read, then cleaned of control and direction characters.
+        refused = parse.clean(answer["refused"][: parse.MAX_FIELD]) or ""
+        raise (parsers.FieldError if answer["field"] else parse.ParseError)(refused)
+    if keys == {"not_plain"} and answer["not_plain"] is True:
+        raise parsers.FieldError(f"{name} returned a value that is not plain JSON")
+    if keys == {"fault"}:
+        fault = answer["fault"]
+        named = fault if isinstance(fault, str) and EXCEPTION_NAME.fullmatch(fault) else "an exception"
+        raise ParseFault(f"the osint parser {name} raised {named} in its bounded child")
+    if keys == {"bound"} and answer["bound"] in (BOUND_MEMORY, BOUND_UNSET):
+        # The two codes only the child can know: its parse ran out of memory, or a limit could not be set.
+        raise ParseBoundError(answer["bound"])
+    raise ParseBoundError(BOUND_SHORT_ANSWER)
+
+
+def _redactor_state(state: object) -> tuple[Counter[str], int, dict[str, set[str]], dict[str, int]]:
+    """counts, withheld, people and over_cap from the child's answer, in the types a Redactor holds them, or
+    ParseBoundError when they are not the shape and size a Redactor keeps: at most MAX_CATEGORIES categories and
+    osint_parse.OTHER, at most MAX_TOKENS tokens, each of the categories it counted, and every count a whole number of
+    0 or more."""
+    if type(state) is not dict or set(state) != set(REDACTOR_STATE):
+        raise ParseBoundError(BOUND_SHORT_ANSWER)
+    counts, withheld, people, over_cap = (state[key] for key in REDACTOR_STATE)
+    if not (
+        type(counts) is dict
+        and len(counts) <= osint_parse.MAX_CATEGORIES + 1
+        and all(type(category) is str and len(category) <= osint_parse.MAX_CATEGORY and _count(n) for category, n in counts.items())
+        and _count(withheld)
+        and type(people) is dict
+        and len(people) <= osint_parse.MAX_TOKENS
+        and all(
+            PERSON_TOKEN.fullmatch(token)
+            and type(categories) is list
+            and all(type(category) is str and category in counts for category in categories)
+            and len(set(categories)) == len(categories)
+            for token, categories in people.items()
+        )
+        and type(over_cap) is dict
+        and set(over_cap) == {"tokens", "categories"}
+        and all(_count(n) for n in over_cap.values())
+    ):
+        raise ParseBoundError(BOUND_SHORT_ANSWER)
+    return Counter(counts), withheld, {token: set(categories) for token, categories in people.items()}, dict(over_cap)
+
+
+def _count(value: object) -> bool:
+    """Whether `value` is a whole number of 0 or more, true and false excluded."""
+    return type(value) is int and value >= 0
 
 
 # --- one call --------------------------------------------------------------------
@@ -1346,7 +1722,7 @@ def _execute(
             _query(again, call_id=call_id, sent=False, status="refused", reasons=[run.HELD_BEFORE_COMMIT], failure_class=failure.OPERATOR)
             hop.held_back, hop.queries = False, 1
         return hop
-    return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result, parser)
+    return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result, parser, call_id=call_id, **after)
 
 
 def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Result, **after: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
@@ -1412,9 +1788,12 @@ def _transient(tool: str, status: Any) -> bool:
     return tool in TRANSIENT_SOURCES and type(status) is int and (status == 429 or 500 <= status <= 599)
 
 
-def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str, Any]], hashes: dict[str, dict[str, Any]], kind: str, selectors: list[str], result: Result, parser: str) -> Result:
+def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str, Any]], hashes: dict[str, dict[str, Any]], kind: str, selectors: list[str], result: Result, parser: str, **after: Any) -> Result:
     """Parse the replies with `parser`, the name _execute read from the catalog before the fetch, check the facts
-    against its declaration and keep them in a sealed record that names it."""
+    against its declaration and keep them in a sealed record that names it.
+
+    `after` is what _record wrote into every query of the fetch, the lookup's `call_id` among it; a parse the bound
+    refused writes it into its own query too."""
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
     if not any(e["status"] == 200 and e["body"] is not None for e in envs):
@@ -1431,7 +1810,11 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         return result
     red = osint_parse.Redactor(token_key(engagement), block.get("personal_data", "redact"))
     try:
+        started = time.monotonic()
         parsed = _facts(parser, envs, call["subject"], kind, selectors, red, _listed_names(scope))
+        # How long the bounded parse took, its fork, wait and reap included, in whole milliseconds.
+        # The query entries are already in the chain, so the time goes in the facts entry written below.
+        parse_ms = round((time.monotonic() - started) * 1000)
         # The check runs before the loop below pops question and adds candidate and provenance, so it reads the
         # parser's own result.
         parsers.check_facts(parser, parsed)
@@ -1444,6 +1827,17 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         return result
     except parse.ParseError as exc:
         result.status, result.reasons = "failed", [f"parser refused the reply: {exc}"]
+        return result
+    except ParseBoundError as exc:
+        # A limit of Knight's on its own parse (_bounded_facts). A reply can cost more than the bound, so a refusal
+        # other than BOUND_UNSET may be the reply's doing, and the reason code says which bound fired. Neither the
+        # injection pause nor a run credential counts it as yet; the reason and the code are fixed text, so nothing of
+        # the reply reaches them. The reply's queries are already in the chain, so the code goes in one more query of
+        # the lookup, as its reason_code, the field a fetcher failure writes (FETCH_ERROR).
+        result.status, result.reasons, result.failure_class = "failed", [PARSE_BOUND], failure.INFRA_FATAL
+        result.reason_code = exc.code
+        _query(call, status="failed", reasons=[PARSE_BOUND], reason_code=exc.code, failure_class=failure.INFRA_FATAL, **after)
+        result.queries += 1
         return result
     facts = []
     for fact in parsed["facts"]:
@@ -1485,6 +1879,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         "run_id": call["run_id"], "source": call["tool"], "subject_kind": kind, "subject": call["subject"],
         "record": path.name, "record_sha256": record_sha256, "evidence_sha256": record_sha256,
         "facts": len(facts), "candidates": candidates, "people": sum(people["people_by_category"].values()),
+        "parse_ms": parse_ms,
     })
     failed = [e for e in envs if e["status"] != 200 or e["error"]]
     result.status = "failed" if failed and not facts else "done"

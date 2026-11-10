@@ -9,18 +9,24 @@ crt.sh, a registry or a resolver fails instead of asking it.
 from __future__ import annotations
 
 import base64
+import collections
 import contextlib
 import dataclasses
 import fcntl
+import gc
 import hashlib
 import importlib.util
 import ipaddress
 import json
 import logging
 import os
+import pickle
 import re
+import resource
 import secrets
+import select
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -35,6 +41,7 @@ import yaml
 from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
 from opabin import needs_opa
 
+import childenv
 import dockerinfo
 import fakebackend
 import gitrepo
@@ -1609,6 +1616,1421 @@ def test_an_rdap_refusal_of_the_wrong_object_names_no_text_from_the_reply(signed
     assert result.status == "failed" and result.failure_class is None
     assert result.reasons == ["parser refused the reply: the RDAP reply for a domain is not a domain object"]
     assert result.record is None and planted not in chain_text()
+# --- the bound on the open source intelligence (OSINT) parse ---------------------
+# parsers.facts runs in a forked child under a CPU and an address space limit, with a wall deadline in the parent. Each
+# stand-in below acts only in that child (its process id differs from the test's), so in a tree without the bound it
+# parses as the real parser does and the test fails on what the lookup returned, never by hanging or killing the suite.
+
+def dns_answers_with_odd_records() -> dict[str, bytes]:
+    """The recorded DNS replies, with the TXT reply carrying records of types and a class the mail posture parser never
+    reads: a Certification Authority Authorization (CAA) record, a location (LOC) record, a service binding (SVCB)
+    record, a type dnspython has no class for, and a TXT of the Chaos class. dnspython builds each of them as it reads
+    the reply, and the parser's facts are the same as for the replies without them."""
+    import dns.message
+    import dns.rrset
+
+    answers = dns_answers()
+    msg = dns.message.from_wire(answers["TXT example.com"])
+    for rdclass, rdtype, text in [
+        ("IN", "CAA", '0 issue "ca.example.net"'),
+        ("IN", "LOC", "52 22 23.000 N 4 53 32.000 E -2.00m 0.00m 10000m 10m"),
+        ("IN", "SVCB", "1 svc.example.com. alpn=h2"),
+        ("IN", "TYPE65280", r"\# 2 abcd"),
+        ("CH", "TXT", '"chaos"'),
+    ]:
+        msg.additional.append(dns.rrset.from_text("example.com.", 300, rdclass, rdtype, text))
+    answers["TXT example.com"] = msg.to_wire()
+    return answers
+
+
+# Each OSINT parser on its recorded reply, as _facts hands it the questions that were answered.
+BOUNDED_PARSES = {
+    "crtsh": ("crtsh_json_v1", lambda: {"certificates for %.example.com": fixture("crtsh_example.json")}, "example.com", "domain", [], ["example.com"]),
+    "rdap_domain": ("rdap_json_v1", lambda: {"domain example.com": fixture("rdap_domain_example.json")}, "example.com", "domain", [], None),
+    "rdap_ip": ("rdap_json_v1", lambda: {"ip network 198.51.100.0/25": fixture("rdap_ip_example.json")}, "198.51.100.0/25", "ip_range", [], None),
+    "mail_posture": ("mail_posture_v1", dns_answers, "example.com", "domain", ["s1", "old", "none"], None),
+    "mail_posture_odd_records": ("mail_posture_v1", dns_answers_with_odd_records, "example.com", "domain", ["s1", "old", "none"], None),
+    "censys": ("censys_host_v1", lambda: {"host 198.51.100.7": fixture("censys_host_example.json")}, "198.51.100.7", "ip_range", [], None),
+    "shodan": ("shodan_host_v1", lambda: {f"host {SHODAN_SUBJECT}": fixture("shodan_host_example.json")}, SHODAN_SUBJECT, "ip_range", [], None),
+}
+# How far a stand-in spins, in CPU seconds of its own: past the one-second limit the CPU test sets, and short enough
+# that a bound which does not hold ends in facts rather than a stalled run.
+SPIN_SECONDS = 4.0
+
+
+@pytest.mark.parametrize("mode", ["redact", "drop"])
+@pytest.mark.parametrize("which", sorted(BOUNDED_PARSES))
+def test_a_normal_osint_reply_parses_to_the_same_facts_as_a_direct_call(which, mode):
+    # The bound moves where the parse runs and nothing it returns: the facts and counts, in their order and with their
+    # types, and what the redactor counted and tokenized, are what parsers.facts gives in this process.
+    name, answered, subject, kind, selectors, under = BOUNDED_PARSES[which]
+    bounded_red, direct_red = osint_parse.Redactor(KEY, mode), osint_parse.Redactor(KEY, mode)
+    bounded = osint._bounded_facts(name, answered(), subject, kind, selectors, bounded_red, under)
+    direct = parsers.facts(name, answered(), subject, kind, selectors, direct_red, under)
+    assert bounded["facts"], which
+    assert bounded == direct and json.dumps(bounded) == json.dumps(direct)
+    assert bounded_red.summary() == direct_red.summary()
+    # Every attribute of the redactor, so one added later that the child does not hand back shows here.
+    assert vars(bounded_red) == vars(direct_red)
+    assert {type(v) for v in vars(bounded_red).values()} == {type(v) for v in vars(direct_red).values()}
+
+
+def assert_refused_by_the_bound(result, code: str) -> None:
+    # A limit of Knight's on the parse: infra_fatal, which no run credential counts, with fixed words, so no reply text,
+    # and no record. The reason code says which bound fired, since a reply can cost more than the bound: cpu_or_time,
+    # memory, unset (a limit could not be set, the one that is Knight's alone) or short_answer.
+    assert result.status == "failed" and result.failure_class == failure.INFRA_FATAL
+    assert failure.INFRA_FATAL not in failure.COUNTED
+    assert result.reasons == [osint.PARSE_BOUND] and result.reason_code == code
+    assert result.record is None and result.facts == 0 and entries(osint.FACTS) == []
+    folder = records.osint_dir("lab-001") / "records"
+    assert not folder.exists() or not any(folder.iterdir())
+
+
+def stand_in(monkeypatch, act) -> parsers.Parser:
+    """Replace crtsh_json_v1 with one that runs `act` first when it runs in a child process, then parses as the real
+    one. Returns the real entry."""
+    real = parsers.REGISTRY["crtsh_json_v1"]
+    parent = os.getpid()
+
+    def parse_after(*args, **kwargs):
+        if os.getpid() != parent:
+            act()
+        return real.function(*args, **kwargs)
+
+    monkeypatch.setitem(parsers.REGISTRY, "crtsh_json_v1", dataclasses.replace(real, function=parse_after))
+    return real
+
+
+def forks_seen(monkeypatch) -> list[int]:
+    """The process ids os.fork returns in this process from here on."""
+    seen: list[int] = []
+    real = os.fork
+
+    def fork() -> int:
+        pid = real()
+        if pid:
+            seen.append(pid)
+        return pid
+
+    monkeypatch.setattr(os, "fork", fork)
+    return seen
+
+
+# The longest a bound test whose child ends without its whole answer may take: well under the parent's own deadline
+# (OSINT_PARSE_WALL_SECONDS), so a parent that kept waiting on a pipe it should have seen close fails the test in
+# seconds, where without it the test would pass at that deadline.
+OUTER_DEADLINE_SECONDS = 20
+
+
+@pytest.fixture
+def outer_deadline():
+    """Raise TimeoutError in this process when the test runs past OUTER_DEADLINE_SECONDS. The forked child keeps no
+    timer of this process's, and sets its own."""
+
+    def give_up(*args):
+        raise TimeoutError(f"the test ran past its deadline of {OUTER_DEADLINE_SECONDS} seconds")
+
+    old = signal.signal(signal.SIGALRM, give_up)
+    signal.alarm(OUTER_DEADLINE_SECONDS)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def test_a_parse_that_burns_cpu_past_the_limit_is_refused_infra_fatal(signed, box, monkeypatch, outer_deadline):
+    allow_every_call(monkeypatch)
+
+    def spin() -> None:
+        start = time.process_time()
+        while time.process_time() - start < SPIN_SECONDS:
+            pass
+
+    real = stand_in(monkeypatch, spin)
+    monkeypatch.setattr(osint, "OSINT_PARSE_CPU_SECONDS", 1)
+    # The wall deadline stays far off, so only the CPU limit can stop the spin before it returns.
+    monkeypatch.setattr(osint, "OSINT_PARSE_WALL_SECONDS", 600.0)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert_refused_by_the_bound(go(box, call(), verified(signed)), "cpu_or_time")
+    assert "example.com" not in osint.PARSE_BOUND
+    # The process that ran the lookup lives on, and the next lookup parses as before.
+    monkeypatch.setitem(parsers.REGISTRY, "crtsh_json_v1", real)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    again = go(box, call(run_id="r2"), verified(signed))
+    assert again.status == "done" and again.facts == 3 and again.people == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the child sets its address space limit only where /proc/self/statm measures what it holds, which is Linux")
+def test_a_parse_that_allocates_past_the_memory_limit_is_refused_infra_fatal(signed, box, monkeypatch, outer_deadline):
+    allow_every_call(monkeypatch)
+    headroom = 64 * 1024 * 1024
+    held = []
+    # Twice the headroom the test sets: refused under the address space limit, and only held, never written, without it.
+    stand_in(monkeypatch, lambda: held.append(bytearray(2 * headroom)))
+    monkeypatch.setattr(osint, "OSINT_PARSE_AS_BYTES", headroom)
+    monkeypatch.setattr(osint, "OSINT_PARSE_WALL_SECONDS", 600.0)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert_refused_by_the_bound(go(box, call(), verified(signed)), "memory")
+
+
+def test_a_system_that_cannot_measure_the_address_space_parses_with_no_memory_limit(signed, box, monkeypatch):
+    # Where /proc/self/statm cannot be read, as on macOS, which has none, the address space the child holds at the fork
+    # is unknown, and the child sets no address space limit: one taken as absolute could sit below what the child
+    # already holds and refuse every parse. The CPU limit and the deadlines still bound it. A stand-in that finds an
+    # address space limit set in the child exits, and the lookup would be refused in place of done.
+    allow_every_call(monkeypatch)
+    real_open = open
+
+    def no_statm(path, *args, **kwargs):
+        if path == "/proc/self/statm":
+            raise FileNotFoundError(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(osint, "open", no_statm, raising=False)
+    parent = os.getpid()
+    lowered: list[int] = []
+    real_setrlimit = resource.setrlimit
+
+    def setrlimit(which: int, limits: tuple[int, int]) -> None:
+        if os.getpid() != parent:
+            lowered.append(which)
+        real_setrlimit(which, limits)
+
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+    held = resource.getrlimit(resource.RLIMIT_AS)
+
+    def no_memory_limit() -> None:
+        if resource.RLIMIT_AS in lowered or resource.getrlimit(resource.RLIMIT_AS) != held:
+            os._exit(18)
+        if resource.RLIMIT_CPU not in lowered:
+            os._exit(19)
+
+    stand_in(monkeypatch, no_memory_limit)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+    assert osint._address_space() is None
+
+
+def test_a_child_that_writes_nothing_is_refused_not_hung(signed, box, monkeypatch, outer_deadline):
+    allow_every_call(monkeypatch)
+    stand_in(monkeypatch, lambda: os._exit(0))
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert_refused_by_the_bound(go(box, call(), verified(signed)), "short_answer")
+
+
+def test_a_child_that_ends_badly_after_its_whole_answer_is_refused(signed, box, monkeypatch, outer_deadline):
+    # The child leaves by os._exit(0) once its whole answer is written. One that ends with another code or a signal
+    # after it, such as the CPU limit's, ran past a limit or failed, and the answer it wrote is not read.
+    allow_every_call(monkeypatch)
+    parent = os.getpid()
+    real_write_all = osint._write_all
+
+    def write_then_fail(fd: int, data: bytes) -> None:
+        real_write_all(fd, data)
+        if os.getpid() != parent:
+            os._exit(3)
+
+    monkeypatch.setattr(osint, "_write_all", write_then_fail)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert_refused_by_the_bound(go(box, call(), verified(signed)), "short_answer")
+
+
+@pytest.mark.parametrize(("sig", "code"), [(signal.SIGXCPU, "cpu_or_time"), (signal.SIGKILL, "cpu_or_time"), (signal.SIGALRM, "cpu_or_time"), (signal.SIGUSR1, "short_answer")], ids=["SIGXCPU", "SIGKILL", "SIGALRM", "SIGUSR1"])
+@pytest.mark.parametrize("when", ["before its answer", "after its whole answer"])
+def test_a_child_ended_by_a_signal_is_refused_with_the_code_of_the_bound_that_sends_it(signed, box, monkeypatch, sig, code, when, outer_deadline):
+    # The CPU limit ends the child with SIGXCPU, and SIGKILL one second later; the child's own timer with SIGALRM. A
+    # child one of them ended ran past its CPU or its time, wherever it was, and any other signal leaves it with no
+    # answer the parent reads.
+    allow_every_call(monkeypatch)
+    parent = os.getpid()
+    if when == "before its answer":
+        stand_in(monkeypatch, lambda: os.kill(os.getpid(), sig))
+    else:
+        real_write_all = osint._write_all
+
+        def write_then_end(fd: int, data: bytes) -> None:
+            real_write_all(fd, data)
+            if os.getpid() != parent:
+                os.kill(os.getpid(), sig)
+
+        monkeypatch.setattr(osint, "_write_all", write_then_end)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert_refused_by_the_bound(go(box, call(), verified(signed)), code)
+
+
+def test_a_child_that_cannot_set_its_limits_is_refused_with_the_unset_code(signed, box, monkeypatch, outer_deadline):
+    # A limit the system refuses to set leaves the child to answer without parsing: the one bound refusal that is
+    # Knight's alone, never the reply's.
+    allow_every_call(monkeypatch)
+    parent = os.getpid()
+    real_setrlimit = resource.setrlimit
+
+    def setrlimit(which: int, limits: tuple[int, int]) -> None:
+        if os.getpid() != parent and which == resource.RLIMIT_CPU:
+            raise OSError("the system refused the limit")
+        real_setrlimit(which, limits)
+
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert_refused_by_the_bound(go(box, call(), verified(signed)), "unset")
+
+
+def drive_the_bound(monkeypatch, code: str) -> None:
+    """Make the next bounded parse end in the refusal `code` names."""
+    parent = os.getpid()
+    if code == "cpu_or_time":
+        stand_in(monkeypatch, lambda: os.kill(os.getpid(), signal.SIGXCPU))
+    elif code == "memory":
+
+        def exhaust() -> None:
+            raise MemoryError
+
+        stand_in(monkeypatch, exhaust)
+    elif code == "unset":
+        real_setrlimit = resource.setrlimit
+
+        def setrlimit(which: int, limits: tuple[int, int]) -> None:
+            if os.getpid() != parent and which == resource.RLIMIT_CPU:
+                raise OSError("the system refused the limit")
+            real_setrlimit(which, limits)
+
+        monkeypatch.setattr(resource, "setrlimit", setrlimit)
+    else:
+        stand_in(monkeypatch, lambda: os._exit(0))
+
+
+@pytest.mark.parametrize("code", ["cpu_or_time", "memory", "unset", "short_answer"])
+def test_a_bound_refusal_writes_its_code_into_the_lookups_query_entry(signed, box, monkeypatch, code, outer_deadline):
+    # The code reaches the chain through a query entry's reason_code, the field a
+    # fetcher failure writes, with no new entry kind. The lookup's reply queries are written before the parse, so the
+    # refusal is one more query of the lookup, with fixed words and class infra_fatal, which no run credential counts.
+    allow_every_call(monkeypatch)
+    drive_the_bound(monkeypatch, code)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    asked, refused = entries(osint.QUERY)
+    assert result.status == "failed" and result.reason_code == code and result.queries == 2
+    assert asked["status"] == "done" and "reason_code" not in asked
+    assert refused["status"] == "failed" and refused["reasons"] == [osint.PARSE_BOUND] and refused["reason_code"] == code
+    assert refused["failure_class"] == failure.INFRA_FATAL and not failure.counted(refused)
+    assert refused["sent"] is False and refused["question"] is None and refused["response_sha256"] is None
+    assert (refused["call_id"], refused["start_entry"], refused["run_id"], refused["source"]) == (asked["call_id"], asked["start_entry"], "r1", "crtsh")
+    assert "example.com" not in json.dumps(refused["reasons"])
+
+
+def test_a_bound_refusal_after_a_fetch_whose_guard_cannot_be_removed_keeps_its_start_open(signed, box, monkeypatch, outer_deadline):
+    # The bound's query says what every query of that fetch says, so it does not close a start whose guard may stand.
+    allow_every_call(monkeypatch)
+    drive_the_bound(monkeypatch, "short_answer")
+
+    def stuck(name, **_):
+        raise osint.guard.GuardError(f"egress guard {name} may not have been removed: docker rm did not finish in 60 seconds")
+
+    monkeypatch.setattr(osint.guard, "stop", stuck)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert go(box, call(), verified(signed)).reason_code == "short_answer"
+    asked, refused = entries(osint.QUERY)
+    assert refused["reason_code"] == "short_answer" and refused["unstopped"] is True and refused["cleanup"] == asked["cleanup"]
+    assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [asked["start_entry"]]
+
+
+def test_a_parse_past_the_wall_deadline_is_killed_and_refused_infra_fatal(signed, box, monkeypatch):
+    # A child that blocks spends no CPU, so only the parent's wall deadline ends it: the child is killed and reaped.
+    # The parent's clock is moved past the deadline as it starts to wait, so the test waits for nothing in real time.
+    allow_every_call(monkeypatch)
+    # A wait on nothing: no descriptor, no timeout, no CPU.
+    stand_in(monkeypatch, lambda: select.select([], [], []))
+    # Short enough that a child its parent did not kill ends at its own deadline, a few seconds on, rather than stall.
+    monkeypatch.setattr(osint, "OSINT_PARSE_WALL_SECONDS", 5.0)
+    forked = forks_seen(monkeypatch)
+    real_answer = osint._answer
+    deadlines: list[float] = []
+
+    def answer_past_the_deadline(fd: int, deadline: float) -> bytes | str:
+        # The wait starts one second past the deadline _bounded_facts set.
+        deadlines.append(deadline)
+        return real_answer(fd, deadline - osint.OSINT_PARSE_WALL_SECONDS - 1)
+
+    monkeypatch.setattr(osint, "_answer", answer_past_the_deadline)
+    real_waitpid = os.waitpid
+    ended: list[int] = []
+
+    def waitpid(pid: int, options: int) -> tuple[int, int]:
+        got = real_waitpid(pid, options)
+        if pid in forked:
+            ended.append(os.waitstatus_to_exitcode(got[1]))
+        return got
+
+    monkeypatch.setattr(os, "waitpid", waitpid)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    start = time.monotonic()
+    assert_refused_by_the_bound(go(box, call(), verified(signed)), "cpu_or_time")
+    # The deadline was OSINT_PARSE_WALL_SECONDS past a moment within the lookup.
+    assert len(deadlines) == 1 and start + 5.0 <= deadlines[0] <= time.monotonic() + 5.0
+    # One child, killed by the parent rather than by its own timer, and the lane reaped it: no zombie is left behind
+    # for this process to collect.
+    assert len(forked) == 1 and ended == [-signal.SIGKILL]
+    with pytest.raises(ChildProcessError):
+        real_waitpid(forked[0], os.WNOHANG)
+
+
+@pytest.mark.parametrize("act", ["writes nothing", "answers past the size bound"])
+@pytest.mark.parametrize("sigchld", ["handled", "ignored"])
+def test_a_child_whose_answer_ended_before_the_deadline_is_never_sent_a_kill(signed, box, monkeypatch, act, sigchld, outer_deadline):
+    # A process that ignores SIGCHLD has its children reaped by the system as they exit, and the number of one may then
+    # name another process. A pipe that closed, or an answer refused on its header, means the child has exited or soon
+    # will: one still writing finds the pipe closed. So the parent sends it no SIGKILL, and only the deadline, or an
+    # interrupt of this process, sends one.
+    allow_every_call(monkeypatch)
+    if act == "writes nothing":
+        stand_in(monkeypatch, lambda: os._exit(0))
+    else:
+        monkeypatch.setattr(osint, "OSINT_PARSE_ANSWER_BYTES", 64)
+    forked = forks_seen(monkeypatch)
+    real_kill = os.kill
+    sent: list[tuple[int, int]] = []
+
+    def kill(pid: int, sig: int) -> None:
+        if pid in forked:
+            sent.append((pid, sig))
+        real_kill(pid, sig)
+
+    monkeypatch.setattr(os, "kill", kill)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    held = signal.signal(signal.SIGCHLD, signal.SIG_IGN if sigchld == "ignored" else signal.SIG_DFL)
+    try:
+        result = go(box, call(), verified(signed))
+    finally:
+        signal.signal(signal.SIGCHLD, held)
+    assert_refused_by_the_bound(result, "short_answer")
+    assert len(forked) == 1 and sent == []
+
+
+def test_an_interrupt_of_the_parents_wait_kills_the_child_and_reaps_it(monkeypatch, outer_deadline):
+    # Ctrl+C or a stop that reaches this process while it waits ends the wait as the deadline does: the child, which
+    # blocks here, is killed and reaped, and the interrupt goes on to the caller.
+    stand_in(monkeypatch, lambda: select.select([], [], []))
+    forked = forks_seen(monkeypatch)
+    real_waitpid = os.waitpid
+    ended: list[int] = []
+
+    def interrupted(fd: int, deadline: float) -> bytes | str:
+        raise KeyboardInterrupt
+
+    def waitpid(pid: int, options: int) -> tuple[int, int]:
+        got = real_waitpid(pid, options)
+        if pid in forked:
+            ended.append(os.waitstatus_to_exitcode(got[1]))
+        return got
+
+    monkeypatch.setattr(osint, "_answer", interrupted)
+    monkeypatch.setattr(os, "waitpid", waitpid)
+    name, answered, subject, kind, selectors, under = BOUNDED_PARSES["crtsh"]
+    with pytest.raises(KeyboardInterrupt):
+        osint._bounded_facts(name, answered(), subject, kind, selectors, osint_parse.Redactor(KEY, "redact"), under)
+    assert len(forked) == 1 and ended == [-signal.SIGKILL]
+
+
+def test_a_whole_answer_from_a_child_the_system_reaped_is_read(signed, box, monkeypatch):
+    # A process that ignores SIGCHLD has its children reaped by the system, so waitpid finds none to collect. The
+    # child's whole answer arrived before it exited, and the lookup reads it as it would after a reap.
+    allow_every_call(monkeypatch)
+    forked = forks_seen(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    held = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        result = go(box, call(), verified(signed))
+    finally:
+        signal.signal(signal.SIGCHLD, held)
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+    assert len(forked) == 1
+    with pytest.raises(ChildProcessError):
+        os.waitpid(forked[0], os.WNOHANG)
+
+
+def test_the_bounded_child_arms_its_own_deadline_with_the_default_alarm_action(signed, box, monkeypatch):
+    # The child's own timer ends it a little after the parent's deadline however the parent ends, with the system's
+    # default action for the alarm, whatever handler this process has. A stand-in that finds otherwise exits.
+    allow_every_call(monkeypatch)
+    monkeypatch.setattr(osint, "OSINT_PARSE_WALL_SECONDS", 600.0)
+
+    def armed() -> None:
+        left = signal.getitimer(signal.ITIMER_REAL)[0]
+        if signal.getsignal(signal.SIGALRM) != signal.SIG_DFL:
+            os._exit(16)
+        if not 300 < left <= 600 + osint.OSINT_PARSE_CHILD_SLACK_SECONDS:
+            os._exit(17)
+
+    stand_in(monkeypatch, armed)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    before = signal.signal(signal.SIGALRM, cli._interrupt)
+    try:
+        result = go(box, call(), verified(signed))
+    finally:
+        signal.signal(signal.SIGALRM, before)
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+    # This process's own timer is left alone.
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
+def test_a_child_its_parent_never_kills_ends_at_its_own_deadline(signed, box, monkeypatch, outer_deadline):
+    # A parent that dies while it waits, or is stopped before its finally runs, never kills its child. The child's own
+    # timer ends it all the same. Here the parent's deadline has passed at once and its SIGKILL is dropped, so only the
+    # child's timer, 50 milliseconds after the parent's deadline, stops the spin before it parses and answers.
+    allow_every_call(monkeypatch)
+
+    def spin() -> None:
+        start = time.process_time()
+        while time.process_time() - start < SPIN_SECONDS:
+            pass
+
+    stand_in(monkeypatch, spin)
+    monkeypatch.setattr(osint, "OSINT_PARSE_WALL_SECONDS", 0.0)
+    monkeypatch.setattr(osint, "OSINT_PARSE_CHILD_SLACK_SECONDS", 0.05, raising=False)
+    forked = forks_seen(monkeypatch)
+    real_kill, real_waitpid = os.kill, os.waitpid
+    ended: list[int] = []
+
+    def kill(pid: int, sig: int) -> None:
+        if not (pid in forked and sig == signal.SIGKILL):
+            real_kill(pid, sig)
+
+    def waitpid(pid: int, options: int) -> tuple[int, int]:
+        got = real_waitpid(pid, options)
+        if pid in forked:
+            ended.append(os.waitstatus_to_exitcode(got[1]))
+        return got
+
+    monkeypatch.setattr(os, "kill", kill)
+    monkeypatch.setattr(os, "waitpid", waitpid)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert_refused_by_the_bound(go(box, call(), verified(signed)), "cpu_or_time")
+    assert len(forked) == 1 and ended == [-signal.SIGALRM]
+
+
+def test_a_parser_bug_in_the_bounded_child_escapes_the_lane_and_is_never_called_an_overrun(signed, box, monkeypatch):
+    # Only an overrun of the bound maps to infra_fatal with fixed words. A parser that raises anything but a ParseError
+    # is a fault in Knight, and it leaves the lane as it did before the bound, for dispatch.raised to record; its
+    # message names the parser and the exception's type alone.
+    allow_every_call(monkeypatch)
+
+    def bug() -> None:
+        raise ZeroDivisionError("planted text from a reply")
+
+    stand_in(monkeypatch, bug)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    with pytest.raises(osint.ParseFault) as raised:
+        go(box, call(), verified(signed))
+    assert str(raised.value) == "the osint parser crtsh_json_v1 raised ZeroDivisionError in its bounded child"
+    assert entries(osint.FACTS) == []
+
+
+@contextlib.contextmanager
+def knights_signal_handlers():
+    """The handlers `knight run` has on its main thread: Python's own for Ctrl+C, and cli._interrupt, which raises
+    KeyboardInterrupt, for a supervisor's stop and a closed terminal. This process's own come back after."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    replaced = {}
+    try:
+        replaced = {sig: signal.signal(sig, cli._interrupt) for sig in cli.UNWINDING}
+        yield
+    finally:
+        for sig, handler in replaced.items():
+            signal.signal(sig, handler)
+        signal.signal(signal.SIGINT, before)
+
+
+CHILD_IGNORES = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def test_an_interrupt_or_stop_that_reaches_the_bounded_child_leaves_the_lookup_done(signed, box, monkeypatch):
+    # Ctrl+C, a closed terminal or a supervisor's stop reaches the whole process group, the child as well. The child
+    # runs no handler of Knight's for them: it ignores all three and finishes the parse, so the lookup keeps its facts
+    # as it did before the bound, and an interrupt is never recorded as a fault of the parser.
+    allow_every_call(monkeypatch)
+
+    def signalled() -> None:
+        for sig in CHILD_IGNORES:
+            os.kill(os.getpid(), sig)
+        # A moment for each handler to run, were there one: a few bytecodes are enough, and this is a hundred thousand.
+        for _ in range(100_000):
+            pass
+
+    stand_in(monkeypatch, signalled)
+    forked = forks_seen(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    with knights_signal_handlers():
+        result = go(box, call(), verified(signed))
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+    assert len(forked) == 1
+
+
+def test_the_forking_thread_holds_back_the_interrupts_across_the_fork_and_the_child_ignores_them(signed, box, monkeypatch):
+    # A signal that landed between the fork and the child's first statement would run the parent's handler in the
+    # child, so the forking thread blocks them across the fork, and its mask is as it was once the child is started.
+    # The child ignores them before it lets them through, and the stand-in exits if it finds otherwise.
+    allow_every_call(monkeypatch)
+    real_fork, real_answer = os.fork, osint._answer
+    at_fork: list[set[int]] = []
+    waiting: list[set[int]] = []
+
+    def fork() -> int:
+        at_fork.append(set(signal.pthread_sigmask(signal.SIG_BLOCK, [])))
+        return real_fork()
+
+    def answer(fd: int, deadline: float) -> bytes | str:
+        waiting.append(set(signal.pthread_sigmask(signal.SIG_BLOCK, [])))
+        return real_answer(fd, deadline)
+
+    def ignored() -> None:
+        if any(signal.getsignal(sig) != signal.SIG_IGN for sig in CHILD_IGNORES):
+            os._exit(14)
+        if set(CHILD_IGNORES) & set(signal.pthread_sigmask(signal.SIG_BLOCK, [])):
+            os._exit(15)
+
+    stand_in(monkeypatch, ignored)
+    monkeypatch.setattr(os, "fork", fork)
+    monkeypatch.setattr(osint, "_answer", answer)
+    before = set(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+    assert not set(CHILD_IGNORES) & before
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    with knights_signal_handlers():
+        result = go(box, call(), verified(signed))
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+    assert len(at_fork) == 1 and set(CHILD_IGNORES) <= at_fork[0]
+    assert waiting == [before] and set(signal.pthread_sigmask(signal.SIG_BLOCK, [])) == before
+
+
+@pytest.mark.parametrize("raised", [KeyboardInterrupt, SystemExit], ids=["KeyboardInterrupt", "SystemExit"])
+def test_an_interrupt_raised_in_the_bounded_child_ends_it_and_is_never_a_parser_fault(signed, box, monkeypatch, raised, outer_deadline):
+    # KeyboardInterrupt and SystemExit are not faults of a parser: the child ends without an answer, and the lookup is
+    # refused by the bound, with fixed words, in place of a ParseFault that would blame the parser.
+    allow_every_call(monkeypatch)
+
+    def interrupted() -> None:
+        raise raised()
+
+    stand_in(monkeypatch, interrupted)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert_refused_by_the_bound(go(box, call(), verified(signed)), "short_answer")
+
+
+def test_nothing_the_child_raises_runs_past_the_fork(signed, box, monkeypatch, outer_deadline):
+    # Whatever the child raises, before its own handler or in it, ends the child there: a copy of the lookup never
+    # unwinds through the run loop beside this process. A child that came back to this test would write to the pipe.
+    allow_every_call(monkeypatch)
+    parent = os.getpid()
+
+    def raises(*args) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(osint, "_bounded_child", raises)
+    seen_end, mark_end = os.pipe()
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    try:
+        try:
+            result = go(box, call(), verified(signed))
+        finally:
+            if os.getpid() != parent:
+                os.write(mark_end, b"x")
+                os._exit(5)
+        os.close(mark_end)
+        mark_end = -1
+        assert os.read(seen_end, 1) == b""
+    finally:
+        os.close(seen_end)
+        if mark_end >= 0:
+            os.close(mark_end)
+    assert_refused_by_the_bound(result, "short_answer")
+
+
+def test_the_bounded_child_opens_no_file(signed, box, monkeypatch):
+    # The child of a threaded process may find a lock another thread held at the fork, so it does the parse and one
+    # pipe write alone. A child that opened a file through os.open or open() would exit here, and the lookup would be
+    # refused in place of done.
+    allow_every_call(monkeypatch)
+    parent = os.getpid()
+    real_os_open, real_open = os.open, open
+
+    def no_file_in_child(real):
+        def opened(*args, **kwargs):
+            if os.getpid() != parent:
+                os._exit(7)
+            return real(*args, **kwargs)
+
+        return opened
+
+    monkeypatch.setattr(os, "open", no_file_in_child(real_os_open))
+    monkeypatch.setattr("builtins.open", no_file_in_child(real_open))
+    monkeypatch.setattr("io.open", no_file_in_child(real_open))
+    forked = forks_seen(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+    # The parse ran in a child, so the patched opens above were in place where it ran.
+    assert len(forked) == 1
+
+
+# Run in a fresh interpreter: the parse below runs through _bounded_facts with an audit hook that ends the forked child
+# with its own code at the first file it opens or module it imports, and a finder first on the import path that ends it
+# at the first module it looks for, found or not, so the parse is refused in place of answered. A fresh process holds
+# only what importing knight.osint loaded, so no module an earlier test imported here can hide one the child would load.
+CHILD_AUDIT = """
+import json, os, pickle, sys
+from knight import osint, osint_parse
+name, answered, subject, kind, selectors, under, key, mode = pickle.load(sys.stdin.buffer)
+parent = os.getpid()
+
+def audit(event, args):
+    if os.getpid() != parent and event in ("open", "import"):
+        os._exit(7)
+
+class NoImport:
+    @staticmethod
+    def find_spec(*args, **kwargs):
+        if os.getpid() != parent:
+            os._exit(8)
+        return None
+
+sys.addaudithook(audit)
+sys.meta_path.insert(0, NoImport)
+try:
+    parsed = osint._bounded_facts(name, answered, subject, kind, selectors, osint_parse.Redactor(key, mode), under)
+except osint.ParseBoundError:
+    parsed = None
+if os.getpid() == parent:
+    print(json.dumps(parsed))
+"""
+
+
+@pytest.mark.parametrize("which", sorted(BOUNDED_PARSES))
+def test_the_bounded_child_opens_no_file_and_imports_no_module_for_any_parser(which, tmp_path):
+    # A reply decides which record types a DNS parse meets, and dnspython imports each type's class from disk the first
+    # time it sees one. Every such class is loaded in this process before the fork, so the child of every parser,
+    # mail_posture included, opens no file and takes no import lock.
+    name, answered, subject, kind, selectors, under = BOUNDED_PARSES[which]
+    args = pickle.dumps((name, answered(), subject, kind, selectors, under, KEY, "redact"))
+    done = subprocess.run([sys.executable, "-c", CHILD_AUDIT], input=args, capture_output=True, env=childenv.child_env(tmp_path), timeout=120, check=True)
+    direct = parsers.facts(name, answered(), subject, kind, selectors, osint_parse.Redactor(KEY, "redact"), under)
+    assert json.loads(done.stdout) == json.loads(json.dumps(direct)), which
+
+
+def test_the_bounded_child_keeps_no_descriptor_but_its_pipe(signed, box, monkeypatch, tmp_path):
+    # A file lock (flock) belongs to the open file, so a child holding a copy of a locked descriptor would keep the lock
+    # after this process let go of it. The child closes every descriptor it inherited but its pipe and the standard
+    # three; a stand-in that still finds a locked one open exits, and the lookup would be refused in place of done.
+    # One copy is numbered below the pipe, opened before it, and one is the highest number the child closes, the open
+    # file limit or MAX_FD, whichever is lower, above the pipe, so both ranges the child closes are covered.
+    allow_every_call(monkeypatch)
+    top = os.sysconf("SC_OPEN_MAX")
+    held = os.open(tmp_path / "locked", os.O_CREAT | os.O_RDWR, 0o600)
+    high = -1
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        high = os.dup2(held, (min(top, osint.MAX_FD) if top > 0 else osint.MAX_FD) - 1)
+
+        def still_open() -> None:
+            for fd in (held, high):
+                with contextlib.suppress(OSError):
+                    os.fstat(fd)
+                    os._exit(9)
+
+        stand_in(monkeypatch, still_open)
+        forked = forks_seen(monkeypatch)
+        box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+        result = go(box, call(), verified(signed))
+    finally:
+        os.close(held)
+        if high >= 0:
+            os.close(high)
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+    assert len(forked) == 1 and high > held
+
+
+@pytest.mark.parametrize(("named", "closed_to"), [(4096, 4096), (2**30, "MAX_FD"), (-1, "MAX_FD")], ids=["a limit below the cap", "a limit past the cap", "no limit named"])
+def test_the_bounded_child_closes_descriptors_up_to_the_open_file_limit_or_the_cap(signed, box, monkeypatch, named, closed_to):
+    # Where the system has no call that closes a range at once, as on macOS, the child closes each number in turn, so
+    # a very large open file limit would spend its deadline on it. It closes up to the limit the system names, and
+    # never past MAX_FD, which is also where it stops when the system names none. A stand-in for os.closerange that
+    # finds another upper end in the child exits, and the lookup would be refused in place of done.
+    assert osint.MAX_FD == 1 << 20
+    allow_every_call(monkeypatch)
+    parent = os.getpid()
+    want = osint.MAX_FD if closed_to == "MAX_FD" else closed_to
+    real_sysconf, real_closerange = os.sysconf, os.closerange
+
+    def sysconf(name):
+        if os.getpid() != parent and name == "SC_OPEN_MAX":
+            return named
+        return real_sysconf(name)
+
+    def closerange(low: int, high: int) -> None:
+        if os.getpid() != parent and low != 3 and high != want:
+            os._exit(23)
+        real_closerange(low, high)
+
+    monkeypatch.setattr(os, "sysconf", sysconf)
+    monkeypatch.setattr(os, "closerange", closerange)
+    forked = forks_seen(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+    assert len(forked) == 1
+
+
+def open_descriptors() -> list[str]:
+    """The descriptors this process has open, as the system lists them."""
+    return sorted(os.listdir("/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"), key=int)
+
+
+@pytest.mark.parametrize("act", ["answers", "writes nothing"])
+def test_a_bounded_parse_leaves_this_process_the_descriptors_it_had(monkeypatch, act, outer_deadline):
+    # Both ends of the pipe are this process's to close, whether the child answered or ended with nothing written: one
+    # bounded parse leaves the descriptors as they were before it.
+    if act == "writes nothing":
+        stand_in(monkeypatch, lambda: os._exit(0))
+    name, answered, subject, kind, selectors, under = BOUNDED_PARSES["crtsh"]
+    before = open_descriptors()
+    red = osint_parse.Redactor(KEY, "redact")
+    if act == "answers":
+        assert osint._bounded_facts(name, answered(), subject, kind, selectors, red, under)["facts"]
+    else:
+        with pytest.raises(osint.ParseBoundError):
+            osint._bounded_facts(name, answered(), subject, kind, selectors, red, under)
+    assert open_descriptors() == before
+
+
+def test_the_bounded_child_parses_under_its_limits_with_the_collector_off(signed, box, monkeypatch):
+    # The child lowers its core file, CPU and address space limits before the parse, and turns the garbage collector off
+    # so that no finalizer of an object another thread left behind runs in it; this process keeps its own collector and
+    # limits. A stand-in that finds any of them otherwise in the child exits, and the lookup would be refused in place
+    # of done. The core file limit is often 0 already, since keystore switches core dumps off in this process for good,
+    # so the child's own call to lower it is what the stand-in checks for that one.
+    allow_every_call(monkeypatch)
+    parent = os.getpid()
+    set_in_child: list[tuple[int, tuple[int, int]]] = []
+    real_setrlimit = resource.setrlimit
+
+    def setrlimit(which: int, limits: tuple[int, int]) -> None:
+        if os.getpid() != parent:
+            set_in_child.append((which, tuple(limits)))
+        real_setrlimit(which, limits)
+
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+    base = osint._address_space()
+    monkeypatch.setattr(osint, "_address_space", lambda: base)
+
+    def lowered(which: int, soft: int, hard: int) -> tuple[int, int]:
+        held_soft, held_hard = resource.getrlimit(which)
+        hard = hard if held_hard == resource.RLIM_INFINITY else min(hard, held_hard)
+        soft = soft if held_soft == resource.RLIM_INFINITY else min(soft, held_soft)
+        return min(soft, hard), hard
+
+    cpu = osint.OSINT_PARSE_CPU_SECONDS
+    expected = {
+        resource.RLIMIT_CORE: lowered(resource.RLIMIT_CORE, 0, 0),
+        resource.RLIMIT_CPU: lowered(resource.RLIMIT_CPU, cpu, cpu + 1),
+    }
+    # The address space limit only where _address_space measures what the child holds (the test just above).
+    if base is not None:
+        limit = base + osint.OSINT_PARSE_AS_BYTES
+        expected[resource.RLIMIT_AS] = lowered(resource.RLIMIT_AS, limit, limit)
+    # This process's own CPU and address space limits, which the lookup leaves as they are.
+    before = {which: resource.getrlimit(which) for which in (resource.RLIMIT_CPU, resource.RLIMIT_AS)}
+
+    def under_limits() -> None:
+        if gc.isenabled():
+            os._exit(11)
+        if any(resource.getrlimit(which) != want for which, want in expected.items()):
+            os._exit(12)
+        if set_in_child != list(expected.items()):
+            os._exit(13)
+
+    stand_in(monkeypatch, under_limits)
+    forked = forks_seen(monkeypatch)
+    assert gc.isenabled()
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+    assert len(forked) == 1
+    assert gc.isenabled()
+    assert {which: resource.getrlimit(which) for which in before} == before
+    assert set_in_child == []
+
+
+@pytest.mark.parametrize("which", ["cpu", "address_space"])
+def test_a_lower_soft_limit_the_child_inherits_is_kept_and_never_raised(signed, box, monkeypatch, which):
+    # A soft limit below the bound, such as one an operator set with ulimit -S, already holds the parse tighter: the
+    # child keeps it and lowers only the hard limit, since a soft limit raised to the bound would widen what this
+    # process was allowed. The soft limit here is lowered across the fork alone, so this process runs under its own
+    # limits before and after it. A stand-in that finds another limit in the child exits, and the lookup would be
+    # refused in place of done.
+    allow_every_call(monkeypatch)
+    parent = os.getpid()
+    if which == "cpu":
+        rlimit = resource.RLIMIT_CPU
+        monkeypatch.setattr(osint, "OSINT_PARSE_CPU_SECONDS", 10**6)
+        soft, hard = 10**5, 10**6 + 1
+    else:
+        if sys.platform != "linux":
+            pytest.skip("the child sets its address space limit only where /proc/self/statm measures what it holds, which is Linux")
+        rlimit = resource.RLIMIT_AS
+        base = osint._address_space()
+        monkeypatch.setattr(osint, "_address_space", lambda: base)
+        soft, hard = base + osint.OSINT_PARSE_AS_BYTES // 2, base + osint.OSINT_PARSE_AS_BYTES
+    before = resource.getrlimit(rlimit)
+    if before[1] != resource.RLIM_INFINITY:
+        if before[1] <= soft:
+            pytest.skip("this process's own hard limit is below the soft limit the test sets")
+        hard = min(hard, before[1])
+    real_fork = os.fork
+    forked: list[int] = []
+
+    def fork() -> int:
+        resource.setrlimit(rlimit, (soft, before[1]))
+        pid = -1
+        try:
+            pid = real_fork()
+        finally:
+            if os.getpid() == parent:
+                resource.setrlimit(rlimit, before)
+        if pid:
+            forked.append(pid)
+        return pid
+
+    def kept() -> None:
+        if resource.getrlimit(rlimit) != (soft, hard):
+            os._exit(20)
+
+    stand_in(monkeypatch, kept)
+    monkeypatch.setattr(os, "fork", fork)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+    assert len(forked) == 1
+    assert resource.getrlimit(rlimit) == before
+
+
+def test_the_collector_is_off_before_the_child_does_anything_else(signed, box, monkeypatch):
+    # A collection may run at any allocation, so the child turns the collector off before its first step: setting its
+    # signals and closing the descriptors it inherited already allocate. A child that finds the collector on at either
+    # exits, and the lookup would be refused in place of done.
+    allow_every_call(monkeypatch)
+    parent = os.getpid()
+
+    def collector_off(real):
+        def checked(*args, **kwargs):
+            if os.getpid() != parent and gc.isenabled():
+                os._exit(21)
+            return real(*args, **kwargs)
+
+        return checked
+
+    monkeypatch.setattr(signal, "signal", collector_off(signal.signal))
+    monkeypatch.setattr(os, "closerange", collector_off(os.closerange))
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+    assert gc.isenabled()
+
+
+def is_open(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
+def open_at_restore(monkeypatch) -> tuple[list[list[bool]], list[int]]:
+    """For each time this process sets its signal mask back (SIG_SETMASK), whether each end of the pipes made from
+    here on was still open at that moment; and the ends, read end first. A pending interrupt is delivered as the mask
+    is restored, so an end still open then is one the interrupt can leave open."""
+    parent = os.getpid()
+    pipes: list[int] = []
+    seen: list[list[bool]] = []
+    real_pipe, real_mask = os.pipe, signal.pthread_sigmask
+
+    def pipe() -> tuple[int, int]:
+        ends = real_pipe()
+        pipes.extend(ends)
+        return ends
+
+    def mask(how, signals):
+        if how == signal.SIG_SETMASK and os.getpid() == parent:
+            seen.append([is_open(fd) for fd in pipes])
+        return real_mask(how, signals)
+
+    monkeypatch.setattr(os, "pipe", pipe)
+    monkeypatch.setattr(signal, "pthread_sigmask", mask)
+    return seen, pipes
+
+
+def test_the_parent_closes_its_write_end_before_it_lets_the_interrupts_through(monkeypatch):
+    # An interrupt held back across the fork is delivered as the signal mask is restored, and an exception it raises
+    # there skips what comes after. The parent closes its copy of the write end first, so the pipe it waits on is one
+    # only the child can write, and an interrupt at that moment leaks no descriptor.
+    seen, pipes = open_at_restore(monkeypatch)
+    real_answer = osint._answer
+    waiting: list[bool] = []
+
+    def answer(fd: int, deadline: float):
+        waiting.append(is_open(pipes[1]))
+        return real_answer(fd, deadline)
+
+    monkeypatch.setattr(osint, "_answer", answer)
+    name, answered, subject, kind, selectors, under = BOUNDED_PARSES["crtsh"]
+    assert osint._bounded_facts(name, answered(), subject, kind, selectors, osint_parse.Redactor(KEY, "redact"), under)["facts"]
+    # The read end is open while the parent waits, and its write end closed from before the mask is restored.
+    assert seen == [[True, False]]
+    assert waiting == [False]
+
+
+def test_a_fork_that_fails_leaves_the_signal_mask_and_the_descriptors_as_they_were(monkeypatch):
+    # When the system cannot fork, the error reaches the caller as it is, the signals blocked for the fork are let
+    # through again, and both ends of the pipe are closed, before the mask is restored, so an interrupt delivered then
+    # leaks neither.
+    seen, pipes = open_at_restore(monkeypatch)
+
+    def no_fork() -> int:
+        raise BlockingIOError("no process can be made")
+
+    monkeypatch.setattr(os, "fork", no_fork)
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    name, answered, subject, kind, selectors, under = BOUNDED_PARSES["crtsh"]
+    with pytest.raises(BlockingIOError):
+        osint._bounded_facts(name, answered(), subject, kind, selectors, osint_parse.Redactor(KEY, "redact"), under)
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == before
+    assert len(pipes) == 2 and seen == [[False, False]]
+    assert not any(is_open(fd) for fd in pipes)
+
+
+def test_a_lower_hard_limit_the_child_inherits_is_kept(signed, box, monkeypatch):
+    # A hard limit below the bound can only be lowered, never raised, by a process that is not root: the child keeps
+    # it, and its soft limit with it, in place of asking for the bound and failing to set any limit. The lower limit
+    # is set in the child alone, as it returns from the fork, since this process could not raise it again.
+    allow_every_call(monkeypatch)
+    real_fork = os.fork
+    held = (5, 5)
+
+    def fork() -> int:
+        pid = real_fork()
+        if pid == 0:
+            resource.setrlimit(resource.RLIMIT_CPU, held)
+        return pid
+
+    def kept() -> None:
+        if resource.getrlimit(resource.RLIMIT_CPU) != held:
+            os._exit(22)
+
+    assert osint.OSINT_PARSE_CPU_SECONDS > held[1]
+    stand_in(monkeypatch, kept)
+    monkeypatch.setattr(os, "fork", fork)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+
+
+def test_the_bounded_child_takes_no_lock(signed, box, monkeypatch):
+    # A lock another thread held at the fork stays held in the child, where that thread does not exist, so a child that
+    # asked for it would wait for ever. Here another thread holds every lock at the top of a Knight module across the
+    # fork, and a stand-in exits if the child asks for a file lock; a child that took either kind would be refused, at
+    # the deadline or on its exit, in place of done.
+    allow_every_call(monkeypatch)
+    parent = os.getpid()
+    kinds = (type(threading.Lock()), type(threading.RLock()))
+    found = {
+        id(value): value
+        for module in list(sys.modules.values())
+        if getattr(module, "__name__", "").startswith("knight")
+        for value in list(getattr(module, "__dict__", {}).values())
+        if isinstance(value, kinds)
+    }
+    locks = list(found.values())
+    assert sys.modules["knight.eventlog"]._lock in locks
+
+    def no_lock_in_child(real):
+        def locked(*args, **kwargs):
+            if os.getpid() != parent:
+                os._exit(8)
+            return real(*args, **kwargs)
+
+        return locked
+
+    for which in ("flock", "lockf", "fcntl"):
+        monkeypatch.setattr(fcntl, which, no_lock_in_child(getattr(fcntl, which)))
+    taken, release = threading.Event(), threading.Event()
+    real_fork = os.fork
+    forked: list[int] = []
+
+    def hold() -> None:
+        for lock in locks:
+            lock.acquire()
+        taken.set()
+        release.wait()
+        for lock in reversed(locks):
+            lock.release()
+
+    def fork() -> int:
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        assert taken.wait(30)
+        pid = -1
+        try:
+            pid = real_fork()
+        finally:
+            if os.getpid() == parent:
+                release.set()
+                holder.join()
+        if pid:
+            forked.append(pid)
+        return pid
+
+    monkeypatch.setattr(os, "fork", fork)
+    monkeypatch.setattr(osint, "OSINT_PARSE_WALL_SECONDS", 20.0)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done" and result.facts == 3 and result.people == 2
+    assert len(forked) == 1
+
+
+def frame_answer(length: int, body: bytes) -> bytes | str:
+    """What _answer reads from a pipe that holds a header naming `length` and then `body`, its write end closed."""
+    read_end, write_end = os.pipe()
+    try:
+        os.write(write_end, length.to_bytes(osint.FRAME_HEADER, "big") + body)
+        os.close(write_end)
+        write_end = -1
+        return osint._answer(read_end, time.monotonic() + 60)
+    finally:
+        os.close(read_end)
+        if write_end >= 0:
+            os.close(write_end)
+
+
+def test_the_childs_answer_is_read_up_to_its_size_bound_and_refused_past_it(monkeypatch, outer_deadline):
+    # The parent reads at most OSINT_PARSE_ANSWER_BYTES of answer: a length past it is refused on the header, though
+    # the whole body is there to read.
+    monkeypatch.setattr(osint, "OSINT_PARSE_ANSWER_BYTES", 10)
+    assert frame_answer(10, b"0123456789") == b"0123456789"
+    assert frame_answer(11, b"0123456789a") == osint.ANSWER_PAST_CAP
+    assert frame_answer(2**63, b"0123456789") == osint.ANSWER_PAST_CAP
+    # A pipe that closes before the whole answer is no answer.
+    assert frame_answer(10, b"012345678") == osint.ANSWER_ENDED
+
+
+@pytest.mark.parametrize("written", [b"", b"\x00\x00\x00", (10).to_bytes(osint.FRAME_HEADER, "big") + b"01234"], ids=["nothing", "part of the header", "part of the answer"])
+def test_a_wait_that_finds_nothing_more_to_read_ends_at_the_deadline_with_no_answer(written, outer_deadline):
+    # The write end is still open, as it is while a child that blocks lives, so each wait for the pipe times out with
+    # nothing to read: the parent waits again until its deadline, then gives up with no answer, and never reads a
+    # pipe that holds nothing, which would block past the deadline.
+    read_end, write_end = os.pipe()
+    try:
+        os.write(write_end, written)
+        start = time.monotonic()
+        assert osint._answer(read_end, start + 0.2) == osint.ANSWER_DEADLINE
+        assert 0.2 <= time.monotonic() - start < 2
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+
+
+def test_the_answer_bound_holds_the_largest_answer_a_redactor_and_the_facts_allow():
+    # The parent reads the answer outside the bound, so the bound on its length is a few mebibytes (MiB), half of the
+    # most a reply may be, far below the address space the child may use, and still twice the most a full redactor
+    # writes: MAX_TOKENS tokens, each with every category of the most a redactor counts at the longest length. The
+    # largest answer measured was 1.2 megabytes.
+    assert osint.OSINT_PARSE_ANSWER_BYTES == 8 * 1024 * 1024
+    assert osint.OSINT_PARSE_ANSWER_BYTES <= parse.MAX_INPUT // 2 < osint.OSINT_PARSE_AS_BYTES
+    categories = [f"{n:02d}".ljust(osint_parse.MAX_CATEGORY, "c") for n in range(osint_parse.MAX_CATEGORIES)]
+    state = {
+        "counts": dict.fromkeys(categories, 1),
+        "withheld": 0,
+        "people": {f"person#{n:012x}": categories for n in range(osint_parse.MAX_TOKENS)},
+        "over_cap": {"tokens": 0, "categories": 0},
+    }
+    assert len(json.dumps({"parsed": {"facts": [], "counts": {}}, "redactor": state})) < osint.OSINT_PARSE_ANSWER_BYTES // 2
+
+
+def test_an_answer_past_the_size_bound_is_refused_infra_fatal(signed, box, monkeypatch):
+    allow_every_call(monkeypatch)
+    # The answer of a normal crt.sh reply is longer than this, so the bound alone refuses it.
+    monkeypatch.setattr(osint, "OSINT_PARSE_ANSWER_BYTES", 64)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert_refused_by_the_bound(go(box, call(), verified(signed)), "short_answer")
+
+
+def redactor_state(**changed) -> dict:
+    state = {
+        "counts": {"person name": 2, "email": 1},
+        "withheld": 1,
+        "people": {"person#0123456789ab": ["person name", "email"], "person#ba9876543210": ["person name"]},
+        "over_cap": {"tokens": 0, "categories": 0},
+    }
+    state.update(changed)
+    return {key: value for key, value in state.items() if value is not None}
+
+
+def parsed_answer(**changed) -> dict:
+    return {"parsed": {"facts": [], "counts": {}}, "redactor": redactor_state(**changed)}
+
+
+# Answers the parent refuses: the child writes none of them, so each is a fault in the child or a child that is not
+# Knight's own, and each is refused with the fixed words of PARSE_BOUND and the short_answer code before anything of
+# it reaches the redactor.
+MALFORMED_ANSWERS = {
+    "not JSON": b'{"parsed": ',
+    "nested past the interpreter's depth": b"[" * 200_000 + b"]" * 200_000,
+    "a list": [],
+    "text": "parsed",
+    "no shape the child writes": {"other": 1},
+    "a bound code the child never writes": {"bound": "cpu_or_time"},
+    "a bound code that is not text": {"bound": 1},
+    "a bound code beside a key of its own": {"bound": "memory", "extra": 1},
+    "parsed beside a key of its own": {**parsed_answer(), "extra": 1},
+    "parsed with no redactor": {"parsed": {"facts": [], "counts": {}}},
+    "parsed that is not a mapping, beside a redactor that is a number": {"parsed": [], "redactor": 5},
+    "a redactor that is a number": {"parsed": {"facts": [], "counts": {}}, "redactor": 5},
+    "a redactor that is empty": {"parsed": {"facts": [], "counts": {}}, "redactor": {}},
+    "a redactor without over_cap": parsed_answer(over_cap=None),
+    "a redactor with a key of its own": {"parsed": {"facts": [], "counts": {}}, "redactor": {**redactor_state(), "mode": "drop"}},
+    "counts that is a number": parsed_answer(counts=5),
+    "counts that is a list": parsed_answer(counts=[["person name", 2]]),
+    "a count below 0": parsed_answer(counts={"person name": -1, "email": 1}),
+    "a count that is true": parsed_answer(counts={"person name": True, "email": 1}),
+    "a count that is text": parsed_answer(counts={"person name": "2", "email": 1}),
+    "a count that is a fraction": parsed_answer(counts={"person name": 2.0, "email": 1}),
+    "more categories than a redactor keeps": parsed_answer(counts={f"c{n}": 1 for n in range(osint_parse.MAX_CATEGORIES + 2)}, people={}),
+    "a category past its length": parsed_answer(counts={"c" * (osint_parse.MAX_CATEGORY + 1): 1}, people={}),
+    "withheld below 0": parsed_answer(withheld=-1),
+    "withheld that is a fraction": parsed_answer(withheld=1.0),
+    "withheld that is false": parsed_answer(withheld=False),
+    "people that is a list": parsed_answer(people=[]),
+    "a token not in the form a redactor writes, given a number": parsed_answer(people={"t": 5}),
+    "a token not as the redactor writes one": parsed_answer(people={"person#0123456789AB": ["person name"]}),
+    "a token with categories that are a number": parsed_answer(people={"person#0123456789ab": 5}),
+    "a token with a category not counted": parsed_answer(people={"person#0123456789ab": ["phone"]}),
+    "a token with a category twice": parsed_answer(people={"person#0123456789ab": ["email", "email"]}),
+    "a token with a category that is a number": parsed_answer(people={"person#0123456789ab": [1]}),
+    "more tokens than a redactor keeps": parsed_answer(people={f"person#{n:012x}": ["email"] for n in range(osint_parse.MAX_TOKENS + 1)}),
+    "over_cap that is a number": parsed_answer(over_cap=0),
+    "over_cap without categories": parsed_answer(over_cap={"tokens": 0}),
+    "over_cap with a key of its own": parsed_answer(over_cap={"tokens": 0, "categories": 0, "names": 0}),
+    "over_cap below 0": parsed_answer(over_cap={"tokens": -1, "categories": 0}),
+    "a refusal with no field": {"refused": "the reply is not a list"},
+    "a refusal that is not text": {"refused": 5, "field": False},
+    "a refusal whose field is a number": {"refused": "the reply is not a list", "field": 1},
+    "a refusal beside a key of its own": {"refused": "the reply is not a list", "field": False, "extra": 1},
+    "not_plain that is false": {"not_plain": False},
+    "a fault beside a key of its own": {"fault": "ZeroDivisionError", "extra": 1},
+}
+
+
+@pytest.mark.parametrize("which", sorted(MALFORMED_ANSWERS))
+def test_a_malformed_answer_from_the_child_is_refused_and_leaves_the_redactor_alone(which):
+    answer = MALFORMED_ANSWERS[which]
+    frame = answer if type(answer) is bytes else json.dumps(answer).encode()
+    red = osint_parse.Redactor(KEY, "redact")
+    fresh = dict(vars(osint_parse.Redactor(KEY, "redact")))
+    with pytest.raises(osint.ParseBoundError) as raised:
+        osint._answered(frame, "crtsh_json_v1", red)
+    assert str(raised.value) == osint.PARSE_BOUND and raised.value.code == "short_answer"
+    assert vars(red) == fresh
+
+
+@pytest.mark.parametrize("code", ["memory", "unset"])
+def test_a_bound_code_from_the_child_is_refused_with_that_code(code):
+    # The child names the bound that stopped it where only it can know: the parse ran out of memory, or a limit could
+    # not be set. The parent refuses either with the fixed words of PARSE_BOUND and the child's code, and leaves the
+    # redactor alone.
+    red = osint_parse.Redactor(KEY, "redact")
+    fresh = dict(vars(osint_parse.Redactor(KEY, "redact")))
+    with pytest.raises(osint.ParseBoundError) as raised:
+        osint._answered(json.dumps({"bound": code}).encode(), "crtsh_json_v1", red)
+    assert str(raised.value) == osint.PARSE_BOUND and raised.value.code == code
+    assert vars(red) == fresh
+
+
+@pytest.mark.parametrize("field", [False, True], ids=["ParseError", "FieldError"])
+def test_a_refusal_from_the_child_is_capped_and_cleaned_before_it_is_raised(field):
+    # The parser's refusal is the one text the child hands back that the parent repeats, into the lookup's reasons. It
+    # is held to parse.MAX_FIELD characters and cleaned of control and direction characters, as every other value in
+    # the answer is held to a shape, whatever the child wrote.
+    refused = "\x1b[31m‮the reply is\x00 not a list " + "x" * (4 * parse.MAX_FIELD)
+    frame = json.dumps({"refused": refused, "field": field}).encode()
+    with pytest.raises(parse.ParseError) as raised:
+        osint._answered(frame, "crtsh_json_v1", osint_parse.Redactor(KEY, "redact"))
+    said = str(raised.value)
+    assert type(raised.value) is (parsers.FieldError if field else parse.ParseError)
+    assert said.startswith("[31mthe reply is not a list xxx")
+    assert len(said) <= parse.MAX_FIELD and not parse.CONTROL.search(said)
+
+
+@pytest.mark.parametrize("parsed", [[], "facts", 5, None], ids=["a list", "text", "a number", "null"])
+def test_a_result_that_is_not_a_mapping_is_refused_as_check_facts_refuses_it(parsed):
+    # A parser that returned something other than a mapping of facts and counts is a fault in Knight, as before the
+    # bound, where check_facts refused it: a FieldError with check_facts's own words, and the redactor left alone.
+    red = osint_parse.Redactor(KEY, "redact")
+    fresh = dict(vars(osint_parse.Redactor(KEY, "redact")))
+    frame = json.dumps({"parsed": parsed, "redactor": redactor_state()}).encode()
+    with pytest.raises(parsers.FieldError) as raised:
+        osint._answered(frame, "crtsh_json_v1", red)
+    assert str(raised.value) == "crtsh_json_v1 did not return exactly facts and counts"
+    with pytest.raises(parsers.FieldError) as checked:
+        parsers.check_facts("crtsh_json_v1", parsed)
+    assert str(raised.value) == str(checked.value)
+    assert vars(red) == fresh
+
+
+def test_a_parser_that_returns_a_list_is_refused_facts_refused_infra_fatal(signed, box, monkeypatch):
+    allow_every_call(monkeypatch)
+    real = parsers.REGISTRY["crtsh_json_v1"]
+    monkeypatch.setitem(parsers.REGISTRY, "crtsh_json_v1", dataclasses.replace(real, function=lambda *args, **kwargs: []))
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "failed" and result.failure_class == failure.INFRA_FATAL
+    assert result.reasons == [osint.FACTS_REFUSED]
+    assert result.record is None and result.facts == 0 and entries(osint.FACTS) == []
+
+
+def test_the_child_checks_the_facts_against_the_declaration_before_it_answers(signed, box, monkeypatch):
+    # A parser fault that returns a very large result would move the cost the bound contains into the parent, which
+    # reads the answer outside it. So the child runs check_facts before it answers, and hands back only its refusal.
+    allow_every_call(monkeypatch)
+    real = parsers.REGISTRY["crtsh_json_v1"]
+    over = parsers.MAX_FACTS + 1
+    many = {"facts": [{"kind": "name"}] * over, "counts": {}}
+    monkeypatch.setitem(parsers.REGISTRY, "crtsh_json_v1", dataclasses.replace(real, function=lambda *args, **kwargs: many))
+    frames: list[object] = []
+    real_answered = osint._answered
+
+    def answered(frame: bytes, name: str, red: osint_parse.Redactor) -> dict:
+        frames.append(json.loads(frame))
+        return real_answered(frame, name, red)
+
+    monkeypatch.setattr(osint, "_answered", answered)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "failed" and result.failure_class == failure.INFRA_FATAL
+    assert result.reasons == [osint.FACTS_REFUSED] and result.reason_code is None
+    assert result.record is None and entries(osint.FACTS) == []
+    assert frames == [{"refused": f"crtsh_json_v1 returned {over} facts, more than the cap of {parsers.MAX_FACTS}", "field": True}]
+
+
+def test_the_parent_still_checks_the_facts_it_read_from_the_child(signed, box, monkeypatch):
+    # The parent's own check_facts stays as the second net: an answer whose facts break the declaration, which the
+    # child would have refused, is refused facts_refused all the same.
+    allow_every_call(monkeypatch)
+    monkeypatch.setattr(osint, "_child_parse", lambda *args: {"parsed": {"facts": [{"kind": "bogus"}], "counts": {}}, "redactor": redactor_state()})
+    forked = forks_seen(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert len(forked) == 1
+    assert result.status == "failed" and result.failure_class == failure.INFRA_FATAL
+    assert result.reasons == [osint.FACTS_REFUSED]
+    assert result.record is None and entries(osint.FACTS) == []
+
+
+class Text(str):
+    """Text of a type of its own, which JSON writes as plain text."""
+
+
+class Number(int):
+    """A whole number of a type of its own, which JSON writes as a plain number."""
+
+
+# Results holding a value that is not plain JSON. JSON writes some of them without a word, as another value (a number
+# key as text, a tuple as a list, a subclass as its base), and refuses others; either way only the child's own check
+# can name them, and it does before the answer is written.
+NOT_PLAIN_RESULTS = {
+    "a key that is a number": {"facts": [{1: "example.com"}], "counts": {}},
+    "a key that is None": {"facts": [], "counts": {None: 1}},
+    "a key that is text of a type of its own": {"facts": [{Text("kind"): "name"}], "counts": {}},
+    "a value that is a tuple": {"facts": [{"kind": ("name",)}], "counts": {}},
+    "a value that is a set": {"facts": [], "counts": {"names": {1}}},
+    "a list item that is a tuple": {"facts": [("name", "example.com")], "counts": {}},
+    "a list item that is bytes": {"facts": [b"name"], "counts": {}},
+    "a value that is a number of a type of its own": {"facts": [], "counts": {"names": Number(1)}},
+    "a value that is text of a type of its own": {"facts": [{"kind": Text("name")}], "counts": {}},
+    "a result that is text of a type of its own": Text("facts"),
+}
+
+
+@pytest.mark.parametrize("which", sorted(NOT_PLAIN_RESULTS))
+def test_a_result_that_is_not_plain_json_is_refused_as_a_field_error_and_never_as_the_bound(monkeypatch, which):
+    # The parser's result crosses the pipe as JSON, which would change such a value or refuse it. The child refuses it
+    # first, and the parent raises the FieldError of a value that is not plain JSON, a fault in Knight as check_facts
+    # would find it, never the bound's refusal and never a result JSON changed on the way.
+    real = parsers.REGISTRY["crtsh_json_v1"]
+    result = NOT_PLAIN_RESULTS[which]
+    monkeypatch.setitem(parsers.REGISTRY, "crtsh_json_v1", dataclasses.replace(real, function=lambda *args, **kwargs: result))
+    forked = forks_seen(monkeypatch)
+    name, answered, subject, kind, selectors, under = BOUNDED_PARSES["crtsh"]
+    red = osint_parse.Redactor(KEY, "redact")
+    fresh = dict(vars(osint_parse.Redactor(KEY, "redact")))
+    with pytest.raises(parsers.FieldError) as raised:
+        osint._bounded_facts(name, answered(), subject, kind, selectors, red, under)
+    assert str(raised.value) == "crtsh_json_v1 returned a value that is not plain JSON"
+    assert len(forked) == 1 and vars(red) == fresh
+
+
+def test_the_largest_redactor_state_the_child_can_hand_back_is_read():
+    # Each cap at its edge: every category a redactor keeps and OTHER, a category at its longest, every token, each
+    # with every category; and the types are a Redactor's own, a Counter and sets.
+    categories = [f"c{n}" for n in range(osint_parse.MAX_CATEGORIES - 1)] + ["c" * osint_parse.MAX_CATEGORY, osint_parse.OTHER]
+    assert len(set(categories)) == osint_parse.MAX_CATEGORIES + 1
+    people = {f"person#{n:012x}": categories for n in range(osint_parse.MAX_TOKENS)}
+    answer = parsed_answer(counts=dict.fromkeys(categories, 0), withheld=0, people=people, over_cap={"tokens": 3, "categories": 4})
+    answer["parsed"] = {"facts": [{"kind": "name"}], "counts": {"names": 1}}
+    red = osint_parse.Redactor(KEY, "redact")
+    assert osint._answered(json.dumps(answer).encode(), "crtsh_json_v1", red) == answer["parsed"]
+    assert type(red.counts) is collections.Counter and red.counts == dict.fromkeys(categories, 0)
+    assert red.withheld == 0 and red.over_cap == {"tokens": 3, "categories": 4}
+    assert red.people == {token: set(categories) for token in people}
+
+
+@pytest.mark.parametrize(("fault", "named"), [("ZeroDivisionError", "ZeroDivisionError"), ("planted reply text", "an exception"), (5, "an exception"), ("E" * 65, "an exception")])
+def test_a_fault_answer_names_only_an_exception_type(fault, named):
+    red = osint_parse.Redactor(KEY, "redact")
+    with pytest.raises(osint.ParseFault) as raised:
+        osint._answered(json.dumps({"fault": fault}).encode(), "crtsh_json_v1", red)
+    assert str(raised.value) == f"the osint parser crtsh_json_v1 raised {named} in its bounded child"
+
+
+def test_a_child_that_hands_back_a_malformed_redactor_is_refused_infra_fatal(signed, box, monkeypatch):
+    # The parent reads the answer as the child writes it, whatever wrote it: one whose counts are not a mapping is
+    # refused with fixed words, infra_fatal and uncounted, and never surfaces as the TypeError of reading it.
+    allow_every_call(monkeypatch)
+    monkeypatch.setattr(osint, "_child_parse", lambda *args: parsed_answer(counts=5))
+    forked = forks_seen(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert_refused_by_the_bound(go(box, call(), verified(signed)), "short_answer")
+    assert len(forked) == 1
+
+
+def test_the_osint_facts_entry_carries_the_parse_time_in_milliseconds(signed, box, monkeypatch):
+    # The query entries are written before the parse, so the time of the parse goes in the facts entry written after
+    # it, as a whole number of milliseconds. The monotonic clock stands still but for the 1.234 seconds the bounded
+    # parse moves it on, so the entry's figure is known exactly and no real time is measured.
+    allow_every_call(monkeypatch)
+    clock = [1000.0]
+    real = osint._bounded_facts
+
+    def parse_takes_its_time(*args, **kwargs):
+        clock[0] += 1.234
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(osint, "_bounded_facts", parse_takes_its_time)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done" and result.facts == 3
+    (entry,) = entries(osint.FACTS)
+    assert type(entry["parse_ms"]) is int and entry["parse_ms"] == 1234
+    assert all("parse_ms" not in q for q in entries(osint.QUERY))
 
 
 @needs_opa
@@ -4352,7 +5774,7 @@ def test_crtsh_rdap_and_mail_posture_entries_keep_their_shape(signed, box, broke
     # fails here as well as a broker key does.
     start_keys = ("address", "call_id", "daemon", "deadline", "lane", "plan", "run_id", "tool")
     query_keys = ("call_id", "daemon", "destination", "destination_address", "http_status", "question", "reasons", "request_bytes", "response_bytes", "response_sha256", "run_id", "sent", "source", "start_entry", "started", "status", "subject", "subject_kind")
-    facts_keys = ("candidates", "evidence_sha256", "facts", "people", "record", "record_sha256", "run_id", "source", "subject", "subject_kind")
+    facts_keys = ("candidates", "evidence_sha256", "facts", "parse_ms", "people", "record", "record_sha256", "run_id", "source", "subject", "subject_kind")
     sources = ("crtsh", "rdap", "mail_posture")
     assert {(s["tool"], tuple(sorted(s))) for s in starts} == {(tool, start_keys) for tool in sources}
     assert {(q["source"], q["status"], tuple(sorted(q))) for q in queries} == {(source, "done", query_keys) for source in sources}

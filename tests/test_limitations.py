@@ -1504,6 +1504,19 @@ def test_a_known_gaps_row_says_the_pinned_trust_files_must_be_regular_files() ->
     assert "O_NOFOLLOW guards the last name only: a linked parent folder is still followed" in doc
 
 
+def test_a_known_gaps_row_says_the_osint_parse_sets_no_address_space_limit_on_macos() -> None:
+    """The bound on the open source intelligence (OSINT) parse: where /proc/self/statm cannot be read,
+    as on macOS, the bounded child sets no address space limit (osint.OSINT_PARSE_AS_BYTES says so), and a Known gaps
+    row says it too."""
+    gap, effect, closed = _row_with(_gap_rows(), "sets no address space limit")
+    assert "macOS" in gap and "OSINT" in gap
+    for phrase in ("forked child", "`/proc/self/statm`", "`OSINT_PARSE_AS_BYTES`", "CPU limit", "deadline", "own timer", "only on Linux"):
+        assert phrase in effect, phrase
+    assert closed.startswith("Not yet scheduled")
+    source = (ROOT / "src" / "knight" / "osint.py").read_text()
+    assert "where that cannot be read, as on macOS, which has none, the child sets\n# no address space limit" in source
+
+
 def test_known_gaps_names_the_observability_limits() -> None:
     """The knightd section says what the in-flight record and the dead man's switch do, and a
     Known gaps row says each thing the pull request leaves open. Nothing names a receiver service or claims an alert
