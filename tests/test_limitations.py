@@ -2660,7 +2660,9 @@ def test_known_gaps_names_the_locked_policy_limits_and_the_docs_say_locked_tests
     assert (ROOT / "scripts" / "locked_policy.py").is_file()
     pairs, findings = locked.read_pairs((ROOT / locked.LOCKED).read_text(encoding="utf-8"))
     assert findings == [] and pairs
-    _locked_row("never the helpers and fixtures the test reads", f"pairs {len(pairs)} locked tests",
+    tests_locked = len({pair.test for pair in pairs})
+    _locked_row("never the helpers and fixtures the test reads",
+                f"holds {len(pairs)} pairs that lock {tests_locked} tests",
                 "`policy/locked.txt`", "`scripts/locked_policy.py --since refs/remotes/origin/main`", "`secrets` job",
                 f"Every refusal the {len(pairs)} pairs leave out is unlocked", "owner setting", "off today")
     for lead in LOCKED_ROWS:
