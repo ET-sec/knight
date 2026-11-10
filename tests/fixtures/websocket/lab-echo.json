@@ -1,0 +1,21 @@
+{
+  "channels": [
+    {"id": 1, "url": "ws://juice-shop.lab.test:3000/socket.io/?EIO=4&transport=websocket&sid=KNIGHTCANARYQUERY"},
+    {"id": 2, "url": "wss://echo.lab.test/echo?token=KNIGHTCANARYTOKEN#KNIGHTCANARYFRAGMENT"}
+  ],
+  "messages": [
+    {"id": 1, "channel": 1, "opcode": 1, "outgoing": false, "time_ms": 1762682400000, "readableOpcode": "Text", "payload_b64": "MHsic2lkIjoiS05JR0hUQ0FOQVJZU0lEMDAwMSIsInVwZ3JhZGVzIjpbXSwicGluZ0ludGVydmFsIjoyNTAwMCwicGluZ1RpbWVvdXQiOjIwMDAwfQ=="},
+    {"id": 2, "channel": 1, "opcode": 1, "outgoing": true, "time_ms": 1762682400012.6, "readableOpcode": "Text", "payload_b64": "NDA="},
+    {"id": 3, "channel": 1, "opcode": 1, "outgoing": false, "time_ms": 1762682400019, "readableOpcode": "Text", "payload_b64": "NDB7InNpZCI6IktOSUdIVENBTkFSWVNJRDAwMDIifQ=="},
+    {"id": 4, "channel": 1, "opcode": 1, "outgoing": false, "time_ms": 1762682401250, "readableOpcode": "Text", "payload_b64": "NDJbIm5vdGlmaWNhdGlvbiIsImNhZsOpIEtOSUdIVENBTkFSWVBBWUxPQUQiXQ=="},
+    {"id": 1, "channel": 2, "opcode": 2, "outgoing": true, "time_ms": 1762682402000, "readableOpcode": "Binary", "payload_b64": "AAEC//5LTklHSFRDQU5BUllCSU5BUlk="},
+    {"id": 2, "channel": 2, "opcode": 2, "outgoing": false, "readableOpcode": "Binary", "payload_b64": "AAEC//5LTklHSFRDQU5BUllCSU5BUlk="},
+    {"id": 3, "channel": 2, "opcode": 9, "outgoing": true, "time_ms": -1, "readableOpcode": "Ping", "payload_b64": "aGI="},
+    {"id": 4, "channel": 2, "opcode": 10, "outgoing": false, "time_ms": 1762682402100, "readableOpcode": "Pong", "payload_b64": "aGI="},
+    {"id": 5, "channel": 2, "opcode": 8, "outgoing": true, "time_ms": 1762682402200, "readableOpcode": "Close", "payload_b64": "A+hieWU="}
+  ],
+  "alerts": [
+    {"plugin_id": "110005", "alert": "Private IP Disclosure via WebSocket", "risk": "1", "confidence": "2", "channel": 1, "message_id": 3, "evidence": "192.0.2.10"},
+    {"plugin_id": 110002, "alert": "Information Disclosure - Debug Error Messages via WebSocket", "risk": 0, "confidence": 1, "channel": 2, "message_id": null}
+  ]
+}

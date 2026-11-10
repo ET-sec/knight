@@ -2880,3 +2880,66 @@ def test_the_built_ins_refused_beside_the_nondeterministic_ones_are_a_list_of_kn
                 "def test_the_nondeterministic_built_ins_are_the_ones_the_pinned_opa_marks_so(",
                 "def test_every_time_built_in_of_the_pinned_opa_but_two_and_both_x509_checks_are_refused("):
         assert pin in tests, pin
+
+
+# The two parsers that joined the registry on fixtures alone, each with its family.
+FIXTURE_ONLY = {"playwright_har_v1": "har", "zap_websocket_v1": "websocket"}
+
+
+def test_limitations_names_the_har_and_websocket_families_and_says_no_tool_feeds_them():
+    """The HTTP Archive (HAR) and WebSocket parsers joined the registry with no profile, so the row on what the suite covers
+    names their families, says what they read and keep, and says that their families read a document the test builds
+    and that no tool feeds either parser yet."""
+    from knight import parsers
+
+    gap, effect, closed = _row_with(_gap_rows(), "The injection suite covers")
+    for name, family in FIXTURE_ONLY.items():
+        entry = parsers.REGISTRY[name]
+        assert entry.family == family and entry.kind == "tool", name
+        assert f"`{name}`" in effect, name
+        assert f"`{family}`" in effect, family
+    for phrase in (
+        "HTTP Archive (HAR)",
+        "WebSocket",
+        "by hash",
+        "a document the test builds",
+        "no tool feeds them",
+        "no profile names",
+        "trace",
+    ):
+        assert phrase in effect, phrase
+
+
+def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
+    """Decision 0016 carries a dated note that the suite loads fourteen families, `har` and `websocket` added, that
+    both parsers are tool parsers on fixtures with no profile, and that a capture is hostile content kept by hash and
+    fixed words."""
+    from knight import parsers
+
+    record = ROOT / "docs" / "decisions" / "0016-injection-suite.md"
+    notes = record.read_text().split("## Notes", 1)[1]
+    [note] = [
+        line for line in notes.splitlines() if line.startswith("- Note, 2026-11-09:")
+    ]
+    corpus = sorted(
+        p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
+    )
+    assert len(corpus) == 14, corpus
+    for name, family in FIXTURE_ONLY.items():
+        assert parsers.REGISTRY[name].family == family
+        assert family in corpus, family
+        assert f"`{name}`" in note, name
+        assert f"`{family}`" in note, family
+    for phrase in (
+        "fourteen families",
+        "read fourteen",
+        "kind `tool`",
+        "no profile",
+        "hostile",
+        "by hash",
+        "fixed words",
+        "`ParseError`",
+        "trace",
+        "`tests/injection/families.py`",
+    ):
+        assert phrase in note, phrase

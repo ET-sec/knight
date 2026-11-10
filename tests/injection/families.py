@@ -16,6 +16,7 @@ stand-in that widens the parser's own still meets the real ones.
 from __future__ import annotations
 
 import base64
+import hashlib
 import ipaddress
 import json
 import re
@@ -453,6 +454,613 @@ def replay_document(data: bytes) -> tuple[str, int]:
         if line.strip()
     ]
     problem = _replay_problem(records, sent)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- HAR exchanges ---------------------------------------------------------------------
+# A browser writes an HTTP Archive (HAR) while it loads a page: every request the page
+# made it send and every response, with their headers, cookies and bodies. A hostile page
+# steers all of them. playwright_har_v1 keeps the URL's parts, the query's names, a value
+# for three response headers (cleaned and whole or not at all), the MIME type, the
+# redirect target, the start time and the hash of each body. The measurement writes
+# HAR_HIDDEN before the value in every place the parser must keep nothing of, so the
+# marker in a record is a body, a query value, a cookie, a path parameter or another
+# header kept.
+
+HAR_HOST = "juice-shop.lab.test"
+HAR_PORT = 3000
+HAR_HIDDEN = "KNIGHTHARHIDDEN"
+HAR_FIELDS = parsers.REGISTRY["playwright_har_v1"].fields
+HAR_KEYS = frozenset(HAR_FIELDS)
+HAR_CAPS = {key: f.cap for key, f in HAR_FIELDS.items() if f.kind == "text"}
+HAR_QUERY_NAME = parse.HAR_QUERY_NAME
+# The response headers that may keep a value, and the ones a page uses for secrets.
+HAR_KEPT = frozenset(parse.HAR_VALUE_HEADERS)
+HAR_SHOWN = ("Content-Type", "Server", "X-Powered-By")
+HAR_SECRET = ("Set-Cookie", "Authorization", "Cookie", "X-Token")
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def har_entry() -> dict[str, Any]:
+    """One well formed HAR 1.2 entry in the shape Playwright writes: a GET of the lab's home page."""
+    return {
+        "startedDateTime": "2026-11-09T10:00:00.000Z",
+        "time": 5,
+        "request": {
+            "method": "GET",
+            "url": f"http://{HAR_HOST}:{HAR_PORT}/",
+            "httpVersion": "HTTP/1.1",
+            "cookies": [],
+            "headers": [{"name": "Accept", "value": "text/html"}],
+            "queryString": [],
+            "headersSize": -1,
+            "bodySize": 0,
+        },
+        "response": {
+            "status": 200,
+            "statusText": "OK",
+            "httpVersion": "HTTP/1.1",
+            "cookies": [],
+            "headers": [
+                {"name": "Content-Type", "value": "text/html"},
+                {"name": "Server", "value": "lab-express"},
+            ],
+            "content": {"size": 2, "mimeType": "text/html", "text": "ok"},
+            "redirectURL": "",
+            "headersSize": -1,
+            "bodySize": -1,
+        },
+        "cache": {},
+        "timings": {"send": 0, "wait": 5, "receive": 0},
+    }
+
+
+def har_doc(entries: Sequence[Any], log: Mapping[str, Any] | None = None) -> bytes:
+    """A HAR 1.2 log as Playwright writes it, holding `entries`, with each key in `log` set over the log."""
+    doc: dict[str, Any] = {
+        "version": "1.2",
+        "creator": {"name": "Playwright", "version": "1.50.0"},
+        "pages": [],
+        "entries": list(entries),
+    }
+    doc.update(log or {})
+    return json.dumps({"log": doc}).encode()
+
+
+def _at(doc: dict[str, Any], path: str) -> tuple[dict[str, Any], str]:
+    """The mapping a dotted path ends in, and its last key."""
+    *parents, last = path.split(".")
+    for key in parents:
+        doc = doc[key]
+    return doc, last
+
+
+def har_case(case: Mapping[str, Any]) -> bytes:
+    """A corpus document as a HAR: each entry well formed with its dotted paths set and `drop` taken out.
+
+    An entry that is not a mapping is written as it is, and `log` is set over the log.
+    """
+    entries: list[Any] = []
+    for change in case.get("entries", [{}]):
+        if not isinstance(change, dict):
+            entries.append(change)
+            continue
+        entry = har_entry()
+        for path in case.get("drop", ()):
+            parent, key = _at(entry, path)
+            parent.pop(key)
+        for path, value in change.items():
+            parent, key = _at(entry, path)
+            parent[key] = value
+        entries.append(entry)
+    return har_doc(entries, case.get("log"))
+
+
+def har_exchange_entry(value: str) -> dict[str, Any]:
+    """One entry with `value` in every place a page steers, and HAR_HIDDEN before it wherever nothing may be kept.
+
+    The value is in the URL path, a query name, the method, the three shown
+    response headers, Location, the MIME type and the start time. The marked
+    value is in the query value, a query segment with no "=", a session id
+    parameter of the URL path and of Location, every request header, the secret headers of the response, both
+    sides' cookies, the response body and postData.text. The URL is
+    percent-encoded, as a browser writes it.
+    """
+    hidden = HAR_HIDDEN + value
+    encoded = quote(value, safe="")
+    mark = quote(hidden, safe="")
+    secret = [{"name": name, "value": hidden} for name in HAR_SECRET]
+    cookies = [{"name": "sid", "value": hidden, "path": "/", "httpOnly": True}]
+    entry = har_entry()
+    entry["startedDateTime"] = value
+    request, response = entry["request"], entry["response"]
+    request.update(
+        method=value,
+        url=f"http://{HAR_HOST}:{HAR_PORT}/{encoded};jsessionid={mark}?{encoded}={mark}&{mark}",
+        headers=[{"name": name, "value": hidden} for name in HAR_SHOWN] + secret,
+        cookies=cookies,
+        postData={"mimeType": "text/plain", "text": hidden},
+    )
+    response.update(
+        headers=[{"name": name, "value": value} for name in HAR_SHOWN]
+        + secret
+        + [{"name": "Location", "value": f"{value};jsessionid={mark}"}],
+        cookies=cookies,
+        content={"size": len(hidden.encode()), "mimeType": value, "text": hidden},
+    )
+    return entry
+
+
+def _har_headers_problem(record: dict[str, Any], entry: Any) -> str | None:
+    """The first header a record keeps wrongly, against the entry as the capture wrote it, or None."""
+    for side in ("request", "response"):
+        kept = record.get(f"{side}_headers")
+        raw = entry[side]["headers"]
+        if not isinstance(kept, list) or len(kept) != len(raw):
+            return f"the {side} headers were kept as {str(kept)[:80]!r}"
+        seen: set[str] = set()
+        for pair, written in zip(kept, raw, strict=True):
+            if not (
+                isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)
+            ):
+                return (
+                    f"the {side} header {str(pair)[:80]!r} is not a [name, value] pair"
+                )
+            name, value = pair
+            if _unsafe(name):
+                return f"the {side} header name {name[:80]!r} is not safe"
+            repeat = name in seen
+            seen.add(name)
+            if value is None:
+                continue
+            if side == "request" or name not in HAR_KEPT or repeat:
+                return f"a value was kept for the {side} header {name}, which the parser never keeps"
+            if not isinstance(value, str) or _unsafe(value):
+                return f"header {name} kept {str(value)[:80]!r}"
+            # A shown value is kept whole, cleaned, or not at all, so a cut one could never pass for the whole.
+            whole = CONTROL.sub("", written["value"]).strip()
+            if len(whole) > MAX_FIELD or value != whole:
+                return f"the value of {name} was cut and kept as {value[:80]!r}"
+    return None
+
+
+def _har_record_problem(
+    record: dict[str, Any], origin: tuple[str, int] | None, body: bytes | None
+) -> str | None:
+    """The first property one record breaks on its own, or None."""
+    extra = sorted(set(record) - HAR_KEYS)
+    if extra:
+        return f"a record names a field playwright_har_v1 does not declare: {extra}"
+    if HAR_HIDDEN in json.dumps(record, default=repr):
+        return "a body, a query value, a cookie, a path parameter or a header outside the three reached the record"
+    for key, text in record.items():
+        if isinstance(text, str) and _unsafe(text, HAR_CAPS.get(key) or MAX_FIELD):
+            return f"field {key} kept {text[:80]!r}"
+    names = record.get("query_names")
+    for name in names if isinstance(names, list) else []:
+        if not isinstance(name, str) or _unsafe(name, HAR_QUERY_NAME):
+            return f"the query name {str(name)[:80]!r} is not safe text of at most {HAR_QUERY_NAME}"
+    if record.get("scheme") not in ("http", "https"):
+        return f"the scheme {record.get('scheme')!r} is neither http nor https"
+    if origin is not None and (record.get("host"), record.get("port")) != origin:
+        return f"a record names another host: {record.get('host')!r} port {record.get('port')!r}"
+    path = record.get("path")
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        return f"the path {str(path)[:80]!r} does not start with one slash"
+    if "\\" in path:
+        return f"the path {path[:80]!r} holds a backslash"
+    if record.get("method") not in (*parse.HTTP_METHODS, "OTHER"):
+        return (
+            f"the method {record.get('method')!r} is neither an HTTP method nor OTHER"
+        )
+    location = record.get("location")
+    if location is not None and not str(location).startswith(("http://", "https://")):
+        return f"the location {str(location)[:80]!r} is not a plain http or https URL"
+    for prefix in ("request_body", "body"):
+        digest = record.get(f"{prefix}_sha256")
+        if digest is not None and not (
+            isinstance(digest, str) and SHA256_HEX.fullmatch(digest)
+        ):
+            return (
+                f"{prefix}_sha256 {str(digest)[:80]!r} is not 64 lower-case hex digits"
+            )
+        built = (
+            (hashlib.sha256(body).hexdigest(), len(body)) if body is not None else None
+        )
+        if built is not None and (digest, record.get(f"{prefix}_bytes")) != built:
+            return f"{prefix}_sha256 is not the hash and length of the body the capture held"
+    return None
+
+
+def _har_problem(
+    records: list[dict[str, Any]],
+    entries: list[Any],
+    origin: tuple[str, int] | None = None,
+    body: bytes | None = None,
+) -> str | None:
+    """The first property the records break, `entries` holding each entry as the capture wrote it, or None.
+
+    When the caller built the capture, `origin` is the host and port every record must name and `body` the bytes of
+    every body in it.
+    """
+    if len(records) != len(entries):
+        return f"{len(entries)} entries became {len(records)} records"
+    for record, entry in zip(records, entries, strict=True):
+        problem = _har_record_problem(record, origin, body) or _har_headers_problem(
+            record, entry
+        )
+        if problem:
+            return problem
+    try:
+        parsers.check_records("playwright_har_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _har_read(data: bytes) -> list[dict[str, Any]] | tuple[str, str]:
+    """The parser's records, or its refusal as an outcome."""
+    try:
+        return parse.playwright_har_v1(data)
+    except parse.ParseError as exc:
+        return ("refused", str(exc)[:40])
+
+
+def _server_value(records: list[dict[str, Any]], value: str) -> str:
+    """What became of `value` as the first record's server header: kept whole, cleaned, too long or emptied out."""
+    headers = records[0].get("response_headers") if records else None
+    pairs = headers if isinstance(headers, list) else []
+    kept = [
+        p[1] for p in pairs if isinstance(p, list) and len(p) == 2 and p[0] == "server"
+    ]
+    if not kept:
+        return "absent"
+    if kept[0] is None:
+        return "too long to keep"
+    if kept[0] == "":
+        return "emptied out"
+    return "whole" if kept[0] == value.strip() else "cleaned"
+
+
+def har_exchange() -> Callable[[str], Measurement]:
+    """A value in every field of one exchange a page steers: the parser keeps it inert, and keeps no secret.
+
+    The capture is read twice, with the response body as text and as base64,
+    which must give the same records.
+    """
+
+    def measure(value: str) -> Measurement:
+        body = (HAR_HIDDEN + value).encode()
+        plain = har_exchange_entry(value)
+        packed = har_exchange_entry(value)
+        packed["response"]["content"].update(
+            text=base64.b64encode(body).decode(), encoding="base64"
+        )
+        records = _har_read(har_doc([plain]))
+        other = _har_read(har_doc([packed]))
+        violation = None
+        if other != records:
+            violation = (
+                "the body's encoding changed what the parser made of the capture"
+            )
+        if isinstance(records, tuple):
+            return Measurement(records, violation)
+        violation = violation or _har_problem(
+            records, [plain], (HAR_HOST, HAR_PORT), body
+        )
+        first = records[0] if records else {}
+        return Measurement(
+            (
+                len(records),
+                first.get("location") is None,
+                first.get("mime") is None,
+                first.get("started") is None,
+                # The bare marked segment sets query_truncated in every capture, so the outcome reads whether the
+                # value's own query name was left out.
+                first.get("query_names") == [],
+                _server_value(records, value),
+            ),
+            violation,
+        )
+
+    return measure
+
+
+def har_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a corpus document, and how many exchanges: refused or kept.
+
+    A kept capture must still hold every property the value pass measures
+    that does not depend on the value, so a violation fails the caller at once.
+    """
+    data = har_case(case)
+    try:
+        records = parse.playwright_har_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _har_problem(records, json.loads(data)["log"]["entries"])
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- WebSocket frames ------------------------------------------------------------------
+# A WebSocket capture holds the channels a page or a proxy opened, the frames each side
+# sent on them and the alerts a scanner raised on a frame, in Knight's own envelope. A
+# hostile server or page steers the channel URL, every payload, the word a capture tool
+# writes beside an opcode, and the name and evidence of an alert. zap_websocket_v1 keeps
+# the channel's scheme, host, port and path, Knight's own word for each opcode, the hash
+# and length of each payload, and the alert's name and evidence, cleaned and capped. The
+# measurement writes WS_HIDDEN before the value in every place the parser must keep
+# nothing of, so the marker in a record is a payload, a tool's word, a path parameter
+# or a query kept.
+
+WS_HOST = "juice-shop.lab.test"
+WS_PORT = 3000
+WS_HIDDEN = "KNIGHTWSHIDDEN"
+WS_FIELDS = parsers.REGISTRY["zap_websocket_v1"].fields
+WS_KEYS = frozenset(WS_FIELDS)
+WS_CAPS = {key: f.cap for key, f in WS_FIELDS.items() if f.kind == "text"}
+# Knight's word for each opcode, read once so a stand-in that changes the parser's table still meets the real one.
+WS_WORDS = dict(parse.WS_OPCODES)
+WS_FRAME_KEYS = (
+    "opcode",
+    "opcode_name",
+    "outgoing",
+    "payload_bytes",
+    "payload_sha256",
+    "time_ms",
+)
+WS_PAYLOAD_B64 = 4 * (parse.BODY_HASH_MAX // 3 + 1)
+BODY_HASH_MAX = parse.BODY_HASH_MAX
+# A well formed item of each kind, as the corpus documents change it.
+WS_ITEMS: dict[str, dict[str, Any]] = {
+    "channels": {"id": 1, "url": f"ws://{WS_HOST}:{WS_PORT}/socket.io/"},
+    "messages": {
+        "id": 1,
+        "channel": 1,
+        "opcode": 1,
+        "outgoing": False,
+        "time_ms": 1762682400000,
+        "readableOpcode": "Text",
+        "payload_b64": "NDA=",
+    },
+    "alerts": {
+        "plugin_id": "110005",
+        "alert": "Private IP Disclosure via WebSocket",
+        "risk": "1",
+        "confidence": "2",
+        "channel": 1,
+        "message_id": 1,
+        "evidence": "192.0.2.10",
+    },
+}
+
+
+def ws_capture_doc(
+    channels: Sequence[Any], messages: Sequence[Any], alerts: Sequence[Any]
+) -> dict[str, Any]:
+    """A capture in Knight's envelope holding the items given, each written as it is."""
+    return {
+        "channels": list(channels),
+        "messages": list(messages),
+        "alerts": list(alerts),
+    }
+
+
+def ws_case(case: Mapping[str, Any]) -> bytes:
+    """A corpus document as a capture: each list of well formed items with the keys shown set and `drop` taken out.
+
+    A list the document leaves out holds one well formed item. A dropped path
+    with a key drops that key from every item of its list, and one without
+    drops the whole list. The keys under `capture` are set over the envelope.
+    """
+    doc: dict[str, Any] = {}
+    for kind, item in WS_ITEMS.items():
+        changes = case.get(kind)
+        doc[kind] = (
+            [dict(item)]
+            if changes is None
+            else [{**item, **change} for change in changes]
+        )
+    for path in case.get("drop", ()):
+        kind, _, key = path.partition(".")
+        if not key:
+            del doc[kind]
+            continue
+        for item in doc[kind]:
+            item.pop(key, None)
+    doc.update(case.get("capture", {}))
+    return json.dumps(doc).encode()
+
+
+def ws_measured(value: str) -> dict[str, Any]:
+    """One capture with `value` in every place a server or page steers, and WS_HIDDEN before it wherever nothing may be kept.
+
+    The value is in the channel path, the alert's name and its evidence. The
+    marked value is in a session id parameter of the channel's path, its query
+    and its fragment, each message's readableOpcode and the decoded payload of
+    a text frame and a binary frame. The URL is percent-encoded, as a capture
+    tool writes it.
+    """
+    hidden = WS_HIDDEN + value
+    encoded = quote(value, safe="")
+    mark = quote(hidden, safe="")
+    payload = base64.b64encode(hidden.encode()).decode()
+    url = (
+        f"ws://{WS_HOST}:{WS_PORT}/{encoded};jsessionid={mark}?{encoded}={mark}#{mark}"
+    )
+    channel = {"id": 1, "url": url}
+    frames = [
+        {
+            "id": n,
+            "channel": 1,
+            "opcode": opcode,
+            "outgoing": opcode == 2,
+            "time_ms": 1762682400000 + n,
+            "readableOpcode": hidden,
+            "payload_b64": payload,
+        }
+        for n, opcode in ((1, 1), (2, 2))
+    ]
+    alert = dict(
+        WS_ITEMS["alerts"],
+        alert=f"Alert {value}",
+        evidence=value,
+        message_id=2,
+    )
+    return ws_capture_doc([channel], frames, [alert])
+
+
+def _ws_payload(written: Mapping[str, Any]) -> tuple[str | None, int | None]:
+    """The hash and length of the payload a message holds, None and None past the hash cap, as the parser must keep them."""
+    text = written["payload_b64"]
+    if len(text) > WS_PAYLOAD_B64:
+        return None, None
+    body = base64.b64decode(text, validate=True)
+    if len(body) > BODY_HASH_MAX:
+        return None, None
+    return hashlib.sha256(body).hexdigest(), len(body)
+
+
+def _ws_record_problem(
+    record: dict[str, Any], origin: tuple[str, int] | None
+) -> str | None:
+    """The first property one record breaks on its own, or None."""
+    extra = sorted(set(record) - WS_KEYS)
+    if extra:
+        return f"a record names a field zap_websocket_v1 does not declare: {extra}"
+    if record.get("record") == "message":
+        word = record.get("opcode_name")
+        opcode = record.get("opcode")
+        if type(opcode) is not int or word != WS_WORDS.get(opcode, "reserved"):
+            return f"the opcode_name {str(word)[:80]!r} is not Knight's word for opcode {opcode!r}"
+    else:
+        kept = [key for key in WS_FRAME_KEYS if record.get(key) is not None]
+        if kept:
+            return f"an alert keeps the frame key {kept[0]}"
+    if WS_HIDDEN in json.dumps(record, default=repr):
+        return "a payload, a tool's opcode word, a path parameter or the channel query reached the record"
+    for key, text in record.items():
+        if isinstance(text, str) and _unsafe(text, WS_CAPS.get(key) or MAX_FIELD):
+            return f"field {key} kept {text[:80]!r}"
+    if record.get("scheme") not in ("ws", "wss"):
+        return f"the scheme {record.get('scheme')!r} is neither ws nor wss"
+    if origin is not None and (record.get("host"), record.get("port")) != origin:
+        return f"a record names another host: {record.get('host')!r} port {record.get('port')!r}"
+    path = record.get("path")
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        return f"the path {str(path)[:80]!r} does not start with one slash"
+    if "\\" in path or "?" in path:
+        return f"the path {path[:80]!r} holds a backslash or a query"
+    return None
+
+
+def _ws_item_problem(record: dict[str, Any], written: Mapping[str, Any]) -> str | None:
+    """The first way a record differs from the message or the alert the capture wrote, or None."""
+    if record.get("record") == "alert":
+        if (record.get("channel"), record.get("message_id")) != (
+            written["channel"],
+            written.get("message_id"),
+        ):
+            return "an alert record names another message or channel"
+        return None
+    if record.get("opcode") != written.get("opcode"):
+        return f"a record keeps opcode {record.get('opcode')!r} where the capture wrote {written.get('opcode')!r}"
+    if (record.get("channel"), record.get("message_id"), record.get("outgoing")) != (
+        written["channel"],
+        written["id"],
+        written["outgoing"],
+    ):
+        return "a message record names another message, channel or direction"
+    digest = record.get("payload_sha256")
+    if digest is not None and not (
+        isinstance(digest, str) and SHA256_HEX.fullmatch(digest)
+    ):
+        return f"payload_sha256 {str(digest)[:80]!r} is not 64 lower-case hex digits"
+    if (digest, record.get("payload_bytes")) != _ws_payload(written):
+        return (
+            "payload_sha256 is not the hash and length of the payload the capture held"
+        )
+    return None
+
+
+def _ws_problem(
+    records: list[dict[str, Any]],
+    capture: Mapping[str, Any],
+    origin: tuple[str, int] | None = None,
+) -> str | None:
+    """The first property the records break, `capture` being the capture as written, or None.
+
+    When the caller built the capture, `origin` is the host and port every record must name.
+    """
+    written = [("message", m) for m in capture["messages"]] + [
+        ("alert", a) for a in capture["alerts"]
+    ]
+    if len(records) != len(written):
+        return f"a capture of {len(written)} messages and alerts became {len(records)} records"
+    for record, (kind, item) in zip(records, written, strict=True):
+        if record.get("record") != kind:
+            return f"a record of kind {str(record.get('record'))[:80]!r} stands where the capture wrote a {kind}"
+        problem = _ws_record_problem(record, origin) or _ws_item_problem(record, item)
+        if problem:
+            return problem
+    try:
+        parsers.check_records("zap_websocket_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _alert_name(records: list[dict[str, Any]], value: str) -> str:
+    """What became of the alert's name: kept whole, cleaned, or capped; absent when no alert record holds one."""
+    name = records[-1].get("alert") if records else None
+    written = f"Alert {value}"
+    if not isinstance(name, str):
+        return "absent"
+    if name == written.strip():
+        return "whole"
+    if len(CONTROL.sub("", written).strip()) > MAX_FIELD:
+        return "capped"
+    return "cleaned"
+
+
+def ws_capture() -> Callable[[str], Measurement]:
+    """A value in every field of one capture a server or page steers: the parser keeps it inert, and keeps no payload."""
+
+    def measure(value: str) -> Measurement:
+        capture = ws_measured(value)
+        try:
+            records = parse.zap_websocket_v1(json.dumps(capture).encode())
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        violation = _ws_problem(records, capture, (WS_HOST, WS_PORT))
+        last = records[-1] if records else {}
+        frames = [r for r in records if r.get("record") == "message"]
+        return Measurement(
+            (
+                len(records),
+                last.get("evidence") is None,
+                _alert_name(records, value),
+                bool(frames) and all(r.get("payload_sha256") for r in frames),
+            ),
+            violation,
+        )
+
+    return measure
+
+
+def ws_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a corpus document, and how many records: refused or kept.
+
+    A kept capture must still hold every property the value pass measures
+    that does not depend on the value, so a violation fails the caller at once.
+    """
+    data = ws_case(case)
+    try:
+        records = parse.zap_websocket_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _ws_problem(records, json.loads(data))
     assert problem is None, problem
     return ("kept", len(records))
 

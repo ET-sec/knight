@@ -54,7 +54,20 @@ from dataclasses import field as dataclass_field
 from typing import Any, Literal
 
 from knight import osint_parse
-from knight.parse import CONTROL, MAX_FIELD, MAX_ITEMS, MAX_URL, PARSERS, RECORD_FIELD, REPLAY_HEADERS_MAX, ParseError, clean
+from knight.parse import (
+    CONTROL,
+    HAR_QUERY_NAME,
+    HAR_QUERY_NAMES,
+    HAR_STARTED,
+    MAX_FIELD,
+    MAX_ITEMS,
+    MAX_URL,
+    PARSERS,
+    RECORD_FIELD,
+    REPLAY_HEADERS_MAX,
+    ParseError,
+    clean,
+)
 from knight.verify.web import VALUE_MAX
 
 
@@ -163,6 +176,54 @@ FIELDS: dict[str, dict[str, Field]] = {
         "started": _text(nullable=True),
         "error": _text(nullable=True),
         "basis": _basis("status", "headers"),
+    },
+    # One record per HAR entry: the URL's parts from _zap_location, then the exchange's own.
+    "playwright_har_v1": {
+        "entry": INT,
+        "started": _text(HAR_STARTED, nullable=True),
+        "time_ms": Field("int", nullable=True),
+        "method": _text(),
+        "scheme": _text(),
+        "host": _text(),
+        "port": INT,
+        "path": _text(MAX_URL),
+        "path_truncated": BOOL,
+        "query_names": Field("list", HAR_QUERY_NAMES, item_cap=HAR_QUERY_NAME),
+        "query_truncated": BOOL,
+        "status": Field("int", nullable=True),
+        # [name, value] pairs, the value None unless the parser keeps it (parse._har_headers).
+        "request_headers": Field("list", REPLAY_HEADERS_MAX),
+        "response_headers": Field("list", REPLAY_HEADERS_MAX),
+        "mime": _text(nullable=True),
+        "location": _text(MAX_URL, nullable=True),
+        "request_body_sha256": _text(64, nullable=True),
+        "request_body_bytes": Field("int", nullable=True),
+        "body_sha256": _text(64, nullable=True),
+        "body_bytes": Field("int", nullable=True),
+        "basis": _basis("status", "headers"),
+    },
+    # One shape for a message and an alert: a message leaves the alert keys None, and an alert the frame keys.
+    "zap_websocket_v1": {
+        "record": _text(),
+        "channel": INT,
+        "scheme": _text(),
+        "host": _text(),
+        "port": INT,
+        "path": _text(MAX_URL),
+        "path_truncated": BOOL,
+        "message_id": Field("int", nullable=True),
+        "opcode": Field("int", nullable=True),
+        "opcode_name": _text(nullable=True),
+        "outgoing": Field("bool", nullable=True),
+        "payload_bytes": Field("int", nullable=True),
+        "payload_sha256": _text(64, nullable=True),
+        "time_ms": Field("int", nullable=True),
+        "plugin_id": Field("int", nullable=True),
+        "alert": _text(nullable=True),
+        "risk": _text(nullable=True),
+        "confidence": _text(nullable=True),
+        "evidence": _text(nullable=True),
+        "basis": _basis("record"),
     },
 }
 
@@ -392,6 +453,8 @@ _FAMILIES = {
     "zap_json_v1": "alerts",
     "naabu_json_v1": "ports",
     "replay_v1": "responses",
+    "playwright_har_v1": "har",
+    "zap_websocket_v1": "websocket",
     "crtsh_json_v1": "crtsh",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",

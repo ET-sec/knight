@@ -24,7 +24,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import defusedxml
 from defusedxml.ElementTree import DefusedXMLParser
@@ -422,11 +422,14 @@ def _zap_text(value: Any, name: str, where: str) -> str | None:
     return clean(value)
 
 
-def _zap_location(uri: Any, where: str) -> dict[str, Any]:
+def _zap_location(
+    uri: Any, where: str, schemes: tuple[str, ...] = ("http", "https")
+) -> dict[str, Any]:
     """The scheme, host, port and path of an instance's URI, every part checked and the path percent-encoded.
 
     A host must be a plain DNS name or an IP address, so a target cannot
     smuggle another name, a user name or a password into the location.
+    `schemes` names the schemes read; with no port, https and wss are 443 and the rest 80.
     """
     if not isinstance(uri, str) or not uri or len(uri) > 16 * MAX_URL:
         raise ParseError(f"{where}: uri is missing or too long")
@@ -436,8 +439,8 @@ def _zap_location(uri: Any, where: str) -> dict[str, Any]:
     except ValueError as exc:
         raise ParseError(f"{where}: uri does not parse") from exc
     host = (parts.hostname or "").lower()
-    if parts.scheme not in ("http", "https") or parts.username is not None or parts.password is not None:
-        raise ParseError(f"{where}: uri is not a plain http or https URL")
+    if parts.scheme not in schemes or parts.username is not None or parts.password is not None:
+        raise ParseError(f"{where}: uri is not a plain {' or '.join(schemes)} URL")
     literal = host.strip("[]")
     try:
         ip = ipaddress.ip_address(literal)
@@ -458,7 +461,7 @@ def _zap_location(uri: Any, where: str) -> dict[str, Any]:
     return {
         "scheme": parts.scheme,
         "host": host,
-        "port": port or (443 if parts.scheme == "https" else 80),
+        "port": port or (443 if parts.scheme in ("https", "wss") else 80),
         "path": full[:MAX_URL],
         "path_truncated": len(full) > MAX_URL,
     }
@@ -640,10 +643,534 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
-PARSERS = {"nmap_xml_v1": nmap_xml_v1, "scrapling_crawl_v1": scrapling_crawl_v1, "naabu_json_v1": naabu_json_v1, "zap_json_v1": zap_json_v1, "replay_v1": replay_v1}
+HAR_ENTRIES = 1000  # entries in one capture
+HAR_QUERY_NAMES = 16  # distinct query names kept per exchange
+HAR_QUERY_NAME = 64  # characters of one query name, percent-encoded
+# Bytes of one body the parser decodes and hashes, the most a replay keeps.
+BODY_HASH_MAX = REPLAY_BODY
+# The response headers that keep a value.
+HAR_VALUE_HEADERS = ("content-type", "server", "x-powered-by")
+# Milliseconds in an hour, the longest an entry may say it took.
+HAR_TIME_MAX = 3_600_000
+# Characters of a start time, nine fraction digits and an offset included.
+HAR_STARTED = 40
+# The pseudo-headers of HTTP/2 and HTTP/3 (RFC 9113 section 8.3, RFC 9114 section 4.3, RFC 8441) a browser records with
+# the headers. No other name that is not an HTTP token is a header.
+HAR_PSEUDO = (":authority", ":method", ":path", ":protocol", ":scheme", ":status")
+# A type and a subtype (RFC 6838 section 4.2).
+MIME = re.compile(r"^[a-z0-9!#$&^_.+-]{1,127}/[a-z0-9!#$&^_.+-]{1,127}$")
+STARTED = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
+)
+
+
+def _har_headers(headers: Any, side: str, where: str) -> list[list[str | None]]:
+    """One side's headers as [name, value] pairs, the name lowercased and the value None unless it is kept.
+
+    Only the first content-type, server and x-powered-by of a response keep a value, cleaned and whole or not at all
+    (_kept_value). A repeat of one keeps its name alone, so a page cannot fill the record with copies of a value.
+    """
+    if not isinstance(headers, list) or len(headers) > REPLAY_HEADERS_MAX:
+        raise ParseError(
+            f"{where}: the {side} headers must be a list of at most {REPLAY_HEADERS_MAX}"
+        )
+    kept: list[list[str | None]] = []
+    seen: set[str] = set()
+    for h in headers:
+        if not (
+            isinstance(h, dict)
+            and isinstance(h.get("name"), str)
+            and isinstance(h.get("value"), str)
+        ):
+            raise ParseError(f"{where}: a {side} header is not a name and a value")
+        name, value = h["name"], h["value"]
+        if (
+            not (HEADER_NAME.fullmatch(name) or name in HAR_PSEUDO)
+            or len(value) > REPLAY_RAW_VALUE
+        ):
+            raise ParseError(
+                f"{where}: a {side} header name is not a token, or its value is longer than {REPLAY_RAW_VALUE}"
+            )
+        name = name.lower()
+        keep = side == "response" and name in HAR_VALUE_HEADERS and name not in seen
+        seen.add(name)
+        kept.append([name, _kept_value(value) if keep else None])
+    return kept
+
+
+def _har_query_names(query: str) -> tuple[list[str], bool]:
+    """The distinct names of a query, percent-encoded as a path is, and whether any was left out.
+
+    A name longer than HAR_QUERY_NAME, or one past the first HAR_QUERY_NAMES, is left out whole and sets the flag.
+    A segment with no "=" is a value with no name, such as a token passed as the whole query, so it is left out and
+    sets the flag too. A value is never read.
+    """
+    names: list[str] = []
+    truncated = False
+    for part in query.split("&"):
+        raw, eq, _ = part.partition("=")
+        if part and not eq:
+            truncated = True
+            continue
+        name = quote(CONTROL.sub("", raw), safe=PATH_SAFE)
+        if not name or name in names:
+            continue
+        if len(name) > HAR_QUERY_NAME or len(names) == HAR_QUERY_NAMES:
+            truncated = True
+        else:
+            names.append(name)
+    return names, truncated
+
+
+def _body_hash(
+    text: Any, encoding: Any, where: str, what: str
+) -> tuple[str | None, int | None]:
+    """The SHA-256 and the length in bytes of a body the capture embeds, or None and None when it holds none.
+
+    Text is hashed as its UTF-8 bytes and base64 as the bytes it decodes to. A body past BODY_HASH_MAX keeps no hash,
+    and base64 too long to decode to one at the cap is never decoded.
+    """
+    if encoding not in (None, "base64"):
+        raise ParseError(f"{where}: the {what} body encoding is not base64")
+    if text is None:
+        return None, None
+    if not isinstance(text, str):
+        raise ParseError(f"{where}: the {what} body is not text")
+    if encoding is None:
+        if len(text) > BODY_HASH_MAX:
+            return None, None
+        body = text.encode("utf-8")
+    else:
+        if len(text) > 4 * (BODY_HASH_MAX // 3 + 1):
+            return None, None
+        try:
+            body = base64.b64decode(text, validate=True)
+        except ValueError as exc:
+            raise ParseError(f"{where}: the {what} body is not base64") from exc
+    if len(body) > BODY_HASH_MAX:
+        return None, None
+    return hashlib.sha256(body).hexdigest(), len(body)
+
+
+def _har_time(entry: dict[str, Any], where: str) -> int | None:
+    """An entry's time in whole milliseconds, or None when it has none: absent, or -1 as HAR writes a time unknown."""
+    if "time" not in entry:
+        return None
+    time = entry["time"]
+    # NaN fails both comparisons and an infinite float the second, so neither is a time.
+    if type(time) not in (int, float) or not (time == -1 or 0 <= time <= HAR_TIME_MAX):
+        raise ParseError(
+            f"{where}: time is not a number of milliseconds from 0 to {HAR_TIME_MAX}, or -1"
+        )
+    return None if time == -1 else round(time)
+
+
+def _har_mime(value: Any) -> str | None:
+    """content.mimeType's type and subtype, lowercased, without its parameters; None when it is not one."""
+    if not isinstance(value, str):
+        return None
+    kind = value.split(";")[0].strip()
+    return kind.lower() if kind.isascii() and MIME.fullmatch(kind.lower()) else None
+
+
+def _segment_names(path: str) -> tuple[str, bool]:
+    """A path with each segment cut at its first semicolon, and whether any parameter was cut.
+
+    A server may carry a session id as a parameter of a path segment (/app;jsessionid=...), so a segment keeps its
+    name alone. A percent-encoded semicolon is part of a name.
+    """
+    segments = path.split("/")
+    names = [segment.partition(";")[0] for segment in segments]
+    return "/".join(names), names != segments
+
+
+def _path_location(
+    url: Any, where: str, schemes: tuple[str, ...] = ("http", "https")
+) -> tuple[dict[str, Any], bool]:
+    """_zap_location of a URL, its path read without the query, the fragment or any segment parameter.
+
+    The whole URL is checked first, its query included, and gives the scheme, host and port, so the URL rebuilt
+    from its parts always has the host it was read with. path_truncated says the path alone was cut at MAX_URL;
+    the second value says a segment parameter was cut.
+    """
+    loc = _zap_location(url, where, schemes)
+    parts = urlsplit(url)
+    path, cut = _segment_names(parts.path)
+    alone = _zap_location(
+        urlunsplit(parts._replace(path=path, query="", fragment="")), where, schemes
+    )
+    return {
+        **loc,
+        "path": alone["path"],
+        "path_truncated": alone["path_truncated"],
+    }, cut
+
+
+def _har_location(url: str, value: str | None) -> str | None:
+    """A Location joined to the request URL, as scheme, host, port and path; None when it is no plain http URL.
+
+    The query, the fragment and every segment parameter are dropped. A path cut at MAX_URL is no target, so it is
+    None too. A browser reads a backslash in an http URL as a slash, so a value that holds one may name another
+    host and is None, as a value with user information is.
+    """
+    if value is None or "\\" in value:
+        return None
+    try:
+        loc, _ = _path_location(urljoin(url, value), "location")
+    except (ValueError, ParseError):
+        return None
+    if loc["path_truncated"]:
+        return None
+    host = f"[{loc['host']}]" if ":" in loc["host"] else loc["host"]
+    joined = f"{loc['scheme']}://{host}:{loc['port']}{loc['path']}"
+    return joined if len(joined) <= MAX_URL else None
+
+
+def _har_entry(entry: Any, i: int) -> dict[str, Any]:
+    where = f"HAR entry {i}"
+    if not (
+        isinstance(entry, dict)
+        and isinstance(entry.get("request"), dict)
+        and isinstance(entry.get("response"), dict)
+    ):
+        raise ParseError(f"{where} is not a mapping with a request and a response")
+    request, response = entry["request"], entry["response"]
+    method = _zap_text(request.get("method"), "method", where)
+    url = request.get("url")
+    # The path is read alone, and the query keeps its names below.
+    loc, params_cut = _path_location(url, where)
+    names, names_cut = _har_query_names(urlsplit(url).query)
+    status = response.get("status")
+    request_headers = _har_headers(request.get("headers"), "request", where)
+    response_headers = _har_headers(response.get("headers"), "response", where)
+    content = response.get("content", {})
+    if not isinstance(content, dict):
+        raise ParseError(f"{where}: the response content is not a mapping")
+    post = request.get("postData", {})
+    if not isinstance(post, dict):
+        raise ParseError(f"{where}: the request postData is not a mapping")
+    # postData has no encoding in HAR 1.2: its text is the body as text.
+    request_sha, request_bytes = _body_hash(post.get("text"), None, where, "request")
+    body_sha, body_bytes = _body_hash(
+        content.get("text"), content.get("encoding"), where, "response"
+    )
+    location = next(
+        (h["value"] for h in response["headers"] if h["name"].lower() == "location"),
+        None,
+    )
+    started = entry.get("startedDateTime")
+    if not (isinstance(started, str) and len(started) <= HAR_STARTED):
+        started = None
+    elif not (started.isascii() and STARTED.fullmatch(started)):
+        started = None
+    verb = method.upper() if method else None
+    return {
+        "entry": i,
+        "started": started,
+        "time_ms": _har_time(entry, where),
+        "method": verb if verb in HTTP_METHODS else "OTHER",
+        "scheme": loc["scheme"],
+        "host": loc["host"],
+        "port": loc["port"],
+        "path": loc["path"],
+        # A path cut at MAX_URL, or one that lost a segment parameter, is not the path as the page wrote it.
+        "path_truncated": loc["path_truncated"] or params_cut,
+        "query_names": names,
+        "query_truncated": names_cut,
+        # A failed request is status 0 and a float or a string is no status, so either is None.
+        "status": status if type(status) is int and 100 <= status <= 599 else None,
+        "request_headers": request_headers,
+        "response_headers": response_headers,
+        "mime": _har_mime(content.get("mimeType")),
+        "location": _har_location(url, location),
+        "request_body_sha256": request_sha,
+        "request_body_bytes": request_bytes,
+        "body_sha256": body_sha,
+        "body_bytes": body_bytes,
+        "basis": {"status": "observed", "headers": "observed"},
+    }
+
+
+def playwright_har_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per entry of an HTTP Archive (HAR 1.x) a browser wrote while it loaded a page, such as Playwright's.
+
+    The capture repeats what the page made the browser send and receive, so every field is taken by name, typed and
+    capped. The URL keeps its scheme, host, port and path, percent-encoded and without any parameter of a path
+    segment, where a server may put a session id, and its query keeps distinct names alone.
+    Header names are lowercased; a value is kept, cleaned, only for the first content-type, server and x-powered-by
+    of a response, and only when it is at most 256 characters. A body is never kept: the record holds the SHA-256
+    and the length of each embedded body, and the capture stays in the evidence store. A Location keeps its target
+    joined to the request URL without its query or a segment parameter. Cookies, query values, fragments, userinfo, serverIPAddress,
+    connection, keys starting with an underscore, comment, pages, creator and timings are never read. A wrong type,
+    a cap passed or a request URL that is not plain http or https refuses the whole capture, so nothing half-read is
+    used.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"HAR is larger than {MAX_INPUT} bytes")
+    doc = loads(utf8(data, "HAR"), "HAR")
+    log = doc.get("log") if isinstance(doc, dict) else None
+    version = log.get("version") if isinstance(log, dict) else None
+    if not (isinstance(version, str) and version.startswith("1.")):
+        raise ParseError("not a HAR 1.x log")
+    entries = log.get("entries")
+    if not isinstance(entries, list) or len(entries) > HAR_ENTRIES:
+        raise ParseError(f"HAR entries must be a list of at most {HAR_ENTRIES}")
+    return [_har_entry(entry, i) for i, entry in enumerate(entries)]
+
+
+WS_CHANNELS = 100  # channels in one capture
+WS_MESSAGES = 2000  # messages in one capture
+WS_ALERTS = 200  # alerts in one capture
+WS_ID_MAX = 2**31 - 1  # the largest channel id, message id or plugin id
+WS_CONTROL_PAYLOAD = 125  # bytes of a control frame's payload (RFC 6455 section 5.5)
+# Characters of the longest base64 a control frame's payload encodes to; a longer one is refused before it is decoded.
+WS_CONTROL_B64 = 4 * ((WS_CONTROL_PAYLOAD + 2) // 3)
+# The last millisecond of the year 9999, counted from the epoch: the latest time a message may give.
+WS_TIME_MAX = 253_402_300_799_999
+# Knight's word for each opcode RFC 6455 defines; every other opcode from 0 to 15 is reserved.
+WS_OPCODES = {
+    0: "continuation",
+    1: "text",
+    2: "binary",
+    8: "close",
+    9: "ping",
+    10: "pong",
+}
+WS_KEYS = ("channels", "messages", "alerts")
+# The keys each item of the envelope may hold. readableOpcode is a capture tool's own word for the opcode: a message
+# may hold it, and it is never read.
+WS_CHANNEL_KEYS = frozenset({"id", "url"})
+WS_MESSAGE_KEYS = frozenset(
+    {"id", "channel", "opcode", "outgoing", "time_ms", "payload_b64", "readableOpcode"}
+)
+WS_ALERT_KEYS = frozenset(
+    {"plugin_id", "alert", "risk", "confidence", "channel", "message_id", "evidence"}
+)
+
+
+def _ws_opcode(value: Any, where: str) -> int:
+    """A frame's opcode: a whole number from 0 to 15, its four bits. Anything else, a null too, refuses the capture."""
+    if type(value) is not int or not 0 <= value <= 15:
+        raise ParseError(f"{where}: opcode is not a whole number from 0 to 15")
+    return value
+
+
+def _ws_opcode_name(opcode: int) -> str:
+    """Knight's word for an opcode, from its own table."""
+    return WS_OPCODES.get(opcode, "reserved")
+
+
+def _ws_id(value: Any, name: str, where: str) -> int:
+    if type(value) is not int or not 0 <= value <= WS_ID_MAX:
+        raise ParseError(f"{where}: {name} is not a whole number from 0 to {WS_ID_MAX}")
+    return value
+
+
+def _ws_keys(item: Any, keys: frozenset[str], where: str) -> dict[str, Any]:
+    """An item of the envelope: a mapping that holds no key but those it may hold."""
+    if not isinstance(item, dict) or not keys.issuperset(item):
+        raise ParseError(f"{where} is not a mapping of the keys the envelope names")
+    return item
+
+
+def _ws_time(message: dict[str, Any], where: str) -> int | None:
+    """A message's time in whole milliseconds since the epoch, or None when it has none: absent, or -1."""
+    if "time_ms" not in message:
+        return None
+    time = message["time_ms"]
+    # NaN fails both comparisons and an infinite float the second, so neither is a time.
+    if type(time) not in (int, float) or not (time == -1 or 0 <= time <= WS_TIME_MAX):
+        raise ParseError(
+            f"{where}: time_ms is not a number of milliseconds since the epoch up to the year 9999, or -1"
+        )
+    return None if time == -1 else round(time)
+
+
+def _ws_payload(
+    message: dict[str, Any], opcode: int, where: str
+) -> tuple[str | None, int | None]:
+    """The SHA-256 and the length of a frame's payload (_body_hash); a control frame's past 125 bytes refuses."""
+    payload = message.get("payload_b64")
+    if not isinstance(payload, str):
+        raise ParseError(f"{where}: payload_b64 is not text")
+    control = 8 <= opcode <= 10
+    too_long = (
+        f"{where}: a control frame payload is longer than {WS_CONTROL_PAYLOAD} bytes"
+    )
+    if control and len(payload) > WS_CONTROL_B64:
+        raise ParseError(too_long)
+    sha, size = _body_hash(payload, "base64", where, "frame")
+    if control and size is not None and size > WS_CONTROL_PAYLOAD:
+        raise ParseError(too_long)
+    return sha, size
+
+
+def _ws_channel(channel: Any, where: str) -> tuple[int, dict[str, Any]]:
+    """A channel's id, and the scheme, host, port and path its records say.
+
+    The query, the fragment and every segment parameter are dropped; path_truncated says the path was cut at MAX_URL
+    or lost a parameter.
+    """
+    channel = _ws_keys(channel, WS_CHANNEL_KEYS, where)
+    cid = _ws_id(channel.get("id"), "id", where)
+    loc, params_cut = _path_location(channel.get("url"), where, schemes=("ws", "wss"))
+    return cid, {
+        "channel": cid,
+        "scheme": loc["scheme"],
+        "host": loc["host"],
+        "port": loc["port"],
+        "path": loc["path"],
+        "path_truncated": loc["path_truncated"] or params_cut,
+    }
+
+
+def _ws_message(
+    message: Any,
+    where: str,
+    channels: dict[int, dict[str, Any]],
+    seen: set[tuple[int, int]],
+) -> dict[str, Any]:
+    message = _ws_keys(message, WS_MESSAGE_KEYS, where)
+    mid = _ws_id(message.get("id"), "id", where)
+    cid = _ws_id(message.get("channel"), "channel", where)
+    if cid not in channels:
+        raise ParseError(f"{where}: channel is not a channel the capture holds")
+    # A message id counts within its channel.
+    if (cid, mid) in seen:
+        raise ParseError(f"{where}: id repeats a message of its channel")
+    seen.add((cid, mid))
+    opcode = _ws_opcode(message.get("opcode"), where)
+    outgoing = message.get("outgoing")
+    if type(outgoing) is not bool:
+        raise ParseError(f"{where}: outgoing is not true or false")
+    time_ms = _ws_time(message, where)
+    sha, size = _ws_payload(message, opcode, where)
+    return {
+        "record": "message",
+        **channels[cid],
+        "message_id": mid,
+        "opcode": opcode,
+        "opcode_name": _ws_opcode_name(opcode),
+        "outgoing": outgoing,
+        "payload_bytes": size,
+        "payload_sha256": sha,
+        "time_ms": time_ms,
+        "plugin_id": None,
+        "alert": None,
+        "risk": None,
+        "confidence": None,
+        "evidence": None,
+        "basis": {"record": "observed"},
+    }
+
+
+def _ws_alert(
+    alert: Any,
+    where: str,
+    channels: dict[int, dict[str, Any]],
+    messages: set[tuple[int, int]],
+) -> dict[str, Any]:
+    alert = _ws_keys(alert, WS_ALERT_KEYS, where)
+    plugin = _code(alert.get("plugin_id"), 0, WS_ID_MAX, "plugin_id", where)
+    name = _zap_text(alert.get("alert"), "alert", where)
+    if name is None:
+        raise ParseError(f"{where} has no name")
+    risk = ZAP_RISK[_code(alert.get("risk"), 0, 3, "risk", where)]
+    confidence = ZAP_CONFIDENCE[
+        _code(alert.get("confidence"), 0, 4, "confidence", where)
+    ]
+    cid = _ws_id(alert.get("channel"), "channel", where)
+    if cid not in channels:
+        raise ParseError(f"{where}: channel is not a channel the capture holds")
+    mid = alert.get("message_id")
+    if mid is not None:
+        mid = _ws_id(mid, "message_id", where)
+        if (cid, mid) not in messages:
+            raise ParseError(f"{where}: message_id is not a message of its channel")
+    return {
+        "record": "alert",
+        **channels[cid],
+        "message_id": mid,
+        "opcode": None,
+        "opcode_name": None,
+        "outgoing": None,
+        "payload_bytes": None,
+        "payload_sha256": None,
+        "time_ms": None,
+        "plugin_id": plugin,
+        "alert": name,
+        "risk": risk,
+        "confidence": confidence,
+        "evidence": _zap_text(alert.get("evidence"), "evidence", where),
+        # A scanner's verdict from what it saw, as a ZAP alert is.
+        "basis": {"record": "derived"},
+    }
+
+
+def zap_websocket_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per message, then one per alert, of a WebSocket capture in Knight's own envelope.
+
+    The envelope is a JSON object holding exactly channels, messages and alerts, each a list, with every payload as
+    base64 of the frame's raw bytes; the wrapper of the ZAP WebSocket profile is to fill it from ZAP's API. The
+    capture repeats what a server and a page sent, so every field is taken by name, typed and capped, and every
+    record has one shape: a message leaves the alert keys None and an alert the frame keys. A channel URL keeps its
+    scheme, host, port and path, percent-encoded, and drops its query and fragment. A payload is never kept: the
+    record holds its SHA-256 and its length, and none past BODY_HASH_MAX. The opcode's word comes from Knight's table;
+    readableOpcode is never read. A wrong type, a key the envelope does not name, a cap passed, a reference to a
+    channel or a message the capture does not hold, a control frame payload past 125 bytes or a channel URL that is
+    not plain ws or wss refuses the whole capture, so nothing half-read is used.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"WebSocket capture is larger than {MAX_INPUT} bytes")
+    doc = loads(utf8(data, "WebSocket capture"), "WebSocket capture")
+    if not isinstance(doc, dict) or set(doc) != set(WS_KEYS):
+        raise ParseError(
+            "not a WebSocket capture: it must hold channels, messages and alerts and nothing else"
+        )
+    for key, cap in zip(WS_KEYS, (WS_CHANNELS, WS_MESSAGES, WS_ALERTS), strict=True):
+        if not isinstance(doc[key], list) or len(doc[key]) > cap:
+            raise ParseError(f"WebSocket {key} must be a list of at most {cap}")
+    channels: dict[int, dict[str, Any]] = {}
+    for i, channel in enumerate(doc["channels"]):
+        where = f"WebSocket channel {i}"
+        cid, location = _ws_channel(channel, where)
+        if cid in channels:
+            raise ParseError(f"{where}: id repeats a channel")
+        channels[cid] = location
+    seen: set[tuple[int, int]] = set()
+    records = [
+        _ws_message(message, f"WebSocket message {i}", channels, seen)
+        for i, message in enumerate(doc["messages"])
+    ]
+    records += [
+        _ws_alert(alert, f"WebSocket alert {i}", channels, seen)
+        for i, alert in enumerate(doc["alerts"])
+    ]
+    return records
+
+
+PARSERS = {
+    "nmap_xml_v1": nmap_xml_v1,
+    "scrapling_crawl_v1": scrapling_crawl_v1,
+    "naabu_json_v1": naabu_json_v1,
+    "zap_json_v1": zap_json_v1,
+    "replay_v1": replay_v1,
+    "playwright_har_v1": playwright_har_v1,
+    "zap_websocket_v1": zap_websocket_v1,
+}
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
-# `knight pages`, alerts feed `knight findings` (findings.py), and responses hold what a replay got back.
-RECORD_FIELD = {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses"}
+# `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, exchanges
+# hold what a browser sent and received while it loaded a page, and frames hold the messages of a WebSocket capture
+# and the alerts raised on them.
+RECORD_FIELD = {
+    "nmap_xml_v1": "assets",
+    "scrapling_crawl_v1": "pages",
+    "naabu_json_v1": "assets",
+    "zap_json_v1": "alerts",
+    "replay_v1": "responses",
+    "playwright_har_v1": "exchanges",
+    "zap_websocket_v1": "frames",
+}
 
 
 def parse(name: str, data: bytes) -> list[dict[str, Any]]:

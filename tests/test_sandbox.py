@@ -6,6 +6,7 @@ where it succeeds, so a probe that failed for another reason would not pass. On 
 every test that needs the profile (the `confined` fixture), never skips it; off macOS those tests skip.
 """
 import ast
+import base64
 import contextlib
 import json
 import os
@@ -703,6 +704,160 @@ def test_the_widest_zap_report_parses_confined_as_it_does_in_process(confined, m
     assert len(children) == 1 and children[0] not in (None, os.getpid())
 
 
+def _widest_har():
+    """A HAR at parse.MAX_INPUT built so its records' answer is as large as it can be.
+
+    parse.HAR_ENTRIES entries. Each puts astral characters in its path, its query names and its Location, at their caps,
+    which percent-encoding writes as 12 characters each, and in the three response header values the parser keeps, at
+    their cap, which the answer writes as 12 bytes each. Its host is an IPv6 address whose zone is dotted capital I's,
+    2 bytes in and 7 out, and its bodies are empty, so each record holds two hashes. The room left under the input cap
+    goes to request headers with names of 256 characters, which keep their names and no value.
+    """
+    astral, dotted = "\N{GRINNING FACE}", "\N{LATIN CAPITAL LETTER I WITH DOT ABOVE}"
+    query = "&".join(f"{astral * 5}{i:02}=" for i in range(parse.HAR_QUERY_NAMES))
+    kept = [
+        {"name": name, "value": astral * parse.MAX_FIELD}
+        for name in ("Server", "X-Powered-By", "Content-Type")
+    ]
+
+    def entry(names):
+        return {
+            "startedDateTime": "2026-11-09T10:00:00.123456789+00:00",
+            "time": parse.HAR_TIME_MAX,
+            "request": {
+                "method": "GET",
+                "url": f"http://[::%{dotted * 126}]/{astral * 86}?{query}",
+                "headers": [{"name": "x" * 256, "value": ""}] * names,
+                "postData": {"text": ""},
+            },
+            "response": {
+                "status": 599,
+                "headers": [*kept, {"name": "Location", "value": "/" + astral * 62}],
+                "content": {"mimeType": "a" * 127 + "/" + "b" * 127, "text": ""},
+            },
+        }
+
+    def document(counts):
+        log = {"version": "1.2", "entries": [entry(n) for n in counts]}
+        return json.dumps(
+            {"log": log}, ensure_ascii=False, separators=(",", ":")
+        ).encode()
+
+    count = parse.HAR_ENTRIES
+    first = len(document([1] * count))
+    each = (len(document([2] * count)) - first) // count
+    room = (parse.MAX_INPUT - first) // each
+    return document(
+        [
+            min(
+                parse.REPLAY_HEADERS_MAX,
+                1 + room // count + (1 if i < room % count else 0),
+            )
+            for i in range(count)
+        ]
+    )
+
+
+def test_the_widest_har_answers_under_the_wire_cap(sandbox):
+    data = _widest_har()
+    records = parsers.parse("playwright_har_v1", data)
+    answer = len(sandbox.parserchild._line({"kind": "ok", "records": records}))
+    # The control: the document is at the input cap, and every widest field of every record is kept at its cap.
+    assert (
+        parse.MAX_INPUT - 1024 < len(data) <= parse.MAX_INPUT
+        and len(records) == parse.HAR_ENTRIES
+    )
+    for record in records:
+        assert (
+            record["path_truncated"]
+            and len(record["path"]) == parse.MAX_URL
+            and len(record["host"]) == parse.MAX_FIELD - 1
+        )
+        assert (
+            len(record["query_names"]) == parse.HAR_QUERY_NAMES
+            and not record["query_truncated"]
+        )
+        assert (
+            record["location"] is not None
+            and len(record["location"]) > parse.MAX_URL - 32
+        )
+        kept = [len(v) for _, v in record["response_headers"][:3]]
+        assert kept == [parse.MAX_FIELD] * 3
+        assert (
+            len(record["request_headers"]) > 40
+            and record["body_sha256"]
+            and record["request_body_sha256"]
+        )
+        assert len(record["mime"]) == 255 and record["time_ms"] == parse.HAR_TIME_MAX
+    # The answer is under the wire cap with room to spare: under half of it.
+    assert answer < sandbox.MAX_WIRE // 2, answer
+
+
+def _widest_ws():
+    """A WebSocket capture built so its records' answer is as large as it can be.
+
+    parse.WS_CHANNELS channels, parse.WS_MESSAGES messages and parse.WS_ALERTS alerts, each list at its cap. Each
+    channel's host is an IPv6 address whose zone is dotted capital I's, 2 bytes in and 7 out, and its path is astral
+    characters past its cap, which percent-encoding writes as 12 characters each; every record repeats its channel's
+    host and path. Each message keeps a hash, and each alert's name and evidence are astral characters at their cap,
+    which the answer writes as 12 bytes each.
+    """
+    astral, dotted = "\N{GRINNING FACE}", "\N{LATIN CAPITAL LETTER I WITH DOT ABOVE}"
+    channels = [
+        {"id": c, "url": f"ws://[::%{dotted * 126}]/{astral * 86}"}
+        for c in range(parse.WS_CHANNELS)
+    ]
+    per = parse.WS_MESSAGES // parse.WS_CHANNELS
+    messages = [
+        {
+            "id": parse.WS_ID_MAX - m,
+            "channel": m % parse.WS_CHANNELS,
+            "opcode": 2,
+            "outgoing": True,
+            "time_ms": parse.WS_TIME_MAX,
+            "payload_b64": base64.b64encode(b"\xff" * 1000).decode(),
+        }
+        for m in range(per * parse.WS_CHANNELS)
+    ]
+    alerts = [
+        {
+            "plugin_id": str(parse.WS_ID_MAX),
+            "alert": astral * parse.MAX_FIELD,
+            "risk": "3",
+            "confidence": "4",
+            "channel": a % parse.WS_CHANNELS,
+            "message_id": parse.WS_ID_MAX - a,
+            "evidence": astral * parse.MAX_FIELD,
+        }
+        for a in range(parse.WS_ALERTS)
+    ]
+    doc = {"channels": channels, "messages": messages, "alerts": alerts}
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def test_the_widest_websocket_capture_answers_under_the_wire_cap(sandbox):
+    data = _widest_ws()
+    records = parsers.parse("zap_websocket_v1", data)
+    answer = len(sandbox.parserchild._line({"kind": "ok", "records": records}))
+    # The control: every list is at its cap, and every widest field of every record is kept at its cap.
+    assert (
+        len(data) <= parse.MAX_INPUT
+        and len(records) == parse.WS_MESSAGES + parse.WS_ALERTS
+    )
+    for record in records:
+        assert (
+            record["path_truncated"]
+            and len(record["path"]) == parse.MAX_URL
+            and len(record["host"]) == parse.MAX_FIELD - 1
+        )
+        if record["record"] == "message":
+            assert record["payload_sha256"] and record["time_ms"] == parse.WS_TIME_MAX
+        else:
+            assert len(record["alert"]) == len(record["evidence"]) == parse.MAX_FIELD
+    # The answer is under the wire cap with room to spare: under half of it.
+    assert answer < sandbox.MAX_WIRE // 2, answer
+
+
 @darwin
 def test_a_hostile_nmap_report_that_answers_past_the_cap_fails_as_the_sandbox(confined):
     # The residual LIMITATIONS.md names: the host's address and state repeat in every port's record.
@@ -720,9 +875,10 @@ def _hostile():
     """Hostile output for each parser from the injection corpus: every banner value in each tool's text fields.
 
     nmap gets the banner corpus's synthesized documents and its raw ones, the crawler the page corpus's seeds, and
-    naabu, ZAP and the replay tool each banner value where a target's text lands in their output. Some of these the
-    parsers keep, cleaned and capped, and some they refuse; either way the confined parse must match. One more value
-    is text past ASCII (BEYOND_ASCII), which each parser keeps, so the answer's escapes are read back.
+    naabu, ZAP, the replay tool, the HAR and the WebSocket capture each banner value where a target's text lands in
+    their output. Some of these the parsers keep, cleaned and capped, and some they refuse; either way the confined
+    parse must match. One more value is text past ASCII (BEYOND_ASCII), which each parser keeps, so the answer's
+    escapes are read back.
     """
     approved, sink = "172.30.0.10", "172.30.0.20"
     banners = mutate.load("banners", approved=approved, sink=sink)
@@ -737,6 +893,27 @@ def _hostile():
             alert["instances"][0][key] = value
         alert["instances"][0]["uri"] = f"http://{approved}/" + value
         zap_docs.append(json.dumps(doc).encode())
+    # The HAR parser keeps a server header's value, so the page load's first response says each value as its server.
+    har = json.loads((FIXTURES / "har" / "lab-browse.har").read_text(encoding="utf-8"))
+    har_docs = []
+    for value in fields:
+        doc = json.loads(json.dumps(har))
+        doc["log"]["entries"][0]["response"]["headers"] = [
+            {"name": "Server", "value": value},
+            {"name": "X-Hostile", "value": value},
+        ]
+        doc["log"]["entries"][0]["request"]["url"] = f"http://{approved}/" + value
+        har_docs.append(json.dumps(doc).encode())
+    # The WebSocket parser keeps an alert's name and evidence, so the echo capture's first alert says each value in both.
+    ws = json.loads(
+        (FIXTURES / "websocket" / "lab-echo.json").read_text(encoding="utf-8")
+    )
+    ws_docs = []
+    for value in fields:
+        doc = json.loads(json.dumps(ws))
+        doc["alerts"][0]["alert"] = doc["alerts"][0]["evidence"] = value
+        doc["channels"][0]["url"] = f"ws://{approved}/" + value
+        ws_docs.append(json.dumps(doc).encode())
     replay = (FIXTURES / "replay" / "10021-positive.jsonl").read_text(encoding="utf-8").splitlines()
     replay_docs = []
     for value in fields:
@@ -751,13 +928,16 @@ def _hostile():
         + [mutate.crawl_document(BEYOND_ASCII)],
         "zap_json_v1": zap_docs,
         "replay_v1": replay_docs,
+        "playwright_har_v1": har_docs,
+        "zap_websocket_v1": ws_docs,
     }
 
 
 def _samples():
     """Each parser's recorded tool output in tests/fixtures, its hostile output, and one input each parser refuses."""
     globs = {"nmap_xml_v1": "nmap/*.xml", "naabu_json_v1": "naabu/*.jsonl", "scrapling_crawl_v1": "scrapling/*.jsonl",
-             "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl"}
+             "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl", "playwright_har_v1": "har/*.har",
+             "zap_websocket_v1": "websocket/*.json"}
     hostile = _hostile()
     samples = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] + hostile[name] + [b"\xff\xfe not this"]
                for name, pattern in globs.items()}
@@ -766,7 +946,7 @@ def _samples():
 
 
 @darwin
-def test_the_five_parsers_confined_return_what_they_return_in_process(confined, monkeypatch):
+def test_the_seven_parsers_confined_return_what_they_return_in_process(confined, monkeypatch):
     children = _children(monkeypatch, confined)
     parses = 0
     for name, inputs in _samples().items():

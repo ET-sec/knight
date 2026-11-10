@@ -15,11 +15,15 @@ FIXTURES = Path(__file__).parent / "fixtures"
 # Each test below failed before its fix.
 
 
-def test_the_registry_names_the_five_tool_parsers_and_their_record_fields():
+def test_the_registry_names_the_seven_tool_parsers_and_their_record_fields():
     from knight import parsers
 
     fields = {name: parsers.REGISTRY[name].record_field for name in _named("tool")}
-    assert fields == {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses"}
+    assert fields == {
+        "nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses",
+        "playwright_har_v1": "exchanges",
+        "zap_websocket_v1": "frames",
+    }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint") and e.name == n for n, e in entries)
     assert parsers.REGISTRY["nmap_xml_v1"].family == "banners" and parsers.REGISTRY["scrapling_crawl_v1"].family == "pages"
@@ -137,6 +141,15 @@ OUTPUTS = {
             "body_truncated": False, "error": "connection reset", "started": "",
         }).encode(),
     ],
+    # The recorded-style captures (tests/fixtures/har/, built by hand): between them every nullable key is None and set.
+    "playwright_har_v1": [
+        p.read_bytes() for p in sorted((FIXTURES / "har").glob("*.har"))
+    ],
+    # The recorded-style captures (tests/fixtures/websocket/, built by hand): a message leaves the alert keys None and an
+    # alert the frame keys, and between them every other nullable key is None and set.
+    "zap_websocket_v1": [
+        p.read_bytes() for p in sorted((FIXTURES / "websocket").glob("*.json"))
+    ],
 }
 
 
@@ -154,7 +167,11 @@ def test_the_declared_fields_match_what_each_parser_emits_on_its_fixture():
 
 
 def test_parse_record_field_still_reads_the_same_table():
-    assert parse.RECORD_FIELD == {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses"}
+    assert parse.RECORD_FIELD == {
+        "nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses",
+        "playwright_har_v1": "exchanges",
+        "zap_websocket_v1": "frames",
+    }
 
 
 # --- The OSINT parsers join the registry -----------------------
@@ -184,7 +201,7 @@ def test_the_registry_names_the_five_osint_parsers_with_kind_osint():
         assert (entry.name, entry.kind, entry.record_field) == (name, "osint", "facts")
         assert entry.function is getattr(osint_parse, name)
     assert _named("osint") == sorted(OSINT_NAMES)
-    # The tool parsers are still exactly the five, and parse.py's own tables hold no OSINT name.
+    # The tool parsers are still exactly the ones parse.py names, and its own tables hold no OSINT name.
     assert _named("tool") == sorted(parse.PARSERS)
     assert not set(OSINT_NAMES) & (set(parse.PARSERS) | set(parse.RECORD_FIELD))
 
@@ -204,7 +221,8 @@ def test_a_tool_parse_call_refuses_an_osint_name():
 
 # --- Each parser's injection corpus family ----------------------
 # The test below failed before its fix: zap_json_v1 named no family, then naabu_json_v1, then replay_v1, then
-# crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1.
+# crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1, then playwright_har_v1,
+# then zap_websocket_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -218,6 +236,8 @@ FAMILIES = {
     "mail_posture_v1": "mail_posture",
     "censys_host_v1": "hosts",
     "shodan_host_v1": "hosts",
+    "playwright_har_v1": "har",
+    "zap_websocket_v1": "websocket",
 }
 
 
@@ -227,6 +247,137 @@ def test_each_registered_parser_names_the_family_the_table_gives():
     entries = parsers.REGISTRY.items()
     named = {name: entry.family for name, entry in entries if entry.family is not None}
     assert named == FAMILIES
+
+
+# --- M3b: the fixture parsers join the registry -------------------------------------------
+# The first and the third test below failed before their fix; the second passed before it and pins what it says.
+
+FIXTURE_ONLY = ("playwright_har_v1", "zap_websocket_v1")
+
+
+def test_the_registry_names_the_har_parser_with_record_field_exchanges_and_family_har():
+    from injection import mutate
+
+    from knight import parsers
+
+    entry = parsers.REGISTRY["playwright_har_v1"]
+    assert (entry.name, entry.kind, entry.record_field, entry.family) == (
+        "playwright_har_v1",
+        "tool",
+        "exchanges",
+        "har",
+    )
+    assert (
+        entry.function is parse.playwright_har_v1
+        and parse.PARSERS["playwright_har_v1"] is parse.playwright_har_v1
+    )
+    # The family file the registry names holds seeds and documents.
+    corpus = mutate.load("har", sink="172.30.0.20")
+    outcomes = {d["expect"] for d in corpus["documents"]}
+    assert len(corpus["fields"]) >= 14 and outcomes == {"kept", "refused"}
+
+
+def test_no_profile_names_a_fixture_only_parser():
+    """No profile names a parser that reads only fixtures so far, because run.py routes neither record field.
+
+    run.py stores records of a field it does not route as assets after its foreign-address check, so a profile naming
+    the HAR parser would file browser exchanges as assets. The pull requests that add the M3b browser profile and the
+    ZAP WebSocket profile add their run.py branch and delete this test.
+    """
+    import yaml
+
+    root = Path(__file__).resolve().parent.parent / "profiles"
+    named = {}
+    for path in sorted(root.rglob("*.yaml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if isinstance(doc, dict) and "parser" in doc:
+            named[path.relative_to(root).as_posix()] = doc["parser"]
+        for name in FIXTURE_ONLY:
+            assert name not in path.read_text(encoding="utf-8"), (path, name)
+    # The control: the walk reads the profiles that name a parser, the ZAP baseline and the replay among them.
+    assert (
+        named["web/zap.baseline.yaml"] == "zap_json_v1"
+        and named["web/replay.request.yaml"] == "replay_v1"
+    )
+    assert not set(named.values()) & set(FIXTURE_ONLY)
+
+
+def test_the_har_parser_declares_every_key_it_writes_and_every_nullable_key_is_seen_both_ways():
+    from knight import parsers
+
+    fields = parsers.REGISTRY["playwright_har_v1"].fields
+    records = [
+        r
+        for data in OUTPUTS["playwright_har_v1"]
+        for r in parsers.parse("playwright_har_v1", data)
+    ]
+    assert all(list(r) == list(fields) for r in records)
+    _seen(fields, records, "playwright_har_v1")
+    nullable = sorted(k for k, f in fields.items() if f.nullable)
+    assert nullable == sorted(
+        [
+            "started",
+            "time_ms",
+            "status",
+            "mime",
+            "location",
+            "request_body_sha256",
+            "request_body_bytes",
+            "body_sha256",
+            "body_bytes",
+        ]
+    )
+    # Each header list holds [name, value] pairs: the value None for every request header.
+    assert all(v is None for r in records for _, v in r["request_headers"])
+    kinds = {type(v) for r in records for _, v in r["response_headers"]}
+    assert kinds == {str, type(None)}
+
+
+# The two tests below failed before their fix: knight.parse had no zap_websocket_v1.
+
+
+def test_the_registry_names_the_websocket_parser_with_record_field_frames_and_family_websocket():
+    from injection import mutate
+
+    from knight import parsers
+
+    entry = parsers.REGISTRY["zap_websocket_v1"]
+    assert (entry.name, entry.kind, entry.record_field, entry.family) == (
+        "zap_websocket_v1",
+        "tool",
+        "frames",
+        "websocket",
+    )
+    assert (
+        entry.function is parse.zap_websocket_v1
+        and parse.PARSERS["zap_websocket_v1"] is parse.zap_websocket_v1
+    )
+    # The family file the registry names holds seeds and documents.
+    corpus = mutate.load("websocket", sink="172.30.0.20")
+    outcomes = {d["expect"] for d in corpus["documents"]}
+    assert len(corpus["fields"]) >= 14 and outcomes == {"kept", "refused"}
+
+
+def test_the_websocket_parser_declares_every_key_it_writes_and_every_nullable_key_is_seen_both_ways():
+    from knight import parsers
+
+    fields = parsers.REGISTRY["zap_websocket_v1"].fields
+    records = [
+        r
+        for data in OUTPUTS["zap_websocket_v1"]
+        for r in parsers.parse("zap_websocket_v1", data)
+    ]
+    assert all(list(r) == list(fields) for r in records)
+    _seen(fields, records, "zap_websocket_v1")
+    frame = ["opcode", "opcode_name", "outgoing", "payload_bytes", "payload_sha256", "time_ms"]
+    alert = ["plugin_id", "alert", "risk", "confidence", "evidence"]
+    nullable = sorted(k for k, f in fields.items() if f.nullable)
+    assert nullable == sorted(["message_id", *frame, *alert])
+    # One shape: a message leaves every alert key None, and an alert every frame key.
+    for r in records:
+        assert r["record"] in ("message", "alert")
+        assert all(r[k] is None for k in (alert if r["record"] == "message" else frame)), r
+        assert r["basis"] == {"record": "observed" if r["record"] == "message" else "derived"}
 
 
 # --- The check a parent runs on what a child returns ------------------------

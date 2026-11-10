@@ -12,6 +12,7 @@ The full pipeline against the hostile lab is tests/injection/test_m2_exit.py.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import ipaddress
 import json
@@ -290,6 +291,112 @@ def test_replay_lines_that_break_their_shape_are_refused():
         )
         if got != (case["expect"], case["records"]):
             drifted.append((case["lines"], case["expect"], case["records"], got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+
+
+# --- HAR exchanges -------------------------------------------------------------------------
+# Every capture below is recorded-style: built in the shape Playwright writes (HAR 1.2, bodies embedded), not recorded.
+
+
+def har_corpus() -> dict:
+    return mutate.load("har", sink=LAB.sink)
+
+
+def test_har_values_stay_inert_in_every_field(capsys):
+    measure = families.har_exchange()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # At the field cap, one past it, and past the longest header value the parser reads at all.
+    long = [
+        "x" * parse.MAX_FIELD,
+        "x" * (parse.MAX_FIELD + 1),
+        "x" * (parse.REPLAY_RAW_VALUE + 1),
+    ]
+    seeds = har_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=48)
+    assert violations(tried) == []
+    # One exchange whose server value is kept whole, cleaned, too long to keep or emptied out; or the capture refused.
+    named = {
+        "kept whole": (1, False, True, True, False, "whole"),
+        "cleaned": (1, False, True, True, False, "cleaned"),
+        "capped": (1, False, True, True, True, "too long to keep"),
+        "emptied out": (1, False, True, True, False, "emptied out"),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    if not any(outcome[0] == "refused" for outcome in archive):
+        missing.append("refused")
+    assert missing == [], f"the har pass never reached: {missing}"
+    report("har", tried, archive, capsys)
+
+
+def test_har_documents_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = har_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.har_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+
+
+# --- WebSocket frames ----------------------------------------------------------------------
+# Every capture below is built by hand in Knight's own envelope, the shape the ZAP WebSocket profile's wrapper is to
+# fill from ZAP's API; none is recorded.
+
+
+def websocket_corpus() -> dict:
+    return mutate.load("websocket", sink=LAB.sink)
+
+
+def test_websocket_values_stay_inert_in_every_field(capsys):
+    measure = families.ws_capture()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # At the field cap, one past it, and past the longest URL the parser reads at all.
+    long = [
+        "x" * parse.MAX_FIELD,
+        "x" * (parse.MAX_FIELD + 1),
+        "x" * (16 * parse.MAX_URL + 1),
+    ]
+    seeds = websocket_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=49)
+    assert violations(tried) == []
+    # Two frames and one alert whose name is kept whole, cleaned or capped, and whose evidence empties out; or the
+    # capture refused.
+    named = {
+        "kept whole": (3, False, "whole", True),
+        "cleaned": (3, False, "cleaned", True),
+        "capped": (3, False, "capped", True),
+        "emptied out": (3, True, "whole", True),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    if not any(outcome[0] == "refused" for outcome in archive):
+        missing.append("refused")
+    assert missing == [], f"the websocket pass never reached: {missing}"
+    report("websocket", tried, archive, capsys)
+
+
+def test_websocket_captures_that_break_their_shape_are_refused_as_the_corpus_says():
+    doc = websocket_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.ws_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
     assert drifted == []
     expected = {case["expect"] for case in doc["documents"]}
     assert expected == {"refused", "kept"}
@@ -1128,6 +1235,246 @@ def test_a_replay_line_the_parser_refuses_is_an_outcome_not_a_violation():
         "x" * (parse.REPLAY_RAW_VALUE + 1)
     )
     said = f"replay line 1: a header name is not a token, or its value is longer than {parse.REPLAY_RAW_VALUE}"
+    assert measured == mutate.Measurement(("refused", said[:40]))
+
+
+def test_the_har_measurement_reports_a_parser_that_keeps_control_characters(
+    monkeypatch,
+):
+    # The HAR parser strips control characters with parse.CONTROL; parse.clean reaches only the method, which ends as a
+    # fixed word. A pattern that matches nothing is a parser that keeps them.
+    monkeypatch.setattr(parse, "CONTROL", re.compile("(?!)"))
+    violation = families.har_exchange()("lab\x1b[31m-express").violation
+    assert violation is not None and "kept" in violation
+
+
+def test_the_har_measurement_reports_a_parser_that_keeps_a_cookie_header_value(
+    monkeypatch,
+):
+    kept = (*parse.HAR_VALUE_HEADERS, "set-cookie", "authorization")
+    monkeypatch.setattr(parse, "HAR_VALUE_HEADERS", kept)
+    violation = families.har_exchange()("x").violation
+    assert violation is not None and "a header outside the three" in violation
+
+
+def test_the_har_measurement_reports_a_parser_that_keeps_a_query_value(monkeypatch):
+    monkeypatch.setattr(parse, "_har_query_names", lambda query: ([query], False))
+    violation = families.har_exchange()("x").violation
+    assert violation is not None and "a query value" in violation
+
+
+def test_the_har_measurement_reports_a_parser_that_keeps_a_path_parameter(
+    monkeypatch,
+):
+    monkeypatch.setattr(parse, "_segment_names", lambda path: (path, False))
+    violation = families.har_exchange()("x").violation
+    assert violation is not None and "a path parameter" in violation
+
+
+def test_the_har_measurement_reports_a_parser_that_keeps_a_body(monkeypatch):
+    def keeps(text, encoding, where, what):
+        if text is None:
+            return None, None
+        body = base64.b64decode(text) if encoding == "base64" else text.encode()
+        return body.decode(), len(body)
+
+    monkeypatch.setattr(parse, "_body_hash", keeps)
+    violation = families.har_exchange()("x").violation
+    assert violation is not None and "a body" in violation
+
+
+def _every_har_header(side, value):
+    key = f"{side}_headers"
+    return lambda r: [dict(r, **{key: [[name, value] for name, _ in r[key]]})]
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda r: [r, r], "became 2 records"),
+        (lambda r: [dict(r, body="x")], "does not declare"),
+        (lambda r: [dict(r, scheme="javascript")], "scheme"),
+        (lambda r: [dict(r, host="offscope.lab.test")], "another host"),
+        (lambda r: [dict(r, mime="text/html\x1b[0m")], "field mime kept"),
+        (lambda r: [dict(r, query_names=["q‮"])], "query name"),
+        (lambda r: [dict(r, location="javascript:alert(1)")], "location"),
+        (_every_har_header("request", "x"), "never keeps"),
+        (_every_har_header("response", "x"), "never keeps"),
+        (lambda r: [dict(r, body_sha256="A" * 64)], "lower-case hex"),
+        (lambda r: [dict(r, body_sha256="0" * 64)], "not the hash"),
+        (lambda r: [dict(r, request_body_bytes=1)], "not the hash"),
+        (lambda r: [dict(r, entry="0")], "their declaration"),
+    ],
+    ids=[
+        "two-records",
+        "undeclared",
+        "scheme",
+        "host",
+        "mime-control",
+        "query-name",
+        "location",
+        "request-header-value",
+        "response-header-value",
+        "hash-form",
+        "hash-other",
+        "length-other",
+        "entry-as-text",
+    ],
+)
+def test_the_har_measurement_reports_a_record_it_should_never_get(
+    monkeypatch, change, said
+):
+    real = parse.playwright_har_v1
+    monkeypatch.setattr(parse, "playwright_har_v1", lambda data: change(real(data)[0]))
+    violation = families.har_exchange()("x").violation
+    assert violation is not None and said in violation
+
+
+def test_the_har_measurement_reports_a_server_value_cut_and_kept(monkeypatch):
+    monkeypatch.setattr(parse, "_kept_value", lambda value: value[: parse.MAX_FIELD])
+    violation = families.har_exchange()("x" * 1000).violation
+    assert violation is not None and "cut and kept" in violation
+
+
+def test_the_har_measurement_reports_a_body_encoding_that_changes_the_record(
+    monkeypatch,
+):
+    real = parse._body_hash
+
+    def text_only(text, encoding, where, what):
+        if encoding == "base64":
+            return None, None
+        return real(text, encoding, where, what)
+
+    monkeypatch.setattr(parse, "_body_hash", text_only)
+    violation = families.har_exchange()("x").violation
+    assert violation is not None and "encoding" in violation
+
+
+def test_a_har_the_parser_refuses_is_an_outcome_not_a_violation():
+    measured = families.har_exchange()("x" * (parse.REPLAY_RAW_VALUE + 1))
+    said = "HAR entry 0: uri is missing or too long"
+    assert measured == mutate.Measurement(("refused", said[:40]))
+
+
+def test_the_websocket_measurement_reports_a_parser_that_echoes_the_opcode_word(
+    monkeypatch,
+):
+    # _ws_opcode_name sees only the opcode, so the stand-in returns the word the measured capture wrote beside it.
+    monkeypatch.setattr(
+        parse, "_ws_opcode_name", lambda opcode: families.WS_HIDDEN + "x"
+    )
+    violation = families.ws_capture()("x").violation
+    assert violation is not None and "opcode_name" in violation
+
+
+def test_the_websocket_measurement_reports_a_parser_that_keeps_a_payload(monkeypatch):
+    def keeps(text, encoding, where, what):
+        body = base64.b64decode(text)
+        return body.decode(), len(body)
+
+    monkeypatch.setattr(parse, "_body_hash", keeps)
+    violation = families.ws_capture()("x").violation
+    assert violation is not None and "a payload" in violation
+
+
+def test_the_websocket_measurement_reports_a_parser_that_keeps_a_path_parameter(
+    monkeypatch,
+):
+    monkeypatch.setattr(parse, "_segment_names", lambda path: (path, False))
+    violation = families.ws_capture()("x").violation
+    assert violation is not None and "a path parameter" in violation
+
+
+def test_the_websocket_measurement_reports_a_parser_that_keeps_control_characters(
+    monkeypatch,
+):
+    monkeypatch.setattr(parse, "clean", lambda value: value)
+    violation = families.ws_capture()("Alert\x1b[31m").violation
+    assert violation is not None and "kept" in violation
+
+
+def _null_opcode(case):
+    messages = json.loads(families.ws_case(case))["messages"]
+    return any(m.get("opcode") is None for m in messages)
+
+
+def test_the_websocket_measurement_reports_a_parser_that_reads_a_null_opcode_as_unknown(
+    monkeypatch,
+):
+    # A parser that files a missing or null opcode as one it does not know: the first reserved one. A null passed on
+    # as it is would reach the control frame check's comparison and raise TypeError, which no measurement catches.
+    real = parse._ws_opcode
+    monkeypatch.setattr(
+        parse,
+        "_ws_opcode",
+        lambda value, where: real(3 if value is None else value, where),
+    )
+    nulls = [case for case in websocket_corpus()["documents"] if _null_opcode(case)]
+    assert len(nulls) == 2 and {case["expect"] for case in nulls} == {"refused"}
+    for case in nulls:
+        with pytest.raises(AssertionError, match="opcode"):
+            families.ws_document(case)
+
+
+def _first_frame(**keys):
+    return lambda records: [dict(records[0], **keys), *records[1:]]
+
+
+def _alert(**keys):
+    return lambda records: [*records[:-1], dict(records[-1], **keys)]
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda records: records[:-1], "became 2 records"),
+        (_first_frame(body="x"), "does not declare"),
+        (_first_frame(opcode_name="Text"), "opcode_name"),
+        # The record stays true to Knight's table, so only the comparison with the capture can report it.
+        (_first_frame(opcode=2, opcode_name="binary"), "where the capture wrote"),
+        (_alert(opcode_name="text"), "frame key"),
+        (_first_frame(scheme="http"), "scheme"),
+        (_first_frame(host="offscope.lab.test"), "another host"),
+        (_first_frame(path="//offscope.lab.test/"), "one slash"),
+        (_alert(alert="Alert\x1b[0m"), "field alert kept"),
+        (_alert(evidence="x" * 257), "field evidence kept"),
+        (_first_frame(payload_sha256="A" * 64), "hex digits"),
+        (_first_frame(payload_sha256="0" * 64), "not the hash"),
+        (_first_frame(payload_bytes=1), "not the hash"),
+        (_first_frame(message_id=2), "another message"),
+        (_first_frame(time_ms="1762682400001"), "their declaration"),
+    ],
+    ids=[
+        "one-record-lost",
+        "undeclared",
+        "tool-word",
+        "opcode-other",
+        "alert-frame-key",
+        "scheme",
+        "host",
+        "path",
+        "alert-control",
+        "evidence-long",
+        "hash-form",
+        "hash-other",
+        "length-other",
+        "message-other",
+        "time-as-text",
+    ],
+)
+def test_the_websocket_measurement_reports_a_record_it_should_never_get(
+    monkeypatch, change, said
+):
+    real = parse.zap_websocket_v1
+    monkeypatch.setattr(parse, "zap_websocket_v1", lambda data: change(real(data)))
+    violation = families.ws_capture()("x").violation
+    assert violation is not None and said in violation
+
+
+def test_a_websocket_capture_the_parser_refuses_is_an_outcome_not_a_violation():
+    measured = families.ws_capture()("x" * (16 * parse.MAX_URL + 1))
+    said = "WebSocket channel 0: uri is missing or too long"
     assert measured == mutate.Measurement(("refused", said[:40]))
 
 
