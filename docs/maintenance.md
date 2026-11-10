@@ -172,6 +172,7 @@ Every job below is in `.github/workflows/ci.yml`, except the daily tool freshnes
 | Daily | Every pinned image and release binary compared with upstream (versions behind and days behind), and each image Knight builds, plus each pinned image that runs as it is, scanned with Grype for fixable Critical and High vulnerabilities, in one issue titled "Tool freshness" that the workflow opens, updates and closes ([tool-freshness.md](tool-freshness.md)); when a newer OPA release is out, the issue opens with the heading "OPA is behind" ([below](#opa-is-behind)) | `tool-freshness` workflow |
 | By hand | The upstream image pins in `profiles/` (nmap, naabu), which Dependabot cannot read: the freshness issue says when they are behind, and a maintainer opens the pull request | Maintainer |
 | By hand | The owner's proof and the lookup of target names off the lab against public DNS: `KNIGHT_LIVE_DNS=1 python -m pytest tests/test_doh_live.py`, after changing the resolvers, refreshing the root trust anchors or updating dnspython | Maintainer |
+| Each milestone close, by hand (`workflow_dispatch`) | The unit tests of every shard `ci.yml` lists, on Windows x64 (`windows-latest`) and Windows arm64 (`windows-11-arm`), each shard's JUnit report kept as an artifact of the run | `milestone-windows` workflow (`.github/workflows/milestone-windows.yml`) |
 | Each release | METRICS.md regenerated from the lab golden run, per model | Release workflow (Release milestone) |
 
 ### The workflow guard
