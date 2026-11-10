@@ -254,7 +254,7 @@ def test_the_one_port_moves_the_hash(root):
 
 @pytest.mark.parametrize("key,value", [("last_reviewed", "2027-01-01"), ("notes", "reviewed again"), ("license", "MIT"),
                                        ("upstream", "https://example.com/zap"), ("origin", "in_house"), ("wrapper", "zap2/"),
-                                       ("planned_profiles", [])])
+                                       ("planned_profiles", []), ("staging_only", {"reason": "x"})])
 def test_last_reviewed_bump_leaves_the_hash(root, key, value):
     before = zap(root)
     set_entry(root, "zap", key, value)

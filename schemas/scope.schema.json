@@ -152,6 +152,19 @@
             }
           }
         },
+        "environments": {
+          "description": "Which targets are staging and which are production, one row per target, written as the target is written in targets. A target with no row is production. The rows are signed with the scope and shown in the signing summary. The gate refuses a tool the catalog marks staging_only on any target not marked staging, and refuses every call outside the osint lane when a row names no target, names one twice or is malformed.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["target", "environment"],
+            "additionalProperties": false,
+            "properties": {
+              "target": { "$ref": "#/$defs/entry" },
+              "environment": { "type": "string", "enum": ["staging", "production"] }
+            }
+          }
+        },
         "knowledge": {
           "description": "What the tester is given before testing starts. black_box: targets only. gray_box and white_box: what is provided is listed. The gate refuses a black_box scope that lists provided material or test accounts.",
           "type": "object",

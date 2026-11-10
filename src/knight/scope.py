@@ -163,6 +163,23 @@ def _recheck(scope: dict[str, Any]) -> str:
     return f"{auth['recheck_minutes']} minutes"
 
 
+def _environments(value: Any) -> str:
+    """The environment rows as the signer should read them: the staging targets, then the production ones, in the order written.
+
+    A row with any other environment value gets a group of its own under that value, and a row that is not a mapping
+    is left out, so a malformed field shows instead of raising; the schema refuses both before a scope is signed.
+    """
+    if not isinstance(value, list):
+        return repr(value)
+    groups: dict[str, list[str]] = {"staging": [], "production": []}
+    for row in value:
+        if isinstance(row, dict):
+            word = row.get("environment")
+            key = word if isinstance(word, str) and word in ("staging", "production") else repr(word)
+            groups.setdefault(key, []).append(str(row.get("target")))
+    return "; ".join(f"{word}: {', '.join(targets) or 'none'}" for word, targets in groups.items())
+
+
 def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     """What a person sees before touching an authenticator for a scope: what it covers and every field that grants authority.
 
@@ -198,6 +215,9 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
             return ", ".join(str(x) for x in value) if isinstance(value, list) else str(value)
 
         parts.append(f"address families {families('address_families')}, resolved families {families('resolved_families')}")
+    # Which targets are marked staging and which production, only when the scope marks any. A target with no row is production.
+    if "environments" in scope:
+        parts.append(f"environments {_environments(scope['environments'])}")
     # The authority the scope claims, and how the target's owner is to prove it (decision 0014).
     auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
     proof = f"authorization {auth.get('mode') or 'none'}"

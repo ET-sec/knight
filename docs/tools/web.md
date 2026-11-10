@@ -225,6 +225,10 @@ knight findings lab-001 --status verified
 
 graphql-cop runs 12 checks for common GraphQL misconfigurations, such as introspection left on and batching, and prints curl reproductions; MIT license [16]. Class `scan`. grpcurl lists and calls gRPC services through server reflection; MIT license [17]. Class `recon`, limited to `list` and `describe` so it cannot call methods. Both are in the catalog as `proposed`.
 
+### smugglex and the Web Cache Vulnerability Scanner
+
+smugglex checks for request smuggling, and the Web Cache Vulnerability Scanner, `web-cache-vulnerability-scanner` in the catalog, checks for cache poisoning and cache deception; both are in the catalog as `proposed`, class `exploit`, so the gate refuses them, and neither has a profile or an image yet. Each carries `staging_only` in the catalog, because smuggling can poison other users' requests on a shared front end and a poisoned cache serves real users, so once promoted it will run only against a target the signed scope marks staging under `environments` ([How targets match](../scope.md#how-targets-match)).
+
 ## Paid alternatives
 
 | Replaces | Product | What it adds | Pricing model | When the upgrade is worth it |

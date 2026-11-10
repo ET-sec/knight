@@ -161,6 +161,28 @@ def test_the_gate_reads_the_tracked_policy_and_catalog():
         assert "data.verification" not in (REPO / name).read_text(encoding="utf-8"), name
 
 
+@needs_opa
+def test_ask_refuses_a_staging_only_tool_on_a_production_target(verified):  # noqa: F811 - fixture
+    # The staging marker: the catalog bytes the harness hands the gate carry staging_only, and the gate refuses the
+    # call on a target the signed scope does not mark staging. Before the rule the marked call was allowed.
+    catalog = (REPO / gate.CATALOG).read_bytes()
+    entry = b"    nmap:\n      lanes: [scout]\n"
+    assert catalog.count(entry) == 1
+    marked = catalog.replace(entry, b"    nmap:\n      staging_only:\n        reason: a test marks it\n      lanes: [scout]\n")
+    assert gate.ask(dict(SCAN), verified[0], catalog=catalog).allow
+    refused = gate.ask(dict(SCAN), verified[0], catalog=marked)
+    assert not refused.allow and not refused.run_wide and not refused.needs_signature
+    assert refused.reasons == [
+        '"nmap" runs only against staging (a test marks it), and target "juice-shop.lab.test" matches scope target '
+        "\"juice-shop.lab.test\", which is not marked staging in the scope's environments",
+    ]
+    production = dict(verified[0], environments=[{"target": "juice-shop.lab.test", "environment": "production"}])
+    assert gate.ask(dict(SCAN), production, catalog=marked).reasons == refused.reasons
+    staging = dict(verified[0], environments=[{"target": "juice-shop.lab.test", "environment": "staging"}])
+    allowed = gate.ask(dict(SCAN), staging, catalog=marked)
+    assert allowed.allow and allowed.reasons == []
+
+
 # Slice 1.6: the gate's answer when OPA fails.
 
 

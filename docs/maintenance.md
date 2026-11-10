@@ -138,11 +138,11 @@ A slice pull request adds its own entry to `merged_slices` at the top of `facts.
 | `scan_max_days` | 14 | `src/knight/images.py` `SCAN_MAX_DAYS` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 515 | count of policy_tests |
+| `policy_tests` | 538 | count of policy_tests |
 | `required_checks` | five | count of required_ci_jobs |
-| `catalog_tools` | 41 | count of catalog_tools |
+| `catalog_tools` | 43 | count of catalog_tools |
 | `catalog_current` | 19 | count of catalog_status:current |
-| `catalog_proposed` | 22 | count of catalog_status:proposed |
+| `catalog_proposed` | 24 | count of catalog_status:proposed |
 | `catalog_grandfathered` | nine | count of catalog_grandfathered |
 | `catalog_lanes` | 12 | count of catalog_lanes |
 | `catalog_in_house` | 8 | count of catalog_origin:in_house |

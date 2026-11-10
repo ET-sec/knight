@@ -368,6 +368,54 @@ def test_planned_profiles_name_only_known_profiles(check):
     assert any("planned_profiles must list profiles" in e for e in check(lambda t: t["zap"].update(planned_profiles=["turbo"])))
 
 
+STAGING_REASON = "catalog: zap staging_only needs a reason: a line of text saying why the tool runs only against staging"
+STAGING_MAPPING = "catalog: zap staging_only must be a mapping with a reason and an optional profiles list"
+STAGING_PROFILES = "catalog: zap staging_only profiles must be a non-empty list of profiles the tool's profiles map names"
+
+
+def _staging(tool, value):
+    return lambda t: t[tool].update(staging_only=value)
+
+
+@pytest.mark.parametrize("value", [{}, {"reason": ""}, {"reason": "   "}, {"reason": 7}, {"reason": ["poisons a cache"]},
+                                   {"reason": None}, {"profiles": ["active"]}])
+def test_staging_only_needs_a_reason(check, value):
+    assert check(_staging("zap", value)) == [STAGING_REASON]
+
+
+@pytest.mark.parametrize("value", [None, "poisons a cache", ["poisons a cache"], 1, True])
+def test_staging_only_must_be_a_mapping_with_known_keys_only(check, value):
+    assert check(_staging("zap", value)) == [STAGING_MAPPING]
+
+
+def test_staging_only_takes_no_key_but_reason_and_profiles(check):
+    edit = _staging("zap", {"reason": "poisons a cache", "profile": ["active"], "why": "x"})
+    assert check(edit) == ["catalog: zap staging_only takes only reason and profiles, not ['profile', 'why']"]
+
+
+@pytest.mark.parametrize("profiles", [["turbo"], ["active", "turbo"], [], "active", {"active": True}, [["active"]], None])
+def test_staging_only_profiles_name_only_known_profiles(check, profiles):
+    assert check(_staging("zap", {"reason": "poisons a cache", "profiles": profiles})) == [STAGING_PROFILES]
+    assert check(_staging("zap", {"reason": "poisons a cache", "profiles": ["active"]})) == []
+    # A tool with no profiles map has no profile a list could name.
+    assert check(_staging("nmap", {"reason": "x", "profiles": ["default"]})) == [STAGING_PROFILES.replace("zap", "nmap")]
+
+
+def test_staging_only_with_a_reason_passes(check):
+    # The shape the two staging-only catalog entries take: a reason on the tool, and profiles only when a part of it is.
+    assert check(_staging("nmap", {"reason": "it can poison other users' requests on a shared front end"})) == []
+    assert check(_staging("zap", {"reason": "it changes data on the target", "profiles": ["active", "baseline"]})) == []
+
+
+def test_staging_only_is_refused_on_a_tool_whose_lanes_are_osint_only(check):
+    # The gate judges an osint call on a subject through its own checks, which hold no staging rule, so the key on an
+    # osint source would cover nothing. A tool outside the osint lane keeps it.
+    assert check(_staging("crtsh", {"reason": "x"})) == [
+        "catalog: crtsh staging_only marks a tool whose lanes are osint only, and the gate judges an osint call on a "
+        "subject, never on a target the scope marks staging, so the key would cover nothing; take it off"]
+    assert check(_staging("nmap", {"reason": "x"})) == []
+
+
 def test_single_port_in_the_catalog_and_egress_port_in_the_file_must_agree(check):
     assert any("scrapling.fetch.yaml egress_port and scrapling's single_port list disagree" in e for e in check(lambda t: t["scrapling"].pop("single_port")))
     f = check.root / "profiles" / "scout" / "nmap.yaml"

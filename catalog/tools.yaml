@@ -34,6 +34,13 @@
 # planned_profiles: optional list of catalog profiles that are classed but
 #         have no profile file yet, so knight run refuses them. Every other
 #         profile of a current or deprecated tool needs its file.
+# staging_only: optional mapping for a tool that may run only against a
+#         target the scope marks staging. The gate reads the marks from the
+#         signed scope's environments list, where a target with no row is
+#         production. reason: required, a line of text saying why the tool
+#         runs only against staging; scripts/check_repo.py fails the key
+#         without one. profiles: optional list of the tool's catalog profiles
+#         the key covers; without it the key covers every call to the tool.
 # grandfathered: optional milestone (for example M6) for a tool that the gate
 #         allows but that has no profile file yet. knight run, knight tools
 #         and the advisor menu refuse it even once a file appears, and the
@@ -333,6 +340,28 @@ catalog:
       license: MIT
       upstream: https://github.com/fullstorydev/grpcurl
       last_reviewed: 2026-10-13
+    smugglex:
+      lanes: [web]
+      class: exploit
+      status: proposed
+      origin: third_party
+      license: MIT
+      upstream: https://github.com/hahwul/smugglex
+      last_reviewed: 2026-11-09
+      staging_only:
+        reason: request smuggling can poison the requests of other users of a shared front end
+      notes: request smuggling checks, written in Rust with JSON output; a young project, so it is reviewed before any profile is written. No profile or image exists yet
+    web-cache-vulnerability-scanner:
+      lanes: [web]
+      class: exploit
+      status: proposed
+      origin: third_party
+      license: Apache-2.0
+      upstream: https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner
+      last_reviewed: 2026-11-09
+      staging_only:
+        reason: a poisoned cache serves the poisoned response to real users
+      notes: Hackmanit's Web Cache Vulnerability Scanner, for cache poisoning and cache deception. No profile or image exists yet
     bloodhound:
       lanes: [identity]
       class: analyze

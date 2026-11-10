@@ -507,6 +507,88 @@ def test_the_signing_summary_names_the_techniques_and_recheck():
     assert "techniques none" in scope.summary(base | {"techniques": []})
 
 
+# Each target may be marked staging or production, in rows signed with the scope. A target with no
+# row is production.
+ENVIRONMENTS = [
+    {"target": "juice-shop.lab.test", "environment": "staging"},
+    {"target": "198.51.100.0/24", "environment": "production"},
+    {"target": "staging.example.com", "environment": "staging"},
+]
+
+
+def test_a_scope_with_environments_passes_the_schema(lab, keys):
+    doc = yaml.safe_load(lab.read_text())
+    for rows in ([], ENVIRONMENTS[:1], ENVIRONMENTS):
+        doc["scope"]["environments"] = rows
+        assert schema.check_scope(doc) == [], rows
+    lab.write_text(yaml.safe_dump(doc))
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["environments"] == ENVIRONMENTS
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"target": "juice-shop.lab.test"},
+        {"environment": "staging"},
+        {"target": "juice-shop.lab.test", "environment": "prod"},
+        {"target": "juice-shop.lab.test", "environment": "Staging"},
+        {"target": "juice-shop.lab.test", "environment": "staging", "tier": "low"},
+        {"target": "juice-shop.lab.test", "environment": 1},
+        {"target": 1, "environment": "staging"},
+        {"target": "", "environment": "staging"},
+        {"target": "juice-shop .lab.test", "environment": "staging"},
+        "juice-shop.lab.test",
+    ],
+)
+def test_environment_rows_need_a_target_and_an_environment_from_the_two_words(row):
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["environments"] = [{"target": "juice-shop.lab.test", "environment": "production"}]
+    assert schema.check_scope(doc) == []
+    doc["scope"]["environments"] = [{"target": "juice-shop.lab.test", "environment": "production"}, row]
+    problems = schema.check_scope(doc)
+    assert problems and all("scope.environments" in p for p in problems), problems
+    doc["scope"]["environments"] = {"juice-shop.lab.test": "staging"}
+    problems = schema.check_scope(doc)
+    assert problems and all("scope.environments" in p for p in problems), problems
+
+
+# The summary of a scope without the field, as it was before the field existed.
+SUMMARY_BASE = {"engagement": "e", "operator": "o", "targets": ["juice-shop.lab.test", "198.51.100.0/24"], "window": {"start": "s", "end": "x"}}
+SUMMARY_BEFORE = (
+    "scope for engagement e, operator o; targets juice-shop.lab.test, 198.51.100.0/24; window s to x; approvers none; "
+    "approval signers ed25519; require attestation no; autonomy ask, never-auto lifted: none; standing approvals 0; "
+    "capture none; techniques not listed; recheck 5 minutes by default; authorization none"
+)
+
+
+def test_the_signing_summary_names_each_environment_row_and_a_scope_without_the_field_summarizes_as_before():
+    assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
+    fragment = "environments staging: juice-shop.lab.test, staging.example.com; production: 198.51.100.0/24"
+    text = scope.summary(SUMMARY_BASE | {"environments": ENVIRONMENTS})
+    assert f"; {fragment}; " in text
+    assert text.replace(f"; {fragment}", "") == SUMMARY_BEFORE
+    assert "environments staging: none; production: none;" in scope.summary(SUMMARY_BASE | {"environments": []})
+    assert "environments staging: juice-shop.lab.test; production: none;" in scope.summary(SUMMARY_BASE | {"environments": ENVIRONMENTS[:1]})
+    # A malformed field is shown, never raised on; the schema refuses it before a signer sees it.
+    assert "environments 'staging';" in scope.summary(SUMMARY_BASE | {"environments": "staging"})
+    odd = scope.summary(SUMMARY_BASE | {"environments": ["x", ENVIRONMENTS[0], {"target": "a.test", "environment": "prod"}, {"target": "b.test", "environment": ["staging"]}]})
+    assert "environments staging: juice-shop.lab.test; production: none; 'prod': a.test; ['staging']: b.test;" in odd
+
+
+def test_changing_an_environment_breaks_the_signature(lab, keys):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["environments"] = [{"target": "juice-shop.lab.test", "environment": "production"}]
+    lab.write_text(yaml.safe_dump(doc))
+    scope.sign(lab, keys[0])
+    signed = scope.canonical_bytes(scope.load(lab))
+    lab.write_text(lab.read_text().replace("environment: production", "environment: staging"))
+    assert scope.load(lab)["environments"] == [{"target": "juice-shop.lab.test", "environment": "staging"}]
+    assert scope.canonical_bytes(scope.load(lab)) != signed
+    with pytest.raises(scope.ScopeError, match="signature on .* does not match its contents"):
+        scope.verify(lab, keys[1])
+
+
 # GA-236: signing with the key file alone shows what is signed, since no authenticator shows it. Failed before 3A/10:
 # knight scope sign printed one line, "signed ...".
 def _sign_out(path, keys, capsys):

@@ -349,6 +349,26 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         single = t.get("single_port", [])
         if not isinstance(single, list) or not set(single) <= set(t.get("profiles") or {}):
             errors.append(f"catalog: {name} single_port must list profiles the tool's profiles map names")
+        # A staging-only tool says why, and a profiles list under it names only the tool's own profiles, at least one.
+        # The gate judges an osint call through osint_checks, which hold no staging rule, so the key on a tool whose
+        # lanes are osint only would cover nothing.
+        if "staging_only" in t:
+            marker = t["staging_only"]
+            if set(t["lanes"]) == {"osint"}:
+                errors.append(f"catalog: {name} staging_only marks a tool whose lanes are osint only, and the gate judges an osint call on a subject, never on a target the scope marks staging, so the key would cover nothing; take it off")
+            if not isinstance(marker, dict):
+                errors.append(f"catalog: {name} staging_only must be a mapping with a reason and an optional profiles list")
+            else:
+                extra = sorted(str(k) for k in marker if k not in ("reason", "profiles"))
+                if extra:
+                    errors.append(f"catalog: {name} staging_only takes only reason and profiles, not {extra}")
+                reason = marker.get("reason")
+                if not isinstance(reason, str) or not reason.strip():
+                    errors.append(f"catalog: {name} staging_only needs a reason: a line of text saying why the tool runs only against staging")
+                marked = marker.get("profiles")
+                if "profiles" in marker and not (isinstance(marked, list) and marked and all(isinstance(p, str) for p in marked)
+                                                 and set(marked) <= set(t.get("profiles") or {})):
+                    errors.append(f"catalog: {name} staging_only profiles must be a non-empty list of profiles the tool's profiles map names")
         # A profile listed under planned_profiles is classed for the gate but has no file yet, and must not have one.
         planned = t.get("planned_profiles", [])
         if not isinstance(planned, list) or not set(planned) <= set(t.get("profiles") or {}):

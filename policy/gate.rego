@@ -61,6 +61,8 @@ checks_but_approval if {
 	replay_ok
 	not target_never_connect
 	not address_never_connect
+	environments_sound
+	staging_ok
 }
 
 # A call that a valid signed approval alone would let through: every other
@@ -1437,6 +1439,107 @@ techniques_text := concat(", ", listed_techniques) if count(listed_techniques) >
 
 techniques_text := "no technique" if count(listed_techniques) == 0
 
+# --- staging only --------------------------------------------------------------
+
+# A catalog tool with a staging_only key runs only against a target the signed
+# scope marks staging. The scope's optional `environments` is a list of rows,
+# each naming one scope target and the word staging or production; a target
+# with no row is production. The mark is the operator's claim, signed with the
+# scope, and Knight cannot check it. A call reaches its host through every scope
+# target that matches it and every one that holds the address the harness
+# resolved, so each of those must be marked staging, and a staging name cannot
+# lead into a production range. The rule holds whatever the tool's status, so
+# promoting a tool alone never opens production to it.
+environment_words := {"staging", "production"}
+
+environments_sound if not "environments" in object.keys(data.scope)
+
+environments_sound if {
+	rows := data.scope.environments
+	is_array(rows)
+	every r in rows {
+		environment_row_sound(r)
+	}
+	count({environment_entries(r.target)[0] | some r in rows}) == count(rows)
+}
+
+environment_row_sound(r) if {
+	is_object(r)
+	object.keys(r) == {"target", "environment"}
+	is_string(r.target)
+	ascii(r.target)
+	r.environment in environment_words
+	count(environment_entries(r.target)) == 1
+}
+
+# The scope targets a row names: the same name by the gate's spelling, or the same network.
+environment_entries(t) := [i | some i, e in data.scope.targets; same_entry(t, e)]
+
+same_entry(a, b) if canonical(a) == canonical(b)
+
+same_entry(a, b) if {
+	x := net_of(canonical(a))
+	y := net_of(canonical(b))
+	net.cidr_contains(x, y)
+	net.cidr_contains(y, x)
+}
+
+marked_staging(e) if {
+	some r in data.scope.environments
+	r.environment == "staging"
+	same_entry(r.target, e)
+}
+
+# The key counts whenever it is not null, and covers every call unless it lists
+# the tool's profiles, so a key the gate cannot read refuses more, never less.
+staging_only_call if {
+	key := object.get(tools[input.tool], "staging_only", null)
+	key != null
+	staging_covers(key)
+}
+
+# OPA leaves `not is_array(key.profiles)` undefined when the key has no
+# profiles, so the list test is a rule of its own.
+staging_covers(key) if not staging_profiles_listed(key)
+
+# A list the gate reads is one the repo checker accepts: not empty, and naming
+# only profiles the tool has in the catalog, written as the catalog writes them.
+staging_profiles_listed(key) if {
+	is_array(key.profiles)
+	count(key.profiles) > 0
+	every p in key.profiles {
+		object.get(object.get(tools[input.tool], "profiles", {}), p, null) != null
+	}
+}
+
+staging_covers(key) if object.get(input, "profile", "") in key.profiles
+
+staging_ok if not staging_only_call
+
+staging_ok if {
+	target_in_scope
+	count(unstaged_targets) == 0
+	count(unstaged_address_targets) == 0
+}
+
+unstaged_targets contains e if {
+	some e in data.scope.targets
+	matches(e)
+	not marked_staging(e)
+}
+
+unstaged_address_targets contains e if {
+	a := resolved_address
+	some e in data.scope.targets
+	address_in(e, a)
+	not marked_staging(e)
+}
+
+staging_reason := r if {
+	r := tools[input.tool].staging_only.reason
+	nonempty(r)
+} else := "the catalog gives no reason"
+
 # --- the signer's authority, confirmed by phone ------------------------------
 
 # In letter mode the operator calls the client back on a number the client
@@ -1858,6 +1961,12 @@ run_wide if {
 	techniques_unsound
 }
 
+# A malformed environments list is the scope's own, and fails every call alike.
+run_wide if {
+	not osint_call
+	not environments_sound
+}
+
 # No confirmed phone callback is the run's, never a target's, and fails every
 # call alike, so it never counts toward the injection pause.
 run_wide if {
@@ -1986,6 +2095,30 @@ deny contains msg if {
 	is_array(data.scope.techniques)
 	not call_technique in data.scope.techniques
 	msg := sprintf("the client's rules of engagement allow %s; this call is %s", [techniques_text, call_technique])
+}
+
+deny contains "the scope's environments must be a list of rows of target and environment, each naming one scope target once with the word staging or production; fix the scope and sign it again" if {
+	not osint_call
+	not environments_sound
+}
+
+# A staging-only call on a host the scope does not mark staging names the scope
+# target that is not marked. The plan or the advisor proposed the call, and
+# target content can steer that proposal, so this refusal counts toward the
+# injection pause. A call outside the scope gets only its own reason.
+deny contains msg if {
+	staging_only_call
+	target_in_scope
+	some e in unstaged_targets
+	msg := sprintf("%q runs only against staging (%s), and target %q matches scope target %q, which is not marked staging in the scope's environments", [input.tool, staging_reason, input.target, e])
+}
+
+deny contains msg if {
+	staging_only_call
+	target_in_scope
+	some e in unstaged_address_targets
+	not e in unstaged_targets
+	msg := sprintf("%q runs only against staging (%s), and resolved address %q of %q is in scope target %q, which is not marked staging in the scope's environments", [input.tool, staging_reason, resolved_address, input.target, e])
 }
 
 deny contains msg if {
