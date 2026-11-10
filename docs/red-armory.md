@@ -48,6 +48,8 @@ Stealth against an in-scope target is planned as the `stealth` profile of the Sc
 
 **First look (2026-10-14, version 0.4.15).** Runs over stdio by default. The HTTP transport requires a bearer token unless started with `--no-auth`, and has DNS rebinding protection only when started with `--allowed-host`. The package makes no `eval` or `exec` calls, but its `scrapling shell` command is an IPython console that runs whatever code it is given. One helper runs two fixed `playwright install` commands without a shell, and one of them installs operating system packages. Its extract commands have an `--ai-targeted` mode that strips hidden elements, comments and zero-width characters to reduce prompt injection.
 
+**0.5 (2026-11-09).** Scrapling 0.5 made breaking changes to the MCP server, so the first look above describes 0.4.15 only. The assessment is redone when Knight's Scrapling pin moves to 0.5.1.
+
 **Why it stays on the shelf.** Knight's rule is that a model never reads raw target text; tool output goes through a parser into typed fields, and prose goes only to the quarantined reader (see [how-knight-decides.md](how-knight-decides.md)). The MCP server gives the model the page itself, and the model then chooses what to fetch next, which moves a decision from the deterministic selector to the model. `--ai-targeted` lowers the injection risk but leaves some.
 
 **What would have to be true to bring it in.** A full review of the server and its dependencies at a pinned version, with no malicious or hidden behavior found; the server reachable only from the quarantined reader, never from the planner; every fetch it makes still asking the gate, inside the egress guard. A likely use: the advisor reading a page summary when a human asks for it.
