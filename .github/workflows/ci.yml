@@ -272,6 +272,7 @@ jobs:
           tests/test_binding.py
           tests/test_broker.py
           tests/test_callback.py
+          tests/test_check_images_arch.py
           tests/test_check_repo_authorization.py
           tests/test_check_repo_knightd.py
           tests/test_check_repo_parsers.py
