@@ -91,7 +91,13 @@ class Redactor:
 
     def person(self, value: Any, category: str) -> dict[str, str] | None:
         """The token and category for one person-identifying value, None when dropped or withheld."""
-        if not isinstance(value, str) or not value.strip():
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            # A number, list or object where a person's text belongs is dropped, and still counted.
+            self.counts[OTHER] += 1
+            return None
+        if not value.strip():
             return None
         if WITHHELD.search(value):
             self.withheld += 1
@@ -174,21 +180,60 @@ def _json(body: bytes, what: str) -> Any:
 # --- crt.sh --------------------------------------------------------------------
 
 
-def _issuer(dn: Any, red: Redactor) -> str | None:
-    """The organization (O=) in a certificate authority's distinguished name: an organization, never a person.
+def _dn_parts(dn: str) -> list[str] | None:
+    """A distinguished name split on its commas, honoring double quotes and backslash escapes (RFC 4514).
 
-    An O= value holding '@' is a mailbox, which is a person's: it is counted as one and no issuer is kept.
+    None when a quote is left open, since then no part's end is known.
     """
-    if not isinstance(dn, str):
+    parts: list[str] = []
+    part: list[str] = []
+    quoted = escaped = False
+    for ch in dn:
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            quoted = not quoted
+        elif ch == "," and not quoted:
+            parts.append("".join(part))
+            part = []
+            continue
+        part.append(ch)
+    if quoted or escaped:
         return None
-    m = re.search(r'(?:^|,\s*)O=(?:"([^"]{1,256})"|([^,]{1,256}))', dn[:2048])
-    if m is None:
+    parts.append("".join(part))
+    return parts
+
+
+def _issuer(dn: Any, red: Redactor) -> str | None:
+    """The organization (O=) in a certificate authority's distinguished name (DN): an organization, never a person.
+
+    A DN longer than 2048 characters is refused whole, since a cut could hide a mailbox past it. The DN is split on
+    unquoted, unescaped commas and each O= is read whole, its hex pair escapes (\\40 is '@') decoded as UTF-8 before
+    the single character ones. An O= value holding '@' is a mailbox, which is a person's: when any O= holds one, each
+    such value is counted as one and no issuer is kept. Otherwise the last O= is the issuer.
+    """
+    if not isinstance(dn, str) or len(dn) > 2048:
         return None
-    value = m.group(1) or m.group(2)
-    if "@" in value:
+    parts = _dn_parts(dn)
+    if parts is None:
+        return None
+    values: list[str] = []
+    for key, _, raw in (p.partition("=") for p in parts):
+        if key.strip().upper() != "O":
+            continue
+        value = raw.strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        value = re.sub(r"(?:\\[0-9A-Fa-f]{2})+", lambda m: bytes.fromhex(m.group(0).replace("\\", "")).decode("utf-8", "replace"), value)
+        values.append(re.sub(r"\\(.)", r"\1", value))
+    mailboxes = [v for v in values if "@" in v]
+    for value in mailboxes:
         red.person(value, _email_category(value, "certificate issuer email"))
+    if mailboxes or not values:
         return None
-    return clean(value)
+    return clean(values[-1]) or None
 
 
 def crtsh_json_v1(body: bytes, subject: str, red: Redactor, under: list[str] | None = None) -> dict[str, Any]:
@@ -459,7 +504,7 @@ def rdap_json_v1(body: bytes, subject: str, kind: str, red: Redactor) -> dict[st
     facts: list[dict[str, Any]] = []
     if kind == "domain":
         if cls != "domain":
-            raise ParseError(f"the RDAP reply for a domain is a {clean(str(cls))!r} object")
+            raise ParseError("the RDAP reply for a domain is not a domain object")
         if _host(doc.get("ldhName")) != subject:
             raise ParseError("the RDAP reply is for a different domain than the one asked about")
         servers = sorted({h for ns in (doc.get("nameservers") or [])[:MAX_ITEMS] if isinstance(ns, dict) and (h := _host(ns.get("ldhName")))}) if isinstance(doc.get("nameservers"), list) else []
@@ -478,7 +523,7 @@ def rdap_json_v1(body: bytes, subject: str, kind: str, red: Redactor) -> dict[st
         facts += [{"kind": "name", "value": h, "basis": "derived", "found_in": "registry name server list", "under_subject": _under(h, subject)} for h in servers]
     else:
         if cls != "ip network":
-            raise ParseError(f"the RDAP reply for an address range is a {clean(str(cls))!r} object")
+            raise ParseError("the RDAP reply for an address range is not an ip network object")
         blocks = _blocks(doc)
         asked = ipaddress.ip_network(subject, strict=False)
         if not any(asked.version == ipaddress.ip_network(b).version and asked.subnet_of(ipaddress.ip_network(b)) for b in blocks):
