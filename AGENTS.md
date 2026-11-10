@@ -46,6 +46,7 @@ opa eval --fail --format raw -d policy -d catalog -d examples/scope 'x := data.k
 KNIGHT_TEST_OPA=<a release binary> PYTHONPATH=src python -m pytest -q -n auto
 python scripts/check_repo.py
 python scripts/facts.py --check
+python scripts/locked_policy.py --since origin/main   # compares the branch with its merge base on origin/main; CI names refs/remotes/origin/main in full, since its checkout fetches every tag and git reads a tag named origin/main first
 gitleaks git . --redact --no-banner --config .gitleaks.toml
 zizmor --offline --no-config --no-ignores --collect=all --strict-collection .github   # when a workflow changes; CI runs it online
 ```

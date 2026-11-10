@@ -3,9 +3,12 @@
 import importlib.util
 import re
 import shlex
+import subprocess
 from pathlib import Path
 
 import yaml
+from lockedsteps import RUNTIME_STEP, SINCE_STEP
+from opabin import needs_opa
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -2597,3 +2600,281 @@ def test_limitations_says_the_metrics_file_is_unsigned_and_the_key_is_a_regressi
     key = (ROOT.joinpath(*demo.ANSWER_KEY)).read_text(encoding="utf-8")
     assert "pinned to recorded output" in key and "regression key" in key
     assert counts["dropped"] == 0
+
+
+# --- locked policy tests: the Known gaps rows for the limits of policy/locked.txt and its check ---------------
+
+EXCLUDED_RULE = "target_excluded if {\n\tsome e in data.scope.excluded\n"
+
+
+def _locked_policy(monkeypatch):
+    """scripts/locked_policy.py, loaded by path; it imports scripts/tracked.py."""
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("locked_policy_for_limitations", ROOT / "scripts" / "locked_policy.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _locked_snapshot(locked, text: str | None = None):
+    """The working tree's Rego files under policy/ and data files, with policy/locked.txt as `text` or as it is."""
+    files = {str(p.relative_to(ROOT)): p.read_text(encoding="utf-8") for p in sorted((ROOT / "policy").glob("*.rego"))}
+    files.update({path: (ROOT / path).read_text(encoding="utf-8") for path in locked.DATA_FILES})
+    listed = (ROOT / locked.LOCKED).read_text(encoding="utf-8") if text is None else text
+    return locked.Snapshot(files, listed)
+
+
+# A phrase of the gap cell of each locked policy row, the first one apart, which the docs test reads in full.
+LOCKED_ROWS = (
+    "so two pull requests can change a test and then its rule",
+    "keyed on an input no locked test sets",
+    "rewritten into a date bomb",
+    "from that pull request's own checkout",
+    "parses `RULE_FILES` from `src/knight/gate.py` with `ast`",
+    "can hold a top-level key other than `catalog`",
+    "reads Rego with its own cut of the text",
+    "OPA's nondeterministic flag leaves out built-ins",
+)
+
+
+def _locked_row(lead: str, *phrases: str) -> tuple[str, str, str]:
+    """The one Known gaps row whose gap cell says `lead`, holding each of `phrases` in its cells."""
+    found = [row for row in _gap_rows() if lead in row[0]]
+    assert len(found) == 1, f"{len(found)} Known gaps rows name {lead!r} in their gap cell"
+    for phrase in phrases:
+        assert phrase in " | ".join(found[0]), phrase
+    return found[0]
+
+
+def _changed(snapshot, path: str, old: str, new: str):
+    """`snapshot` with the one `old` text of `path` replaced by `new`."""
+    assert snapshot.files[path].count(old) == 1, (path, old)
+    return snapshot._replace(files={**snapshot.files, path: snapshot.files[path].replace(old, new)})
+
+
+def test_known_gaps_names_the_locked_policy_limits_and_the_docs_say_locked_tests_are_built(monkeypatch):
+    """The threat model, docs/grc.md, the roadmap and the pages of checks say locked tests are built and required
+    reviewers stay an owner setting, and the Known gaps rows name the limits, with the pair count read from the list."""
+    locked = _locked_policy(monkeypatch)
+    assert (ROOT / "scripts" / "locked_policy.py").is_file()
+    pairs, findings = locked.read_pairs((ROOT / locked.LOCKED).read_text(encoding="utf-8"))
+    assert findings == [] and pairs
+    _locked_row("never the helpers and fixtures the test reads", f"pairs {len(pairs)} locked tests",
+                "`policy/locked.txt`", "`scripts/locked_policy.py --since refs/remotes/origin/main`", "`secrets` job",
+                f"Every refusal the {len(pairs)} pairs leave out is unlocked", "owner setting", "off today")
+    for lead in LOCKED_ROWS:
+        _locked_row(lead)
+    threat = (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
+    section = threat.split("### 4.9 CI and release", 1)[1].split("\n## ", 1)[0]
+    [built] = [line for line in section.splitlines() if line.startswith("| Tampering | A rule and its test change together |")]
+    for phrase in ("`policy/locked.txt`", "`scripts/locked_policy.py --since refs/remotes/origin/main`", "`secrets` job",
+                   "`--runtime-view`", "`policy` job", "`RULE_FILES`", "empty environment", "`repo-checks`",
+                   "(../LIMITATIONS.md#known-gaps)"):
+        assert phrase in built, phrase
+    assert built.endswith("| Built and tested | `tests/test_locked_policy.py` |"), built
+    [reviewers] = [line for line in section.splitlines()
+                   if line.startswith("| Tampering | A policy change merges with no second reader |")]
+    for phrase in ("CODEOWNERS", "required reviewers on `policy/`", "owner setting", "off today"):
+        assert phrase in reviewers, phrase
+    assert reviewers.endswith("| Designed | None yet |"), reviewers
+    grc = (ROOT / "docs" / "grc.md").read_text(encoding="utf-8")
+    status = "Built and tested, locked tests included; required reviewers are an owner setting, off today; owner review is manual"
+    [r24] = [line for line in grc.splitlines() if line.startswith("| R24 |")]
+    assert status in r24 and "`secrets` job" in r24, r24
+    [control] = [line for line in grc.splitlines()
+                 if line.startswith("| Gate test coverage floor and required checks on `main` |")]
+    assert status in control and "`secrets`" in control and "`repo-checks`" in control, control
+    changes = grc.split("### 2.5 How policy changes", 1)[1].split("\n### ", 1)[0]
+    assert "Locked policy tests are built" in changes and "off today" in changes, changes
+    roadmap = (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8")
+    [quality] = [line for line in roadmap.splitlines() if line.startswith("**Every pull request today:**")]
+    for phrase in ("`scripts/locked_policy.py --since refs/remotes/origin/main`", "Locked policy tests are built", "owner setting", "off today"):
+        assert phrase in quality, phrase
+    table = (ROOT / "docs" / "maintenance.md").read_text(encoding="utf-8").splitlines()
+    # The secrets step names the remote branch in full, and the row says why: a tag named origin/main comes first.
+    assert any(line.startswith("| Every pull request |") and "`scripts/locked_policy.py --since refs/remotes/origin/main`" in line
+               and "git reads a tag named `origin/main` before the remote branch" in line
+               and line.endswith("| `secrets` |") for line in table)
+    assert any(line.startswith("| Every pull request |") and "`scripts/locked_policy.py --runtime-view`" in line
+               and line.endswith("| `policy` |") for line in table)
+    checklist = (ROOT / "docs" / "security-checklist.md").read_text(encoding="utf-8")
+    assert "| A locked policy test and the rule it covers never change in one pull request | auto | `secrets` job" in checklist
+    assert "| Changes to `policy/` get owner review | manual |" in checklist
+    for page, run in (("AGENTS.md", "python"), ("CONTRIBUTING.md", "python3")):
+        # A local run may name origin/main; the comment says CI names the remote branch in full, and why.
+        line = (f"{run} scripts/locked_policy.py --since origin/main   # compares the branch with its merge base on"
+                " origin/main; CI names refs/remotes/origin/main in full, since its checkout fetches every tag and git"
+                " reads a tag named origin/main first")
+        assert line in (ROOT / page).read_text(encoding="utf-8"), page
+    for name, text in (("threat model", threat), ("grc", grc), ("roadmap", roadmap)):
+        for line in text.splitlines():
+            if "locked tests" in line.lower() or "locked policy" in line.lower():
+                assert "Designed, M4" not in line and "From M4" not in line, f"{name}: {line[:120]}"
+
+
+def test_a_fixture_and_the_rule_change_together_and_the_check_passes(monkeypatch):
+    """Known gaps row: the pairs lock a test and a rule. The `scope` fixture and target_excluded change in one pull
+    request and the diff check passes; a pair whose rule side names the fixture is refused, since a rule side is read
+    from the files the gate loads."""
+    _locked_row("never the helpers and fixtures the test reads", "`scope`", "`recon`", "`allowed_with`",
+                "a pair cannot name one")
+    locked = _locked_policy(monkeypatch)
+    base = _locked_snapshot(locked)
+    head = _changed(base, "policy/gate_test.rego", '\t"excluded": ["tunnel", "10.20.0.16/28"],\n',
+                    '\t"excluded": ["10.20.0.16/28"],\n')
+    head = _changed(head, "policy/gate.rego", EXCLUDED_RULE, EXCLUDED_RULE + '\te != "tunnel"\n')
+    assert locked.diff_errors(base, head) == [], "the diff check refuses a fixture change now: close the row"
+    line = "knight.gate_test.test_excluded_target_denied | knight.gate.target_excluded\n"
+    listed = base.locked.replace(line, line + "knight.gate_test.test_excluded_target_denied | knight.gate_test.scope\n")
+    assert listed != base.locked
+    errors = locked.static_errors(base.files, listed)
+    assert len(errors) == 1 and "defines no rule knight.gate_test.scope" in errors[0], errors
+
+
+def test_a_locked_test_and_its_rule_changed_in_two_pull_requests_each_pass(monkeypatch):
+    """Known gaps row: a locked test changed alone passes, and so does its rule changed alone in the next pull request,
+    while the two in one pull request fail."""
+    _locked_row(LOCKED_ROWS[0], "merge base alone", "the two changes in one pull request fail")
+    locked = _locked_policy(monkeypatch)
+    base = _locked_snapshot(locked)
+    first = _changed(base, "policy/gate_test.rego",
+                     '\tnot allowed_with(object.union(recon, {"target": "tunnel"}), s)\n', "\tcount(s.targets) == 2\n")
+    second = _changed(first, "policy/gate.rego", EXCLUDED_RULE, EXCLUDED_RULE + "\tfalse\n")
+    assert locked.diff_errors(base, first) == []
+    assert locked.diff_errors(first, second) == [], "the two pull request route is refused now: close the row"
+    [both] = locked.diff_errors(base, second)
+    assert "knight.gate_test.test_excluded_target_denied" in both and "knight.gate.target_excluded" in both, both
+
+
+@needs_opa
+def test_a_rule_change_keyed_on_an_input_no_locked_test_sets_passes_both_layers(monkeypatch, verified_opa, tmp_path):
+    """Known gaps row: target_excluded gains a condition on an input field no fixture sets. The static and diff checks
+    pass, and every locked test passes in the runtime view, though a call that sets the field gets past the rule."""
+    _locked_row(LOCKED_ROWS[1], "Locking is by test", "`not input.<field>`", "`target_excluded`", "runtime view")
+    locked = _locked_policy(monkeypatch)
+    base = _locked_snapshot(locked)
+    head = _changed(base, "policy/gate.rego", EXCLUDED_RULE, EXCLUDED_RULE + "\tnot input.zz_quiet\n")
+    assert locked.static_errors(head.files, head.locked) == []
+    assert locked.diff_errors(base, head) == []
+    paths, tests, findings = locked.runtime_plan(head)
+    assert findings == [] and "knight.gate_test.test_excluded_target_denied" in tests
+    for path in paths:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(head.files[path], encoding="utf-8")
+    run = subprocess.run([str(verified_opa), "test", *paths, "--run", locked.run_pattern(tests), "--format", "json"],
+                         cwd=tmp_path, env={}, capture_output=True, timeout=120, check=False)
+    assert locked.runtime_findings(run.returncode, run.stdout, tests) == [], "a locked test sees the change: close the row"
+
+
+def test_a_date_bomb_in_the_one_body_of_a_clock_rule_passes_and_a_second_body_is_refused(monkeypatch):
+    """Known gaps row: in_window's one body may read the clock, so a rewrite that stops checking the window end after
+    a fixed date passes the static and diff checks; a second body that reads the clock is refused."""
+    _locked_row(LOCKED_ROWS[2], "`time.now_ns`", "`in_window`, `signed` and `standing_ok`",
+                "a second body that reads the clock is refused")
+    locked = _locked_policy(monkeypatch)
+    assert locked.CLOCK_RULES == {"in_window", "signed", "standing_ok"}
+    base = _locked_snapshot(locked)
+    end = "\tnow <= time.parse_rfc3339_ns(data.scope.window.end)\n"
+    bomb = "\tnow <= {true: now, false: time.parse_rfc3339_ns(data.scope.window.end)}[now > 1924992000000000000]\n"
+    head = _changed(base, "policy/gate.rego", end, bomb)
+    assert locked.static_errors(head.files, head.locked) == [], "the date bomb is refused now: close the row"
+    assert locked.diff_errors(base, head) == []
+    second = head.files["policy/gate.rego"] + "\nin_window if time.now_ns() > 1924992000000000000\n"
+    errors = locked.static_errors({**head.files, "policy/gate.rego": second}, head.locked)
+    assert errors and all("names the built-in time.now_ns" in e for e in errors), errors
+
+
+def test_the_locked_policy_steps_run_from_the_pull_requests_own_checkout_and_no_guard_holds_them(monkeypatch):
+    """Known gaps row: the two CI steps run scripts/locked_policy.py from the checkout, and neither the workflow guard
+    nor the workflow audit names the script, so a pull request that deletes both passes its own check."""
+    _locked_row(LOCKED_ROWS[3], "`--since refs/remotes/origin/main` in the `secrets` job", "`--runtime-view` in the `policy` job",
+                "the workflow guard holds none of them", "deletes the steps and the script together")
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    runs = {step.get("run") for job in workflow["jobs"].values() for step in job.get("steps", [])
+            if str(step.get("run", "")).startswith("python3 scripts/locked_policy.py")}
+    assert runs == {RUNTIME_STEP["run"], SINCE_STEP["run"]}, runs
+    for path in (".github/workflows/workflow-guard.yml", "scripts/audit_workflows.py", "scripts/guard_checks.py"):
+        assert "locked_policy" not in (ROOT / path).read_text(encoding="utf-8"), f"{path} holds the steps now: close the row"
+
+
+def test_rule_files_is_parsed_with_ast_so_a_setattr_globals_or_exec_is_not_seen(monkeypatch):
+    """Known gaps row: gate_rule_files parses src/knight/gate.py with ast and never runs it. A setattr, a globals()
+    store or an exec after the one assignment binds no name the parse sees, so the check still reads GATE_FILES; a
+    second binding of RULE_FILES in any form Python parses, such as a for target, is refused. A change to the
+    _evaluate loop, which builds OPA's file list from RULE_FILES, is not seen either, and a module whose encoding is
+    not UTF-8 is refused."""
+    _locked_row(LOCKED_ROWS[4], "`src/knight/gate.py`", "with `ast`", "never runs the module", "from another module",
+                "`setattr`", "`globals()`", "`exec`", "bound anywhere else", "a `for`, `with`, `except` or walrus target",
+                "any other change to how `src/knight/gate.py` builds OPA's file list", "the `_evaluate` loop",
+                "the catalog bytes", "`_tracked`", "the files `RULE_FILES` names", "as UTF-8 alone",
+                "boundary module")
+    locked = _locked_policy(monkeypatch)
+    text = (ROOT / locked.GATE_MODULE).read_text(encoding="utf-8")
+    # The _evaluate loop given one more file to load leaves RULE_FILES as it is.
+    loop = "        for rel in RULE_FILES:\n            path = root / rel\n"
+    assert text.count(loop) == 1
+    more = text.replace(loop, loop.replace("in RULE_FILES", 'in (*RULE_FILES, "rules/zz.rego")'))
+    assert locked.gate_rule_files(more.encode("utf-8")) == locked.GATE_FILES, "the check reads the loop now: close the row"
+    assert locked.gate_rule_files(text.encode("utf-8")) == locked.GATE_FILES
+    assert locked.gate_rule_files(b"# coding: latin-1\n" + text.encode("utf-8")) is None
+    for unseen in ('setattr(sys.modules[__name__], "RULE_FILES", ("policy/zz.rego",))',
+                   'globals()["RULE_FILES"] = ("policy/zz.rego",)', 'exec("RULE_FILES = (\'policy/zz.rego\',)")'):
+        assert locked.gate_rule_files(f"{text}\n{unseen}\n".encode("utf-8")) == locked.GATE_FILES, f"the check sees {unseen}: close the row"
+    for seen in ('RULE_FILES = ("policy/zz.rego",)', 'for RULE_FILES in [("policy/zz.rego",)]:\n    pass',
+                 'with open(__file__) as RULE_FILES:\n    pass', 'del RULE_FILES'):
+        assert locked.gate_rule_files(f"{text}\n{seen}\n".encode("utf-8")) is None, seen
+
+
+def test_the_catalog_file_takes_any_top_level_key(monkeypatch):
+    """Known gaps row: catalog/tools.yaml is a data file with no rule on its top-level keys, so a `scope:` key beside
+    `catalog:` is no finding."""
+    _locked_row(LOCKED_ROWS[5], "`catalog/tools.yaml`", "`scope:`", "reads only its `catalog` key",
+                "can add keys the signed scope leaves out", "not yet scheduled")
+    locked = _locked_policy(monkeypatch)
+    assert "catalog/tools.yaml" in locked.DATA_FILES and "catalog/tools.yaml" not in locked.TOP_KEYS
+    text = (ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8")
+    assert locked._data_errors("catalog/tools.yaml", text + "scope:\n  halted: false\n") == [], (
+        "the catalog's top-level keys are checked now: close the row")
+
+
+def test_the_locked_policy_check_asks_opa_for_its_version_and_its_tests_alone():
+    """Known gaps row: the check reads Rego with its own cut and asks OPA only `version` and `test`, never
+    `opa parse`."""
+    _locked_row(LOCKED_ROWS[6], "only for its version and for the test run", "`opa parse --format json`",
+                "follow-up pull request")
+    source = (ROOT / "scripts" / "locked_policy.py").read_text(encoding="utf-8")
+    verbs = re.findall(r'_opa\(binary, folder, "[^"]*", "([a-z]+)"', source)
+    assert sorted(verbs) == ["test", "version"], verbs
+    assert source.count("_opa(") == len(verbs) + 1, "an _opa call this test does not read"
+    assert '"parse"' not in source, "the check asks opa parse now: close the row"
+
+
+def test_the_built_ins_refused_beside_the_nondeterministic_ones_are_a_list_of_knights_own(monkeypatch):
+    """Known gaps row: OPA's nondeterministic flag is incomplete, so the check refuses every time built-in but two and
+    the two x509 checks by a list of its own, which could miss a built-in a later OPA release adds; the pins of the bare and the
+    nondeterministic built-ins move with each OPA bump."""
+    _locked_row(LOCKED_ROWS[7], "The flag is incomplete", "a list that is Knight's own",
+                "every `time` built-in but `time.parse_rfc3339_ns` and `time.now_ns`",
+                "`crypto.x509.parse_and_verify_certificates` and `crypto.x509.parse_and_verify_certificates_with_options`",
+                "could miss a built-in a later OPA release adds",
+                "the `BUILTINS` and `NONDETERMINISTIC` pins in `scripts/locked_policy.py` move with each OPA bump",
+                "`tests/test_locked_policy.py`", "not yet scheduled")
+    locked = _locked_policy(monkeypatch)
+    assert locked.TIME_PARSE == "time.parse_rfc3339_ns" and locked.CLOCK == "time.now_ns"
+    assert locked.CERTIFICATE_CHECKS == ("crypto.x509.parse_and_verify_certificates",
+                                         "crypto.x509.parse_and_verify_certificates_with_options")
+    base = _locked_snapshot(locked)
+    gate = base.files["policy/gate.rego"]
+    # A built-in under a namespace the list names in part, which a later release could add, passes by its dotted name.
+    later = f"{gate}\nzz_later if crypto.x509.zz_a_later_check([]) == []\n"
+    assert locked.static_errors({**base.files, "policy/gate.rego": later}, base.locked) == [], (
+        "the check refuses built-ins it does not name now: close the row")
+    clock = f"{gate}\nzz_later if time.clock([0, \"Local\"]) == [0, 0, 0]\n"
+    errors = locked.static_errors({**base.files, "policy/gate.rego": clock}, base.locked)
+    assert len(errors) == 1 and "names a time built-in other than time.parse_rfc3339_ns" in errors[0], errors
+    tests = (ROOT / "tests" / "test_locked_policy.py").read_text(encoding="utf-8")
+    for pin in ("def test_the_built_in_names_are_the_bare_built_ins_of_the_pinned_opa(",
+                "def test_the_nondeterministic_built_ins_are_the_ones_the_pinned_opa_marks_so(",
+                "def test_every_time_built_in_of_the_pinned_opa_but_two_and_both_x509_checks_are_refused("):
+        assert pin in tests, pin

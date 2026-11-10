@@ -295,6 +295,7 @@ jobs:
           tests/test_knightd.py
           tests/test_knightd_approval.py
           tests/test_knightd_crash.py
+          tests/test_locked_policy.py
           tests/test_metrics.py
           tests/test_migrate.py
           tests/test_mutation_edges.py
@@ -373,6 +374,11 @@ jobs:
       # examples/scope loads at data.scope, so the example scope is tested too.
       - name: Policy tests against the real catalog and the example scope
         run: opa test policy catalog examples/scope -v
+      # The gate loads policy/gate.rego and catalog/tools.yaml alone and runs OPA with an empty environment, so each
+      # locked test in policy/locked.txt must also pass that way, with the opa checked above. No Python is set up yet,
+      # and the script needs only the standard library, so the runner's own python3 runs it.
+      - name: The locked policy tests pass with the files the gate loads and an empty environment
+        run: python3 scripts/locked_policy.py --runtime-view --opa "$(command -v opa)"
       # The example scope tests pass without checking anything when the
       # directory is not loaded, so prove here that it was and that it allows
       # a lab call once the harness marks its signature verified.
@@ -693,6 +699,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: No pull request changes a locked policy test and the rule it covers together
+        run: python3 scripts/locked_policy.py --since refs/remotes/origin/main
       - name: Install gitleaks (version and checksum pinned)
         env:
           VERSION: 8.30.1

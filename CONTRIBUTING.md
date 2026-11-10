@@ -34,6 +34,7 @@ opa test policy catalog examples/scope --coverage --threshold 100 > /dev/null &&
 opa check --strict policy catalog examples/scope tests/property/gate_batch.rego
 PYTHONPATH=src python -m pytest -q
 python3 scripts/check_repo.py
+python3 scripts/locked_policy.py --since origin/main   # compares the branch with its merge base on origin/main; CI names refs/remotes/origin/main in full, since its checkout fetches every tag and git reads a tag named origin/main first
 ruff check .
 mypy
 semgrep --test --metrics=off scripts/semgrep/ && { found="$(find . -path ./.git -prune -o -iname .semgrepignore -print)" && test -z "$found" || { echo "semgrep: no scan runs while a .semgrepignore file is in the tree, since it takes files out of the scan: $found" >&2; false; }; } && semgrep scan --metrics=off --error --disable-nosem --max-target-bytes=0 --json-output /tmp/semgrep.json --config scripts/semgrep/knight.yml --exclude scripts/semgrep . && python3 scripts/semgrep_clean.py /tmp/semgrep.json

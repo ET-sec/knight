@@ -35,6 +35,7 @@ from knight import supply  # noqa: E402  the checker and the harness read the tr
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import facts  # noqa: E402
 import livemods  # noqa: E402
+import locked_policy  # noqa: E402
 import pins  # noqa: E402
 import tracked  # noqa: E402
 
@@ -2075,6 +2076,50 @@ def check_xfail_marks(errors: list[str], tree: facts.Tree | None = None) -> None
         errors.append(f"{XFAIL_ALLOWED}: names {use}, which no tracked file marks xfail; remove the entry")
 
 
+def check_locked_policy(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """policy/locked.txt is tracked and holds its pairs in the format scripts/locked_policy.py reads, each naming a
+    locked test defined in one block and a rule that exists, with an anchor that picks one block where it gives one
+    (decision 0003).
+
+    The diff side, that no pull request changes both a locked test and the rule it covers, needs a merge base and runs
+    as `scripts/locked_policy.py --since <ref>`; this side holds on every event, so a list that names a test or a rule
+    that is gone fails here first. Every tracked file under the folders opa test loads (locked_policy.TESTED) is held to
+    the fixed list there: each .rego file and each data file of locked_policy.TOP_KEYS is read, since a test may sit in
+    any Rego file under policy/ and those data files are held to their one top-level key; any other file is passed by
+    name alone, unread, so a file there that is no text is refused for its name. Every file under those folders and
+    every one src/knight/gate.py RULE_FILES names (locked_policy.GATE_FILES) is held to the git attributes
+    locked_policy.attribute_errors allows, as git check-attr gives them in the checkout, since the gate and opa test
+    read the checked-out bytes and the checks read the blobs. The one RULE_FILES binding of src/knight/gate.py, read from
+    its bytes as UTF-8 alone and parsed with ast, never run (locked_policy.gate_rule_files), must name
+    locked_policy.GATE_FILES, the files every check takes as the gate's.
+    """
+    source = tree or facts.Tree(ROOT)
+    names = source.names()
+    try:
+        gate_files = locked_policy.gate_rule_files(source.path(locked_policy.GATE_MODULE).read_bytes())
+    except OSError:
+        gate_files = None
+    if gate_files != locked_policy.GATE_FILES:
+        errors.append(f"{locked_policy.GATE_MODULE}: {locked_policy.RULE_FILES_MSG}")
+    try:
+        errors.extend(locked_policy.attribute_errors(
+            source.root, sorted({n for n in names if locked_policy.tested(n)} | set(locked_policy.GATE_FILES))))
+    except locked_policy.GitError as err:
+        errors.append(f"{locked_policy.LOCKED}: {err}")
+    if locked_policy.LOCKED not in names:
+        errors.append(f"{locked_policy.LOCKED}: missing or not tracked; it pairs each locked policy test with the rule"
+                      " it covers (decision 0003)")
+        return
+    try:
+        listed = source.read(locked_policy.LOCKED)
+        files = {n: source.read(n) if n.endswith(".rego") or n in locked_policy.TOP_KEYS else ""
+                 for n in names if locked_policy.tested(n) and n != locked_policy.LOCKED}
+    except (OSError, UnicodeDecodeError) as err:
+        errors.append(f"{locked_policy.LOCKED}: a policy file cannot be read ({type(err).__name__})")
+        return
+    errors.extend(locked_policy.static_errors(files, listed))
+
+
 # What the test floor rests on, each part's sha256 as main holds it: the shard's
 # counter byte for byte, the statements of tests/conftest.py that wire it in, as written, and pyproject.toml's whole
 # pytest table, read as data, so a comment or a key's order is no change. floor_digests gives each part's digest.
@@ -3548,6 +3593,7 @@ def run(args: argparse.Namespace) -> int:
     check_test_hooks(errors)
     check_xfail_marks(errors)
     check_floor_held(errors)
+    check_locked_policy(errors)
     check_monkeypatch_undo(errors)
     check_test_isolation(errors)
     check_stale_slices(errors)

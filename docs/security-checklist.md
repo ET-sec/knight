@@ -129,4 +129,5 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | A test count written in the README or roadmap matches the tests | auto | `repo-checks` job |
 | Lane view sources match the output of `scripts/make_lane_views.py` | auto | `repo-checks` job |
 | Diagrams re-rendered after their source changed | auto, warning only for now | `repo-checks` job compares source hashes with `docs/diagrams/.rendered.json`; until that file is recorded at the next render, the check only warns |
+| A locked policy test and the rule it covers never change in one pull request | auto | `secrets` job (`scripts/locked_policy.py --since refs/remotes/origin/main`); `repo-checks` job holds `policy/locked.txt` to the tests and rules that exist; `policy` job runs the locked tests as the gate loads policy |
 | Changes to `policy/` get owner review | manual | CODEOWNERS covers `policy/`; the branch ruleset requires the five<!--fact:required_checks--> CI checks but not owner review |

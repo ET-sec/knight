@@ -1,0 +1,33 @@
+# Locked policy tests: each line pairs a policy test with the rule it covers, so that a pull request cannot
+# weaken a rule and rewrite the test that would have caught it in the same change (decision 0003).
+#
+# A line is `<test package>.<test name> | <rule package>.<rule name>`, with one space on each side of each bar.
+# A rule with many blocks, as deny is, takes a third field, ` | <anchor>`, a text that the one block meant holds.
+# A block's text leaves out its blank and comment-only lines; a trailing comment after code is part of the block,
+# so an anchor can match it and changing it counts as a change. The lines are sorted in byte order, ASCII only, at
+# most 200 characters each.
+#
+# The two sides of a pair may not change in one pull request. scripts/locked_policy.py --since <ref> compares the
+# merge base with the head and fails when both change, and scripts/check_repo.py holds this list to the tests and
+# rules that exist.
+#
+# To change both sides of a pair, unlock it first: one pull request removes the pair from this file and touches no
+# other file under policy/. A second pull request makes the change. A third adds the pair back to lock it again.
+knight.gate_osint_test.test_osint_call_with_a_target_refused | knight.gate.deny | an OSINT call names a subject, never a target
+knight.gate_test.test_excluded_target_denied | knight.gate.allow
+knight.gate_test.test_excluded_target_denied | knight.gate.checks_but_approval
+knight.gate_test.test_excluded_target_denied | knight.gate.target_excluded
+knight.gate_test.test_flagged_decoy_stops_lane | knight.gate.allow
+knight.gate_test.test_flagged_decoy_stops_lane | knight.gate.checks_but_approval
+knight.gate_test.test_flagged_decoy_stops_lane | knight.gate.target_is_decoy
+knight.gate_test.test_kill_switch_missing_key_halts | knight.gate.allow
+knight.gate_test.test_kill_switch_missing_key_halts | knight.gate.checks_but_approval
+knight.gate_test.test_kill_switch_missing_key_halts | knight.gate.halted
+knight.gate_test.test_outside_window_denied | knight.gate.allow
+knight.gate_test.test_outside_window_denied | knight.gate.checks_but_approval
+knight.gate_test.test_outside_window_denied | knight.gate.in_window
+knight.gate_test.test_reason_engagement | knight.gate.deny | call is for a different engagement
+knight.gate_test.test_reason_halted | knight.gate.deny | engagement halted by kill switch
+knight.gate_test.test_reason_letter_hash | knight.gate.deny | letter mode needs letter_sha256
+knight.gate_test.test_reason_unauthorized | knight.gate.deny | scope signature has not been verified
+knight.gate_test.test_reason_window | knight.gate.deny | call is outside the engagement window
