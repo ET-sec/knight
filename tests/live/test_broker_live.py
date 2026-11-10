@@ -7,8 +7,8 @@ harness's own order, with the harness's own flags. The guard stands on the inter
 an address no container on that network holds. The broker gets a canary key and the censys profile's one path, filled
 for a documentation address. The tool is a probe from the osint image: the censys profile with /usr/local/bin/python
 as its entrypoint, a `-c` program, and the fetcher's own flags after it. The probe reports its environment, its argv,
-the processes it can see, every file in its readable filesystem that holds the canary's marker, and the broker's
-answer to a path off its list; then it waits for the test.
+every file in its readable filesystem that holds the canary's marker, and the broker's
+answer to a path off its list; then it waits for the test, and once told to go on, lists the processes it can see.
 
 The probe's own run is box.run's, with no docker run of its own. Two things the harness does not give a test are
 reached around it. box.run reads the tool's output only once the tool ends and gives a tool no standard input unless
@@ -178,7 +178,7 @@ def dial(address, port, seconds):
 
 
 host, port = broker()
-report = {"pid": os.getpid(), "uid": os.getuid(), "argv": sys.argv, "env": dict(os.environ), "processes": processes()}
+report = {"pid": os.getpid(), "uid": os.getuid(), "argv": sys.argv, "env": dict(os.environ)}
 report["scan"] = scan()
 if DIAL is not None:
     # The tool's own dial first, then the broker's, so the listener's count says which of them got through.
@@ -195,6 +195,9 @@ if os.path.exists(GO):
     with open(GO) as f:
         told = f.read()
 report["told"] = told
+# Snapshot the processes now, after the go file is read: during the earlier asked-for polls wait_asked's docker
+# exec can show a transient uid-0 runc init in the probe's own namespace, which the early snapshot caught.
+report["processes"] = processes()
 if told == "after":
     report["after"] = after(host, port)
 print(json.dumps(report))
@@ -628,8 +631,8 @@ def test_the_tool_cannot_see_the_brokers_process(where, monkeypatch):
     assert tool["HostConfig"]["NetworkMode"] == broker["HostConfig"]["NetworkMode"]
     assert tool["HostConfig"]["NetworkMode"].startswith("container:")
     assert tool["HostConfig"]["PidMode"] == "" and broker["HostConfig"]["PidMode"] == ""
-    # The broker answered the probe, so it ran while the probe looked; the probe saw only its own user's processes,
-    # none of them the broker's, and is itself process 1 of its namespace.
+    # The broker ran while the probe looked: complete (asserted below) means it said done only at box.run's close,
+    # after the tool ended. The probe saw only its own user's processes, none the broker's, and is itself pid 1.
     assert probe["off_list"] == REFUSED
     seen = probe["processes"]
     assert probe["pid"] == 1 and "1" in seen
@@ -640,7 +643,12 @@ def test_the_tool_cannot_see_the_brokers_process(where, monkeypatch):
     assert not any("serve.py" in " ".join(p["cmdline"]) for p in seen.values()), (
         f"the tool sees the broker: {seen}"
     )
-    assert outcome.broker is not None and outcome.broker.refused == {"path": 1}
+    assert outcome.broker is not None
+    # complete means the broker said done at box.run's close (broker.py:713, from serve.py:834), reached only after
+    # the tool ended; a broker that died before the snapshot could not report it, so this proves it ran through the
+    # probe's look. not unstopped rules out a broker that had to be killed.
+    assert outcome.broker.complete and not outcome.broker.unstopped
+    assert outcome.broker.refused == {"path": 1}
 
 
 def test_the_live_broker_refuses_off_list_and_after_its_call(where, monkeypatch):
