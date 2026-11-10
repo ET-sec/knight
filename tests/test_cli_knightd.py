@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import socket
 import stat
 import subprocess
@@ -1078,7 +1079,9 @@ def test_status_text_is_unchanged_after_the_split(signed, tmp_path, monkeypatch,
     downed = status(capsys)
     assert downed.splitlines()[:2] == ["knightd: down", down_switch]
     assert cli._status_text(cli._status_view(status_args())) == downed
-    queuestore.queue_path().rename(tmp_path / "queue.db")
+    # Moved, not renamed: the queue is in the short home, always under /tmp, and tmp_path sits wherever pytest keeps
+    # its temporary folders. A rename cannot cross from one filesystem to another; a move copies when it has to.
+    shutil.move(queuestore.queue_path(), tmp_path / "queue.db")
     assert cli._status_text(cli._status_view(status_args())) == status(capsys)
 
 
