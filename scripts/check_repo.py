@@ -2887,6 +2887,35 @@ def check_semgrepignore(errors: list[str], tree: facts.Tree | None = None) -> No
                for n in (tree or facts.Tree(ROOT)).names() if SEMGREPIGNORE.fullmatch(PurePosixPath(n).name)]
 
 
+# Every test job and the documented commands run with PYTHONPATH=src, which Python searches before the standard library
+# and site-packages: a src/sitecustomize.py or src/usercustomize.py runs at interpreter start, before any knight import,
+# and a src/json.py or src/cryptography/ is imported in place of the module of that name. The path is compared
+# casefolded, since a checkout on a file system that ignores case, the default on a Mac, writes SRC/ into src/. Every
+# entry in git's index is judged whatever its mode, since Python imports a submodule's checkout or a linked folder at
+# src/cryptography, and runs a src/sitecustomize.py linked to a file outside the repository, just as it would files.
+# A real folder has no index entry of its own, so an entry named src or src/knight is a file, a link or a submodule
+# standing in for the whole folder: a link src -> lib puts lib/sitecustomize.py at src/sitecustomize.py.
+SOURCE_FOLDER = "src"
+SOURCE_PACKAGE = "knight"
+
+
+def check_src_layout(errors: list[str]) -> None:
+    """Every tracked name under src/ is under src/knight/, and no tracked entry stands in for src/ or src/knight/
+    itself, since anything else there is imported ahead of the standard library and every dependency. Files inside
+    src/knight/ are not judged here."""
+    for n, _mode in tracked.entries(ROOT):
+        parts = PurePosixPath(n.casefold()).parts
+        if parts in ((SOURCE_FOLDER,), (SOURCE_FOLDER, SOURCE_PACKAGE)):
+            errors.append(f"{n}: a file, symbolic link or submodule tracked in place of the folder {n}/; with src on"
+                          " the import path, as in every test run, Python finds what it brings in ahead of the"
+                          " standard library and every dependency, so src/ and src/knight/ are folders that hold"
+                          " tracked files")
+        elif len(parts) > 1 and parts[0] == SOURCE_FOLDER and parts[1] != SOURCE_PACKAGE:
+            errors.append(f"{n}: tracked under src/ outside src/knight/; with src on the import path, as in every test"
+                          " run, Python finds it ahead of the standard library and every dependency, so only"
+                          " src/knight/ is tracked under src/")
+
+
 def check_docker_calls(errors: list[str]) -> None:
     """Every docker command under src/knight is built by daemons.py, so each names its daemon with --host (06-build-review).
 
@@ -3525,6 +3554,7 @@ def run(args: argparse.Namespace) -> int:
     check_workflow_audit(errors)
     check_workflow_guard(errors)
     check_semgrepignore(errors)
+    check_src_layout(errors)
     check_docker_calls(errors)
     check_opa_calls(errors)
     check_opa_versions(errors)
