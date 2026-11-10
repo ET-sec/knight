@@ -306,6 +306,252 @@ def test_a_sitecustomize_outside_src_passes(tmp_path, monkeypatch):
     assert errors == []
 
 
+BYTECODE = ("tracked Python bytecode; Python can load a compiled file in place of the reviewed source and never "
+            "compares one built with an unchecked hash against it, so none is tracked")
+PYCACHE = ("tracked in a __pycache__ folder, where Python finds the compiled file it loads in place of the reviewed "
+           "source; none is tracked")
+STUB = "a tracked stub under src/; the type checker reads it in place of the reviewed source, so none is tracked there"
+EXTENSION = ("a tracked extension module; Python tries it before the reviewed .py source of the same name, and "
+             "searches the repository root, tests/ and scripts/ before src/, so none is tracked")
+PACKAGE = "a package folder beside src/knight/gate.py; Python imports the package in place of the reviewed module of the same name"
+
+
+def track(root: Path, name: str, mode: str = "100644") -> None:
+    """Put `name` in git's index with `mode`, its case and its Unicode form as written and no file on disk. On a file
+    system that ignores case, git add would give it the case of a folder git already tracks, and git on a Mac rewrites
+    a decomposed name given on its command line, so the name goes in on standard input. A symbolic link (120000) holds
+    the path it points at; a submodule (160000) names a commit that need not exist here, since the check reads only the
+    index."""
+    env = {k: v for k, v in os.environ.items() if k not in gitrepo.CLEARED}
+    if mode == "160000":
+        oid = "1" * 40
+    else:
+        oid = subprocess.run(["git", "-C", str(root), "hash-object", "-w", "--stdin"],
+                             input="../tests/fixtures/lister" if mode == "120000" else "x\n", env=env,
+                             capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+    subprocess.run(["git", "-C", str(root), "update-index", "--index-info"], input=f"{mode} {oid}\t{name}\n", env=env,
+                   capture_output=True, text=True, timeout=60, check=True)
+
+
+@pytest.mark.parametrize("name, error", [
+    ("src/knight/__pycache__/gate.cpython-312.pyc", BYTECODE),
+    ("src/knight/__PYCACHE__/gate.cpython-312.PYC", BYTECODE),
+    ("scripts/tracked.pyo", BYTECODE),
+    ("tests/__pycache__/CACHEDIR.TAG", PYCACHE),
+    ("tests/__PYCACHE__/CACHEDIR.TAG", PYCACHE),
+    ("src/knight/gate.pyi", STUB),
+    ("src/knight/gate/__init__.py", PACKAGE),
+    ("src/knight/gate/__INIT__.py", PACKAGE),
+    ("src/Knight/gate/__init__.py", PACKAGE),
+    ("src/knight/gate.cpython-312-darwin.so", EXTENSION),
+    ("SRC/knight/gate.cpython-312-darwin.so", EXTENSION),
+    ("src/knight/gate.cp312-win_amd64.pyd", EXTENSION),
+], ids=["pyc", "pyc-any-case", "pyo", "pycache", "pycache-any-case", "pyi", "package", "package-init-any-case",
+        "package-folders-any-case", "so", "so-under-src-any-case", "pyd"])
+def test_a_tracked_file_that_python_would_read_in_place_of_a_module_source_is_refused(tmp_path, monkeypatch, name, error):
+    # Each one, force-added beside src/knight/gate.py, is what Python or the type checker would read in place of it. A
+    # checkout on a file system that ignores case, the default on a Mac, writes SRC/knight/ and src/Knight/ into
+    # src/knight/, so the whole path is matched without case.
+    root = repo(tmp_path / "repo", {"src/knight/__init__.py": "", "src/knight/gate.py": "ALLOW = False\n"})
+    track(root, name)
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == [f"{name}: {error}"]
+
+
+LINK = ("a tracked symbolic link under src/; Python follows it to whatever it points at in place of the reviewed "
+        "source, so none is tracked there")
+
+
+@pytest.mark.parametrize("name, target", [
+    ("src/knight/gate", "../../examples/gate"),
+    ("src/knight/gate.cpython-312-darwin.so", None),
+], ids=["to-a-package-folder", "outside-the-repository"])
+def test_a_tracked_symbolic_link_under_src_is_refused(tmp_path, monkeypatch, name, target):
+    # tracked.files drops a link to a folder or to a file outside the repository, yet Python follows either one: the
+    # link src/knight/gate to the tracked package folder examples/gate is imported in place of src/knight/gate.py.
+    root = repo(tmp_path / "repo", {"src/knight/__init__.py": "", "src/knight/gate.py": "ALLOW = False\n",
+                                    "examples/gate/__init__.py": "ALLOW = True\n"})
+    if target is None:
+        target = tmp_path / "gate.so"
+        target.write_bytes(b"\0")
+    (root / name).symlink_to(target)
+    gitrepo.stage(root, name)
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == [f"{name}: {LINK}"]
+
+
+SUBMODULE = ("a tracked submodule under src/; a checkout of it puts another repository's files at this path, and Python"
+             " imports a package there in place of the reviewed source, so none is tracked there")
+
+
+def track_submodule(root: Path, name: str) -> None:
+    """Put a submodule at `name` in git's index, as a pull request adding it with .gitmodules would. The commit it
+    names need not exist here, since the check reads only the index."""
+    env = {k: v for k, v in os.environ.items() if k not in gitrepo.CLEARED}
+    subprocess.run(["git", "-C", str(root), "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},{name}"],
+                   env=env, capture_output=True, text=True, timeout=60, check=True)
+
+
+@pytest.mark.parametrize("name", ["src/knight/gate", "SRC/Knight/gate"], ids=["submodule", "submodule-any-case"])
+def test_a_tracked_submodule_under_src_is_refused(tmp_path, monkeypatch, name):
+    # After git submodule update --init, a submodule at src/knight/gate whose repository holds __init__.py at its root
+    # is the package Python imports in place of src/knight/gate.py.
+    root = repo(tmp_path / "repo", {"src/knight/__init__.py": "", "src/knight/gate.py": "ALLOW = False\n",
+                                    ".gitmodules": f'[submodule "gate"]\n\tpath = {name}\n\turl = ../gate\n'})
+    track_submodule(root, name)
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == [f"{name}: {SUBMODULE}"]
+
+
+def test_a_tracked_submodule_outside_src_passes(tmp_path, monkeypatch):
+    root = repo(tmp_path / "repo", {"src/knight/__init__.py": "", "src/knight/gate.py": "ALLOW = False\n",
+                                    ".gitmodules": '[submodule "gate"]\n\tpath = vendor/gate\n\turl = ../gate\n'})
+    track_submodule(root, "vendor/gate")
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == []
+
+
+def test_a_tracked_name_with_no_file_on_disk_is_still_refused(tmp_path, monkeypatch):
+    # The check judges what git tracks, so a name the working tree lacks is judged as the clone that has it would be.
+    name = "src/knight/__pycache__/gate.cpython-312.pyc"
+    root = repo(tmp_path / "repo", {"src/knight/__init__.py": "", "src/knight/gate.py": "ALLOW = False\n", name: "x\n"})
+    (root / name).unlink()
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == [f"{name}: {BYTECODE}"]
+
+
+def test_check_repo_runs_the_shadowing_check(tmp_path, monkeypatch, capsys):
+    name = "src/knight/__pycache__/gate.cpython-312.pyc"
+    root = repo(tmp_path / "repo", {"src/knight/__init__.py": "", "src/knight/gate.py": "ALLOW = False\n", name: "x\n"})
+    mod = checker(monkeypatch, root)
+    # Every other check stands down, so the one error printed is this check's.
+    for check in [n for n in vars(mod) if n.startswith("check_") and n != "check_shadowing"]:
+        monkeypatch.setattr(mod, check, lambda *args, **kwargs: None)
+    assert mod.run(argparse.Namespace(record_renders=False, strict_freshness=False)) == 1
+    out = capsys.readouterr().out
+    assert f"error: {name}: {BYTECODE}" in out.splitlines()
+    assert "1 errors, 0 warnings" in out
+
+
+# Python searches the repository root (python -m pytest), each test folder pytest puts first (tests/) and the folder of
+# the script it runs (python scripts/check_repo.py) before src/, so what stands in for a module there counts as much as
+# under src/.
+ROOT_FILES = {"src/knight/__init__.py": "", "src/knight/gate.py": "ALLOW = False\n", "scripts/tracked.py": "",
+              "tests/test_gate.py": ""}
+
+
+@pytest.mark.parametrize("name", [
+    "scripts/tracked.abi3.so", "knight.abi3.so", "tests/knight.cpython-312-darwin.so", "scripts/knight.pyd",
+    "tests/fixtures/gate.cpython-312-darwin.SO", "lib/gate.cp312-win_amd64.PYD",
+], ids=["so-beside-check-repo", "so-in-root", "so-in-tests", "pyd-in-scripts", "so-any-case", "pyd-any-case"])
+def test_a_tracked_extension_module_anywhere_is_refused(tmp_path, monkeypatch, name):
+    # scripts/tracked.abi3.so is what python scripts/check_repo.py would import in place of tracked.py, which lists
+    # every file the checks read; knight.abi3.so in the root is what python -m pytest would import in place of
+    # src/knight.
+    root = repo(tmp_path / "repo", ROOT_FILES)
+    track(root, name)
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == [f"{name}: {EXTENSION}"]
+
+
+@pytest.mark.parametrize("module, package", [
+    ("helper.py", "helper/__init__.py"),
+    ("tests/helper.py", "tests/helper/__init__.py"),
+    ("scripts/tracked.py", "scripts/Tracked/__INIT__.py"),
+    ("tests/fixtures/gate.py", "tests/fixtures/gate/__init__.py"),
+], ids=["root", "tests", "scripts-any-case", "deeper"])
+def test_a_package_folder_beside_a_module_of_the_same_name_anywhere_is_refused(tmp_path, monkeypatch, module, package):
+    root = repo(tmp_path / "repo", {**ROOT_FILES, module: ""})
+    track(root, package)
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == [f"{package}: a package folder beside {module}; Python imports the package in place of the reviewed"
+                      " module of the same name"]
+
+
+@pytest.mark.parametrize("name, module, mode", [
+    ("scripts/tracked", "scripts/tracked.py", "120000"),
+    ("scripts/tracked", "scripts/tracked.py", "160000"),
+    ("tests/childenv", "tests/childenv.py", "120000"),
+    ("bin/x", "bin/x.py", "120000"),
+    ("scripts/Tracked", "scripts/tracked.py", "120000"),
+], ids=["link-beside-check-repos-lister", "submodule-beside-check-repos-lister", "link-in-tests", "link-anywhere",
+        "link-any-case"])
+def test_a_link_or_submodule_at_the_name_of_a_module_beside_it_anywhere_is_refused(tmp_path, monkeypatch, name, module,
+                                                                                    mode):
+    # A link scripts/tracked to a folder holding __init__.py, or a checkout of a submodule there, is the package
+    # python scripts/check_repo.py imports in place of scripts/tracked.py, so every check would see an empty tree.
+    root = repo(tmp_path / "repo", {**ROOT_FILES, module: ""})
+    track(root, name, mode)
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == [f"{name}: a tracked symbolic link or submodule at the name of {module} beside it; Python imports"
+                      " the package folder it points at, or the one a checkout of the submodule puts there, in place of"
+                      " the reviewed module, so none is tracked there"]
+
+
+KNIGHT = ("a module, package or link named knight in the repository root, tests/ or scripts/, which Python searches"
+          " before src/; it is imported in place of src/knight, so none is tracked there")
+
+
+@pytest.mark.parametrize("name, kind", [
+    ("knight.py", "file"), ("tests/knight.py", "file"), ("scripts/knight.py", "file"), ("Knight.PY", "file"),
+    ("tests/Knight.py", "file"),
+    ("knight/__init__.py", "file"), ("tests/knight/__init__.py", "file"), ("scripts/KNIGHT/__init__.py", "file"),
+    ("knight", "link"), ("tests/knight", "link"), ("scripts/knight", "link"), ("knight", "submodule"),
+], ids=["module-in-root", "module-in-tests", "module-in-scripts", "module-any-case", "module-kelvin-sign",
+        "package-in-root", "package-in-tests", "package-in-scripts-any-case", "link-in-root", "link-in-tests",
+        "link-in-scripts", "submodule-in-root"])
+def test_a_knight_module_package_or_link_in_a_folder_python_searches_before_src_is_refused(tmp_path, monkeypatch,
+                                                                                            name, kind):
+    root = repo(tmp_path / "repo", ROOT_FILES)
+    if kind == "file":
+        track(root, name)
+    elif kind == "link":
+        (root / name).symlink_to(os.path.relpath(root / "src/knight", (root / name).parent))
+        gitrepo.stage(root, name)
+    else:
+        track_submodule(root, name)
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == [f"{name}: {KNIGHT}"]
+
+
+@pytest.mark.parametrize("first, second", [
+    ("src/knight/Gate.py", "src/knight/gate.py"),
+    ("src/knight/gate.py", "src/Knight/gate.py"),
+    ("docs/café.md", "docs/café.md"),
+], ids=["case", "kelvin-sign", "unicode-form"])
+def test_two_tracked_names_a_mac_folder_holds_as_one_are_refused(tmp_path, monkeypatch, first, second):
+    # A file system that ignores case and Unicode form, the default on a Mac, holds the two as one file, so a checkout
+    # there writes one over the other: Gate.py can replace the reviewed gate.py.
+    root = repo(tmp_path / "repo", {"src/knight/__init__.py": ""})
+    for name in (first, second):
+        track(root, name)
+    mod = checker(monkeypatch, root)
+    assert {first, second} <= {n for n, _ in mod.tracked.entries(root)}
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == [f"{second}: the same name as {first} on a file system that ignores case and Unicode form, as a"
+                      " Mac's does by default; a checkout there writes one over the other, so no two such names are"
+                      " tracked"]
+
+
 # Each test below pins behavior this slice must keep.
 
 
@@ -333,3 +579,50 @@ def test_importing_check_repo_runs_no_git(monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", refuse)
     mod = load()
     assert callable(mod.check_links)
+
+
+def test_the_real_tree_tracks_nothing_that_shadows_a_module():
+    mod = load()
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == []
+
+
+def test_outside_src_a_stub_and_a_link_at_no_module_name_pass_while_an_extension_or_a_package_beside_a_module_fail(
+        tmp_path, monkeypatch):
+    root = repo(tmp_path / "repo", {"src/knight/__init__.py": "", "src/knight/gate.py": "ALLOW = False\n",
+                                    "src/knight/sub/__init__.py": "", "src/knight/sub/gate.py": "ALLOW = False\n",
+                                    "scripts/tracked.py": "", "tests/test_gate.py": "",
+                                    # A stub is refused only under src/, and a symbolic link only there or at the name
+                                    # of a module beside it: tests/fixtures/helper passes, since tests/helper.py sits a
+                                    # folder above it. An extension module and a package beside a module of the same
+                                    # name are refused anywhere.
+                                    "typings/gate.pyi": "", "tests/fixtures/gate.cpython-312-darwin.so": "x\n",
+                                    "tests/fixtures/gate.cp312-win_amd64.pyd": "x\n", "tests/helper.py": "",
+                                    "tests/helper/__init__.py": ""})
+    (root / "tests/fixtures/helper").symlink_to("../helper")
+    gitrepo.stage(root, "tests/fixtures/helper")
+    # Bytecode a local run writes is never tracked, so the check leaves it alone.
+    (root / "src/knight/__pycache__").mkdir()
+    (root / "src/knight/__pycache__/gate.cpython-312.pyc").write_bytes(b"\0")
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == [f"tests/fixtures/gate.cp312-win_amd64.pyd: {EXTENSION}",
+                      f"tests/fixtures/gate.cpython-312-darwin.so: {EXTENSION}",
+                      "tests/helper/__init__.py: a package folder beside tests/helper.py; Python imports the package in"
+                      " place of the reviewed module of the same name"]
+
+
+def test_a_knight_module_one_folder_below_where_python_searches_first_passes(tmp_path, monkeypatch):
+    # The tracked scripts/semgrep/knight.py holds Knight's own Semgrep rules; no run puts scripts/semgrep/ on sys.path.
+    root = repo(tmp_path / "repo", {**ROOT_FILES, "scripts/semgrep/knight.py": "", "scripts/semgrep/knight.yml": "",
+                                    "tests/fixtures/knight.py": "", "tests/fixtures/knight/data.json": "{}\n",
+                                    "config/knight.toml": "", "docs/knight.md": "", "knight.toml": ""})
+    (root / "examples").mkdir()
+    (root / "examples/knight").symlink_to("../src/knight")
+    gitrepo.stage(root, "examples/knight")
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_shadowing(errors)
+    assert errors == []

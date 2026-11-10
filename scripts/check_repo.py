@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import unicodedata
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
@@ -2961,6 +2962,97 @@ def check_src_layout(errors: list[str]) -> None:
                           " src/knight/ is tracked under src/")
 
 
+# Files Python or the type checker would read in place of a module's .py source: compiled files,
+# their cache folder, extension modules and package
+# folders, symbolic links and submodules beside a module of the same name anywhere;
+# under src/ a symbolic link, a submodule or a stub; and a knight module, package or link in a
+# folder Python searches before src/ (_import_roots): the root for python -m pytest, tests/ for pytest's own path entry
+# and scripts/ for python scripts/check_repo.py. Names are compared as a file system that ignores case and Unicode form
+# compares them, the default on a Mac: a checkout there writes a tracked SRC/knight/gate.so or
+# src/Knight/gate/__init__.py into src/knight/, and one of two such names over the other.
+BYTECODE_SUFFIXES = (".pyc", ".pyo")
+PYCACHE = "__pycache__"
+SOURCE_ROOT = "src/"
+SYMLINK_MODE = "120000"
+SUBMODULE_MODE = "160000"
+STUB_SUFFIX = ".pyi"
+EXTENSION_SUFFIXES = (".so", ".pyd")
+PACKAGE_INIT = "__init__.py"
+KNIGHT = "knight"
+SEARCHED_FIRST = (".", "tests", "scripts")
+
+
+def _fold(name: str) -> str:
+    """`name` as a file system that ignores case and Unicode form, as a Mac's does by default, compares it."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
+
+
+def _stands_in_for_knight(path: PurePosixPath, mode: str) -> bool:
+    """`path`, folded, is a knight module, a knight package's __init__.py, or a symbolic link or submodule named knight,
+    directly in a folder of SEARCHED_FIRST."""
+    top = path.parent if path.name == PACKAGE_INIT else path
+    if top.parent.as_posix() not in SEARCHED_FIRST:
+        return False
+    return top.name == f"{KNIGHT}.py" or (top.name == KNIGHT and (top != path or mode in (SYMLINK_MODE, SUBMODULE_MODE)))
+
+
+def check_shadowing(errors: list[str]) -> None:
+    """No tracked file can stand in for the reviewed source of a module.
+
+    Python loads a compiled file from __pycache__ in place of its source and never compares one built with an
+    unchecked hash against it; it tries an extension module before the source of the same name, and a package
+    folder before a module of the same name beside it; and it searches the root, tests/ and scripts/ before src/. It
+    follows a symbolic link to any of these, wherever it points, and imports a package a submodule checkout puts at
+    its path, so a link or a submodule at a module's name, beside it, stands in for that module. The type checker
+    reads a stub in place of the source. A compiled file a local run writes is never tracked, so this reads what git
+    tracks: every name, since tracked.files leaves out a link to a folder or to a file outside the repository, which a
+    clone has all the same.
+    """
+    entries = tracked.entries(ROOT)
+    known: dict[str, str] = {}
+    for n, _ in entries:
+        if (other := known.setdefault(_fold(n), n)) != n:
+            errors.append(f"{n}: the same name as {other} on a file system that ignores case and Unicode form, as a"
+                          " Mac's does by default; a checkout there writes one over the other, so no two such names are"
+                          " tracked")
+    for n, mode in entries:
+        path = PurePosixPath(_fold(n))
+        name = path.name
+        source = path.as_posix().startswith(SOURCE_ROOT)
+        if name.endswith(BYTECODE_SUFFIXES):
+            errors.append(f"{n}: tracked Python bytecode; Python can load a compiled file in place of the reviewed source"
+                          " and never compares one built with an unchecked hash against it, so none is tracked")
+        elif PYCACHE in path.parts:
+            errors.append(f"{n}: tracked in a __pycache__ folder, where Python finds the compiled file it loads in place"
+                          " of the reviewed source; none is tracked")
+        elif source and mode == SYMLINK_MODE:
+            errors.append(f"{n}: a tracked symbolic link under src/; Python follows it to whatever it points at in place"
+                          " of the reviewed source, so none is tracked there")
+        elif source and mode == SUBMODULE_MODE:
+            errors.append(f"{n}: a tracked submodule under src/; a checkout of it puts another repository's files at this"
+                          " path, and Python imports a package there in place of the reviewed source, so none is tracked"
+                          " there")
+        elif source and name.endswith(STUB_SUFFIX):
+            errors.append(f"{n}: a tracked stub under src/; the type checker reads it in place of the reviewed source, so"
+                          " none is tracked there")
+        elif name.endswith(EXTENSION_SUFFIXES):
+            errors.append(f"{n}: a tracked extension module; Python tries it before the reviewed .py source of the same"
+                          " name, and searches the repository root, tests/ and scripts/ before src/, so none is tracked")
+        elif _stands_in_for_knight(path, mode):
+            errors.append(f"{n}: a module, package or link named knight in the repository root, tests/ or scripts/,"
+                          " which Python searches before src/; it is imported in place of src/knight, so none is tracked"
+                          " there")
+        elif mode in (SYMLINK_MODE, SUBMODULE_MODE) and (module := known.get(f"{path.as_posix()}.py")) is not None:
+            errors.append(f"{n}: a tracked symbolic link or submodule at the name of {module} beside it; Python imports"
+                          " the package folder it points at, or the one a checkout of the submodule puts there, in place"
+                          " of the reviewed module, so none is tracked there")
+        elif name == PACKAGE_INIT and len(path.parts) > 1:
+            module = known.get((path.parent.parent / f"{path.parent.name}.py").as_posix())
+            if module is not None:
+                errors.append(f"{n}: a package folder beside {module}; Python imports the package in place of the"
+                              " reviewed module of the same name")
+
+
 def check_docker_calls(errors: list[str]) -> None:
     """Every docker command under src/knight is built by daemons.py, so each names its daemon with --host (06-build-review).
 
@@ -3601,6 +3693,7 @@ def run(args: argparse.Namespace) -> int:
     check_workflow_guard(errors)
     check_semgrepignore(errors)
     check_src_layout(errors)
+    check_shadowing(errors)
     check_docker_calls(errors)
     check_opa_calls(errors)
     check_opa_versions(errors)
