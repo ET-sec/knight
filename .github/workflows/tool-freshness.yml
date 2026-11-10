@@ -24,7 +24,7 @@ jobs:
   # nothing but an artifact.
   check:
     name: check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Each build has 15 minutes and each scan 7, so a stuck one costs its own
     # row. The scan step stops starting rows after 60 minutes and writes its
     # report, and the step limits below add up to less than this cap, so the
@@ -83,7 +83,7 @@ jobs:
     name: issue
     needs: check
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read # check out the script that renders the issue

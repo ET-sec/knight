@@ -435,7 +435,7 @@ jobs:
   # (the same tests run on the Mac against knight-re). Docker is
   # preinstalled on the runner; runsc is added beside runc, which stays the default.
   lab:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -587,7 +587,7 @@ jobs:
         run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify down --remove-orphans
 
   repo-checks:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -659,7 +659,7 @@ jobs:
           GOOS=linux GOARCH=arm64 go build ./...
 
   secrets:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
