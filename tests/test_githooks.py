@@ -158,6 +158,13 @@ class Repository:
         env = {**self.env, "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_EMAIL": email}
         return subprocess.run(["git", "commit", "-q", "-m", f"change {n}"], cwd=where, env=env, capture_output=True, text=True, check=False)
 
+    def commit_message(self, where: Path, message: str) -> subprocess.CompletedProcess:
+        """Commits one new file with `message` as its commit message, as the listed identity, through the commit-msg hook under test."""
+        n = self.commits(where)
+        put(where, f"change-{n}.txt", f"change {n}\n")
+        self.git(where, "add", f"change-{n}.txt")
+        return subprocess.run(["git", "commit", "-q", "-m", message], cwd=where, env=self.env, capture_output=True, text=True, check=False)
+
     def lookup(self, where: Path, name: str) -> subprocess.CompletedProcess:
         """Sources this checkout's lib.sh under set -euo pipefail and asks private_file for `name` as the hooks do, left of an ||.
 
@@ -444,3 +451,96 @@ def test_pre_push_in_a_linked_worktree_blocks_a_canary_only_the_main_checkouts_p
     (repo.main / RULES).unlink()
     passed = repo.push(repo.linked, "side")
     assert passed.returncode == 0, passed.stdout + passed.stderr
+
+
+# The commit-msg hook refuses a dash used as punctuation in the message git keeps. Each dash is built here from an
+# escape or a repeat, so no line of this file holds one, and every message comes from the listed identity, so a
+# refusal comes from the dash check and never from the identity check. Before the dash check, each of these went through.
+HYPHENS = " " + "-" * 2 + " "
+EN_DASH = "\u2013"
+EM_DASH = "\u2014"
+DASH_BLOCKED = "commit-msg: BLOCKED, the commit message uses a dash as punctuation"
+
+
+def assert_refused_for_a_dash(repo: Repository, message: str, with_list: bool = True) -> None:
+    if with_list:
+        put(repo.main, AUTHORS, "ok@example.test\n")
+    before = repo.commits(repo.linked)
+    refused = repo.commit_message(repo.linked, message)
+    assert refused.returncode != 0, refused.stdout + refused.stderr
+    assert DASH_BLOCKED in refused.stdout + refused.stderr
+    assert "is not approved" not in refused.stdout + refused.stderr
+    assert repo.commits(repo.linked) == before
+
+
+@pytest.mark.parametrize("dash", [HYPHENS, EN_DASH, EM_DASH], ids=["space-hyphen-hyphen-space", "en-dash", "em-dash"])
+def test_commit_msg_refuses_a_subject_with_a_dash_used_as_punctuation(repo, dash):
+    assert_refused_for_a_dash(repo, f"fix(osint): the security pass{dash}a reason code per bound")
+
+
+def test_commit_msg_refuses_a_body_line_with_a_dash_used_as_punctuation(repo):
+    assert_refused_for_a_dash(repo, f"fix(osint): the security pass\n\nA reason code per bound{HYPHENS}and the killing tests.\n")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [f"A reason code per bound{HYPHENS.rstrip()}\nand the killing tests.", f"A reason code per bound\n{HYPHENS.lstrip()}and the killing tests."],
+    ids=["dash-ends-a-line", "dash-starts-a-line"],
+)
+def test_commit_msg_refuses_a_dash_split_over_two_lines_where_a_body_is_wrapped(repo, body):
+    assert_refused_for_a_dash(repo, f"fix(osint): the security pass\n\n{body}\n")
+
+
+def test_commit_msg_refuses_a_dash_on_a_line_that_begins_with_a_hash(repo):
+    # With -m, -F or --cleanup=verbatim no editor runs, so git keeps a line that begins with #, such as an issue number.
+    assert_refused_for_a_dash(repo, f"fix: x\n\n#181{HYPHENS}y\n")
+    assert_refused_for_a_dash(repo, f"#181{HYPHENS}y\n")
+
+
+@pytest.mark.parametrize(
+    ("key", "char"),
+    [("core.commentChar", "#"), ("core.commentChar", ";"), ("core.commentChar", "auto"), ("core.commentString", "//")],
+    ids=["hash", "semicolon", "auto", "comment-string"],
+)
+def test_commit_msg_skips_the_verbose_diff_below_the_scissors_line_whatever_the_comment_character(repo, key, char):
+    # git commit -v writes the scissors line with the comment prefix git is set to, and git drops it and the diff below it.
+    put(repo.main, AUTHORS, "ok@example.test\n")
+    repo.git(repo.linked, "config", key, char)
+    before = repo.commits(repo.linked)
+    put(repo.linked, "notes.txt", f"git diff{HYPHENS}notes.txt\n")
+    repo.git(repo.linked, "add", "notes.txt")
+    env = {**repo.env, "GIT_EDITOR": "true"}
+    verbose = ["git", "commit", "-q", "-v", "-e", "-m", "docs: a note on git diff"]
+    allowed = subprocess.run(verbose, cwd=repo.linked, env=env, capture_output=True, text=True, check=False)
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    assert repo.commits(repo.linked) == before + 1
+    assert repo.git(repo.linked, "log", "-1", "--format=%B").strip() == "docs: a note on git diff"
+
+
+@pytest.mark.parametrize(
+    "lookalike",
+    [f"x {'-' * 3} >8 {'-' * 3}", f"# {'-' * 3} >8 {'-' * 3}", f"; {'-' * 24} >8 {'-' * 24}", f"# {'-' * 25} >8 {'-' * 24}"],
+    ids=["short-any-prefix", "short-comment-prefix", "other-comment-char", "one-hyphen-too-many"],
+)
+def test_commit_msg_checks_the_lines_below_a_line_that_only_looks_like_the_scissors_line(repo, lookalike):
+    # Only the line git writes, the comment prefix, one space, 24 hyphens, " >8 " and 24 hyphens, ends the checked
+    # text. Without -v git keeps a look-alike and every line under it, so a dash there would be committed.
+    assert_refused_for_a_dash(repo, f"fix: x\n\n{lookalike}\nA reason code per bound{HYPHENS}and the killing tests.\n")
+
+
+def test_commit_msg_refuses_a_dash_with_no_author_list_anywhere(repo):
+    # No authors.allow in either checkout and no KNIGHT_AUTHORS_OK (the fixture drops it), as for a contributor or a CI
+    # checkout: the identity checks are skipped, and the dash check still runs.
+    for where in (repo.main, repo.linked):
+        missing(repo.lookup(where, AUTHORS))
+    assert_refused_for_a_dash(repo, f"fix: a{HYPHENS}b", with_list=False)
+
+
+def test_commit_msg_lets_through_a_flag_with_a_double_hyphen_and_a_colon(repo):
+    put(repo.main, AUTHORS, "ok@example.test\n")
+    before = repo.commits(repo.linked)
+    message = "build(deps): pip installs with --require-hashes\n\nThe install: pip install --require-hashes -r requirements-dev.txt\n"
+    allowed = repo.commit_message(repo.linked, message)
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    assert repo.commits(repo.linked) == before + 1
+    assert repo.git(repo.linked, "log", "-1", "--format=%B").strip() == message.strip()

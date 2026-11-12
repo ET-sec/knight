@@ -3,6 +3,8 @@
 # list in .githooks/authors.allow (gitignored) or KNIGHT_AUTHORS_OK. A linked
 # worktree without its own list uses the main checkout's (lib.sh). A lookup
 # that fails, other than for a list that is not there, refuses the commit.
+# Then, with or without a list, it refuses a message that uses a dash as
+# punctuation.
 set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 # shellcheck source=.githooks/lib.sh
@@ -11,8 +13,43 @@ declare -F private_file >/dev/null || { echo "commit-msg: BLOCKED, .githooks/lib
 ok="${KNIGHT_AUTHORS_OK:-}"
 LIST="$(private_file .githooks/authors.allow)" || [ $? -eq 1 ] || { echo "commit-msg: BLOCKED, private file lookup failed for .githooks/authors.allow"; exit 1; }
 if [ -n "$LIST" ]; then ok="$ok $(grep -vE '^\s*(#|$)' "$LIST" | tr '\n' ' ')"; fi
-[ -z "${ok// /}" ] && exit 0   # contributors without a list are checked in CI by the reviewer
 check() { case " $ok " in *" $1 "*) ;; *) echo "commit-msg: BLOCKED, identity '$1' is not approved"; exit 1;; esac; }
-check "$(git var GIT_AUTHOR_IDENT | sed -E 's/.*<(.*)>.*/\1/')"
-check "$(git var GIT_COMMITTER_IDENT | sed -E 's/.*<(.*)>.*/\1/')"
-{ grep -iE '^co-authored-by:' "$1" || true; } | sed -E 's/.*<(.*)>.*/\1/' | while read -r e; do check "$e"; done
+if [ -n "${ok// /}" ]; then   # contributors without a list are checked in CI by the reviewer
+  check "$(git var GIT_AUTHOR_IDENT | sed -E 's/.*<(.*)>.*/\1/')"
+  check "$(git var GIT_COMMITTER_IDENT | sed -E 's/.*<(.*)>.*/\1/')"
+  { grep -iE '^co-authored-by:' "$1" || true; } | sed -E 's/.*<(.*)>.*/\1/' | while read -r e; do check "$e"; done
+fi
+# A dash used as punctuation is space hyphen hyphen space, an en dash (U+2013)
+# or an em dash (U+2014). Where a wrapped body breaks a line at the space after
+# or before the hyphen pair, a line that ends in space hyphen hyphen or begins
+# with hyphen hyphen space is one too. The lines checked are those above the
+# scissors line of a verbose commit, and comment lines are included: with -m,
+# -F or --cleanup=verbatim no editor runs and git keeps a line that begins
+# with #, such as an issue number, and git's own template comments hold no
+# dash. Each dash is written as octal escapes and matched as bytes under
+# LC_ALL=C, so no line here holds one and GNU and BSD grep read them alike. A
+# flag such as --amend has no space on both sides and passes.
+hyphens="$(printf ' \055\055 ')"
+ends="$(printf ' \055\055$')"
+starts="$(printf '^\055\055 ')"
+en="$(printf '\342\200\223')"
+em="$(printf '\342\200\224')"
+# Only the scissors line git writes ends the checked text: the comment prefix,
+# one space, 24 hyphens, " >8 " and 24 hyphens. Without -v git keeps a line
+# that only looks like it, and every line under it. The prefix is the last of
+# core.commentChar and core.commentString that git reads, else #; set to auto,
+# git picks one of #;@!$%^&|: for each commit, so any of those is taken.
+prefix="$(git config --get-regexp '^core\.comment(char|string)$' | sed -n '$s/^[^ ]* //p')" || [ $? -eq 1 ] || { echo "commit-msg: BLOCKED, could not read the comment character"; exit 1; }
+[ -n "$prefix" ] || prefix='#'
+bar="$(printf '%24s' '' | tr ' ' '\055')"
+kept="$(PREFIX="$prefix" CUT=" $bar >8 $bar" LC_ALL=C awk '
+  ENVIRON["PREFIX"] == "auto" && index("#;@!$%^&|:", substr($0, 1, 1)) && substr($0, 2) == ENVIRON["CUT"] { exit }
+  $0 == ENVIRON["PREFIX"] ENVIRON["CUT"] { exit }
+  { print }' "$1")" || { echo "commit-msg: BLOCKED, could not read the commit message"; exit 1; }
+found=0
+lines="$(printf '%s\n' "$kept" | LC_ALL=C grep -E -e "$hyphens" -e "$ends" -e "$starts" -e "$en" -e "$em")" || found=$?
+case "$found" in
+  0) echo "commit-msg: BLOCKED, the commit message uses a dash as punctuation (space hyphen hyphen space, en dash or em dash) in:"; printf '%s\n' "$lines"; exit 1;;
+  1) ;;
+  *) echo "commit-msg: BLOCKED, the dash check failed"; exit 1;;
+esac
