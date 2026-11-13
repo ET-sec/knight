@@ -1,0 +1,44 @@
+# Recorded minutes per lab job, checked by scripts/check_repo.py check_lab_minutes by arithmetic, never by a clock, so
+# the check cannot flake. Its weakness is staleness: the numbers are as true as the last measured run. A pull request
+# that adds or moves a live module adds its row here from the plan's projection, marks it in status.md, and replaces it
+# with the measured number in a fix commit after that job's first lab run.
+#
+# Per job: setup_seconds (every step except the live step), install_seconds (knight tools install, read from the top
+# --durations setup line, paid once per job by whichever module runs first), and one [<job>.modules] row per listed
+# module with its seconds net of the install. setup + install + sum(modules) is the job's recorded wall clock, which
+# check_lab_minutes holds under 2400 s (the 40 minute stop line) as an error and under 2160 s (80 percent of 45) as a
+# warning; it also holds timeout-minutes at 45 or less and runs-on to ubuntu-24.04.
+[source]
+run = "43377174965"
+head = "40bb33a3"
+note = "pull request A lab run (ci/lab-list-one-job-each) ran all 18 modules on one lab job with KNIGHT_SHARD_COUNT=1; these per-module knight-shard seconds are split across lab and lab-2 here, and the install is the 252.80 s setup line that run printed. Each job pays the install once, so it is a fixed cost in both. A later fix commit replaces these with each job's own measured seconds after lab and lab-2 run on pull request B."
+
+[lab]
+setup_seconds = 38
+install_seconds = 253
+
+[lab.modules]
+"tests/test_lab.py" = 37.315
+"tests/test_guard.py" = 69.259
+"tests/test_run.py" = 148.347
+"tests/test_graph.py" = 16.984
+"tests/test_m1_exit.py" = 38.833
+"tests/injection/test_m2_exit.py" = 239.526
+"tests/test_m3_exit.py" = 203.442
+"tests/live/test_witness_live.py" = 70.116
+"tests/live/test_ipv6_live.py" = 63.445
+"tests/live/test_broker_live.py" = 19.989
+"tests/live/test_tools_install_live.py" = 18.793
+"tests/test_wrapper_live.py" = 47.843
+
+[lab-2]
+setup_seconds = 31
+install_seconds = 253
+
+[lab-2.modules]
+"tests/test_audit.py" = 22.555
+"tests/test_dispatch.py" = 23.671
+"tests/test_plan.py" = 127.689
+"tests/test_tools.py" = 15.785
+"tests/test_zap.py" = 58.097
+"tests/live/test_crash_points_live.py" = 108.618

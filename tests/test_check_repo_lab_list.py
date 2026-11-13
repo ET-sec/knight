@@ -20,6 +20,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 import tracked  # noqa: E402
 
 CI = ".github/workflows/ci.yml"
+LAB_MINUTES = "scripts/lab-minutes.toml"
 INJECTION_SCOPE = "tests/injection/data/scope.yaml"
 LAB_JOB = re.compile(r"^lab(-\d+)?$")
 
@@ -343,6 +344,75 @@ def test_lab_2_is_a_copy_of_lab_apart_from_its_live_step():
     arts = [s for s in lab2["steps"] if "upload-artifact" in str(s.get("uses", ""))]
     assert arts and arts[0]["with"]["name"] == "capture-witness-lab-2"
     assert not any(s.get("name") == "gVisor runtime tests" for s in lab2["steps"])
+
+
+@pytest.fixture
+def lab_minutes(tmp_path):
+    """A tree with the real ci.yml and lab-minutes.toml. A bare call returns (errors, warnings); `check.toml(fn)`
+    rewrites the toml text before the check, and `check.ci(fn)` rewrites the loaded ci.yml."""
+    mod = _module(tmp_path)
+    _copy(tmp_path, [CI, LAB_MINUTES, *_tests()])
+    gitrepo.init(tmp_path)
+    gitrepo.stage(tmp_path, ".")
+
+    def check():
+        errors: list[str] = []
+        warnings: list[str] = []
+        mod.check_lab_minutes(errors, warnings)
+        return errors, warnings
+
+    def toml_edit(fn):
+        path = tmp_path / LAB_MINUTES
+        path.write_text(fn(path.read_text()))
+        return check()
+
+    def ci_edit(fn):
+        path = tmp_path / CI
+        doc = yaml.safe_load(path.read_text())
+        fn(doc)
+        path.write_text(yaml.safe_dump(doc, sort_keys=False))
+        return check()
+
+    check.toml = toml_edit
+    check.ci = ci_edit
+    return check
+
+
+def test_the_real_lab_minutes_pass(lab_minutes):
+    assert lab_minutes() == ([], [])
+
+
+def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
+    # One module's seconds are raised so lab's recorded total passes the 2400 s stop line.
+    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 203.442', '"tests/test_m3_exit.py" = 1500.0'))
+    assert any("stop line" in e and "lab" in e for e in errors), errors
+
+
+def test_over_the_warning_line_is_a_warning_not_an_error(lab_minutes):
+    # Raised so lab's total is between 2160 and 2400: a warning, never an error.
+    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 203.442', '"tests/test_m3_exit.py" = 1200.0'))
+    assert any("warning line" in w for w in warnings), (errors, warnings)
+    assert not any("stop line" in e for e in errors), errors
+
+
+def test_a_row_missing_for_a_listed_module_is_an_error(lab_minutes):
+    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_graph.py" = 16.984\n', ""))
+    assert any("no row for" in e and "tests/test_graph.py" in e for e in errors), errors
+
+
+def test_a_row_for_an_unlisted_module_is_an_error(lab_minutes):
+    errors, _ = lab_minutes.toml(lambda t: t.replace("[lab.modules]\n", '[lab.modules]\n"tests/test_not_on_the_list.py" = 1.0\n'))
+    assert any("tests/test_not_on_the_list.py" in e and "does not run" in e for e in errors), errors
+
+
+def test_a_lab_timeout_above_45_is_an_error(lab_minutes):
+    errors, _ = lab_minutes.ci(lambda d: d["jobs"]["lab"].update({"timeout-minutes": 50}))
+    assert any("timeout-minutes" in e and "over 45" in e for e in errors), errors
+
+
+def test_a_lab_job_off_ubuntu_24_04_is_an_error(lab_minutes):
+    errors, _ = lab_minutes.ci(lambda d: d["jobs"]["lab-2"].update({"runs-on": "ubuntu-latest"}))
+    assert any("ubuntu-24.04" in e and "lab-2" in e for e in errors), errors
 
 
 @pytest.mark.parametrize("strict", [True, False], ids=["strict", "warning"])

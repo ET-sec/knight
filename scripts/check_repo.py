@@ -1235,6 +1235,10 @@ CI = ".github/workflows/ci.yml"
 LAB_JOB = re.compile(r"lab(-[0-9]+)?")
 # The live step sets this so tests/shardcount.py prints each module's seconds, which the minute budget is read from.
 LAB_SHARD_COUNT = "KNIGHT_SHARD_COUNT"
+# Each lab job's recorded minutes, checked by arithmetic on committed numbers (check_lab_minutes), never by a clock.
+LAB_MINUTES = "scripts/lab-minutes.toml"
+LAB_STOP_SECONDS = 2400   # the 40 minute stop line
+LAB_WARN_SECONDS = 2160   # 80 percent of the 45 minute timeout (pipeline-rules row 9)
 
 
 def _lab_live_steps(job: dict) -> list[dict]:
@@ -1371,6 +1375,55 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
         if name != "lab" and root is not None:
             _check_lab_drift(errors, root, name, jobs[name])
             _check_lab_matches_lab(errors, root, name, jobs[name])
+
+
+def check_lab_minutes(errors: list[str], warnings: list[str], tree: facts.Tree | None = None) -> None:
+    """Each lab job's recorded minutes in scripts/lab-minutes.toml stay under the budget, read by arithmetic on
+    committed numbers so the check cannot flake. For each lab job in ci.yml: the toml names it, its module rows equal
+    the job's live list exactly (a missing or extra row is an error), setup + install + sum(modules) is under the 40
+    minute stop line (an error) and the 36 minute warning line, its timeout-minutes is 45 or less, and it runs on
+    ubuntu-24.04. A toml table for a lab job that ci.yml does not hold is an error too."""
+    source = tree or facts.Tree(ROOT)
+    names = source.names()
+    if LAB_MINUTES not in names:
+        errors.append(f"{LAB_MINUTES}: missing or not tracked; it holds each lab job's recorded minutes")
+        return
+    if CI not in names:
+        return  # check_lab_list reports a missing or untracked ci.yml
+    try:
+        ci = facts.load_yaml(source.read(CI), CI)
+        budget = tomllib.loads(source.read(LAB_MINUTES))
+    except (facts.FactError, tomllib.TOMLDecodeError) as exc:
+        errors.append(f"{LAB_MINUTES}: {exc}")
+        return
+    jobs = {n: j for n, j in (ci.get("jobs") or {}).items()
+            if isinstance(n, str) and LAB_JOB.fullmatch(n) and isinstance(j, dict)}
+    for key in budget:
+        if LAB_JOB.fullmatch(key) and key not in jobs:
+            errors.append(f"{LAB_MINUTES}: [{key}] is a table for a lab job {CI} does not hold")
+    for name in sorted(jobs):
+        job = jobs[name]
+        row = budget.get(name)
+        if not isinstance(row, dict):
+            errors.append(f"{LAB_MINUTES}: no [{name}] table; every lab job in {CI} needs its recorded minutes")
+            continue
+        steps = _lab_live_steps(job)
+        listed = {w for w in shlex.split(str(steps[0].get("run", ""))) if w.endswith(".py")} if steps else set()
+        mods = row.get("modules") or {}
+        for m in sorted(listed - set(mods)):
+            errors.append(f"{LAB_MINUTES}: [{name}.modules] has no row for {m}, which {CI} runs in the {name} job")
+        for m in sorted(set(mods) - listed):
+            errors.append(f"{LAB_MINUTES}: [{name}.modules] has a row for {m}, which the {name} job in {CI} does not run")
+        timeout = job.get("timeout-minutes")
+        if isinstance(timeout, int) and timeout > 45:
+            errors.append(f"{CI}: the {name} job's timeout-minutes is {timeout}, over 45; a lab job's budget is 45 minutes")
+        if job.get("runs-on") != "ubuntu-24.04":
+            errors.append(f"{CI}: the {name} job runs on {job.get('runs-on')!r}, not ubuntu-24.04")
+        total = (row.get("setup_seconds") or 0) + (row.get("install_seconds") or 0) + sum(float(v) for v in mods.values())
+        if total > LAB_STOP_SECONDS:
+            errors.append(f"{LAB_MINUTES}: the {name} job's recorded minutes total {total:.0f} s, over the {LAB_STOP_SECONDS} s stop line")
+        elif total > LAB_WARN_SECONDS:
+            warnings.append(f"{LAB_MINUTES}: the {name} job's recorded minutes total {total:.0f} s, over the {LAB_WARN_SECONDS} s warning line")
 
 
 # Work stealing evens the workers out when a module runs long, and --durations=30 prints the slowest tests from the
@@ -3861,6 +3914,7 @@ def run(args: argparse.Namespace) -> int:
     check_benchmark_suites(warnings)
     check_workflows(errors)
     check_lab_list(errors)
+    check_lab_minutes(errors, warnings)
     check_shards(errors)
     check_test_hooks(errors)
     check_xfail_marks(errors)
